@@ -327,12 +327,77 @@ impl OwnerResourceRegistry {
 }
 
 /// Only the original pre-send writer response owns this attempt. The durable
-/// start_requested row is an uncertainty fence, never a retry permission.
+/// start_requested row is an uncertainty fence, never a retry permission: a
+/// restart, or a second process, is given no second attempt for the same
+/// work. Within the process that holds it, the attempt itself may ask again
+/// (`asked_again`).
 pub struct SharedStartAttempt {
     pub(super) activity: VerifiedSharedActivity,
     pub(super) work: SharedWorkItem,
     pub(super) call: ManagedCallHistory,
     pub(super) input: Option<SharedPreparedInput>,
+    /// An earlier ask of this attempt's start was sent and got no answer, so
+    /// the server's record of the start may be that ask's. Held in memory
+    /// only: a restart never has it.
+    pub(super) unanswered: bool,
+}
+impl SharedStartAttempt {
+    /// This attempt, to ask for its start again under `fresh`, the proof of
+    /// the lease in force now, after an ask of it that was not decided.
+    /// `unanswered` says that the ask was sent and got no answer.
+    ///
+    /// Only the process that holds the attempt can ask with it. The store
+    /// gives one out per work, after saving that the start was asked for
+    /// (`begin_shared_start`), and it lives only in that process's memory. So
+    /// when such an ask got no answer and the server then answers that it
+    /// recorded the start earlier, the record is this attempt's own, and the
+    /// call is issued for it (`start_answered`).
+    pub fn asked_again(
+        self,
+        fresh: VerifiedSharedActivity,
+        unanswered: bool,
+    ) -> Result<Self, Error> {
+        if !self.activity.sink.same(&fresh.sink) || fresh.epoch < self.activity.epoch {
+            return Err(Error::LocalAuthority);
+        }
+        fresh.work(&self.work)?;
+        Ok(Self {
+            activity: fresh,
+            unanswered: self.unanswered || unanswered,
+            ..self
+        })
+    }
+}
+/// Whether the server's answer `start` lets the call of an attempt be
+/// issued: it is for this work, under the lease epoch `epoch` the attempt
+/// holds now, and it says that the server's record of the start was made
+/// now. Or it says that the record was made earlier, and an earlier ask of
+/// the same attempt got no answer (`unanswered`): then the record is that
+/// ask's, as nothing else can have made it. A first ask answered so is a
+/// replay, and its outcome stays unknown.
+pub(super) fn start_answered(
+    start: &SharedWorkStart,
+    epoch: u64,
+    w: &SharedWorkItem,
+    unanswered: bool,
+) -> Result<bool, Error> {
+    Ok((start.newly_started || unanswered)
+        && start.activity_epoch == epoch
+        && start.work_digest == canonical::digest(&serde_json::to_value(w)?)?
+        && canonical::digest(&serde_json::to_value(&start.work)?)? == start.work_digest)
+}
+/// The saved answer to the start (`start_confirmed`): the server's own
+/// words, and, for an attempt that asked again after an ask without an
+/// answer, that it did.
+pub(super) fn confirmed(
+    start: &SharedWorkStart,
+    unanswered: bool,
+) -> Result<serde_json::Value, Error> {
+    let mut saved = serde_json::to_value(start)?;
+    if unanswered && let Some(saved) = saved.as_object_mut() {
+        saved.insert("afterUnansweredAsk".into(), true.into());
+    }
+    Ok(saved)
 }
 pub struct SharedCallCustody {
     pub(super) sink: ProcessBinding,
@@ -411,6 +476,12 @@ pub(super) fn event(
     )?;
     Ok(())
 }
+/// Whether a start of this work was asked for before (`start_requested`).
+/// The row is saved before the first ask and kept, so a process after a
+/// restart, which never holds the attempt, is given none for this work.
+fn start_asked_before(db: &Connection, work_id: &str) -> Result<bool, Error> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM owner_shared_work_events WHERE work_id=?1 AND kind='start_requested')",[work_id],|r|r.get::<_,bool>(0))?)
+}
 impl OwnerResourceRegistry {
     pub async fn begin_shared_start(
         &self,
@@ -433,13 +504,13 @@ impl OwnerResourceRegistry {
         let expires = a.expires;
         let result=self.0.store.call(context::queue_weight(input.as_ref()),move|db|{
    let tx=db.db.transaction_with_behavior(TransactionBehavior::Immediate)?;live(&tx,&a)?;if !exact_work(&tx,a.sink.child(),&w)?{return Err(Error::LocalAuthority)}
-   if tx.query_row("SELECT EXISTS(SELECT 1 FROM owner_shared_work_events WHERE work_id=?1 AND kind='start_requested')",[&w.id],|r|r.get::<_,bool>(0))?{return Err(Error::OutcomeUnknown)}
+   if start_asked_before(&tx,&w.id)?{return Err(Error::OutcomeUnknown)}
    let call=calls::history(&tx,a.sink.child(),&call_id)?;
    let execution_digest:String=tx.query_row("SELECT execution_digest FROM owner_managed_call_pins WHERE call_id=?1",[&call_id],|r|r.get(0))?;
    if call.state!="prepared"||call.execution_id!=w.execution_id||execution_digest!=canonical::digest(&serde_json::to_value(&w)?)?{return Err(Error::LocalAuthority)}
    context::pin_call(&tx,&w,&call_id,input.as_ref())?;
    event(&tx,&w,"start_requested",json!({"callId":call_id,"activityEpoch":a.epoch,"workDigest":execution_digest}))?;
-   a.check()?;tx.commit()?;a.check().map_err(|_|Error::OutcomeUnknown)?;Ok(SharedStartAttempt{activity:a,work:w,call,input})
+   a.check()?;tx.commit()?;a.check().map_err(|_|Error::OutcomeUnknown)?;Ok(SharedStartAttempt{activity:a,work:w,call,input,unanswered:false})
   }).await?;
         after(&p, &self.0, expires)?;
         Ok(result)
@@ -464,13 +535,10 @@ impl OwnerResourceRegistry {
         let a = attempt.activity;
         let w = attempt.work;
         a.work(&w)?;
-        if !start.newly_started
-            || start.activity_epoch != a.epoch
-            || start.work_digest != canonical::digest(&serde_json::to_value(&w)?)?
-            || canonical::digest(&serde_json::to_value(&start.work)?)? != start.work_digest
-        {
+        if !start_answered(&start, a.epoch, &w, attempt.unanswered)? {
             return Err(Error::OutcomeUnknown);
         }
+        let saved = confirmed(&start, attempt.unanswered)?;
         if !Arc::ptr_eq(&self.0, a.sink.registry()) {
             return Err(Error::LocalAuthority);
         }
@@ -495,7 +563,7 @@ impl OwnerResourceRegistry {
                 if h.state != "prepared" || h.prepare_revision != attempt.call.prepare_revision {
                     return Err(Error::OutcomeUnknown);
                 }
-                event(&tx, &w, "start_confirmed", serde_json::to_value(&start)?)?;
+                event(&tx, &w, "start_confirmed", saved)?;
                 let execution_digest = canonical::digest(&serde_json::to_value(&w)?)?;
                 a.check()?;
                 tx.commit()?;
@@ -554,4 +622,120 @@ fn renewal_live(db: &Connection, a: &VerifiedSharedActivity) -> Result<(), Error
         return budget_work::live(db, a, sink, false);
     }
     live(db, a)
+}
+
+#[cfg(test)]
+mod start_answer_tests {
+    use super::*;
+
+    fn work(id: &str) -> SharedWorkItem {
+        SharedWorkItem {
+            room_binding: None,
+            encrypted: false,
+            id: id.into(),
+            assignment_id: "assignment".into(),
+            runtime_command_digest: "c".repeat(64),
+            event_id: format!("${id}"),
+            room_id: "!room:a.test".into(),
+            requester_mxid: "@sender:a.test".into(),
+            thread_root: format!("${id}"),
+            body: "Question".into(),
+            body_digest: "b".repeat(64),
+            execution_id: format!("execution_{id}"),
+            created_at_ms: 1,
+        }
+    }
+    fn answer(w: &SharedWorkItem, epoch: u64, newly_started: bool) -> SharedWorkStart {
+        SharedWorkStart {
+            work: w.clone(),
+            work_digest: canonical::digest(&serde_json::to_value(w).unwrap()).unwrap(),
+            activity_epoch: epoch,
+            newly_started,
+        }
+    }
+
+    /// The server answers a start it recorded before with `newlyStarted:
+    /// false`. That answer is this attempt's own only after an ask of it got
+    /// no answer: the record can then only be that ask's. To a first ask it
+    /// is a replay, and the call is not issued. Either way the answer is for
+    /// this work under the epoch the attempt holds now.
+    #[test]
+    fn a_start_recorded_before_is_this_attempt_s_own_only_after_an_ask_without_answer() {
+        let w = work("asked");
+        assert!(start_answered(&answer(&w, 2, true), 2, &w, false).unwrap());
+        assert!(start_answered(&answer(&w, 2, true), 2, &w, true).unwrap());
+        // A first ask answered with a record made earlier: a replay.
+        assert!(!start_answered(&answer(&w, 2, false), 2, &w, false).unwrap());
+        // The same answer after an ask that got no answer: this attempt's.
+        assert!(start_answered(&answer(&w, 2, false), 2, &w, true).unwrap());
+        // Still only for this work, under the lease the attempt holds now.
+        assert!(!start_answered(&answer(&w, 1, false), 2, &w, true).unwrap());
+        let other = work("other");
+        assert!(!start_answered(&answer(&other, 2, false), 2, &w, true).unwrap());
+        let mut forged = answer(&w, 2, false);
+        forged.work.body.push('!');
+        assert!(!start_answered(&forged, 2, &w, true).unwrap());
+    }
+
+    /// A restart after an ask of a start that got no answer. The
+    /// attempt, and with it its mark of that ask, lived only in the process
+    /// before the restart. The row that the store saved before the first ask
+    /// is kept, and refuses every attempt for the same work afterwards
+    /// (`begin_shared_start`): no process can ask that start again.
+    #[tokio::test]
+    async fn a_restart_after_an_unanswered_ask_gives_no_second_attempt() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("owner");
+        let r = OwnerResourceRegistry::open_root(&root).unwrap();
+        let w = work("asked");
+        r.0.store
+            .call(64 * 1024, move |db| {
+                // The row alone, without the work's inbox entry it refers to.
+                db.db.execute_batch("PRAGMA foreign_keys=OFF")?;
+                let tx = db.db.transaction()?;
+                assert!(!start_asked_before(&tx, &w.id)?);
+                event(
+                    &tx,
+                    &w,
+                    "start_requested",
+                    json!({"callId":"call_asked","activityEpoch":1,"workDigest":"d".repeat(64)}),
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        r.shutdown().await.unwrap();
+        drop(r);
+        let r = OwnerResourceRegistry::open_root(&root).unwrap();
+        let (asked, other) =
+            r.0.store
+                .call(64 * 1024, |db| {
+                    Ok((
+                        start_asked_before(&db.db, "asked")?,
+                        start_asked_before(&db.db, "other")?,
+                    ))
+                })
+                .await
+                .unwrap();
+        assert!(asked, "the work whose start was asked before the restart");
+        assert!(!other, "other work is not fenced");
+        r.shutdown().await.unwrap();
+    }
+
+    /// The saved answer keeps the server's words, and says when it came
+    /// after an ask without an answer.
+    #[test]
+    fn the_saved_start_says_that_it_came_after_an_ask_without_answer() {
+        let w = work("saved");
+        let start = answer(&w, 3, false);
+        let plain = serde_json::to_value(&start).unwrap();
+        assert_eq!(confirmed(&start, false).unwrap(), plain);
+        let repeated = confirmed(&start, true).unwrap();
+        assert_eq!(repeated["afterUnansweredAsk"], true);
+        assert_eq!(repeated["newlyStarted"], false);
+        let mut rest = repeated.as_object().unwrap().clone();
+        rest.remove("afterUnansweredAsk");
+        assert_eq!(serde_json::Value::Object(rest), plain);
+    }
 }

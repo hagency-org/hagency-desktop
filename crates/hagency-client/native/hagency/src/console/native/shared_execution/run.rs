@@ -641,15 +641,22 @@ async fn work_loop(
     let (b, p) = guarded(cancel, a.until, || proof(io, r, sink, a)).await?;
     let attempt = r.begin_shared_input_start(p, work.clone(), call.call_id, input.clone())
         .await.map_err(store)?;
+    // Each ask of the start takes its own proof of the lease.
+    let activity: &Activity = a;
     let issued = guarded(cancel, a.until, || {
         super::context_io::start(
-            &b,
+            io,
+            b,
             r,
             attempt,
             &work,
             &input,
             a.lease.authority.clone(),
             a.until,
+            move || async move {
+                let (b, p) = proof(io, r, sink, activity).await?;
+                Ok::<_, NativeError>((b, p, activity.lease.authority.clone(), activity.until))
+            },
         )
     })
     .await?;

@@ -339,7 +339,10 @@ async fn native_shared_successor_lost_model_start_keeps_hold_and_never_replays()
     assert!(!methods.contains("turn/start"));
     assert_eq!(rows(&f, "owner_managed_calls"), 1);
     assert_eq!(rows(&f, "owner_shared_work_observations"), 0);
-    assert_eq!(f.state.lock().unwrap().shared.starts, 1);
+    // Asked again within the first process only, at most three more times
+    // (`io::START_ASKED_AGAIN`).
+    let starts = f.state.lock().unwrap().shared.starts;
+    assert!((2..=4).contains(&starts), "{starts}");
     f.stop().await;
 }
 #[tokio::test]

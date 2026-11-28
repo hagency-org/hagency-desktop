@@ -489,27 +489,38 @@ async fn work(
         .await.map_err(store)?;
     let issued = match active
         .wait(cancel, async {
+            // Each ask again is under the lease in force then: the renewal
+            // runs beside this wait and replaces it.
+            let live = &live;
+            let fresh = move || async move {
+                let (b, p, state) = live.proof().await?;
+                Ok::<_, NativeError>((b, p, state.lease.authority, state.until))
+            };
             #[cfg(feature = "shared-budget-execution")]
             if live.authority.is_budget() {
                 return super::budget_context_io::start(
-                    &b,
+                    &live.io,
+                    b,
                     &live.registry,
                     start,
                     &work,
                     &input,
                     state.lease.authority,
                     state.until,
+                    fresh,
                 )
                 .await;
             }
             super::context_io::start(
-                &b,
+                &live.io,
+                b,
                 &live.registry,
                 start,
                 &work,
                 &input,
                 state.lease.authority,
                 state.until,
+                fresh,
             )
             .await
         })

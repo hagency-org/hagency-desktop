@@ -146,52 +146,142 @@ pub(super) async fn prepare(
         .await
         .map_err(store)
 }
-pub(super) async fn start(
-    b: &Bound,
+/// One ask of a turn's start: the store's attempt, and the lease it is asked
+/// under, by its scope, its authority and its counted end. The ask takes the
+/// scope and lets it go when it is answered, so that none is kept through
+/// the wait before an ask again (rule 3 of ADR 0016).
+pub(super) struct StartAsk {
+    pub attempt: SharedStartAttempt,
+    pub b: Option<Bound>,
+    pub authority: SharedActivityRef,
+    pub until: Instant,
+}
+/// The server's answer to a start, on either route.
+pub(super) enum Started {
+    Work(SharedWorkStart),
+    Context(SharedContextStart),
+}
+/// The proof of the lease in force now, for the next ask of a start: what
+/// `Io::lease_proof` gives, with that lease's authority and counted end.
+pub(super) type FreshProof = (Bound, VerifiedSharedActivity, SharedActivityRef, Instant);
+/// The start of a turn: asked under `first`, and asked again with the same
+/// attempt while an ask is not decided (`Io::start_asked_again`), each time
+/// under a fresh proof from `fresh`, and so with the authority in force then.
+/// The call is issued once, for the answer.
+pub(super) async fn asked<A, AF, P, PF>(
+    io: &Io,
+    r: &OwnerResourceRegistry,
+    first: StartAsk,
+    ask: A,
+    fresh: P,
+) -> Result<SharedCallCustody, NativeError>
+where
+    A: Fn(StartAsk) -> AF,
+    AF: std::future::Future<Output = (StartAsk, Result<Started, NativeError>)>,
+    P: Fn() -> PF,
+    PF: std::future::Future<Output = Result<FreshProof, NativeError>>,
+{
+    let fresh = &fresh;
+    let (held, started) = io
+        .start_asked_again(
+            first,
+            |h| h.until,
+            ask,
+            |h: StartAsk, unanswered| async move {
+                let (b, p, authority, until) = fresh().await?;
+                let attempt = h.attempt.asked_again(p, unanswered).map_err(store)?;
+                Ok::<_, NativeError>(StartAsk {
+                    attempt,
+                    b: Some(b),
+                    authority,
+                    until,
+                })
+            },
+        )
+        .await?;
+    let issued = match started {
+        Started::Context(start) => r.issue_shared_context_call(held.attempt, start).await,
+        Started::Work(start) => r.issue_shared_call(held.attempt, start).await,
+    };
+    issued.map_err(store)
+}
+pub(super) async fn start<P, PF>(
+    io: &Io,
+    b: Bound,
     r: &OwnerResourceRegistry,
     attempt: SharedStartAttempt,
     w: &SharedWorkItem,
     input: &SharedPreparedInput,
     authority: SharedActivityRef,
     until: Instant,
-) -> Result<SharedCallCustody, NativeError> {
-    if let Some(c) = input.context() {
-        let start: Timed<SharedContextStart> = b
-            .upload(
-                ContextAction::Start {
-                    work: w.id.clone(),
-                    input: SharedContextStartInput {
-                        authority,
-                        work_digest: digest(w)?,
-                        context_digest: c.context_digest.clone(),
-                        input_digest: c.input_digest.clone(),
-                    },
-                }
-                .into(),
-                until,
-            )
-            .await?;
-        r.issue_shared_context_call(attempt, start.value)
-            .await
-            .map_err(store)
-    } else {
-        if !w.encrypted {
-            return Err(failure(409, "native_context_protocol_required"));
-        }
-        let start: Timed<SharedWorkStart> = b
-            .upload(
-                Action::WorkStart(SharedWorkInput {
-                    authority,
-                    work_id: w.id.clone(),
-                    work_digest: digest(w)?,
-                }),
-                until,
-            )
-            .await?;
-        r.issue_shared_call(attempt, start.value)
-            .await
-            .map_err(store)
+    fresh: P,
+) -> Result<SharedCallCustody, NativeError>
+where
+    P: Fn() -> PF,
+    PF: std::future::Future<Output = Result<FreshProof, NativeError>>,
+{
+    if input.context().is_none() && !w.encrypted {
+        return Err(failure(409, "native_context_protocol_required"));
     }
+    let work_digest = digest(w)?;
+    let ask = |mut h: StartAsk| {
+        let work_digest = work_digest.clone();
+        async move {
+            // The scope serves this ask only: no local session is held
+            // through the wait before the next one.
+            let Some(b) = h.b.take() else {
+                return (h, Err(invalid()));
+            };
+            let started: Result<Started, NativeError> = async {
+                if let Some(c) = input.context() {
+                    let start: Timed<SharedContextStart> = b
+                        .upload(
+                            ContextAction::Start {
+                                work: w.id.clone(),
+                                input: SharedContextStartInput {
+                                    authority: h.authority.clone(),
+                                    work_digest,
+                                    context_digest: c.context_digest.clone(),
+                                    input_digest: c.input_digest.clone(),
+                                },
+                            }
+                            .into(),
+                            h.until,
+                        )
+                        .await?;
+                    Ok(Started::Context(start.value))
+                } else {
+                    let start: Timed<SharedWorkStart> = b
+                        .upload(
+                            Action::WorkStart(SharedWorkInput {
+                                authority: h.authority.clone(),
+                                work_id: w.id.clone(),
+                                work_digest,
+                            }),
+                            h.until,
+                        )
+                        .await?;
+                    Ok(Started::Work(start.value))
+                }
+            }
+            .await;
+            drop(b);
+            (h, started)
+        }
+    };
+    asked(
+        io,
+        r,
+        StartAsk {
+            attempt,
+            b: Some(b),
+            authority,
+            until,
+        },
+        ask,
+        fresh,
+    )
+    .await
 }
 pub(super) async fn observe_delivery(
     b: &Bound,

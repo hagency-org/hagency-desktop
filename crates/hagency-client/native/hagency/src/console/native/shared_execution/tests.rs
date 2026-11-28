@@ -80,7 +80,10 @@ pub(crate) struct State {
     run_card_device_requested: std::sync::atomic::AtomicBool,
     process_writes: usize,
     work_writes: usize,
+    /// Every ask of a start makes its record and loses its answer.
     lose_start: bool,
+    /// The first ask of a start makes its record and loses its answer.
+    lose_one_start: bool,
     false_start: bool,
     lose_work_result: bool,
     lose_completed_work_result: bool,
@@ -320,7 +323,7 @@ pub(crate) fn management(path: &str, body: &Value, s: &mut super::State) -> Opti
         assert_eq!(body["workDigest"], wh);
         s.shared.starts += 1;
         let newly_started = s.shared.work_starts.insert(w.id.clone());
-        if std::mem::take(&mut s.shared.lose_start) {
+        if s.shared.lose_start || std::mem::take(&mut s.shared.lose_one_start) {
             return None;
         }
         return Some(
@@ -751,11 +754,43 @@ async fn native_shared_execution_uncertain_or_replayed_start_never_runs_model() 
         // Native thread creation prepares context before admission. Only
         // turn/start sends model input and must never happen on uncertainty.
         assert!(!methods.contains("turn/start"));
-        assert_eq!(f.state.lock().unwrap().shared.starts, 1);
+        // A start whose every answer is lost is asked again within its
+        // process, at most three more times (`io::START_ASKED_AGAIN`); a
+        // replayed one is not.
+        let starts = f.state.lock().unwrap().shared.starts;
+        if lost {
+            assert!((2..=4).contains(&starts), "{starts}");
+        } else {
+            assert_eq!(starts, 1);
+        }
         assert_eq!(rows(&f, "owner_managed_calls"), 1);
         assert_eq!(f.state.lock().unwrap().shared.work_writes, 0);
         f.stop().await;
     }
+}
+/// The answer to the first ask of a start is lost after the server made its
+/// record. The same attempt asks again within its process, the server
+/// answers that the record was made before, and that record is this ask's:
+/// the turn runs, once.
+#[tokio::test]
+#[ignore = "requires explicitly built offline supervised probe"]
+async fn native_shared_execution_runs_a_turn_once_when_the_answer_to_its_start_was_lost() {
+    let (f, t, _) = fixture().await;
+    f.state.lock().unwrap().shared.lose_one_start = true;
+    t.poll_fixture(&f.registry, launch(&f, "text-renew"))
+        .await
+        .unwrap();
+    method_seen(&f, "turn/start").await;
+    std::fs::write(f._root.path().join("shared-probe/release-text"), b"release").unwrap();
+    stopped(&f).await;
+    let methods = std::fs::read_to_string(f._root.path().join("shared-probe/methods")).unwrap();
+    assert_eq!(methods.lines().filter(|m| *m == "turn/start").count(), 1);
+    let s = f.state.lock().unwrap();
+    assert!(!s.shared.lose_one_start);
+    assert_eq!(s.shared.starts, 2, "the start was asked again once");
+    assert_eq!(s.shared.receipts.len(), 1);
+    drop(s);
+    f.stop().await;
 }
 
 async fn method_seen(f: &Fixture, method: &str) {

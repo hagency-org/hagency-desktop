@@ -316,11 +316,18 @@ async fn work(
     let (b, proof, state) = live.proof().await?;
     let start = live.registry.begin_shared_input_start(proof, work.clone(), call.call_id, input.clone()).await.map_err(store)?;
     let issued = match active.wait(cancel, async {
+        // Each ask again is under the lease in force then: the renewal runs
+        // beside this wait and replaces it.
+        let live = &live;
+        let fresh = move || async move {
+            let (b, p, state) = live.proof().await?;
+            Ok::<_, NativeError>((b, p, state.lease.authority, state.until))
+        };
         #[cfg(feature = "shared-budget-execution")]
         if live.authority.is_budget() {
-            return super::budget_context_io::start(&b, &live.registry, start, &work, &input, state.lease.authority, state.until).await;
+            return super::budget_context_io::start(&live.io, b, &live.registry, start, &work, &input, state.lease.authority, state.until, fresh).await;
         }
-        super::context_io::start(&b, &live.registry, start, &work, &input, state.lease.authority, state.until).await
+        super::context_io::start(&live.io, b, &live.registry, start, &work, &input, state.lease.authority, state.until, fresh).await
     }).await {
         Ok(issued) => issued,
         Err(error) => {
