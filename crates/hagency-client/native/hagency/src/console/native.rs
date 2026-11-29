@@ -499,6 +499,9 @@ impl NativeError {
             | "management_unavailable"
             | "matrix_authorization_unavailable" => Said::NotAsked,
             "domain_writer_busy" if self.status == 503 => Said::NotAsked,
+            // An execution step of this host's own Agents that reached no
+            // server: no proof of the device, no client, no connection.
+            "execution_not_sent" => Said::NotAsked,
             "management_scope_changed"
             | "management_access_required"
             | "owner_authorization_required" => Said::ScopeReplaced,
@@ -860,6 +863,7 @@ mod owned_said_tests {
     /// the renewal of its session, by code and status where that is not
     /// simply decided.
     const OWNED_READ: &[(&str, u16, Said)] = &[
+        ("execution_not_sent", 503, Said::NotAsked),
         ("execution_response_too_large", 502, Said::NoAnswer),
         ("execution_scope_mismatch", 502, Said::NoAnswer),
         ("invalid_execution_history", 400, Said::Decided),

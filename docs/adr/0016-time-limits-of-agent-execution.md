@@ -118,6 +118,28 @@ come to this:
    without one no longer signs the owner out; the proof in hand is kept and
    the renewal asked again.
 
+   The start of an owned Agent's turn is asked once on main, and any failure
+   that is not a decision ends the turn as unknown, even one that never left
+   this computer (no proof of the device to send it with, no connection). In
+   review (Desktop #246) it follows the rule of a pooled turn's start
+   (Desktop #270): asked again with the same execution id while an ask
+   decides nothing, at most three more times, 2 seconds apart, within 20
+   seconds of the first ask and not once the runtime has stopped at the end
+   of its lease, each time with the device's proof as it is then. A failure
+   before anything was sent (`execution_not_sent`) is asked again and marks
+   nothing. An ask that was sent and got no answer marks the attempt, and
+   the mark stays. Only after such an ask is the server's answer that the
+   start is not new (`newlyStarted: false`) taken as that ask's record, and
+   the turn runs; on a first ask that answer keeps the turn from running, as
+   on main. After a marked ask, a refusal leaves the turn unknown: the
+   device path has no answer that says a start was never made, and the
+   checks that refuse a repeat (an owner's stop, the lease, the room) come
+   before the server reads the execution id. The mark is kept in memory
+   only. A restart turns every attempt it finds prepared or running unknown
+   before it asks anything, and the ledger makes an execution id only for a
+   message just acknowledged, so no later process asks with that id or takes
+   such an answer for it.
+
    A renewal that the server refuses for a reason of the request, not of
    the session, keeps the proof in hand to its end too: the server still
    trusts that proof. The server makes such a refusal only for a request it
@@ -583,4 +605,5 @@ point is in the release notes. Pull requests named "in review" are open.
 | 6. The review of original task records only for a reader who can read them; anyone else reads who can | implemented (Desktop #264), the line that names who can in review (Desktop #267); needs a server whose status sends `viewerCanReview` (server #112) |
 | 6. The notice says why a message held by the allowance is not offered after its end (`allowance_spent`), reads why a message is not offered before the end of a block on usage, and offers what the newest read offers; a message its timeline has not loaded says to scroll to it; a press has one 30-second deadline | in review (Desktop #267); `allowance_spent` needs a server change, in review |
 | 3, 4. A session's proof renewed without the server's date is held to 30 seconds from its request, and renewals ask for 30 seconds under both headers until a dated answer comes; a clock ahead of the server's by the whole window is decided and named (`execution_clock_ahead`) at every step that needs the session's proof | in review (Desktop #246) |
+| 3. An owned Agent's turn start is asked again with the same execution id while an ask decides nothing, and an answer that it is not new is taken only after an ask of the same process got no answer | in review (Desktop #246) |
 | 3, 4. A sign-in reads a proof without the date as a renewal does; an execution lease or a reply's authorization without the date is held to the session's proof, and a lease to what was asked, so no lease is refused for a clock behind; a renewal refused for a reason of the request ends the session once the proof in hand has ended; a run whose lease the wall clock ended early is named (`execution_lease_elapsed`) | in review (Desktop #246) |

@@ -94,6 +94,18 @@ fn without_device(failure: super::Error) -> DeviceError {
     );
     error(status, code)
 }
+/// The failure of an execution step that reached no server: there was no
+/// proof of the device to send it with (`without_device`), no client to send
+/// it, or no connection to the server. Nothing of it was sent, so it is read
+/// as not asked (`Said::NotAsked`): a turn's start that fails so is asked
+/// again and marks nothing (see `owned_runtime::ask_start`).
+fn not_sent(failure: DeviceError) -> DeviceError {
+    if failure.status == 503 && failure.code == "server_unavailable" {
+        error(503, "execution_not_sent")
+    } else {
+        failure
+    }
+}
 fn id(value: &str) -> Result<(), DeviceError> {
     if value.is_empty()
         || value.len() > 128
@@ -1267,7 +1279,10 @@ impl Console {
         expected: Option<&DeviceIdentity>,
     ) -> Result<DeviceResponse, DeviceError> {
         let (path, body) = operation.request()?;
-        let device = self.authorized_device().await.map_err(without_device)?;
+        let device = self
+            .authorized_device()
+            .await
+            .map_err(|failure| not_sent(without_device(failure)))?;
         if expected.is_some_and(|pin| pin != &DeviceIdentity::from(&device)) {
             return Err(error(401, "device_authorization_required"));
         }
@@ -1287,7 +1302,7 @@ impl Console {
         };
         let server =
             Url::parse(device.origin()).map_err(|_| error(503, "invalid_server_binding"))?;
-        let client = super::server_login::http().map_err(|_| error(503, "server_unavailable"))?;
+        let client = super::server_login::http().map_err(|_| error(503, "execution_not_sent"))?;
         let bearer = device
             .bearer()
             .map_err(|_| error(401, "device_authorization_required"))?;
@@ -1304,7 +1319,12 @@ impl Console {
             .body(body)
             .send()
             .await
-            .map_err(|_| error(503, "server_unavailable"))?;
+            // A connection that was never made carried nothing of the step.
+            .map_err(|failure| {
+                let code =
+                    if failure.is_connect() { "execution_not_sent" } else { "server_unavailable" };
+                error(503, code)
+            })?;
         let clock = AnswerClock {
             started,
             server_second_ms: super::server_login::server_date_ms(response.headers()),
@@ -1858,6 +1878,18 @@ mod processing_tests {
         let unanswered = without_device(super::super::Error::Unavailable);
         assert_eq!(unanswered, error(503, "server_unavailable"));
         assert_ne!(unanswered.said(), Said::Decided);
+        // Before an execution step is sent, that failure says that nothing of
+        // it was: it is not asked, and not decided either.
+        let unsent = not_sent(unanswered);
+        assert_eq!(unsent, error(503, "execution_not_sent"));
+        assert_eq!(unsent.said(), Said::NotAsked);
+        let kept = [
+            error(401, "device_authorization_required"),
+            error(409, "execution_clock_ahead"),
+        ];
+        for failure in kept {
+            assert_eq!(not_sent(failure.clone()), failure);
+        }
         assert_eq!(
             without_device(super::super::Error::Unauthorized),
             error(401, "device_authorization_required")

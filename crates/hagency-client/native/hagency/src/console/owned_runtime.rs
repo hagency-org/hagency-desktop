@@ -1204,6 +1204,17 @@ trait Transport {
         &self,
         op: Op,
     ) -> impl std::future::Future<Output = Result<Response, RuntimeError>> + Send;
+    /// `execute` for the start of an owned turn, which also says whether a
+    /// failed ask may have reached the server: only such an ask can be the one
+    /// the server's record of the start is from (see `ask_start`). Unless a
+    /// transport can tell, every failed ask may have.
+    fn execute_start(
+        &self,
+        op: Op,
+    ) -> impl std::future::Future<Output = Result<Response, (RuntimeError, bool)>> + Send {
+        let asked = self.execute(op);
+        async move { asked.await.map_err(|error| (error, true)) }
+    }
     /// The shared project folder of `room`'s space for `owner`, if it has one.
     #[cfg(unix)]
     fn room_folder(
@@ -1253,6 +1264,13 @@ impl Transport for PinnedConsole {
             .execution_api_pinned(op, &self.pin)
             .await
             .map_err(|e| transport_error(e.status, &e.code, acquiring, request))
+    }
+    async fn execute_start(&self, op: Op) -> Result<Response, (RuntimeError, bool)> {
+        self.console.execution_api_pinned(op, &self.pin).await.map_err(|e| {
+            // An ask that reached no server says so (`execution_not_sent`).
+            let sent = e.said() != super::native::Said::NotAsked;
+            (transport_error(e.status, &e.code, false, true), sent)
+        })
     }
     #[cfg(unix)]
     async fn room_folder(
@@ -1359,6 +1377,86 @@ async fn operation<T: Transport>(
     op: Op,
 ) -> Result<Response, RuntimeError> {
     tokio::select! { biased; _=canceled(receiver)=>Err(RuntimeError::Stopped), response=console.execute(op)=>response }
+}
+/// How many more times an owned turn's start is asked after an ask that
+/// decided nothing: it has its first ask and at most three more, as a pooled
+/// turn's start has.
+const START_ASKED_AGAIN: u32 = 3;
+/// The pause before a turn's start is asked again. Tests wait less.
+const START_RETRY_GAP: Duration =
+    if cfg!(test) { Duration::from_millis(20) } else { Duration::from_secs(2) };
+/// How long after its first ask a turn's start is still asked again.
+const START_SETTLE: Duration = Duration::from_secs(20);
+/// Asks the start of an owned turn (`op` makes each ask, all with the same
+/// execution id), and asks it again while an ask decided nothing: at most
+/// `START_ASKED_AGAIN` more times, `START_RETRY_GAP` apart, within
+/// `START_SETTLE` of the first ask, and not once the runtime is stopped, as
+/// its heartbeat stops it at the end of the lease. Each ask takes the
+/// device's proof afresh.
+///
+/// Returns the last ask's result, and whether an ask of this process was sent
+/// and got no answer (`unanswered`, kept once it is set). Only then may the
+/// server's record of the start be this attempt's own, so only then is an
+/// answer that the start is not new taken for this attempt's (see
+/// `server_start`). An ask that reached no server marks nothing. After an
+/// unanswered ask a refusal says nothing of whether the start was made (an
+/// owner's stop, or a fence of the lease or the room, is refused before the
+/// server looks at the execution id), so the turn's outcome stays unknown, as
+/// it does when the asks run out.
+async fn ask_start<T: Transport>(
+    transport: &T,
+    cancel: &mut watch::Receiver<bool>,
+    op: impl Fn() -> Op,
+) -> (Result<Response, RuntimeError>, bool) {
+    let settle = Instant::now() + START_SETTLE;
+    let mut unanswered = false;
+    let mut asked_again = 0;
+    loop {
+        let asked = tokio::select! {
+            biased;
+            // A stop drops an ask that may have gone out.
+            _ = canceled(cancel) => Err((RuntimeError::Stopped, true)),
+            response = transport.execute_start(op()) => response,
+        };
+        let (error, sent) = match asked {
+            Ok(response) => return (Ok(response), unanswered),
+            Err(failure) => failure,
+        };
+        let undecided = matches!(error, RuntimeError::Transport);
+        unanswered |= sent && undecided;
+        if !undecided
+            || asked_again == START_ASKED_AGAIN
+            || Instant::now() + START_RETRY_GAP >= settle
+        {
+            return (Err(error), unanswered);
+        }
+        asked_again += 1;
+        tracing::info!(
+            sent,
+            asked_again,
+            "The start of an owned turn got no answer; asking it again within its process"
+        );
+        tokio::select! {
+            biased;
+            _ = canceled(cancel) => return (Err(RuntimeError::Stopped), unanswered),
+            _ = tokio::time::sleep(START_RETRY_GAP) => {}
+        }
+    }
+}
+/// The server's answer to a turn's start, as the ledger reads it: a start
+/// the server says is new is this attempt's, and so, after an ask of this
+/// process that got no answer (`unanswered`), is one it says is not. Nothing
+/// else asks with this execution id: the ledger mints it for this one
+/// attempt, and a restart turns the attempt unknown before any ask (see
+/// `recover_agent_executions`).
+fn server_start(
+    start: super::device_execution::ExecutionStart,
+    unanswered: bool,
+) -> Result<inbox::ServerStart, RuntimeError> {
+    Ok(inbox::ServerStart {
+        dispatch: convert(start.dispatch)?,
+        newly_started: start.newly_started || unanswered,
+    })
 }
 fn deadline(lease: &Lease) -> Result<Instant, RuntimeError> {
     lease_deadline(lease, Instant::now(), wall_ms())
@@ -2320,22 +2418,17 @@ async fn execution_loop_with_gate<T: Transport>(
                 None => None,
             };
             let prepared = local(ledger.prepare_execution(owner, &record.dispatch.id))?;
-            let start = operation(
-                console,
-                cancel,
-                Op::Start {
-                    lease: lease.clone(),
-                    dispatch_id: prepared.dispatch.id.clone(),
-                    execution_id: prepared.execution_id.clone(),
-                },
-            )
+            // Asked again with the same execution id while an ask decides
+            // nothing (`ask_start`).
+            let (start, unanswered) = ask_start(console, cancel, || Op::Start {
+                lease: lease.clone(),
+                dispatch_id: prepared.dispatch.id.clone(),
+                execution_id: prepared.execution_id.clone(),
+            })
             .await;
             let result = match start {
                 Ok(Response::Started(start)) => {
-                    let response = inbox::ServerStart {
-                        dispatch: convert(start.dispatch)?,
-                        newly_started: start.newly_started,
-                    };
+                    let response = server_start(start, unanswered)?;
                     let Some(permit) = local(ledger.confirm_execution_start(owner, &response))?
                     else {
                         continue;
@@ -4452,6 +4545,9 @@ mod tests {
                 "poll",
                 "ack",
                 "new-start",
+                "new-start",
+                "new-start",
+                "new-start",
                 "finish",
                 "old-reply",
                 "finish",
@@ -4714,9 +4810,10 @@ mod tests {
             .await,
             Err(RuntimeError::Stopped)
         ));
+        // The lost start is asked again, three more times.
         assert_eq!(
             *fake.calls.lock().unwrap(),
-            vec!["poll", "ack", "start", "unknown"]
+            vec!["poll", "ack", "start", "start", "start", "start", "unknown"]
         );
         assert_eq!(
             ledger.inbox_record(OWNER, "other-acked").unwrap().state,
@@ -4775,8 +4872,10 @@ mod tests {
     }
     #[tokio::test]
     async fn lost_start_response_seals_unknown_without_spawning_provider() {
+        // Asked with the same execution id, the first time and three more;
+        // every ask lost leaves the turn unknown.
         let (calls, state) = fixture(Mode::LostStart).await;
-        assert_eq!(calls, vec!["poll", "ack", "start", "unknown"]);
+        assert_eq!(calls, vec!["poll", "ack", "start", "start", "start", "start", "unknown"]);
         assert_eq!(state, State::Unknown);
     }
     #[tokio::test]
@@ -4784,6 +4883,197 @@ mod tests {
         let (calls, state) = fixture(Mode::ExistingStart).await;
         assert_eq!(calls, vec!["poll", "ack", "start", "unknown"]);
         assert_eq!(state, State::Unknown);
+    }
+    /// Answers each ask of a turn's start from a script: an answer, or a
+    /// failure and whether that ask reached the server.
+    struct StartScript {
+        asks: StdMutex<std::collections::VecDeque<Result<Response, (RuntimeError, bool)>>>,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+    impl Transport for StartScript {
+        async fn execute(&self, _op: Op) -> Result<Response, RuntimeError> {
+            panic!("only the start is asked")
+        }
+        async fn execute_start(&self, op: Op) -> Result<Response, (RuntimeError, bool)> {
+            let Op::Start { execution_id, .. } = op else {
+                panic!("only the start is asked")
+            };
+            assert_eq!(execution_id, "exec-a", "every ask has the same execution id");
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.asks.lock().unwrap().pop_front().expect("no more asks than the script has")
+        }
+    }
+    fn started(execution_id: &str, newly_started: bool) -> ExecutionStart {
+        let mut dispatch = event();
+        dispatch.execution_id = Some(execution_id.into());
+        dispatch.state = "running".into();
+        ExecutionStart { dispatch: wire(&dispatch), newly_started }
+    }
+    /// What `ask_start` makes of `script`, and how many asks it sent.
+    async fn ask_script(
+        script: Vec<Result<Response, (RuntimeError, bool)>>,
+    ) -> (Result<Response, RuntimeError>, bool, usize) {
+        let transport = StartScript {
+            asks: StdMutex::new(script.into()),
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let (_stop, mut cancel) = watch::channel(false);
+        let lease = lease();
+        let (result, unanswered) = ask_start(&transport, &mut cancel, || Op::Start {
+            lease: lease.clone(),
+            dispatch_id: "dispatch-a".into(),
+            execution_id: "exec-a".into(),
+        })
+        .await;
+        let asks = transport.asked.load(std::sync::atomic::Ordering::SeqCst);
+        (result, unanswered, asks)
+    }
+    #[tokio::test]
+    async fn a_turn_start_is_asked_again_while_an_ask_decides_nothing() {
+        let lost = || -> Result<Response, (RuntimeError, bool)> {
+            Err((RuntimeError::Transport, true))
+        };
+        let unsent = || -> Result<Response, (RuntimeError, bool)> {
+            Err((RuntimeError::Transport, false))
+        };
+        let answer = |newly_started: bool| -> Result<Response, (RuntimeError, bool)> {
+            Ok(Response::Started(started("exec-a", newly_started)))
+        };
+        // Answered at once: one ask, and nothing marked.
+        let (result, unanswered, asks) = ask_script(vec![answer(true)]).await;
+        assert!(matches!(result, Ok(Response::Started(_))));
+        assert!(!unanswered);
+        assert_eq!(asks, 1);
+        // Lost, then answered that the start is not new: the lost ask marks
+        // the start, so the answer may be that ask's record.
+        let (result, unanswered, asks) = ask_script(vec![lost(), answer(false)]).await;
+        assert!(matches!(result, Ok(Response::Started(ref start)) if !start.newly_started));
+        assert!(unanswered);
+        assert_eq!(asks, 2);
+        // Not sent, then answered: asked again, and nothing is marked.
+        let (result, unanswered, asks) = ask_script(vec![unsent(), answer(false)]).await;
+        assert!(matches!(result, Ok(Response::Started(_))));
+        assert!(!unanswered);
+        assert_eq!(asks, 2);
+        // The mark stays once it is set.
+        let (_, unanswered, asks) = ask_script(vec![lost(), unsent(), answer(false)]).await;
+        assert!(unanswered);
+        assert_eq!(asks, 3);
+        // Every ask lost: the first and three more, then the failure.
+        let (result, unanswered, asks) = ask_script(vec![lost(), lost(), lost(), lost()]).await;
+        assert!(matches!(result, Err(RuntimeError::Transport)));
+        assert!(unanswered);
+        assert_eq!(asks, 4);
+        // Never sent at all: asked as often, and nothing is marked.
+        let (result, unanswered, asks) =
+            ask_script(vec![unsent(), unsent(), unsent(), unsent()]).await;
+        assert!(matches!(result, Err(RuntimeError::Transport)));
+        assert!(!unanswered);
+        assert_eq!(asks, 4);
+        // A refusal ends the asks; after a lost ask the mark stays.
+        let refused = || -> Result<Response, (RuntimeError, bool)> {
+            Err((RuntimeError::Request, true))
+        };
+        let (result, unanswered, asks) = ask_script(vec![lost(), refused()]).await;
+        assert!(matches!(result, Err(RuntimeError::Request)));
+        assert!(unanswered);
+        assert_eq!(asks, 2);
+        let (result, unanswered, asks) = ask_script(vec![refused()]).await;
+        assert!(matches!(result, Err(RuntimeError::Request)));
+        assert!(!unanswered);
+        assert_eq!(asks, 1);
+    }
+    #[test]
+    fn a_start_that_is_not_new_runs_only_after_an_ask_of_this_process_got_no_answer() {
+        for (unanswered, runs) in [(true, true), (false, false)] {
+            let tmp = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+            let mut ledger = setup(&tmp.path().join("ledger"), tmp.path());
+            let dispatch = event();
+            ledger
+                .receive_dispatch(OWNER, &dispatch, inbox::Limits::default(), now())
+                .unwrap();
+            ledger.acknowledge_dispatch(OWNER, &dispatch.id).unwrap();
+            let prepared = ledger.prepare_execution(OWNER, &dispatch.id).unwrap();
+            let answer = started(&prepared.execution_id, false);
+            let response = server_start(answer, unanswered).unwrap();
+            let permit = ledger.confirm_execution_start(OWNER, &response).unwrap();
+            let record = ledger.inbox_record(OWNER, &dispatch.id).unwrap();
+            if runs {
+                // Lost, then not new: the turn runs, once.
+                assert!(permit.is_some());
+                assert_eq!(record.state, State::Running);
+                assert!(ledger.confirm_execution_start(OWNER, &response).unwrap().is_none());
+            } else {
+                // Not new on a first ask: never run, as before.
+                assert!(permit.is_none());
+                assert_eq!(record.state, State::Unknown);
+            }
+        }
+    }
+    #[test]
+    fn a_restart_cannot_take_a_start_that_is_not_new() {
+        let tmp = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let mut ledger = setup(&tmp.path().join("ledger"), tmp.path());
+        let dispatch = event();
+        ledger
+            .receive_dispatch(OWNER, &dispatch, inbox::Limits::default(), now())
+            .unwrap();
+        ledger.acknowledge_dispatch(OWNER, &dispatch.id).unwrap();
+        let prepared = ledger.prepare_execution(OWNER, &dispatch.id).unwrap();
+        // The process stopped while it asked the start. The next one turns
+        // the attempt unknown before it asks anything...
+        ledger.recover_agent_executions(OWNER, "agent-a").unwrap();
+        let record = ledger.inbox_record(OWNER, &dispatch.id).unwrap();
+        assert_eq!(record.state, State::Unknown);
+        // ...so it never asks with that execution id again...
+        assert!(ledger.prepare_execution(OWNER, &dispatch.id).is_err());
+        // ...and takes no answer for it, whatever its mark would say.
+        for unanswered in [true, false] {
+            let answer = started(&prepared.execution_id, false);
+            let response = server_start(answer, unanswered).unwrap();
+            assert!(ledger.confirm_execution_start(OWNER, &response).unwrap().is_none());
+        }
+        assert_eq!(ledger.inbox_record(OWNER, &dispatch.id).unwrap().state, State::Unknown);
+    }
+    #[tokio::test]
+    async fn a_refusal_after_a_start_that_got_no_answer_leaves_the_turn_unknown() {
+        let tmp = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let mut ledger = setup(&tmp.path().join("ledger"), tmp.path());
+        let steps = vec![
+            ("poll", Ok(Response::Events(vec![wire(&event())]))),
+            ("ack", Ok(Response::Acknowledged)),
+            // Lost, then refused when asked again: the refusal says nothing
+            // of whether the lost ask made the start.
+            ("start", Err(RuntimeError::Transport)),
+            ("start", Err(RuntimeError::Request)),
+            ("finish", Ok(Response::Finished)),
+            ("poll", Ok(Response::Events(vec![]))),
+        ];
+        let (stop, mut cancel) = watch::channel(false);
+        let fake = RequestFailureFake {
+            stop,
+            steps: StdMutex::new(steps.into()),
+        };
+        let (status, _) = watch::channel(RuntimeStatus::new("agent-a", "test", None));
+        assert!(matches!(
+            tokio::time::timeout(
+                Duration::from_secs(6),
+                execution_loop(
+                    &fake,
+                    OWNER,
+                    &mut ledger,
+                    &config(tmp.path()),
+                    &lease(),
+                    &mut cancel,
+                    &status,
+                )
+            )
+            .await
+            .unwrap(),
+            Err(RuntimeError::Stopped)
+        ));
+        assert!(fake.steps.lock().unwrap().is_empty());
+        assert_eq!(ledger.inbox_record(OWNER, "dispatch-a").unwrap().state, State::Unknown);
     }
     #[tokio::test]
     async fn original_reply_retries_after_restart_and_lost_transport_response() {
@@ -6068,6 +6358,10 @@ for raw in sys.stdin:
                 steps.extend([
                     ("poll", Ok(Response::Events(vec![wire(&event())]))),
                     ("ack", Ok(Response::Acknowledged)),
+                    // A lost start is asked again, three more times.
+                    ("start", Err(RuntimeError::Transport)),
+                    ("start", Err(RuntimeError::Transport)),
+                    ("start", Err(RuntimeError::Transport)),
                     ("start", Err(RuntimeError::Transport)),
                     ("finish", Ok(Response::Finished)),
                 ]);
@@ -6075,6 +6369,9 @@ for raw in sys.stdin:
             steps.extend([
                 ("poll", Ok(Response::Events(vec![wire(&next)]))),
                 ("ack", Ok(Response::Acknowledged)),
+                ("start", Err(RuntimeError::Transport)),
+                ("start", Err(RuntimeError::Transport)),
+                ("start", Err(RuntimeError::Transport)),
                 ("start", Err(RuntimeError::Transport)),
                 ("finish", Ok(Response::Finished)),
                 ("poll", Ok(Response::Events(vec![]))),
@@ -6151,6 +6448,9 @@ for raw in sys.stdin:
                         ("finish", Ok(Response::Finished)),
                         ("poll", Ok(Response::Events(vec![wire(&next)]))),
                         ("ack", Ok(Response::Acknowledged)),
+                        ("start", Err(RuntimeError::Transport)),
+                        ("start", Err(RuntimeError::Transport)),
+                        ("start", Err(RuntimeError::Transport)),
                         ("start", Err(RuntimeError::Transport)),
                         ("finish", Ok(Response::Finished)),
                         ("poll", Ok(Response::Events(vec![]))),
@@ -6594,6 +6894,7 @@ for raw in sys.stdin:
             (502, "execution_scope_mismatch"),
             (502, "execution_response_too_large"),
             (503, "server_unavailable"),
+            (503, "execution_not_sent"),
             (503, "domain_writer_busy"),
             (500, "internal"),
         ] {
