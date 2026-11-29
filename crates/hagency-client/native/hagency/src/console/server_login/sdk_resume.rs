@@ -372,6 +372,7 @@ impl ServerLogin {
             oauth_expires: now,
             authorized_until: now,
             authorized_until_ms: 0,
+            last_read: None,
             clock_allowance: std::time::Duration::ZERO,
             full_window: std::time::Duration::ZERO,
             sdk_refreshed: None,
