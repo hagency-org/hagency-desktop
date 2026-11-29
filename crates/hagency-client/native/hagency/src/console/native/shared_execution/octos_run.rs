@@ -152,7 +152,7 @@ async fn work(
             let first = live.proof().await?;
             let (b, proof, state, reply) = live
                 .io
-                .asked_again_renewed(first.2.until, first, |held| held.2.lease.authority.epoch, || live.proof(), |(b, proof, state)| async move {
+                .asked_again_renewed(first.2.until, first, |held| held.2.lease.authority.epoch, || live.renewing(), || live.proof(), |(b, proof, state)| async move {
                     let reply: Timed<io::WorkReply> = b
                         .upload(
                             live.authority.work_poll(state.lease.authority.clone()),
@@ -172,7 +172,7 @@ async fn work(
                 let work = &w;
                 let (b, proof, state, binding) = live
                     .io
-                    .asked_again_renewed(state.until, (b, proof, state), |held| held.2.lease.authority.epoch, || live.proof(), |(b, proof, state)| async move {
+                    .asked_again_renewed(state.until, (b, proof, state), |held| held.2.lease.authority.epoch, || live.renewing(), || live.proof(), |(b, proof, state)| async move {
                         #[cfg(feature = "shared-budget-execution")]
                         if live.authority.is_budget() {
                             let binding = super::demands::budget_binding(&b, work, state.until).await?;
@@ -211,6 +211,7 @@ async fn work(
                     state.until,
                     (b, state),
                     |held| held.1.lease.authority.epoch,
+                    || live.renewing(),
                     || async { live.proof().await.map(|(b, _, state)| (b, state)) },
                     |(b, state)| {
                         let (work_id, work_digest) = (work_id.clone(), work_digest.clone());
@@ -245,7 +246,7 @@ async fn work(
             let first = live.proof().await?;
             let (proof, context) = live
                 .io
-                .asked_again_renewed(first.2.until, first, |held| held.2.lease.authority.epoch, || live.proof(), |(b, proof, state)| async move {
+                .asked_again_renewed(first.2.until, first, |held| held.2.lease.authority.epoch, || live.renewing(), || live.proof(), |(b, proof, state)| async move {
                     #[cfg(feature = "shared-budget-execution")]
                     if live.authority.is_budget() {
                         let context =
