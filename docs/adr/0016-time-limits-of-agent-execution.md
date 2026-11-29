@@ -120,7 +120,9 @@ come to this:
    a late answer would come with the renewal long due and seconds of the
    lease left, and a start the server had just recorded would fail if that
    renewal did not finish in time. So the asks hold the renewal up by one
-   ask at most, as the single ask did.
+   ask at most, as the single ask did: an ask begun just before that moment
+   finishes first, within its 15-second request timeout, as any request
+   under way does.
 
    The server answers a start it recorded before with `newlyStarted:
    false`. The daemon takes that answer only after an ask of the same
