@@ -443,6 +443,7 @@ mod tests {
             oauth_expires: Instant::now(),
             authorized_until: Instant::now(),
             authorized_until_ms: u64::MAX,
+            last_read: None,
             clock_allowance: std::time::Duration::ZERO,
             full_window: std::time::Duration::ZERO,
             sdk_refreshed: None,
