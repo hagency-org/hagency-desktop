@@ -23,7 +23,8 @@ fn authorized(
     if c.version != 1
         || c.registration_generation != authority.registration_generation
         || c.delegation_revision != authority.delegation_revision
-        || c.issued_at_ms > now
+        // The issue time is the issuer's clock, never read against this one:
+        // a clock behind refuses none (ADR 0016, rule 4).
         || c.expires_at_ms <= now
         || c.expires_at_ms > contract::MAX_EXACT_JSON_INTEGER
     {

@@ -241,7 +241,9 @@ async fn native_shared_budget_v3_uncertain_work_start_never_calls_provider(){
     assert!(matches!(t.poll_budget_successor_fixture(&f.registry,launch(&f,"text-usage")).await.unwrap(),SharedExecutionProgress::Running{..}));
     wait_stopped(&f).await;
     let methods=std::fs::read_to_string(f._root.path().join("shared-probe/methods")).unwrap();assert!(!methods.lines().any(|s|s=="turn/start"));
-    assert_eq!(rows(&f,"owner_managed_calls"),1);assert_eq!(f.state.lock().unwrap().shared.starts,1);
+    assert_eq!(rows(&f,"owner_managed_calls"),1);
+    // Asked again within its process, at most three more times (`io::START_ASKED_AGAIN`).
+    let starts=f.state.lock().unwrap().shared.starts;assert!((2..=4).contains(&starts),"{starts}");
     assert_eq!(f.state.lock().unwrap().shared.budget_attempts.refusals,1);
     let db=rusqlite::Connection::open(f._root.path().join("registry/domain.sqlite3")).unwrap();
     let (reserved,issued,consumed):(u64,Option<u64>,u64)=db.query_row("SELECT c.reserved_tokens,p.issue_revision,c.known_consumed_tokens FROM owner_managed_calls c JOIN owner_managed_call_pins p ON p.call_id=c.id",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();

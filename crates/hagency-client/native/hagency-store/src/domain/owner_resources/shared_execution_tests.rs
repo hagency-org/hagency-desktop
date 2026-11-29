@@ -380,22 +380,45 @@ async fn run_actual_capture_bound(mode: &str, mismatch: bool, shorter_wall: bool
     if shorter_wall {
         let mut expired = lease.clone();
         expired.expires_at_ms = graphs::now_ms().unwrap().saturating_sub(1);
-        assert!(
+        // The wall clock says that the lease has ended, while the clock
+        // counted from its request gives it nine seconds more. That is
+        // decided, in words of its own: taken for a replaced scope, it was
+        // waited out while the other clock still counted.
+        assert!(matches!(
             sink.authorize_activity(
                 enrollment_from(&f.profile, &f.resource, &f.grant.resource_revision, 1),
                 &expired,
                 expires,
-            )
-            .is_err()
-        );
-        assert!(
+            ),
+            Err(Error::ActivityLeaseEnded)
+        ));
+        // The end that the other clock counts is the scope's as much as the
+        // lease's, and keeps its code.
+        assert!(matches!(
             sink.authorize_activity(
                 enrollment_from(&f.profile, &f.resource, &f.grant.resource_revision, 1),
                 &lease,
                 Instant::now(),
+            ),
+            Err(Error::LocalAuthority)
+        ));
+        // A proof, and then a sleep of the computer: its wall clock passes
+        // the lease's end while the other clock stands still. What the proof
+        // admits is refused from then on, in the same words.
+        let proof = sink
+            .authorize_activity(
+                enrollment_from(&f.profile, &f.resource, &f.grant.resource_revision, 1),
+                &lease,
+                expires,
             )
-            .is_err()
-        );
+            .unwrap();
+        let slept = Arc::new(std::sync::atomic::AtomicU64::new(lease.expires_at_ms));
+        graphs::install_test_clock(&slept);
+        assert!(matches!(
+            f.registry.prepare_shared_renewal(proof, "sar_after_a_sleep".into()).await,
+            Err(Error::ActivityLeaseEnded)
+        ));
+        drop(slept);
         // A computer whose clock is slow reads a fresh lease as longer than
         // any lease is. The end counted from the send instant holds it; the
         // wall clock is not asked to refuse it.
@@ -607,4 +630,66 @@ fn shared_execution_long_reply_migration_preserves_referenced_history_and_constr
     assert!(db.execute("INSERT INTO owner_shared_work_observations VALUES('oversized','work',?1,printf('%064d',0),3)",[serde_json::json!({"body":"x".repeat(50000)}).to_string()]).is_err());
     assert!(db.execute("UPDATE owner_shared_work_observations SET payload=payload",[]).is_err());
     assert!(db.execute("DELETE FROM owner_shared_work_observations WHERE id='large'",[]).is_err());
+}
+#[tokio::test]
+async fn shared_execution_takes_a_start_issued_ahead_of_this_clock_for_its_delivery() {
+    let f = fixture().await;
+    // Issued by the server now; this computer's clock is 20 seconds behind.
+    let c = command(&f).await;
+    let _behind = f.registry.skew_clock(-20_000).await;
+    let lease = Instant::now() + Duration::from_secs(20);
+    let p = VerifiedSharedRuntimeDelivery::new(
+        enrollment_from(&f.profile, &f.resource, &f.grant.resource_revision, 1),
+        c.clone(),
+        digest(&c),
+        true,
+        lease,
+    )
+    .unwrap();
+    assert_eq!(p.deadline(), lease);
+    let p = f
+        .registry
+        .prepare_shared_runtime_delivery(p)
+        .await
+        .unwrap()
+        .expect("a fresh start");
+    let SharedRuntimeClaim::Issued(custody) = f.registry.claim_shared_runtime(p).await.unwrap()
+    else {
+        panic!("a fresh start is issued");
+    };
+    assert_eq!(custody.deadline(), lease);
+    custody.check().unwrap();
+    drop(custody);
+    f.registry.shutdown().await.unwrap();
+}
+#[tokio::test]
+async fn shared_execution_wall_clock_only_shortens_a_start() {
+    let f = fixture().await;
+    let c = command(&f).await;
+    let deliver = |lease: Instant| {
+        VerifiedSharedRuntimeDelivery::new(
+            enrollment_from(&f.profile, &f.resource, &f.grant.resource_revision, 1),
+            c.clone(),
+            digest(&c),
+            true,
+            lease,
+        )
+    };
+    // Far behind: the command's end on this clock is 90 seconds away, and
+    // the delivery's 25 seconds still end it.
+    let behind = f.registry.skew_clock(-60_000).await;
+    let lease = Instant::now() + Duration::from_secs(25);
+    assert_eq!(deliver(lease).unwrap().deadline(), lease);
+    drop(behind);
+    // Ahead: the command's end on this clock is 10 seconds away and ends it
+    // before the delivery does.
+    let _ahead = f.registry.skew_clock(20_000).await;
+    let lease = Instant::now() + Duration::from_secs(25);
+    let early = deliver(lease).unwrap().deadline();
+    assert!(early < lease);
+    assert!(early <= Instant::now() + Duration::from_secs(10));
+    // Ahead past the command's end: refused.
+    let _past = f.registry.skew_clock(30_000).await;
+    assert!(deliver(Instant::now() + Duration::from_secs(25)).is_err());
+    f.registry.shutdown().await.unwrap();
 }
