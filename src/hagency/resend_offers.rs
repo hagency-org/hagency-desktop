@@ -507,8 +507,10 @@ mod tests {
         crate::sliding_sync::test_read_copies(room, None);
         // The server lists an ended message for both Agents of the room.
         use crate::hagency::addressing::server_rows::{self, ENDED};
-        let read = |event: &str| json!({"executions": ["@first:x", "@second:x"].iter()
-            .map(|agent| server_rows::of(server_rows::parsed(ENDED), room, event, Some(*agent))).collect::<Vec<_>>()});
+        let read = |event: &str| {
+            let rows = ["@first:x", "@second:x"].map(|agent| server_rows::of(server_rows::parsed(ENDED), room, event, Some(agent)));
+            json!({"executions": rows})
+        };
         assert!(merge_read(READER, room, "", &read("$for_second")));
         assert!(awaits_addressing(room, "$for_second"));
         // No timeline here has read the message: nothing is offered.

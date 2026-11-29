@@ -213,10 +213,11 @@ pub fn members(room: &str) -> Option<Members> {
     let due = read.rooms.get(room).is_none_or(|kept| !kept.asking && kept.at.elapsed() >= MEMBERS_KEPT);
     let members = read.rooms.get(room).and_then(|kept| kept.members.clone());
     if due {
-        if !read.rooms.contains_key(room) && read.rooms.len() >= ROOMS_KEPT
-            && let Some(oldest) = read.rooms.iter().min_by_key(|(_, kept)| kept.at).map(|(room, _)| room.clone())
-        {
-            read.rooms.remove(&oldest);
+        if !read.rooms.contains_key(room) && read.rooms.len() >= ROOMS_KEPT {
+            let oldest = read.rooms.iter().min_by_key(|(_, kept)| kept.at).map(|(room, _)| room.clone());
+            if let Some(oldest) = oldest {
+                read.rooms.remove(&oldest);
+            }
         }
         read.rooms.entry(room.to_owned())
             .or_insert_with(|| RoomMembers { epoch, at: Instant::now(), members: None, asking: false })

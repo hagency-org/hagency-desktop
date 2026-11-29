@@ -3831,8 +3831,9 @@ impl SentAgainRecord {
         let mut offered = false;
         self.entries.retain_mut(|entry| {
             if *entry.room != *room_id { return true; }
-            let Some(at) = entry.queued.iter().position(|queued| **queued == *transaction) else { return true };
-            entry.queued.remove(at);
+            let waited = entry.queued.len();
+            entry.queued.retain(|queued| **queued != *transaction);
+            if entry.queued.len() == waited { return true; }
             entry.copy_read |= sent;
             let kept = entry.pressed || entry.copy_read || !entry.queued.is_empty();
             offered |= !kept;
