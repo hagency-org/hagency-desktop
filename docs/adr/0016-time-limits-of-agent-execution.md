@@ -341,6 +341,12 @@ For the room:
    and anyone else that the Agent is paused; from a server that does not
    say why a message is not offered, its sender reads that too. Once the
    Agent runs again, its sender reads that the Agent did not process it.
+   An encrypted message reads as a plain one: since server PR (pending),
+   the row it would be if it were for the Agent (`ifMentioned`) has the
+   same state, reason, end and why it is not offered as a plain message's
+   row (`paused` at receipt or until a manual start, `cancelled` by an
+   explicit stop or before the run began, and `agent_stopped` while the
+   Agent does not run).
 6. **Its sender can send it again.** "Send again" sends the same message as a
    new one, in the same thread, that mentions only the Agents it is offered
    for when it is pressed: those that did not process it and that this
@@ -459,8 +465,9 @@ For the room:
    device yet, from the device's send queue, which keeps it across a
    restart. A device that has not read the new message (it did not load
    it, cannot decrypt it yet, or read the room only after the new message
-   was removed) offers the first one again; the new message stands in the
-   room for its sender to see. A new message that waits in the send queue
+   was removed) offers the first one again until the server lists it as
+   sent again (below); the new message stands in the room for its sender
+   to see. A new message that waits in the send queue
    keeps the first one from being offered for its Agents while it waits:
    one that failed for good waits there as any message of its sender's
    that failed, to be retried or cancelled. Once its sending is cancelled
@@ -494,11 +501,29 @@ For the room:
    timeline only while that timeline is, also where its thread is open, and
    a reply in a thread only while its thread is.
 
-   The server does not read that name: its status keeps offering the first
-   message, and only the sender's devices stop. In an encrypted room it
-   could not, because the name is inside the encrypted content, so there the
-   server cannot link a message sent again to its first one, and an
-   operator cannot tell it from a new request.
+   The server does not read that name; in an encrypted room it could not,
+   because the name is inside the encrypted content. So once the new
+   message's send has returned its event ID, the device that sent it tells
+   the server which message it was sent again for, and to which Agents
+   (`approvals/sent-again`, since server PR (pending)). The server keeps one
+   record for a message and an Agent, with the first new message's ID, and
+   then lists the message on its sender's rows as sent again
+   (`sentAgain`): not offered, and without saying why. The card and the
+   notice then say that the message was sent again to that Agent and offer
+   nothing for it, on every device of the sender, also one that never
+   loaded the new message; its owner and anyone else read no change. A
+   device that gets no answer asks again, after a pause that doubles from
+   5 seconds to at most 5 minutes, while the app runs; one whose account
+   session ends tells the server at the next read of the new message, and
+   one refused for its sign-in or its access tells it after a restart.
+   After a restart, the device tells the server again of each new message
+   of its sender that a timeline reads, which changes nothing the server
+   keeps. A server without the record (`404`), and an owner's service from
+   before it, keep only the name, as before, and nothing more is sent to
+   them in that account session; a refusal (`400`) is a fault of the
+   app's, and is logged. A new message that names no Agents is not told
+   of. Until the server has the record, and on a server without it, an
+   operator cannot tell a message sent again from a new request.
 
    The server cannot tell for which of the room's Agents an encrypted
    message is: it keeps a record of the message for each Agent that could
@@ -599,7 +624,8 @@ the sender has until it is decided.
   reservation, or the same start sent again and made, would end the wait;
   there is no other way out.
 - A reader who did not send a message that arrived while its Agent was
-  stopped keeps reading that the Agent is paused after it runs again.
+  stopped keeps reading that the Agent is paused after it runs again, in
+  an encrypted room as in a plain one (rule 5).
 - A message is offered while a read of the room's status lists it. Each
   read has a scope, the room or one of its threads, and lists the 16
   newest messages its reader is shown there, each with a row for every one
@@ -615,9 +641,20 @@ the sender has until it is decided.
   it there, which for the owner of a busy Agent can be soon. A read that
   does not list a message says nothing of it, so an offer that a read of
   another scope made (a thread's read lists the message its thread starts
-  from) stays until a read lists the message again.
-  <!-- TODO: the server's cap on the rows whose addressing it does not know
-  is changing; state the final rule here. -->
+  from) stays until a read lists the message again. The owner's computer
+  reads such a message, and so settles whom it is for, for as long as the
+  server keeps it, 7 days at most (server PR (pending)): once the computer
+  is back, only messages for an Agent stay listed. While it is away, those
+  for no Agent still take places, and can push a message for an Agent out
+  of the room's read. The Desktop then reads that message's own scope
+  (`executionThread`: its event ID), which lists it, and its card shows its
+  rows. It does so while the room's read is full (16 messages) and lists
+  messages that say nothing here: for as many of them, the newest messages
+  that a timeline of the Desktop has loaded, that are for an Agent the
+  room's reads name, and that no read of the room or of one of its threads
+  lists. Each is read at most once in 30 seconds, and not from a server
+  that cannot narrow a read to a scope. The notice speaks of the messages
+  its own read lists.
 - What a device knows of messages sent again is kept for 1024 entries,
   one for each message and Agent it was sent again to. Past that, the
   oldest entries of rooms of which no timeline is read on the device are
@@ -630,7 +667,8 @@ the sender has until it is decided.
   message can be offered. What does not come back is a new message that
   the timeline does not load, as on a device that never loaded it, and a
   message that could no longer be sent: it is offered again, and says so
-  again when pressed.
+  again when pressed. The first is offered no more once the server lists
+  its message as sent again (rule 6).
 - A computer whose clock is ahead holds what its clock leaves of each lease
   (Desktop #243 and #251), and renews it by rule 2 before that runs out. Only
   a clock ahead by the whole lease loses it, and every process then ends at

@@ -385,6 +385,10 @@ mod mutation_tests {
         assert!(!Operation::project_setup.mutation_for(&serde_json::json!({"operation":"progress","project":"project"})).unwrap());
         assert!(Operation::project_setup.mutation_for(&serde_json::json!({"operation":"resume","project":"project"})).unwrap());
         assert!(Operation::central.mutation_for(&serde_json::json!([{"operation":"shared_approval_decide","id":"approval","digest":"digest","decision":"deny"}])).unwrap());
+        // The server keeps one link for a message sent again and an Agent: a
+        // retry needs no receipt.
+        assert!(!Operation::central.mutation_for(&serde_json::json!([{"operation":"shared_sent_again","room_id":"!room:x",
+            "event_id":"$first","copy_event_id":"$copy","agents":["@agent:x"]}])).unwrap());
         assert!(Operation::central.mutation_for(&serde_json::json!([{"operation":"future_unknown_operation"}])).is_err());
     }
 }

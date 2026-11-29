@@ -6489,7 +6489,9 @@ fn populate_shared_permission_card(
 /// Offers "Send again" on a message that ended without a turn for some of
 /// the Agents it was sent to, for as long as the room's status says it can
 /// be sent again: the offer of the notice at the end of the timeline, on
-/// every message the status lists and not only on the newest.
+/// every message the status lists and not only on the newest. A message
+/// that the status says its reader sent again (`sentAgain`, from any of the
+/// reader's devices) says so, and is offered for none of those Agents.
 #[cfg(feature = "agent_chat")]
 fn populate_resend_card(
     cx: &mut Cx,
@@ -6501,20 +6503,32 @@ fn populate_resend_card(
     use crate::hagency::resend_offers;
     let Some(event_id) = event_tl_item.event_id() else { return };
     let room = timeline_kind.room_id();
-    let Some(offer) = resend_offers::for_event(room.as_str(), event_id.as_str()) else { return };
-    let summary = offer.agents.iter().map(|agent| {
+    let offer = resend_offers::for_event(room.as_str(), event_id.as_str());
+    let sent = resend_offers::sent_again_to(room.as_str(), event_id.as_str());
+    if offer.is_none() && sent.is_empty() { return }
+    let lines = offer.iter().flat_map(|offer| offer.agents.iter().map(|agent| (agent, resend_offers::UNPROCESSED_BY)))
+        .chain(sent.iter().map(|agent| (agent, resend_offers::SENT_AGAIN_BY)));
+    let mut summary = Vec::new();
+    for (agent, line) in lines {
         let name = OwnedUserId::try_from(agent.as_str()).ok()
             .and_then(|id| crate::profile::user_profile_cache::get_user_display_name_for_room(cx, id, Some(room), true).into_option())
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| agent.clone());
-        crate::i18n::format(resend_offers::UNPROCESSED_BY, &[("agent", name)])
-    }).collect::<Vec<_>>().join("\n");
+        summary.push(crate::i18n::format(line, &[("agent", name)]));
+    }
+    let (decision, actions) = match offer {
+        Some(_) => (
+            ApprovalDecisionState::Offered("Can be sent again".into()),
+            vec![ApprovalAction { id: "send_again".into(), label: "Send again".into(), style: ActionStyle::Primary }],
+        ),
+        None => (ApprovalDecisionState::Confirmed("Sent again".into()), Vec::new()),
+    };
     let card = item.agent_approval_card(cx, ids!(content.agent_approval_card));
     card.set_state(cx, Some(&crate::agent_chat::approval_card::ApprovalCardState {
         title: crate::i18n::tr("Not processed").to_owned(),
-        summary,
-        decision: ApprovalDecisionState::Offered("Can be sent again".into()),
-        actions: vec![ApprovalAction { id: "send_again".into(), label: "Send again".into(), style: ActionStyle::Primary }],
+        summary: summary.join("\n"),
+        decision,
+        actions,
     }));
 }
 
