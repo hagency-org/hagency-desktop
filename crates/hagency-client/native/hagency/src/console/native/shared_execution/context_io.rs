@@ -155,20 +155,15 @@ pub(super) struct StartLease {
     pub again_by: Instant,
 }
 impl StartLease {
-    /// For a driver that renews its lease beside the asks (Claude, Octos):
-    /// the start may be asked again until the lease's counted end.
-    pub fn beside_renewal(authority: SharedActivityRef, until: Instant) -> Self {
-        Self {
-            authority,
-            until,
-            again_by: until,
-        }
-    }
-    /// For a driver that renews its lease only between its steps (Codex),
-    /// whose renewal is due at `renew_at`: the start is not asked again past
-    /// the latest moment of that renewal (`io::renewal_due_by`). Asked again
-    /// to the counted end, a late answer would come with the renewal long due
-    /// and seconds of the lease left, and a start the server had just recorded
+    /// The lease whose renewal is due at `renew_at`: the start is not asked
+    /// again past the latest moment of that renewal (`io::renewal_due_by`).
+    /// No driver renews its lease while the start is asked and its call
+    /// issued: the Codex drivers renew only between their steps, and the
+    /// Claude and Octos drivers hold the renewal across the start
+    /// (`claude_run::authority::Active::unrenewed`), since a renewal moves
+    /// the epoch the start is taken and issued under. Asked again to the
+    /// counted end, a late answer would come with the renewal long due and
+    /// seconds of the lease left, and a start the server had just recorded
     /// would fail if that renewal did not finish in time. So the asks hold the
     /// renewal up by one ask at most, as the single ask before them did.
     pub fn between_renewals(

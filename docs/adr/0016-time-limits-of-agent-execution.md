@@ -112,17 +112,28 @@ come to this:
    asked for. When an ask gets no answer, the same attempt asks again, at
    most three more times and two seconds apart, each time under a fresh
    proof of the lease in force then, and never once the lease has ended on
-   either clock or 20 seconds after the first ask. The Claude and Octos
-   drivers renew the lease beside the asks. The Codex driver renews it only
-   between its steps, so it does not ask again past the latest moment of
-   that renewal: twenty seconds before the lease's counted end, or, for a
-   lease too short for that, its renewal moment. Asked to the counted end,
-   a late answer would come with the renewal long due and seconds of the
-   lease left, and a start the server had just recorded would fail if that
-   renewal did not finish in time. So the asks hold the renewal up by one
-   ask at most, as the single ask did: an ask begun just before that moment
-   finishes first, within its 15-second request timeout, as any request
-   under way does.
+   either clock or 20 seconds after the first ask.
+
+   No driver renews the lease while the start is asked and its call is
+   issued. A renewal moves the lease's epoch, on the server and on this
+   computer, and the start is taken and its call issued under one epoch:
+   the server refuses an ask made under the epoch a renewal replaced
+   (`shared_activity_expired_or_changed`, a decided refusal), and the store
+   does not issue the call for a start answered under it. A renewal beside
+   the start therefore ended a message that never ran without its turn, or
+   left it unknown when the server had recorded the start. The Codex
+   driver renews only between its steps. The Claude and Octos drivers,
+   which renew beside their other steps, hold the renewal across the start
+   and its issue, and make it first when it is already due, so that the
+   start begins with a renewal's margin. While the renewal is held, the
+   start is not asked again past the latest moment of that renewal: twenty
+   seconds before the lease's counted end, or, for a lease too short for
+   that, its renewal moment. Asked to the counted end, a late answer would
+   come with the renewal long due and seconds of the lease left, and a
+   start the server had just recorded would fail if that renewal did not
+   finish in time. So the asks hold the renewal up by one ask at most, as
+   the single ask did: an ask begun just before that moment finishes first,
+   within its 15-second request timeout, as any request under way does.
 
    The server answers a start it recorded before with `newlyStarted:
    false`. The daemon takes that answer only after an ask of the same

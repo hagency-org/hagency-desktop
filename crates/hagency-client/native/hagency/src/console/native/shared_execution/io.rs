@@ -773,10 +773,9 @@ pub(super) const START_ASKED_AGAIN: u32 = 3;
 /// The start is then asked again after `RETRY_GAP`, at most
 /// `START_ASKED_AGAIN` more times, while one more gap fits before
 /// `again_by` of the lease the ask was under and within
-/// `RUNNING_CHECK_SETTLE` of the first ask. `again_by` is the lease's
-/// counted end where the driver renews the lease beside the asks, and the
-/// latest moment of its renewal where the driver renews it only between
-/// steps (`renewal_due_by`, `context_io::StartLease`). `again` takes the
+/// `RUNNING_CHECK_SETTLE` of the first ask. `again_by` is the latest moment
+/// of the lease's renewal, which no driver makes while the start is asked
+/// (`renewal_due_by`, `context_io::StartLease`). `again` takes the
 /// proof for it, which reads the lease on the wall clock first, and is told
 /// whether the ask before was sent and got no answer (`Said::NoAnswer`):
 /// only then may the server's record of the start be that ask's.
@@ -1151,10 +1150,10 @@ pub(super) fn renewal_moment(granted: Instant, until: Instant) -> Instant {
 const RENEWAL_LEAD: Duration = Duration::from_secs(20);
 /// The latest moment at which the renewal of a lease is due: twenty seconds
 /// before its counted end `until`, or, for a lease too short for that, its
-/// renewal moment `renew_at` (`renewal_moment`). A driver that renews a lease
-/// only between its steps begins no step that waits past it, such as the
-/// start of a turn asked again (`ask_start`), so that the renewal keeps the
-/// rest of the lease to be asked again itself.
+/// renewal moment `renew_at` (`renewal_moment`). While the renewal is held,
+/// as it is across the start of a turn, no driver begins an ask again past
+/// it (`ask_start`), so that the renewal keeps the rest of the lease to be
+/// asked again itself.
 pub(super) fn renewal_due_by(renew_at: Instant, until: Instant) -> Instant {
     until
         .checked_sub(RENEWAL_LEAD)
@@ -1645,8 +1644,8 @@ mod settle_tests {
         assert_eq!(*asks.under.lock().unwrap(), [0]);
     }
 
-    /// A Codex driver renews its lease only between its steps, so its start
-    /// is not asked again past the latest moment of that renewal
+    /// No driver renews its lease while the start is asked, so the start is
+    /// not asked again past the latest moment of that renewal
     /// (`StartLease::between_renewals`). A thirty-second lease was granted six
     /// and a half seconds ago, so its renewal is due in three and a half, and
     /// every answer is lost. The start is asked once more, two seconds on,

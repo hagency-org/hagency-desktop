@@ -1,7 +1,6 @@
 //! Shared Claude uses the same native loop as personal Claude; only authority,
 //! Matrix delivery and the original durable usage sink differ.
 use super::*;
-use super::context_io::StartLease;
 use crate::console::lifecycle::DrainFailure;
 use hagency_agent_local::runtime::claude_turn;
 use hagency_runtime::owned::{ManagedProcessState, OwnedClaudeSession};
@@ -484,22 +483,26 @@ async fn work(
         .claim(&scope, &work.id, &call_id)
         .map_err(|_| invalid())?;
     let queue = matrix.queue.clone();
+    // The start and the issue of its call run with no renewal beside them
+    // (`Active::unrenewed`): a renewal moves the lease's epoch, under which
+    // the server takes the start and the store issues the call. A renewal
+    // that is due comes first.
+    active.renew_if_due(cancel).await?;
     let (b, p, state) = live.proof().await?;
     let start = live.registry
         .begin_shared_input_start(p, work.clone(), call.call_id, input.clone())
         .await.map_err(store)?;
     let issued = match active
-        .wait(cancel, async {
-            // Each ask again is under the lease in force then: the renewal
-            // runs beside this wait and replaces it, so the start may be
-            // asked again until the lease's counted end.
+        .unrenewed(cancel, async {
+            // Each ask again takes a fresh proof of the same lease, and is
+            // not made past the latest moment of its renewal
+            // (`Lease::start_lease`).
             let live = &live;
             let fresh = move || async move {
                 let (b, p, state) = live.proof().await?;
-                let lease = StartLease::beside_renewal(state.lease.authority, state.until);
-                Ok::<_, NativeError>((b, p, lease))
+                Ok::<_, NativeError>((b, p, state.start_lease()))
             };
-            let lease = StartLease::beside_renewal(state.lease.authority, state.until);
+            let lease = state.start_lease();
             #[cfg(feature = "shared-budget-execution")]
             if live.authority.is_budget() {
                 return super::budget_context_io::start(
