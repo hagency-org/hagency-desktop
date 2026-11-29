@@ -869,8 +869,9 @@ where
 }
 
 /// The server's refusal of an exchange made under an epoch of the lease
-/// that is not the one in force (`require_activity`).
-const EPOCH_REPLACED: &str = "shared_activity_expired_or_changed";
+/// that is not the one in force (`require_activity`). This host never makes
+/// it; a test that stands in for the server does.
+pub(super) const EPOCH_REPLACED: &str = "shared_activity_expired_or_changed";
 
 /// The rule behind `Io::asked_again` and `Io::asked_again_renewed`, apart
 /// from `Io` so it can be tested. A failure that `transient` accepts is

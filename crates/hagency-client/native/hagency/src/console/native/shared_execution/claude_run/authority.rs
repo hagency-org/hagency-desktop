@@ -511,7 +511,8 @@ mod tests {
         }
         /// An exchange the server takes only under the epoch in force, as it
         /// takes a poll, an acknowledgement and a context
-        /// (`require_activity`).
+        /// (`require_activity`). It refuses one under another epoch with the
+        /// server's code (`io::EPOCH_REPLACED`), which this host never makes.
         async fn exchange(
             server: &AtomicU64,
             under: u64,
@@ -521,7 +522,7 @@ mod tests {
             if under == server.load(Ordering::SeqCst) {
                 Ok(under)
             } else {
-                Err(failure(409, "shared_activity_expired_or_changed"))
+                Err(failure(409, io::EPOCH_REPLACED))
             }
         }
         /// The exchange asked as a driver's block asks it: with the epoch of
