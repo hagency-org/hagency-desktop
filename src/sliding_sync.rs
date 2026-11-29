@@ -2765,9 +2765,10 @@ async fn matrix_worker_task(
 
             MatrixRequest::SendAgainToAgents { room_id, event_id, thread_root, agents } => {
                 let _send_again_task = crate::account_session::spawn(async move {
+                    let pressed = agents.clone();
                     if let Err(again) = send_again_to_agents(&room_id, &event_id, thread_root, agents).await {
                         error!("Could not send a message again in {room_id}: {again:?}.");
-                        let text = send_again_failed(&room_id, &event_id, &again);
+                        let text = send_again_failed(&room_id, &event_id, &pressed, &again);
                         enqueue_popup_notification(crate::i18n::tr(text).to_string(), PopupKind::Error, Some(5.0));
                         Cx::post_action(SendAgainFailed { room_id, event_id });
                     }
@@ -3699,29 +3700,50 @@ pub struct SendAgainFailed {
 enum SendAgain {
     /// Nothing went out now; another try may work.
     Later,
+    /// Its timeline has not loaded the message: a try works once it has,
+    /// which waiting alone does not bring about.
+    Unloaded,
     /// The message itself cannot be sent again: it is gone, or not the user's.
     Never,
 }
 
-/// A message that this client knows to have been sent again. Two things keep
-/// it from being offered: a press of "Send again" here, which a failure that
-/// another try can fix takes back, and a new message sent for it (a copy)
-/// that this client has read, in a timeline or in the send queue, which
-/// nothing takes back.
+/// How long a press of "Send again" may take to make its new message ready:
+/// the timeline, the message as shown, the room's encryption and the
+/// Agents' devices. Past it nothing goes out and the press is taken back
+/// (`SendAgain::Later`), so a request that hangs never leaves the message
+/// with neither an offer nor an error.
+const SEND_AGAIN_DEADLINE: Duration = Duration::from_secs(30);
+
+/// What `prepared` makes, if it is done within `deadline`.
+async fn within<T>(deadline: Duration, prepared: impl std::future::Future<Output = Result<T, SendAgain>>) -> Result<T, SendAgain> {
+    tokio::time::timeout(deadline, prepared).await.unwrap_or(Err(SendAgain::Later))
+}
+
+/// A message that this client knows to have been sent again to an Agent. Two
+/// things keep it from being offered for that Agent: a press of "Send again"
+/// here, which a failure that another try can fix takes back, and a new
+/// message sent for it (a copy) that this client has read, in a timeline or
+/// in the send queue, which nothing takes back.
 struct SentAgainEntry {
     room: OwnedRoomId,
     event: OwnedEventId,
+    /// The Agent it was sent again to. None for every Agent: a copy that
+    /// names none was sent before copies named their Agents.
+    agent: Option<OwnedUserId>,
     pressed: bool,
     copy_read: bool,
 }
 
 /// A timeline of this client that reads the copies it holds, by its room and
-/// its thread's root. It is `ready` once it has read those it started with.
+/// its thread's root. It is `ready` once it has read those it started with,
+/// and `synced` once the room list has taken in a sync response since the
+/// client started.
 struct CopyReading {
     id: u64,
     room: OwnedRoomId,
     thread: Option<OwnedEventId>,
     ready: bool,
+    synced: bool,
 }
 
 /// What this client knows of messages sent again, oldest first, and which of
@@ -3731,32 +3753,48 @@ struct CopyReading {
 struct SentAgainRecord {
     entries: Vec<SentAgainEntry>,
     readings: Vec<CopyReading>,
+    /// The room list of the client that runs has taken in a sync response
+    /// since it started. Until then a copy this device sent just before it
+    /// stopped may be in neither the send queue nor the room's stored
+    /// events: the send queue forgets a message once the server has it, and
+    /// only then stores it with the room's events. That response brings it
+    /// while it is among the room's newest events.
+    synced: bool,
 }
 
-/// How many messages the record keeps. Past that, the oldest entries of
-/// rooms that no timeline reads are dropped. Such a room offers nothing
-/// until one of its timelines has read its copies again, so an entry is
-/// never dropped while its message could be offered (ADR 0016, "Known
-/// bounds").
+/// How many entries (a message and an Agent) the record keeps. Past that,
+/// the oldest entries of rooms that no timeline reads are dropped. Such a
+/// room offers nothing until one of its timelines has read its copies again,
+/// so an entry is never dropped while its message could be offered (ADR
+/// 0016, "Known bounds").
 const SENT_AGAIN_KEPT: usize = 1024;
 
 impl SentAgainRecord {
     const fn new() -> Self {
-        Self { entries: Vec::new(), readings: Vec::new() }
+        Self { entries: Vec::new(), readings: Vec::new(), synced: false }
     }
 
-    fn has(&self, room_id: &RoomId, event_id: &EventId) -> bool {
-        self.entries.iter().any(|entry| *entry.room == *room_id && *entry.event == *event_id)
+    /// Whether the record keeps `event_id` from being offered for `agent`,
+    /// or, for no Agent, for every Agent.
+    fn covers(&self, room_id: &RoomId, event_id: &EventId, agent: Option<&UserId>) -> bool {
+        self.entries.iter().any(|entry| *entry.room == *room_id && *entry.event == *event_id
+            && (entry.agent.is_none() || entry.agent.as_deref() == agent))
     }
 
-    /// Notes that `event_id` was pressed here, or that a copy of it was read.
-    /// True when it is new to the record: it was offered until now.
-    fn note(&mut self, room_id: &RoomId, event_id: &EventId, pressed: bool) -> bool {
-        if let Some(entry) = self.entries.iter_mut().find(|entry| *entry.room == *room_id && *entry.event == *event_id) {
+    /// Notes that `event_id` was pressed here for `agent`, or that a copy of
+    /// it sent to `agent` (none: to every Agent) was read. True when it was
+    /// offered for that Agent until now.
+    fn note(&mut self, room_id: &RoomId, event_id: &EventId, agent: Option<&UserId>, pressed: bool) -> bool {
+        let new = !self.covers(room_id, event_id, agent);
+        if let Some(entry) = self.entries.iter_mut()
+            .find(|entry| *entry.room == *room_id && *entry.event == *event_id && entry.agent.as_deref() == agent)
+        {
             if pressed { entry.pressed = true } else { entry.copy_read = true }
-            return false;
+            return new;
         }
-        self.entries.push(SentAgainEntry { room: room_id.to_owned(), event: event_id.to_owned(), pressed, copy_read: !pressed });
+        self.entries.push(SentAgainEntry {
+            room: room_id.to_owned(), event: event_id.to_owned(), agent: agent.map(ToOwned::to_owned), pressed, copy_read: !pressed,
+        });
         let mut excess = self.entries.len().saturating_sub(SENT_AGAIN_KEPT);
         let readings = &self.readings;
         self.entries.retain(|entry| {
@@ -3764,34 +3802,85 @@ impl SentAgainRecord {
             if dropped { excess -= 1; }
             !dropped
         });
-        true
+        new
     }
 
-    /// A press whose copy did not go out. A copy read here stays.
-    fn unpress(&mut self, room_id: &RoomId, event_id: &EventId) {
+    /// A press for `agents` whose copy did not go out. A copy read here stays.
+    fn unpress(&mut self, room_id: &RoomId, event_id: &EventId, agents: &[OwnedUserId]) {
         self.entries.retain_mut(|entry| {
-            if *entry.room != *room_id || *entry.event != *event_id { return true; }
+            let pressed_for = entry.agent.as_ref().is_some_and(|agent| agents.contains(agent));
+            if *entry.room != *room_id || *entry.event != *event_id || !pressed_for { return true; }
             entry.pressed = false;
             entry.copy_read
         });
     }
 
     fn copies_read(&self, room_id: &RoomId, thread: Option<&EventId>) -> bool {
-        self.readings.iter().any(|reading| reading.ready && *reading.room == *room_id && reading.thread.as_deref() == thread)
+        self.readings.iter().any(|reading| reading.ready && reading.synced && *reading.room == *room_id && reading.thread.as_deref() == thread)
+    }
+
+    /// A timeline starts reading copies. It has synced if the room list has.
+    fn start_reading(&mut self, id: u64, room_id: &RoomId, thread: Option<OwnedEventId>) {
+        let synced = self.synced;
+        self.readings.push(CopyReading { id, room: room_id.to_owned(), thread, ready: false, synced });
+    }
+
+    /// The room list of the client that runs has taken in a sync response
+    /// since it started, or a new client starts (`false`). A timeline that
+    /// already reads copies keeps what it has.
+    fn set_synced(&mut self, synced: bool) {
+        self.synced = synced;
+        if synced {
+            for reading in &mut self.readings { reading.synced = true; }
+        }
     }
 }
 
 static SENT_AGAIN: Mutex<SentAgainRecord> = Mutex::new(SentAgainRecord::new());
 
-/// Whether this client has sent `event_id` again, or read a copy of it.
-pub fn sent_again(room_id: &RoomId, event_id: &EventId) -> bool {
-    SENT_AGAIN.lock().unwrap().has(room_id, event_id)
+/// Whether this client has sent `event_id` again to `agent`, or read a copy
+/// of it sent to `agent` or to every Agent.
+pub fn sent_again(room_id: &RoomId, event_id: &EventId, agent: &UserId) -> bool {
+    SENT_AGAIN.lock().unwrap().covers(room_id, event_id, Some(agent))
 }
 
-/// Records that `event_id` is being sent again. Called where the user asks
-/// for it, before the request is handled, so the offer is gone at once.
-pub fn note_sent_again(room_id: &RoomId, event_id: &EventId) {
-    SENT_AGAIN.lock().unwrap().note(room_id, event_id, true);
+/// Records that `event_id` is being sent again to `agents`. Called where the
+/// user asks for it, before the request is handled, so the offer is gone at
+/// once.
+pub fn note_sent_again(room_id: &RoomId, event_id: &EventId, agents: &[OwnedUserId]) {
+    let mut record = SENT_AGAIN.lock().unwrap();
+    for agent in agents {
+        record.note(room_id, event_id, Some(&**agent), true);
+    }
+}
+
+/// Whether the room list's sync has taken in a response in `state`: every
+/// state but the first is stored after a successful response, except an
+/// error, or an end, of the very first request (`from: SettingUp`).
+fn room_list_synced(state: &matrix_sdk_ui::room_list_service::State) -> bool {
+    use matrix_sdk_ui::room_list_service::State;
+    match state {
+        State::Init => false,
+        State::Error { from } | State::Terminated { from } => !matches!(**from, State::SettingUp),
+        State::SettingUp | State::Recovering | State::Running => true,
+    }
+}
+
+/// Until the room list of a new client has taken in its first sync
+/// response, no message is offered (`SentAgainRecord::synced`); then the
+/// cards and the notice offer what they read.
+fn watch_first_sync(mut states: Subscriber<matrix_sdk_ui::room_list_service::State>) -> JoinHandle<()> {
+    SENT_AGAIN.lock().unwrap().set_synced(false);
+    crate::account_session::spawn(async move {
+        loop {
+            if room_list_synced(&states.get()) {
+                SENT_AGAIN.lock().unwrap().set_synced(true);
+                Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
+                break;
+            }
+            if states.next().await.is_none() { break; }
+        }
+    })
 }
 
 /// Whether the timeline that a copy of a message of `room_id` stands in, the
@@ -3810,7 +3899,7 @@ impl CopyReader {
     fn start(room_id: &RoomId, thread: Option<OwnedEventId>) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        SENT_AGAIN.lock().unwrap().readings.push(CopyReading { id, room: room_id.to_owned(), thread, ready: false });
+        SENT_AGAIN.lock().unwrap().start_reading(id, room_id, thread);
         Self(id)
     }
 
@@ -3831,12 +3920,15 @@ impl Drop for CopyReader {
 }
 
 /// As if a timeline of `room_id` (of its thread `thread`) ran and had read
-/// its copies, for the rest of the process. The record is one for the
-/// process: each test keeps to rooms of its own.
+/// its copies after the room list's first sync, for the rest of the process.
+/// The record is one for the process: each test keeps to rooms of its own.
 #[cfg(test)]
 pub(crate) fn test_read_copies(room_id: &str, thread: Option<&str>) {
     let reader = CopyReader::start(<&RoomId>::try_from(room_id).unwrap(), thread.map(|root| OwnedEventId::try_from(root).unwrap()));
     reader.ready();
+    if let Some(reading) = SENT_AGAIN.lock().unwrap().readings.iter_mut().find(|reading| reading.id == reader.0) {
+        reading.synced = true;
+    }
     std::mem::forget(reader);
 }
 
@@ -3890,13 +3982,21 @@ fn queued_contents(echoes: &[LocalEcho]) -> impl Iterator<Item = &ruma::serde::R
     })
 }
 
-/// Notes the message that `content` names as the one it was sent again for.
-/// True when that one was offered until now.
+/// Notes the message that `content` names as the one it was sent again for,
+/// for the Agents it names, or for every Agent when it names none. True when
+/// that one was offered for one of them until now.
 /// It is noted as read also when it was pressed here: a failure of this
 /// client's own copy does not take it back.
 fn note_original_of(room_id: &RoomId, content: &serde_json::Value) -> bool {
-    let Some(original) = crate::hagency::resend_offers::original_of(content).and_then(|id| <&EventId>::try_from(id).ok()) else { return false };
-    SENT_AGAIN.lock().unwrap().note(room_id, original, false)
+    use crate::hagency::resend_offers::{agents_of, original_of};
+    let Some(original) = original_of(content).and_then(|id| <&EventId>::try_from(id).ok()) else { return false };
+    let mut record = SENT_AGAIN.lock().unwrap();
+    let Some(agents) = agents_of(content) else { return record.note(room_id, original, None, false) };
+    let mut noted = false;
+    for agent in agents {
+        noted |= record.note(room_id, original, Some(agent), false);
+    }
+    noted
 }
 
 /// Reads the copies a timeline starts with, from its first items and from
@@ -3919,18 +4019,22 @@ async fn note_first_copies(timeline: &Timeline, thread: Option<OwnedEventId>, it
     reader
 }
 
-fn forget_sent_again(room_id: &RoomId, event_id: &EventId) {
-    SENT_AGAIN.lock().unwrap().unpress(room_id, event_id);
+fn forget_sent_again(room_id: &RoomId, event_id: &EventId, agents: &[OwnedUserId]) {
+    SENT_AGAIN.lock().unwrap().unpress(room_id, event_id, agents);
 }
 
-/// Nothing went out for `event_id`. A failure that another try can fix
-/// offers the message again; one that no try can fix does not, while this
-/// client runs. Returns what its sender reads.
-fn send_again_failed(room_id: &RoomId, event_id: &EventId, again: &SendAgain) -> &'static str {
+/// Nothing went out for `event_id` to `agents`. A failure that another try
+/// can fix offers the message again for them; one that no try can fix does
+/// not, while this client runs. Returns what its sender reads.
+fn send_again_failed(room_id: &RoomId, event_id: &EventId, agents: &[OwnedUserId], again: &SendAgain) -> &'static str {
     match again {
         SendAgain::Later => {
-            forget_sent_again(room_id, event_id);
+            forget_sent_again(room_id, event_id, agents);
             "Could not send the message again. Try again in a moment."
+        }
+        SendAgain::Unloaded => {
+            forget_sent_again(room_id, event_id, agents);
+            "Scroll to the message to send it again."
         }
         SendAgain::Never => "This message can no longer be sent again.",
     }
@@ -3955,26 +4059,35 @@ async fn send_again_to_agents(
         Some(root) => TimelineKind::Thread { room_id: room_id.clone(), thread_root_event_id: root.clone() },
         None => TimelineKind::MainRoom { room_id: room_id.clone() },
     };
-    let (timeline, _sender) = get_timeline_and_sender(&timeline_kind).await.ok_or(SendAgain::Later)?;
-    let message = addressed_again(message_to_send_again(&timeline, event_id).await?, agents);
-    crate::room_encryption::confirmed_state(timeline.room()).await.map_err(|_| SendAgain::Later)?;
-    #[cfg(feature = "agent_chat")]
-    crate::agent_chat::encrypted_send::ensure_ready(timeline.room(), &message).await.map_err(|_| SendAgain::Later)?;
-    let mut extra = crate::agent_access::routing::room_only(&crate::agent_access::current(), current_user_id().as_deref(), room_id, &message).unwrap_or_default();
-    // The new message names the one it is sent for, so that no device of the
-    // sender offers that one again once it has the new one.
-    extra.extend(crate::hagency::resend_offers::marker(event_id.as_str()));
-    let content: AnyMessageLikeEventContent = match thread_root {
-        Some(root) => {
-            let reply = Reply {
-                event_id: root,
-                enforce_thread: matrix_sdk::room::reply::EnforceThread::Threaded(ruma::events::room::message::ReplyWithinThread::No),
-                add_mentions: ruma::events::room::message::AddMentions::No,
-            };
-            timeline.room().make_reply_event(message.into(), reply).await.map_err(|_| SendAgain::Later)?.into()
-        }
-        None => message.into(),
-    };
+    // The new message names the one it is sent for and the Agents it is sent
+    // to, so that no device of the sender offers that one to them again once
+    // it has the new one.
+    let marker = crate::hagency::resend_offers::marker(event_id.as_str(), agents.iter().map(|agent| agent.as_str()));
+    // Every step before the send has one deadline together.
+    let (timeline, content, extra) = within(SEND_AGAIN_DEADLINE, async {
+        let (timeline, _sender) = get_timeline_and_sender(&timeline_kind).await.ok_or(SendAgain::Later)?;
+        let message = addressed_again(message_to_send_again(&timeline, event_id).await?, agents);
+        crate::room_encryption::confirmed_state(timeline.room()).await.map_err(|_| SendAgain::Later)?;
+        #[cfg(feature = "agent_chat")]
+        crate::agent_chat::encrypted_send::ensure_ready(timeline.room(), &message).await.map_err(|_| SendAgain::Later)?;
+        let mut extra = crate::agent_access::routing::room_only(&crate::agent_access::current(), current_user_id().as_deref(), room_id, &message).unwrap_or_default();
+        extra.extend(marker);
+        let content: AnyMessageLikeEventContent = match thread_root {
+            Some(root) => {
+                let reply = Reply {
+                    event_id: root,
+                    enforce_thread: matrix_sdk::room::reply::EnforceThread::Threaded(ruma::events::room::message::ReplyWithinThread::No),
+                    add_mentions: ruma::events::room::message::AddMentions::No,
+                };
+                timeline.room().make_reply_event(message.into(), reply).await.map_err(|_| SendAgain::Later)?.into()
+            }
+            None => message.into(),
+        };
+        Ok::<_, SendAgain>((timeline, content, extra))
+    }).await?;
+    // Put into the room's send queue, outside the deadline: a new message
+    // cut off halfway into the queue could go out while the first one is
+    // offered again.
     timeline.send_with_extra_content(content, Some(extra)).await.map_err(|_| SendAgain::Later)?;
     log!("Queued a message sent again for {timeline_kind}.");
     Ok(())
@@ -3985,7 +4098,7 @@ async fn send_again_to_agents(
 /// sent from the room's stored event, which would be the text before any
 /// edit; the offer stays, and works once the message is on screen.
 async fn message_to_send_again(timeline: &Timeline, event_id: &EventId) -> Result<MessageType, SendAgain> {
-    let item = timeline.item_by_event_id(event_id).await.ok_or(SendAgain::Later)?;
+    let item = timeline.item_by_event_id(event_id).await.ok_or(SendAgain::Unloaded)?;
     if !item.is_own() { return Err(SendAgain::Never); }
     // Not decrypted yet: its key may still arrive.
     if item.content().is_unable_to_decrypt() { return Err(SendAgain::Later); }
@@ -4612,6 +4725,7 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
         subscriber_task_handles.push(handle_profile_sync_recovery(
             room_list_service.state(), logged_in_user_id.to_owned(),
         ));
+        subscriber_task_handles.push(watch_first_sync(room_list_service.state()));
         let sync_service = Arc::new(sync_service);
 
         if let Some(_existing) = SYNC_SERVICE.lock().unwrap().replace(sync_service) {

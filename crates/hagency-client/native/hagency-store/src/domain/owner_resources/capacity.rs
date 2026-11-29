@@ -1316,9 +1316,11 @@ fn check_command_authority(
         )
         || authorize_resource(tx, &e.profile, &e.resource_id).is_err()
         || resource_revision(tx, &e.resource_id)? != e.resource_revision
-        || now < c.issued_at_ms
+        // Neither the issue time nor the period's start is read on this clock:
+        // the server offers a reservation only inside the grant's period on
+        // its own clock, and the grant was made here inside its period. A
+        // clock behind refuses none (ADR 0016, rule 4).
         || now >= c.expires_at_ms
-        || now < g.period_start_ms
         || now >= g.period_end_ms
         || now >= g.delegation_expires_at_ms
         // The owner retains authority over capacity they supplied. The recorded

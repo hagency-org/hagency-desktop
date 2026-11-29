@@ -870,3 +870,25 @@ fn v12_reserve_contract_keeps_digest_and_authority_validation() {
     command.room_id="!broken_hash".into();
     assert!(command.validate("@owner:example.test").is_err());
 }
+#[tokio::test]
+async fn managed_agent_reservation_issued_ahead_of_this_clock_is_taken() {
+    let f = fixture().await;
+    // Issued by the server now; this computer's clock is 20 seconds behind.
+    let c = agent(&f, "behind", 100);
+    let _behind = f.registry.skew_clock(-20_000).await;
+    let saved = reserve(&f, c).await;
+    assert_eq!((saved.state.as_str(), saved.reason), ("reserved", None));
+    f.registry.shutdown().await.unwrap();
+}
+#[tokio::test]
+async fn managed_agent_reservation_on_a_clock_behind_its_period_start_is_taken() {
+    let f = fixture().await;
+    // The server offered it inside the grant's month; this computer's clock
+    // has since stepped back to 10 seconds before that month.
+    let c = agent(&f, "before_month", 100);
+    let clock = f.registry.skew_clock(0).await;
+    clock.store(f.grant.period_start_ms - 10_000, std::sync::atomic::Ordering::SeqCst);
+    let saved = reserve(&f, c).await;
+    assert_eq!((saved.state.as_str(), saved.reason), ("reserved", None));
+    f.registry.shutdown().await.unwrap();
+}
