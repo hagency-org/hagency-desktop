@@ -530,7 +530,12 @@ again, whether or not its process had been given it:
 - A message that waits for its retry ends if the daemon does not come back
   for it in time: 3 minutes after the later of the end of the grace before
   its first process is given up and the daemon's first request to run it
-  again. Its block payload then says `retry_lapsed`.
+  again. Its block payload then says `retry_lapsed`. A message given back
+  keeps its 24 hours, counted from its arrival, and they come first: one
+  whose 24 hours are over gets no retry and reads as expired
+  (`event_expired`), and the work of a retry that is still not begun at
+  that time is given up as any other (server #120) and never given back.
+  A message ends once, by its first end.
 - A retry the daemon prepares while the server no longer lists the
   re-offer goes out without `reoffers`, and the message's later stops are
   reported as before.
