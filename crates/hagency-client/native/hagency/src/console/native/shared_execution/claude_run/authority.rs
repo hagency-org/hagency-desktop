@@ -266,7 +266,7 @@ impl Lease {
     }
     /// This lease as the start of a turn is asked under: not asked again past
     /// the latest moment of its renewal, which is held across the start and
-    /// its issue (`Active::unrenewed`, `StartLease::between_renewals`).
+    /// its issue (`Active::start_unrenewed`, `StartLease::between_renewals`).
     pub fn start_lease(&self) -> super::super::context_io::StartLease {
         super::super::context_io::StartLease::between_renewals(
             self.lease.authority.clone(),
@@ -419,40 +419,27 @@ impl Active {
     ) -> Result<T, NativeError> {
         wait(self, cancel, future).await
     }
-    /// `future` with no renewal beside it: the start of a turn, all its asks,
-    /// and the issue of its call. A renewal moves the lease's epoch, on the
+    /// The start of a turn and the issue of its call, as the Claude and
+    /// Octos drivers make them.
+    ///
+    /// First the renewal the start needs (`renew_if_due`): one that is due,
+    /// or falls due within the start's asks (`io::start_renewal_moment`), is
+    /// made now, so that the asks are not cut at it. A renewal that is not
+    /// decided is asked again, as in `wait`, while the lease lasts. Then
+    /// `begin`, which takes the proof the start is first asked under and
+    /// records its attempt.
+    ///
+    /// Then `start`, all its asks and the issue of its call, with no renewal
+    /// beside them (`unrenewed`). A renewal moves the lease's epoch, on the
     /// server and here. The server refuses an ask made under the epoch it
     /// replaced (`shared_activity_expired_or_changed`), and the store does not
     /// issue a start answered under it (`LocalAuthority`). Renewed beside the
     /// start, a message that never ran ended without its turn, or unknown.
-    /// The asks stop before the renewal is due (`Lease::start_lease`), and a
-    /// renewal already due comes first (`renew_if_due`). A stop and the
-    /// lease's end still end `future`, as in `wait`.
-    pub async fn unrenewed<T>(
-        &mut self,
-        cancel: &mut watch::Receiver<bool>,
-        future: impl std::future::Future<Output = Result<T, NativeError>>,
-    ) -> Result<T, NativeError> {
-        unrenewed(self, cancel, future).await
-    }
-    /// Renews the lease now when its renewal is due, or falls due within the
-    /// asks of the start (`io::start_renewal_moment`), before the start runs
-    /// with no renewal beside it (`unrenewed`), so that its asks are not cut
-    /// at that renewal. A renewal that is not decided is asked again, as in
-    /// `wait`, while the lease lasts.
-    pub async fn renew_if_due(
-        &mut self,
-        cancel: &mut watch::Receiver<bool>,
-    ) -> Result<(), NativeError> {
-        renew_if_due(self, cancel).await
-    }
-    /// The start of a turn and the issue of its call, as the Claude and
-    /// Octos drivers make them: first the renewal the start needs
-    /// (`renew_if_due`), then `begin`, which takes the proof the start is
-    /// first asked under and records its attempt, then `start`, which asks
-    /// it and issues the call with no renewal beside it (`unrenewed`). A
-    /// failure before the start was asked is the outer error; what the start
-    /// came to is inside.
+    /// The asks stop before the renewal is due (`Lease::start_lease`). A stop
+    /// and the lease's end still end `start`, as in `wait`.
+    ///
+    /// A failure before the start was asked is the outer error; what the
+    /// start came to is inside.
     pub async fn start_unrenewed<B, T, BF, SF>(
         &mut self,
         cancel: &mut watch::Receiver<bool>,
@@ -734,7 +721,7 @@ mod tests {
     }
     /// A driver whose renewal comes due while an ask of the start is in
     /// flight: the start, as the Claude and Octos drivers run it
-    /// (`Active::unrenewed`). No renewal is made until the ask is answered,
+    /// (`Active::start_unrenewed`). No renewal is made until the ask is answered,
     /// so the server cannot move the epoch the ask was made under. The
     /// renewal is held, not lost: the next step renews at once.
     #[tokio::test]

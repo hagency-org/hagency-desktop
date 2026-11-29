@@ -833,7 +833,7 @@ pub(super) const START_ASKED_AGAIN: u32 = 3;
 /// (`EPOCH_REPLACED`). No renewal runs beside the start and its issue
 /// (`context_io::StartLease`), and a renewal that a step before left
 /// unanswered is still due, so it is sent again and answered before the
-/// first ask (`claude_run::authority::Active::renew_if_due`). So this
+/// first ask (`claude_run::authority::Active::start_unrenewed`). So this
 /// process did not move that epoch, and the refusal is the server's: an
 /// owner's stop or the sweep of ended leases.
 async fn ask_start<H, T, AF, NF>(
