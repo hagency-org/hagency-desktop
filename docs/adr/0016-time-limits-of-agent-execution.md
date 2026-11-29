@@ -222,11 +222,17 @@ come to this:
    goes out under the epoch of a renewal that the server applied but whose
    answer this computer had not yet taken. Such a step is asked again after
    its gap, under a fresh proof, when that proof carries a later epoch.
-   When the epoch has not moved, an owner's stop or the sweep of ended
-   leases refused it, and the refusal is decided. The server answers these
-   steps a second time with what it answered the first time, so asking
-   again is safe. The start of a turn is not asked again this way: no
-   renewal runs beside it (#270).
+   A renewal whose answer has not come by then, lost or held toward its
+   timeout, may already have moved the epoch on the server. The fresh
+   proof then waits for that answer, looked for a gap at a time, at most
+   until the lease the step was asked under ends (Desktop #276). When the
+   epoch has not moved and no renewal of this process is waiting for its
+   answer, an owner's stop or the sweep of ended leases refused the step,
+   and the refusal is decided. It is handed on as decided too when that
+   lease ends before the renewal's answer comes, since the lease's end
+   ends the run anyway. The server answers these steps a second time with
+   what it answered the first time, so asking again is safe. The start of
+   a turn is not asked again this way: no renewal runs beside it (#270).
 4. **The end of a lease is the server's.** The daemon holds it two ways:
    counted from the moment it sent the request, with the time the server put
    in its answer, and read against its wall clock, which keeps running while
