@@ -125,16 +125,24 @@ come to this:
    left it unknown when the server had recorded the start. The Codex
    driver renews only between its steps. The Claude and Octos drivers,
    which renew beside their other steps, hold the renewal across the start
-   and its issue, and make it first when it is already due, so that the
-   start begins with a renewal's margin. While the renewal is held, the
-   start is not asked again past the latest moment of that renewal: twenty
-   seconds before the lease's counted end, or, for a lease too short for
-   that, its renewal moment. Asked to the counted end, a late answer would
-   come with the renewal long due and seconds of the lease left, and a
-   start the server had just recorded would fail if that renewal did not
-   finish in time. So the asks hold the renewal up by one ask at most, as
-   the single ask did: an ask begun just before that moment finishes first,
-   within its 15-second request timeout, as any request under way does.
+   and its issue. While the renewal is held, the start is not asked again
+   past the latest moment of that renewal: twenty seconds before the
+   lease's counted end, or, for a lease too short for that, its renewal
+   moment. Asked to the counted end, a late answer would come with the
+   renewal long due and seconds of the lease left, and a start the server
+   had just recorded would fail if that renewal did not finish in time. So
+   the asks hold the renewal up by one ask at most, as the single ask did:
+   an ask begun just before that moment finishes first, within its
+   15-second request timeout, as any request under way does. Under a lease
+   of 30 seconds or less, that latest moment is the renewal moment, ten
+   seconds or less after the grant, so every driver makes the renewal
+   before the start when it is due or falls due within 8 seconds: the time
+   the asks take when each comes back at once, the first and three more two
+   seconds apart, and one gap more for the asks themselves. A start begun a
+   second before the renewal moment was otherwise asked once. What the
+   renewed lease still leaves is a known bound. The line that ends the
+   asks of a start without an answer says what ended them: their number,
+   the renewal, or their 20 seconds.
 
    The server answers a start it recorded before with `newlyStarted: false`,
    and no other: both start routes, the plain one and the one with the
@@ -706,6 +714,15 @@ decided.
   after a new sign-in, has to wait for it: a room's restore waits up to 125
   seconds, and a daemon that stops sends its release up to four times
   within 15 seconds while it gets no answer (Desktop #246).
+- The start of a turn is asked again only before the latest moment of the
+  lease's renewal, which no driver makes while the start is asked. The
+  renewal is made first when it falls due within 8 seconds, and under a
+  window of 30 seconds the renewed lease then leaves the asks about ten
+  seconds, less that renewal's round trip: four asks that come back at
+  once fit, but a first ask that waits out its 15-second timeout gets no
+  second ask, and its message stays unknown. A lease cut short by a clock
+  that is ahead leaves the asks half its length at most. Under a
+  120-second window the asks have their whole 20 seconds.
 - A request to the server is given up after 15 seconds, 10 of them for
   connecting, whatever the window. A renewal that hangs that long, and the
   2 seconds before it is asked again, use 17 seconds of its lease: a
