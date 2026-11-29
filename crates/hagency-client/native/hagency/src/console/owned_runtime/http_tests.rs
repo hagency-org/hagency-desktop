@@ -1384,12 +1384,13 @@ async fn typed_http_runtime_intent_positive_restore_child() {
     let _ = server.await;
 }
 
-/// An undated renewal answer that reads a lease longer than asked says this
-/// computer's clock is behind. The heartbeat stops on the first one and says
-/// so; it used to ask again every second until the lease was gone and report
-/// that as a transport failure.
+/// An undated renewal answer that reads a lease longer than asked, as on a
+/// computer whose clock is behind the server's, is held to what was asked
+/// from its request, and the heartbeat goes on renewing. It used to stop the
+/// runtime as `execution_clock_behind` at the first such answer, though the
+/// lease it held could not outlast the server's.
 #[tokio::test]
-async fn heartbeat_stops_at_once_when_this_clock_is_behind_and_says_so() {
+async fn heartbeat_goes_on_when_an_undated_renewal_reads_long() {
     let (origin, state, server) = server(false, 0).await;
     let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
     let native =
@@ -1422,26 +1423,33 @@ async fn heartbeat_stops_at_once_when_this_clock_is_behind_and_says_so() {
         receiver,
         failed.clone(),
     ));
-    // The first renewal goes out 5 s into the 20 s lease.
-    tokio::time::timeout(Duration::from_secs(15), task)
+    let renewals = || {
+        state
+            .lock()
+            .unwrap()
+            .paths
+            .iter()
+            .filter(|p| p.ends_with("/leases/renew"))
+            .count()
+    };
+    // The first renewal goes out 5 s into the 20 s lease, and the next one
+    // no more than 5 s after the first.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while renewals() < 2 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("an undated lease that reads long is renewed again");
+    assert!(!task.is_finished(), "the heartbeat goes on");
+    assert!(!*stop.borrow());
+    assert_eq!(failed.load(std::sync::atomic::Ordering::Acquire), 0);
+    stop.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(5), task)
         .await
-        .expect("a clock behind must stop the heartbeat before the lease is gone")
+        .expect("a stopped heartbeat returns")
         .unwrap();
-    assert!(*stop.borrow());
-    let failed = failed.load(std::sync::atomic::Ordering::Acquire);
-    assert_eq!(failed, 3);
-    assert_eq!(
-        failure_code(&heartbeat_result(failed, Ok(()))),
-        Some("execution_clock_behind")
-    );
-    let renewals = state
-        .lock()
-        .unwrap()
-        .paths
-        .iter()
-        .filter(|p| p.ends_with("/leases/renew"))
-        .count();
-    assert_eq!(renewals, 1, "asked once, not until the lease is gone");
+    assert_eq!(failed.load(std::sync::atomic::Ordering::Acquire), 0);
     native.shutdown().await;
     server.abort();
 }

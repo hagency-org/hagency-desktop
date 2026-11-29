@@ -1322,10 +1322,12 @@ fn transport_error(status: u16, code: &str, acquiring: bool, request: bool) -> R
         RuntimeError::Transport
     }
 }
-/// An answer without the server's date that read a lease longer than was
-/// asked: this computer's clock is behind the server's. It is decided, and the
-/// runtime stops with this code, as asked again it reads the same; the
-/// service tries again later, when the clock may have been set.
+/// An answer without the server's date that read the authorization of a
+/// reply longer than any the server issues: this computer's clock is behind
+/// the server's. It is decided, and the runtime stops with this code, as asked
+/// again it reads the same; the service tries again later, when the clock may
+/// have been set. A lease read so is held to what was asked instead (see
+/// `device_execution`), and says nothing of the clock.
 const CLOCK_BEHIND: &str = "execution_clock_behind";
 /// A renewal of the session whose answer, by the server's date, found this
 /// computer's clock ahead by the whole authorization window. It is decided as
@@ -1428,7 +1430,6 @@ async fn heartbeat(
                 }
                 // Asked again, the same answer reads the same: the runtime
                 // stops now and says why, rather than once the lease is gone.
-                Err(error) if error.code == CLOCK_BEHIND => break CLOCK_BEHIND,
                 Err(error) if error.code == CLOCK_AHEAD => break CLOCK_AHEAD,
                 _ => break "lease_renewal_rejected",
             };
@@ -1485,9 +1486,9 @@ async fn heartbeat(
         reason,
         "lease_renewal_rejected" | "device_identity_changed" | "device_authorization_required"
     );
-    let failure = if reason == CLOCK_BEHIND {
-        3
-    } else if reason == CLOCK_AHEAD {
+    // 3 named a clock behind, which no renewal says any more: a renewal
+    // without the server's date is held to what was asked.
+    let failure = if reason == CLOCK_AHEAD {
         4
     } else if reason == LEASE_ELAPSED {
         5
@@ -1897,13 +1898,12 @@ async fn run_host(
     heartbeat_result(heartbeat_failed.load(std::sync::atomic::Ordering::Acquire), result)
 }
 /// What a runtime ends with, given how its heartbeat stopped (see
-/// `heartbeat`): a refusal, no answer, this computer's clock behind or
-/// ahead, or a lease the wall clock ended ahead of its count.
+/// `heartbeat`): a refusal, no answer, this computer's clock ahead, or a
+/// lease the wall clock ended ahead of its count.
 fn heartbeat_result(failed: u8, result: Result<(), RuntimeError>) -> Result<(), RuntimeError> {
     match failed {
         1 => Err(RuntimeError::Authorization),
         2 => Err(RuntimeError::Transport),
-        3 => Err(RuntimeError::Execution(CLOCK_BEHIND)),
         4 => Err(RuntimeError::Execution(CLOCK_AHEAD)),
         5 => Err(RuntimeError::Execution(LEASE_ELAPSED)),
         _ => result,
@@ -6602,7 +6602,8 @@ for raw in sys.stdin:
                 "{status} {code}"
             );
         }
-        // A clock behind is decided, and the runtime says so.
+        // A clock behind, which a reply's authorization can show, is decided,
+        // and the runtime says so.
         for acquiring in [true, false] {
             let behind = transport_error(409, CLOCK_BEHIND, acquiring, false);
             assert!(matches!(behind, RuntimeError::Execution("execution_clock_behind")));
@@ -6620,7 +6621,7 @@ for raw in sys.stdin:
         assert_eq!(code(0), None);
         assert_eq!(code(1), Some("authorization_or_lease_lost"));
         assert_eq!(code(2), Some("device_transport_unavailable"));
-        assert_eq!(code(3), Some("execution_clock_behind"));
+        assert_eq!(code(3), None);
         assert_eq!(code(5), Some("execution_lease_elapsed"));
         assert!(matches!(
             heartbeat_result(0, Err(RuntimeError::Stopped)),

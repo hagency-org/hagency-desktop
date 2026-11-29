@@ -951,6 +951,20 @@ fn lease_end(
         }
     }
 }
+/// Where a lease that came without the server's date ends: at `end`, which
+/// `lease_end` read with the wall clock and held to the proof in hand, or
+/// where what was asked (`asked_ms`) runs out, counted from the request,
+/// whichever comes first.
+fn undated_lease_end(
+    end: std::time::Instant,
+    clock: AnswerClock,
+    asked_ms: i64,
+) -> std::time::Instant {
+    clock
+        .started
+        .checked_add(Duration::from_millis(asked_ms.max(0) as u64))
+        .map_or(end, |asked| end.min(asked))
+}
 fn parse_response(
     operation: &DeviceOperation,
     value: Value,
@@ -1022,18 +1036,36 @@ fn parse_response(
             let now = std::time::Instant::now();
             let (granted, end) =
                 lease_end(lease.expires_at_ms, clock, now, now_ms()?, device.valid_until());
-            // Never longer than was asked: by the server's date, which is cut
-            // to its second, or by this computer's clock when the answer has
-            // no date, which the two clocks may put a second apart.
-            if granted <= 0 || granted > ttl_ms.saturating_add(1_000) {
+            let dated = clock.server_second_ms.is_some();
+            // Never longer than was asked. By the server's date, which is cut
+            // to its second, a longer lease is an answer this host cannot hold.
+            if granted <= 0 || (dated && granted > ttl_ms.saturating_add(1_000)) {
                 tracing::warn!(
                     lease_ends_in_ms = granted,
                     asked_ms = *ttl_ms,
-                    dated = clock.server_second_ms.is_some(),
-                    "An Agent execution lease ends outside what was asked; an answer without the server's date is read with this computer's clock, which may differ from the server's"
+                    dated,
+                    "An Agent execution lease ends outside what was asked"
                 );
-                return Err(if granted > 0 && clock.server_second_ms.is_none() { error(409, "execution_clock_behind") } else { invalid() });
+                return Err(invalid());
             }
+            // Without the date, this computer's clock reads the lease, and one
+            // that is behind reads it long. The server counted no more than
+            // was asked, from when it handled the request, which is later than
+            // the request went out, and no longer than the session, which the
+            // proof in hand does not outlast: held to the earliest of these,
+            // the lease ends here first, and it is refused for nothing.
+            let end = if dated {
+                end
+            } else {
+                if granted > ttl_ms.saturating_add(1_000) {
+                    tracing::debug!(
+                        lease_ends_in_ms = granted,
+                        asked_ms = *ttl_ms,
+                        "An undated Agent execution lease reads longer than was asked, as on a computer whose clock is behind; it is held to what was asked"
+                    );
+                }
+                undated_lease_end(end, clock, *ttl_ms)
+            };
             if &lease.agent_id != agent_id
                 || lease.owner_user_id != device.user_id()
                 || lease.device_id != device.device_id()
@@ -1472,6 +1504,46 @@ mod processing_tests {
         assert_eq!(held_by(&later, &device, dated).valid_until(), later.valid_until());
     }
     #[test]
+    fn an_undated_lease_asked_just_after_a_renewal_is_held_to_what_was_asked() {
+        // Behind a proxy that drops the date, on a clock 5 s behind, just
+        // after the session's renewal: its proof holds 30 s, and the server
+        // cut the 30 s asked for to its session, 30 s away, which this clock
+        // reads as 35 s. It was refused as `execution_clock_behind`, and the
+        // run ended.
+        let device = super::super::server_login::fixture_device(
+            "https://example.test/", "owner-subject", "@owner:example.test",
+        )
+        .0
+        .with_fixture_window(Duration::from_millis(30_000), Duration::ZERO);
+        // An acquisition's answer is read by the same step.
+        let renew = DeviceOperation::Renew {
+            lease: LeaseRef { agent_id: "agent-a".into(), epoch: 3 },
+            ttl_ms: 30_000,
+        };
+        let answer = json!({"lease":{
+            "agentId":"agent-a","ownerUserId":"owner-subject","deviceId":"fixture_device",
+            "deviceGeneration":1,"epoch":3,"expiresAtMs":now_ms().unwrap() + 35_000
+        }});
+        let started = std::time::Instant::now();
+        let clock = AnswerClock { started, server_second_ms: None };
+        let Ok(DeviceResponse::Lease(lease)) = parse_response(&renew, answer, &device, clock) else {
+            panic!("an undated lease that reads long was refused");
+        };
+        // Held to what was asked from the request and to the proof in hand,
+        // both of which end no later than the server's lease.
+        let held = lease.held_until.unwrap();
+        assert!(held <= started + Duration::from_millis(30_000));
+        assert!(held <= device.valid_until());
+        assert!(held + Duration::from_millis(500) > device.valid_until());
+        // What was asked ends it where the wall clock and the proof would not.
+        let started = std::time::Instant::now();
+        let clock = AnswerClock { started, server_second_ms: None };
+        let far = started + Duration::from_secs(3_600);
+        assert_eq!(undated_lease_end(far, clock, 30_000), started + Duration::from_secs(30));
+        let early = started + Duration::from_secs(10);
+        assert_eq!(undated_lease_end(early, clock, 30_000), early);
+    }
+    #[test]
     fn a_lease_is_counted_from_its_request_with_the_server_date_and_cut_by_the_wall_clock() {
         let started = std::time::Instant::now();
         let now = started + Duration::from_millis(400);
@@ -1541,14 +1613,18 @@ mod processing_tests {
             server_second_ms: Some(second as u64),
         };
         // Read with this computer's clock alone, the lease ends 125 s away,
-        // more than was asked: refused, as before, and decided, for what it
-        // says. The server grants no more than is asked, so without its date
-        // this computer's clock is behind; asked again, it reads the same.
-        let behind = parse_response(&renew, answer(server_ms + 120_000), &device, AnswerClock::undated())
-            .err()
-            .unwrap();
-        assert_eq!(behind, error(409, "execution_clock_behind"));
-        assert_eq!(behind.said(), super::super::native::Said::Decided);
+        // more than was asked, as on a clock that is behind. It is held to
+        // what was asked and to the proof in hand, and refused for nothing.
+        let started = std::time::Instant::now();
+        let undated = AnswerClock { started, server_second_ms: None };
+        let Ok(DeviceResponse::Lease(behind)) =
+            parse_response(&renew, answer(server_ms + 120_000), &device, undated)
+        else {
+            panic!("an undated lease that reads long was refused");
+        };
+        let held = behind.held_until.unwrap();
+        assert!(held <= started + Duration::from_millis(120_000));
+        assert!(held <= device.valid_until());
         // By the server's date it is the 120 s that were asked, held from the
         // moment the request went out.
         let Ok(DeviceResponse::Lease(lease)) =
@@ -1606,13 +1682,20 @@ mod processing_tests {
             "deviceGeneration":1,"epoch":3,"expiresAtMs":now_ms().unwrap() + remaining_ms
         }});
         assert!(parse_response(&renew(120_000), answer(119_000), &device(120_000), AnswerClock::undated()).is_ok());
-        let refused = parse_response(&renew(30_000), answer(119_000), &device(120_000), AnswerClock::undated())
-            .err()
-            .unwrap();
-        assert_eq!(
-            (refused.status, refused.code),
-            (409, "execution_clock_behind".to_owned())
-        );
+        // Without the date, one that reads longer than was asked, as on a
+        // clock that is behind, is held to what was asked from its request.
+        let started = std::time::Instant::now();
+        let Ok(DeviceResponse::Lease(lease)) = parse_response(
+            &renew(30_000),
+            answer(119_000),
+            &device(120_000),
+            AnswerClock { started, server_second_ms: None },
+        ) else {
+            panic!("an undated lease that reads long was refused");
+        };
+        let held = lease.held_until.unwrap();
+        assert!(held <= started + Duration::from_millis(30_000));
+        assert!(held > started + Duration::from_millis(29_000));
     }
     #[test]
     fn message_authorization_pins_the_host_route_and_expires() {
@@ -1666,9 +1749,9 @@ mod processing_tests {
             message_end(1_030_000, undated, now, 940_400, far).unwrap_err(),
             error(409, "execution_clock_behind")
         );
-        // Behind by 5 s, it reads 35 s, which is not refused, and is held to
-        // the proof in hand, which the server's authorization does not
-        // outlast.
+        // Behind by 5 s, it reads 35 s, which is not refused, and is held no
+        // later than the proof in hand, which ends no later than the server's
+        // session, to which the server cuts the authorization too.
         let proof_end = started + Duration::from_millis(25_000);
         assert_eq!(message_end(1_030_000, undated, now, 995_400, proof_end), Ok(proof_end));
         // A clock 10 s ahead ends it 10 s early; one 30 s ahead ends it at once.

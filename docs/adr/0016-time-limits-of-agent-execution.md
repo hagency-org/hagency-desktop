@@ -108,10 +108,12 @@ come to this:
 
    In review (Desktop #246): an owned Agent's own steps and the session's
    renewal are read by the same rule. A refusal this computer makes itself
-   is decided and says why: an answer with no time, on a computer whose
-   clock is behind, ends the run as `execution_clock_behind` instead of being
-   asked again until the lease is gone, and the Agent's panel then says that
-   this computer's clock is wrong and what to change (#255). An answer that
+   is decided and says why: a reply's authorization with no time, which a
+   computer whose clock is behind reads as longer than any the server
+   issues, ends the run as `execution_clock_behind` instead of being asked
+   again until the lease is gone, and the Agent's panel then says that this
+   computer's clock is wrong and what to change (#255). A lease with no time
+   is not refused for that (Known bounds). An answer that
    does not carry the server's code is not a decision, so a 401 or 403
    without one no longer signs the owner out; the proof in hand is kept and
    the renewal asked again.
@@ -461,12 +463,14 @@ describes. "Send again" is what the sender has until it is decided.
   proof that was in hand when they were asked for. That proof ends here no
   later than the server's session does, so the lease ends here first, and
   no other device of the owner can take it over while this one still runs
-  the Agent. A lease that reads more than a second longer than was asked
-  is refused as `execution_clock_behind`, which ends the run and says that
-  the clock is behind. On a clock behind by more than a second or two that
-  is the first lease asked for soon enough after a renewal of the session,
-  which often comes just before it: the run then ends within a few
-  renewals.
+  the Agent. A lease that reads longer than was asked is also held to what
+  was asked, counted from its request: the server counted no more than
+  that, from when it handled the request, which is later. So it is refused
+  for nothing, and behind such a proxy the run goes on however far the
+  clock is behind. A reply's authorization asks for no length, and one that
+  reads longer than any the server issues (60 seconds and the rounded
+  second) is still refused as `execution_clock_behind`, which ends the run
+  and says that the clock is behind.
 - A computer whose clock is behind takes the commands of its managed Agents
   for the whole of their delivery: none waits for this computer's clock to
   reach the time the server issued it (rule 4), so a pooled Agent's work
@@ -579,4 +583,4 @@ point is in the release notes. Pull requests named "in review" are open.
 | 6. The review of original task records only for a reader who can read them; anyone else reads who can | implemented (Desktop #264), the line that names who can in review (Desktop #267); needs a server whose status sends `viewerCanReview` (server #112) |
 | 6. The notice says why a message held by the allowance is not offered after its end (`allowance_spent`), reads why a message is not offered before the end of a block on usage, and offers what the newest read offers; a message its timeline has not loaded says to scroll to it; a press has one 30-second deadline | in review (Desktop #267); `allowance_spent` needs a server change, in review |
 | 3, 4. A session's proof renewed without the server's date is held to 30 seconds from its request, and renewals ask for 30 seconds under both headers until a dated answer comes; a clock ahead of the server's by the whole window is decided and named (`execution_clock_ahead`) at every step that needs the session's proof | in review (Desktop #246) |
-| 3, 4. A sign-in reads a proof without the date as a renewal does; an execution lease or a reply's authorization without the date is held to the session's proof; a renewal refused for a reason of the request ends the session once the proof in hand has ended; a run whose lease the wall clock ended early is named (`execution_lease_elapsed`) | in review (Desktop #246) |
+| 3, 4. A sign-in reads a proof without the date as a renewal does; an execution lease or a reply's authorization without the date is held to the session's proof, and a lease to what was asked, so no lease is refused for a clock behind; a renewal refused for a reason of the request ends the session once the proof in hand has ended; a run whose lease the wall clock ended early is named (`execution_lease_elapsed`) | in review (Desktop #246) |
