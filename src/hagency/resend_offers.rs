@@ -208,10 +208,19 @@ pub fn newest_rows(room: &str, event: &str) -> Option<Vec<Value>> {
 }
 
 /// What "Send again" offers on `event` of `room`, as the newest read that
-/// lists it offers it (`offered`).
+/// lists it offers it (`offered`), for the Agents the message is for
+/// (`addressing::shown`).
 pub fn for_event(room: &str, event: &str) -> Option<Resend> {
     let rows = newest_rows(room, event)?;
+    let rows = crate::hagency::addressing::shown(room, &rows.iter().collect::<Vec<_>>());
     offered(room, of_message(&rows.iter().collect::<Vec<_>>())?)
+}
+
+/// Whether the newest read that lists `event` of `room` has a row whose
+/// addressing the server does not know: what this client shows of the
+/// message then depends on how its timelines read it.
+pub fn awaits_addressing(room: &str, event: &str) -> bool {
+    newest_rows(room, event).is_some_and(|rows| rows.iter().any(|row| row["state"] == crate::hagency::addressing::ADDRESSING_UNKNOWN))
 }
 
 /// `offer`, a message of `room`, as this client offers it now: to the Agents
@@ -487,6 +496,36 @@ mod tests {
         assert!(sent_again("!per-agent:x", "$per_agent", "@second:x"));
         assert!(for_event("!per-agent:x", "$per_agent").is_none());
         assert!(!sent_again("!per-agent:x", "$per_agent", "@third:x"));
+    }
+
+    /// The card on a message offers it for the Agents the message is for,
+    /// when the server cannot say which those are.
+    #[test]
+    fn a_message_whose_addressing_is_unknown_is_offered_for_the_agents_it_mentions() {
+        let _turn = test_turn();
+        let room = "!card-addressing:x";
+        crate::sliding_sync::test_read_copies(room, None);
+        // The server lists an ended message for both Agents of the room.
+        use crate::hagency::addressing::server_rows::{self, ENDED};
+        let read = |event: &str| {
+            let rows = ["@first:x", "@second:x"].map(|agent| server_rows::of(server_rows::parsed(ENDED), room, event, Some(agent)));
+            json!({"executions": rows})
+        };
+        assert!(merge_read(READER, room, "", &read("$for_second")));
+        assert!(awaits_addressing(room, "$for_second"));
+        // No timeline here has read the message: nothing is offered.
+        assert!(for_event(room, "$for_second").is_none());
+        // Read, mentioning the second Agent only: offered for it alone.
+        crate::hagency::addressing::test_read(room, "$for_second", "@reader:x", &["@second:x"]);
+        assert_eq!(for_event(room, "$for_second").unwrap().agents, ["@second:x"]);
+        // "Bob, lunch?" mentions no Agent: offered for none.
+        assert!(merge_read(READER, room, "", &read("$for_bob")));
+        crate::hagency::addressing::test_read(room, "$for_bob", "@reader:x", &["@bob:x"]);
+        assert!(for_event(room, "$for_bob").is_none());
+        // Rows whose addressing the server knows await nothing.
+        assert!(merge_read(READER, room, "", &offered(room, "$known", "@first:x")));
+        assert!(!awaits_addressing(room, "$known"));
+        assert!(for_event(room, "$known").is_some());
     }
 
     #[test]

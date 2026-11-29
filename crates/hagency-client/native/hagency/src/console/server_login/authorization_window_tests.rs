@@ -57,6 +57,7 @@ async fn windows_asked(server_clock: ServerClock, dated: bool) -> Vec<(Vec<Strin
         oauth_expires: now + Duration::from_secs(900),
         authorized_until: now,
         authorized_until_ms: u64::MAX,
+        last_read: None,
         clock_allowance: Duration::ZERO,
         full_window: Duration::ZERO,
         sdk_refreshed: None,

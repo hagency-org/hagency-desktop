@@ -381,6 +381,24 @@ async fn maybe_renew(
     }
     Ok(())
 }
+/// Renews the lease before the start of a turn when its renewal is due, or
+/// falls due within the start's asks (`io::start_renewal_moment`): none is
+/// made while the start is asked, and its asks stop at that renewal
+/// (`StartLease::between_renewals`).
+async fn renew_before_start(
+    io: &Io,
+    r: &OwnerResourceRegistry,
+    sink: &Arc<SharedAttemptProcessSink>,
+    control: &SharedTextActivityControl,
+    a: &mut Activity,
+) -> Result<(), NativeError> {
+    if Instant::now() >= io::start_renewal_moment(a.renew_at, a.until) {
+        renew(io, r, sink, control, a).await.inspect_err(|error| {
+            tracing::warn!(code = %error.code, "Shared activity renewal before a turn's start failed");
+        })?;
+    }
+    Ok(())
+}
 // Matrix recovery and provider thread setup can outlive the first 30-second
 // lease. Keep the SAME future and process alive; refresh the proof only after
 // local preparation, before admitting the one model call.
@@ -876,6 +894,12 @@ async fn work_loop(
     let call_id = call.call_id.clone();
     let message_root = super::e2ee::message_root(io, &b, &work.assignment_id)?;
     let mut run_controls = Some(super::run_controls::Controls::new(&work, &call_id, &message_root, a.held.clone())?);
+    // A renewal that falls due within the start's asks is made before the
+    // proof the start is begun under.
+    guarded(cancel, a.until, || {
+        renew_before_start(io, r, sink, control, a)
+    })
+    .await?;
     let (b, p) = guarded(cancel, a.until, || proof(io, r, sink, a)).await?;
     let attempt = r.begin_shared_input_start(p, work.clone(), call.call_id, input.clone())
         .await.map_err(store)?;
@@ -903,7 +927,8 @@ async fn work_loop(
             },
         )
     })
-    .await?;
+    .await
+    .inspect_err(|error| io::ended_before_its_turn("issue", error))?;
     // Central admission and the original custody already checked current
     // authority. Do not insert another network round trip before the effect
     // boundary; start_turn checks that exact proof synchronously before send.

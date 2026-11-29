@@ -507,6 +507,65 @@ async fn budget_execution_v3_a_plain_start_refused_for_the_budget_is_never_sent_
     f.registry.shutdown().await.unwrap();
 }
 
+/// A message whose plain start was saved before any budget was applied.
+async fn saved_before_the_budget(id:&str)->(Fixture,SharedRuntimeCommand,SharedDemandOffer,SharedDemandStartInput) {
+    let f=fixture().await;let c=command(&f).await;
+    f.registry.claim_shared_runtime(proof(&f,c.clone())).await.unwrap();
+    stopped(&f,&c,"stopped").await;
+    let o=offer(&c,id,1);
+    let sent=f.registry.prepare_shared_demand(proof_for(&f,&o),c.clone(),None).await.unwrap().input().unwrap().clone();
+    (f,c,o,sent)
+}
+
+/// The saved first start this computer would send again for the budget.
+async fn to_send(f:&Fixture,c:&SharedRuntimeCommand,o:&SharedDemandOffer)->Option<SharedDemandStartInput> {
+    f.registry.shared_demand_start_for_budget_refusal(proof_for(f,o),c.clone()).await.unwrap().map(|s|s.input().clone())
+}
+
+#[tokio::test]
+async fn budget_execution_v3_a_plain_start_blocked_before_it_was_made_is_sent_again_for_the_budget(){
+    // The server blocked a message for its allowance before this computer's
+    // start of it arrived, and made no start of it. Its saved start is sent
+    // once more, unchanged, only once a budget is applied here, so that the
+    // server's refusal for the budget gives its place back. A message
+    // without a saved start has nothing to send, and nothing is decided.
+    let(f,c,o,sent)=saved_before_the_budget("blocked_before_its_start").await;
+    let mut next=offer(&c,"waits_behind_it",1);next.received_at_ms=o.received_at_ms+1;
+    assert_eq!(*f.registry.prepare_shared_demand(proof_for(&f,&next),c.clone(),None).await.unwrap().disposition(),SharedDemandDisposition::Pending);
+    assert!(to_send(&f,&c,&o).await.is_none(),"no budget is applied here");
+    increase(&f,&c,"applied_after_the_block",50).await;
+    assert_eq!(to_send(&f,&c,&o).await.map(|i|digest(&i)),Some(digest(&sent)),"the saved start, unchanged");
+    assert!(to_send(&f,&c,&next).await.is_none(),"a message with no saved start");
+    assert!(to_send(&f,&c,&offer(&c,"never_saved",1)).await.is_none(),"a message not saved here");
+    assert_eq!(count(&f,"owner_shared_start_intents").await,1,"nothing is decided");
+    refuse(&f,&c,&o,&sent,SHARED_BUDGET_EXECUTION_REQUIRED).await.unwrap();
+    assert!(to_send(&f,&c,&o).await.is_none(),"refused for the budget: never sent again");
+    let taken=prepare(&f,&c,status(&f,&c,&o).await).await.unwrap();
+    assert_eq!(*taken.disposition(),SharedDemandDisposition::StartPrepared,"the budget lane takes it up");
+    f.registry.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn budget_execution_v3_a_plain_start_with_a_command_or_an_end_is_not_sent_again(){
+    // A command issued here for the start (a claim or a fence) says that the
+    // server made it; an end, or a Run stopped here, leaves nothing to send.
+    for case in ["claimed","fenced","ended","stopped"] {
+        let(f,c,o,sent)=saved_before_the_budget("blocked_before_its_start").await;
+        let mut a=attempt(&f,&c).await;
+        a.start_intent_id=sent.start.start_intent_id.clone();a.predecessor=sent.start.predecessor.clone();a.budget_observation=sent.start.budget_observation.clone();
+        let now=graphs::now_ms().unwrap();a.issued_at_ms=now;a.expires_at_ms=now+20_000;
+        match case {
+            "claimed"=>assert!(matches!(f.registry.claim_shared_successor(attempt_proof(&f,a)).await.unwrap(),SharedAttemptClaim::Issued(_))),
+            "fenced"=>{f.registry.fence_shared_successor(cleanup(&f,&c,1).await,a).await.unwrap();}
+            "ended"=>f.registry.retain_shared_demand_terminal(cleanup(&f,&c,1).await,o.clone(),"expired".into(),None).await.unwrap(),
+            _=>f.registry.stop_shared_demand_revision(cleanup(&f,&c,1).await,1).await.unwrap(),
+        }
+        increase(&f,&c,&format!("applied_after_{case}"),50).await;
+        assert!(to_send(&f,&c,&o).await.is_none(),"{case}");
+        f.registry.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn budget_execution_v3_schema116_keeps_every_place_given_back(){
     // A place an ended message gave back before the upgrade stays given back.

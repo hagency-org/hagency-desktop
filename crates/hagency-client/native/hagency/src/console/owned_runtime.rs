@@ -1302,8 +1302,6 @@ impl Transport for PinnedConsole {
 fn transport_error(status: u16, code: &str, acquiring: bool, request: bool) -> RuntimeError {
     if acquiring && status == 409 && code == "agent_leased_to_another_device" {
         RuntimeError::LeaseBusy
-    } else if code == CLOCK_BEHIND {
-        RuntimeError::Execution(CLOCK_BEHIND)
     } else if code == CLOCK_AHEAD {
         RuntimeError::Execution(CLOCK_AHEAD)
     } else if matches!(
@@ -1340,16 +1338,14 @@ fn transport_error(status: u16, code: &str, acquiring: bool, request: bool) -> R
         RuntimeError::Transport
     }
 }
-/// An answer without the server's date that read the authorization of a
-/// reply longer than any the server issues: this computer's clock is behind
-/// the server's. It is decided, and the runtime stops with this code, as asked
-/// again it reads the same; the service tries again later, when the clock may
-/// have been set. A lease read so is held to what was asked instead (see
-/// `device_execution`), and says nothing of the clock.
-const CLOCK_BEHIND: &str = "execution_clock_behind";
-/// A renewal of the session whose answer, by the server's date, found this
-/// computer's clock ahead by the whole authorization window. It is decided as
-/// a clock behind is, and the runtime stops with this code.
+/// A renewal of the session whose answer found this computer's clock ahead
+/// of the server's by the whole authorization window: by the server's date,
+/// or without it by more than the request took (see `proof_clock`). It is
+/// decided, and the runtime stops with this code, as asked again it reads the
+/// same; the service tries again later, when the clock may have been set. A
+/// clock behind ends nothing: a lease and a reply's authorization read
+/// without the date are held to their request and the session's proof (see
+/// `device_execution`).
 const CLOCK_AHEAD: &str = super::CLOCK_AHEAD_FAILURE.1;
 /// An execution lease that the wall clock ended while its count still had
 /// more than `LEASE_COUNT_SLACK` to run: the computer slept through its end,
@@ -6902,13 +6898,6 @@ for raw in sys.stdin:
                 matches!(transport_error(status, code, false, false), RuntimeError::Transport),
                 "{status} {code}"
             );
-        }
-        // A clock behind, which a reply's authorization can show, is decided,
-        // and the runtime says so.
-        for acquiring in [true, false] {
-            let behind = transport_error(409, CLOCK_BEHIND, acquiring, false);
-            assert!(matches!(behind, RuntimeError::Execution("execution_clock_behind")));
-            assert_eq!(failure_code(&Err(behind)), Some("execution_clock_behind"));
         }
         // As before, another device's lease is busy, not refused.
         assert!(matches!(

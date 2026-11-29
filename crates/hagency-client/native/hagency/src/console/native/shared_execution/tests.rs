@@ -84,6 +84,8 @@ pub(crate) struct State {
     lose_start: bool,
     /// The first ask of a start makes its record and loses its answer.
     lose_one_start: bool,
+    /// The epoch of the lease in force at each ask of a start.
+    start_epochs: Vec<u64>,
     false_start: bool,
     lose_work_result: bool,
     lose_completed_work_result: bool,
@@ -322,6 +324,7 @@ pub(crate) fn management(path: &str, body: &Value, s: &mut super::State) -> Opti
     if path.ends_with("/work/start") {
         assert_eq!(body["workDigest"], wh);
         s.shared.starts += 1;
+        s.shared.start_epochs.push(s.shared.activity_epoch);
         let newly_started = s.shared.work_starts.insert(w.id.clone());
         if s.shared.lose_start || std::mem::take(&mut s.shared.lose_one_start) {
             return None;
@@ -791,6 +794,51 @@ async fn native_shared_execution_runs_a_turn_once_when_the_answer_to_its_start_w
     assert_eq!(s.shared.receipts.len(), 1);
     drop(s);
     f.stop().await;
+}
+/// This fixture's leases last twenty-five seconds, so their renewal is due
+/// five seconds after each grant, and the start's asks stop there
+/// (`io::renewal_due_by`). That renewal always falls due within the start's
+/// asks, and it is made before the start is begun
+/// (`io::start_renewal_moment`): every ask of the start is made under the
+/// epoch it moved to, and none beside them. The answer to the first ask is
+/// lost, the start is asked again before the renewed lease's renewal is due,
+/// and the turn runs once. Begun past its renewal moment without it, the
+/// start was asked once, and its message stayed unknown.
+#[tokio::test]
+#[ignore = "requires explicitly built offline supervised probe"]
+async fn native_shared_execution_renews_before_the_start_and_asks_it_again_when_its_answer_is_lost() {
+    let (f, t, _) = fixture().await;
+    f.state.lock().unwrap().shared.lose_one_start = true;
+    t.poll_fixture(&f.registry, launch(&f, "text-renew"))
+        .await
+        .unwrap();
+    method_seen(&f, "turn/start").await;
+    std::fs::write(f._root.path().join("shared-probe/release-text"), b"release").unwrap();
+    stopped(&f).await;
+    let methods = std::fs::read_to_string(f._root.path().join("shared-probe/methods")).unwrap();
+    assert_eq!(methods.lines().filter(|m| *m == "turn/start").count(), 1);
+    let s = f.state.lock().unwrap();
+    assert_eq!(s.shared.starts, 2, "the start was asked again once");
+    let acknowledged = s.shared.ack_epoch.expect("the work was acknowledged");
+    let asked = s.shared.start_epochs.clone();
+    assert_eq!(asked.len(), 2);
+    assert!(asked[0] > acknowledged, "renewed before the start: {asked:?} after {acknowledged}");
+    assert_eq!(asked[1], asked[0], "no renewal beside the start");
+    assert_eq!(s.shared.receipts.len(), 1);
+    drop(s);
+    f.stop().await;
+}
+/// Waits until the start of the turn has been asked. This fixture's leases
+/// are renewed before every start (`io::start_renewal_moment`), so a test of
+/// a renewal that fails beside the turn makes it fail from then on.
+async fn start_asked(f: &Fixture) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while f.state.lock().unwrap().shared.starts == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the start was asked");
 }
 
 async fn method_seen(f: &Fixture, method: &str) {
@@ -1453,8 +1501,9 @@ async fn native_shared_interrupted_call_slow_admission_does_not_strand_unused_bu
 #[ignore = "requires explicit offline supervised runtime probe"]
 async fn native_shared_interrupted_call_failed_renewal_during_start_keeps_ack_and_usage() {
     let (f,t,_)=fixture().await;
-    f.state.lock().unwrap().shared.refuse_renewal=true;
     t.poll_fixture(&f.registry,launch(&f,"text-start-interrupt-usage")).await.unwrap();
+    start_asked(&f).await;
+    f.state.lock().unwrap().shared.refuse_renewal=true;
     stopped(&f).await;
     let state=f.state.lock().unwrap();
     assert_eq!(state.shared.starts,1);
@@ -1470,8 +1519,9 @@ async fn native_shared_interrupted_call_failed_renewal_during_start_keeps_ack_an
 #[ignore = "requires explicit offline supervised runtime probe"]
 async fn native_shared_interrupted_call_unresponsive_renewal_leaves_time_for_final_usage() {
     let (f,t,_)=fixture().await;
-    f.state.lock().unwrap().shared.delay_renewal_reply=true;
     t.poll_fixture(&f.registry,launch(&f,"text-interrupt-usage")).await.unwrap();
+    start_asked(&f).await;
+    f.state.lock().unwrap().shared.delay_renewal_reply=true;
     method_seen(&f,"turn/start").await;
     tokio::time::timeout(Duration::from_secs(35),async {
         loop {

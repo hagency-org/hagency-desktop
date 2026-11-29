@@ -160,7 +160,7 @@ impl StartLease {
     /// No driver renews its lease while the start is asked and its call
     /// issued: the Codex drivers renew only between their steps, and the
     /// Claude and Octos drivers hold the renewal across the start
-    /// (`claude_run::authority::Active::unrenewed`), since a renewal moves
+    /// (`claude_run::authority::Active::start_unrenewed`), since a renewal moves
     /// the epoch the start is taken and issued under. Asked again to the
     /// counted end, a late answer would come with the renewal long due and
     /// seconds of the lease left, and a start the server had just recorded

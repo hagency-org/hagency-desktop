@@ -486,76 +486,7 @@ async fn work(
         .claim(&scope, &work.id, &call_id)
         .map_err(|_| invalid())?;
     let queue = matrix.queue.clone();
-    // The start and the issue of its call run with no renewal beside them
-    // (`Active::unrenewed`): a renewal moves the lease's epoch, under which
-    // the server takes the start and the store issues the call. A renewal
-    // that is due comes first.
-    active.renew_if_due(cancel).await?;
-    let (b, p, state) = live.proof().await?;
-    let start = live.registry
-        .begin_shared_input_start(p, work.clone(), call.call_id, input.clone())
-        .await.map_err(store)?;
-    let issued = match active
-        .unrenewed(cancel, async {
-            // Each ask again takes a fresh proof of the same lease, and is
-            // not made past the latest moment of its renewal
-            // (`Lease::start_lease`).
-            let live = &live;
-            let fresh = move || async move {
-                let (b, p, state) = live.proof().await?;
-                Ok::<_, NativeError>((b, p, state.start_lease()))
-            };
-            let lease = state.start_lease();
-            #[cfg(feature = "shared-budget-execution")]
-            if live.authority.is_budget() {
-                return super::budget_context_io::start(
-                    &live.io,
-                    b,
-                    &live.registry,
-                    start,
-                    &work,
-                    &input,
-                    lease,
-                    fresh,
-                )
-                .await;
-            }
-            super::context_io::start(
-                &live.io,
-                b,
-                &live.registry,
-                start,
-                &work,
-                &input,
-                lease,
-                fresh,
-            )
-            .await
-        })
-        .await
-    {
-        Ok(issued) => issued,
-        Err(error) => {
-            super::io::ended_before_its_turn("issue", &error);
-            #[cfg(feature = "shared-budget-execution")]
-            if let Authority::Budget(_, delivery) = live.authority.as_ref()
-                && let Ok(Some(receipt)) = super::budget_work_io::refuse_unissued(
-                    &live.io,
-                    &live.registry,
-                    &delivery.command,
-                    &work,
-                    Some(&input),
-                )
-                .await
-            {
-                let _ = live
-                    .authority
-                    .report(&live.io, &live.registry, &work, &receipt)
-                    .await;
-            }
-            return Err(error);
-        }
-    };
+    let issued = start_and_issue(active, cancel, &live, &work, &input, call.call_id).await?;
     let text = issued.model_input().to_owned();
     let (mut host, mut capture) = bridge::capture(live.clone(), launch.policy, issued, session);
     let progress = capture.progress();
@@ -656,6 +587,91 @@ async fn work(
     result.map(|_| ())
 }
 
+/// The start of a turn and the issue of its call, as the Claude and Octos
+/// drivers make them. Both run with no renewal beside them
+/// (`Active::start_unrenewed`): a renewal moves the lease's epoch, under
+/// which the server takes the start and the store issues the call. A
+/// renewal that is due, or falls due within the start's asks, comes first.
+/// Each ask again takes a fresh proof of the same lease, and is not made
+/// past the latest moment of its renewal (`Lease::start_lease`). A start
+/// that ends without an issued call is named (`io::ended_before_its_turn`),
+/// and work under a budget is given back unissued.
+pub(in crate::console::native::shared_execution) async fn start_and_issue(
+    active: &mut Active,
+    cancel: &mut watch::Receiver<bool>,
+    live: &Live,
+    work: &SharedWorkItem,
+    input: &SharedPreparedInput,
+    call_id: String,
+) -> Result<SharedCallCustody, NativeError> {
+    let started = active
+        .start_unrenewed(
+            cancel,
+            move || async move {
+                let (b, p, state) = live.proof().await?;
+                let attempt = live
+                    .registry
+                    .begin_shared_input_start(p, work.clone(), call_id, input.clone())
+                    .await
+                    .map_err(store)?;
+                Ok::<_, NativeError>((b, attempt, state.start_lease()))
+            },
+            move |(b, attempt, lease)| async move {
+                let fresh = move || async move {
+                    let (b, p, state) = live.proof().await?;
+                    Ok::<_, NativeError>((b, p, state.start_lease()))
+                };
+                #[cfg(feature = "shared-budget-execution")]
+                if live.authority.is_budget() {
+                    return super::budget_context_io::start(
+                        &live.io,
+                        b,
+                        &live.registry,
+                        attempt,
+                        work,
+                        input,
+                        lease,
+                        fresh,
+                    )
+                    .await;
+                }
+                super::context_io::start(
+                    &live.io,
+                    b,
+                    &live.registry,
+                    attempt,
+                    work,
+                    input,
+                    lease,
+                    fresh,
+                )
+                .await
+            },
+        )
+        .await?;
+    let error = match started {
+        Ok(issued) => return Ok(issued),
+        Err(error) => error,
+    };
+    super::io::ended_before_its_turn("issue", &error);
+    #[cfg(feature = "shared-budget-execution")]
+    if let Authority::Budget(_, delivery) = live.authority.as_ref()
+        && let Ok(Some(receipt)) = super::budget_work_io::refuse_unissued(
+            &live.io,
+            &live.registry,
+            &delivery.command,
+            work,
+            Some(input),
+        )
+        .await
+    {
+        let _ = live
+            .authority
+            .report(&live.io, &live.registry, work, &receipt)
+            .await;
+    }
+    Err(error)
+}
 pub(in crate::console::native::shared_execution) async fn finish_after_stop<F: std::future::Future>(
     future: F,
     deadline: Instant,

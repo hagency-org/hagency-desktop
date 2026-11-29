@@ -359,16 +359,21 @@ pub struct AgentMessageAuthorization {
     #[serde(skip)]
     pub held_until: Option<std::time::Instant>,
 }
-/// The longest a message authorization may last. The server issues thirty
-/// seconds or less.
+/// The longest a message authorization may last by the server's date.
 const MAX_MESSAGE_AUTHORIZATION_MS: i64 = 60_000;
+/// The longest the server issues a message authorization for.
+const ISSUED_MESSAGE_AUTHORIZATION_MS: i64 = 30_000;
 /// Where a message authorization that ends at `valid_until_ms` ends here. It
 /// is read as an execution lease is: counted from its request with the
-/// server's date, or without it held to `proof_end` (see `lease_end`), and
-/// ended early by the wall clock, which lengthens and refuses none. The
-/// server cuts it to the session too. One longer than any the server issues
-/// is refused: by the server's own date, as an answer this host cannot hold;
-/// without that date, as this computer's clock being behind the server's.
+/// server's date; without it, held to `proof_end` (see `lease_end`) and to
+/// the longest the server issues one for, counted from the request, as an
+/// undated lease is held to what was asked (`undated_lease_end`); and ended
+/// early by the wall clock, which lengthens and refuses none. The server cuts
+/// it to the session too. One that the server's own date reads as longer
+/// than any it issues is an answer this host cannot hold, and is refused.
+/// Without the date, a reading that long is this computer's clock behind the
+/// server's, and the authorization is held to those ends all the same: it is
+/// refused for nothing, as an undated lease is not.
 fn message_end(
     valid_until_ms: i64,
     clock: AnswerClock,
@@ -377,9 +382,17 @@ fn message_end(
     proof_end: std::time::Instant,
 ) -> Result<std::time::Instant, DeviceError> {
     let (granted, end) = lease_end(valid_until_ms, clock, now, local_ms, proof_end);
-    if granted > MAX_MESSAGE_AUTHORIZATION_MS + 1_000 && clock.server_second_ms.is_none() {
-        Err(error(409, "execution_clock_behind"))
-    } else if granted <= 0 || granted > MAX_MESSAGE_AUTHORIZATION_MS + 1_000 {
+    if granted <= 0 {
+        Err(error(502, "execution_scope_mismatch"))
+    } else if clock.server_second_ms.is_none() {
+        if granted > MAX_MESSAGE_AUTHORIZATION_MS + 1_000 {
+            tracing::debug!(
+                authorization_ends_in_ms = granted,
+                "An undated reply authorization reads longer than any the server issues, as on a computer whose clock is behind; it is held to its request and the session's proof"
+            );
+        }
+        Ok(undated_lease_end(end, clock, ISSUED_MESSAGE_AUTHORIZATION_MS))
+    } else if granted > MAX_MESSAGE_AUTHORIZATION_MS + 1_000 {
         Err(error(502, "execution_scope_mismatch"))
     } else {
         Ok(end)
@@ -1764,10 +1777,11 @@ mod processing_tests {
             message_end(1_030_000, dated(1_000_000), now, 940_400, far),
             Ok(started + Duration::from_millis(29_000))
         );
-        // Without the date that reading is all there is: the clock is behind.
+        // Without the date that reading is all there is: held to 30 s from
+        // the request (`an_undated_reply_authorization_that_reads_long_is_held_not_refused`).
         assert_eq!(
-            message_end(1_030_000, undated, now, 940_400, far).unwrap_err(),
-            error(409, "execution_clock_behind")
+            message_end(1_030_000, undated, now, 940_400, far),
+            Ok(started + Duration::from_millis(30_000))
         );
         // Behind by 5 s, it reads 35 s, which is not refused, and is held no
         // later than the proof in hand, which ends no later than the server's
@@ -1808,17 +1822,72 @@ mod processing_tests {
         }});
         let clock = AnswerClock { started: std::time::Instant::now(), server_second_ms: Some(second as u64) };
         let Ok(DeviceResponse::MessageAuthorized(proof)) =
-            parse_response(&op, answer.clone(), &device, clock)
+            parse_response(&op, answer, &device, clock)
         else {
             panic!("an authorization of 30 s by the server's date was refused");
         };
         let held = proof.held_until.unwrap();
         assert!(held >= clock.started + Duration::from_millis(29_000));
         assert!(held < clock.started + Duration::from_millis(30_000));
+    }
+    #[test]
+    fn an_undated_reply_authorization_that_reads_long_is_held_not_refused() {
+        let started = std::time::Instant::now();
+        let now = started + Duration::from_millis(400);
+        let undated = AnswerClock { started, server_second_ms: None };
+        let far = started + Duration::from_secs(3_600);
+        // Behind a proxy that drops the date, on a clock a minute behind: the
+        // server's 30 s read as 90 s. It was refused as
+        // `execution_clock_behind`, which ended the run, though the
+        // authorization was held to the proof in hand all the same. It is
+        // held to the longest the server issues one for, counted from its
+        // request, and to the proof.
         assert_eq!(
-            parse_response(&op, answer, &device, AnswerClock::undated()).err().unwrap(),
-            error(409, "execution_clock_behind")
+            message_end(1_030_000, undated, now, 940_400, far),
+            Ok(started + Duration::from_millis(30_000))
         );
+        let proof_end = started + Duration::from_millis(12_000);
+        assert_eq!(message_end(1_030_000, undated, now, 940_400, proof_end), Ok(proof_end));
+        // So whatever the reading, it ends here by those, never later; and a
+        // clock ahead may still end it early.
+        for local_ms in [-3_000_000, 0, 940_400, 1_000_400] {
+            let end = message_end(1_030_000, undated, now, local_ms, far).unwrap();
+            assert!(end <= started + Duration::from_millis(30_000), "{local_ms}");
+        }
+        assert_eq!(
+            message_end(1_030_000, undated, now, 1_020_400, far),
+            Ok(started + Duration::from_millis(9_600))
+        );
+        // One this clock reads as over says nothing it could hold.
+        assert_eq!(
+            message_end(1_030_000, undated, now, 1_030_400, far).unwrap_err(),
+            error(502, "execution_scope_mismatch")
+        );
+        // Read from an answer without the date, on a clock a minute behind.
+        let op = DeviceOperation::AuthorizeMessage {
+            lease: LeaseRef { agent_id: "agent-a".into(), epoch: 3 },
+            binding_id: "binding-a".into(), binding_generation: 4,
+            room_id: "!room:example.test".into(), puppet_mxid: "@agent:example.test".into(),
+        };
+        let device = super::super::server_login::fixture_device(
+            "https://example.test/", "owner-subject", "@owner:example.test",
+        )
+        .0;
+        let answer = json!({"authorization":{
+            "agentId":"agent-a","bindingId":"binding-a","bindingGeneration":4,
+            "roomId":"!room:example.test","puppetMxid":"@agent:example.test",
+            "encrypted":false,"leaseEpoch":3,"deviceGeneration":1,
+            "validUntilMs":now_ms().unwrap() + 90_000
+        }});
+        let clock = AnswerClock::undated();
+        let Ok(DeviceResponse::MessageAuthorized(proof)) =
+            parse_response(&op, answer, &device, clock)
+        else {
+            panic!("an undated authorization that reads long was refused");
+        };
+        let held = proof.held_until.unwrap();
+        assert!(held <= clock.started + Duration::from_millis(30_000));
+        assert!(held <= device.valid_until());
     }
     #[test]
     fn encrypted_candidate_confirmation_accepts_real_matrix_event_ids() {
