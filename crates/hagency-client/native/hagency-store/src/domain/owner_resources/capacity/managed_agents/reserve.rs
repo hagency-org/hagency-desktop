@@ -172,7 +172,9 @@ fn authority(
             != c.grant_receipt_digest
         || authorize_resource(db, &e.profile, &e.resource_id).is_err()
         || resource_revision(db, &e.resource_id)? != e.resource_revision
-        || now < grant.period_start_ms
+        // The period's start is not read on this clock: the server offers the
+        // reservation only inside the grant's period on its own clock, and a
+        // project's grant was made here inside its period (ADR 0016, rule 4).
         || now >= grant.period_end_ms
         || now >= grant.delegation_expires_at_ms
     {
@@ -224,9 +226,16 @@ fn pool_authority(db: &Connection, d: &VerifiedManagedAgentDelivery, now: u64) -
     let grant = c.pool_grant.as_ref().ok_or(Error::LocalAuthority)?;
     // The issue time is the server's: a clock behind refuses none.
     if !e.matches(grant) || now >= c.expires_at_ms
-        || now < grant.period_start_ms || now >= grant.period_end_ms
+        || now >= grant.period_end_ms
         || now >= grant.delegation_expires_at_ms {
         return Ok(Some("authority_changed"));
+    }
+    // The server issued it inside the grant's period (`validate`). Until this
+    // clock reaches that period, as it must before a renewal is accounted
+    // here, the reservation waits: nothing is saved, and the server offers it
+    // again (ADR 0016, rule 4).
+    if now < grant.period_start_ms {
+        return Err(Error::Busy);
     }
     let saved: Option<(String, String, bool, String)> = db.query_row(
         "SELECT profile,receipt,active,accounting_mode FROM owner_capacity_grants WHERE id=?1",
@@ -238,9 +247,12 @@ fn pool_authority(db: &Connection, d: &VerifiedManagedAgentDelivery, now: u64) -
     // server redelivers after its lease, once publication observation flips it.
     match super::super::succession::row(db, &grant.grant_id)? {
         Some(link) if link.state == super::super::succession::State::Pending => return Err(Error::Busy),
-        Some(link) if link.state != super::super::succession::State::Effective || link.effective_from_ms > now => {
+        Some(link) if link.state != super::super::succession::State::Effective => {
             return Ok(Some("authority_changed"));
         }
+        // Effective from a time this clock has not reached: an amendment this
+        // computer took before its clock stepped back. It waits the same way.
+        Some(link) if link.effective_from_ms > now => return Err(Error::Busy),
         _ => {}
     }
     let next = super::super::succession::live_successor(db, &grant.grant_id)?;

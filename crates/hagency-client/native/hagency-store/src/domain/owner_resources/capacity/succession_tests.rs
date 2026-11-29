@@ -818,3 +818,44 @@ async fn a_replaced_grant_stops_blocking_pool_deletion_once_its_chain_is_closed(
     assert_eq!(blocker(&f).await, None);
     f.registry.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_reserve_under_a_renewal_waits_for_its_month_on_this_clock() {
+    let f = chain(1000, 700).await;
+    child(&f, &f.root, "carried", 300).await;
+    let r = renew_at(&f, &f.root, "chain_renewal", 600, in_window(&f.root)).await.unwrap();
+    confirm(&f, "chain_renewal").await;
+    let end = f.root.period_end_ms;
+    // Issued by the server 10 seconds into the new month; this computer's
+    // clock is 20 seconds behind, still in the old month.
+    let mut c = command(&f, &r, "next_month", 300);
+    c.issued_at_ms = end + 10_000;
+    let clock = f.registry.skew_clock(0).await;
+    clock.store(end - 10_000, std::sync::atomic::Ordering::SeqCst);
+    let early = reserve(&f, c.clone()).await;
+    assert!(matches!(early, Err(Error::Busy)), "{early:?}");
+    // Nothing was saved. Once this clock reaches the month the same command
+    // is taken, beside the child the renewal carries.
+    clock.store(end + 10_000, std::sync::atomic::Ordering::SeqCst);
+    let saved = reserve(&f, c).await.unwrap();
+    assert_eq!((saved.state.as_str(), saved.reason), ("reserved", None));
+    f.registry.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_reserve_under_an_amendment_waits_while_this_clock_reads_before_it() {
+    let f = chain(1000, 700).await;
+    let a = amend(&f, &f.root, "chain_amend", 800).await.unwrap();
+    let state = confirm(&f, "chain_amend").await;
+    // This computer took the amendment, then its clock stepped back 10
+    // seconds; the server's command came after the amendment.
+    let c = command(&f, &a, "stepped_back", 100);
+    let clock = f.registry.skew_clock(0).await;
+    clock.store(state.effective_from_ms - 10_000, std::sync::atomic::Ordering::SeqCst);
+    let early = reserve(&f, c.clone()).await;
+    assert!(matches!(early, Err(Error::Busy)), "{early:?}");
+    drop(clock);
+    let saved = reserve(&f, c).await.unwrap();
+    assert_eq!((saved.state.as_str(), saved.reason), ("reserved", None));
+    f.registry.shutdown().await.unwrap();
+}
