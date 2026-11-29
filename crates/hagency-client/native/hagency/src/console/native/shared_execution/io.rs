@@ -743,6 +743,19 @@ pub(super) fn wall_held(step: &'static str, until: Instant, wall_end_ms: u64) ->
     );
     Err(failure(409, "shared_execution_expired"))
 }
+/// How often a wait under an activity lease looks at the wall clock. The
+/// wait's timers count only awake time. After a sleep through the lease's
+/// end, they first fire at its next renewal moment, up to ten seconds of
+/// awake time later. Looked at each second, the turn ends within a second
+/// of waking.
+pub(super) const WALL_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
+/// A wait's look at the wall clock: `wall_held` for the turn under the lease,
+/// after setting `next`, the moment of the next look. A wait looks when it
+/// begins, so a run of short waits looks as often as one long wait does.
+pub(super) fn wall_look(next: &mut Instant, until: Instant, wall_end_ms: u64) -> Result<(), NativeError> {
+    *next = Instant::now() + WALL_LOOK;
+    wall_held("wait", until, wall_end_ms)
+}
 /// The lease a Codex turn holds now, by its ends on both clocks, for the
 /// steps that run while the driver renews that lease beside them: the run
 /// controls, the delivery of the turn's messages, and the opening of its
@@ -1603,6 +1616,20 @@ mod settle_tests {
         assert_eq!((ended.status, ended.code.as_str()), (409, "shared_execution_expired"));
         held.renewed(until, now + 3_600_000);
         assert!(beside.check("control").is_ok());
+    }
+
+    /// A wait's look at the wall clock sets its next look a second ahead,
+    /// and ends the turn once that clock has ended the lease.
+    #[test]
+    fn a_wait_looks_at_the_wall_clock_once_a_second() {
+        let now = hagency_store::owner_resources::wall_clock_ms().unwrap();
+        let until = Instant::now() + Duration::from_secs(100);
+        let mut next = Instant::now();
+        assert!(wall_look(&mut next, until, now + 3_600_000).is_ok());
+        let ahead = next.saturating_duration_since(Instant::now());
+        assert!(ahead > Duration::from_millis(500) && ahead <= WALL_LOOK, "{ahead:?}");
+        let ended = wall_look(&mut next, until, now - 1).unwrap_err();
+        assert_eq!((ended.status, ended.code.as_str()), (409, "shared_execution_expired"));
     }
 
     /// A request that left and got no answer was not refused. The step is

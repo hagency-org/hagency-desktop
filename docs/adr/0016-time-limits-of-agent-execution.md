@@ -614,10 +614,13 @@ decided.
 - A computer whose clock is ahead holds what its clock leaves of each lease
   (Desktop #243 and #251), and renews it by rule 2 before that runs out. Only
   a clock ahead by the whole lease loses it, and every process then ends at
-  its first lease. After a sleep through a lease's end, the turn ends by its
-  next renewal moment, at most ten seconds of awake time (plus up to three
-  seconds while a Claude turn is interrupted), whether or not the server
-  answers. On every driver, the lease is first read on the wall clock by
+  its first lease. After a sleep through a lease's end, the turn ends within
+  a second of waking (plus up to three seconds while a Claude turn is
+  interrupted), whether or not the server answers. Every wait under the
+  lease looks at the wall clock when it begins and once a second after.
+  Without these looks, the wait's timers, which count only awake time, first
+  fired at the next renewal moment, up to ten seconds later. On every driver,
+  the lease is first read on the wall clock by
   every step that asks the server under it: its proof and renewal, the check
   of a room call, the scope of the idle pass of a turn with owner approvals,
   an approval's registration and reading, a tool's permission, the delivery
