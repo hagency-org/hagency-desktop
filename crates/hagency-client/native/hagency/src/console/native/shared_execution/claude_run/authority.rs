@@ -460,6 +460,153 @@ trait LeaseDriver: Send {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The exchanges before a turn, made with the renewal beside them, as
+    /// the Claude and Octos drivers make them (`Io::asked_again_renewed`),
+    /// against a server that takes them only under the epoch in force.
+    mod renewed_beside {
+        use super::*;
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+        /// A lease whose renewal moves its epoch on the server as soon as it
+        /// is sent, and here only once its answer is taken, as `Active::renew`
+        /// does. A renewal dropped before its answer is sent again as the
+        /// same renewal, which the server answers without moving the epoch
+        /// again.
+        struct Renewing {
+            until: Instant,
+            renew_at: Instant,
+            server: Arc<AtomicU64>,
+            here: Arc<AtomicU64>,
+            sent: bool,
+        }
+        impl Renewing {
+            fn due_in(after: Duration) -> Self {
+                Self {
+                    until: Instant::now() + Duration::from_secs(30),
+                    renew_at: Instant::now() + after,
+                    server: Arc::new(AtomicU64::new(1)),
+                    here: Arc::new(AtomicU64::new(1)),
+                    sent: false,
+                }
+            }
+        }
+        impl LeaseDriver for Renewing {
+            fn times(&self) -> (Instant, Instant) {
+                (self.until, self.renew_at)
+            }
+            fn transient(&self, _: &NativeError) -> bool {
+                false
+            }
+            async fn renew(&mut self) -> Result<(), NativeError> {
+                if !std::mem::replace(&mut self.sent, true) {
+                    self.server.fetch_add(1, Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                self.sent = false;
+                self.here
+                    .store(self.server.load(Ordering::SeqCst), Ordering::SeqCst);
+                self.renew_at = Instant::now() + Duration::from_secs(60);
+                Ok(())
+            }
+        }
+        /// An exchange the server takes only under the epoch in force, as it
+        /// takes a poll, an acknowledgement and a context
+        /// (`require_activity`).
+        async fn exchange(
+            server: &AtomicU64,
+            under: u64,
+            under_way: Duration,
+        ) -> Result<u64, NativeError> {
+            tokio::time::sleep(under_way).await;
+            if under == server.load(Ordering::SeqCst) {
+                Ok(under)
+            } else {
+                Err(failure(409, "shared_activity_expired_or_changed"))
+            }
+        }
+        /// The exchange asked as a driver's block asks it: with the epoch of
+        /// each proof read (`renewed`, as `Io::asked_again_renewed` does), or
+        /// without, as `Io::asked_again` does. Each ask is counted.
+        async fn asked(
+            renewed: bool,
+            server: &AtomicU64,
+            here: &AtomicU64,
+            asks: &AtomicU32,
+            under_way: Duration,
+        ) -> Result<u64, NativeError> {
+            io::ask_again(
+                |_: &NativeError| false,
+                move |epoch: &u64| renewed.then_some(*epoch),
+                Instant::now() + Duration::from_secs(20),
+                here.load(Ordering::SeqCst),
+                move || async move { Ok::<_, NativeError>(here.load(Ordering::SeqCst)) },
+                move |under| {
+                    asks.fetch_add(1, Ordering::SeqCst);
+                    exchange(server, under, under_way)
+                },
+            )
+            .await
+        }
+        /// The renewal is applied while an exchange is under way. The server
+        /// refuses the exchange under the epoch the renewal replaced. Read
+        /// without the epoch, that refusal ended the run that the exchange
+        /// was for. Read with it, it is this process's own: the exchange is
+        /// asked again under the epoch the renewal moved to, and answered.
+        #[tokio::test]
+        async fn an_exchange_refused_while_a_renewal_beside_it_was_applied_is_asked_again() {
+            let (_send, mut cancel) = watch::channel(false);
+            let under_way = Duration::from_millis(300);
+
+            let mut driver = Renewing::due_in(Duration::from_millis(20));
+            let (server, here) = (driver.server.clone(), driver.here.clone());
+            let asks = AtomicU32::new(0);
+            let error = wait(&mut driver, &mut cancel, asked(false, &server, &here, &asks, under_way))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "shared_activity_expired_or_changed");
+            assert_eq!(asks.load(Ordering::SeqCst), 1);
+
+            let mut driver = Renewing::due_in(Duration::from_millis(20));
+            let (server, here) = (driver.server.clone(), driver.here.clone());
+            let asks = AtomicU32::new(0);
+            let answered = wait(&mut driver, &mut cancel, asked(true, &server, &here, &asks, under_way))
+                .await
+                .unwrap();
+            assert_eq!(answered, 2);
+            assert_eq!(asks.load(Ordering::SeqCst), 2);
+        }
+        /// The step before ends while the renewal beside it has been applied
+        /// by the server and its answer not yet taken here, so `wait` drops
+        /// that renewal. The next exchange goes out under the epoch the
+        /// server replaced and is refused. The renewal, sent again beside it,
+        /// is answered with the epoch it moved to, and the exchange is asked
+        /// again under that epoch.
+        #[tokio::test]
+        async fn an_exchange_after_a_renewal_dropped_unanswered_is_asked_again() {
+            let (_send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::ZERO);
+            let (server, here) = (driver.server.clone(), driver.here.clone());
+            wait(&mut driver, &mut cancel, async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                (server.load(Ordering::SeqCst), here.load(Ordering::SeqCst)),
+                (2, 1),
+                "the server applied the renewal, and its answer was not taken here"
+            );
+            let asks = AtomicU32::new(0);
+            let under_way = Duration::from_millis(10);
+            let answered = wait(&mut driver, &mut cancel, asked(true, &server, &here, &asks, under_way))
+                .await
+                .unwrap();
+            assert_eq!(answered, 2);
+            assert_eq!(asks.load(Ordering::SeqCst), 2);
+            assert_eq!(server.load(Ordering::SeqCst), 2, "the renewal sent again moved no epoch");
+        }
+    }
     struct Driver {
         until: Instant,
         renew_at: Instant,

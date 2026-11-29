@@ -262,13 +262,15 @@ async fn work(
         let found = active
             .wait(cancel, async {
                 // The poll, the binding and the acknowledgement are asked again when
-                // they get no answer (`Io::asked_again`). The lease is renewed beside
-                // this block, so each attempt reads the lease as it then is.
+                // they get no answer, and when the server refused them under the epoch
+                // that this process's renewal replaced (`Io::asked_again_renewed`). The
+                // lease is renewed beside this block, so each attempt reads the lease as
+                // it then is.
                 let live = &live;
                 let first = live.proof().await?;
                 let (b, p, state, reply) = live
                     .io
-                    .asked_again(first.2.until, first, || live.proof(), |(b, p, state)| async move {
+                    .asked_again_renewed(first.2.until, first, |held| held.2.lease.authority.epoch, || live.proof(), |(b, p, state)| async move {
                         let reply: Timed<io::WorkReply> = b
                             .upload(
                                 live.authority.work_poll(state.lease.authority.clone()),
@@ -283,12 +285,12 @@ async fn work(
                 };
                 w.validate().map_err(store)?;
                 let (b, state) = if cfg!(feature = "shared-intake") {
-                    // Only the exchange is asked again (`Io::asked_again`); this host's
+                    // Only the exchange is asked again (`Io::asked_again_renewed`); this host's
                     // record of the binding is made once, so a refusal of its own decides.
                     let work = &w;
                     let (b, p, state, binding) = live
                         .io
-                        .asked_again(state.until, (b, p, state), || live.proof(), |(b, p, state)| async move {
+                        .asked_again_renewed(state.until, (b, p, state), |held| held.2.lease.authority.epoch, || live.proof(), |(b, p, state)| async move {
                             #[cfg(feature = "shared-budget-execution")]
                             if live.authority.is_budget() {
                                 let binding = super::demands::budget_binding(&b, work, state.until).await?;
@@ -323,9 +325,10 @@ async fn work(
                 let (work_id, work_digest) = (w.id.clone(), digest(&w)?);
                 let ack: Timed<io::AckReply> = live
                     .io
-                    .asked_again(
+                    .asked_again_renewed(
                         state.until,
                         (b, state),
+                        |held| held.1.lease.authority.epoch,
                         || async { live.proof().await.map(|(b, _, state)| (b, state)) },
                         |(b, state)| {
                             let (work_id, work_digest) = (work_id.clone(), work_digest.clone());
@@ -362,7 +365,7 @@ async fn work(
     };
     let plaintext_input = if !work.encrypted {
         active.wait(cancel, async {
-            // Only the exchanges are asked again (`Io::asked_again`); this host's
+            // Only the exchanges are asked again (`Io::asked_again_renewed`); this host's
             // record of the input is made once, so a refusal of its own decides: a
             // context for another thread is refused at once.
             let live = &live;
@@ -370,7 +373,7 @@ async fn work(
             let first = live.proof().await?;
             let (p, context) = live
                 .io
-                .asked_again(first.2.until, first, || live.proof(), |(b, p, state)| async move {
+                .asked_again_renewed(first.2.until, first, |held| held.2.lease.authority.epoch, || live.proof(), |(b, p, state)| async move {
                     #[cfg(feature = "shared-budget-execution")]
                     if live.authority.is_budget() {
                         let context =

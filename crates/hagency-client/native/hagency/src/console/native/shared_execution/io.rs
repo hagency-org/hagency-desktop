@@ -552,6 +552,9 @@ impl Io {
     ///
     /// `step` takes the proof and keeps it only while it runs, so nothing is
     /// held during the wait.
+    ///
+    /// For a driver that renews the lease only between its steps (Codex).
+    /// One that renews it beside these exchanges uses `asked_again_renewed`.
     pub(super) async fn asked_again<P, T, N, NF, S, SF>(
         &self,
         until: Instant,
@@ -565,17 +568,50 @@ impl Io {
         S: Fn(P) -> SF,
         SF: std::future::Future<Output = Result<T, NativeError>>,
     {
-        let mut proof = first;
-        loop {
-            match step(proof).await {
-                Err(error) if self.transient(&error) && Instant::now() + RETRY_GAP < until => {
-                    tracing::info!(code = %error.code, said = ?error.said(), "Pooled work step before its turn got no answer; asking again");
-                    tokio::time::sleep(RETRY_GAP).await;
-                    proof = next().await?;
-                }
-                result => return result,
-            }
-        }
+        ask_again(|error: &NativeError| self.transient(error), |_: &P| None, until, first, next, step).await
+    }
+    /// `asked_again` for a driver that renews the lease beside these
+    /// exchanges: the Claude and Octos drivers poll, bind, acknowledge and
+    /// take the context inside `claude_run::authority::Active::wait`. Each
+    /// renewal moves the lease's epoch, and the server takes these exchanges
+    /// only under the epoch in force (`shared_activity_expired_or_changed`).
+    /// So one is refused when a renewal is applied while it is under way.
+    /// It is also refused when it goes out under the epoch of a renewal
+    /// that the server applied but whose answer this host had not taken
+    /// when the step before ended: `wait` then dropped that renewal, and
+    /// sends it again beside this step.
+    ///
+    /// Such a refusal is this process's own doing, not the server's word on
+    /// the exchange, so the exchange counts as not asked. After the gap it
+    /// is asked again under a fresh proof, if that proof carries a later
+    /// epoch than the one `epoch` reads from the proof it was refused
+    /// under. When the epoch has not moved, an owner's stop or the sweep of
+    /// ended leases refused it, and the refusal is handed on. The server
+    /// answers these exchanges again with what it answered the first time,
+    /// so asking one again is safe.
+    pub(super) async fn asked_again_renewed<P, T, N, NF, S, SF>(
+        &self,
+        until: Instant,
+        first: P,
+        epoch: impl Fn(&P) -> u64,
+        next: N,
+        step: S,
+    ) -> Result<T, NativeError>
+    where
+        N: Fn() -> NF,
+        NF: std::future::Future<Output = Result<P, NativeError>>,
+        S: Fn(P) -> SF,
+        SF: std::future::Future<Output = Result<T, NativeError>>,
+    {
+        ask_again(
+            |error: &NativeError| self.transient(error),
+            |held: &P| (!self.revoked()).then(|| epoch(held)),
+            until,
+            first,
+            next,
+            step,
+        )
+        .await
     }
     /// The start of a turn, asked under the store's attempt, and asked again
     /// with the same attempt within this process while an ask is not decided
@@ -789,6 +825,15 @@ pub(super) const START_ASKED_AGAIN: u32 = 3;
 /// "not started": that the work never began is the server's own record,
 /// which it answers with `shared_work_definitively_not_started`, and that
 /// code is handed on unchanged too.
+///
+/// Unlike the exchanges before it (`ask_again`), the start is not asked
+/// again when the server refuses the epoch it was asked under
+/// (`EPOCH_REPLACED`). No renewal runs beside the start and its issue
+/// (`context_io::StartLease`), and a renewal that a step before left
+/// unanswered is still due, so it is sent again and answered before the
+/// first ask (`claude_run::authority::Active::renew_if_due`). So this
+/// process did not move that epoch, and the refusal is the server's: an
+/// owner's stop or the sweep of ended leases.
 async fn ask_start<H, T, AF, NF>(
     transient: impl Fn(&NativeError) -> bool,
     first: H,
@@ -820,6 +865,66 @@ where
         tracing::info!(code = %error.code, ?said, asked_again, "The start of a pooled turn got no answer; asking again within its process");
         tokio::time::sleep(RETRY_GAP).await;
         held = again(back, said == crate::console::native::Said::NoAnswer).await?;
+    }
+}
+
+/// The server's refusal of an exchange made under an epoch of the lease
+/// that is not the one in force (`require_activity`).
+const EPOCH_REPLACED: &str = "shared_activity_expired_or_changed";
+
+/// The rule behind `Io::asked_again` and `Io::asked_again_renewed`, apart
+/// from `Io` so it can be tested. A failure that `transient` accepts is
+/// asked again after `RETRY_GAP` under a fresh proof (`next`), while one
+/// more gap fits before `until`. So is a refusal of the epoch the exchange
+/// was made under (`EPOCH_REPLACED`), when `epoch` reads one from the proof
+/// it was made under and the fresh proof taken after the gap carries a
+/// later one: this process's own renewal moved it. Any other result is
+/// handed on as it is.
+pub(super) async fn ask_again<P, T, N, NF, S, SF>(
+    transient: impl Fn(&NativeError) -> bool,
+    epoch: impl Fn(&P) -> Option<u64>,
+    until: Instant,
+    first: P,
+    next: N,
+    step: S,
+) -> Result<T, NativeError>
+where
+    N: Fn() -> NF,
+    NF: std::future::Future<Output = Result<P, NativeError>>,
+    S: Fn(P) -> SF,
+    SF: std::future::Future<Output = Result<T, NativeError>>,
+{
+    let mut proof = first;
+    loop {
+        let under = epoch(&proof);
+        let error = match step(proof).await {
+            Err(error) if Instant::now() + RETRY_GAP < until => error,
+            result => return result,
+        };
+        if transient(&error) {
+            tracing::info!(code = %error.code, said = ?error.said(), "Pooled work step before its turn got no answer; asking again");
+            tokio::time::sleep(RETRY_GAP).await;
+            proof = next().await?;
+            continue;
+        }
+        let replaced = error.code == EPOCH_REPLACED;
+        let Some(under) = under.filter(|_| replaced) else {
+            return Err(error);
+        };
+        tokio::time::sleep(RETRY_GAP).await;
+        let fresh = next().await?;
+        match epoch(&fresh) {
+            Some(renewed) if renewed > under => {
+                tracing::info!(
+                    code = %error.code,
+                    refused_under = under,
+                    epoch = renewed,
+                    "Pooled work step before its turn was refused under the epoch this process's renewal replaced; asking again"
+                );
+                proof = fresh;
+            }
+            _ => return Err(error),
+        }
     }
 }
 
@@ -1448,6 +1553,94 @@ mod settle_tests {
         let error = settle(until, transient_boundary, || async {
             flaky(&calls, 2, "shared_activity_expired_or_changed")
         })
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "shared_activity_expired_or_changed");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// An exchange before the turn, refused under the epoch that this
+    /// process's own renewal replaced (`ask_again`): the fresh proof taken
+    /// after the gap carries the later epoch, so the refusal was no word on
+    /// the exchange, and it is asked again under that proof. Read with no
+    /// epoch, as by a driver that renews only between its steps, the same
+    /// refusal is handed on at once.
+    #[tokio::test(start_paused = true)]
+    async fn an_exchange_refused_under_an_epoch_its_own_renewal_replaced_is_asked_again() {
+        let calls = AtomicU32::new(0);
+        let under = std::sync::Mutex::new(Vec::new());
+        let until = Instant::now() + Duration::from_secs(20);
+        let answered = ask_again(
+            transient_boundary,
+            |epoch: &u64| Some(*epoch),
+            until,
+            1_u64,
+            || async { Ok::<_, NativeError>(2_u64) },
+            |epoch| {
+                under.lock().unwrap().push(epoch);
+                async { flaky(&calls, 1, "shared_activity_expired_or_changed") }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(answered, 2);
+        assert_eq!(*under.lock().unwrap(), [1, 2]);
+
+        let calls = AtomicU32::new(0);
+        let error = ask_again(
+            transient_boundary,
+            |_: &u64| None,
+            until,
+            1_u64,
+            || async { Ok::<_, NativeError>(2_u64) },
+            |_| async { flaky(&calls, 1, "shared_activity_expired_or_changed") },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "shared_activity_expired_or_changed");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The same refusal when no renewal of this process moved the epoch: the
+    /// fresh proof carries the epoch the exchange was refused under. An
+    /// owner's stop or the sweep of ended leases refused it, and the refusal
+    /// is handed on after one look at the fresh proof. Any other refusal is
+    /// handed on at once, and so is this one once no gap fits before the
+    /// end of the lease.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_of_an_epoch_no_renewal_moved_is_handed_on() {
+        let until = Instant::now() + Duration::from_secs(20);
+        for (code, fresh, asked) in [
+            ("shared_activity_expired_or_changed", 1, 1),
+            ("agent_period_changed", 0, 1),
+        ] {
+            let (calls, proofs) = (AtomicU32::new(0), AtomicU32::new(0));
+            let error = ask_again(
+                transient_boundary,
+                |epoch: &u64| Some(*epoch),
+                until,
+                1_u64,
+                || async {
+                    proofs.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, NativeError>(1_u64)
+                },
+                |_| async { flaky(&calls, 1, code) },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, code);
+            assert_eq!(calls.load(Ordering::SeqCst), asked, "{code}");
+            assert_eq!(proofs.load(Ordering::SeqCst), fresh, "{code}");
+        }
+        let calls = AtomicU32::new(0);
+        let error = ask_again(
+            transient_boundary,
+            |epoch: &u64| Some(*epoch),
+            Instant::now() + Duration::from_secs(1),
+            1_u64,
+            || async { Ok::<_, NativeError>(2_u64) },
+            |_| async { flaky(&calls, 1, "shared_activity_expired_or_changed") },
+        )
         .await
         .unwrap_err();
         assert_eq!(error.code, "shared_activity_expired_or_changed");
