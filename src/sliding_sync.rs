@@ -3719,11 +3719,12 @@ async fn within<T>(deadline: Duration, prepared: impl std::future::Future<Output
     tokio::time::timeout(deadline, prepared).await.unwrap_or(Err(SendAgain::Later))
 }
 
-/// A message that this client knows to have been sent again to an Agent. Two
-/// things keep it from being offered for that Agent: a press of "Send again"
-/// here, which a failure that another try can fix takes back, and a new
-/// message sent for it (a copy) that this client has read, in a timeline or
-/// in the send queue, which nothing takes back.
+/// A message that this client knows to have been sent again to an Agent.
+/// Three things keep it from being offered for that Agent: a press of "Send
+/// again" here, which a failure that another try can fix takes back; a new
+/// message sent for it (a copy) that waits in the room's send queue, until
+/// it is cancelled there; and a copy that this client has read as sent, in a
+/// timeline or from the send queue, which nothing takes back.
 struct SentAgainEntry {
     room: OwnedRoomId,
     event: OwnedEventId,
@@ -3731,6 +3732,11 @@ struct SentAgainEntry {
     /// names none was sent before copies named their Agents.
     agent: Option<OwnedUserId>,
     pressed: bool,
+    /// The copies for this Agent that wait in the room's send queue, by
+    /// their transaction. One that failed for good waits there as any
+    /// message of the user's that failed, until the user retries or cancels
+    /// it.
+    queued: Vec<OwnedTransactionId>,
     copy_read: bool,
 }
 
@@ -3792,9 +3798,53 @@ impl SentAgainRecord {
             if pressed { entry.pressed = true } else { entry.copy_read = true }
             return new;
         }
-        self.entries.push(SentAgainEntry {
-            room: room_id.to_owned(), event: event_id.to_owned(), agent: agent.map(ToOwned::to_owned), pressed, copy_read: !pressed,
+        self.push(SentAgainEntry {
+            room: room_id.to_owned(), event: event_id.to_owned(), agent: agent.map(ToOwned::to_owned), pressed, queued: Vec::new(), copy_read: !pressed,
         });
+        new
+    }
+
+    /// Notes that a copy of `event_id` for `agent` (none: for every Agent)
+    /// waits in the room's send queue as `transaction`. It takes the place
+    /// of a press here. True when the message was offered for that Agent
+    /// until now.
+    fn queue(&mut self, room_id: &RoomId, event_id: &EventId, agent: Option<&UserId>, transaction: &TransactionId) -> bool {
+        let new = !self.covers(room_id, event_id, agent);
+        if let Some(entry) = self.entries.iter_mut()
+            .find(|entry| *entry.room == *room_id && *entry.event == *event_id && entry.agent.as_deref() == agent)
+        {
+            entry.pressed = false;
+            if !entry.queued.iter().any(|queued| **queued == *transaction) { entry.queued.push(transaction.to_owned()); }
+            return new;
+        }
+        self.push(SentAgainEntry {
+            room: room_id.to_owned(), event: event_id.to_owned(), agent: agent.map(ToOwned::to_owned), pressed: false,
+            queued: vec![transaction.to_owned()], copy_read: false,
+        });
+        new
+    }
+
+    /// The copy that waited in the send queue of `room_id` as `transaction`
+    /// left it: `sent`, it is a copy read; cancelled, it keeps its message no
+    /// longer. True when that message is offered again for one of its Agents.
+    fn dequeue(&mut self, room_id: &RoomId, transaction: &TransactionId, sent: bool) -> bool {
+        let mut offered = false;
+        self.entries.retain_mut(|entry| {
+            if *entry.room != *room_id { return true; }
+            let Some(at) = entry.queued.iter().position(|queued| **queued == *transaction) else { return true };
+            entry.queued.remove(at);
+            entry.copy_read |= sent;
+            let kept = entry.pressed || entry.copy_read || !entry.queued.is_empty();
+            offered |= !kept;
+            kept
+        });
+        offered
+    }
+
+    /// Adds `entry`, dropping the oldest entries of rooms that no timeline
+    /// reads past `SENT_AGAIN_KEPT`.
+    fn push(&mut self, entry: SentAgainEntry) {
+        self.entries.push(entry);
         let mut excess = self.entries.len().saturating_sub(SENT_AGAIN_KEPT);
         let readings = &self.readings;
         self.entries.retain(|entry| {
@@ -3802,16 +3852,16 @@ impl SentAgainRecord {
             if dropped { excess -= 1; }
             !dropped
         });
-        new
     }
 
-    /// A press for `agents` whose copy did not go out. A copy read here stays.
+    /// A press for `agents` whose copy did not go out. A copy read here, or
+    /// one that waits in the send queue, stays.
     fn unpress(&mut self, room_id: &RoomId, event_id: &EventId, agents: &[OwnedUserId]) {
         self.entries.retain_mut(|entry| {
             let pressed_for = entry.agent.as_ref().is_some_and(|agent| agents.contains(agent));
             if *entry.room != *room_id || *entry.event != *event_id || !pressed_for { return true; }
             entry.pressed = false;
-            entry.copy_read
+            entry.copy_read || !entry.queued.is_empty()
         });
     }
 
@@ -3914,6 +3964,7 @@ impl CopyReader {
 impl Drop for CopyReader {
     fn drop(&mut self) {
         SENT_AGAIN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).readings.retain(|reading| reading.id != self.0);
+        crate::hagency::addressing::forget(self.0);
         // A notice that offered a message of this timeline drops the offer.
         Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
     }
@@ -3942,6 +3993,19 @@ fn seen_events(items: &Vector<Arc<TimelineItem>>, first: usize) -> impl Iterator
     items.iter().skip(first).filter_map(|item| item.as_event()).map(|event| (event.is_own(), event.original_json()))
 }
 
+/// Whom the messages of `items` from index `first` on are for, as this
+/// timeline reads them (`addressing::read`), kept while `reader` runs; from
+/// index 0, every message it holds. True when the card or the notice of one
+/// of those that changed may now show or offer something else.
+fn note_addressing(reader: &CopyReader, room_id: &RoomId, items: &Vector<Arc<TimelineItem>>, first: usize) -> bool {
+    use crate::hagency::{addressing, resend_offers};
+    let read: Vec<_> = items.iter().skip(first).filter_map(|item| item.as_event())
+        .filter_map(|event| Some((event.event_id()?.to_string(), addressing::read(event))))
+        .collect();
+    addressing::note(reader.0, room_id.as_str(), read, first == 0).iter()
+        .any(|event| resend_offers::awaits_addressing(room_id.as_str(), event))
+}
+
 /// Messages of the user's own that were sent again for an earlier one: the
 /// earlier one is not offered again. Each names it in its content as the
 /// server returned it, so this reads the same on every device of the sender
@@ -3955,46 +4019,77 @@ fn note_sent_again_by<'a>(room_id: &RoomId, events: impl IntoIterator<Item = See
     for (own, json) in events {
         let Some(json) = json.filter(|json| own && crate::hagency::resend_offers::may_name_original(json.json().get())) else { continue };
         let Some(content) = json.get_field::<serde_json::Value>("content").ok().flatten() else { continue };
-        noted |= note_original_of(room_id, &content);
+        noted |= note_original_of(room_id, &content, None);
     }
     noted
 }
 
 /// Copies waiting in the room's send queue, which keeps them across a
-/// restart and sends them when it drains. The timeline shows each as a local
-/// echo without the extra fields of its content, so the content is read as
-/// it will go out. True when an earlier message was offered until now.
-fn note_queued_copies<'a>(room_id: &RoomId, contents: impl IntoIterator<Item = &'a ruma::serde::Raw<AnyMessageLikeEventContent>>) -> bool {
+/// restart and sends them when it drains, each by its transaction. The
+/// timeline shows each as a local echo without the extra fields of its
+/// content, so the content is read as it will go out. True when an earlier
+/// message was offered until now.
+fn note_queued_copies<'a>(room_id: &RoomId, contents: impl IntoIterator<Item = (&'a TransactionId, &'a ruma::serde::Raw<AnyMessageLikeEventContent>)>) -> bool {
     let mut noted = false;
-    for content in contents {
+    for (transaction, content) in contents {
         if !crate::hagency::resend_offers::may_name_original(content.json().get()) { continue; }
         let Ok(content) = serde_json::from_str::<serde_json::Value>(content.json().get()) else { continue };
-        noted |= note_original_of(room_id, &content);
+        noted |= note_original_of(room_id, &content, Some(transaction));
     }
     noted
 }
 
-/// The contents of the messages waiting in a send queue.
-fn queued_contents(echoes: &[LocalEcho]) -> impl Iterator<Item = &ruma::serde::Raw<AnyMessageLikeEventContent>> {
+/// The contents of the messages waiting in a send queue, by their
+/// transaction.
+fn queued_contents(echoes: &[LocalEcho]) -> impl Iterator<Item = (&TransactionId, &ruma::serde::Raw<AnyMessageLikeEventContent>)> {
     echoes.iter().filter_map(|echo| match &echo.content {
-        LocalEchoContent::Event { serialized_event, .. } => Some(serialized_event.raw().0),
+        LocalEchoContent::Event { serialized_event, .. } => Some((&*echo.transaction_id, serialized_event.raw().0)),
         _ => None,
     })
 }
 
+/// What an update of the send queue of `room_id` says of the copies of
+/// messages sent again. A copy that starts to wait keeps its message from
+/// being offered. One that leaves the queue sent is a copy read. One that
+/// leaves it cancelled keeps its message no longer, and the message is
+/// offered again where its status offers it: so it is when the user cancels
+/// a copy that failed for good, which waits as any message of theirs that
+/// failed, to be retried or cancelled. A copy edited while it waits is read
+/// anew: an edit that no longer names the message leaves it as a message of
+/// its own. True when an offer changed.
+fn note_copies_in(room_id: &RoomId, update: &RoomSendQueueUpdate) -> bool {
+    match update {
+        RoomSendQueueUpdate::NewLocalEvent(echo) => note_queued_copies(room_id, queued_contents(std::slice::from_ref(echo))),
+        RoomSendQueueUpdate::SentEvent { transaction_id, .. } => SENT_AGAIN.lock().unwrap().dequeue(room_id, transaction_id, true),
+        RoomSendQueueUpdate::CancelledLocalEvent { transaction_id } => SENT_AGAIN.lock().unwrap().dequeue(room_id, transaction_id, false),
+        RoomSendQueueUpdate::ReplacedLocalEvent { transaction_id, new_content } => {
+            let left = SENT_AGAIN.lock().unwrap().dequeue(room_id, transaction_id, false);
+            note_queued_copies(room_id, [(&**transaction_id, new_content.raw().0)]) | left
+        }
+        _ => false,
+    }
+}
+
 /// Notes the message that `content` names as the one it was sent again for,
-/// for the Agents it names, or for every Agent when it names none. True when
-/// that one was offered for one of them until now.
-/// It is noted as read also when it was pressed here: a failure of this
-/// client's own copy does not take it back.
-fn note_original_of(room_id: &RoomId, content: &serde_json::Value) -> bool {
+/// for the Agents it names, or for every Agent when it names none: as read
+/// sent, or as waiting in the send queue as `queued`. True when that one was
+/// offered for one of them until now.
+/// It is noted also when it was pressed here: a failure of this client's own
+/// copy does not take it back, while it is sent or waits.
+fn note_original_of(room_id: &RoomId, content: &serde_json::Value, queued: Option<&TransactionId>) -> bool {
     use crate::hagency::resend_offers::{agents_of, original_of};
     let Some(original) = original_of(content).and_then(|id| <&EventId>::try_from(id).ok()) else { return false };
     let mut record = SENT_AGAIN.lock().unwrap();
-    let Some(agents) = agents_of(content) else { return record.note(room_id, original, None, false) };
+    let agents: Vec<Option<&UserId>> = match agents_of(content) {
+        Some(agents) => agents.into_iter().map(Some).collect(),
+        None => vec![None],
+    };
     let mut noted = false;
     for agent in agents {
-        noted |= record.note(room_id, original, Some(agent), false);
+        noted |= match queued {
+            Some(transaction) => record.queue(room_id, original, agent, transaction),
+            None => record.note(room_id, original, agent, false),
+        };
     }
     noted
 }
@@ -4013,6 +4108,7 @@ async fn note_first_copies(timeline: &Timeline, thread: Option<OwnedEventId>, it
     };
     note_sent_again_by(room_id, seen_events(items, 0));
     note_queued_copies(room_id, queued_contents(&queued));
+    note_addressing(&reader, room_id, items, 0);
     reader.ready();
     // The cards and the notice offer what this timeline's messages offer now.
     Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
@@ -5830,7 +5926,11 @@ fn handle_send_queue_subscriber(client: Client) -> JoinHandle<()> {
         loop {
             let next_wakeup = reenable_at.values().copied().min().into_iter().chain(reenable_all_at).min();
             tokio::select! {
-                res = updates.recv() => match res {
+                // The cards and the notice follow the copies of messages
+                // sent again as they wait in a queue and leave it.
+                res = updates.recv() => match res.inspect(|SendQueueUpdate { room_id, update }| if note_copies_in(room_id, update) {
+                    Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
+                }) {
                     Ok(SendQueueUpdate { room_id, update }) => match update {
                         RoomSendQueueUpdate::NewLocalEvent(echo) => {
                             let kind = match echo.content {
@@ -6574,7 +6674,7 @@ async fn timeline_subscriber_handler(
     // from another device, or before a restart) and that still wait in the
     // room's send queue: their first messages are not offered again. Read
     // before the first update; until then this timeline offers nothing.
-    let _copies = note_first_copies(&timeline, thread_root_event_id.clone(), &timeline_items).await;
+    let copies = note_first_copies(&timeline, thread_root_event_id.clone(), &timeline_items).await;
     if timeline_update_sender.send(TimelineUpdate::FirstUpdate {
         initial_items: timeline_items.clone(),
     }).is_err() {
@@ -6856,8 +6956,11 @@ async fn timeline_subscriber_handler(
                 // whole timeline may have changed.
                 if !is_progress_only {
                     let first = if clear_cache { 0 } else { index_of_first_change };
-                    // The card on that message and the notice drop the offer.
-                    if note_sent_again_by(&room_id, seen_events(&timeline_items, first)) {
+                    // The card on that message and the notice drop the offer,
+                    // and show what they say of a message that this timeline
+                    // has now read whom it is for.
+                    let sent_again = note_sent_again_by(&room_id, seen_events(&timeline_items, first));
+                    if note_addressing(&copies, &room_id, &timeline_items, first) || sent_again {
                         Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
                     }
                 }

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use super::permission_retry::PermissionRetry;
 use crate::hagency::backend::Service;
 use crate::hagency::permission_failure::{PermissionFailure, Recovery};
+use crate::hagency::addressing;
 use crate::hagency::resend_offers::{self, Resend, UNPROCESSED_BY, row_agent};
 
 /// The account session a read belongs to. An answer from another one is dropped.
@@ -72,6 +73,7 @@ impl RoomAllowances {
         self.checked=None;
     }
 }
+#[cfg(test)]
 fn execution_row<'a>(value:&'a Value,room:&str,thread:&str)->Option<&'a Value> {
     value["executions"].as_array()?.iter().find(|r|
         r["roomId"]==room && (thread.is_empty() || r["threadRoot"]==thread))
@@ -79,14 +81,35 @@ fn execution_row<'a>(value:&'a Value,room:&str,thread:&str)->Option<&'a Value> {
 /// Whether the server that wrote this row describes each Agent of a message:
 /// it names the Agent and says whether the message can be sent again.
 fn per_agent(row:&Value)->bool {row["canSendAgain"].is_boolean()}
-/// The newest message of this room or thread has one row for each Agent it
-/// was addressed to. A server that does not describe each Agent is read as
-/// it always was: by its first row.
-fn execution_rows<'a>(value:&'a Value,room:&str,thread:&str)->Vec<&'a Value> {
-    let Some(first)=execution_row(value,room,thread) else {return Vec::new()};
-    let Some(event)=first["eventId"].as_str().filter(|_| per_agent(first)) else {return vec![first]};
+/// The rows a read lists for this room or thread, newest message first.
+fn scope_rows(value:&Value,room:&str,thread:&str)->Vec<Value> {
     value["executions"].as_array().into_iter().flatten().filter(|r|
-        r["roomId"]==room && (thread.is_empty() || r["threadRoot"]==thread) && r["eventId"]==event).collect()
+        r["roomId"]==room && (thread.is_empty() || r["threadRoot"]==thread)).cloned().collect()
+}
+/// The newest message of `rows`, the rows of a room's or thread's messages,
+/// that this client says something of: one row for each Agent it was
+/// addressed to, as this client reads them (`addressing::shown`). A message
+/// whose rows are all for Agents it is not for, as one that mentions no
+/// Agent, says nothing, and the message before it is the newest. A server
+/// that does not describe each Agent is read as it always was: by its first
+/// row.
+fn newest_message(rows:&[Value],room:&str)->Vec<Value> {
+    let Some(first)=rows.first() else {return Vec::new()};
+    if first["eventId"].as_str().filter(|_| per_agent(first)).is_none() {return vec![first.clone()];}
+    let mut events:Vec<&str>=Vec::new();
+    for event in rows.iter().filter_map(|r|r["eventId"].as_str()) {
+        if !events.contains(&event) {events.push(event);}
+    }
+    events.into_iter()
+        .map(|event|addressing::shown(room,&rows.iter().filter(|r|r["eventId"]==event).collect::<Vec<_>>()))
+        .find(|shown|!shown.is_empty())
+        .unwrap_or_default()
+}
+/// The rows of the newest message of this room or thread that this client
+/// says something of (`newest_message`).
+#[cfg(test)]
+fn execution_rows(value:&Value,room:&str,thread:&str)->Vec<Value> {
+    newest_message(&scope_rows(value,room,thread),room)
 }
 /// The message ended for this Agent and was not processed. A message that
 /// is still waiting (for the owner's service, for allowance) and a run whose
@@ -143,11 +166,11 @@ const ALLOWANCE_SPENT_BY:&str="{agent} did not process this message and its allo
 /// budget applied to it lifts (`allowance_spent_no_period`).
 const ALLOWANCE_SPENT_NO_PERIOD:&str="This message was not processed. Its Agent's allowance is used up; it can be sent again once a budget is applied to the Agent.";
 const ALLOWANCE_SPENT_NO_PERIOD_BY:&str="{agent} did not process this message and its allowance is used up. It can be sent again once a budget is applied to {agent}.";
-/// The same, for an Agent that will never take a new message in this room
-/// again (`agent_retired`): a copy could never be offered, and a new message
-/// is the way on.
-const RETIRED:&str="This message was not processed. Its Agent can no longer take messages here; write a new message if you still need it.";
-const RETIRED_BY:&str="{agent} did not process this message and can no longer take messages here. Write a new message if you still need it.";
+/// The same, for an Agent that cannot take a new message in this room
+/// (`agent_retired`): its reservation has ended. The server offers the
+/// message again if the Agent is reserved again.
+const RETIRED:&str="This message was not processed. Its Agent cannot take messages in this room now; it can be sent again if the Agent is reserved again.";
+const RETIRED_BY:&str="{agent} did not process this message and cannot take messages in this room now. It can be sent again if {agent} is reserved again.";
 /// The line that names its Agent in its sentence, for a text that does.
 fn named(text:&str)->Option<&'static str> {
     match text {
@@ -185,7 +208,7 @@ fn review_of(row:&Value)->Option<Review> {
 /// What "Send again" would send for the newest message.
 #[cfg(test)]
 fn execution_resend(value:&Value,room:&str,thread:&str)->Option<Resend> {
-    resend_offers::of_message(&execution_rows(value,room,thread))
+    resend_offers::of_message(&execution_rows(value,room,thread).iter().collect::<Vec<_>>())
 }
 fn pool_request(row: &Value) -> Option<(String, String)> {
     if row["reason"] != "budget_blocked" { return None; }
@@ -202,7 +225,7 @@ fn busy(rows:&[&Value])->bool {
 }
 #[cfg(test)]
 fn execution_busy(value:&Value,room:&str,thread:&str)->bool {
-    busy(&execution_rows(value,room,thread))
+    busy(&execution_rows(value,room,thread).iter().collect::<Vec<_>>())
 }
 /// What the notice says about a message, by its rows: one line for each
 /// Agent that has something to say. An Agent is named when the message went
@@ -218,7 +241,7 @@ fn lines_of(rows:&[&Value],stopped:&impl Fn(&str)->bool)->Vec<ExecutionLine> {
 }
 #[cfg(test)]
 fn execution_lines(value:&Value,room:&str,thread:&str,stopped:impl Fn(&str)->bool)->Vec<ExecutionLine> {
-    lines_of(&execution_rows(value,room,thread),&stopped)
+    lines_of(&execution_rows(value,room,thread).iter().collect::<Vec<_>>(),&stopped)
 }
 #[cfg(test)]
 fn execution_notice(value:&Value,room:&str,thread:&str,stopped:impl Fn(&str)->bool)->Option<&'static str> {
@@ -361,7 +384,10 @@ pub struct SharedPermissionNotice {
     #[rust] original_request:Option<(String,String)>,
     /// The run's row of the last read, for the review of a run whose outcome is unknown.
     #[rust] execution_source:Option<Value>,
-    /// The rows of the newest message as this notice's last read lists them.
+    /// The rows of this room or thread as this notice's last read lists them.
+    #[rust] listed:Vec<Value>,
+    /// The rows of the newest message this client says something of, as
+    /// this notice's last read lists them (`newest_message`).
     #[rust] message:Vec<Value>,
     #[rust] execution_lines:Vec<ExecutionLine>,
     /// The newest message ended without a turn for some Agents and its sender
@@ -589,11 +615,10 @@ impl SharedPermissionNotice {
         self.failure=None;
         if self.active {self.room_allowances.receive(value);}
         self.execution_thread_filter = value["executionThreadFilter"] == true;
-        self.message=execution_rows(value,&self.room,&self.thread).into_iter().cloned().collect();
+        self.listed=scope_rows(value,&self.room,&self.thread);
         self.describe_message(stopped);
         self.rows=value["approvals"].as_array().cloned().unwrap_or_default().into_iter().filter(|r|r["approval"]["roomId"]==self.room && (self.thread.is_empty() || r["approval"]["threadRoot"]==self.thread)).take(16).collect();
-        self.tracked |= execution_row(value,&self.room,&self.thread).is_some()
-            || !self.rows.is_empty() || !self.room_allowances.text.is_empty();
+        self.tracked |= !self.rows.is_empty() || !self.room_allowances.text.is_empty();
         if self.selected>=self.rows.len(){self.selected=0;}
     }
     /// What the notice says of the newest message and offers for it, from the
@@ -601,10 +626,18 @@ impl SharedPermissionNotice {
     /// newer one of the room or of one of its threads, which the card on the
     /// message reads too. Its lines, the hint and "Send again" so come from
     /// one read. A server that does not describe each Agent is read from this
-    /// notice's own read.
+    /// notice's own read. Which message is the newest, and what is said of
+    /// it, follow how this client's timelines read the messages whose
+    /// addressing the server does not know (`addressing::shown`), as the card
+    /// on the message does.
     fn describe_message(&mut self,stopped:impl Fn(&str)->bool) {
+        self.message=newest_message(&self.listed,&self.room);
+        // A message's rows for Agents it is not for are no work of this
+        // room's.
+        self.tracked |= !self.message.is_empty();
         let newer=self.message.first().filter(|row|per_agent(row)).and_then(|row|row["eventId"].as_str())
-            .and_then(|event|resend_offers::newest_rows(&self.room,event));
+            .and_then(|event|resend_offers::newest_rows(&self.room,event))
+            .map(|rows|addressing::shown(&self.room,&rows.iter().collect::<Vec<_>>()));
         let rows:Vec<&Value>=newer.as_ref().unwrap_or(&self.message).iter().collect();
         // The review is of the run whose outcome is unknown, and the request
         // for allowance of the Agent that lacks it, whichever Agent's it is.
@@ -830,7 +863,7 @@ impl SharedPermissionNoticeRef {
         let Some(mut this)=self.borrow_mut()else{return};
         let account=PermissionScope::capture();
         if this.account_scope!=account || this.room!=room || this.thread!=thread {
-            this.interrupt(cx);this.execution_busy=false;this.waiting=false;this.sync_animation(cx);this.room_allowances=RoomAllowances::default();this.original_request=None;this.execution_source=None;this.execution_thread_filter=false;this.tracked=false;this.identity.clear();this.account_scope=account;this.room=room.into();this.thread=thread.into();this.error.clear();this.failure=None;this.retry=PermissionRetry::default();this.execution_lines.clear();this.message.clear();this.resend=None;this.rows.clear();this.selected=0;this.seen.clear();this.last_decision=None;this.active=true;this.view.set_visible(cx,false);this.poll(cx,false);
+            this.interrupt(cx);this.execution_busy=false;this.waiting=false;this.sync_animation(cx);this.room_allowances=RoomAllowances::default();this.original_request=None;this.execution_source=None;this.execution_thread_filter=false;this.tracked=false;this.identity.clear();this.account_scope=account;this.room=room.into();this.thread=thread.into();this.error.clear();this.failure=None;this.retry=PermissionRetry::default();this.execution_lines.clear();this.listed.clear();this.message.clear();this.resend=None;this.rows.clear();this.selected=0;this.seen.clear();this.last_decision=None;this.active=true;this.view.set_visible(cx,false);this.poll(cx,false);
         }else if this.active && !this.loading {this.poll(cx,false);}
     }
 }
@@ -1216,6 +1249,71 @@ mod tests {
         n.read_status(&json!({"executions":[row("$e","@first:x","replied",None,false),blocked]}),|_|false);
         assert_eq!(n.original_request,Some(("req_1".into(),"owner".into())));
     }
+    /// A row whose addressing the server does not know, for a message of
+    /// `room` to `agent`: the row it would be if the message mentions the
+    /// Agent is `then`, offered as `offered` says.
+    fn unknown_row(room:&str,event:&str,agent:&str,then:Value,offered:bool)->Value {
+        json!({"roomId":room,"eventId":event,"threadRoot":event,"agentMxid":agent,"agentId":agent,
+            "state":"addressing_unknown","canSendAgain":false,"addressing":"mention",
+            "canSendAgainIfMentioned":offered,"ifMentioned":then})
+    }
+    #[test]
+    fn a_message_whose_addressing_is_unknown_is_described_only_for_the_agents_it_mentions() {
+        use crate::hagency::addressing::test_read;
+        let _turn=resend_offers::test_turn();
+        let room="!addressing:x";
+        crate::sliding_sync::test_read_copies(room,None);
+        let mut cx=Cx::new(Box::new(|_,_|{}));
+        let widget=notice(&mut cx);
+        let mut n=widget.borrow_mut().unwrap();
+        (n.active,n.room)=(true,room.into());
+        let ended=json!({"state":"expired","reason":"event_expired","endReason":"event_expired"});
+        // "Bob, lunch?" after a message for the first Agent: the server lists
+        // both for both Agents of the room, newest first.
+        let value=json!({"executions":[
+            unknown_row(room,"$lunch","@first:x",ended.clone(),true),
+            unknown_row(room,"$lunch","@second:x",ended.clone(),true),
+            unknown_row(room,"$for_first","@first:x",ended.clone(),true),
+            unknown_row(room,"$for_first","@second:x",ended.clone(),true),
+        ]});
+        // No timeline here has read them: nothing is said or offered.
+        take_in(&mut n,&value);
+        n.render(&mut cx);
+        assert!(n.execution_lines.is_empty());
+        assert!(n.resend.is_none());
+        assert!(!n.view.widget(&mut cx,ids!(execution_resend)).visible());
+        // Read: the newest message mentions no Agent and says nothing; the
+        // one before it mentions the first Agent, and the notice describes
+        // and offers it for that Agent alone.
+        test_read(room,"$lunch","@me:x",&["@bob:x"]);
+        test_read(room,"$for_first","@me:x",&["@first:x"]);
+        n.offers_changed(&mut cx);
+        assert_eq!(n.execution_lines.iter().map(|line|line.agent.as_deref()).collect::<Vec<_>>(),[Some("@first:x")]);
+        let title=n.display().title;
+        assert!(title.starts_with("@first:x did not process this message."),"{title}");
+        assert_eq!(n.resend.as_ref().map(|r|(r.event.as_str(),r.agents.clone())),Some(("$for_first",vec!["@first:x".to_owned()])));
+        assert!(n.view.widget(&mut cx,ids!(execution_resend)).visible());
+        // A newer message for the second Agent, which cannot take messages
+        // here now: its line says so, and nothing is offered.
+        let retired=json!({"state":"expired","reason":"assignment_authority_changed","notOfferedBecause":"agent_retired"});
+        test_read(room,"$for_second","@me:x",&["@second:x"]);
+        take_in(&mut n,&json!({"executions":[unknown_row(room,"$for_second","@second:x",retired,false)]}));
+        n.render(&mut cx);
+        assert_eq!(n.execution_lines.len(),1);
+        assert_eq!(n.execution_lines[0].shown(),"@second:x did not process this message and cannot take messages in this room now. It can be sent again if @second:x is reserved again.");
+        assert!(n.resend.is_none());
+        assert!(!n.view.widget(&mut cx,ids!(execution_resend)).visible());
+        // A waiting message for the second Agent spins; one for no Agent of
+        // the room does not.
+        let waiting=json!({"state":"pending","reason":null});
+        test_read(room,"$waiting","@me:x",&["@second:x"]);
+        take_in(&mut n,&json!({"executions":[unknown_row(room,"$waiting","@second:x",waiting.clone(),false)]}));
+        assert!(n.execution_busy);
+        test_read(room,"$waiting_for_none","@me:x",&[]);
+        take_in(&mut n,&json!({"executions":[unknown_row(room,"$waiting_for_none","@second:x",waiting,false)]}));
+        assert!(!n.execution_busy);
+        assert!(n.execution_lines.is_empty());
+    }
     #[test]
     fn the_notice_drops_its_offer_when_the_card_on_the_message_sent_it() {
         use matrix_sdk::ruma::{OwnedEventId,OwnedRoomId};
@@ -1319,11 +1417,11 @@ mod tests {
         assert_eq!(line(for_good.clone()).shown(),"@a:x did not process this message and its allowance is used up. It can be sent again once a budget is applied to @a:x.");
         assert_eq!(line(unnamed(for_good.clone())).shown(),"This message was not processed. Its Agent's allowance is used up; it can be sent again once a budget is applied to the Agent.");
         assert!(offered(for_good).is_none());
-        // An Agent that will never take a new message in this room again: no
-        // promise of an offer, and the way on.
+        // An Agent whose reservation has ended: offered again only if it is
+        // reserved again.
         let retired=not_offered("expired",Some("assignment_authority_changed"),Some("agent_retired"));
-        assert_eq!(line(retired.clone()).shown(),"@a:x did not process this message and can no longer take messages here. Write a new message if you still need it.");
-        assert_eq!(line(unnamed(retired.clone())).shown(),"This message was not processed. Its Agent can no longer take messages here; write a new message if you still need it.");
+        assert_eq!(line(retired.clone()).shown(),"@a:x did not process this message and cannot take messages in this room now. It can be sent again if @a:x is reserved again.");
+        assert_eq!(line(unnamed(retired.clone())).shown(),"This message was not processed. Its Agent cannot take messages in this room now; it can be sent again if the Agent is reserved again.");
         assert!(offered(retired).is_none());
         // A message the computer blocked on usage, as the server ends it. While
         // a copy sent now would end the same way, the server says nothing of
