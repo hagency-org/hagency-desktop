@@ -670,10 +670,16 @@ async fn work_loop(
     guarded(cancel, a.until, || {
         renew_before_start(io, r, sink, control, a)
     })
-    .await?;
-    let (b, p) = guarded(cancel, a.until, || proof(io, r, sink, a)).await?;
-    let attempt = r.begin_shared_input_start(p, work.clone(), call.call_id, input.clone())
-        .await.map_err(store)?;
+    .await
+    .inspect_err(|error| io::ended_before_its_turn("renew", error))?;
+    let (b, p) = guarded(cancel, a.until, || proof(io, r, sink, a))
+        .await
+        .inspect_err(|error| io::ended_before_its_turn("begin", error))?;
+    let attempt = r
+        .begin_shared_input_start(p, work.clone(), call.call_id, input.clone())
+        .await
+        .map_err(store)
+        .inspect_err(|error| io::ended_before_its_turn("begin", error))?;
     // Each ask of the start takes its own proof of the lease. The lease is
     // renewed only between steps, so the start is not asked again past the
     // latest moment of its renewal (`StartLease::between_renewals`).

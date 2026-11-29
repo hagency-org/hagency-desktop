@@ -25,6 +25,7 @@ fn known_failure(error: &NativeError) -> bool {
                 | "contribution_executor_changed"
                 | "management_action_closed"
                 | "contribution_already_exists"
+                | "contribution_account_on_another_device"
                 | "contribution_resource_changed"
                 | "contribution_not_admitted"
                 | "contribution_executor_required"

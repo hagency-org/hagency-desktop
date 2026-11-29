@@ -348,6 +348,26 @@ impl Session {
         }
         self.check(context, Permission::ContributeResources)
     }
+    /// The key of the provider account a resource runs on, which the native
+    /// adapter puts on the resource's offer. `None` for an account that reads
+    /// differently on each computer. Never given to a script.
+    pub async fn contribution_account(
+        &self,
+        context: &HostContext,
+        resource_id: String,
+    ) -> Result<Option<String>, Error> {
+        self.check(context, Permission::ContributeResources)?;
+        identifier(&resource_id, 128)?;
+        let result = match self.local_store()? {
+            SessionStore::Current(store) => {
+                store
+                    .contribution_account(&self.current_profile(store)?, resource_id)
+                    .await?
+            }
+        };
+        self.check(context, Permission::ContributeResources)?;
+        Ok(result)
+    }
     pub async fn publish_resource(&self, context:&HostContext, input:PublishResource)
         -> Result<ResourcePublicationResult,Error> {
         let _pending=self.scope.pending.try_acquire().map_err(|_|Error::Busy)?;

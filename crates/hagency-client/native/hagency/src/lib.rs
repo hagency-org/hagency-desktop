@@ -46,6 +46,9 @@ pub mod agent_questions;
 pub mod agent_encryption;
 pub mod agent_run_controls;
 pub mod encrypted_approvals;
+/// Which encrypted room messages are requests to an Agent: one rule for the
+/// Agent's computer and the Desktop.
+pub mod encrypted_requests;
 pub(crate) mod file_service;
 pub(crate) mod fleet_views;
 pub mod inspect;

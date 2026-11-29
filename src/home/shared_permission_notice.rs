@@ -6,7 +6,7 @@ use super::permission_retry::PermissionRetry;
 use crate::hagency::backend::Service;
 use crate::hagency::permission_failure::{PermissionFailure, Recovery};
 use crate::hagency::addressing;
-use crate::hagency::resend_offers::{self, Resend, UNPROCESSED_BY, row_agent};
+use crate::hagency::resend_offers::{self, Resend, SENT_AGAIN_BY, UNPROCESSED_BY, row_agent};
 
 /// The account session a read belongs to. An answer from another one is dropped.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -149,6 +149,9 @@ impl ExecutionLine {
     }
 }
 const UNPROCESSED:&str="This message was not processed; it will not retry automatically.";
+/// A message its sender sent again to its Agent (`sentAgain`), from any of
+/// the sender's devices: the new message is a message of its own.
+const SENT_AGAIN:&str="This message was sent again.";
 /// A message that ended without a turn and is not offered to its sender,
 /// because its Agent is stopped (`notOfferedBecause: agent_stopped`).
 const STOPPED:&str="This message was not processed. Its Agent is stopped; it can be sent again once the Agent runs again.";
@@ -175,6 +178,7 @@ const RETIRED_BY:&str="{agent} did not process this message and cannot take mess
 fn named(text:&str)->Option<&'static str> {
     match text {
         UNPROCESSED=>Some(UNPROCESSED_BY),
+        SENT_AGAIN=>Some(SENT_AGAIN_BY),
         STOPPED=>Some(STOPPED_BY),
         UNAVAILABLE=>Some(UNAVAILABLE_BY),
         ALLOWANCE_SPENT=>Some(ALLOWANCE_SPENT_BY),
@@ -248,6 +252,9 @@ fn execution_notice(value:&Value,room:&str,thread:&str,stopped:impl Fn(&str)->bo
     row_notice(execution_row(value,room,thread)?,&stopped)
 }
 fn row_notice(row:&Value,stopped:&impl Fn(&str)->bool)->Option<&'static str> {
+    // Sent again: whatever state it ended in, its sender reads that, and is
+    // offered nothing for it.
+    if row["sentAgain"]==true {return Some(SENT_AGAIN);}
     // A message its sender can send again has ended, whatever it waited for:
     // one held by the allowance ends when the allowance period turns.
     if row["canSendAgain"]==true {return Some(UNPROCESSED);}
@@ -746,6 +753,7 @@ impl SharedPermissionNotice {
                 let room=self.room.clone();
                 self.read_status(value,|event|crate::hagency::run_controls::stopped(&room,event));
                 if changed {cx.action(resend_offers::ResendOffersChanged);}
+                if self.thread.is_empty() {resend_offers::read_own_scopes(&self.room);}
                 // The cards on the messages read the same requests.
                 if crate::hagency::pending_approvals::merge_room(&self.identity,&self.room,value,self.active){
                     cx.action(crate::hagency::pending_approvals::PendingApprovalsChanged);
@@ -811,7 +819,12 @@ impl Widget for SharedPermissionNotice {
                     if self.active && !self.loading {self.retry.sooner(Instant::now()+Duration::from_millis(500));self.arm_timer(cx);}
                 }
                 if action.downcast_ref::<PendingApprovalsChanged>().is_some(){self.render(cx);}
-                if action.downcast_ref::<resend_offers::ResendOffersChanged>().is_some(){self.offers_changed(cx);}
+                if action.downcast_ref::<resend_offers::ResendOffersChanged>().is_some(){
+                    self.offers_changed(cx);
+                    // A timeline here may have read a message for an Agent
+                    // that the room's read leaves out: its own scope is read.
+                    if self.active && self.thread.is_empty() {resend_offers::read_own_scopes(&self.room);}
+                }
                 // Nothing went out: read again whether the message can still be sent again.
                 if let Some(failed)=action.downcast_ref::<crate::sliding_sync::SendAgainFailed>()
                     && failed.room_id.as_str()==self.room && self.active && !self.loading {
@@ -1306,6 +1319,95 @@ mod tests {
         take_in(&mut n,&json!({"executions":[unknown_row(room,"$waiting_for_none","@second:x",server_rows::parsed(WAITING))]}));
         assert!(!n.execution_busy);
         assert!(n.execution_lines.is_empty());
+    }
+    /// An encrypted message to an Agent that was stopped, or that starts only
+    /// by hand, reads as a plain one: the server gives the row it would be
+    /// the same state, reason, end and why it is not offered.
+    #[test]
+    fn an_encrypted_message_to_a_stopped_or_manual_agent_reads_as_a_plain_one() {
+        use crate::hagency::addressing::{test_read,server_rows::{self,ENDED}};
+        let room="!encrypted-stopped:x";
+        let agent="@agent:example.org";
+        let stopped=STOPPED_BY.replace("{agent}",agent);
+        let unprocessed=UNPROCESSED_BY.replace("{agent}",agent);
+        for (state,reason,why,again,text) in [
+            ("paused","paused_at_receipt",None,false,"Agent is paused."),
+            ("paused","manual_start_required",None,false,"Agent is paused."),
+            ("paused","paused_at_receipt",Some("agent_stopped"),false,stopped.as_str()),
+            ("paused","manual_start_required",Some("agent_stopped"),false,stopped.as_str()),
+            // The Agent runs again: its sender can send it again.
+            ("paused","paused_at_receipt",None,true,unprocessed.as_str()),
+            ("cancelled","explicit_stop",None,false,unprocessed.as_str()),
+            ("cancelled","before_running_intent",None,false,unprocessed.as_str()),
+            ("cancelled","explicit_stop",Some("agent_stopped"),false,stopped.as_str()),
+            ("cancelled","before_running_intent",Some("agent_stopped"),false,stopped.as_str()),
+        ] {
+            let case=format!("{state} {reason} {why:?} {again}");
+            let event=format!("${state}_{reason}_{}_{again}",why.is_some());
+            let mut then=json!({"state":state,"reason":reason,"endReason":reason});
+            if let Some(why)=why {then["notOfferedBecause"]=json!(why);}
+            let encrypted=server_rows::of(server_rows::then(ENDED,then,again),room,&event,Some(agent));
+            let mut plain=row(&event,agent,state,Some(reason),again);
+            plain["roomId"]=json!(room);
+            plain["endReason"]=json!(reason);
+            if let Some(why)=why {plain["notOfferedBecause"]=json!(why);}
+            // Read here as for the Agent: the row the server would write in a
+            // plain room, and its line.
+            test_read(room,&event,"@me:x",&[agent]);
+            let shown=execution_rows(&json!({"executions":[encrypted.clone()]}),room,"");
+            for key in ["state","reason","endReason","notOfferedBecause","canSendAgain"] {
+                assert_eq!(shown[0].get(key),plain.get(key),"{case}: {key}");
+            }
+            let lines=execution_lines(&json!({"executions":[encrypted.clone()]}),room,"",|_|false);
+            assert_eq!(lines,execution_lines(&json!({"executions":[plain.clone()]}),room,"",|_|false),"{case}");
+            assert_eq!(lines[0].shown(),text,"{case}");
+            assert_eq!(execution_resend(&json!({"executions":[encrypted]}),room,"").is_some(),again,"{case}");
+        }
+    }
+    /// A message its sender sent again, from this device or another, says
+    /// so on every device of the sender, also one that never loaded the new
+    /// message, and offers nothing for that Agent.
+    #[test]
+    fn a_message_sent_again_from_any_device_says_so_and_offers_nothing() {
+        use crate::hagency::addressing::{test_read,server_rows::{self,ENDED}};
+        let _turn=resend_offers::test_turn();
+        let room="!sent-again-elsewhere:x";
+        // A timeline here has read the room, and never the new message.
+        crate::sliding_sync::test_read_copies(room,None);
+        let mut cx=Cx::new(Box::new(|_,_|{}));
+        let widget=notice(&mut cx);
+        let mut n=widget.borrow_mut().unwrap();
+        (n.active,n.room)=(true,room.into());
+        // The sender's row once a device of the sender told the server.
+        let mut sent=row("$sent_elsewhere","@first:x","expired",Some("event_expired"),false);
+        sent["roomId"]=json!(room);
+        sent["sentAgain"]=json!(true);
+        take_in(&mut n,&json!({"executions":[sent.clone()]}));
+        n.render(&mut cx);
+        assert_eq!(n.execution_lines.iter().map(ExecutionLine::shown).collect::<Vec<_>>(),["This message was sent again to @first:x."]);
+        assert!(n.resend.is_none());
+        assert!(!n.view.widget(&mut cx,ids!(execution_resend)).visible());
+        // The card on the message says so too, and offers nothing.
+        assert!(resend_offers::for_event(room,"$sent_elsewhere").is_none());
+        assert_eq!(resend_offers::sent_again_to(room,"$sent_elsewhere"),["@first:x"]);
+        // Sent again to one of two Agents: the other is still offered.
+        let mut other=row("$sent_elsewhere","@second:x","expired",Some("event_expired"),true);
+        other["roomId"]=json!(room);
+        take_in(&mut n,&json!({"executions":[sent,other]}));
+        n.render(&mut cx);
+        assert_eq!(n.execution_lines.iter().map(ExecutionLine::shown).collect::<Vec<_>>(),
+            ["This message was sent again to @first:x.","@second:x did not process this message. It will not retry automatically."]);
+        assert_eq!(n.resend.as_ref().map(|r|r.agents.clone()),Some(vec!["@second:x".to_owned()]));
+        // An encrypted message the server lists as sent again: so for the
+        // Agent a timeline here reads it is for.
+        let mut encrypted=server_rows::of(server_rows::then(ENDED,json!({"state":"expired","reason":"event_expired","endReason":"event_expired"}),false),
+            room,"$sent_encrypted",Some("@first:x"));
+        encrypted["sentAgain"]=json!(true);
+        test_read(room,"$sent_encrypted","@me:x",&["@first:x"]);
+        take_in(&mut n,&json!({"executions":[encrypted]}));
+        n.render(&mut cx);
+        assert_eq!(n.execution_lines.iter().map(ExecutionLine::shown).collect::<Vec<_>>(),["This message was sent again to @first:x."]);
+        assert!(n.resend.is_none());
     }
     #[test]
     fn the_notice_drops_its_offer_when_the_card_on_the_message_sent_it() {
