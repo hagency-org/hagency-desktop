@@ -531,7 +531,7 @@ async fn schema75_upgrade_is_atomic_and_old_project_authority_requires_exact_evi
     let db = Connection::open(root.join("domain.sqlite3")).unwrap();
     remove_schema(&db);
     db.execute_batch(
-        "DROP TABLE IF EXISTS owner_octos_model_resources;DROP TABLE IF EXISTS owner_octos_enrollments;DROP TABLE IF EXISTS owner_octos_profiles;DROP TABLE IF EXISTS owner_octos_key;DROP TABLE IF EXISTS owner_shared_native_checkpoints;DROP TABLE IF EXISTS owner_shared_native_turns;DROP TABLE IF EXISTS owner_shared_unstarted_runtimes;DROP TABLE IF EXISTS owner_shared_decrypted_inputs;DROP TRIGGER IF EXISTS owner_resource_amended_ceiling_retained;DROP TABLE IF EXISTS owner_resource_ceiling_amendments;DROP TABLE IF EXISTS owner_shared_unstarted_attempts;DROP TABLE IF EXISTS owner_shared_budget_demand_terminals;DROP TABLE IF EXISTS owner_shared_tool_policies;PRAGMA user_version=74;CREATE TABLE owner_managed_agents(collision INTEGER);",
+        "DROP TRIGGER IF EXISTS owner_shared_budget_start_intent_place;DROP VIEW IF EXISTS owner_shared_budget_start_releasable;DROP TABLE IF EXISTS owner_shared_budget_start_releases;DROP TRIGGER IF EXISTS owner_shared_start_intent_place;DROP VIEW IF EXISTS owner_shared_start_releasable;DROP TABLE IF EXISTS owner_shared_demand_second_terminals;DROP TABLE IF EXISTS owner_shared_start_refusals;DROP TABLE IF EXISTS owner_shared_start_releases;DROP TABLE IF EXISTS owner_octos_model_resources;DROP TABLE IF EXISTS owner_octos_enrollments;DROP TABLE IF EXISTS owner_octos_profiles;DROP TABLE IF EXISTS owner_octos_key;DROP TABLE IF EXISTS owner_shared_native_checkpoints;DROP TABLE IF EXISTS owner_shared_native_turns;DROP TABLE IF EXISTS owner_shared_unstarted_runtimes;DROP TABLE IF EXISTS owner_shared_decrypted_inputs;DROP TRIGGER IF EXISTS owner_resource_amended_ceiling_retained;DROP TABLE IF EXISTS owner_resource_ceiling_amendments;DROP TABLE IF EXISTS owner_shared_unstarted_attempts;DROP TABLE IF EXISTS owner_shared_budget_demand_terminals;DROP TABLE IF EXISTS owner_shared_tool_policies;PRAGMA user_version=74;CREATE TABLE owner_managed_agents(collision INTEGER);",
     )
     .unwrap();
     drop(db);
@@ -869,4 +869,14 @@ fn v12_reserve_contract_keeps_digest_and_authority_validation() {
     assert_ne!(canonical::digest(&serde_json::to_value(&command).unwrap()).unwrap(),fixture["commandDigest"]);
     command.room_id="!broken_hash".into();
     assert!(command.validate("@owner:example.test").is_err());
+}
+#[tokio::test]
+async fn managed_agent_reservation_issued_ahead_of_this_clock_is_taken() {
+    let f = fixture().await;
+    // Issued by the server now; this computer's clock is 20 seconds behind.
+    let c = agent(&f, "behind", 100);
+    let _behind = f.registry.skew_clock(-20_000).await;
+    let saved = reserve(&f, c).await;
+    assert_eq!((saved.state.as_str(), saved.reason), ("reserved", None));
+    f.registry.shutdown().await.unwrap();
 }
