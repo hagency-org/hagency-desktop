@@ -22,6 +22,30 @@ fn server_management_publication_first_preserves_legacy_wire_and_exact_retry_ide
     assert_eq!(command.intent().unwrap().unwrap().operation(),original.operation());
 }
 
+#[test]
+fn an_offer_names_its_provider_account_beside_the_legacy_wire() {
+    let legacy=json!({"operation":"contribute","command_id":"original","resource_id":"resource_one",
+        "expected_revision":"a".repeat(64),"label":"Pool","coordinator_mxid":"@owner:test"});
+    let command:ManagementCommand=serde_json::from_value(legacy.clone()).unwrap();
+    // The account is no field of the saved command: it is read natively.
+    assert_eq!(serde_json::to_value(&command).unwrap(),legacy);
+    let (_,_,plain)=ServerOperation::prepare(&command,Some(&resource())).unwrap().request().unwrap();
+    let plain=plain.unwrap();
+    assert!(plain.get("accountKey").is_none());
+    let mut named=ServerOperation::prepare(&command,Some(&resource())).unwrap();
+    named.name_account("c".repeat(64));
+    let (method,path,body)=named.request().unwrap();
+    assert_eq!(method,reqwest::Method::POST);
+    assert_eq!(path,"/hagency/api/v1/management/contributions");
+    let mut expected=plain;
+    expected["accountKey"]=json!("c".repeat(64));
+    assert_eq!(body.unwrap(),expected);
+    let (method,path,body)=ServerOperation::discovery().request().unwrap();
+    assert_eq!(method,reqwest::Method::GET);
+    assert_eq!(path,"/hagency/api/v1/discovery");
+    assert!(body.is_none());
+}
+
 fn resource() -> ResourceSummary {
     let budget=hagency_core::allocation::resource_budget(&serde_json::from_value(json!({
         "preset":{"id":"canonical_preset"},"seatId":"canonical_seat","commitments":[]
