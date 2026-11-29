@@ -385,7 +385,11 @@ For the room:
    same state, reason, end and why it is not offered as a plain message's
    row (`paused` at receipt or until a manual start, `cancelled` by an
    explicit stop or before the run began, and `agent_stopped` while the
-   Agent does not run).
+   Agent does not run). It does so for 7 days: the server keeps the row of
+   an encrypted message for an Agent that has not taken it for 7 days. A
+   message to an Agent stopped for longer is then listed no more: its card
+   says nothing of that Agent, and it is not offered once the Agent runs
+   again, where a plain message would be.
 6. **Its sender can send it again.** "Send again" sends the same message as a
    new one, in the same thread, that mentions only the Agents it is offered
    for when it is pressed: those that did not process it and that this
@@ -545,16 +549,17 @@ For the room:
    message's send has returned its event ID, the device that sent it tells
    the server which message it was sent again for, and to which Agents
    (`approvals/sent-again`, since server #122). The server keeps one
-   record for a message and an Agent, with the first new message's ID, and
-   then lists the message on its sender's rows as sent again
-   (`sentAgain`): not offered, and without saying why. The card and the
-   notice then say that the message was sent again to that Agent and offer
-   nothing for it, on every device of the sender, also one that never
-   loaded the new message; its owner and anyone else read no change. A
-   device that gets no answer asks again, after a pause that doubles from
-   5 seconds to at most 5 minutes, while the app runs; one whose account
-   session ends tells the server at the next read of the new message, and
-   one refused for its sign-in or its access tells it after a restart.
+   record for a message and an Agent, with the first new message's ID, for
+   good (it deletes none), and then lists the message on its sender's rows
+   as sent again (`sentAgain`): not offered, and without saying why. The
+   card and the notice then say that the message was sent again to that
+   Agent and offer nothing for it, on every device of the sender, also one
+   that never loaded the new message; its owner and anyone else read no
+   change. A device that gets no answer asks again, after a pause that
+   doubles from 5 seconds to at most 5 minutes, while the app runs; one
+   whose account session ends tells the server at the next read of the new
+   message, and one refused for its sign-in or its access tells it after a
+   restart.
    After a restart, the device tells the server again of each new message
    of its sender that a timeline reads, which changes nothing the server
    keeps. A server without the record (`404`), and an owner's service from
@@ -672,7 +677,7 @@ the sender has until it is decided.
   whose computer is the reader's. In an encrypted room, the messages whose
   addressing the server does not know (`addressing_unknown`) count too,
   also those for no Agent, which the Desktop does not show, and, for the 7
-  days the server keeps their record, those whose 24 hours ended before a
+  days the server keeps such a row, those whose 24 hours ended before a
   computer read them. The cut
   falls between messages, so a message is never listed, nor offered, for
   only some of its Agents. A message that ended without a turn is no
@@ -680,20 +685,33 @@ the sender has until it is decided.
   it there, which for the owner of a busy Agent can be soon. A read that
   does not list a message says nothing of it, so an offer that a read of
   another scope made (a thread's read lists the message its thread starts
-  from) stays until a read lists the message again. The owner's computer
-  reads such a message, and so settles whom it is for, for as long as the
-  server keeps it, 7 days at most (server #122): once the computer
-  is back, only messages for an Agent stay listed. While it is away, those
-  for no Agent still take places, and can push a message for an Agent out
-  of the room's read. The Desktop then reads that message's own scope
-  (`executionThread`: its event ID), which lists it, and its card shows its
-  rows. It does so while the room's read is full (16 messages) and lists
-  messages that say nothing here: for as many of them, the newest messages
-  that a timeline of the Desktop has loaded, that are for an Agent the
-  room's reads name, and that no read of the room or of one of its threads
-  lists. Each is read at most once in 30 seconds, and not from a server
-  that cannot narrow a read to a scope. The notice speaks of the messages
-  its own read lists.
+  from) stays until a read lists the message again. The computer of an
+  Agent that runs reads such a message, and so settles whom it is for, for
+  as long as the server keeps the row, 7 days at most (server #122): once
+  that computer is back, of its Agent's rows only those of messages for
+  the Agent stay listed. No computer reads the rows of an Agent that is
+  stopped or waits for a manual start: they stay listed for the 7 days,
+  also those of messages for no one. Such rows, and those of an Agent
+  whose computer is away, take places, and can push a message for another
+  Agent out of the room's read. The Desktop then reads that message's own
+  scope (`executionThread`: its event ID), which lists it, and its card
+  shows its rows. It does so while the room's read is full (16 messages)
+  and lists messages that say nothing here: for as many of them, the
+  newest messages that a timeline of the Desktop has loaded, that are for
+  an Agent, and that no read of the room or of one of its threads lists.
+  An Agent is one that a row of the room has named since the app started,
+  or one that the message mentions by an Agent's Matrix ID
+  (`@_hagency_agt_…`): a message for an Agent that runs is found behind a
+  stopped Agent's rows also after a restart. A reply in a thread is not
+  read so: the server lists it in its thread's scope, not in its own, and
+  the Desktop loads a reply only while its thread is open, whose notice
+  reads that scope; a reply that 16 newer messages of its thread push out
+  of that read is not listed. Each message is read at most once in 30
+  seconds, and no more once its rows there are final: its Agent replied,
+  it was sent again to its Agent, or, for a reader who did not send it, it
+  ended without a turn or its run failed, which only its sender is ever
+  offered. A server that cannot narrow a read to a scope is not asked. The
+  notice speaks of the messages its own read lists.
 - What a device knows of messages sent again is kept for 1024 entries,
   one for each message and Agent it was sent again to. Past that, the
   oldest entries of rooms of which no timeline is read on the device are
