@@ -806,9 +806,27 @@ impl Service {
         Ok(result)
     }
 
+    /// Tells the server that the user's message `event_id` of `room_id` was
+    /// sent again to `agents` as `copy_event_id` (`sent_again_links`).
+    pub(crate) async fn record_sent_again(
+        &self,
+        room_id: String,
+        event_id: String,
+        copy_event_id: String,
+        agents: Vec<String>,
+    ) -> Result<Value, super::permission_failure::PermissionFailure> {
+        self.shared_permissions_detailed(::hagency::native_owner::ManagementCommand::SharedSentAgain {
+            room_id,
+            event_id,
+            copy_event_id,
+            agents,
+        })
+        .await
+    }
+
     pub(crate) async fn shared_permissions_detailed(&self, command: ::hagency::native_owner::ManagementCommand) -> Result<Value,super::permission_failure::PermissionFailure> {
         use ::hagency::native_owner::{ManagementCommand,ManagementPackage,ManagementPermission};
-        if !matches!(&command,ManagementCommand::SharedApprovals{..}|ManagementCommand::SharedApprovalDecide{..}) {return Err("invalid_permission_command".into());}
+        if !matches!(&command,ManagementCommand::SharedApprovals{..}|ManagementCommand::SharedApprovalDecide{..}|ManagementCommand::SharedSentAgain{..}) {return Err("invalid_permission_command".into());}
         let manager = self.management(ManagementPackage {
             digest: blake3::hash(b"hagency-native-chat-permissions-v1").to_hex().to_string(),
             instance: 1,
@@ -837,7 +855,7 @@ impl Service {
     async fn shared_permissions_with_detailed(&self,manager:Arc<::hagency::daemon::bridge::ManagementClient>,command: ::hagency::native_owner::ManagementCommand)->Result<Value,super::permission_failure::PermissionFailure> {
         use ::hagency::native_owner::ManagementCommand;
         self.check()?;
-        if !matches!(&command,ManagementCommand::SharedApprovals{..}|ManagementCommand::SharedApprovalDecide{..}) {return Err("invalid_permission_command".into());}
+        if !matches!(&command,ManagementCommand::SharedApprovals{..}|ManagementCommand::SharedApprovalDecide{..}|ManagementCommand::SharedSentAgain{..}) {return Err("invalid_permission_command".into());}
         if let ManagementCommand::SharedApprovalDecide{id,digest,decision}=&command {
             let row=match manager.central(ManagementCommand::SharedApprovalGet{id:id.clone()}).await {
                 Ok(row)=>row,

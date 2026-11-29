@@ -3824,6 +3824,16 @@ impl SentAgainRecord {
         new
     }
 
+    /// The message that the copy waiting in the send queue of `room_id` as
+    /// `transaction` was sent again for, and the Agents it names.
+    fn copy_of(&self, room_id: &RoomId, transaction: &TransactionId) -> Option<(OwnedEventId, Vec<OwnedUserId>)> {
+        let mut entries = self.entries.iter()
+            .filter(|entry| *entry.room == *room_id && entry.queued.iter().any(|queued| **queued == *transaction));
+        let first = entries.next()?;
+        let agents = std::iter::once(first).chain(entries).filter_map(|entry| entry.agent.clone()).collect();
+        Some((first.event.clone(), agents))
+    }
+
     /// The copy that waited in the send queue of `room_id` as `transaction`
     /// left it: `sent`, it is a copy read; cancelled, it keeps its message no
     /// longer. True when that message is offered again for one of its Agents.
@@ -4021,8 +4031,23 @@ fn note_sent_again_by<'a>(room_id: &RoomId, events: impl IntoIterator<Item = See
         let Some(json) = json.filter(|json| own && crate::hagency::resend_offers::may_name_original(json.json().get())) else { continue };
         let Some(content) = json.get_field::<serde_json::Value>("content").ok().flatten() else { continue };
         noted |= note_original_of(room_id, &content, None);
+        // The server learns of it too, also after a restart: its send may
+        // have returned before the server was told (`sent_again_links`).
+        if let Some(copy) = json.get_field::<OwnedEventId>("event_id").ok().flatten() {
+            link_copy(room_id, &content, &copy);
+        }
     }
     noted
+}
+
+/// Tells the server that `copy`, the user's own message of `room_id` with
+/// `content`, was sent again for the message it names to the Agents it
+/// names. One that names no Agents, as one from before they were named, is
+/// not told of.
+fn link_copy(room_id: &RoomId, content: &serde_json::Value, copy: &EventId) {
+    use crate::hagency::resend_offers::{agents_of, original_of};
+    let (Some(original), Some(agents)) = (original_of(content), agents_of(content)) else { return };
+    crate::hagency::sent_again_links::copy_sent(room_id.as_str(), original, copy.as_str(), agents.iter().map(|agent| agent.as_str()));
 }
 
 /// Copies waiting in the room's send queue, which keeps them across a
@@ -4057,11 +4082,22 @@ fn queued_contents(echoes: &[LocalEcho]) -> impl Iterator<Item = (&TransactionId
 /// a copy that failed for good, which waits as any message of theirs that
 /// failed, to be retried or cancelled. A copy edited while it waits is read
 /// anew: an edit that no longer names the message leaves it as a message of
-/// its own. True when an offer changed.
+/// its own. Once a copy's send has returned its event ID, the server is
+/// told which message it was sent again for (`sent_again_links`). True when
+/// an offer changed.
 fn note_copies_in(room_id: &RoomId, update: &RoomSendQueueUpdate) -> bool {
     match update {
         RoomSendQueueUpdate::NewLocalEvent(echo) => note_queued_copies(room_id, queued_contents(std::slice::from_ref(echo))),
-        RoomSendQueueUpdate::SentEvent { transaction_id, .. } => SENT_AGAIN.lock().unwrap().dequeue(room_id, transaction_id, true),
+        RoomSendQueueUpdate::SentEvent { transaction_id, event_id } => {
+            let (copy_of, offered) = {
+                let mut record = SENT_AGAIN.lock().unwrap();
+                (record.copy_of(room_id, transaction_id), record.dequeue(room_id, transaction_id, true))
+            };
+            if let Some((original, agents)) = copy_of {
+                crate::hagency::sent_again_links::copy_sent(room_id.as_str(), original.as_str(), event_id.as_str(), agents.iter().map(|agent| agent.as_str()));
+            }
+            offered
+        }
         RoomSendQueueUpdate::CancelledLocalEvent { transaction_id } => SENT_AGAIN.lock().unwrap().dequeue(room_id, transaction_id, false),
         RoomSendQueueUpdate::ReplacedLocalEvent { transaction_id, new_content } => {
             let left = SENT_AGAIN.lock().unwrap().dequeue(room_id, transaction_id, false);

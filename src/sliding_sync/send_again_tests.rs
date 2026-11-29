@@ -391,6 +391,46 @@ fn a_copy_keeps_its_message_from_being_offered_for_the_agents_it_names() {
     assert!(sent_again(room, one, first) && sent_again(room, one, second));
 }
 
+/// Once a copy's send has returned its event ID, the server is told which
+/// message it was sent again for, and to which Agents; once while the app
+/// runs: the timeline that reads the copy back tells it nothing more. After a
+/// restart, the timeline that reads it tells the server again, which keeps
+/// one record (`sent_again_links`). What the device itself reads of the copy
+/// does not wait for the server: a server without the record changes nothing.
+#[test]
+fn a_copy_is_linked_to_its_message_once_its_send_has_returned_its_event_id() {
+    use crate::hagency::sent_again_links::{test_restart, test_started, Link};
+    let _turn = resend_offers::test_turn();
+    let room = room_id!("!copy-linked:x");
+    let (first, copy) = (event_id!("$linked_first"), event_id!("$linked_copy"));
+    test_read_copies(room.as_str(), None);
+    assert!(resend_offers::merge_read(resend_offers::TEST_READER, room.as_str(), "", &offered(room, &[first])));
+    let transaction = TransactionId::new();
+    note_sent_again(room, first, &first_agent());
+    note_queued_copies(room, [(&*transaction, &copy_content(first))]);
+    // While it waits, nothing is told.
+    assert!(test_started(room.as_str()).is_empty());
+    assert!(!note_copies_in(room, &RoomSendQueueUpdate::SentEvent { transaction_id: transaction.clone(), event_id: copy.to_owned() }));
+    let link = Link { room: room.to_string(), original: first.to_string(), copy: copy.to_string(), agents: vec!["@first:x".into()] };
+    assert_eq!(test_started(room.as_str()), [link.clone()]);
+    // The message is not offered again here, whatever the server answers.
+    assert!(sent(room, first));
+    assert!(resend_offers::for_event(room.as_str(), first.as_str()).is_none());
+    // The timeline reads the copy back: told once only.
+    let read_back = raw(message(copy.as_str(), "@me:x", json!({SENT_AGAIN_FIELD: {"event_id": first.as_str(), "agents": ["@first:x"]}})));
+    assert!(!note_sent_again_by(room, [(true, Some(&read_back))]));
+    assert_eq!(test_started(room.as_str()).len(), 1);
+    // Someone else's copy, and one that names no Agents, tell nothing.
+    let theirs = raw(message("$their_linked_copy", "@them:x", json!({SENT_AGAIN_FIELD: {"event_id": "$theirs", "agents": ["@first:x"]}})));
+    let unnamed = raw(message("$unnamed_linked_copy", "@me:x", json!({SENT_AGAIN_FIELD: {"event_id": "$before_names"}})));
+    note_sent_again_by(room, [(false, Some(&theirs)), (true, Some(&unnamed))]);
+    assert_eq!(test_started(room.as_str()).len(), 1);
+    // After a restart the timeline tells the server of it again.
+    test_restart(room.as_str());
+    note_sent_again_by(room, [(true, Some(&read_back))]);
+    assert_eq!(test_started(room.as_str()), [link.clone(), link]);
+}
+
 /// The room list's state says whether it has taken in a sync response: only
 /// its first state, and an error or end of its very first request, do not.
 #[test]
