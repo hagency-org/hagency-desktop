@@ -1249,17 +1249,12 @@ mod tests {
         n.read_status(&json!({"executions":[row("$e","@first:x","replied",None,false),blocked]}),|_|false);
         assert_eq!(n.original_request,Some(("req_1".into(),"owner".into())));
     }
-    /// A row whose addressing the server does not know, for a message of
-    /// `room` to `agent`: the row it would be if the message mentions the
-    /// Agent is `then`, offered as `offered` says.
-    fn unknown_row(room:&str,event:&str,agent:&str,then:Value,offered:bool)->Value {
-        json!({"roomId":room,"eventId":event,"threadRoot":event,"agentMxid":agent,"agentId":agent,
-            "state":"addressing_unknown","canSendAgain":false,"addressing":"mention",
-            "canSendAgainIfMentioned":offered,"ifMentioned":then})
-    }
     #[test]
     fn a_message_whose_addressing_is_unknown_is_described_only_for_the_agents_it_mentions() {
-        use crate::hagency::addressing::test_read;
+        use crate::hagency::addressing::{test_read,server_rows::{self,ENDED,WAITING}};
+        // A row as the server writes it, for the message `event` to `agent`.
+        let unknown_row=|room:&str,event:&str,agent:&str,shape:Value|server_rows::of(shape,room,event,Some(agent));
+        let ended=||server_rows::parsed(ENDED);
         let _turn=resend_offers::test_turn();
         let room="!addressing:x";
         crate::sliding_sync::test_read_copies(room,None);
@@ -1267,14 +1262,13 @@ mod tests {
         let widget=notice(&mut cx);
         let mut n=widget.borrow_mut().unwrap();
         (n.active,n.room)=(true,room.into());
-        let ended=json!({"state":"expired","reason":"event_expired","endReason":"event_expired"});
         // "Bob, lunch?" after a message for the first Agent: the server lists
         // both for both Agents of the room, newest first.
         let value=json!({"executions":[
-            unknown_row(room,"$lunch","@first:x",ended.clone(),true),
-            unknown_row(room,"$lunch","@second:x",ended.clone(),true),
-            unknown_row(room,"$for_first","@first:x",ended.clone(),true),
-            unknown_row(room,"$for_first","@second:x",ended.clone(),true),
+            unknown_row(room,"$lunch","@first:x",ended()),
+            unknown_row(room,"$lunch","@second:x",ended()),
+            unknown_row(room,"$for_first","@first:x",ended()),
+            unknown_row(room,"$for_first","@second:x",ended()),
         ]});
         // No timeline here has read them: nothing is said or offered.
         take_in(&mut n,&value);
@@ -1293,11 +1287,10 @@ mod tests {
         assert!(title.starts_with("@first:x did not process this message."),"{title}");
         assert_eq!(n.resend.as_ref().map(|r|(r.event.as_str(),r.agents.clone())),Some(("$for_first",vec!["@first:x".to_owned()])));
         assert!(n.view.widget(&mut cx,ids!(execution_resend)).visible());
-        // A newer message for the second Agent, which cannot take messages
-        // here now: its line says so, and nothing is offered.
-        let retired=json!({"state":"expired","reason":"assignment_authority_changed","notOfferedBecause":"agent_retired"});
+        // A newer message for the second Agent, which was fenced and cannot
+        // take messages here now: its line says so, and nothing is offered.
         test_read(room,"$for_second","@me:x",&["@second:x"]);
-        take_in(&mut n,&json!({"executions":[unknown_row(room,"$for_second","@second:x",retired,false)]}));
+        take_in(&mut n,&json!({"executions":[unknown_row(room,"$for_second","@second:x",server_rows::fenced())]}));
         n.render(&mut cx);
         assert_eq!(n.execution_lines.len(),1);
         assert_eq!(n.execution_lines[0].shown(),"@second:x did not process this message and cannot take messages in this room now. It can be sent again if @second:x is reserved again.");
@@ -1305,12 +1298,12 @@ mod tests {
         assert!(!n.view.widget(&mut cx,ids!(execution_resend)).visible());
         // A waiting message for the second Agent spins; one for no Agent of
         // the room does not.
-        let waiting=json!({"state":"pending","reason":null});
         test_read(room,"$waiting","@me:x",&["@second:x"]);
-        take_in(&mut n,&json!({"executions":[unknown_row(room,"$waiting","@second:x",waiting.clone(),false)]}));
+        take_in(&mut n,&json!({"executions":[unknown_row(room,"$waiting","@second:x",server_rows::parsed(WAITING))]}));
         assert!(n.execution_busy);
+        assert_eq!(n.execution_lines[0].text,"Message queued; waiting for Agent.");
         test_read(room,"$waiting_for_none","@me:x",&[]);
-        take_in(&mut n,&json!({"executions":[unknown_row(room,"$waiting_for_none","@second:x",waiting,false)]}));
+        take_in(&mut n,&json!({"executions":[unknown_row(room,"$waiting_for_none","@second:x",server_rows::parsed(WAITING))]}));
         assert!(!n.execution_busy);
         assert!(n.execution_lines.is_empty());
     }

@@ -81,7 +81,7 @@ fn as_addressed(row: &Value) -> Option<Value> {
         fields.remove(key);
     }
     for key in ["state", "reason", "endReason", "notOfferedBecause"] {
-        if let Some(value) = then.get(key).filter(|value| !value.is_null()) {
+        if let Some(value) = then.get(key) {
             fields.insert(key.to_owned(), value.clone());
         }
     }
@@ -290,17 +290,68 @@ pub(crate) fn test_read(room: &str, event: &str, sender: &str, mentions: &[&str]
     note(timeline, room, [(event.to_owned(), Some(message))], false);
 }
 
+/// Rows whose addressing the server does not know, exactly as the server
+/// writes them in `executions[]` of the status.
+#[cfg(test)]
+pub(crate) mod server_rows {
+    use serde_json::{json, Value};
+
+    /// A message within its 24 hours that its Agent has not taken, the
+    /// owner's service current.
+    pub const WAITING: &str = r#"{"agentId":"agt_x","agentMxid":"@agent:example.org","roomId":"!room:example.org","eventId":"$ev","threadRoot":"$ev","receivedAtMs":1764400000000,"addressing":"mention","state":"addressing_unknown","canSendAgain":false,"canSendAgainIfMentioned":false,"ifMentioned":{"state":"pending","reason":null}}"#;
+    /// A message whose 24 hours are over, as its sender reads it: the Agent
+    /// available, its allowance not spent.
+    pub const ENDED: &str = r#"{"agentId":"agt_x","agentMxid":"@agent:example.org","roomId":"!room:example.org","eventId":"$ev","threadRoot":"$ev","receivedAtMs":1764400000000,"addressing":"mention","state":"addressing_unknown","canSendAgain":false,"canSendAgainIfMentioned":true,"ifMentioned":{"state":"expired","reason":"event_expired","endReason":"event_expired"}}"#;
+    /// The same ended message whose Agent's allowance is spent, for its
+    /// sender (`allowance_spent`, or `allowance_spent_no_period`).
+    pub fn allowance_spent(why: &str) -> Value {
+        then(ENDED, json!({"state":"expired","reason":"event_expired","endReason":"event_expired","notOfferedBecause":why}), false)
+    }
+    /// The same ended message whose Agent was fenced, for its sender.
+    pub fn fenced() -> Value {
+        then(ENDED, json!({"state":"blocked","reason":"assignment_authority_changed","endReason":"assignment_authority_changed","notOfferedBecause":"agent_retired"}), false)
+    }
+    /// The same waiting message, its owner's service unable to read it
+    /// (`owner_daemon_update_required`, or `owner_daemon_unavailable`).
+    pub fn daemon(reason: &str) -> Value {
+        then(WAITING, json!({"state":"blocked","reason":reason}), false)
+    }
+    /// `shape` with the row it would be if its message were for its Agent
+    /// (`ifMentioned`) and the offer then.
+    pub fn then(shape: &str, then: Value, offered: bool) -> Value {
+        let mut row: Value = serde_json::from_str(shape).unwrap();
+        row["ifMentioned"] = then;
+        row["canSendAgainIfMentioned"] = json!(offered);
+        row
+    }
+    /// `row` for the message `event` of `room` to `agent` (None: an Agent
+    /// the server does not name).
+    pub fn of(mut row: Value, room: &str, event: &str, agent: Option<&str>) -> Value {
+        row["roomId"] = json!(room);
+        row["eventId"] = json!(event);
+        row["threadRoot"] = json!(event);
+        row["agentMxid"] = json!(agent);
+        row
+    }
+    /// `shape` as it is.
+    pub fn parsed(shape: &str) -> Value {
+        serde_json::from_str(shape).unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::server_rows::{self, ENDED, WAITING};
     use serde_json::json;
 
-    /// A row whose addressing the server does not know, for `agent`, that
-    /// would read as `then` if the message were for it.
+    /// A row whose addressing the server does not know, as the server writes
+    /// it for an ended message, for `agent`, that would read as `then` if the
+    /// message were for it.
     fn unknown(agent: &str, addressing: &str, then: Value, offered: bool) -> Value {
-        json!({"roomId":"!r:x","eventId":"$m","threadRoot":"$m","agentMxid":agent,"agentId":agent,
-            "state":ADDRESSING_UNKNOWN,"canSendAgain":false,"addressing":addressing,
-            "canSendAgainIfMentioned":offered,"ifMentioned":then})
+        let mut row = server_rows::of(server_rows::then(ENDED, then, offered), "!room:example.org", "$ev", Some(agent));
+        row["addressing"] = json!(addressing);
+        row
     }
 
     fn sent_by(sender: &str, mentions: &[&str]) -> Message {
@@ -321,42 +372,54 @@ mod tests {
 
     #[test]
     fn a_row_whose_addressing_is_unknown_is_shown_only_for_an_agent_its_message_mentions() {
-        let ended = unknown("@x:x", "mention", json!({"state":"expired","reason":"event_expired","endReason":"event_expired"}), true);
+        let ended = server_rows::parsed(ENDED);
         let rows = [&ended];
-        // Mentioned: the row it would be, with the offer it would have.
-        let shown = addressed(&rows, Some(&sent_by("@alice:x", &["@x:x"])), unread);
-        assert_eq!(shown.len(), 1);
-        assert_eq!(shown[0]["state"], "expired");
-        assert_eq!(shown[0]["reason"], "event_expired");
-        assert_eq!(shown[0]["endReason"], "event_expired");
-        assert_eq!(shown[0]["canSendAgain"], true);
-        assert_eq!(shown[0]["agentMxid"], "@x:x");
-        assert!(shown[0].get("ifMentioned").is_none() && shown[0].get("addressing").is_none());
+        let for_agent = sent_by("@alice:example.org", &["@agent:example.org"]);
+        // Mentioned: the row it would be, with the offer it would have, and
+        // everything else the server wrote.
+        let shown = addressed(&rows, Some(&for_agent), unread);
+        assert_eq!(shown, vec![json!({"agentId":"agt_x","agentMxid":"@agent:example.org","roomId":"!room:example.org",
+            "eventId":"$ev","threadRoot":"$ev","receivedAtMs":1764400000000u64,"state":"expired","reason":"event_expired",
+            "endReason":"event_expired","canSendAgain":true})]);
         // Not mentioned ("Bob, lunch?"), or another user mentioned: nothing.
-        assert!(addressed(&rows, Some(&sent_by("@alice:x", &[])), unread).is_empty());
-        assert!(addressed(&rows, Some(&sent_by("@alice:x", &["@bob:x"])), unread).is_empty());
+        assert!(addressed(&rows, Some(&sent_by("@alice:example.org", &[])), unread).is_empty());
+        assert!(addressed(&rows, Some(&sent_by("@alice:example.org", &["@bob:example.org"])), unread).is_empty());
         // Not loaded, or not decrypted: nothing.
         assert!(addressed(&rows, None, unread).is_empty());
-        // Not offered when the server would not offer it.
-        let not_offered = unknown("@x:x", "mention", json!({"state":"blocked","reason":"assignment_authority_changed","notOfferedBecause":"agent_retired"}), false);
-        let shown = addressed(&[&not_offered], Some(&sent_by("@alice:x", &["@x:x"])), unread);
-        assert_eq!(shown[0]["canSendAgain"], false);
-        assert_eq!(shown[0]["notOfferedBecause"], "agent_retired");
-        // A waiting message reads as waiting, without a reason it does not have.
-        let waiting = unknown("@x:x", "mention", json!({"state":"pending","reason":null}), false);
-        let shown = addressed(&[&waiting], Some(&sent_by("@alice:x", &["@x:x"])), unread);
-        assert_eq!(shown[0]["state"], "pending");
-        assert!(shown[0].get("reason").is_none());
-        // An old daemon: the reason it would have.
-        let old = unknown("@x:x", "mention", json!({"state":"blocked","reason":"owner_daemon_update_required"}), false);
-        assert_eq!(addressed(&[&old], Some(&sent_by("@alice:x", &["@x:x"])), unread)[0]["reason"], "owner_daemon_update_required");
+        // A waiting message reads as waiting, and is not offered.
+        let shown = addressed(&[&server_rows::parsed(WAITING)], Some(&for_agent), unread);
+        assert_eq!((&shown[0]["state"], &shown[0]["reason"], &shown[0]["canSendAgain"]), (&json!("pending"), &Value::Null, &json!(false)));
+        assert!(shown[0].get("endReason").is_none() && shown[0].get("notOfferedBecause").is_none());
+        // An owner's service that cannot read it: the reason it would have.
+        for reason in ["owner_daemon_update_required", "owner_daemon_unavailable"] {
+            let shown = addressed(&[&server_rows::daemon(reason)], Some(&for_agent), unread);
+            assert_eq!((&shown[0]["state"], &shown[0]["reason"]), (&json!("blocked"), &json!(reason)));
+        }
+        // Not offered when the server would not offer it, and why.
+        for why in ["allowance_spent", "allowance_spent_no_period"] {
+            let shown = addressed(&[&server_rows::allowance_spent(why)], Some(&for_agent), unread);
+            assert_eq!((&shown[0]["state"], &shown[0]["notOfferedBecause"], &shown[0]["canSendAgain"]), (&json!("expired"), &json!(why), &json!(false)));
+        }
+        let shown = addressed(&[&server_rows::fenced()], Some(&for_agent), unread);
+        assert_eq!((&shown[0]["state"], &shown[0]["reason"], &shown[0]["endReason"], &shown[0]["notOfferedBecause"], &shown[0]["canSendAgain"]),
+            (&json!("blocked"), &json!("assignment_authority_changed"), &json!("assignment_authority_changed"), &json!("agent_retired"), &json!(false)));
+        // The owner reads the ended row without why, and not offered.
+        let owners = server_rows::then(ENDED, json!({"state":"expired","reason":"event_expired","endReason":"event_expired"}), false);
+        let shown = addressed(&[&owners], Some(&for_agent), unread);
+        assert_eq!((&shown[0]["state"], &shown[0]["canSendAgain"]), (&json!("expired"), &json!(false)));
+        assert!(shown[0].get("notOfferedBecause").is_none());
+        // An Agent the server does not name: no mention can be checked, so
+        // nothing, also for its sender's `agent_unnamed`.
+        let unnamed = server_rows::of(server_rows::then(ENDED, json!({"state":"expired","reason":"event_expired",
+            "endReason":"event_expired","notOfferedBecause":"agent_unnamed"}), false), "!room:example.org", "$ev", None);
+        assert!(addressed(&[&unnamed], Some(&for_agent), unread).is_empty());
     }
 
     #[test]
     fn each_agent_of_a_message_is_decided_on_its_own_and_other_rows_are_kept() {
         let then = json!({"state":"expired","reason":"event_expired"});
         let (first, second) = (unknown("@first:x", "mention", then.clone(), true), unknown("@second:x", "mention", then, true));
-        let known = json!({"roomId":"!r:x","eventId":"$m","agentMxid":"@third:x","state":"replied","canSendAgain":false});
+        let known = json!({"roomId":"!room:example.org","eventId":"$ev","agentMxid":"@third:x","state":"replied","canSendAgain":false});
         let shown = addressed(&[&first, &second, &known], Some(&sent_by("@alice:x", &["@second:x"])), unread);
         assert_eq!(shown.iter().map(|row| row["agentMxid"].as_str().unwrap()).collect::<Vec<_>>(), ["@second:x", "@third:x"]);
         // A row the server knows the addressing of is kept as it is, read or not.
@@ -455,9 +518,7 @@ mod tests {
     #[test]
     fn rows_are_shown_from_what_the_timelines_read() {
         let room = "!shown-from-reads:x";
-        let mut row = unknown("@x:x", "mention", json!({"state":"expired","reason":"event_expired"}), true);
-        row["roomId"] = json!(room);
-        row["eventId"] = json!("$shown");
+        let row = server_rows::of(server_rows::parsed(ENDED), room, "$shown", Some("@x:x"));
         assert!(shown(room, &[&row]).is_empty());
         test_read(room, "$shown", "@alice:x", &["@x:x"]);
         assert_eq!(shown(room, &[&row])[0]["state"], "expired");

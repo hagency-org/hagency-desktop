@@ -476,26 +476,27 @@ For the room:
    would be if the message were for that Agent (`ifMentioned`: its state,
    reason, end and why it is not offered), the offer it would make then
    (`canSendAgainIfMentioned`), and how to tell (`addressing`). The Desktop
-   tells from the message as its timeline decrypted it. For `"mention"`,
-   the message is for the Agent when its `m.mentions` names the Agent. For
+   tells from the message as its timeline decrypted it. For `"mention"`, the
+   message is for the Agent when its `m.mentions` names the Agent. For
    `"mention_or_direct"`, which the server writes when the sender manages
    the Agent in its pool's room, it is for the Agent also when the room's
-   joined and invited members are only the sender, who has joined, the
-   Agent and the Hagency service of the Agent's server (`_hagency_service`):
-   the rule by which the Agent's computer takes such a message without a
-   mention. The members are read only for a room of at most three, and
-   read again after 30 seconds. A message for the Agent is described and
-   offered as that row is, on the card and on the notice alike. For another
-   Agent, and while the timeline has not loaded or decrypted the message,
-   nothing is said of the Agent and nothing is offered for it; nor for an
-   `addressing` the Desktop does not know. A message that is for none of
+   joined and invited members are only the sender, who has joined, the Agent
+   and the Hagency service of the Agent's server (`_hagency_service`): the
+   rule by which the Agent's computer takes such a message without a
+   mention. The members are read only for a room of at most three, and read
+   again after 30 seconds. A message for the Agent is described and offered
+   as that row is, on the card and on the notice alike. For another Agent,
+   and while the timeline has not loaded or decrypted the message, nothing
+   is said of the Agent and nothing is offered for it; nor for an
+   `addressing` the Desktop does not know, nor for a row without the Agent's
+   Matrix ID, whose mention cannot be checked. A message that is for none of
    its Agents, as one that mentions nobody or only people, says nothing, and
-   the notice describes the newest message before it that says something.
-   A reply in a thread is read by its thread's timeline, which runs once
-   the thread is opened: until then the room's notice says nothing of it.
-   The mentions are those of the message as it was sent: an edit does not
-   change whom it is for. A Desktop from before these rows does not know
-   the state and shows nothing for them.
+   the notice describes the newest message before it that says something. A
+   reply in a thread is read by its thread's timeline, which runs once the
+   thread is opened: until then the room's notice says nothing of it. The
+   mentions are those of the message as it was sent: an edit does not change
+   whom it is for. A Desktop from before these rows does not know the state
+   and shows nothing for them.
 
 A server that does not yet describe each Agent of a message is read as it
 always was: one line from the message's first row, in the words each state
