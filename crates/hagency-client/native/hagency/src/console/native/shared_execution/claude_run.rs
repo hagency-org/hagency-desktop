@@ -593,9 +593,11 @@ async fn work(
 /// which the server takes the start and the store issues the call. A
 /// renewal that is due, or falls due within the start's asks, comes first.
 /// Each ask again takes a fresh proof of the same lease, and is not made
-/// past the latest moment of its renewal (`Lease::start_lease`). A start
-/// that ends without an issued call is named (`io::ended_before_its_turn`),
-/// and work under a budget is given back unissued.
+/// past the latest moment of its renewal (`Lease::start_lease`). Work that
+/// ends before the start is asked, at that renewal or as the start is begun,
+/// is named there; a start that ends without an issued call is named here
+/// (`io::ended_before_its_turn`), and work under a budget is given back
+/// unissued.
 pub(in crate::console::native::shared_execution) async fn start_and_issue(
     active: &mut Active,
     cancel: &mut watch::Receiver<bool>,
