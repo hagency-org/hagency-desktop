@@ -38,7 +38,8 @@ pub(super) fn authorize(db: &Connection, command: &AgentControl, now: u64) -> Re
         || c.registration_generation != authority.registration_generation
         || u64::from(c.registration_generation) != registration.generation
         || c.delegation_revision != authority.delegation_revision
-        || c.issued_at_ms > now
+        // The issue time is the issuer's clock, never read against this one:
+        // a clock behind refuses none (ADR 0016, rule 4).
         || c.expires_at_ms <= now
         || c.expires_at_ms > contract::MAX_EXACT_JSON_INTEGER
         || !c.actor.belongs_to(&authority.server)

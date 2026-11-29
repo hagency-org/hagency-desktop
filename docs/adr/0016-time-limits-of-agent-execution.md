@@ -161,6 +161,22 @@ come to this:
    and not asked again for 30 seconds unless the clock is set meanwhile, an
    Agent's run ends with that code, and its panel says that the clock is
    ahead and what to change.
+
+   In review (Desktop #251): a refusal caused by this process's own renewal
+   counts as not asked. The Claude and Octos drivers renew an Agent's
+   activity lease beside the steps before its turn: the poll, the binding,
+   the acknowledgement and the context. Each renewal moves the lease's
+   epoch, and the server takes these steps only under the epoch in force
+   (`shared_activity_expired_or_changed`). So a step is refused when a
+   renewal is applied while it is under way. It is also refused when it
+   goes out under the epoch of a renewal that the server applied but whose
+   answer this computer had not yet taken. Such a step is asked again after
+   its gap, under a fresh proof, when that proof carries a later epoch.
+   When the epoch has not moved, an owner's stop or the sweep of ended
+   leases refused it, and the refusal is decided. The server answers these
+   steps a second time with what it answered the first time, so asking
+   again is safe. The start of a turn is not asked again this way: no
+   renewal runs beside it (#270).
 4. **The end of a lease is the server's.** The daemon holds it two ways:
    counted from the moment it sent the request, with the time the server put
    in its answer, and read against its wall clock, which keeps running while
@@ -186,6 +202,20 @@ come to this:
    `shared_execution/budget_attempt.rs`, `matrix_check.rs`, `runtime.rs`
    and `budget/writer.rs`), in `managed_agents/reserve.rs` and
    `managed_agents/periods.rs`, and in `capacity.rs`.
+
+   A reservation is not refused for the start of its grant's period either.
+   The server offers an Agent's reservation, and a project's reservation of
+   capacity, only inside its grant's period on its own clock. A grant this
+   computer made for its current period started before any command under
+   it, so the store does not check that start. A pool's renewal is made
+   ahead of its period, and the store counts capacity under it only from
+   its start on this clock, so a reservation under a renewal that arrives
+   before then waits: the store answers that it is busy, saves nothing, and
+   takes the command when the server offers it again after its delivery has
+   lapsed. The commands of the coordinator protocol that the store checks
+   itself, an Agent's stop, start, retirement, cleanup or rename and a
+   project's setup, do not read their issue time against this computer's
+   clock either.
 
    In review (Desktop #246): an Agent's execution lease and the
    authorization of each reply of an owned Agent are counted from their
@@ -236,21 +266,26 @@ For the room:
    say why a message is not offered, its sender reads that too. Once the
    Agent runs again, its sender reads that the Agent did not process it.
 6. **Its sender can send it again.** "Send again" sends the same message as a
-   new one that mentions only the Agents that did not process it, in the same
-   thread. An Agent that already answered is not asked twice. The first
-   message stays as it ended.
+   new one, in the same thread, that mentions only the Agents it is offered
+   for when it is pressed: those that did not process it and that this
+   window has not sent it again to. An Agent whose own end comes later is
+   offered on its own then. An Agent that already answered is not asked
+   twice. The first message stays as it ended.
 
    The server decides where it is offered, and says so for each Agent in the
    message's status. It offers it for a message that ended without a turn:
    one that waited out its time, one that was stopped while it waited or
    arrived while the Agent was stopped, one whose start failed for good (an
    Agent with an applied budget included, whose protocol tries no start
-   again), and one whose process ended before the turn began. It offers it
-   only to the message's sender, and only while the Agent is in the room and
-   has not been stopped. A message that waits for the Agent's allowance is
-   not offered while it waits: its notice says so, and shows the Agent's
-   manager, or its pool's administrator, the pool request that would let it
-   go on; once the message has ended, the notice shows neither. When it has
+   again), one whose start its computer did not report on in time and that
+   ended as never started, one that was waiting when its Agent's executor
+   ledger was replaced (these two since server #119), and one whose process
+   ended before the turn began. It offers it only to the message's sender,
+   and only while the Agent is in the room and has not been stopped. A
+   message that waits for the Agent's allowance is not offered while it
+   waits: its notice says so, and shows the Agent's manager, or its pool's
+   administrator, the pool request that would let it go on; once the
+   message has ended, the notice shows neither. When it has
    waited a day, or when the allowance period turns first, the message has
    ended without a turn. It is offered like the others once a copy sent
    then could run: not while the Agent's allowance is still used up, nor,
@@ -268,19 +303,26 @@ For the room:
    When the status says why a message that ended without a turn is not
    offered to its sender (`notOfferedBecause`), the notice says so, and
    names the Agent when the status gives its Matrix ID. The status says it
-   only when a copy sent now could run but for its Agent, or would wait for
-   the same allowance. For an Agent that is stopped (`agent_stopped`), the
+   only when no Agent a copy is sent to could run it, when a copy sent now
+   would wait for the same allowance, or when it could run but for its
+   Agent. For an Agent that is stopped (`agent_stopped`), the
    line says that the Agent did not process the message, that it is
    stopped, and that the message can be sent again once the Agent runs
    again. For one that runs but cannot take a new message in the room now
    (`agent_unavailable`), it says that the Agent is not available now, and
    that the message can be sent again once the Agent can take messages in
    the room again. For one whose allowance a copy would wait for as the
-   message did (`allowance_spent`, which a server change in review adds),
-   it says that the Agent's allowance is used up, and that the message can
-   be sent again once the allowance period turns or a budget is applied.
-   For an Agent the status does not name (`agent_unnamed`), and from a
-   server that does not say why, the line stays as rule 5 has it.
+   message did (`allowance_spent`, server #119), it says that the Agent's
+   allowance is used up, and that the message can be sent again once the
+   allowance period turns or a budget is applied; for an Agent whose
+   allowance has no periods (`allowance_spent_no_period`, which server #120,
+   in review, adds), that it can be once a budget is applied to the Agent.
+   For an Agent that will never take a new message in the room again
+   (`agent_retired`, which server #120 adds too), it says that the Agent can
+   no longer take messages there, and to write a new message if it is
+   still needed. For an Agent the status does not name
+   (`agent_unnamed`), and from a server that does not say why, the line
+   stays as rule 5 has it.
 
    A message that the computer blocked because it could not count the
    Agent's earlier usage cannot run in that period, whatever anyone does.
@@ -298,12 +340,13 @@ For the room:
    earlier message keeps its offer when a newer one arrives, and a click on
    either sends once. The newest read of the status that lists a message,
    of the room or of one of its threads, decides whether it is offered, on
-   the card and on the notice alike: an older read of a thread does not
-   keep an offer that a newer read of the room no longer makes, nor the
-   notice's own older read one that a newer read of a thread withdrew. A
-   reply in a thread is offered in its thread. The room's timeline does not
-   show the reply and cannot send it again, so the room's notice names the
-   Agent and says to open the thread.
+   the card and on the notice alike, and what the notice says of it: its
+   lines, its hint and its button come from that one read. An older read of
+   a thread does not keep an offer that a newer read of the room no longer
+   makes, nor the notice's own older read a line or an offer that a newer
+   read of a thread changed. A reply in a thread is offered in its thread.
+   The room's timeline does not show the reply and cannot send it again, so
+   the room's notice names the Agent and says to open the thread.
 
    It is never pressed by the program. Two devices of one person would each
    send it, and one message would become two runs.
@@ -323,37 +366,51 @@ For the room:
    app starts again. Nothing is put back into the composer, where the text
    would address every Agent it first did.
 
-   One click sends once: a message that was sent again is not offered again
-   by this window, also after the room was left and opened again. The new
-   message names the one it was sent for (`org.hagency.sent_again` in its
-   content, encrypted with the rest in an encrypted room). Every device of
-   its sender reads that name from the sender's own messages: from each one
-   the room's timeline, or a thread's, holds when it is opened, from each
+   One click sends once to each Agent: a message that was sent again to an
+   Agent is not offered for that Agent again by this window, also after the
+   room was left and opened again. The new message names the one it was
+   sent for and the Agents it was sent to (`org.hagency.sent_again` in its
+   content, encrypted with the rest in an encrypted room); one that names
+   no Agents, as one sent before new messages named them, is read as sent
+   to every Agent. A window that does not read the Agents, as one from
+   before them, reads a new message that names them as sent to every Agent
+   too: it offers less than it could, never a second copy. Every device of
+   its sender reads those names from the sender's own messages: from each
+   one the room's timeline, or a thread's, holds when it is opened, from each
    one that arrives later, and, for a new message that has not left the
    device yet, from the device's send queue, which keeps it across a
    restart. A device that has not read the new message (it did not load
    it, cannot decrypt it yet, or read the room only after the new message
    was removed) offers the first one again; the new message stands in the
    room for its sender to see. A new message whose sending is cancelled on
-   its device before it left keeps the first one from being offered by that
-   window until the app starts again.
+   its device before it left keeps the first one from being offered for its
+   Agents by that window until the app starts again.
 
    The device keeps what it read apart from what was pressed on it. A press
    whose new message could not be sent now ("try again in a moment", or
-   "scroll to the message") is forgotten, and the first message is offered
-   again, unless the device has read a new message for it, from another
-   device or an earlier press: a new message it read is never forgotten
-   that way. A timeline offers nothing until it has read the new messages
-   it starts with and those in the send queue, so neither a restart nor
-   opening a room or a thread shows an offer that a new message the device
-   already has would withdraw a moment later. A new message that reaches
-   the device later, as one that another device sent while this one slept
-   reaches it with the first sync after the wake, withdraws an offer
-   already shown; a press before it arrives sends a second one. A
-   message is offered only while the timeline its new message would stand
-   in is read: one of the room's own timeline only while that timeline is,
-   also where its thread is open, and a reply in a thread only while its
-   thread is.
+   "scroll to the message") is forgotten for the Agents it was for, and the
+   first message is offered for them again, unless the device has read a
+   new message sent for it to them, from another device or an earlier
+   press: a new message it read is never forgotten that way. A timeline
+   offers nothing until it has read the new messages it starts with and
+   those in the send queue, and until the room list has taken in its first
+   sync since the app started. The send queue forgets a new message once
+   the server has it, and only then stores it with the room's messages: one
+   that the app stopped between the two, or could not store, is in neither
+   place until a sync brings it. The first sync brings it while it is among
+   the room's newest messages; one with more messages after it than that
+   sync returns is a new message the timeline has not loaded (Known
+   bounds). So neither a restart nor opening a room or a thread shows an
+   offer that a new message the device already has, or that the first sync
+   brings, would withdraw a moment later; only between the room list taking
+   in that sync and the timeline reading it can such an offer show, for
+   that moment. A new message that reaches the device later, as one that
+   another device sent while this one slept reaches it with the first sync
+   after the wake, withdraws an offer already shown; a press before it
+   arrives sends a second one. A message is offered only while the
+   timeline its new message would stand in is read: one of the room's own
+   timeline only while that timeline is, also where its thread is open, and
+   a reply in a thread only while its thread is.
 
    The server does not read that name: its status keeps offering the first
    message, and only the sender's devices stop. In an encrypted room it
@@ -377,9 +434,11 @@ start of an Agent with an applied budget, and any start on a computer whose
 daemon does not ask for retries; their sender can send the message again.
 Option A, drafted as Desktop #249 and server #102, hands the first kind back
 and runs it again, when the server's switch is on and the start asked for it
-(`reoffers`); the other two stay as they are. For accepted work that needs a
-second binding of one message on both sides, which the server's document
-describes. "Send again" is what the sender has until it is decided.
+(`reoffers`); the other two stay as they are. Server #119 added two more
+ends: a start its computer does not report on in time ends its message as
+never started, and a message waiting when its Agent's executor ledger is
+replaced ends at once; their sender can send the message again too. "Send
+again" is what the sender has until it is decided.
 
 ## Known bounds
 
@@ -415,11 +474,12 @@ describes. "Send again" is what the sender has until it is decided.
   does not list a message says nothing of it, so an offer that a read of
   another scope made (a thread's read lists the message its thread starts
   from) stays until a read lists the message again.
-- What a device knows of messages sent again is kept for 1024 messages.
-  Past that, the oldest entries of rooms of which no timeline is read on
-  the device are dropped; a room with a timeline that is read keeps all of
-  its entries, so the record grows past 1024 only by the entries of the
-  rooms whose timelines the device keeps (16 timelines at most, a room's
+- What a device knows of messages sent again is kept for 1024 entries,
+  one for each message and Agent it was sent again to. Past that, the
+  oldest entries of rooms of which no timeline is read on the device are
+  dropped; a room with a timeline that is read keeps all of its entries,
+  so the record grows past 1024 only by the entries of the rooms whose
+  timelines the device keeps (16 timelines at most, a room's
   own and its threads' together). A room offers nothing
   until a timeline of it has read its new messages again, so a dropped
   entry comes back from the timeline or the send queue before its first
@@ -496,16 +556,32 @@ describes. "Send again" is what the sender has until it is decided.
 - A computer whose clock is behind takes the commands of its managed Agents
   for the whole of their delivery: none waits for this computer's clock to
   reach the time the server issued it (rule 4), so a pooled Agent's work
-  does not depend on how far the clock is behind. The wall clock still
-  refuses two things from below. The renewal of an Agent's period is taken
-  only once this computer's clock has reached the start of the new period,
-  which the owner's calendar sets: until then the store refuses it
-  (`management_access_required`), and on a clock behind by some seconds the
-  new period begins that many seconds late here, when the renewal is
-  offered again. The commands of the coordinator protocol (an Agent's stop,
-  start, retirement, cleanup or rename, and a project's setup) are still
-  refused while the time they were issued is ahead of this computer's
-  clock.
+  does not depend on how far the clock is behind. Two commands still wait
+  for this computer's clock to reach the start of a period, which the
+  owner's calendar sets: the renewal of an Agent's period, which the store
+  refuses until then (`management_access_required`), and a new Agent's
+  reservation under a pool's renewal, which waits without being saved
+  (`management_capacity`). The server offers each again, and the store
+  takes it then. On a clock behind by some seconds, the new period begins
+  here that many seconds late, plus the time until the command is offered
+  again. Both commands live until their period ends, a reservation outside
+  an owner's calendar for 7 days at most, so the wait loses neither. A
+  reservation under an amendment that this computer took before its clock
+  stepped back waits the same way. A step back of this clock across a
+  period's start does two more things until the clock reaches that start
+  again: the store refuses the starts of an Agent reserved in that period
+  (`management_access_required`), and it refuses a raise of that Agent's
+  budget for good (`authority_changed`).
+- The coordinator protocol's approvals, of a project or of an Agent, and
+  its top-ups are decided by the Palpo contract crate this Desktop pins
+  (`palpo-hagency-contract`). That crate still refuses a command while its
+  issue time is ahead of this computer's clock, and the store saves the
+  refusal as the command's outcome (`authority_changed`). Nothing but its
+  delegation's end bounds how long such a command lives. This costs
+  nothing today: no route of this Desktop delivers the coordinator
+  protocol's commands, and only the store's tests call it. Once a route
+  does, a command issued by a clock ahead of this one and delivered within
+  that lead is refused for good, until the crate changes.
 - An Agent's execution lease that its daemon did not release stays with
   that daemon for up to 120 seconds from its last renewal. The same device
   under the same sign-in takes it back at once. Another device, or this one
@@ -594,16 +670,18 @@ point is in the release notes. Pull requests named "in review" are open.
 |---|---|
 | 2. Token refresh ahead of the expiry; one local session shared between calls | implemented |
 | 2. One renewal moment for the activity lease, in all four drivers | in review (Desktop #243 and #251) |
+| 3. A step before the turn that this process's own renewal got refused is asked again under the later epoch | in review (Desktop #251) |
 | 5, 6. The notice names the Agent and offers "Send again", and so does each message that can be sent again | implemented (Desktop #244, #245, #248; server #99); the name and the button need a server whose status names the Agent of each row and says whether the message can be sent again |
 | 3. Three classes of failure | in review (Desktop #242, #247; an owned Agent's steps and the session's renewal: #246). The server's list of the 503 answers that are decisions is pinned by tests (server #101) |
 | 3. A refused start gives its place back when its message ends | implemented (Desktop #252); for an Agent with an applied budget, implemented (Desktop #256) |
 | 3. No new start in the protocol before the budget for an Agent with an applied budget; a start the server refused for that budget gives its place back at once | implemented (Desktop #259) |
 | 1. Leases follow the server's lease | Agent execution leases do. A session's end only grows, and an Agent is fenced only when its session is revoked (server #98, #103); each fence is recorded with its reason (server #100). Activity leases follow the window in review (Desktop #243, server #97). What is offered keeps 30 seconds |
-| 4. The wall clock only ends a lease early | holds for a ticket, a start window and every command of a managed Agent, none of which is refused for a clock behind (Desktop #268); a period's renewal still waits for its start on the wall clock. Not yet for the session's proof, whose wall-clock end is in review (Desktop #246). For the activity lease it is in review (Desktop #243 and #251); on main the store still refuses an activity lease that reads longer than allowed by the wall clock, which a slow clock makes of every fresh lease. The Agent execution lease, the authorization of an owned Agent's reply and the session's proof: in review (Desktop #246) |
+| 4. The wall clock only ends a lease early | holds for a ticket, a start window and every command of a managed Agent, none of which is refused for a clock behind (Desktop #268; for a grant's period start and the coordinator protocol's own checks, Desktop #271); a period's renewal, and a reservation under a pool's renewal, still wait for their period's start on the wall clock. Not yet for the session's proof, whose wall-clock end is in review (Desktop #246). For the activity lease it is in review (Desktop #243 and #251); on main the store still refuses an activity lease that reads longer than allowed by the wall clock, which a slow clock makes of every fresh lease. The Agent execution lease, the authorization of an owned Agent's reply and the session's proof: in review (Desktop #246) |
 | 1. The window is asked for under the header that a server granting more than 30 seconds reads (`x-hagency-authorization-window-v2-ms`), and under the older one | implemented (Desktop #262, server #110); that server grants builds that send only the older header 30 seconds |
 | 6. One click: a new message read on the device is kept apart from a press there, which a failure that another try can fix takes back; a timeline offers nothing before it has read the new messages it starts with and its send queue; the record keeps 1024 messages; the notice says why a message that ended without a turn is not offered | implemented (Desktop #263); the reasons need a server whose status sends `notOfferedBecause` (server #112) |
-| 6. The review of original task records only for a reader who can read them; anyone else reads who can | implemented (Desktop #264), the line that names who can in review (Desktop #267); needs a server whose status sends `viewerCanReview` (server #112) |
-| 6. The notice says why a message held by the allowance is not offered after its end (`allowance_spent`), reads why a message is not offered before the end of a block on usage, and offers what the newest read offers; a message its timeline has not loaded says to scroll to it; a press has one 30-second deadline | in review (Desktop #267); `allowance_spent` needs a server change, in review |
+| 6. The review of original task records only for a reader who can read them; anyone else reads who can | implemented (Desktop #264, #267); needs a server whose status sends `viewerCanReview` (server #112) |
+| 6. The notice says why a message held by the allowance is not offered after its end (`allowance_spent`), reads why a message is not offered before the end of a block on usage, and offers what the newest read offers; a message its timeline has not loaded says to scroll to it; a press has one 30-second deadline | implemented (Desktop #267); `allowance_spent` needs a server whose status sends it (server #119) |
+| 6. One click per Agent: a new message names the Agents it was sent to, and its first message stays offered for the others; nothing is offered before the room list's first sync since the app started; the notice's lines, hint and button come from the newest read that lists its message; a line for an Agent that will never take messages in the room again (`agent_retired`) and one for an allowance without periods (`allowance_spent_no_period`) | in review (Desktop #273); the two lines need a server that sends those values, in review (server #120) |
 | 3, 4. A session's proof renewed without the server's date is held to 30 seconds from its request, and renewals ask for 30 seconds under both headers until a dated answer comes; a clock ahead of the server's by the whole window is decided and named (`execution_clock_ahead`) at every step that needs the session's proof | in review (Desktop #246) |
 | 3. An owned Agent's turn start is asked again with the same execution id while an ask decides nothing, and an answer that it is not new is taken only after an ask of the same process got no answer | in review (Desktop #246) |
 | 3, 4. A sign-in reads a proof without the date as a renewal does; an execution lease or a reply's authorization without the date is held to the session's proof, and a lease to what was asked, so no lease is refused for a clock behind; a renewal refused for a reason of the request ends the session once the proof in hand has ended; a run whose lease the wall clock ended early is named (`execution_lease_elapsed`) | in review (Desktop #246) |

@@ -1150,10 +1150,25 @@ fn scoped_agent_rename_preserves_identity_budget_and_newer_name_across_restart()
         db.control_coordinator_agent(&fleet, &invalid, 1007)
             .is_err()
     );
+    // Issued by a clock 20 seconds ahead of this one: taken.
+    let mut ahead = rename("name_ahead", "Third friendly name");
+    ahead.context.issued_at_ms = 1027;
+    db.control_coordinator_agent(&fleet, &ahead, 1007).unwrap();
     assert!(matches!(
         db.control_coordinator_agent(&fleet, &rename("expired", "Expired"), 100001),
         Err(Error::Generation)
     ));
+}
+
+#[test]
+fn project_setup_issued_by_a_clock_ahead_is_taken() {
+    let (_dir, mut db) = setup();
+    let mut ahead = serde_json::from_value::<ProjectSetupCommand>(json!({"context":context("setup_ahead"),"projectId":"project_one","projectRevision":1,"approvalCommandId":"project_decision"})).unwrap();
+    // Issued by a clock 20 seconds ahead of this one.
+    ahead.context.issued_at_ms = 1020;
+    let work = db.begin_project_setup(&ahead, 1000).unwrap();
+    assert_eq!(work.definition.room_id, "!project:example.test");
+    db.validate_project_setup(&ahead, 1001).unwrap();
 }
 
 #[test]
