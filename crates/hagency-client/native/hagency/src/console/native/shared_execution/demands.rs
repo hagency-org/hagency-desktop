@@ -32,6 +32,18 @@ pub struct SharedDemandResume {
     pub demand_id: String,
     pub outcome: Result<SharedDemandProgress, NativeError>,
 }
+/// A final central state releases this event's FIFO position; the
+/// interrupted event is never started or replayed (ADR-193). `blocked` is
+/// one: the state of a message's intake that ended without a block (the
+/// Agent's budget queue ended it, or its reservation was fenced), which
+/// never changes again.
+/// A block of a retried event ends it here too: its saved decision
+/// is the original start, which holds the queue (ADR-193 amendment).
+fn ends_here(s: &Status) -> bool {
+    matches!(s.state.as_str(), "expired" | "cancelled" | "head_changed" | "blocked")
+        || matches!(s.state.as_str(), "budget_blocked" | "usage_unrepresentable")
+            && s.retry.is_some()
+}
 fn enabled() -> Result<(), NativeError> {
     if cfg!(feature = "shared-intake") {
         Ok(())
@@ -214,14 +226,7 @@ impl SharedExecutionTransport {
                     s.binding.clone().ok_or_else(invalid)?,
                 ).await.map_err(store)?;
             }
-            // A final central state releases this event's FIFO position; the
-            // interrupted event is never started or replayed (ADR-193).
-            // A block of a retried event ends it here too: its saved decision
-            // is the original start, which holds the queue (ADR-193 amendment).
-            if matches!(s.state.as_str(), "expired" | "cancelled" | "head_changed")
-                || matches!(s.state.as_str(), "budget_blocked" | "usage_unrepresentable")
-                    && s.retry.is_some()
-            {
+            if ends_here(&s) {
                 r.retain_shared_demand_terminal(
                     b.cleanup(r, target.original()).await?,
                     s.offer.clone(),
@@ -823,5 +828,55 @@ impl SharedExecutionTransport {
             .await?
             .ok_or_else(|| failure(409, "owner_stop_local_custody_required"))?;
         self.finish_reviewed_owner_stop(r, intent).await
+    }
+}
+
+#[cfg(all(test, feature = "shared-intake"))]
+mod end_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A demand read as the server shows it: no binding, its start named,
+    /// and `retry` when the server showed one.
+    fn read(state: &str, retry: Option<u64>) -> Status {
+        let offer: SharedDemandOffer = serde_json::from_value(json!({
+            "version": 1, "demandId": "demand_queue_end", "assignmentId": "assignment_queue_end",
+            "eventId": "$queue_end:test", "eventDigest": "d".repeat(64), "controlRevision": 1,
+            "receivedAtMs": 1_000, "predecessorCommandId": "attempt_before",
+            "predecessorCommandDigest": "c".repeat(64),
+        }))
+        .unwrap();
+        let s: Status = serde_json::from_value(json!({
+            "offer": offer, "demandDigest": offer.digest().unwrap(), "state": state,
+            "runtimeCommandId": "attempt_started", "binding": null, "retry": retry,
+        }))
+        .unwrap();
+        s.validate().unwrap();
+        s
+    }
+
+    /// A message whose intake the Agent's budget queue ended (it had started
+    /// it, or its head moved), or whose reservation was fenced, has no block,
+    /// so it reads its intake's state, `blocked`, which never changes again.
+    /// It ends the event here, as `expired` and `cancelled` do: its end is
+    /// kept, and nothing holds the Agent's later messages behind it.
+    #[test]
+    fn a_message_whose_intake_ended_blocked_ends_here() {
+        for retry in [None, Some(1)] {
+            assert!(ends_here(&read("blocked", retry)), "{retry:?}");
+        }
+        for state in ["expired", "cancelled", "head_changed"] {
+            assert!(ends_here(&read(state, None)), "{state}");
+        }
+        // The original start's own budget block is its saved decision; the
+        // block of a retry ends the event.
+        for state in ["budget_blocked", "usage_unrepresentable"] {
+            assert!(!ends_here(&read(state, None)), "{state}");
+            assert!(ends_here(&read(state, Some(1))), "{state}");
+        }
+        // A message that still waits for a start ends nothing.
+        for state in ["offered", "start_committed"] {
+            assert!(!ends_here(&read(state, None)), "{state}");
+        }
     }
 }

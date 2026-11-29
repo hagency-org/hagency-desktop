@@ -80,6 +80,11 @@ come to this:
    both protocols, the budget one and the one before it, and each names only
    the starts of its own protocol. It keeps the end each one shows, so a
    start of either kind gives its place back whichever end it read first.
+   A message that the Agent's budget queue ended, or whose reservation was
+   fenced, has no block in the protocol before the budget and reads there
+   as its intake, `blocked`, which never changes again. The daemon keeps
+   that as the message's end, as it keeps `expired` and `cancelled`, so the
+   message frees its place in the queue.
    The starts of an Agent with an applied budget have no allowance period:
    one that does not give its place back holds it for as long as the
    Agent's reservation lasts.
@@ -508,6 +513,24 @@ decided.
   as long as the Agent's reservation lasts. Only the end of the
   reservation, or the same start sent again and made, would end the wait;
   there is no other way out.
+- The server can block a message for its used-up allowance after the
+  daemon decided its start and before that start reached the server, when
+  usage is reported in between. The message then reads `budget_blocked` in
+  the protocol before the budget, with no start named and no retry, which
+  the daemon does not keep as an end. So its start keeps the place after
+  the Agent's process, and the message holds the Agent's later messages,
+  until the allowance period turns; the server blocks those for the same
+  allowance anyway. If a budget is applied to the Agent before another
+  message has started a new process, the budget queue offers this message
+  first, but the daemon does not take it up there: its start was neither
+  refused for the budget nor ended, so it may have been made. The message
+  waits out its day and expires. That end does not give the start's place
+  back either (only an end read in the earlier protocol does, and that
+  protocol keeps reading `budget_blocked`), so the budget protocol starts
+  nothing after that process: each later message waits out its day too,
+  for as long as the Agent's reservation lasts. Sending the saved start
+  again once the budget is applied would end this: the server refuses it
+  for the budget, and the start gives its place back (rule 3).
 - A reader who did not send a message that arrived while its Agent was
   stopped keeps reading that the Agent is paused after it runs again.
 - A message is offered while a read of the room's status lists it. Each

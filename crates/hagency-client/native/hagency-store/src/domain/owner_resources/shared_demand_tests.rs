@@ -1098,6 +1098,46 @@ async fn shared_demand_v2_terminal_unstarted_demand_unblocks_only_new_event() {
     f.registry.shutdown().await.unwrap();
 }
 
+/// The Agent's budget queue ends a message that the protocol before the
+/// budget started and never bound (its process never ran here). The server
+/// writes no block, so the message reads its intake's state, `blocked`,
+/// which never changes again: its end is kept here, and it holds none of
+/// the Agent's later messages.
+#[tokio::test]
+async fn shared_demand_v2_a_started_message_the_budget_queue_ended_holds_nothing() {
+    let (f, c) = original(true).await;
+    call(&f, &c, "retained_unknown", "unknown", 40, 7, false, false).await;
+    let ended = offer(&c, "queue_ended", 1);
+    let input = f.registry.prepare_shared_demand(verified(&f, ended.clone()), c.clone(), None).await.unwrap().input().unwrap().clone();
+    // The server made the start; its process never ran here.
+    let mut started = attempt(&f, &c).await;
+    started.start_intent_id = input.start.start_intent_id.clone();
+    started.predecessor = input.start.predecessor.clone();
+    started.budget_observation = input.start.budget_observation.clone();
+    f.registry.fence_shared_successor(cleanup(&f, &c, 1).await, started.clone()).await.unwrap();
+    let mut next = offer(&c, "after_queue_end", 1);
+    next.received_at_ms = ended.received_at_ms + 1;
+    next.predecessor_command_id = started.command_id.clone();
+    next.predecessor_command_digest = digest(&started);
+    let waiting = f.registry.prepare_shared_demand(verified(&f, next.clone()), c.clone(), Some(started.clone())).await.unwrap();
+    assert_eq!(*waiting.disposition(), SharedDemandDisposition::Pending, "the unbound message holds the queue");
+    let device = c.reserve_command.executor_device_id.clone();
+    assert!(recovery_walk(&f, &device, true).await.contains(&ended.demand_id));
+    // The read may come twice; a kept end never changes.
+    for _ in 0..2 {
+        f.registry.retain_shared_demand_terminal(cleanup(&f, &c, 1).await, ended.clone(), "blocked".into(), Some(started.command_id.clone())).await.unwrap();
+    }
+    assert!(f.registry.retain_shared_demand_terminal(cleanup(&f, &c, 1).await, ended.clone(), "expired".into(), None).await.is_err());
+    assert_eq!(count(&f, "owner_shared_budget_demand_terminals").await, 1);
+    assert!(!recovery_walk(&f, &device, true).await.contains(&ended.demand_id), "the queue moves on");
+    assert!(f.registry.shared_demand_submission(verified(&f, ended.clone()), c.clone()).await.is_err(), "the ended message never starts again");
+    assert!(f.registry.prepare_shared_demand(verified(&f, ended.clone()), c.clone(), Some(started.clone())).await.is_err());
+    let saved = f.registry.prepare_shared_demand(verified(&f, next.clone()), c.clone(), Some(started.clone())).await.unwrap();
+    assert_eq!(*saved.disposition(), SharedDemandDisposition::StartPrepared);
+    assert_eq!(saved.input().unwrap().start.predecessor.command_id, started.command_id);
+    f.registry.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn shared_demand_v2_never_started_attempt_retries_same_event_in_place() {
     let (f, c) = original(true).await;
@@ -1326,7 +1366,9 @@ async fn manual_start(f: &Fixture, c: &SharedRuntimeCommand) -> Result<SharedAtt
 #[tokio::test]
 async fn shared_demand_v2_a_refused_start_gives_its_place_back_when_its_event_ends() {
     let mut waiting = Vec::new();
-    for state in ["expired", "cancelled", "head_changed"] {
+    // `blocked`: the Agent's budget queue ended the message after its head
+    // moved, or its reservation was fenced; neither writes a block.
+    for state in ["expired", "cancelled", "head_changed", "blocked"] {
         let (f, c) = original(true).await;
         let refused = offer(&c, "refused_start", 1);
         let first = f.registry.prepare_shared_demand(verified(&f, refused.clone()), c.clone(), None).await.unwrap();
