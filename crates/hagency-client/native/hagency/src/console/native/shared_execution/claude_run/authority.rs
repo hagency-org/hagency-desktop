@@ -438,8 +438,9 @@ impl Active {
     /// The asks stop before the renewal is due (`Lease::start_lease`). A stop
     /// and the lease's end still end `start`, as in `wait`.
     ///
-    /// A failure before the start was asked is the outer error; what the
-    /// start came to is inside.
+    /// A failure before the start was asked is the outer error, and is named
+    /// with the step it ended at, `renew` or `begin`
+    /// (`io::ended_before_its_turn`); what the start came to is inside.
     pub async fn start_unrenewed<B, T, BF, SF>(
         &mut self,
         cancel: &mut watch::Receiver<bool>,
@@ -839,6 +840,108 @@ mod tests {
         assert_eq!(driver.calls, 1, "renewed first");
         assert_eq!((begun, asked), (1, 1));
     }
+    /// The renewal the start of a turn needs is refused: nothing is begun or
+    /// asked, and the line for work that ended before its turn names the
+    /// renewal. Before, the run ended with no such line.
+    #[tokio::test]
+    async fn a_renewal_refused_before_the_start_is_named_and_nothing_starts() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        struct Refused;
+        impl LeaseDriver for Refused {
+            fn times(&self) -> (Instant, Instant) {
+                (Instant::now() + Duration::from_secs(21), Instant::now())
+            }
+            fn transient(&self, _: &NativeError) -> bool {
+                false
+            }
+            async fn renew(&mut self) -> Result<(), NativeError> {
+                Err(failure(409, io::EPOCH_REPLACED))
+            }
+        }
+        let (begun, asked) = (&AtomicBool::new(false), &AtomicBool::new(false));
+        let (_send, mut cancel) = watch::channel(false);
+        let (started, log) = logged(start_unrenewed(
+            &mut Refused,
+            &mut cancel,
+            move || async move {
+                begun.store(true, SeqCst);
+                Ok::<_, NativeError>(())
+            },
+            move |()| async move {
+                asked.store(true, SeqCst);
+                Ok::<_, NativeError>(())
+            },
+        ))
+        .await;
+        assert_eq!(started.unwrap_err().code, io::EPOCH_REPLACED);
+        assert!(!begun.load(SeqCst) && !asked.load(SeqCst), "started");
+        assert!(ended_at(&log, "renew"), "{log}");
+    }
+    /// The step that takes the start's proof and records its attempt fails:
+    /// the start is not asked, and the line names that step.
+    #[tokio::test]
+    async fn a_start_that_cannot_be_begun_is_named_and_not_asked() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let mut driver = Driver::new();
+        driver.until = Instant::now() + Duration::from_secs(29);
+        driver.renew_at = Instant::now() + Duration::from_secs(9);
+        let asked = &AtomicBool::new(false);
+        let (_send, mut cancel) = watch::channel(false);
+        let (started, log) = logged(start_unrenewed(
+            &mut driver,
+            &mut cancel,
+            || async { Err::<(), _>(failure(503, "management_unavailable")) },
+            move |()| async move {
+                asked.store(true, SeqCst);
+                Ok::<_, NativeError>(())
+            },
+        ))
+        .await;
+        assert_eq!(started.unwrap_err().code, "management_unavailable");
+        assert_eq!(driver.calls, 0, "not due: not renewed");
+        assert!(!asked.load(SeqCst), "asked");
+        assert!(ended_at(&log, "begin"), "{log}");
+    }
+    /// Whether `log` has the line for work that ended before its turn, at
+    /// `stage`.
+    fn ended_at(log: &str, stage: &str) -> bool {
+        log.lines().any(|line| {
+            line.contains("Pooled work ended before its turn began")
+                && line.contains(&format!("stage=\"{stage}\""))
+        })
+    }
+    /// `run`, and what it logged on this thread.
+    async fn logged<T>(run: impl std::future::Future<Output = T>) -> (T, String) {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Lines {
+            type Writer = Lines;
+            fn make_writer(&'a self) -> Lines {
+                self.clone()
+            }
+        }
+        let lines = Lines::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(lines.clone())
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        let value = {
+            let _logging = tracing::subscriber::set_default(subscriber);
+            run.await
+        };
+        let log = String::from_utf8_lossy(&lines.0.lock().unwrap()).into_owned();
+        (value, log)
+    }
     /// The start of a turn as the Claude and Octos drivers make it, under a
     /// two-minute lease whose renewal falls due while the start is asked.
     /// No renewal is made until the call is issued: the start is asked, and
@@ -991,8 +1094,12 @@ where
     BF: std::future::Future<Output = Result<B, NativeError>>,
     SF: std::future::Future<Output = Result<T, NativeError>>,
 {
-    renew_if_due(driver, cancel).await?;
-    let begun = begin().await?;
+    renew_if_due(driver, cancel)
+        .await
+        .inspect_err(|error| io::ended_before_its_turn("renew", error))?;
+    let begun = begin()
+        .await
+        .inspect_err(|error| io::ended_before_its_turn("begin", error))?;
     Ok(unrenewed(driver, cancel, start(begun)).await)
 }
 /// The lease ended before it was renewed, at the end this computer holds

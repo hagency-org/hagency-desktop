@@ -148,10 +148,18 @@ come to this:
    before the start when it is due or falls due within 8 seconds: the time
    the asks take when each comes back at once, the first and three more two
    seconds apart, and one gap more for the asks themselves. A start begun a
-   second before the renewal moment was otherwise asked once. What the
-   renewed lease still leaves is a known bound. The line that ends the
-   asks of a start without an answer says what ended them: their number,
-   the renewal, or their 20 seconds.
+   second before the renewal moment was otherwise asked once. The renewed
+   lease leaves the asks 5 to 10 seconds, not the 20 they have under a
+   longer window; that is a known bound. The line that ends the asks of a
+   start without an answer says what ended them: their number, the
+   renewal, or their 20 seconds. Work that ends before the start is asked
+   is named with the step it ended at: the renewal before the start, or
+   the step that takes the start's proof and records its attempt. The
+   Claude and Octos drivers make the renewal and the start through one
+   function, tested with a stand-in lease. The Codex drivers' renewal
+   before the start is reached only by a test that needs the offline
+   runtime probe, and the native regression gate runs it
+   (`native-unanswered-exchange`).
 
    The server answers a start it recorded before with `newlyStarted: false`,
    and no other: both start routes, the plain one and the one with the
@@ -754,12 +762,26 @@ the sender has until it is decided.
 - The start of a turn is asked again only before the latest moment of the
   lease's renewal, which no driver makes while the start is asked. The
   renewal is made first when it falls due within 8 seconds, and under a
-  window of 30 seconds the renewed lease then leaves the asks about ten
-  seconds, less that renewal's round trip: four asks that come back at
-  once fit, but a first ask that waits out its 15-second timeout gets no
-  second ask, and its message stays unknown. A lease cut short by a clock
-  that is ahead leaves the asks half its length at most. Under a
-  120-second window the asks have their whole 20 seconds.
+  window of 30 seconds the renewed lease then leaves the asks 5 to 10
+  seconds, less that renewal's round trip and the step that begins the
+  start. A lease ends with the session's proof, which a step takes up to 5
+  seconds after the proof's renewal under a shared Matrix session, and up
+  to 20 under the host's own token. So the renewed lease lasts 25 to 30
+  seconds, or 10 to 30, and its next renewal is due at the latest 5 to 10
+  seconds after its grant: a lease of 30 seconds leaves 10, one of 21 to 25
+  leaves 5, one of 20 leaves 10 again, and one of 10 leaves 5. Asks that
+  each come back at once fit four times in 10 seconds; in 5 they fit three
+  times, or twice when the round trips before them take a second or more.
+  A first ask that waits out its 15-second timeout gets no second ask at
+  either end, since that would need 17 seconds, and its message stays
+  unknown. What differs is what the lease has left when the ask times out:
+  15 seconds under a 30-second lease, 10 under a 25-second one, and
+  nothing under a 10-second one, whose end ends the run during the ask
+  (`shared_execution_expired`). A lease shorter than 20 seconds for
+  another reason, a proof kept while its renewal gets no answer, a token
+  about to expire or a clock that is ahead, leaves the asks half its length
+  at most. Under a 120-second window the asks have their whole 20 seconds,
+  and a first ask that times out is followed by another.
 - A request to the server is given up after 15 seconds, 10 of them for
   connecting, whatever the window. A renewal that hangs that long, and the
   2 seconds before it is asked again, use 17 seconds of its lease: a
