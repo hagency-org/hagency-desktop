@@ -30,6 +30,11 @@ pub enum ManagementCommand {
     },
     SharedApprovalGet {id:String},
     SharedApprovalDecide {id:String,digest:String,decision:String},
+    /// The user's message `event_id` was sent again to `agents` as the new
+    /// message `copy_event_id` (ADR 0016, rule 6). The server keeps one
+    /// record for a message and an Agent, the first copy's, and every device
+    /// of the sender then reads the message as sent again.
+    SharedSentAgain {room_id:String,event_id:String,copy_event_id:String,agents:Vec<String>},
     Pools { after: Option<String>, capability: Option<String> },
     PoolAgents { after: Option<String>, pool_id: Option<String>, needs_my_action: bool },
     PoolAgent { id: String },
@@ -234,7 +239,7 @@ impl ManagementCommand {
     fn permission(&self) -> Permission {
         match self {
             Self::SharedApprovals{..}|Self::SharedApprovalGet{..}=>Permission::ReadAgentWork,
-            Self::SharedApprovalDecide{..}=>Permission::DecideAgentRequests,
+            Self::SharedApprovalDecide{..}|Self::SharedSentAgain{..}=>Permission::DecideAgentRequests,
             Self::Session {} | Self::Connections { .. } | Self::Connection { .. } | Self::ConnectionHistory { .. } => {
                 Permission::ReadConnections
             }
@@ -316,6 +321,9 @@ impl ManagementCommand {
             Self::Resume { .. } => Permission::ResumeConnections,
         }
     }
+    /// A link of a message sent again (`SharedSentAgain`) is not one: the
+    /// server keeps one record for a message and an Agent however often it
+    /// is sent, so a try whose answer was lost is sent again as a read is.
     pub(crate) fn mutation(&self) -> bool {
         matches!(
             self,
@@ -391,6 +399,16 @@ impl ServerOperation {
             ManagementCommand::SharedApprovalDecide{id,digest,decision}=>{
                 key(id)?;if digest.len()!=64 || !digest.bytes().all(|b|b.is_ascii_hexdigit()) || !matches!(decision.as_str(),"approve_once"|"approve_session"|"deny"){return Err(failure(400,"invalid_permission_decision"));}
                 (Method::POST,"shared-execution/approvals/decide".into(),Some(json!({"id":id,"digest":digest,"decision":decision})))
+            },
+            ManagementCommand::SharedSentAgain{room_id,event_id,copy_event_id,agents}=>{
+                if room_id.len()>255 || !room_id.starts_with('!') || room_id.chars().any(char::is_control) {return Err(failure(400,"invalid_room"));}
+                let event=|id:&str| id.starts_with('$') && (2..=255).contains(&id.len()) && !id.chars().any(|c|c.is_control() || c.is_whitespace());
+                if !event(event_id) || !event(copy_event_id) || event_id==copy_event_id {return Err(failure(400,"invalid_event"));}
+                if agents.is_empty() || agents.len()>64
+                    || agents.iter().any(|agent| !agent.starts_with('@') || agent.len()>255 || agent.chars().any(|c|c.is_control() || c.is_whitespace())) {
+                    return Err(failure(400,"invalid_agents"));
+                }
+                (Method::POST,"shared-execution/approvals/sent-again".into(),Some(json!({"roomId":room_id,"eventId":event_id,"copyEventId":copy_event_id,"agents":agents})))
             },
             ManagementCommand::Pools { .. } | ManagementCommand::PoolAgents { .. } | ManagementCommand::PoolAgent { .. }
             | ManagementCommand::PoolAgentRequest { .. } | ManagementCommand::PoolAgentDecide { .. } | ManagementCommand::PoolAgentStop { .. } | ManagementCommand::PoolAgentRenew { .. } | ManagementCommand::PoolAgentReallocate { .. } => return pools::prepare(command),
@@ -1125,6 +1143,81 @@ mod execution_thread_tests {
             let input = op.input.unwrap();
             assert_eq!(input["roomId"], "!room");
             assert_eq!(input.get("executionThread").and_then(Value::as_str), thread);
+        }
+    }
+
+    #[test]
+    fn a_message_sent_again_is_linked_to_its_copy_as_the_server_takes_it() {
+        let command = |room: &str, event: &str, copy: &str, agents: &[&str]| {
+            ManagementCommand::SharedSentAgain {
+                room_id: room.into(),
+                event_id: event.into(),
+                copy_event_id: copy.into(),
+                agents: agents.iter().map(|agent| (*agent).to_owned()).collect(),
+            }
+        };
+        let link = command("!room:x", "$first", "$copy", &["@agent:x", "@other:x"]);
+        assert_eq!(link.permission(), Permission::DecideAgentRequests);
+        assert!(!link.mutation());
+        assert_eq!(
+            serde_json::to_value(&link).unwrap()["operation"],
+            "shared_sent_again"
+        );
+        let (method, route, body) = ServerOperation::prepare(&link, None)
+            .unwrap()
+            .request()
+            .unwrap();
+        assert_eq!(method, reqwest::Method::POST);
+        assert_eq!(
+            route,
+            "/hagency/api/v1/management/shared-execution/approvals/sent-again"
+        );
+        assert_eq!(
+            body.unwrap(),
+            json!({"roomId":"!room:x","eventId":"$first","copyEventId":"$copy","agents":["@agent:x","@other:x"]})
+        );
+        // What the server refuses is not sent.
+        let long_room = format!("!{}", "r".repeat(255));
+        let many = vec!["@agent:x"; 65];
+        for (bad, code) in [
+            (
+                command("room:x", "$first", "$copy", &["@agent:x"]),
+                "invalid_room",
+            ),
+            (
+                command(&long_room, "$first", "$copy", &["@agent:x"]),
+                "invalid_room",
+            ),
+            (
+                command("!room:x", "first", "$copy", &["@agent:x"]),
+                "invalid_event",
+            ),
+            (
+                command("!room:x", "$first", "$", &["@agent:x"]),
+                "invalid_event",
+            ),
+            (
+                command("!room:x", "$first", "$a copy", &["@agent:x"]),
+                "invalid_event",
+            ),
+            (
+                command("!room:x", "$first", "$first", &["@agent:x"]),
+                "invalid_event",
+            ),
+            (command("!room:x", "$first", "$copy", &[]), "invalid_agents"),
+            (
+                command("!room:x", "$first", "$copy", &["agent:x"]),
+                "invalid_agents",
+            ),
+            (
+                command("!room:x", "$first", "$copy", &many),
+                "invalid_agents",
+            ),
+        ] {
+            let refused = ServerOperation::prepare(&bad, None)
+                .err()
+                .map(|error| (error.status, error.code));
+            assert_eq!(refused, Some((400, code.to_owned())), "{bad:?}");
         }
     }
 }

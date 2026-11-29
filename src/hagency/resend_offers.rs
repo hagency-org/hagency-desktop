@@ -7,9 +7,15 @@
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 /// The line of a message that ended without a turn for `{agent}`.
 pub const UNPROCESSED_BY: &str = "{agent} did not process this message. It will not retry automatically.";
+
+/// The line of a message that its sender sent again to `{agent}`, as the
+/// server lists it (`sentAgain`, `sent_again_links`), on every device of the
+/// sender. The new message is a message of its own.
+pub const SENT_AGAIN_BY: &str = "This message was sent again to {agent}.";
 
 /// The sender's way out of a message that ended without a turn: the same
 /// message, sent again to the Agents that did not process it. The server
@@ -76,11 +82,12 @@ pub fn row_agent(row: &Value) -> Option<&str> {
 
 /// What "Send again" would send for one message, from its rows: one row for
 /// each Agent the message was sent to. A row from a server that does not say
-/// whether a message can be sent again offers nothing.
+/// whether a message can be sent again offers nothing, nor does one that
+/// says it was sent again.
 pub fn of_message(rows: &[&Value]) -> Option<Resend> {
     let event = rows.first()?["eventId"].as_str()?;
     let agents = rows.iter()
-        .filter(|r| r["eventId"] == event && r["canSendAgain"] == true)
+        .filter(|r| r["eventId"] == event && r["canSendAgain"] == true && r["sentAgain"] != true)
         .filter_map(|r| row_agent(r))
         .map(str::to_owned)
         .collect::<Vec<_>>();
@@ -138,22 +145,67 @@ struct Listed {
 struct State {
     /// The account the reads below belong to.
     identity: String,
-    /// The messages the last read of each room, or thread of a room, listed.
-    /// A message is kept by the newest read that lists it only.
+    /// The messages the last read of each room, or thread of a room, or of
+    /// one message's own scope (`own_scope`), listed. A message is kept by
+    /// the newest read that lists it only.
     reads: HashMap<(String, String), Vec<Listed>>,
     /// Messages whose offer named something that cannot be addressed. They
     /// are not offered again by this client.
     refused: Vec<(String, String)>,
+    /// The messages the last read of each room listed, newest first, when
+    /// the server could narrow a read to a scope (`executionThreadFilter`).
+    room_reads: HashMap<String, Vec<String>>,
+    /// When the own scope of each message, by room and event, was last read.
+    own_reads: HashMap<(String, String), Instant>,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
+
+/// How many messages a read of a scope lists at most (ADR 0016, "Known
+/// bounds").
+const LISTED: usize = 16;
+/// How often the own scope of one message is read at most.
+const OWN_SCOPE_EVERY: Duration = Duration::from_secs(30);
+
+/// How the key of the reads of a message's own scope starts: no thread's
+/// does, whose key is its root's event ID.
+const OWN_SCOPE: &str = "message:";
+
+/// The key of the reads of the own scope of `event`.
+fn own_scope(event: &str) -> String {
+    format!("{OWN_SCOPE}{event}")
+}
 
 /// Keep what a read of `room`, or of its thread `thread`, says of the
 /// messages it lists. Returns whether that changed what this client says of
 /// a message, or offers for it.
 pub fn merge_read(identity: &str, room: &str, thread: &str, value: &Value) -> bool {
     let rows = rows_of(value, room, thread);
-    let messages = listed(&rows).into_iter()
+    let changed = merge(identity, room, thread.to_owned(), &rows);
+    if thread.is_empty() {
+        let mut state = STATE.lock().unwrap();
+        if value["executionThreadFilter"] == true {
+            state.room_reads.insert(room.to_owned(), listed(&rows).into_iter().map(str::to_owned).collect());
+        } else {
+            state.room_reads.remove(room);
+        }
+    }
+    changed
+}
+
+/// Keep what a read of the own scope of `event` of `room` (its
+/// `executionThread`) says of that message, as a read of the room would.
+/// Returns whether that changed what this client says of it, or offers.
+pub fn merge_message_read(identity: &str, room: &str, event: &str, value: &Value) -> bool {
+    let rows = value["executions"].as_array().into_iter().flatten()
+        .filter(|r| r["roomId"] == room && r["eventId"] == event)
+        .collect::<Vec<_>>();
+    merge(identity, room, own_scope(event), &rows)
+}
+
+/// Keep what a read of `scope` of `room` says of the messages of `rows`.
+fn merge(identity: &str, room: &str, scope: String, rows: &[&Value]) -> bool {
+    let messages = listed(rows).into_iter()
         .map(|event| Listed {
             event: event.to_owned(),
             rows: rows.iter().filter(|r| r["eventId"] == event).map(|r| (*r).clone()).collect(),
@@ -164,11 +216,13 @@ pub fn merge_read(identity: &str, room: &str, thread: &str, value: &Value) -> bo
         state.identity = identity.to_owned();
         state.reads.clear();
         state.refused.clear();
+        state.room_reads.clear();
+        state.own_reads.clear();
     }
     // A change: a message this read lists that the room's reads kept other
     // rows of, or none, and a message the last read of this scope listed
     // that this one does not.
-    let key = (room.to_owned(), thread.to_owned());
+    let key = (room.to_owned(), scope);
     let mut changed = messages.iter().any(|message| {
         state.reads.iter()
             .filter(|((r, _), _)| r == room)
@@ -182,11 +236,13 @@ pub fn merge_read(identity: &str, room: &str, thread: &str, value: &Value) -> bo
     // room, or of another of its threads, said of it: an old read of a thread
     // does not keep an offer that a newer read of the room no longer makes. A
     // read that does not list a message says nothing of it.
-    for ((kept_room, kept_thread), kept) in state.reads.iter_mut() {
-        if kept_room == room && kept_thread != thread {
+    for ((kept_room, kept_scope), kept) in state.reads.iter_mut() {
+        if *kept_room == key.0 && *kept_scope != key.1 {
             kept.retain(|kept| !messages.iter().any(|message| message.event == kept.event));
         }
     }
+    // The own scope of a message that a newer read lists is kept no longer.
+    state.reads.retain(|(_, scope), kept| !kept.is_empty() || !scope.starts_with(OWN_SCOPE));
     if messages.is_empty() {
         state.reads.remove(&key);
     } else {
@@ -194,6 +250,98 @@ pub fn merge_read(identity: &str, room: &str, thread: &str, value: &Value) -> bo
     }
     changed
 }
+
+/// The messages of `room` whose own scope is read now. A read of the room
+/// lists its 16 newest messages; in an encrypted room, messages whose
+/// addressing the server does not know count among them, also those for no
+/// Agent, which this client does not show. So a message for an Agent can be
+/// left out of the room's read by such messages above it. While the room's
+/// read is full and lists messages that say nothing here
+/// (`addressing::shown`), as many of the newest messages that no read of the
+/// room or of its threads lists, that a timeline here has loaded and that
+/// are for an Agent the room's reads name, are read in their own scope
+/// (`executionThread`: the message's event ID): each at most once in 30
+/// seconds. A server that cannot narrow a read is not asked.
+pub fn own_reads_due(room: &str) -> Vec<String> {
+    use crate::hagency::addressing;
+    let (listed, agents, known) = {
+        let state = STATE.lock().unwrap();
+        let Some(events) = state.room_reads.get(room).filter(|events| events.len() >= LISTED) else {
+            return Vec::new();
+        };
+        // The room's Agents, and whether one takes a message of its manager
+        // without a mention.
+        let mut agents: HashMap<String, bool> = HashMap::new();
+        // The messages a read of the room or of one of its threads lists,
+        // each with its rows.
+        let mut known: HashMap<String, Vec<Value>> = HashMap::new();
+        for ((_, scope), messages) in state.reads.iter().filter(|((r, _), _)| r == room) {
+            for message in messages {
+                if !scope.starts_with(OWN_SCOPE) {
+                    known.insert(message.event.clone(), message.rows.clone());
+                }
+                for row in &message.rows {
+                    if let Some(agent) = row_agent(row) {
+                        *agents.entry(agent.to_owned()).or_default() |= row["addressing"] == "mention_or_direct";
+                    }
+                }
+            }
+        }
+        // What the room's read listed, as the newest read that lists each
+        // message says it.
+        let listed = events.iter().filter_map(|event| known.get(event).cloned()).collect::<Vec<_>>();
+        (listed, agents, known)
+    };
+    let silent = listed.iter().filter(|rows| addressing::shown(room, &rows.iter().collect::<Vec<_>>()).is_empty()).count();
+    if silent == 0 {
+        return Vec::new();
+    }
+    let mut unlisted = addressing::loaded(room).into_iter()
+        .filter(|(event, message)| {
+            !known.contains_key(event) && agents.iter().any(|(agent, direct)| addressing::for_agent(room, message, agent, *direct))
+        })
+        .collect::<Vec<_>>();
+    unlisted.sort_by(|(_, a), (_, b)| b.at.cmp(&a.at));
+    let now = Instant::now();
+    let mut state = STATE.lock().unwrap();
+    state.own_reads.retain(|_, at| now.duration_since(*at) < OWN_SCOPE_EVERY);
+    let mut due = Vec::new();
+    for (event, _) in unlisted.into_iter().take(silent) {
+        let key = (room.to_owned(), event);
+        if !state.own_reads.contains_key(&key) {
+            due.push(key.1.clone());
+            state.own_reads.insert(key, now);
+        }
+    }
+    due
+}
+
+/// Reads the own scope of each message of `room` that is due
+/// (`own_reads_due`), and keeps what it lists of the message: its card says
+/// what its rows say, and offers what they offer.
+pub fn read_own_scopes(room: &str) {
+    for event in own_reads_due(room) {
+        read_own_scope(room.to_owned(), event);
+    }
+}
+
+#[cfg(not(test))]
+fn read_own_scope(room: String, event: String) {
+    let _read = crate::account_session::spawn(async move {
+        let Ok(service) = crate::hagency::backend::Service::for_current() else { return };
+        let read = service.read_shared_approvals(Some(room.clone()), Some(event.clone()), None, false);
+        let Ok(Ok(value)) = tokio::time::timeout(Duration::from_secs(30), read).await else { return };
+        // A missing list is not a fresh empty one.
+        if value["approvals"].is_array() && merge_message_read(&service.identity(), &room, &event, &value) {
+            makepad_widgets::Cx::post_action(ResendOffersChanged);
+        }
+    });
+}
+
+/// The tests read no server: they call `own_reads_due` and
+/// `merge_message_read`.
+#[cfg(test)]
+fn read_own_scope(_room: String, _event: String) {}
 
 /// The rows of `event` of `room` in the newest read of the status that lists
 /// it, one for each Agent it was sent to: what this client says of the
@@ -205,6 +353,17 @@ pub fn newest_rows(room: &str, event: &str) -> Option<Vec<Value>> {
         .flat_map(|(_, messages)| messages)
         .find(|message| message.event == event)
         .map(|message| message.rows.clone())
+}
+
+/// The Agents that the newest read that lists `event` of `room` says its
+/// reader sent it again to (`sentAgain`), of those the message is for
+/// (`addressing::shown`): its card says so, and offers it for none of them.
+pub fn sent_again_to(room: &str, event: &str) -> Vec<String> {
+    let Some(rows) = newest_rows(room, event) else { return Vec::new() };
+    crate::hagency::addressing::shown(room, &rows.iter().collect::<Vec<_>>()).iter()
+        .filter(|row| row["sentAgain"] == true)
+        .filter_map(|row| row_agent(row).map(str::to_owned))
+        .collect()
 }
 
 /// What "Send again" offers on `event` of `room`, as the newest read that
@@ -526,6 +685,84 @@ mod tests {
         assert!(merge_read(READER, room, "", &offered(room, "$known", "@first:x")));
         assert!(!awaits_addressing(room, "$known"));
         assert!(for_event(room, "$known").is_some());
+    }
+
+    /// A message the server lists as sent again by its reader, from any of
+    /// the reader's devices, is offered for none of those Agents, also on a
+    /// device that never loaded the new message; its card says so.
+    #[test]
+    fn a_message_the_server_lists_as_sent_again_is_offered_for_none_of_its_agents() {
+        let _turn = test_turn();
+        let room = "!listed-sent-again:x";
+        crate::sliding_sync::test_read_copies(room, None);
+        let row = |agent: &str, again: bool, sent: bool| json!({"roomId":room,"threadRoot":"$sent","eventId":"$sent",
+            "agentMxid":agent,"state":"expired","canSendAgain":again,"sentAgain":sent});
+        assert!(merge_read(READER, room, "", &json!({"executions":[row("@first:x", false, true), row("@second:x", true, false)]})));
+        assert_eq!(for_event(room, "$sent").unwrap().agents, ["@second:x"]);
+        assert_eq!(sent_again_to(room, "$sent"), ["@first:x"]);
+        // A row that says both offers nothing.
+        assert!(of_message(&[&row("@first:x", true, true)]).is_none());
+        // A message whose addressing the server does not know: for the Agents
+        // a timeline here reads it is for.
+        use crate::hagency::addressing::{test_read, server_rows::{self, ENDED}};
+        let mut unknown = server_rows::of(server_rows::then(ENDED, json!({"state":"expired","reason":"event_expired"}), false), room, "$sent_encrypted", Some("@first:x"));
+        unknown["sentAgain"] = json!(true);
+        assert!(merge_read(READER, room, "", &json!({"executions":[unknown]})));
+        assert!(sent_again_to(room, "$sent_encrypted").is_empty());
+        test_read(room, "$sent_encrypted", "@reader:x", &["@first:x"]);
+        assert_eq!(sent_again_to(room, "$sent_encrypted"), ["@first:x"]);
+        assert!(for_event(room, "$sent_encrypted").is_none());
+    }
+
+    /// In an encrypted room, messages that are for no Agent take places in
+    /// the room's read: a message for an Agent that they leave out of it is
+    /// read in its own scope, and its card shows its rows.
+    #[test]
+    fn a_message_for_an_agent_left_out_of_a_full_read_is_read_in_its_own_scope() {
+        let _turn = test_turn();
+        use crate::hagency::addressing::{test_read, server_rows::{self, ENDED}};
+        let room = "!crowded:x";
+        crate::sliding_sync::test_read_copies(room, None);
+        let unknown = |event: &str| server_rows::of(server_rows::parsed(ENDED), room, event, Some("@first:x"));
+        let read = |events: &[String], narrowed: bool| json!({"approvals": [], "executionThreadFilter": narrowed,
+            "executions": events.iter().rev().map(|event| unknown(event)).collect::<Vec<_>>()});
+        // Oldest first: two messages for the Agent, fifteen more, and "Bob, lunch?".
+        let mut timeline = vec!["$older_for_first".to_owned(), "$left_out".to_owned()];
+        timeline.extend((0..15).map(|i| format!("$for_first_{i}")));
+        for event in &timeline {
+            test_read(room, event, "@reader:x", &["@first:x"]);
+        }
+        test_read(room, "$lunch", "@reader:x", &["@bob:x"]);
+        timeline.push("$lunch".to_owned());
+        // A read that is not full left nothing out.
+        assert!(merge_read(READER, room, "", &read(&timeline[3..], true)));
+        assert!(own_reads_due(room).is_empty());
+        // A full read from a server that cannot narrow a read: not asked.
+        assert!(merge_read(READER, room, "", &read(&timeline[2..], false)));
+        assert!(own_reads_due(room).is_empty());
+        // Full, with one message that says nothing here: the newest message
+        // left out is read in its own scope, the one before it is not.
+        merge_read(READER, room, "", &read(&timeline[2..], true));
+        assert_eq!(own_reads_due(room), ["$left_out"]);
+        // Not again within 30 seconds.
+        assert!(own_reads_due(room).is_empty());
+        // Its own scope lists it: its card offers it.
+        assert!(for_event(room, "$left_out").is_none());
+        assert!(merge_message_read(READER, room, "$left_out", &json!({"approvals": [], "executions": [unknown("$left_out"), unknown("$for_first_0")]})));
+        assert_eq!(for_event(room, "$left_out").unwrap().agents, ["@first:x"]);
+        // The room's read still keeps the other message it lists.
+        assert_eq!(newest_rows(room, "$for_first_0").unwrap().len(), 1);
+        // The message before it, also left out, is not read: one message of
+        // the room's read says nothing here, and it is the newest's place.
+        assert!(own_reads_due(room).is_empty());
+        // Once a read of the room lists it, that read decides, and the own
+        // scope's is gone.
+        let mut newer = read(&timeline[1..17], true);
+        assert_eq!(newer["executions"][15]["eventId"], "$left_out");
+        newer["executions"][15]["canSendAgainIfMentioned"] = json!(false);
+        assert!(merge_read(READER, room, "", &newer));
+        assert!(for_event(room, "$left_out").is_none());
+        assert!(!STATE.lock().unwrap().reads.contains_key(&(room.to_owned(), own_scope("$left_out"))));
     }
 
     #[test]

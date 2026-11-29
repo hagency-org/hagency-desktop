@@ -23,13 +23,15 @@ use std::time::{Duration, Instant};
 /// The state of a row whose addressing the server does not know.
 pub const ADDRESSING_UNKNOWN: &str = "addressing_unknown";
 
-/// A message as a timeline of this client reads it: who sent it, and the
-/// users its `m.mentions.user_ids` names in the event as it was sent (an
-/// edit does not change whom the message was for).
+/// A message as a timeline of this client reads it: who sent it, the users
+/// its `m.mentions.user_ids` names in the event as it was sent (an edit does
+/// not change whom the message was for), and when the sender's server took
+/// it (`origin_server_ts`, in milliseconds).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub sender: OwnedUserId,
     pub mentions: BTreeSet<String>,
+    pub at: u64,
 }
 
 /// The joined and invited members of a room that has no more than three.
@@ -124,7 +126,8 @@ pub fn read(event: &EventTimelineItem) -> Option<Message> {
 /// keeps the newest), so the device is the edit's, of the same sender.
 fn read_parts(event: &Raw<AnySyncTimelineEvent>, info: Option<&EncryptionInfo>, sender: &UserId) -> Option<Message> {
     let request = ::hagency::encrypted_requests::request(event, info, sender.as_str())?;
-    Some(Message { sender: sender.to_owned(), mentions: request.mentions })
+    let at = event.get_field::<u64>("origin_server_ts").ok().flatten().unwrap_or_default();
+    Some(Message { sender: sender.to_owned(), mentions: request.mentions, at })
 }
 
 /// How long what this client read of a room's members is used before it is
@@ -188,6 +191,29 @@ pub fn note(timeline: u64, room: &str, messages: impl IntoIterator<Item = (Strin
 /// Timeline `timeline` no longer runs: what it read goes.
 pub fn forget(timeline: u64) {
     lock().timelines.remove(&timeline);
+}
+
+/// Every message of `room` that a timeline of this client that runs has
+/// read, by its event.
+pub fn loaded(room: &str) -> Vec<(String, Message)> {
+    let mut loaded = HashMap::new();
+    for (_, messages) in lock().timelines.values().filter(|(r, _)| r == room) {
+        for (event, message) in messages {
+            loaded.entry(event.clone()).or_insert_with(|| message.clone());
+        }
+    }
+    loaded.into_iter().collect()
+}
+
+/// Whether `message` of `room` is for `agent` by the rule of the Agent's
+/// computer: it mentions the Agent, or, for an Agent that takes a message of
+/// its manager without a mention (`may_be_direct`: `mention_or_direct`),
+/// the room is a conversation of the sender with the Agent alone.
+pub fn for_agent(room: &str, message: &Message, agent: &str, may_be_direct: bool) -> bool {
+    ::hagency::encrypted_requests::is_for(&message.mentions, agent, || {
+        may_be_direct
+            && <&UserId>::try_from(agent).is_ok_and(|agent| members(room).is_some_and(|members| direct(&members, &message.sender, agent)))
+    })
 }
 
 /// What a timeline of this client that runs reads of `event` of `room`.
@@ -276,8 +302,8 @@ pub fn shown(room: &str, rows: &[&Value]) -> Vec<Value> {
 }
 
 /// As if a timeline of `room` ran and had read `event`, sent by `sender` and
-/// mentioning `mentions`, for the rest of the process. Each test keeps to
-/// rooms of its own.
+/// mentioning `mentions`, for the rest of the process; each one read after
+/// the one before. Each test keeps to rooms of its own.
 #[cfg(test)]
 pub(crate) fn test_read(room: &str, event: &str, sender: &str, mentions: &[&str]) {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX / 2);
@@ -285,6 +311,7 @@ pub(crate) fn test_read(room: &str, event: &str, sender: &str, mentions: &[&str]
     let message = Message {
         sender: OwnedUserId::try_from(sender).unwrap(),
         mentions: mentions.iter().map(|user| (*user).to_owned()).collect(),
+        at: timeline,
     };
     note(timeline, room, [(event.to_owned(), Some(message))], false);
 }
@@ -357,6 +384,7 @@ mod tests {
         Message {
             sender: OwnedUserId::try_from(sender).unwrap(),
             mentions: mentions.iter().map(|user| (*user).to_owned()).collect(),
+            at: 0,
         }
     }
 
