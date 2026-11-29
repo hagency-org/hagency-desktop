@@ -279,6 +279,8 @@ pub(in crate::console::native::shared_execution) struct Active {
     pub live: Live,
     control: SharedTextActivityControl,
     send: watch::Sender<Lease>,
+    /// The renewal made ready and not yet answered, sent again as itself
+    /// until it is. `Live::renewing` says whether there is one.
     renewal: Option<SharedActivityRenewInput>,
 }
 #[derive(Clone)]
@@ -287,10 +289,19 @@ pub(in crate::console::native::shared_execution) struct Live {
     pub registry: OwnerResourceRegistry,
     pub authority: Arc<Authority>,
     pub lease: watch::Receiver<Lease>,
+    renewing: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Live {
     pub fn state(&self) -> Lease {
         self.lease.borrow().clone()
+    }
+    /// Whether a renewal of this lease has been made ready and its answer
+    /// not taken yet (`Active::renewal`). The server may already have
+    /// applied it and moved the lease's epoch, while `state` still carries
+    /// the epoch it replaced: a step refused under that epoch waits for the
+    /// answer (`Io::asked_again_renewed`).
+    pub fn renewing(&self) -> bool {
+        self.renewing.load(std::sync::atomic::Ordering::SeqCst)
     }
     /// The check of a step the bridge answers for the turn (a tool's
     /// permission, a room call, a question, a run control) under the lease
@@ -328,7 +339,7 @@ impl Active {
         let control = process.shared_activity_control().map_err(|_| invalid())?;
         let (send, lease) = watch::channel(state);
         Ok(Self {
-            live: Live { io, registry: r, authority, lease },
+            live: Live { io, registry: r, authority, lease, renewing: Arc::default() },
             control, send, renewal: None,
         })
     }
@@ -353,6 +364,7 @@ impl Active {
                 registry: r,
                 authority,
                 lease,
+                renewing: Arc::default(),
             },
             control,
             send,
@@ -380,6 +392,9 @@ impl Active {
                 authority: state.lease.authority.clone(),
                 renewal_id: id,
             });
+            self.live
+                .renewing
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         // A lost response may already have advanced the server. Retry the same
         // original renewal, never create another id for an uncertain request.
@@ -408,8 +423,13 @@ impl Active {
         self.control
             .renew_lease(next.lease.authority.epoch, next.until)
             .map_err(|_| invalid())?;
+        // The lease it granted first, so a step that reads no renewal left
+        // without its answer reads the epoch that renewal moved to.
         self.send.send_replace(next);
         self.renewal = None;
+        self.live
+            .renewing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
     pub async fn wait<T>(
@@ -473,19 +493,28 @@ mod tests {
     /// against a server that takes them only under the epoch in force.
     mod renewed_beside {
         use super::*;
-        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
         /// A lease whose renewal moves its epoch on the server as soon as it
-        /// is sent, and here only once its answer is taken, as `Active::renew`
-        /// does. A renewal dropped before its answer is sent again as the
-        /// same renewal, which the server answers without moving the epoch
-        /// again.
+        /// is sent, and here only once its answer is taken, `answer_after`
+        /// later, as `Active::renew` does. A renewal dropped before its
+        /// answer is sent again as the same renewal, which the server answers
+        /// without moving the epoch again. `sent` says that one has no answer
+        /// yet, as `Live::renewing` does.
         struct Renewing {
             until: Instant,
             renew_at: Instant,
             server: Arc<AtomicU64>,
             here: Arc<AtomicU64>,
-            sent: bool,
+            sent: Arc<AtomicBool>,
+            answer_after: Duration,
+            /// The answer to the first send is lost: that send fails after
+            /// this long, its request's timeout, with no answer. The renewal
+            /// stays made ready and without its answer, as `Active::renew`
+            /// leaves it after any failure.
+            lost_after: Option<Duration>,
+            /// How many times the renewal was sent.
+            sends: u32,
         }
         impl Renewing {
             fn due_in(after: Duration) -> Self {
@@ -494,7 +523,10 @@ mod tests {
                     renew_at: Instant::now() + after,
                     server: Arc::new(AtomicU64::new(1)),
                     here: Arc::new(AtomicU64::new(1)),
-                    sent: false,
+                    sent: Arc::default(),
+                    answer_after: Duration::from_millis(200),
+                    lost_after: None,
+                    sends: 0,
                 }
             }
         }
@@ -502,17 +534,23 @@ mod tests {
             fn times(&self) -> (Instant, Instant) {
                 (self.until, self.renew_at)
             }
-            fn transient(&self, _: &NativeError) -> bool {
-                false
+            /// As `Io::transient` reads a failure under a lease not revoked.
+            fn transient(&self, error: &NativeError) -> bool {
+                error.passes()
             }
             async fn renew(&mut self) -> Result<(), NativeError> {
-                if !std::mem::replace(&mut self.sent, true) {
+                self.sends += 1;
+                if !self.sent.swap(true, Ordering::SeqCst) {
                     self.server.fetch_add(1, Ordering::SeqCst);
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                self.sent = false;
+                if let Some(lost_after) = self.lost_after.take() {
+                    tokio::time::sleep(lost_after).await;
+                    return Err(failure(503, "server_unavailable"));
+                }
+                tokio::time::sleep(self.answer_after).await;
                 self.here
                     .store(self.server.load(Ordering::SeqCst), Ordering::SeqCst);
+                self.sent.store(false, Ordering::SeqCst);
                 self.renew_at = Instant::now() + Duration::from_secs(60);
                 Ok(())
             }
@@ -535,9 +573,12 @@ mod tests {
         }
         /// The exchange asked as a driver's block asks it: with the epoch of
         /// each proof read (`renewed`, as `Io::asked_again_renewed` does), or
-        /// without, as `Io::asked_again` does. Each ask is counted.
+        /// without, as `Io::asked_again` does. Whether a renewal has no answer
+        /// yet is read from `renewing`, as the Claude and Octos drivers read
+        /// it (`Live::renewing`), or not at all. Each ask is counted.
         async fn asked(
             renewed: bool,
+            renewing: Option<&AtomicBool>,
             server: &AtomicU64,
             here: &AtomicU64,
             asks: &AtomicU32,
@@ -546,6 +587,7 @@ mod tests {
             io::ask_again(
                 |_: &NativeError| false,
                 move |epoch: &u64| renewed.then_some(*epoch),
+                move || renewing.is_some_and(|sent| sent.load(Ordering::SeqCst)),
                 Instant::now() + Duration::from_secs(20),
                 here.load(Ordering::SeqCst),
                 move || async move { Ok::<_, NativeError>(here.load(Ordering::SeqCst)) },
@@ -569,16 +611,16 @@ mod tests {
             let mut driver = Renewing::due_in(Duration::from_millis(20));
             let (server, here) = (driver.server.clone(), driver.here.clone());
             let asks = AtomicU32::new(0);
-            let error = wait(&mut driver, &mut cancel, asked(false, &server, &here, &asks, under_way))
+            let error = wait(&mut driver, &mut cancel, asked(false, None, &server, &here, &asks, under_way))
                 .await
                 .unwrap_err();
             assert_eq!(error.code, "shared_activity_expired_or_changed");
             assert_eq!(asks.load(Ordering::SeqCst), 1);
 
             let mut driver = Renewing::due_in(Duration::from_millis(20));
-            let (server, here) = (driver.server.clone(), driver.here.clone());
+            let (server, here, sent) = (driver.server.clone(), driver.here.clone(), driver.sent.clone());
             let asks = AtomicU32::new(0);
-            let answered = wait(&mut driver, &mut cancel, asked(true, &server, &here, &asks, under_way))
+            let answered = wait(&mut driver, &mut cancel, asked(true, Some(&sent), &server, &here, &asks, under_way))
                 .await
                 .unwrap();
             assert_eq!(answered, 2);
@@ -594,7 +636,7 @@ mod tests {
         async fn an_exchange_after_a_renewal_dropped_unanswered_is_asked_again() {
             let (_send, mut cancel) = watch::channel(false);
             let mut driver = Renewing::due_in(Duration::ZERO);
-            let (server, here) = (driver.server.clone(), driver.here.clone());
+            let (server, here, sent) = (driver.server.clone(), driver.here.clone(), driver.sent.clone());
             wait(&mut driver, &mut cancel, async {
                 tokio::time::sleep(Duration::from_millis(40)).await;
                 Ok(())
@@ -608,12 +650,70 @@ mod tests {
             );
             let asks = AtomicU32::new(0);
             let under_way = Duration::from_millis(10);
-            let answered = wait(&mut driver, &mut cancel, asked(true, &server, &here, &asks, under_way))
+            let answered = wait(&mut driver, &mut cancel, asked(true, Some(&sent), &server, &here, &asks, under_way))
                 .await
                 .unwrap();
             assert_eq!(answered, 2);
             assert_eq!(asks.load(Ordering::SeqCst), 2);
             assert_eq!(server.load(Ordering::SeqCst), 2, "the renewal sent again moved no epoch");
+        }
+        /// The renewal beside the exchange is applied by the server at once,
+        /// and its answer, lost or held toward its timeout, comes here a gap
+        /// and more after the exchange was refused under the epoch it
+        /// replaced. Looked at once, after the gap, the lease here still
+        /// carried that epoch, and the refusal ended the run before its turn.
+        /// Read with the renewal's missing answer (`Live::renewing`), the
+        /// look waits for that answer, and the exchange is asked again under
+        /// the epoch the renewal moved to.
+        #[tokio::test(start_paused = true)]
+        async fn an_exchange_refused_while_the_renewal_s_answer_is_late_is_asked_again() {
+            let (_send, mut cancel) = watch::channel(false);
+            let under_way = Duration::from_millis(300);
+            for read in [false, true] {
+                let mut driver = Renewing::due_in(Duration::from_millis(20));
+                driver.answer_after = io::RETRY_GAP + Duration::from_secs(1);
+                let (server, here, sent) = (driver.server.clone(), driver.here.clone(), driver.sent.clone());
+                let asks = AtomicU32::new(0);
+                let renewing = read.then_some(&*sent);
+                let result = wait(&mut driver, &mut cancel, asked(true, renewing, &server, &here, &asks, under_way)).await;
+                if read {
+                    assert_eq!(result.unwrap(), 2, "asked again under the epoch the renewal moved to");
+                    assert_eq!(asks.load(Ordering::SeqCst), 2);
+                } else {
+                    assert_eq!(result.unwrap_err().code, io::EPOCH_REPLACED);
+                    assert_eq!(asks.load(Ordering::SeqCst), 1);
+                }
+            }
+        }
+        /// The renewal beside the exchange is applied by the server at once,
+        /// and its answer is lost: the send fails after its request's
+        /// timeout, with no answer. `Active::renew` clears `Live::renewing`
+        /// only once the lease an answer granted is in place, so the failure
+        /// leaves the renewal waiting for its answer, and `wait` sends it
+        /// again as itself. The exchange, refused under the epoch the first
+        /// send replaced, waits through the lost answer, and is asked again
+        /// under the epoch that the answer to the renewal sent again brings.
+        #[tokio::test(start_paused = true)]
+        async fn an_exchange_refused_while_the_renewal_s_answer_is_lost_is_asked_again() {
+            let (_send, mut cancel) = watch::channel(false);
+            let under_way = Duration::from_millis(300);
+            for read in [false, true] {
+                let mut driver = Renewing::due_in(Duration::from_millis(20));
+                driver.lost_after = Some(Duration::from_secs(15));
+                let (server, here, sent) = (driver.server.clone(), driver.here.clone(), driver.sent.clone());
+                let asks = AtomicU32::new(0);
+                let renewing = read.then_some(&*sent);
+                let result = wait(&mut driver, &mut cancel, asked(true, renewing, &server, &here, &asks, under_way)).await;
+                if read {
+                    assert_eq!(result.unwrap(), 2, "asked again under the epoch the renewal sent again brought");
+                    assert_eq!(asks.load(Ordering::SeqCst), 2);
+                    assert_eq!(driver.sends, 2, "the renewal was sent again after its answer was lost");
+                    assert_eq!(server.load(Ordering::SeqCst), 2, "the renewal sent again moved no epoch");
+                } else {
+                    assert_eq!(result.unwrap_err().code, io::EPOCH_REPLACED);
+                    assert_eq!(asks.load(Ordering::SeqCst), 1);
+                }
+            }
         }
     }
     struct Driver {
