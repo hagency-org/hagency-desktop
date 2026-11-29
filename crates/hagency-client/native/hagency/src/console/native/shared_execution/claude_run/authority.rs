@@ -193,24 +193,15 @@ impl Authority {
         r: &OwnerResourceRegistry,
         state: &Lease,
     ) -> Result<(Bound, VerifiedSharedActivity), NativeError> {
-        // Read-only until it answers: a scope, the enrollment under it and a
-        // local comparison. A check that could not be made (no free session,
-        // a credential being refreshed) is waited out while the lease lasts,
-        // as the other drivers do: taken as a failure it ended the process,
-        // and the message it had just accepted was never answered. A real
-        // revocation is not retried.
-        io.settled(state.until, || async {
-            let b = io.bound().await?;
-            let e = b.enrollment(r, self.root(), true).await?;
-            let deadline = state.until.min(b.scope.deadline);
-            let proof = match self {
-                Self::Root(s, _) => s.authorize_activity(e, &state.lease, deadline),
-                Self::Attempt(s, _) => s.authorize_activity(e, &state.lease, deadline),
-                #[cfg(feature = "shared-budget-execution")]
-                Self::Budget(s, _) => s.authorize_activity(e, &state.lease, deadline),
-            }
-            .map_err(store)?;
-            Ok((b, proof))
+        // A check that could not be made (no free session, a credential being
+        // refreshed) is waited out while the lease lasts, as the other drivers
+        // do (`Io::lease_proof`): taken as a failure it ended the process, and
+        // the message it had just accepted was never answered.
+        io.lease_proof(r, self.root(), &state.lease, state.until, |e, expires| match self {
+            Self::Root(s, _) => s.authorize_activity(e, &state.lease, expires),
+            Self::Attempt(s, _) => s.authorize_activity(e, &state.lease, expires),
+            #[cfg(feature = "shared-budget-execution")]
+            Self::Budget(s, _) => s.authorize_activity(e, &state.lease, expires),
         })
         .await
     }
@@ -290,6 +281,18 @@ pub(in crate::console::native::shared_execution) struct Live {
 impl Live {
     pub fn state(&self) -> Lease {
         self.lease.borrow().clone()
+    }
+    /// The check of a step the bridge answers for the turn (a tool's
+    /// permission, a room call, a question, a run control) under the lease
+    /// the run holds now: `Io::check_held`, which reads that lease on the
+    /// wall clock first, as the Codex drivers' room calls do. The renewal
+    /// runs beside the turn and ends it by the next renewal moment; with this
+    /// check, no tool is allowed meanwhile.
+    pub async fn check_held(&self) -> Result<(), NativeError> {
+        let state = self.state();
+        self.io
+            .check_held(self.authority.root(), state.until, state.lease.expires_at_ms)
+            .await
     }
     pub async fn proof(&self) -> Result<(Bound, VerifiedSharedActivity, Lease), NativeError> {
         let state = self.state();
@@ -379,6 +382,7 @@ impl Active {
                 b,
                 || self.live.authority.renewal(input.clone()),
                 state.until,
+                state.lease.expires_at_ms,
             )
             .await?;
         let next = Lease::new(
@@ -409,6 +413,10 @@ impl Active {
 
 trait LeaseDriver: Send {
     fn times(&self) -> (Instant, Instant);
+    /// The lease's end on the wall clock, as the server issued it.
+    fn wall_end_ms(&self) -> Option<u64> {
+        None
+    }
     fn transient(&self, error: &NativeError) -> bool;
     fn renew(&mut self) -> impl std::future::Future<Output = Result<(), NativeError>> + Send;
 }
@@ -416,6 +424,154 @@ trait LeaseDriver: Send {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The exchanges before a turn, made with the renewal beside them, as
+    /// the Claude and Octos drivers make them (`Io::asked_again_renewed`),
+    /// against a server that takes them only under the epoch in force.
+    mod renewed_beside {
+        use super::*;
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+        /// A lease whose renewal moves its epoch on the server as soon as it
+        /// is sent, and here only once its answer is taken, as `Active::renew`
+        /// does. A renewal dropped before its answer is sent again as the
+        /// same renewal, which the server answers without moving the epoch
+        /// again.
+        struct Renewing {
+            until: Instant,
+            renew_at: Instant,
+            server: Arc<AtomicU64>,
+            here: Arc<AtomicU64>,
+            sent: bool,
+        }
+        impl Renewing {
+            fn due_in(after: Duration) -> Self {
+                Self {
+                    until: Instant::now() + Duration::from_secs(30),
+                    renew_at: Instant::now() + after,
+                    server: Arc::new(AtomicU64::new(1)),
+                    here: Arc::new(AtomicU64::new(1)),
+                    sent: false,
+                }
+            }
+        }
+        impl LeaseDriver for Renewing {
+            fn times(&self) -> (Instant, Instant) {
+                (self.until, self.renew_at)
+            }
+            fn transient(&self, _: &NativeError) -> bool {
+                false
+            }
+            async fn renew(&mut self) -> Result<(), NativeError> {
+                if !std::mem::replace(&mut self.sent, true) {
+                    self.server.fetch_add(1, Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                self.sent = false;
+                self.here
+                    .store(self.server.load(Ordering::SeqCst), Ordering::SeqCst);
+                self.renew_at = Instant::now() + Duration::from_secs(60);
+                Ok(())
+            }
+        }
+        /// An exchange the server takes only under the epoch in force, as it
+        /// takes a poll, an acknowledgement and a context
+        /// (`require_activity`). It refuses one under another epoch with the
+        /// server's code (`io::EPOCH_REPLACED`), which this host never makes.
+        async fn exchange(
+            server: &AtomicU64,
+            under: u64,
+            under_way: Duration,
+        ) -> Result<u64, NativeError> {
+            tokio::time::sleep(under_way).await;
+            if under == server.load(Ordering::SeqCst) {
+                Ok(under)
+            } else {
+                Err(failure(409, io::EPOCH_REPLACED))
+            }
+        }
+        /// The exchange asked as a driver's block asks it: with the epoch of
+        /// each proof read (`renewed`, as `Io::asked_again_renewed` does), or
+        /// without, as `Io::asked_again` does. Each ask is counted.
+        async fn asked(
+            renewed: bool,
+            server: &AtomicU64,
+            here: &AtomicU64,
+            asks: &AtomicU32,
+            under_way: Duration,
+        ) -> Result<u64, NativeError> {
+            io::ask_again(
+                |_: &NativeError| false,
+                move |epoch: &u64| renewed.then_some(*epoch),
+                Instant::now() + Duration::from_secs(20),
+                here.load(Ordering::SeqCst),
+                move || async move { Ok::<_, NativeError>(here.load(Ordering::SeqCst)) },
+                move |under| {
+                    asks.fetch_add(1, Ordering::SeqCst);
+                    exchange(server, under, under_way)
+                },
+            )
+            .await
+        }
+        /// The renewal is applied while an exchange is under way. The server
+        /// refuses the exchange under the epoch the renewal replaced. Read
+        /// without the epoch, that refusal ended the run that the exchange
+        /// was for. Read with it, it is this process's own: the exchange is
+        /// asked again under the epoch the renewal moved to, and answered.
+        #[tokio::test]
+        async fn an_exchange_refused_while_a_renewal_beside_it_was_applied_is_asked_again() {
+            let (_send, mut cancel) = watch::channel(false);
+            let under_way = Duration::from_millis(300);
+
+            let mut driver = Renewing::due_in(Duration::from_millis(20));
+            let (server, here) = (driver.server.clone(), driver.here.clone());
+            let asks = AtomicU32::new(0);
+            let error = wait(&mut driver, &mut cancel, asked(false, &server, &here, &asks, under_way))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "shared_activity_expired_or_changed");
+            assert_eq!(asks.load(Ordering::SeqCst), 1);
+
+            let mut driver = Renewing::due_in(Duration::from_millis(20));
+            let (server, here) = (driver.server.clone(), driver.here.clone());
+            let asks = AtomicU32::new(0);
+            let answered = wait(&mut driver, &mut cancel, asked(true, &server, &here, &asks, under_way))
+                .await
+                .unwrap();
+            assert_eq!(answered, 2);
+            assert_eq!(asks.load(Ordering::SeqCst), 2);
+        }
+        /// The step before ends while the renewal beside it has been applied
+        /// by the server and its answer not yet taken here, so `wait` drops
+        /// that renewal. The next exchange goes out under the epoch the
+        /// server replaced and is refused. The renewal, sent again beside it,
+        /// is answered with the epoch it moved to, and the exchange is asked
+        /// again under that epoch.
+        #[tokio::test]
+        async fn an_exchange_after_a_renewal_dropped_unanswered_is_asked_again() {
+            let (_send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::ZERO);
+            let (server, here) = (driver.server.clone(), driver.here.clone());
+            wait(&mut driver, &mut cancel, async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                (server.load(Ordering::SeqCst), here.load(Ordering::SeqCst)),
+                (2, 1),
+                "the server applied the renewal, and its answer was not taken here"
+            );
+            let asks = AtomicU32::new(0);
+            let under_way = Duration::from_millis(10);
+            let answered = wait(&mut driver, &mut cancel, asked(true, &server, &here, &asks, under_way))
+                .await
+                .unwrap();
+            assert_eq!(answered, 2);
+            assert_eq!(asks.load(Ordering::SeqCst), 2);
+            assert_eq!(server.load(Ordering::SeqCst), 2, "the renewal sent again moved no epoch");
+        }
+    }
     struct Driver {
         until: Instant,
         renew_at: Instant,
@@ -522,6 +678,9 @@ impl LeaseDriver for Active {
         let state = self.live.state();
         (state.until, state.renew_at)
     }
+    fn wall_end_ms(&self) -> Option<u64> {
+        Some(self.live.state().lease.expires_at_ms)
+    }
     fn transient(&self, error: &NativeError) -> bool {
         self.live.io.transient(error)
     }
@@ -541,10 +700,11 @@ async fn wait<T>(
             return Err(failure(409, "shared_execution_closed"));
         }
         let (until, wake) = driver.times();
+        let wall_end_ms = driver.wall_end_ms();
         tokio::select! {biased;
             result = &mut future => return result,
             _ = cancel.changed() => return Err(failure(409, "shared_execution_closed")),
-            _ = tokio::time::sleep_until(until.into()) => return Err(failure(409, "shared_execution_expired")),
+            _ = tokio::time::sleep_until(until.into()) => return Err(lapsed(wall_end_ms)),
             _ = tokio::time::sleep_until(wake.max(retry_at).into()) => {}
         }
         // Renewal IO can take most of a lease. Continue polling the SAME
@@ -552,15 +712,35 @@ async fn wait<T>(
         let renewed = tokio::select! {biased;
             result = &mut future => return result,
             _ = cancel.changed() => return Err(failure(409, "shared_execution_closed")),
-            _ = tokio::time::sleep_until(until.into()) => return Err(failure(409, "shared_execution_expired")),
+            _ = tokio::time::sleep_until(until.into()) => return Err(lapsed(wall_end_ms)),
             result = driver.renew() => result,
         };
         if let Err(error) = renewed {
             if !driver.transient(&error) {
                 return Err(error);
             }
-            tracing::debug!(code = %error.code, "Claude continues reading during transient renewal failure");
+            // With what each clock leaves of the lease: the end counted from
+            // its request (`until`) and its end on the wall clock.
+            tracing::info!(
+                code = %error.code,
+                said = ?error.said(),
+                counted_left_ms = until.saturating_duration_since(Instant::now()).as_millis() as u64,
+                wall_left_ms = ?wall_end_ms.and_then(io::wall_left_ms),
+                "Claude continues reading during transient renewal failure"
+            );
             retry_at = Instant::now() + Duration::from_millis(500);
         }
     }
+}
+/// The lease ended before it was renewed, at the end this computer holds
+/// (`io::lease_end`). What the wall clock leaves of it says which clock ended
+/// it: nothing, when that clock ended it too; more, when the end counted from
+/// the request came first. After a sleep the store says the other case
+/// itself (`An activity lease has ended on the wall clock`).
+fn lapsed(wall_end_ms: Option<u64>) -> NativeError {
+    tracing::warn!(
+        wall_left_ms = ?wall_end_ms.and_then(io::wall_left_ms),
+        "A Claude turn's lease ended before it was renewed"
+    );
+    failure(409, "shared_execution_expired")
 }
