@@ -265,7 +265,7 @@ come to this:
    that changed during the opening, a drain still running, and a clock
    ahead. Only the whole opening is asked again for them, after its cleanup,
    never the step. A refusal of the owner's sign-in is in neither. Before
-   (Desktop #PR), the daemon read an opening by its own table alone, and a
+   (Desktop #291), the daemon read an opening by its own table alone, and a
    busy local store (`management_capacity`) or a store write whose outcome
    was not known failed hosting until it was started again.
 
@@ -344,7 +344,7 @@ come to this:
    one whose renewal the server or this computer refused once that lease
    was over, as when the renewal went out before the lid closed and its
    answer came after the wake: the proof it went out under has ended too,
-   and the check of that proof refuses it (Desktop #PR). Before, it ended
+   and the check of that proof refuses it (Desktop #291). Before, it ended
    as `authorization_or_lease_lost`. The service starts it again. Whether
    the token needs refreshing is decided on the end the server counted, not
    on what the wall clock left of it. Counting takes the time in the
@@ -365,7 +365,7 @@ come to this:
    proof that the owner's Matrix token cut shorter than the window is held to
    where an earlier proof places the session's end (Known bounds). Every
    renewal asks for the longer window, under both headers, whatever the
-   answers before it said of the server's clock (Desktop #PR): how long a
+   answers before it said of the server's clock (Desktop #291): how long a
    proof is held depends only on what its answer lets this computer read.
    The end the server states then moves on with its clock from one renewal
    to the next, which is what an undated proof is read against. Before, a
@@ -385,7 +385,7 @@ come to this:
 
    The server's time also comes in the body of its answers to a sign-in, to
    a renewal of the session and to an identity check (`observedAtMs`,
-   Desktop #PR, server #126), which a proxy that drops the date leaves. The
+   Desktop #291, server #126), which a proxy that drops the date leaves. The
    server reads it on the clock it counts the session's end on, once it has
    stored that end, so no earlier than the time the end was counted from:
    read with it, a proof can only end early. This computer reads it in
@@ -851,7 +851,7 @@ the sender has until it is decided.
   the answers have lost the date since. Every renewal after it asks for the
   longer window too (rule 4), so the end the server states moves on with
   its clock, and each proof is held to 30 seconds from its request again:
-  the early end costs nothing. Before (Desktop #PR), the renewals after an
+  the early end costs nothing. Before (Desktop #291), the renewals after an
   undated answer asked for 30 seconds, the server kept the end it had
   given, each proof was held to the first one's end, and from there on to
   where the first one placed the session's end, a minute and a half before
@@ -1037,9 +1037,9 @@ point is in the release notes. Pull requests named "in review" are open.
 | 6. The review of original task records only for a reader who can read them; anyone else reads who can | implemented (Desktop #264, #267); needs a server whose status sends `viewerCanReview` (server #112) |
 | 6. The notice says why a message held by the allowance is not offered after its end (`allowance_spent`), reads why a message is not offered before the end of a block on usage, and offers what the newest read offers; a message its timeline has not loaded says to scroll to it; a press has one 30-second deadline | implemented (Desktop #267); `allowance_spent` needs a server whose status sends it (server #119) |
 | 6. One click per Agent: a new message names the Agents it was sent to, and its first message stays offered for the others; nothing is offered before the room list's first sync since the app started; the notice's lines, hint and button come from the newest read that lists its message; a line for an Agent that cannot take messages in the room now, which says that the message can be sent again if the Agent is reserved again (`agent_retired`; so worded since Desktop #277), and one for an allowance without periods (`allowance_spent_no_period`) | implemented (Desktop #273); the two lines need a server whose status sends those values (server #120) |
-| 3, 4. A session's proof renewed without the server's date is held to 30 seconds from its request, and renewals asked for 30 seconds under both headers until a dated answer came (until Desktop #PR); a clock ahead of the server's by the whole window is decided and named (`execution_clock_ahead`) at every step that needs the session's proof | implemented (Desktop #246) |
-| 3, 4. A session asks for the longer window first only when the answers that made it carried the date (until Desktop #PR); a renewal without the date is held to where the read that places the session's end the latest places it, so a longer end the server kept leaves no time without a proof, except after a sleep or a restart (until Desktop #PR), and a request that reached the server late cuts no proof after it; an answer that came across a sleep is asked again, not decided as a clock ahead; a sign-in and a restore name a clock ahead (`execution_clock_ahead`) | implemented (Desktop #284) |
-| 3, 4. Every renewal asks for the longer window, whatever the answers before it said of the server's clock, so a proof without the server's time after a sleep or a restart is held to 30 seconds from its request again; the server's time in the body of an answer (`observedAtMs`) is read in place of its date; a hold that leaves no proof is logged at info level; an owned Agent's run whose renewal was refused once its lease was over ends as `execution_lease_elapsed`; the daemon reads a failed opening of the owner by the one table first | implemented (Desktop #PR); the time in the body needs a server that sends it (server #126), on the identity check too for a renewal to hold the longer window |
+| 3, 4. A session's proof renewed without the server's date is held to 30 seconds from its request, and renewals asked for 30 seconds under both headers until a dated answer came (until Desktop #291); a clock ahead of the server's by the whole window is decided and named (`execution_clock_ahead`) at every step that needs the session's proof | implemented (Desktop #246) |
+| 3, 4. A session asks for the longer window first only when the answers that made it carried the date (until Desktop #291); a renewal without the date is held to where the read that places the session's end the latest places it, so a longer end the server kept leaves no time without a proof, except after a sleep or a restart (until Desktop #291), and a request that reached the server late cuts no proof after it; an answer that came across a sleep is asked again, not decided as a clock ahead; a sign-in and a restore name a clock ahead (`execution_clock_ahead`) | implemented (Desktop #284) |
+| 3, 4. Every renewal asks for the longer window, whatever the answers before it said of the server's clock, so a proof without the server's time after a sleep or a restart is held to 30 seconds from its request again; the server's time in the body of an answer (`observedAtMs`) is read in place of its date; a hold that leaves no proof is logged at info level; an owned Agent's run whose renewal was refused once its lease was over ends as `execution_lease_elapsed`; the daemon reads a failed opening of the owner by the one table first | implemented (Desktop #291); the time in the body needs a server that sends it (server #126), on the identity check too for a renewal to hold the longer window |
 | 3. An owned Agent's turn start is asked again with the same execution id while an ask decides nothing, and an answer that it is not new is taken only after an ask of the same process got no answer | implemented (Desktop #246) |
 | 3, 4. A sign-in reads a proof without the date as a renewal does; an execution lease or a reply's authorization without the date is held to the session's proof, and a lease to what was asked, so no lease is refused for a clock behind; a renewal refused for a reason of the request ends the session once the proof in hand has ended; a run whose lease the wall clock ended early is named (`execution_lease_elapsed`) | implemented (Desktop #246) |
 | 3, 4. Without the server's date: a reply's authorization is held to 30 seconds from its request and to the session's proof, and nothing is refused for a clock behind (`execution_clock_behind` is made no more); every proof of the session is held to 30 seconds from its request, and one whose stated end moved on by less than the time since the proof before it is held to that proof; a clock ahead is named (`execution_clock_ahead`) from an answer that says it was not stored, with the same pause | implemented (Desktop #279) |
