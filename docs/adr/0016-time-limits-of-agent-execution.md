@@ -80,6 +80,11 @@ come to this:
    both protocols, the budget one and the one before it, and each names only
    the starts of its own protocol. It keeps the end each one shows, so a
    start of either kind gives its place back whichever end it read first.
+   A message that the Agent's budget queue ended, or whose reservation was
+   fenced, has no block in the protocol before the budget and reads there
+   as its intake, `blocked`, which never changes again. The daemon keeps
+   that as the message's end, as it keeps `expired` and `cancelled`, so the
+   message frees its place in the queue.
    The starts of an Agent with an applied budget have no allowance period:
    one that does not give its place back holds it for as long as the
    Agent's reservation lasts.
@@ -98,11 +103,15 @@ come to this:
    and the digest of the request it answered, and the start gives its place
    back at once and is never sent again. A message whose first start was
    refused is then taken up by the budget protocol, as if no start had been
-   decided for it. A message whose retry was refused has a start the server
-   made, so the budget protocol ends it, and the retry holds no place a
-   later message needs. No other refusal gives a place back before its
-   message ends: the server's other refusals of a start can change from one
-   try to the next, or name a start it made.
+   decided for it. A message that the server blocked for its used-up
+   allowance before the start reached it reads `budget_blocked` with no
+   start named; once a budget is applied here, the daemon sends its saved
+   start again, unchanged, so that this refusal gives the place back too.
+   A message whose retry was refused has a start the server made, so the
+   budget protocol ends it, and the retry holds no place a later message
+   needs. No other refusal gives a place back before its message ends: the
+   server's other refusals of a start can change from one try to the next,
+   or name a start it made.
 
    The start of a turn, the request that has the server record that a
    message's work began, is asked again within its process when it gets no
@@ -125,16 +134,24 @@ come to this:
    left it unknown when the server had recorded the start. The Codex
    driver renews only between its steps. The Claude and Octos drivers,
    which renew beside their other steps, hold the renewal across the start
-   and its issue, and make it first when it is already due, so that the
-   start begins with a renewal's margin. While the renewal is held, the
-   start is not asked again past the latest moment of that renewal: twenty
-   seconds before the lease's counted end, or, for a lease too short for
-   that, its renewal moment. Asked to the counted end, a late answer would
-   come with the renewal long due and seconds of the lease left, and a
-   start the server had just recorded would fail if that renewal did not
-   finish in time. So the asks hold the renewal up by one ask at most, as
-   the single ask did: an ask begun just before that moment finishes first,
-   within its 15-second request timeout, as any request under way does.
+   and its issue. While the renewal is held, the start is not asked again
+   past the latest moment of that renewal: twenty seconds before the
+   lease's counted end, or, for a lease too short for that, its renewal
+   moment. Asked to the counted end, a late answer would come with the
+   renewal long due and seconds of the lease left, and a start the server
+   had just recorded would fail if that renewal did not finish in time. So
+   the asks hold the renewal up by one ask at most, as the single ask did:
+   an ask begun just before that moment finishes first, within its
+   15-second request timeout, as any request under way does. Under a lease
+   of 30 seconds or less, that latest moment is the renewal moment, ten
+   seconds or less after the grant, so every driver makes the renewal
+   before the start when it is due or falls due within 8 seconds: the time
+   the asks take when each comes back at once, the first and three more two
+   seconds apart, and one gap more for the asks themselves. A start begun a
+   second before the renewal moment was otherwise asked once. What the
+   renewed lease still leaves is a known bound. The line that ends the
+   asks of a start without an answer says what ended them: their number,
+   the renewal, or their 20 seconds.
 
    The server answers a start it recorded before with `newlyStarted: false`,
    and no other: both start routes, the plain one and the one with the
@@ -164,14 +181,17 @@ come to this:
 
    An owned Agent's own steps and the session's renewal are read by the same
    rule (Desktop #246). A refusal this computer makes itself is decided and
-   says why: a reply's authorization with no time, which a computer whose
-   clock is behind reads as longer than any the server issues, ends the run
-   as `execution_clock_behind` instead of being asked again until the lease
-   is gone, and the Agent's panel then says that this computer's clock is
-   wrong and what to change (#255). A lease with no time is not refused for
-   that (Known bounds). An answer that does not carry the server's code is
-   not a decision, so a 401 or 403 without one signs no one out; the proof in
-   hand is kept and the renewal asked again.
+   says why. A clock behind the server's makes none. A reply's authorization
+   that came without the server's date, and that such a clock read as longer
+   than any the server issues, was refused as `execution_clock_behind`, which
+   ended the run, and the Agent's panel said that this computer's clock is
+   wrong and what to change (#255). That authorization was held to the
+   session's proof all the same, so the refusal kept nothing safe. It is now
+   held as a lease without the date is, and refused for nothing (Desktop #279;
+   Known bounds). No step makes that code any more; the panel still explains
+   it when an older build reports it. An answer that does not carry the
+   server's code is not a decision, so a 401 or 403 without one signs no one
+   out; the proof in hand is kept and the renewal asked again.
 
    The start of an owned Agent's turn follows the rule of a pooled turn's
    start (Desktop #246): asked again with the same execution id while an ask
@@ -204,13 +224,21 @@ come to this:
    Matrix sign-in is resumed with a fresh proof, and any other one asks for
    a sign-in.
 
-   A renewal of the session whose answer, by the server's date, shows this
-   computer's clock ahead of the server's by the whole window, which no
-   wait puts right, is decided too, as `execution_clock_ahead` (Desktop
-   #246). Every step that needs the session's proof reports it so, with
-   status 409. The session is kept and not asked again for 30 seconds
-   unless the clock is set meanwhile, an Agent's run ends with that code,
-   and its panel says that the clock is ahead and what to change.
+   A renewal of the session whose answer shows this computer's clock ahead
+   of the server's by the whole window, which no wait puts right, is
+   decided too, as `execution_clock_ahead`: by the server's date (Desktop
+   #246), or, behind a proxy that drops the date (#279), when an answer
+   that says it was not stored (`Cache-Control: no-store`, no age but 0)
+   carries a proof that this computer's clock reads as over by more than
+   the request took and 2 seconds more. The server gives no proof that is
+   over when it handles the request, so only a clock ahead reads one so
+   (Known bounds). Every step that needs the session's proof reports it
+   so, with status 409. The session is kept and not asked again for 30
+   seconds unless the clock is set meanwhile, an Agent's run ends with
+   that code, and its panel says that the clock is ahead and what to
+   change. The log says whether the answer had the date (`dated`); after
+   one without it, the next renewal asks for the default window, as after
+   any undated answer.
 
    A refusal caused by this process's own renewal counts as not asked
    (Desktop #251). The Claude and Octos drivers renew an Agent's
@@ -290,16 +318,19 @@ come to this:
    An answer to a renewal of the session that comes without the date, behind
    a proxy that drops it, cannot show a window longer than the default one,
    nor tell it from a clock that is behind. Its proof is not refused but held
-   to 30 seconds from the moment its request went out (Desktop #246): the
+   to 30 seconds from the moment its request went out (Desktop #246), and to
+   what this computer's clock leaves of it, however long it reads (#279): the
    server counts the window it gave from when it handled the request, which
-   is later, so the proof ends here before it ends there. Until an answer
-   carries the date again, every renewal asks for 30 seconds only, under both
-   headers, which a server that grants what is asked gives, and the next
-   dated answer asks for the longer window again. A sign-in asks for no
-   longer window, and its server gives the default one, but without the date
-   a computer whose clock is behind reads that one as longer too. A sign-in,
-   and the restore of a session, read their proofs as a renewal does: an
-   undated one that reads longer than the default window is held to 30
+   is later, so the proof ends here before it ends there. Before, a proof
+   that read 31 seconds or less was read with this computer's clock alone. A
+   proof that the owner's Matrix token cut shorter than the window is held to
+   the proof before it (Known bounds). Until an answer carries the date
+   again, every renewal asks for 30 seconds only, under both headers, which a
+   server that grants what is asked gives, and the next dated answer asks for
+   the longer window again. A sign-in asks for no longer window, and its
+   server gives the default one, but without the date a computer whose clock
+   is behind reads that one as longer too. A sign-in, and the restore of a
+   session, read their proofs as a renewal does: an undated one is held to 30
    seconds from its request, so behind such a proxy a computer whose clock is
    behind can sign in too.
 
@@ -368,11 +399,14 @@ For the room:
    sent again once the allowance period turns or a budget is applied; for an
    Agent whose allowance has no periods (`allowance_spent_no_period`, server
    #120), that it can be once a budget is applied to the Agent. For an Agent
-   that will never take a new message in the room again (`agent_retired`,
-   server #120), it says that the Agent can no longer take messages there,
-   and to write a new message if it is still needed. For an Agent the status
-   does not name (`agent_unnamed`), and from a server that does not say why,
-   the line stays as rule 5 has it.
+   whose reservation has ended (`agent_retired`, server #120), it says that
+   the Agent cannot take messages in the room now, and that the message can
+   be sent again if the Agent is reserved again: the server offers it again
+   then. For an Agent the status does not name (`agent_unnamed`), and from a
+   server that does not say why, the line stays as rule 5 has it. A server
+   before #119 gives a message that has ended no allowance state: one that
+   ended while it waited for allowance reads as a message that was not
+   processed, with no line about the allowance.
 
    A message that the computer blocked because it could not count the
    Agent's earlier usage cannot run in that period, whatever anyone does.
@@ -432,9 +466,13 @@ For the room:
    restart. A device that has not read the new message (it did not load
    it, cannot decrypt it yet, or read the room only after the new message
    was removed) offers the first one again; the new message stands in the
-   room for its sender to see. A new message whose sending is cancelled on
-   its device before it left keeps the first one from being offered for its
-   Agents by that window until the app starts again.
+   room for its sender to see. A new message that waits in the send queue
+   keeps the first one from being offered for its Agents while it waits:
+   one that failed for good waits there as any message of its sender's
+   that failed, to be retried or cancelled. Once its sending is cancelled
+   on its device before it left, or it is edited so that it no longer names
+   the first one, that window offers the first one again where the status
+   offers it.
 
    The device keeps what it read apart from what was pressed on it. A press
    whose new message could not be sent now ("try again in a moment", or
@@ -467,6 +505,35 @@ For the room:
    could not, because the name is inside the encrypted content, so there the
    server cannot link a message sent again to its first one, and an
    operator cannot tell it from a new request.
+
+   The server cannot tell for which of the room's Agents an encrypted
+   message is: it keeps a record of the message for each Agent that could
+   take it, and lists it as a row whose addressing it does not know
+   (`state: "addressing_unknown"`, not offered). The row carries the row it
+   would be if the message were for that Agent (`ifMentioned`: its state,
+   reason, end and why it is not offered), the offer it would make then
+   (`canSendAgainIfMentioned`), and how to tell (`addressing`). The Desktop
+   tells from the message as its timeline decrypted it. For `"mention"`, the
+   message is for the Agent when its `m.mentions` names the Agent. For
+   `"mention_or_direct"`, which the server writes when the sender manages
+   the Agent in its pool's room, it is for the Agent also when the room's
+   joined and invited members are only the sender, who has joined, the Agent
+   and the Hagency service of the Agent's server (`_hagency_service`): the
+   rule by which the Agent's computer takes such a message without a
+   mention. The members are read only for a room of at most three, and read
+   again after 30 seconds. A message for the Agent is described and offered
+   as that row is, on the card and on the notice alike. For another Agent,
+   and while the timeline has not loaded or decrypted the message, nothing
+   is said of the Agent and nothing is offered for it; nor for an
+   `addressing` the Desktop does not know, nor for a row without the Agent's
+   Matrix ID, whose mention cannot be checked. A message that is for none of
+   its Agents, as one that mentions nobody or only people, says nothing, and
+   the notice describes the newest message before it that says something. A
+   reply in a thread is read by its thread's timeline, which runs once the
+   thread is opened: until then the room's notice says nothing of it. The
+   mentions are those of the message as it was sent: an edit does not change
+   whom it is for. A Desktop from before these rows does not know the state
+   and shows nothing for them.
 
 A server that does not yet describe each Agent of a message is read as it
 always was: one line from the message's first row, in the words each state
@@ -580,17 +647,53 @@ decided.
   renewal of the session reads as that renewal's 30 seconds, less the time
   since it, plus however far the clock is behind. A lease, and the
   authorization of a reply, read without the date are held no longer than the
-  session's proof that was in hand when they were asked for. That proof ends
-  here no later than the server's session does, so the lease ends here first,
-  and no other device of the owner can take it over while this one still runs
-  the Agent. A lease that reads longer than was asked is also held to what
-  was asked, counted from its request: the server counted no more than that,
-  from when it handled the request, which is later. So it is refused for
-  nothing, and behind such a proxy the run goes on however far the clock is
-  behind. A reply's authorization asks for no length, and one that reads
-  longer than any the server issues (60 seconds and the rounded second) is
-  still refused as `execution_clock_behind`, which ends the run and says that
-  the clock is behind.
+  session's proof that was in hand when they were asked for. That proof is
+  held to 30 seconds from its request: the server counts the window from when
+  it handles the request, which is later. A proof that the owner's Matrix
+  token cut shorter ends before that window, and on a clock behind it reads
+  long; this computer knows no expiry of that token. The server never moves a
+  session's end back, so such a renewal keeps the end the session had, or
+  moves it on by less than the time that passed. A renewal whose stated end
+  moved on by less than the time between its request and the one before is
+  therefore held to the proof that one brought, moved on by as much as the
+  end moved (Desktop #279). A session on this computer's own token is held to
+  that token's expiry as well, counted from its answer. So each proof after
+  the first one of a process ends here no later than the server's session
+  does (the first is the next point), the lease ends here first, and no other
+  device of the owner can take it over while this one still runs the Agent. A
+  renewal that reached the server faster than the one before is held short by
+  the difference. A lease that reads longer than was asked is also held to
+  what was asked, counted from its request: the server counted no more than
+  that, from when it handled the request, which is later. So it is refused
+  for nothing, and behind such a proxy the run goes on however far the clock
+  is behind. A reply's authorization asks for no length; one read without the
+  date is held the same way to the longest the server issues, 30 seconds from
+  its request, and is refused for nothing too (#279). Before, one that read
+  longer than 60 seconds was refused as `execution_clock_behind`, which ended
+  the run.
+- The first proof a process reads on the owner's Matrix token, when it
+  opens the shared sign-in or resumes it, has no proof before it to be held
+  to. If that token has less than the window left, behind a proxy that
+  drops the date and on a clock behind by some time, that proof, and the
+  leases and reply authorizations held to it, can end here after the
+  server's session: by the clock's lag at most, and by no more than the
+  window less what the token had left. That happens once: the renewals
+  after it are held to that proof, and the token is refreshed when it has
+  20 seconds left by that reading. Until then, another device of the owner
+  could take over a lease that this one still holds.
+- Without the date a clock ahead is read from the round trip: a proof that
+  this computer's clock reads as over by more than the request took and 2
+  seconds more. That shows the clock ahead by more than 2 seconds plus what
+  the proof had left when the server gave it: the whole window, unless the
+  owner's token cut the proof shorter. The server's date shows no more than
+  that either. It is read only from an answer that says it was not stored
+  (`Cache-Control: no-store`, no age but 0): a stored answer may be old, and
+  its proof over for that alone. Behind a proxy that strips that header as
+  well, a clock ahead by the whole window is not named: the renewal reads
+  as `authorization_time_window_unavailable` and is asked again, and the
+  Agents stop as their leases run out, without the clock being named. A
+  clock ahead by less than the window cuts each proof short by its lead,
+  and without the date nothing says so.
 - A computer whose clock is behind takes the commands of its managed Agents
   for the whole of their delivery: none waits for this computer's clock to
   reach the time the server issued it (rule 4), so a pooled Agent's work
@@ -626,6 +729,15 @@ decided.
   after a new sign-in, has to wait for it: a room's restore waits up to 125
   seconds, and a daemon that stops sends its release up to four times
   within 15 seconds while it gets no answer (Desktop #246).
+- The start of a turn is asked again only before the latest moment of the
+  lease's renewal, which no driver makes while the start is asked. The
+  renewal is made first when it falls due within 8 seconds, and under a
+  window of 30 seconds the renewed lease then leaves the asks about ten
+  seconds, less that renewal's round trip: four asks that come back at
+  once fit, but a first ask that waits out its 15-second timeout gets no
+  second ask, and its message stays unknown. A lease cut short by a clock
+  that is ahead leaves the asks half its length at most. Under a
+  120-second window the asks have their whole 20 seconds.
 - A request to the server is given up after 15 seconds, 10 of them for
   connecting, whatever the window. A renewal that hangs that long, and the
   2 seconds before it is asked again, use 17 seconds of its lease: a
@@ -724,3 +836,4 @@ point is in the release notes. Pull requests named "in review" are open.
 | 3, 4. A session's proof renewed without the server's date is held to 30 seconds from its request, and renewals ask for 30 seconds under both headers until a dated answer comes; a clock ahead of the server's by the whole window is decided and named (`execution_clock_ahead`) at every step that needs the session's proof | implemented (Desktop #246) |
 | 3. An owned Agent's turn start is asked again with the same execution id while an ask decides nothing, and an answer that it is not new is taken only after an ask of the same process got no answer | implemented (Desktop #246) |
 | 3, 4. A sign-in reads a proof without the date as a renewal does; an execution lease or a reply's authorization without the date is held to the session's proof, and a lease to what was asked, so no lease is refused for a clock behind; a renewal refused for a reason of the request ends the session once the proof in hand has ended; a run whose lease the wall clock ended early is named (`execution_lease_elapsed`) | implemented (Desktop #246) |
+| 3, 4. Without the server's date: a reply's authorization is held to 30 seconds from its request and to the session's proof, and nothing is refused for a clock behind (`execution_clock_behind` is made no more); every proof of the session is held to 30 seconds from its request, and one whose stated end moved on by less than the time since the proof before it is held to that proof; a clock ahead is named (`execution_clock_ahead`) from an answer that says it was not stored, with the same pause | in review (Desktop #279) |

@@ -95,6 +95,7 @@ pub(super) fn management(
         assert_eq!(body["inputDigest"], c.input_digest);
         s.shared.starts += 1;
         s.shared.contexts.starts += 1;
+        s.shared.start_epochs.push(s.shared.activity_epoch);
         let newly_started = s.shared.work_starts.insert(w.id.clone());
         if s.shared.contexts.lose_start
             || s.shared.lose_start

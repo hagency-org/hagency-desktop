@@ -32,6 +32,30 @@ pub struct SharedDemandResume {
     pub demand_id: String,
     pub outcome: Result<SharedDemandProgress, NativeError>,
 }
+/// A final central state releases this event's FIFO position; the
+/// interrupted event is never started or replayed (ADR-193). `blocked` is
+/// one: the state of a message's intake that ended without a block (the
+/// Agent's budget queue ended it, or its reservation was fenced), which
+/// never changes again.
+/// A block of a retried event ends it here too: its saved decision
+/// is the original start, which holds the queue (ADR-193 amendment).
+fn ends_here(s: &Status) -> bool {
+    matches!(s.state.as_str(), "expired" | "cancelled" | "head_changed" | "blocked")
+        || matches!(s.state.as_str(), "budget_blocked" | "usage_unrepresentable")
+            && s.retry.is_some()
+}
+/// The server blocked this message for its allowance before it made any start
+/// of it: its status names no start, no binding and no retry. The server
+/// makes no start of it after that, since its start route refuses a message
+/// that no longer waits. A first start saved here before the Agent's budget
+/// was applied is sent once more, unchanged (ADR 0016, rule 3).
+#[cfg(feature = "shared-budget-execution")]
+fn sends_saved_start(s: &Status) -> bool {
+    s.state == "budget_blocked"
+        && s.retry.is_none()
+        && s.binding.is_none()
+        && s.runtime_command_id.is_none()
+}
 fn enabled() -> Result<(), NativeError> {
     if cfg!(feature = "shared-intake") {
         Ok(())
@@ -214,14 +238,35 @@ impl SharedExecutionTransport {
                     s.binding.clone().ok_or_else(invalid)?,
                 ).await.map_err(store)?;
             }
-            // A final central state releases this event's FIFO position; the
-            // interrupted event is never started or replayed (ADR-193).
-            // A block of a retried event ends it here too: its saved decision
-            // is the original start, which holds the queue (ADR-193 amendment).
-            if matches!(s.state.as_str(), "expired" | "cancelled" | "head_changed")
-                || matches!(s.state.as_str(), "budget_blocked" | "usage_unrepresentable")
-                    && s.retry.is_some()
-            {
+            #[cfg(feature = "shared-budget-execution")]
+            if sends_saved_start(&s) {
+                // Only the start saved here before the budget, with its saved
+                // bytes, and only once this computer has applied a budget to
+                // the Agent; without one, nothing is sent. The server's start
+                // route reads the applied budget before the message's state
+                // (`fresh()` in the server's management_shared_demand_start.rs,
+                // :14-16 at f0557de4, pinned by its test
+                // `a_saved_start_of_a_message_blocked_on_allowance_is_refused_budget_first`),
+                // so it refuses this start with
+                // `shared_budget_execution_required` and makes none; that
+                // refusal gives the start's place back (`submit_attempt`), and
+                // the budget lane takes the message up.
+                let proof = offer_proof(&b, r, target.original(), &s, observed).await?;
+                if let Some(submission) = r
+                    .shared_demand_start_for_budget_refusal(proof, target.original().clone())
+                    .await
+                    .map_err(store)?
+                {
+                    match self.submit_attempt(r, &b, &target, &s, observed, submission, None).await {
+                        Err(e) if e.status == 409 && e.code == SHARED_BUDGET_EXECUTION_REQUIRED => {}
+                        Err(e) => return Err(e),
+                        Ok(progress) => {
+                            return Ok(SharedDemandProgress::Execution { demand_id: id, progress });
+                        }
+                    }
+                }
+            }
+            if ends_here(&s) {
                 r.retain_shared_demand_terminal(
                     b.cleanup(r, target.original()).await?,
                     s.offer.clone(),
@@ -823,5 +868,91 @@ impl SharedExecutionTransport {
             .await?
             .ok_or_else(|| failure(409, "owner_stop_local_custody_required"))?;
         self.finish_reviewed_owner_stop(r, intent).await
+    }
+}
+
+#[cfg(all(test, feature = "shared-intake"))]
+mod end_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A demand read as the server shows it: no binding, its start named,
+    /// and `retry` when the server showed one.
+    fn read(state: &str, retry: Option<u64>) -> Status {
+        shown(state, retry, Some("attempt_started"), false)
+    }
+
+    /// A demand read as the server shows it: the start it names, if any, and
+    /// a binding to that start when `bound`.
+    fn shown(state: &str, retry: Option<u64>, start: Option<&str>, bound: bool) -> Status {
+        let offer: SharedDemandOffer = serde_json::from_value(json!({
+            "version": 1, "demandId": "demand_queue_end", "assignmentId": "assignment_queue_end",
+            "eventId": "$queue_end:test", "eventDigest": "d".repeat(64), "controlRevision": 1,
+            "receivedAtMs": 1_000, "predecessorCommandId": "attempt_before",
+            "predecessorCommandDigest": "c".repeat(64),
+        }))
+        .unwrap();
+        let demand_digest = offer.digest().unwrap();
+        let binding = bound.then(|| json!({
+            "version": 1, "demandId": "demand_queue_end", "demandDigest": demand_digest,
+            "controlRevision": 1, "assignmentId": "assignment_queue_end",
+            "eventId": "$queue_end:test", "receivedAtMs": 1_000,
+            "runtimeCommandId": start.unwrap(), "runtimeCommandDigest": "a".repeat(64),
+            "workId": "work_bound", "workDigest": "b".repeat(64),
+        }));
+        let s: Status = serde_json::from_value(json!({
+            "offer": offer, "demandDigest": demand_digest, "state": state,
+            "runtimeCommandId": start, "binding": binding, "retry": retry,
+        }))
+        .unwrap();
+        s.validate().unwrap();
+        s
+    }
+
+    /// A message whose intake the Agent's budget queue ended (it had started
+    /// it, or its head moved), or whose reservation was fenced, has no block,
+    /// so it reads its intake's state, `blocked`, which never changes again.
+    /// It ends the event here, as `expired` and `cancelled` do: its end is
+    /// kept, and nothing holds the Agent's later messages behind it.
+    #[test]
+    fn a_message_whose_intake_ended_blocked_ends_here() {
+        for retry in [None, Some(1)] {
+            assert!(ends_here(&read("blocked", retry)), "{retry:?}");
+        }
+        for state in ["expired", "cancelled", "head_changed"] {
+            assert!(ends_here(&read(state, None)), "{state}");
+        }
+        // The original start's own budget block is its saved decision; the
+        // block of a retry ends the event.
+        for state in ["budget_blocked", "usage_unrepresentable"] {
+            assert!(!ends_here(&read(state, None)), "{state}");
+            assert!(ends_here(&read(state, Some(1))), "{state}");
+        }
+        // A message that still waits for a start ends nothing.
+        for state in ["offered", "start_committed"] {
+            assert!(!ends_here(&read(state, None)), "{state}");
+        }
+    }
+
+    /// The server blocked the message for its allowance before it made any
+    /// start of it: no start named, no binding, no retry. Only then is a
+    /// first start saved here before the budget sent once more, so that the
+    /// server's refusal for the Agent's budget gives its place back.
+    #[cfg(feature = "shared-budget-execution")]
+    #[test]
+    fn a_message_blocked_before_any_start_sends_its_saved_start_again() {
+        assert!(sends_saved_start(&shown("budget_blocked", None, None, false)));
+        // A start named, a retry, or a binding each say that the server made
+        // a start of the message: nothing is sent. (A binding always names
+        // its start, so it is read together with one.)
+        assert!(!sends_saved_start(&shown("budget_blocked", None, Some("attempt_started"), false)));
+        assert!(!sends_saved_start(&shown("budget_blocked", Some(1), None, false)));
+        assert!(!sends_saved_start(&shown("budget_blocked", None, Some("attempt_started"), true)));
+        // Every other state, with nothing named.
+        for state in [
+            "usage_unrepresentable", "blocked", "expired", "cancelled", "head_changed", "offered",
+        ] {
+            assert!(!sends_saved_start(&shown(state, None, None, false)), "{state}");
+        }
     }
 }

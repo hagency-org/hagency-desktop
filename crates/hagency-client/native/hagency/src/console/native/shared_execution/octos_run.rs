@@ -1,8 +1,6 @@
 //! One isolated Octos process, one original admitted call, and its Matrix bridge.
 use super::*;
 use super::claude_run::{authority::{Active, Claimed}, bridge::Matrix};
-#[cfg(feature = "shared-budget-execution")]
-use super::claude_run::authority::Authority;
 use crate::console::lifecycle::DrainFailure;
 use hagency_agent_local::runtime::octos_turn;
 use hagency_runtime::owned::{ManagedProcessState, OwnedOctosSession};
@@ -317,40 +315,9 @@ async fn work(
     let workspace = workspace.to_str().ok_or_else(invalid)?;
     let session = format!("{}:local:{}", launch.profile_id(), live.authority.id());
     let id = turn_id()?;
-    // The start and the issue of its call run with no renewal beside them
-    // (`Active::unrenewed`): a renewal moves the lease's epoch, under which
-    // the server takes the start and the store issues the call. A renewal
-    // that is due comes first.
-    active.renew_if_due(cancel).await?;
-    let (b, proof, state) = live.proof().await?;
-    let start = live.registry.begin_shared_input_start(proof, work.clone(), call.call_id, input.clone()).await.map_err(store)?;
-    let issued = match active.unrenewed(cancel, async {
-        // Each ask again takes a fresh proof of the same lease, and is not
-        // made past the latest moment of its renewal (`Lease::start_lease`).
-        let live = &live;
-        let fresh = move || async move {
-            let (b, p, state) = live.proof().await?;
-            Ok::<_, NativeError>((b, p, state.start_lease()))
-        };
-        let lease = state.start_lease();
-        #[cfg(feature = "shared-budget-execution")]
-        if live.authority.is_budget() {
-            return super::budget_context_io::start(&live.io, b, &live.registry, start, &work, &input, lease, fresh).await;
-        }
-        super::context_io::start(&live.io, b, &live.registry, start, &work, &input, lease, fresh).await
-    }).await {
-        Ok(issued) => issued,
-        Err(error) => {
-            super::io::ended_before_its_turn("issue", &error);
-            #[cfg(feature = "shared-budget-execution")]
-            if let Authority::Budget(_, delivery) = live.authority.as_ref()
-                && let Ok(Some(receipt)) = super::budget_work_io::refuse_unissued(&live.io, &live.registry, &delivery.command, &work, Some(&input)).await
-            {
-                let _ = live.authority.report(&live.io, &live.registry, &work, &receipt).await;
-            }
-            return Err(error);
-        }
-    };
+    let issued =
+        super::claude_run::start_and_issue(active, cancel, &live, &work, &input, call.call_id)
+            .await?;
     let text = issued.model_input().to_owned();
     let (mut host, mut capture) = super::octos_capture::capture(live.clone(), launch.policy, issued);
     let (started, mut began) = oneshot::channel();

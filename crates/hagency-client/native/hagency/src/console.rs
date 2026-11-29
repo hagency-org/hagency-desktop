@@ -62,9 +62,10 @@ pub enum Error {
     Busy,
     #[error("native console is unavailable")]
     Unavailable,
-    /// By the server's date this computer's clock is ahead of the server's by
-    /// the whole authorization window. It is decided: the session is kept,
-    /// and every renewal reads the same until the clock is set.
+    /// This computer's clock is ahead of the server's by the whole
+    /// authorization window: by the server's date, or without it by more than
+    /// the request took. It is decided: the session is kept, and every
+    /// renewal reads the same until the clock is set.
     #[error("this computer's clock is ahead of the server's")]
     ClockAhead,
 }
