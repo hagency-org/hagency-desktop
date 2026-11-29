@@ -541,6 +541,11 @@ again, whether or not its process had been given it:
   reported as before.
 - An Agent with an applied budget keeps the behaviour of main: the server
   takes nothing back from it, and the daemon asks for no retry for it.
+  A message given back before the budget was applied that the Agent's
+  budget queue then ends first gets no block and reads as its intake,
+  `blocked`; the daemon keeps that as the message's end, as it keeps
+  `expired` and `cancelled`, so the message holds none of the Agent's
+  later messages and none of its starts is sent again.
 
 "Send again" is what the sender has until the owner decides.
 

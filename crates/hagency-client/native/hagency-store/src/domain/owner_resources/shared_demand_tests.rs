@@ -1947,6 +1947,57 @@ async fn shared_demand_v2_a_retry_refused_after_its_wait_ends_the_event_for_good
 }
 
 #[tokio::test]
+async fn shared_demand_v2_a_given_back_message_the_budget_queue_ended_first_holds_nothing() {
+    let (f, c) = original(true).await;
+    call(&f, &c, "retained_unknown", "unknown", 40, 7, false, false).await;
+    let lost = offer(&c, "queue_first", 1);
+    let (claimed, _) = claimed_demand_attempt(&f, &c, &lost, true).await;
+    stop_claimed(&f, &c, &lost, &claimed, true, false).await;
+    // The server gave the work back and showed retry 1: the binding moved
+    // and the retry's start was saved.
+    let retry = || f.registry.prepare_shared_demand_retry(verified(&f, lost.clone()).with_reoffers(true), c.clone(), Some(claimed.clone()), 1);
+    let SharedDemandRetry::Start(start) = retry().await.unwrap() else {
+        panic!("a retry start");
+    };
+    let held = start.input().start.start_intent_id.clone();
+    assert_eq!(count(&f, "owner_shared_demand_bindings").await, 0);
+    // That start got no answer, and a budget was applied to the Agent. Its
+    // budget queue ended the message before the retry ran, so the server
+    // wrote no block: the demand reads its intake's state, `blocked`, which
+    // never changes again. Until that end is kept here, the message holds
+    // the Agent's later messages, and its retry the place after the stopped
+    // process.
+    let mut next = offer(&c, "after_queue_first", 1);
+    next.received_at_ms = lost.received_at_ms + 1;
+    next.predecessor_command_id = claimed.command_id.clone();
+    next.predecessor_command_digest = digest(&claimed);
+    let prepare_next = || f.registry.prepare_shared_demand(verified(&f, next.clone()), c.clone(), Some(claimed.clone()));
+    assert_eq!(*prepare_next().await.unwrap().disposition(), SharedDemandDisposition::Pending);
+    let device = c.reserve_command.executor_device_id.clone();
+    assert!(recovery_walk(&f, &device, true).await.contains(&lost.demand_id));
+    // The read ends the event here, as `expired` and `cancelled` do; read
+    // again it changes nothing, and no other end replaces it.
+    for _ in 0..2 {
+        f.registry.retain_shared_demand_terminal(cleanup(&f, &c, 1).await, lost.clone(), "blocked".into(), Some(claimed.command_id.clone())).await.unwrap();
+    }
+    assert!(f.registry.retain_shared_demand_terminal(cleanup(&f, &c, 1).await, lost.clone(), "expired".into(), None).await.is_err());
+    // Nothing of the event is prepared or sent again.
+    assert!(matches!(retry().await, Err(Error::LocalAuthority)));
+    assert!(matches!(
+        f.registry.prepare_shared_demand(verified(&f, lost.clone()), c.clone(), Some(claimed.clone())).await,
+        Err(Error::LocalAuthority)
+    ));
+    // It holds nothing: the retry the server never made gives its place
+    // back, and the next message after the stopped process starts.
+    assert!(!recovery_walk(&f, &device, true).await.contains(&lost.demand_id));
+    assert_eq!(released(&f).await, vec![held.clone()]);
+    let saved = prepare_next().await.unwrap();
+    assert_eq!(*saved.disposition(), SharedDemandDisposition::StartPrepared);
+    assert_ne!(saved.input().unwrap().start.start_intent_id, held);
+    f.registry.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn shared_demand_v2_a_route_decided_late_skips_a_start_that_gave_its_place_back() {
     for given_back in [false, true] {
         let (f, c) = original(true).await;

@@ -13,11 +13,15 @@ use super::*;
 const RELEASE: &str = "INSERT INTO owner_shared_start_releases(start_intent_id,demand_id) SELECT start_intent_id,demand_id FROM owner_shared_start_releasable WHERE demand_id=?1";
 
 /// Budget blocks end an event here only after a retry (ADR-193 amendment):
-/// the original start's own block is its saved decision.
-const TERMINAL: [&str; 5] = [
+/// the original start's own block is its saved decision. `blocked` is the
+/// state of a message's intake that ended without a block (the Agent's
+/// budget queue ended it, or its reservation was fenced), which never
+/// changes again.
+const TERMINAL: [&str; 6] = [
     "expired",
     "cancelled",
     "head_changed",
+    "blocked",
     "budget_blocked",
     "usage_unrepresentable",
 ];
