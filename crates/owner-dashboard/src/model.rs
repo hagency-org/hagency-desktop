@@ -981,6 +981,10 @@ fn container_switch(state: &DashboardState, resource: &ResourceUsage, locale: Lo
     })
 }
 
+/// The daemon's code while its sign-in finds this computer's clock ahead of
+/// the server's by more than the server allows.
+const CLOCK_AHEAD: &str = "execution_clock_ahead";
+
 fn hosting_status(state: HostingState, locale: Locale) -> (Status, Msg, Msg) {
     use HostingState::*;
     let (tone, glyph, title, body) = match state {
@@ -1456,6 +1460,11 @@ fn present(state: &DashboardState, clock: Clock) -> Presentation {
                 None => tr(locale, body).to_owned(),
             },
 
+            // The daemon asks the sign-in again, waiting up to a minute
+            // between tries; only the owner can set the clock.
+            HostingState::Offline if s.hosting.detail.as_deref() == Some(CLOCK_AHEAD) => {
+                tr(locale, Msg::StateClockAheadBody).to_owned()
+            }
             _ => tr(locale, body).to_owned(),
         };
         let st = s.hosting.state;

@@ -451,6 +451,38 @@ fn daemon_absent_offers_to_start_the_service_and_retry() {
 }
 
 #[test]
+fn a_clock_ahead_tells_the_owner_to_set_the_clock_not_that_the_server_is_unreachable() {
+    let card = |state: HostingState, detail: Option<&str>, locale: Locale| {
+        let mut state = fixtures::scenario(match state {
+            HostingState::Offline => "offline",
+            _ => "hosting-failed",
+        })
+        .unwrap();
+        state.snapshot.as_mut().unwrap().hosting.detail = detail.map(str::to_owned);
+        state.locale = locale;
+        state.present(clock()).hosting.unwrap()
+    };
+    for locale in [Locale::En, Locale::ZhHans] {
+        let ahead = card(HostingState::Offline, Some("execution_clock_ahead"), locale);
+        assert_eq!(ahead.body, tr(locale, Msg::StateClockAheadBody));
+        assert_eq!(ahead.title, tr(locale, Msg::StateOfflineTitle));
+        assert_eq!(ahead.detail.as_deref(), Some("execution_clock_ahead"), "the code stays visible");
+        assert!(ahead.show_resume);
+        let offline = card(HostingState::Offline, Some("matrix_authorization_unavailable"), locale);
+        assert_eq!(offline.body, tr(locale, Msg::StateOfflineBody));
+        assert_eq!(card(HostingState::Offline, None, locale).body, tr(locale, Msg::StateOfflineBody));
+        // Only the retried sign-in resumes by itself.
+        let failed = card(HostingState::Failed, Some("execution_clock_ahead"), locale);
+        assert_eq!(failed.body, tr(locale, Msg::StateFailedBody));
+    }
+    let en = card(HostingState::Offline, Some("execution_clock_ahead"), Locale::En).body;
+    assert!(en.contains("clock is ahead") && en.contains("automatic date and time"), "{en}");
+    assert!(!en.contains("can't be reached"), "{en}");
+    let zh = card(HostingState::Offline, Some("execution_clock_ahead"), Locale::ZhHans).body;
+    assert!(zh.contains("时钟") && zh.contains("自动设置日期与时间"), "{zh}");
+}
+
+#[test]
 fn refresh_keeps_content_and_shows_progress() {
     let mut state = running();
     let action = state.begin_refresh();

@@ -242,7 +242,11 @@ come to this:
    and a sign-in in the console name it the same way (#284); before, they
    read it as `authorization_time_window_unavailable`, or the restore as
    `native_resume_unavailable`. The daemon asks such a sign-in again, as
-   one that got no answer, and the saved credential is kept.
+   one that got no answer, with a wait that grows to a minute, and the
+   saved credential is kept. Meanwhile the owner dashboard shows hosting as
+   offline and says that this computer's clock is ahead, that automatic
+   date and time should be turned on, and that hosting then resumes by
+   itself.
 
    An answer that came across a sleep of this computer is no answer
    (#284). The monotonic clock that counts a request stands still while
