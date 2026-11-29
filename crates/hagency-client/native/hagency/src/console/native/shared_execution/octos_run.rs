@@ -1,5 +1,6 @@
 //! One isolated Octos process, one original admitted call, and its Matrix bridge.
 use super::*;
+use super::context_io::StartLease;
 use super::claude_run::{authority::{Active, Claimed}, bridge::Matrix};
 #[cfg(feature = "shared-budget-execution")]
 use super::claude_run::authority::Authority;
@@ -317,17 +318,20 @@ async fn work(
     let start = live.registry.begin_shared_input_start(proof, work.clone(), call.call_id, input.clone()).await.map_err(store)?;
     let issued = match active.wait(cancel, async {
         // Each ask again is under the lease in force then: the renewal runs
-        // beside this wait and replaces it.
+        // beside this wait and replaces it, so the start may be asked again
+        // until the lease's counted end.
         let live = &live;
         let fresh = move || async move {
             let (b, p, state) = live.proof().await?;
-            Ok::<_, NativeError>((b, p, state.lease.authority, state.until))
+            let lease = StartLease::beside_renewal(state.lease.authority, state.until);
+            Ok::<_, NativeError>((b, p, lease))
         };
+        let lease = StartLease::beside_renewal(state.lease.authority, state.until);
         #[cfg(feature = "shared-budget-execution")]
         if live.authority.is_budget() {
-            return super::budget_context_io::start(&live.io, b, &live.registry, start, &work, &input, state.lease.authority, state.until, fresh).await;
+            return super::budget_context_io::start(&live.io, b, &live.registry, start, &work, &input, lease, fresh).await;
         }
-        super::context_io::start(&live.io, b, &live.registry, start, &work, &input, state.lease.authority, state.until, fresh).await
+        super::context_io::start(&live.io, b, &live.registry, start, &work, &input, lease, fresh).await
     }).await {
         Ok(issued) => issued,
         Err(error) => {

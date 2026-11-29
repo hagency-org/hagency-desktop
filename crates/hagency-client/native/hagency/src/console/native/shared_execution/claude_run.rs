@@ -1,6 +1,7 @@
 //! Shared Claude uses the same native loop as personal Claude; only authority,
 //! Matrix delivery and the original durable usage sink differ.
 use super::*;
+use super::context_io::StartLease;
 use crate::console::lifecycle::DrainFailure;
 use hagency_agent_local::runtime::claude_turn;
 use hagency_runtime::owned::{ManagedProcessState, OwnedClaudeSession};
@@ -490,12 +491,15 @@ async fn work(
     let issued = match active
         .wait(cancel, async {
             // Each ask again is under the lease in force then: the renewal
-            // runs beside this wait and replaces it.
+            // runs beside this wait and replaces it, so the start may be
+            // asked again until the lease's counted end.
             let live = &live;
             let fresh = move || async move {
                 let (b, p, state) = live.proof().await?;
-                Ok::<_, NativeError>((b, p, state.lease.authority, state.until))
+                let lease = StartLease::beside_renewal(state.lease.authority, state.until);
+                Ok::<_, NativeError>((b, p, lease))
             };
+            let lease = StartLease::beside_renewal(state.lease.authority, state.until);
             #[cfg(feature = "shared-budget-execution")]
             if live.authority.is_budget() {
                 return super::budget_context_io::start(
@@ -505,8 +509,7 @@ async fn work(
                     start,
                     &work,
                     &input,
-                    state.lease.authority,
-                    state.until,
+                    lease,
                     fresh,
                 )
                 .await;
@@ -518,8 +521,7 @@ async fn work(
                 start,
                 &work,
                 &input,
-                state.lease.authority,
-                state.until,
+                lease,
                 fresh,
             )
             .await

@@ -112,7 +112,15 @@ come to this:
    asked for. When an ask gets no answer, the same attempt asks again, at
    most three more times and two seconds apart, each time under a fresh
    proof of the lease in force then, and never once the lease has ended on
-   either clock or 20 seconds after the first ask.
+   either clock or 20 seconds after the first ask. The Claude and Octos
+   drivers renew the lease beside the asks. The Codex driver renews it only
+   between its steps, so it does not ask again past the latest moment of
+   that renewal: twenty seconds before the lease's counted end, or, for a
+   lease too short for that, its renewal moment. Asked to the counted end,
+   a late answer would come with the renewal long due and seconds of the
+   lease left, and a start the server had just recorded would fail if that
+   renewal did not finish in time. So the asks hold the renewal up by one
+   ask at most, as the single ask did.
 
    The server answers a start it recorded before with `newlyStarted:
    false`. The daemon takes that answer only after an ask of the same
@@ -127,10 +135,12 @@ come to this:
    the work past started. An owner's stop, the sweep of ended leases, a new
    period and a retired budget each end the activity or fence the work, and
    the server refuses the next ask for that before it says whether the
-   start is new. Such a refusal does not say that the work never began, so
-   the message stays unknown, unless it is the server's word that it
-   recorded no start (`shared_work_definitively_not_started`). When the
-   asks run out or the lease ends, the message is unknown, as on main.
+   start is new. Such a refusal ends the run as any refusal does, and does
+   not say that the work never began, so the message stays unknown to this
+   computer. No code here reads a refusal as "not started": that the work
+   never began is the server's own record, which it answers with
+   `shared_work_definitively_not_started`. When the asks run out or the
+   lease ends, the message is unknown, as on main.
 
    In review (Desktop #246): an owned Agent's own steps and the session's
    renewal are read by the same rule. A refusal this computer makes itself

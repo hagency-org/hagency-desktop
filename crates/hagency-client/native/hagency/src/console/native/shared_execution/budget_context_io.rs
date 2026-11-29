@@ -3,7 +3,7 @@ use super::*;
 use super::context_io::ContextAction;
 use super::budget_work_io::WorkAction;
 use super::context_io::paired;
-use super::context_io::{FreshProof, StartAsk, Started, asked};
+use super::context_io::{FreshProof, StartAsk, StartLease, Started, asked};
 /// The exchanges that bring the context of a plaintext work on the budget
 /// routes, asked again as `context_io::context` is. This host's record of the
 /// input is `context_io::prepare`, the same for both.
@@ -64,8 +64,7 @@ pub(super) async fn start<P, PF>(
     attempt: SharedStartAttempt,
     w: &SharedWorkItem,
     input: &SharedPreparedInput,
-    authority: SharedActivityRef,
-    until: Instant,
+    lease: StartLease,
     fresh: P,
 ) -> Result<SharedCallCustody, NativeError>
 where
@@ -91,14 +90,14 @@ where
                             WorkAction::Context(Box::new(ContextAction::Start {
                                 work: w.id.clone(),
                                 input: SharedContextStartInput {
-                                    authority: h.authority.clone(),
+                                    authority: h.lease.authority.clone(),
                                     work_digest,
                                     context_digest: c.context_digest.clone(),
                                     input_digest: c.input_digest.clone(),
                                 },
                             }))
                             .into(),
-                            h.until,
+                            h.lease.until,
                         )
                         .await?;
                     Ok(Started::Context(start.value))
@@ -106,12 +105,12 @@ where
                     let start: Timed<SharedWorkStart> = b
                         .upload(
                             WorkAction::Start(SharedWorkInput {
-                                authority: h.authority.clone(),
+                                authority: h.lease.authority.clone(),
                                 work_id: w.id.clone(),
                                 work_digest,
                             })
                             .into(),
-                            h.until,
+                            h.lease.until,
                         )
                         .await?;
                     Ok(Started::Work(start.value))
@@ -128,8 +127,7 @@ where
         StartAsk {
             attempt,
             b: Some(b),
-            authority,
-            until,
+            lease,
         },
         ask,
         fresh,
