@@ -331,6 +331,13 @@ mod tests {
         fixture_with_project_gate(mxid, late_epoch, behavior, None).await
     }
 
+    /// How far a proof held to 30 s from its request can end before that.
+    /// The server states the session's end in whole milliseconds, its clock
+    /// cut down as the server's is: when it handles the request within the
+    /// millisecond the request went out, the end it states lies up to a
+    /// millisecond before 30 s from the request, and the proof here is held
+    /// to that end.
+    const STATED_IN_WHOLE_MILLISECONDS: Duration = Duration::from_millis(1);
     /// How late a sign-in's grant and a renewal reach the fixture server: it
     /// waits that long before it reads its clock, or, for late answers, after.
     #[derive(Default)]
@@ -1230,7 +1237,7 @@ mod tests {
         let device = login.authorized_device().await.unwrap();
         // Held to 30 s from the later request, not to the earlier one's end.
         assert!(
-            device.valid_until >= sent + Duration::from_secs(30),
+            device.valid_until + STATED_IN_WHOLE_MILLISECONDS >= sent + Duration::from_secs(30),
             "grant {grant_ms} ms, renewals {renewal_ms} ms, late answers {late_answers}"
         );
         let windows = renewal_windows(&requests);

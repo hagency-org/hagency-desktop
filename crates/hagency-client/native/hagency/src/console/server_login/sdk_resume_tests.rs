@@ -426,7 +426,7 @@ mod sdk_resume_tests {
         login.forget_recent_check().await;
         let device = login.authorized_device().await.unwrap();
         assert!(
-            device.valid_until() >= sent + Duration::from_secs(30),
+            device.valid_until() + STATED_IN_WHOLE_MILLISECONDS >= sent + Duration::from_secs(30),
             "restore {restore_ms} ms, renewal {renewal_ms} ms, late answers {late_answers}"
         );
         assert_eq!(count(&records, "/sessions/pasion"), 1);
