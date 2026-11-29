@@ -40,7 +40,7 @@ pub enum Answer {
 }
 
 /// What `result`, the answer to a link, means for it.
-pub fn answer(result: &Result<Value, PermissionFailure>) -> Answer {
+fn answer(result: &Result<Value, PermissionFailure>) -> Answer {
     let Err(error) = result else {
         return Answer::Recorded;
     };
@@ -67,7 +67,7 @@ fn pause(tries: u32) -> Duration {
 
 /// Tells the server of `link` through `post`, again after `pause` for as
 /// long as the answer is `Later`. Returns the answer that settles it.
-pub async fn tell<F, Fut>(link: &Link, post: F, pause: impl Fn(u32) -> Duration) -> Answer
+async fn tell<F, Fut>(link: &Link, post: F, pause: impl Fn(u32) -> Duration) -> Answer
 where
     F: Fn(Link) -> Fut,
     Fut: Future<Output = Result<Value, PermissionFailure>>,
