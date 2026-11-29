@@ -241,20 +241,27 @@ again, whether or not its process had been given it:
   the message with that process. When the server shows the retry, the
   daemon releases its binding of the work and starts the retry.
 - The server's decision rests on one premise about the computer: it begins
-  a turn only when the answer to its start request says that the server's
-  record of the start was made now. The daemon meets it in three places.
-  The start step of shared execution (`context_io::start`, and the same
-  step for an Agent with a budget) can ask only with the attempt that the
-  store gives out after it has saved that the start was asked for, and the
-  store gives out no second attempt for the same work. The store's issue
-  of a shared call (`issue_shared_call`) issues the call only for an
-  answer that says the record was made now (`newlyStarted`), for the same
-  activity and work, and saves that answer before it hands the call back.
-  The issued call (`SharedCallCustody`) is the only thing that sends a
-  turn's text to the CLI, for Codex, Claude and Octos alike. An answer for
-  a record made earlier, or no answer at all, therefore leaves the call
-  unissued: nothing reaches the CLI, and the work's outcome stays unknown.
-  A store test reads the sources and fails when any of this changes.
+  a turn only for a record of the start made by this attempt's own asks,
+  a start that the server recorded for this work under this process's
+  activity lease. The daemon takes an answer that says the record was made
+  now (`newlyStarted`). Where a start is asked again within its process
+  (Desktop #270, in review), it also takes an answer for a record made
+  earlier, but only after an ask of the same attempt got no answer, as
+  nothing else can have made that record. The daemon meets this in three
+  places. The start step of shared execution (`context_io::start`, and the
+  same step for an Agent with a budget) asks only with the attempt that
+  the store gives out once per work, after it has saved that the start was
+  asked for. The attempt lives only in the memory of the process that
+  holds it. The store's issue of a shared call (`issue_shared_call`) takes
+  an answer by one rule, the same for a first process and a successor: it
+  must be for the same work and the same activity lease, and say that the
+  record was made now, or, with #270, follow an unanswered ask of the same
+  attempt. The store saves the answer before it hands the call back. The
+  issued call (`SharedCallCustody`) is the only thing that sends a turn's
+  text to the CLI, for Codex, Claude and Octos alike. Any other answer, or
+  no answer at all, therefore leaves the call unissued: nothing reaches the
+  CLI, and the work's outcome stays unknown. A store test reads the
+  sources and fails when any of this changes.
 - For work the process had been given, this takes a second binding of one
   message on both sides. Each side keeps the first binding as a released
   copy, and released work is never bound again.

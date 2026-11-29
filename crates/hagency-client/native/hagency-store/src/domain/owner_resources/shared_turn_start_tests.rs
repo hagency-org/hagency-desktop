@@ -1,7 +1,10 @@
 //! ADR 0016, option A: the server takes back work whose turn it never
 //! recorded and shows its retry. That rests on one premise about the
-//! computer: it begins a turn only when the answer to its start request says
-//! that the server's record of the start was made now.
+//! computer: it begins a turn only for a record of the start made by the
+//! attempt's own asks. The daemon takes an answer that says the record was
+//! made now. Where it asks a start again within its process (Desktop #270),
+//! it also takes an earlier record, but only after an ask of the same
+//! attempt got no answer.
 //!
 //! The daemon meets it by the shape of its code. A run of a process shows
 //! only the paths it takes, and a turn sent before the answer would be a
@@ -11,13 +14,16 @@
 //! - a start request is built anywhere but in the start step, which can ask
 //!   only with the attempt that the store gives out once per work, after it
 //!   has saved that the start was asked for;
-//! - the issued call is built anywhere but where an answer whose record was
-//!   not made now is refused, and the answer is saved before the call is
-//!   handed back; or
+//! - an attempt is built anywhere else, or carried on other than by the
+//!   process that holds it;
+//! - the issued call is built anywhere but in the store's two issues, or
+//!   before one rule, the same in both, has taken the answer and the answer
+//!   is saved; or
 //! - a turn's text is written to a runner by anything but the issued call.
 //!
-//! An answer for a record made earlier, or no answer at all, then leaves
-//! nothing that can send the turn to the CLI.
+//! The rule is read where it is written: in the issue's own condition, or in
+//! the store function that the condition calls. Any other answer, or no
+//! answer at all, then leaves nothing that can send the turn to the CLI.
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -104,7 +110,7 @@ const REQUESTS: &[(&str, &str, usize, bool, &str)] = &[
 const ISSUES: [&str; 2] = [store!("attempt_work.rs"), store!("work.rs")];
 
 #[test]
-fn a_turn_is_sent_only_by_a_call_issued_for_a_start_made_now() {
+fn a_turn_is_sent_only_by_a_call_issued_for_its_own_start() {
     let native = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("the native workspace");
@@ -140,7 +146,7 @@ fn a_turn_is_sent_only_by_a_call_issued_for_a_start_made_now() {
     assert_eq!(
         sends, expected,
         "a new place writes a turn's text to a runner: send it through the issued call \
-         (SharedCallCustody), which exists only for a start whose record was made now"
+         (SharedCallCustody), which exists only for a start that its own attempt asked for"
     );
 
     // A start is asked for only with the store's attempt.
@@ -165,45 +171,87 @@ fn a_turn_is_sent_only_by_a_call_issued_for_a_start_made_now() {
     }
 
     // The store gives out one attempt per work, after saving that the start
-    // was asked for.
+    // was asked for, and only the process that holds it carries it on.
     let attempts = literals(&sources, "SharedStartAttempt{");
     assert_eq!(attempts, vec![(store!("work.rs").to_owned(), 1)], "where an attempt is built");
     let work = &sources[store!("work.rs")];
+    let attempt_fields = declared(work, "SharedStartAttempt");
     for at in work.literal("SharedStartAttempt{") {
         let function = work.function(at);
-        let asked = refused_before(&function, "kind='start_requested'")
-            .expect("a second attempt for the same work is refused as unknown");
+        let asked = refusals(&function)
+            .into_iter()
+            .find(|(_, condition)| resolved(&sources, condition).contains("kind='start_requested'"))
+            .expect("a second attempt for the same work is refused as unknown")
+            .0;
         let saved = function
             .find("\"start_requested\"")
             .expect("the attempt saves that the start was asked for");
         assert!(asked < saved, "the refusal of a second attempt comes first");
+        if attempt_fields.contains(&"pub(super)unanswered:bool") {
+            assert!(
+                block(&work.compact[at..]).contains("unanswered:false"),
+                "an attempt is given out before any ask of it went unanswered"
+            );
+        }
+    }
+    for (file, source) in &sources {
+        for (at, _) in source.compact.match_indices("implSharedStartAttempt{") {
+            let open = at + "implSharedStartAttempt{".len();
+            let inside = block(&source.compact[at..]);
+            for (offset, _) in inside.match_indices("Self{") {
+                if inside[..offset].ends_with("->") {
+                    continue;
+                }
+                let carried = block(&inside[offset..]).ends_with("..self");
+                let same = source.function(open + offset).contains("sink.same(");
+                assert!(
+                    carried && same,
+                    "{file}: an attempt is carried on only from itself, by the process that holds it"
+                );
+            }
+        }
     }
 
-    // The issued call exists only for an answer whose record was made now,
-    // and only after that answer is saved.
+    // The issued call exists only for an answer that one rule, the same in
+    // both issues, has taken, and only after that answer is saved.
     let issued = literals(&sources, "SharedCallCustody{");
     assert_eq!(
         issued,
         ISSUES.iter().map(|file| ((*file).to_owned(), 1)).collect::<Vec<_>>(),
         "where the issued call is built"
     );
+    let mut rules = Vec::new();
     for file in ISSUES {
         let source = &sources[file];
         for at in source.literal("SharedCallCustody{") {
             let function = source.function(at);
-            let refused = refused_before(&function, "if!start.newly_started")
-                .unwrap_or_else(|| panic!("{file}: an answer for a record made earlier is refused as unknown"));
             let saved = function
                 .find("\"start_confirmed\"")
                 .unwrap_or_else(|| panic!("{file}: the answer is saved before the call is handed back"));
-            assert!(refused < saved, "{file}: the refusal comes before the answer is saved");
+            let taken: Vec<_> = refusals(&function)
+                .into_iter()
+                .filter(|(_, condition)| resolved(&sources, condition).contains("newly_started"))
+                .collect();
+            assert_eq!(taken.len(), 1, "{file}: one rule decides whether the answer is taken");
+            let (refused, condition) = taken[0];
+            assert!(refused < saved, "{file}: the answer is taken before it is saved");
+            answer_rule(&sources, file, condition);
+            rules.push(unqualified(condition));
         }
     }
+    assert!(
+        rules.windows(2).all(|pair| pair[0] == pair[1]),
+        "both issues take an answer by the same rule: {rules:?}"
+    );
     for name in ["SharedCallCustody", "SharedStartAttempt"] {
-        let declared = format!("pubstruct{name}{{");
-        let fields = work.compact.split_once(&declared).expect("declared in work.rs").1;
-        let fields = fields.split_once('}').expect("a closed declaration").0;
-        for field in fields.split(',').filter(|field| !field.is_empty()) {
+        let at = work
+            .compact
+            .find(&format!("pubstruct{name}{{"))
+            .unwrap_or_else(|| panic!("{name} is declared in work.rs"));
+        let before = &work.compact[..at];
+        let attributes = &before[before.rfind(|c: char| c == ';' || c == '}').map_or(0, |i| i + 1)..];
+        assert!(!attributes.contains("Clone"), "{name} is never copied");
+        for field in declared(work, name) {
             assert!(
                 field.starts_with("pub(super)"),
                 "{name}'s `{field}` must stay private to the store's shared execution"
@@ -303,15 +351,169 @@ fn literals(sources: &BTreeMap<String, Source>, token: &str) -> Vec<(String, usi
         .collect()
 }
 
-/// Where `condition` is tested in `function`, when the branch it opens
-/// returns the outcome as unknown.
-fn refused_before(function: &str, condition: &str) -> Option<usize> {
-    let at = function.find(condition)?;
-    let branch = &function[at..];
-    let open = branch.find('{')?;
-    branch[open + 1..]
-        .starts_with("returnErr(Error::OutcomeUnknown)")
-        .then_some(at)
+/// Each `if <condition>{return Err(Error::OutcomeUnknown)…` in `function`, a
+/// text without white space: where the statement starts, and its condition.
+fn refusals(function: &str) -> Vec<(usize, &str)> {
+    let mut found = Vec::new();
+    for (at, _) in function.match_indices("{returnErr(Error::OutcomeUnknown)") {
+        let start = function[..at]
+            .rfind(|c: char| c == ';' || c == '{' || c == '}')
+            .map_or(0, |i| i + 1);
+        if let Some(condition) = function[start..at].strip_prefix("if") {
+            found.push((start, condition));
+        }
+    }
+    found
+}
+
+/// The text inside the first `{ … }` of `from`.
+fn block(from: &str) -> &str {
+    let mut depth = 0usize;
+    let mut open = None;
+    for (at, c) in from.char_indices() {
+        match c {
+            '{' => {
+                if open.is_none() {
+                    open = Some(at + 1);
+                }
+                depth += 1;
+            }
+            '}' if open.is_some() => {
+                depth -= 1;
+                if depth == 0 {
+                    return &from[open.unwrap_or(0)..at];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("an unclosed block")
+}
+
+/// The fields, without white space, of the struct `name` that `source`
+/// declares.
+fn declared<'a>(source: &'a Source, name: &str) -> Vec<&'a str> {
+    let at = source
+        .compact
+        .find(&format!("pubstruct{name}{{"))
+        .unwrap_or_else(|| panic!("{name} is declared"));
+    block(&source.compact[at..])
+        .split(',')
+        .filter(|field| !field.is_empty())
+        .collect()
+}
+
+/// The names, without their paths, of the functions that `condition` calls.
+/// Method calls are left out.
+fn calls(condition: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    for (at, _) in condition.match_indices('(') {
+        let start = condition[..at]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_'))
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        if start < at && !condition[..start].ends_with('.') {
+            names.push(&condition[start..at]);
+        }
+    }
+    names
+}
+
+/// The body, without white space, of the function `name` of the store's
+/// shared execution, when exactly one has that name.
+fn store_function<'a>(sources: &'a BTreeMap<String, Source>, name: &str) -> Option<&'a str> {
+    let head = format!("fn{name}(");
+    let mut bodies = Vec::new();
+    for (file, source) in sources {
+        if file.starts_with(SHARED_PATH[0]) {
+            for (at, _) in source.compact.match_indices(head.as_str()) {
+                bodies.push(block(&source.compact[at..]));
+            }
+        }
+    }
+    (bodies.len() == 1).then(|| bodies[0])
+}
+
+/// `condition`, and the bodies of the store functions that it calls.
+fn resolved(sources: &BTreeMap<String, Source>, condition: &str) -> String {
+    let mut text = condition.to_owned();
+    for name in calls(condition) {
+        if let Some(body) = store_function(sources, name) {
+            text.push('\n');
+            text.push_str(body);
+        }
+    }
+    text
+}
+
+/// `text` with the path before each name left out, so that
+/// `work::start_answered` reads as `start_answered`.
+fn unqualified(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("::") {
+        let head = &rest[..at];
+        let keep = head
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_'))
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        out.push_str(&head[..keep]);
+        rest = &rest[at + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Checks the rule by which an issue takes a start answer, written in its
+/// `condition` or in the store function that the condition calls. The rule
+/// takes an answer for this work under the attempt's lease whose record was
+/// made now, or, after an ask of the same attempt got no answer, one whose
+/// record was made earlier.
+fn answer_rule(sources: &BTreeMap<String, Source>, file: &str, condition: &str) {
+    let condition = unqualified(condition);
+    let mut rule = String::new();
+    if condition.contains("newly_started") {
+        // Written in place, as a refusal: any part that fails refuses.
+        assert!(
+            condition.starts_with("!start.newly_started||")
+                && condition.matches("newly_started").count() == 1
+                && !condition.contains("&&"),
+            "{file}: the issue refuses every answer whose record was not made now"
+        );
+        rule.push_str(&condition);
+    }
+    for name in calls(&condition) {
+        let Some(body) = store_function(sources, name).filter(|body| body.contains("newly_started"))
+        else {
+            continue;
+        };
+        // Kept in one function that says whether the answer is taken: each
+        // of its parts must hold.
+        assert!(
+            condition.starts_with(&format!("!{name}(")),
+            "{file}: the issue refuses an answer that `{name}` does not take"
+        );
+        let unanswered = condition.contains("attempt.unanswered)");
+        for (at, _) in body.match_indices("start.newly_started") {
+            let now = body[at..].starts_with("start.newly_started&&");
+            let after = unanswered && body[at..].starts_with("start.newly_started||unanswered)&&");
+            assert!(
+                body[..at].ends_with('(') && (now || after),
+                "{file}: `{name}` takes an earlier record only after an unanswered ask of the same attempt"
+            );
+        }
+        assert!(
+            !body.replace("start.newly_started||unanswered", "").contains("||"),
+            "{file}: `{name}` takes nothing in place of a part of its rule"
+        );
+        rule.push_str(body);
+    }
+    assert!(!rule.is_empty(), "{file}: the issue reads whether the record was made now");
+    for part in ["start.activity_epoch", "start.work_digest"] {
+        assert!(rule.contains(part), "{file}: the answer is checked by `{part}`");
+    }
 }
 
 /// Production text: full-line comments and inline `#[cfg(test)] mod … { … }`
