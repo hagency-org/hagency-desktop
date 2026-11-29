@@ -126,6 +126,22 @@ come to this:
    and not asked again for 30 seconds unless the clock is set meanwhile, an
    Agent's run ends with that code, and its panel says that the clock is
    ahead and what to change.
+
+   In review (Desktop #251): a refusal caused by this process's own renewal
+   counts as not asked. The Claude and Octos drivers renew an Agent's
+   activity lease beside the steps before its turn: the poll, the binding,
+   the acknowledgement and the context. Each renewal moves the lease's
+   epoch, and the server takes these steps only under the epoch in force
+   (`shared_activity_expired_or_changed`). So a step is refused when a
+   renewal is applied while it is under way. It is also refused when it
+   goes out under the epoch of a renewal that the server applied but whose
+   answer this computer had not yet taken. Such a step is asked again after
+   its gap, under a fresh proof, when that proof carries a later epoch.
+   When the epoch has not moved, an owner's stop or the sweep of ended
+   leases refused it, and the refusal is decided. The server answers these
+   steps a second time with what it answered the first time, so asking
+   again is safe. The start of a turn is not asked again this way: no
+   renewal runs beside it (#270).
 4. **The end of a lease is the server's.** The daemon holds it two ways:
    counted from the moment it sent the request, with the time the server put
    in its answer, and read against its wall clock, which keeps running while
@@ -532,6 +548,7 @@ point is in the release notes. Pull requests named "in review" are open.
 |---|---|
 | 2. Token refresh ahead of the expiry; one local session shared between calls | implemented |
 | 2. One renewal moment for the activity lease, in all four drivers | in review (Desktop #243 and #251) |
+| 3. A step before the turn that this process's own renewal got refused is asked again under the later epoch | in review (Desktop #251) |
 | 5, 6. The notice names the Agent and offers "Send again", and so does each message that can be sent again | implemented (Desktop #244, #245, #248; server #99); the name and the button need a server whose status names the Agent of each row and says whether the message can be sent again |
 | 3. Three classes of failure | in review (Desktop #242, #247; an owned Agent's steps and the session's renewal: #246). The server's list of the 503 answers that are decisions is pinned by tests (server #101) |
 | 3. A refused start gives its place back when its message ends | implemented (Desktop #252); for an Agent with an applied budget, implemented (Desktop #256) |
