@@ -543,8 +543,12 @@ impl Io {
     ///
     /// Before, one such exchange without an answer ended the process, and
     /// with it a message the server had already bound to it. The start of
-    /// the turn is not asked again here: an unanswered start is unknown, and
-    /// stays so.
+    /// the turn is not asked again here. The server answers a start it
+    /// recorded before with `newlyStarted: false`, which does not say whose
+    /// ask made that record, so a start is asked again only by the store's
+    /// attempt, within the process that holds it, and only that attempt's
+    /// own unanswered ask lets the store take such an answer
+    /// (`start_asked_again`).
     ///
     /// `step` takes the proof and keeps it only while it runs, so nothing is
     /// held during the wait.
@@ -608,6 +612,40 @@ impl Io {
             step,
         )
         .await
+    }
+    /// The start of a turn, asked under the store's attempt, and asked again
+    /// with the same attempt within this process while an ask is not decided
+    /// (`ask_start`). `ask` asks once under the proof `held` carries and
+    /// gives `held` back with what it got; `again` takes a fresh proof of the
+    /// lease in force (`lease_proof`) for the next ask; `again_by` is the
+    /// moment after which no ask again begins under the lease `held` carries.
+    ///
+    /// The server answers a start it recorded before with `newlyStarted:
+    /// false`. After an ask of this attempt that got no answer, that record
+    /// can only be that ask's: no other process can ask for this work's
+    /// start, and the store gives the attempt out once per work, so a restart
+    /// has none. The store then issues the call for it, once
+    /// (`SharedStartAttempt::asked_again`). Before, such a start was unknown,
+    /// and its message, which never ran, had to be sent again.
+    ///
+    /// This rests on one rule of the server: while the lease is live and an
+    /// ask of the start is unanswered, nothing moves the work past started.
+    /// An owner's stop, the sweep of ended leases, a new period and a
+    /// retired budget each end the activity or fence the work, and the
+    /// server refuses the next ask for that before it says whether the start
+    /// is new.
+    pub(super) async fn start_asked_again<H, T, AF, NF>(
+        &self,
+        first: H,
+        again_by: impl Fn(&H) -> Instant,
+        ask: impl Fn(H) -> AF,
+        again: impl Fn(H, bool) -> NF,
+    ) -> Result<(H, T), NativeError>
+    where
+        AF: std::future::Future<Output = (H, Result<T, NativeError>)>,
+        NF: std::future::Future<Output = Result<H, NativeError>>,
+    {
+        ask_start(|error| self.transient(error), first, again_by, ask, again).await
     }
     /// Hosting stopping, or this management package retired or expired, is a
     /// real revocation: no retry, the run stops now.
@@ -758,6 +796,75 @@ where
             }
             result => return result,
         }
+    }
+}
+
+/// How many more times the start of a turn is asked after an ask that was
+/// not decided: it has its first ask and at most three more.
+pub(super) const START_ASKED_AGAIN: u32 = 3;
+
+/// The rule of `Io::start_asked_again`, apart from `Io` so it can be tested.
+///
+/// A failure that `transient` accepts was not decided (`NativeError::said`).
+/// The start is then asked again after `RETRY_GAP`, at most
+/// `START_ASKED_AGAIN` more times, while one more gap fits before
+/// `again_by` of the lease the ask was under and within
+/// `RUNNING_CHECK_SETTLE` of the first ask. `again_by` is the latest moment
+/// of the lease's renewal, which no driver makes while the start is asked
+/// (`renewal_due_by`, `context_io::StartLease`). `again` takes the
+/// proof for it, which reads the lease on the wall clock first, and is told
+/// whether the ask before was sent and got no answer (`Said::NoAnswer`):
+/// only then may the server's record of the start be that ask's.
+///
+/// Anything else is returned as it is: an answer, a decided refusal, or the
+/// failure of the last ask. After an ask without an answer, a refusal says
+/// nothing of whether the work began (a stop or a new period between the
+/// asks is refused before the server says whether the start is new), so
+/// its outcome is unknown, as when the asks run out. Such a refusal ends
+/// the run as any refusal does. No code on this computer reads one as
+/// "not started": that the work never began is the server's own record,
+/// which it answers with `shared_work_definitively_not_started`, and that
+/// code is handed on unchanged too.
+///
+/// Unlike the exchanges before it (`ask_again`), the start is not asked
+/// again when the server refuses the epoch it was asked under
+/// (`EPOCH_REPLACED`). No renewal runs beside the start and its issue
+/// (`context_io::StartLease`), and a renewal that a step before left
+/// unanswered is still due, so it is sent again and answered before the
+/// first ask (`claude_run::authority::Active::renew_if_due`). So this
+/// process did not move that epoch, and the refusal is the server's: an
+/// owner's stop or the sweep of ended leases.
+async fn ask_start<H, T, AF, NF>(
+    transient: impl Fn(&NativeError) -> bool,
+    first: H,
+    again_by: impl Fn(&H) -> Instant,
+    ask: impl Fn(H) -> AF,
+    again: impl Fn(H, bool) -> NF,
+) -> Result<(H, T), NativeError>
+where
+    AF: std::future::Future<Output = (H, Result<T, NativeError>)>,
+    NF: std::future::Future<Output = Result<H, NativeError>>,
+{
+    let settle = Instant::now() + RUNNING_CHECK_SETTLE;
+    let mut held = first;
+    let mut asked_again = 0;
+    loop {
+        let (back, result) = ask(held).await;
+        let error = match result {
+            Ok(answer) => return Ok((back, answer)),
+            Err(error) => error,
+        };
+        if !transient(&error)
+            || asked_again == START_ASKED_AGAIN
+            || Instant::now() + RETRY_GAP >= again_by(&back).min(settle)
+        {
+            return Err(error);
+        }
+        asked_again += 1;
+        let said = error.said();
+        tracing::info!(code = %error.code, ?said, asked_again, "The start of a pooled turn got no answer; asking again within its process");
+        tokio::time::sleep(RETRY_GAP).await;
+        held = again(back, said == crate::console::native::Said::NoAnswer).await?;
     }
 }
 
@@ -1137,12 +1244,26 @@ pub(super) struct TicketReply {
 /// granted.
 pub(super) fn renewal_moment(granted: Instant, until: Instant) -> Instant {
     let length = until.saturating_duration_since(granted);
-    match length.checked_sub(Duration::from_secs(20)) {
+    match length.checked_sub(RENEWAL_LEAD) {
         Some(early) if !early.is_zero() => {
             granted + early.clamp(Duration::from_secs(5), Duration::from_secs(10))
         }
         _ => granted + length / 2,
     }
+}
+/// How long before its counted end a lease is renewed at the latest
+/// (`renewal_moment`).
+const RENEWAL_LEAD: Duration = Duration::from_secs(20);
+/// The latest moment at which the renewal of a lease is due: twenty seconds
+/// before its counted end `until`, or, for a lease too short for that, its
+/// renewal moment `renew_at` (`renewal_moment`). While the renewal is held,
+/// as it is across the start of a turn, no driver begins an ask again past
+/// it (`ask_start`), so that the renewal keeps the rest of the lease to be
+/// asked again itself.
+pub(super) fn renewal_due_by(renew_at: Instant, until: Instant) -> Instant {
+    until
+        .checked_sub(RENEWAL_LEAD)
+        .map_or(renew_at, |latest| latest.max(renew_at))
 }
 /// The local end of an activity lease: what the server issued, counted from
 /// the moment the request for it was sent, and never past the end of the
@@ -1561,6 +1682,284 @@ mod settle_tests {
         .unwrap_err();
         assert_eq!(error.code, "management_scope_changed");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// What a test of the start's asking saw: each ask, by the proof it was
+    /// asked under and by when it began, and each fresh proof taken, by
+    /// whether the ask before it got no answer.
+    #[derive(Default)]
+    struct Asks {
+        under: std::sync::Mutex<Vec<u32>>,
+        at: std::sync::Mutex<Vec<Instant>>,
+        fresh: std::sync::Mutex<Vec<bool>>,
+    }
+    /// The proof an ask of the start is made under, as the drivers carry it
+    /// (`context_io::StartAsk`): which proof it is, and the moment after
+    /// which it is not asked again (`StartLease::again_by`).
+    struct AskProof {
+        proof: u32,
+        until: Instant,
+    }
+    /// Asks for a start whose asks are answered by `answers`, in turn, and
+    /// whose fresh proofs come from `fresh`. A test that asks more than ten
+    /// times fails, so that an unbounded mutant ends.
+    async fn asked_start(
+        asks: &Asks,
+        until: Instant,
+        answers: Vec<Result<bool, NativeError>>,
+        fresh: impl Fn(u32) -> Result<(), NativeError>,
+    ) -> Result<bool, NativeError> {
+        let answers = std::sync::Mutex::new(answers.into_iter());
+        let next = AtomicU32::new(1);
+        ask_start(
+            transient_boundary,
+            AskProof { proof: 0, until },
+            |h| h.until,
+            |h| {
+                asks.under.lock().unwrap().push(h.proof);
+                asks.at.lock().unwrap().push(Instant::now());
+                assert!(asks.under.lock().unwrap().len() <= 10, "asked without end");
+                let answer = answers
+                    .lock()
+                    .unwrap()
+                    .next()
+                    .expect("an answer for each ask");
+                async move { (h, answer) }
+            },
+            |h, unanswered| {
+                asks.fresh.lock().unwrap().push(unanswered);
+                let proof = next.fetch_add(1, Ordering::SeqCst);
+                let result = fresh(proof).map(|()| AskProof {
+                    proof,
+                    until: h.until,
+                });
+                async move { result }
+            },
+        )
+        .await
+        .map(|(_, newly_started)| newly_started)
+    }
+    /// What this host makes of an ask that was sent and got no answer.
+    fn lost() -> Result<bool, NativeError> {
+        Err(failure(409, "management_outcome_unknown"))
+    }
+    /// A refusal the server answers with: its code is the server's, not one
+    /// this host makes (`every_failure_made_on_the_pooled_path_is_read`).
+    fn refused(code: &str, status: u16) -> NativeError {
+        failure(status, code)
+    }
+
+    /// The answer to the first ask of a start was lost. The start is asked
+    /// again with the same attempt, under a fresh proof, and the ask before
+    /// is marked as one without an answer: the store may then take the
+    /// server's `newlyStarted: false` as that ask's record, and the turn runs
+    /// once. Before, the start was asked once, and its message, which
+    /// never ran, stayed unknown.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_whose_answer_was_lost_is_asked_again_under_a_fresh_proof() {
+        let asks = Asks::default();
+        let until = Instant::now() + Duration::from_secs(30);
+        let answered = asked_start(&asks, until, vec![lost(), Ok(false)], |_| Ok(())).await;
+        assert!(
+            !answered.unwrap(),
+            "the answer to the second ask is the one handed on"
+        );
+        assert_eq!(
+            *asks.under.lock().unwrap(),
+            [0, 1],
+            "the second ask under a proof of its own"
+        );
+        assert_eq!(
+            *asks.fresh.lock().unwrap(),
+            [true],
+            "the ask before it got no answer"
+        );
+        // An ask that was not sent is asked again too, but it marks nothing:
+        // the server's record of the start cannot be its.
+        let asks = Asks::default();
+        let answered = asked_start(
+            &asks,
+            until,
+            vec![Err(failure(503, "management_capacity")), Ok(true)],
+            |_| Ok(()),
+        )
+        .await;
+        assert!(answered.unwrap());
+        assert_eq!(*asks.fresh.lock().unwrap(), [false]);
+    }
+
+    /// No ask of a start gets an answer. It is asked four times, its first
+    /// ask and three more, and what the last one got is handed on: the
+    /// outcome stays unknown and nothing is issued.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_is_asked_four_times_at_most() {
+        assert_eq!(START_ASKED_AGAIN, 3);
+        let asks = Asks::default();
+        let until = Instant::now() + Duration::from_secs(30);
+        let error = asked_start(&asks, until, (0..10).map(|_| lost()).collect(), |_| Ok(()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "management_outcome_unknown");
+        assert_eq!(*asks.under.lock().unwrap(), [0, 1, 2, 3]);
+        assert_eq!(*asks.fresh.lock().unwrap(), [true, true, true]);
+    }
+
+    /// The lease ends on the wall clock between two asks. The fresh
+    /// proof for the next ask reads the wall clock first (`lease_proof`), and
+    /// its refusal ends the asking: nothing more is asked, and nothing runs.
+    /// Nor is a start asked again once one more gap no longer fits before the
+    /// counted end of its lease.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_is_not_asked_again_once_its_lease_has_ended() {
+        let now = hagency_store::owner_resources::wall_clock_ms().unwrap();
+        let asks = Asks::default();
+        let until = Instant::now() + Duration::from_secs(30);
+        let error = asked_start(&asks, until, vec![lost(), Ok(true)], |_| {
+            wall_held("proof", until, now - 1)
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (error.status, error.code.as_str()),
+            (409, "shared_execution_expired")
+        );
+        assert_eq!(
+            *asks.under.lock().unwrap(),
+            [0],
+            "no ask after the lease's end"
+        );
+        // Less than one gap before the counted end: no ask again.
+        let asks = Asks::default();
+        let until = Instant::now() + Duration::from_secs(1);
+        let error = asked_start(&asks, until, vec![lost(), Ok(true)], |_| Ok(()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "management_outcome_unknown");
+        assert_eq!(*asks.under.lock().unwrap(), [0]);
+    }
+
+    /// No driver renews its lease while the start is asked, so the start is
+    /// not asked again past the latest moment of that renewal
+    /// (`StartLease::between_renewals`). A thirty-second lease was granted six
+    /// and a half seconds ago, so its renewal is due in three and a half, and
+    /// every answer is lost. The start is asked once more, two seconds on,
+    /// and the asking ends before the renewal is due, which keeps the rest of
+    /// the lease. Asked to the lease's counted end, it was asked four times,
+    /// the last two past that moment. Real time: the bound reads the clock
+    /// the drivers read.
+    #[tokio::test]
+    async fn a_start_is_not_asked_again_past_the_renewal_of_a_lease_renewed_between_steps() {
+        let granted = Instant::now() - Duration::from_millis(6_500);
+        let until = granted + Duration::from_secs(30);
+        let renew_at = renewal_moment(granted, until);
+        assert_eq!(renew_at, granted + Duration::from_secs(10));
+        let authority = SharedActivityRef {
+            runtime_command_id: "runtime".into(),
+            epoch: 1,
+            token: "t".repeat(64),
+        };
+        let lease =
+            super::super::context_io::StartLease::between_renewals(authority, until, renew_at);
+        assert_eq!(
+            lease.until, until,
+            "each ask's deadline stays the counted end"
+        );
+        let asks = Asks::default();
+        let error = asked_start(
+            &asks,
+            lease.again_by,
+            (0..10).map(|_| lost()).collect(),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "management_outcome_unknown");
+        assert_eq!(
+            *asks.under.lock().unwrap(),
+            [0, 1],
+            "asked once more, then no more"
+        );
+        assert!(asks.at.lock().unwrap().iter().all(|at| *at < renew_at));
+        assert!(
+            Instant::now() < renew_at,
+            "the asking ended before the renewal is due"
+        );
+        // A longer lease is renewed as often, and its renewal is due at the
+        // latest twenty seconds before its end; a shorter one, half-way.
+        let now = Instant::now();
+        for (length, due) in [(30, 10), (120, 100), (16, 8)] {
+            let until = now + Duration::from_secs(length);
+            let renew_at = renewal_moment(now, until);
+            assert_eq!(
+                renewal_due_by(renew_at, until),
+                now + Duration::from_secs(due),
+                "{length}"
+            );
+        }
+    }
+
+    /// The second ask of a start is refused. After an ask without an
+    /// answer, that refusal does not say that the work never began (a stop or
+    /// a new period between the asks is refused before the server says
+    /// whether the start is new): it is handed on as it is, nothing is asked
+    /// again, nothing is issued, and the outcome stays unknown. A first ask
+    /// refused is handed on at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_ask_of_a_start_ends_the_asking() {
+        let asks = Asks::default();
+        let until = Instant::now() + Duration::from_secs(30);
+        let error = asked_start(
+            &asks,
+            until,
+            vec![lost(), Err(refused("agent_period_changed", 409)), Ok(true)],
+            |_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "agent_period_changed");
+        assert_ne!(error.code, "shared_work_definitively_not_started");
+        assert_eq!(*asks.under.lock().unwrap(), [0, 1]);
+        let asks = Asks::default();
+        let error = asked_start(
+            &asks,
+            until,
+            vec![
+                Err(refused("shared_activity_expired_or_changed", 409)),
+                Ok(true),
+            ],
+            |_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "shared_activity_expired_or_changed");
+        assert_eq!(*asks.under.lock().unwrap(), [0]);
+    }
+
+    /// The second ask is answered with the server's word that the
+    /// work never began, `shared_work_definitively_not_started`, which it
+    /// gives only while no start is recorded. It is handed on unchanged and
+    /// ends the run as any refusal does: no code here reads it, and that the
+    /// work did not start is the server's own record.
+    #[tokio::test(start_paused = true)]
+    async fn the_server_s_word_that_the_work_never_began_is_handed_on() {
+        let asks = Asks::default();
+        let until = Instant::now() + Duration::from_secs(30);
+        let error = asked_start(
+            &asks,
+            until,
+            vec![
+                lost(),
+                Err(refused("shared_work_definitively_not_started", 409)),
+                Ok(true),
+            ],
+            |_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "shared_work_definitively_not_started");
+        assert_eq!(error.status, 409);
+        assert_eq!(error.said(), crate::console::native::Said::Decided);
+        assert_eq!(*asks.under.lock().unwrap(), [0, 1]);
     }
 
     #[tokio::test(start_paused = true)]

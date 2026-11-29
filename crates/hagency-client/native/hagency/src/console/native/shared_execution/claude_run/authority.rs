@@ -264,6 +264,16 @@ impl Lease {
             renew_at: io::renewal_moment(started, until),
         })
     }
+    /// This lease as the start of a turn is asked under: not asked again past
+    /// the latest moment of its renewal, which is held across the start and
+    /// its issue (`Active::unrenewed`, `StartLease::between_renewals`).
+    pub fn start_lease(&self) -> super::super::context_io::StartLease {
+        super::super::context_io::StartLease::between_renewals(
+            self.lease.authority.clone(),
+            self.until,
+            self.renew_at,
+        )
+    }
 }
 pub(in crate::console::native::shared_execution) struct Active {
     pub live: Live,
@@ -408,6 +418,32 @@ impl Active {
         future: impl std::future::Future<Output = Result<T, NativeError>>,
     ) -> Result<T, NativeError> {
         wait(self, cancel, future).await
+    }
+    /// `future` with no renewal beside it: the start of a turn, all its asks,
+    /// and the issue of its call. A renewal moves the lease's epoch, on the
+    /// server and here. The server refuses an ask made under the epoch it
+    /// replaced (`shared_activity_expired_or_changed`), and the store does not
+    /// issue a start answered under it (`LocalAuthority`). Renewed beside the
+    /// start, a message that never ran ended without its turn, or unknown.
+    /// The asks stop before the renewal is due (`Lease::start_lease`), and a
+    /// renewal already due comes first (`renew_if_due`). A stop and the
+    /// lease's end still end `future`, as in `wait`.
+    pub async fn unrenewed<T>(
+        &mut self,
+        cancel: &mut watch::Receiver<bool>,
+        future: impl std::future::Future<Output = Result<T, NativeError>>,
+    ) -> Result<T, NativeError> {
+        unrenewed(self, cancel, future).await
+    }
+    /// Renews the lease now when its renewal is due, before a step that runs
+    /// with no renewal beside it (`unrenewed`), so that the step begins with
+    /// the whole margin a renewal leaves. A renewal that is not decided is
+    /// asked again, as in `wait`, while the lease lasts.
+    pub async fn renew_if_due(
+        &mut self,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<(), NativeError> {
+        renew_if_due(self, cancel).await
     }
 }
 
@@ -578,6 +614,8 @@ mod tests {
         calls: usize,
         fail_once: bool,
         blocked: Option<Arc<tokio::sync::Notify>>,
+        /// The lease's epoch, which each renewal moves, as the server does.
+        epoch: Arc<std::sync::atomic::AtomicU64>,
     }
     impl Driver {
         fn new() -> Self {
@@ -587,6 +625,7 @@ mod tests {
                 calls: 0,
                 fail_once: false,
                 blocked: None,
+                epoch: Arc::default(),
             }
         }
     }
@@ -608,6 +647,7 @@ mod tests {
             }
             self.until = Instant::now() + Duration::from_millis(80);
             self.renew_at = io::renewal_moment(Instant::now(), self.until);
+            self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
     }
@@ -672,6 +712,77 @@ mod tests {
         .unwrap();
         assert!((1..=4).contains(&driver.calls), "renewals={}", driver.calls);
     }
+    /// A driver whose renewal comes due while an ask of the start is in
+    /// flight: the start, as the Claude and Octos drivers run it
+    /// (`Active::unrenewed`). No renewal is made until the ask is answered,
+    /// so the server cannot move the epoch the ask was made under. The
+    /// renewal is held, not lost: the next step renews at once.
+    #[tokio::test]
+    async fn no_renewal_is_made_while_an_ask_of_the_start_is_in_flight() {
+        let mut driver = Driver::new();
+        driver.renew_at = Instant::now() + Duration::from_millis(10);
+        let (_send, mut cancel) = watch::channel(false);
+        let answer = unrenewed(&mut driver, &mut cancel, async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok("answered")
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer, "answered");
+        assert_eq!(driver.calls, 0, "renewed while the ask was in flight");
+        wait(&mut driver, &mut cancel, async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(
+            driver.calls >= 1,
+            "the held renewal is made by the next step"
+        );
+    }
+    /// The start's answer and the issue of its call, past the renewal
+    /// moment: both under the epoch the start was asked under, so the store
+    /// can issue the call (`start_answered` and the attempt's epoch check).
+    /// Renewed beside them, the epoch moved and the issue failed
+    /// (`LocalAuthority`).
+    #[tokio::test]
+    async fn the_call_is_issued_under_the_epoch_of_the_start_s_answer() {
+        let mut driver = Driver::new();
+        driver.renew_at = Instant::now() + Duration::from_millis(10);
+        let epoch = driver.epoch.clone();
+        let read = || epoch.load(std::sync::atomic::Ordering::SeqCst);
+        let (_send, mut cancel) = watch::channel(false);
+        let (asked, answered, issued) = unrenewed(&mut driver, &mut cancel, async {
+            let asked = read();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let answered = read();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            Ok((asked, answered, read()))
+        })
+        .await
+        .unwrap();
+        assert_eq!((asked, answered, issued), (0, 0, 0));
+    }
+    /// The renewal is due before the first ask of the start: it is made
+    /// first, so the start begins with the margin a renewal leaves. One not
+    /// yet due is not made; one that is not decided is asked again.
+    #[tokio::test]
+    async fn a_renewal_due_before_the_start_is_made_first() {
+        let mut driver = Driver::new();
+        let (_send, mut cancel) = watch::channel(false);
+        renew_if_due(&mut driver, &mut cancel).await.unwrap();
+        assert_eq!(driver.calls, 1);
+        assert!(Instant::now() < driver.renew_at, "renewed: no longer due");
+        driver.renew_at = Instant::now() + Duration::from_secs(1);
+        renew_if_due(&mut driver, &mut cancel).await.unwrap();
+        assert_eq!(driver.calls, 1, "not due: not renewed");
+        driver.until = Instant::now() + Duration::from_secs(2);
+        driver.renew_at = Instant::now();
+        driver.fail_once = true;
+        renew_if_due(&mut driver, &mut cancel).await.unwrap();
+        assert_eq!(driver.calls, 3, "asked again after a renewal not decided");
+    }
 }
 impl LeaseDriver for Active {
     fn times(&self) -> (Instant, Instant) {
@@ -729,6 +840,58 @@ async fn wait<T>(
                 "Claude continues reading during transient renewal failure"
             );
             retry_at = Instant::now() + Duration::from_millis(500);
+        }
+    }
+}
+async fn unrenewed<T>(
+    driver: &mut impl LeaseDriver,
+    cancel: &mut watch::Receiver<bool>,
+    future: impl std::future::Future<Output = Result<T, NativeError>>,
+) -> Result<T, NativeError> {
+    if super::super::stop_capture::requested(cancel) {
+        return Err(failure(409, "shared_execution_closed"));
+    }
+    let (until, _) = driver.times();
+    let wall_end_ms = driver.wall_end_ms();
+    tokio::select! {biased;
+        result = future => result,
+        _ = cancel.changed() => Err(failure(409, "shared_execution_closed")),
+        _ = tokio::time::sleep_until(until.into()) => Err(lapsed(wall_end_ms)),
+    }
+}
+async fn renew_if_due(
+    driver: &mut impl LeaseDriver,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<(), NativeError> {
+    loop {
+        if super::super::stop_capture::requested(cancel) {
+            return Err(failure(409, "shared_execution_closed"));
+        }
+        let (until, wake) = driver.times();
+        if Instant::now() < wake {
+            return Ok(());
+        }
+        let wall_end_ms = driver.wall_end_ms();
+        let renewed = tokio::select! {biased;
+            _ = cancel.changed() => return Err(failure(409, "shared_execution_closed")),
+            _ = tokio::time::sleep_until(until.into()) => return Err(lapsed(wall_end_ms)),
+            result = driver.renew() => result,
+        };
+        match renewed {
+            Ok(()) => return Ok(()),
+            Err(error) if driver.transient(&error) => {
+                tracing::info!(
+                    code = %error.code,
+                    said = ?error.said(),
+                    "The renewal before a turn's start got no answer; asking again"
+                );
+                tokio::select! {biased;
+                    _ = cancel.changed() => return Err(failure(409, "shared_execution_closed")),
+                    _ = tokio::time::sleep_until(until.into()) => return Err(lapsed(wall_end_ms)),
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
+            }
+            Err(error) => return Err(error),
         }
     }
 }

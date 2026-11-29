@@ -106,6 +106,58 @@ come to this:
    message ends: the server's other refusals of a start can change from one
    try to the next, or name a start it made.
 
+   In review (Desktop #270): the start of a turn, the request that has the
+   server record that a message's work began, is asked again within its
+   process when it gets no answer. On main it is asked once, and a start
+   without an answer leaves the message unknown, so its sender has to send
+   again a message that never ran. It is asked under the attempt that the
+   store gives out once per message, after it has saved that the start was
+   asked for. When an ask gets no answer, the same attempt asks again, at
+   most three more times and two seconds apart, each time under a fresh
+   proof of the lease in force then, and never once the lease has ended on
+   either clock or 20 seconds after the first ask.
+
+   No driver renews the lease while the start is asked and its call is
+   issued. A renewal moves the lease's epoch, on the server and on this
+   computer, and the start is taken and its call issued under one epoch:
+   the server refuses an ask made under the epoch a renewal replaced
+   (`shared_activity_expired_or_changed`, a decided refusal), and the store
+   does not issue the call for a start answered under it. A renewal beside
+   the start therefore ended a message that never ran without its turn, or
+   left it unknown when the server had recorded the start. The Codex
+   driver renews only between its steps. The Claude and Octos drivers,
+   which renew beside their other steps, hold the renewal across the start
+   and its issue, and make it first when it is already due, so that the
+   start begins with a renewal's margin. While the renewal is held, the
+   start is not asked again past the latest moment of that renewal: twenty
+   seconds before the lease's counted end, or, for a lease too short for
+   that, its renewal moment. Asked to the counted end, a late answer would
+   come with the renewal long due and seconds of the lease left, and a
+   start the server had just recorded would fail if that renewal did not
+   finish in time. So the asks hold the renewal up by one ask at most, as
+   the single ask did: an ask begun just before that moment finishes first,
+   within its 15-second request timeout, as any request under way does.
+
+   The server answers a start it recorded before with `newlyStarted:
+   false`. The daemon takes that answer only after an ask of the same
+   attempt got no answer, issues the call for it once, and saves that it
+   came after such an ask. To a first ask it is a replay, and the message
+   stays unknown. This cannot run a turn twice: only the process that holds
+   the attempt can ask with it, the server takes a start only under that
+   process's activity lease, a restart is a new process that is given no
+   attempt for the same message, and the turn is sent only by the call
+   issued for an answer the store took. It rests on one rule of the
+   server: while the lease is live and an ask is unanswered, nothing moves
+   the work past started. An owner's stop, the sweep of ended leases, a new
+   period and a retired budget each end the activity or fence the work, and
+   the server refuses the next ask for that before it says whether the
+   start is new. Such a refusal ends the run as any refusal does, and does
+   not say that the work never began, so the message stays unknown to this
+   computer. No code here reads a refusal as "not started": that the work
+   never began is the server's own record, which it answers with
+   `shared_work_definitively_not_started`. When the asks run out or the
+   lease ends, the message is unknown, as on main.
+
    In review (Desktop #246): an owned Agent's own steps and the session's
    renewal are read by the same rule. A refusal this computer makes itself
    is decided and says why: an answer with no time, on a computer whose
@@ -613,6 +665,7 @@ point is in the release notes. Pull requests named "in review" are open.
 | 3. Three classes of failure | in review (Desktop #242, #247; an owned Agent's steps and the session's renewal: #246). The server's list of the 503 answers that are decisions is pinned by tests (server #101) |
 | 3. A refused start gives its place back when its message ends | implemented (Desktop #252); for an Agent with an applied budget, implemented (Desktop #256) |
 | 3. No new start in the protocol before the budget for an Agent with an applied budget; a start the server refused for that budget gives its place back at once | implemented (Desktop #259) |
+| 3. The start of a turn without an answer is asked again within its process, at most three more times; `newlyStarted: false` is taken only after an ask of the same attempt got no answer | in review (Desktop #270) |
 | 1. Leases follow the server's lease | Agent execution leases do. A session's end only grows, and an Agent is fenced only when its session is revoked (server #98, #103); each fence is recorded with its reason (server #100). Activity leases follow the window in review (Desktop #243, server #97). What is offered keeps 30 seconds |
 | 4. The wall clock only ends a lease early | holds for a ticket, a start window and every command of a managed Agent, none of which is refused for a clock behind (Desktop #268; for a grant's period start and the coordinator protocol's own checks, Desktop #271); a period's renewal, and a reservation under a pool's renewal, still wait for their period's start on the wall clock. Not yet for the session's proof, whose wall-clock end is in review (Desktop #246). For the activity lease it is in review (Desktop #243 and #251); on main the store still refuses an activity lease that reads longer than allowed by the wall clock, which a slow clock makes of every fresh lease. The Agent execution lease, the authorization of an owned Agent's reply and the session's proof: in review (Desktop #246) |
 | 1. The window is asked for under the header that a server granting more than 30 seconds reads (`x-hagency-authorization-window-v2-ms`), and under the older one | implemented (Desktop #262, server #110); that server grants builds that send only the older header 30 seconds |

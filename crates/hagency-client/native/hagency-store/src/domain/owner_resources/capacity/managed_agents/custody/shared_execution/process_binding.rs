@@ -12,6 +12,16 @@ impl ProcessBinding {
     pub(super) fn is_successor(&self) -> bool {
         !matches!(self, Self::Original(_))
     }
+    /// Whether both bind the same sink, and so the same live process.
+    pub(super) fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Original(a), Self::Original(b)) => Arc::ptr_eq(a, b),
+            (Self::Attempt(a), Self::Attempt(b)) => Arc::ptr_eq(a, b),
+            #[cfg(feature = "shared-budget-execution")]
+            (Self::Budget(a), Self::Budget(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
     pub(super) fn source(&self) -> &hagency_runtime::owned::SharedTextProcessSource {
         match self {
             Self::Original(s) => &s.source,

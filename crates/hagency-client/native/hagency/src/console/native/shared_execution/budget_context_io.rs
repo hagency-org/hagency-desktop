@@ -3,6 +3,7 @@ use super::*;
 use super::context_io::ContextAction;
 use super::budget_work_io::WorkAction;
 use super::context_io::paired;
+use super::context_io::{FreshProof, StartAsk, StartLease, Started, asked};
 /// The exchanges that bring the context of a plaintext work on the budget
 /// routes, asked again as `context_io::context` is. This host's record of the
 /// input is `context_io::prepare`, the same for both.
@@ -54,50 +55,82 @@ pub(super) async fn context(
         b.upload(WorkAction::Context(Box::new(action)).into(), until).await?;
     Ok((mode, context.value))
 }
-pub(super) async fn start(
-    b: &Bound,
+/// `context_io::start` on the budget routes: asked, and asked again within
+/// this process, by the same rule (`context_io::asked`).
+pub(super) async fn start<P, PF>(
+    io: &Io,
+    b: Bound,
     r: &OwnerResourceRegistry,
     attempt: SharedStartAttempt,
     w: &SharedWorkItem,
     input: &SharedPreparedInput,
-    authority: SharedActivityRef,
-    until: Instant,
-) -> Result<SharedCallCustody, NativeError> {
-    if let Some(c) = input.context() {
-        let start: Timed<SharedContextStart> = b
-            .upload(
-                WorkAction::Context(Box::new(ContextAction::Start {
-                    work: w.id.clone(),
-                    input: SharedContextStartInput {
-                        authority,
-                        work_digest: digest(w)?,
-                        context_digest: c.context_digest.clone(),
-                        input_digest: c.input_digest.clone(),
-                    },
-                }))
-                .into(),
-                until,
-            )
-            .await?;
-        r.issue_shared_context_call(attempt, start.value)
-            .await
-            .map_err(store)
-    } else {
-        if !w.encrypted {
-            return Err(failure(409, "native_context_protocol_required"));
-        }
-        let start: Timed<SharedWorkStart> = b
-            .upload(
-                WorkAction::Start(SharedWorkInput {
-                    authority,
-                    work_id: w.id.clone(),
-                    work_digest: digest(w)?,
-                }).into(),
-                until,
-            )
-            .await?;
-        r.issue_shared_call(attempt, start.value)
-            .await
-            .map_err(store)
+    lease: StartLease,
+    fresh: P,
+) -> Result<SharedCallCustody, NativeError>
+where
+    P: Fn() -> PF,
+    PF: std::future::Future<Output = Result<FreshProof, NativeError>>,
+{
+    if input.context().is_none() && !w.encrypted {
+        return Err(failure(409, "native_context_protocol_required"));
     }
+    let work_digest = digest(w)?;
+    let ask = |mut h: StartAsk| {
+        let work_digest = work_digest.clone();
+        async move {
+            // The scope serves this ask only: no local session is held
+            // through the wait before the next one.
+            let Some(b) = h.b.take() else {
+                return (h, Err(invalid()));
+            };
+            let started: Result<Started, NativeError> = async {
+                if let Some(c) = input.context() {
+                    let start: Timed<SharedContextStart> = b
+                        .upload(
+                            WorkAction::Context(Box::new(ContextAction::Start {
+                                work: w.id.clone(),
+                                input: SharedContextStartInput {
+                                    authority: h.lease.authority.clone(),
+                                    work_digest,
+                                    context_digest: c.context_digest.clone(),
+                                    input_digest: c.input_digest.clone(),
+                                },
+                            }))
+                            .into(),
+                            h.lease.until,
+                        )
+                        .await?;
+                    Ok(Started::Context(start.value))
+                } else {
+                    let start: Timed<SharedWorkStart> = b
+                        .upload(
+                            WorkAction::Start(SharedWorkInput {
+                                authority: h.lease.authority.clone(),
+                                work_id: w.id.clone(),
+                                work_digest,
+                            })
+                            .into(),
+                            h.lease.until,
+                        )
+                        .await?;
+                    Ok(Started::Work(start.value))
+                }
+            }
+            .await;
+            drop(b);
+            (h, started)
+        }
+    };
+    asked(
+        io,
+        r,
+        StartAsk {
+            attempt,
+            b: Some(b),
+            lease,
+        },
+        ask,
+        fresh,
+    )
+    .await
 }

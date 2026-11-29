@@ -5,6 +5,7 @@ use super::budget_io::{
     Delivery as SharedRuntimeDelivery, Reply as DeliveryReply, ResultInput as SharedProcessInput,
 };
 use super::io::{AckReply, ActivityReply, TicketReply, WorkReply};
+use super::context_io::StartLease;
 use super::*;
 use crate::console::lifecycle::DrainFailure;
 use hagency_runtime::owned::{ManagedProcessState, OwnedSession, SharedTextActivityControl};
@@ -678,15 +679,28 @@ async fn work_loop(
     let (b, p) = guarded(cancel, a.until, || proof(io, r, sink, a)).await?;
     let attempt = r.begin_shared_input_start(p, work.clone(), call.call_id, input.clone())
         .await.map_err(store)?;
+    // Each ask of the start takes its own proof of the lease. The lease is
+    // renewed only between steps, so the start is not asked again past the
+    // latest moment of its renewal (`StartLease::between_renewals`).
+    let activity: &Activity = a;
     let issued = match guarded(cancel, a.until, || {
         super::budget_context_io::start(
-            &b,
+            io,
+            b,
             r,
             attempt,
             &work,
             &input,
-            a.lease.authority.clone(),
-            a.until,
+            StartLease::between_renewals(a.lease.authority.clone(), a.until, a.renew_at),
+            move || async move {
+                let (b, p) = proof(io, r, sink, activity).await?;
+                let lease = StartLease::between_renewals(
+                    activity.lease.authority.clone(),
+                    activity.until,
+                    activity.renew_at,
+                );
+                Ok::<_, NativeError>((b, p, lease))
+            },
         )
     })
     .await

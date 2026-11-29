@@ -486,33 +486,49 @@ async fn work(
         .claim(&scope, &work.id, &call_id)
         .map_err(|_| invalid())?;
     let queue = matrix.queue.clone();
+    // The start and the issue of its call run with no renewal beside them
+    // (`Active::unrenewed`): a renewal moves the lease's epoch, under which
+    // the server takes the start and the store issues the call. A renewal
+    // that is due comes first.
+    active.renew_if_due(cancel).await?;
     let (b, p, state) = live.proof().await?;
     let start = live.registry
         .begin_shared_input_start(p, work.clone(), call.call_id, input.clone())
         .await.map_err(store)?;
     let issued = match active
-        .wait(cancel, async {
+        .unrenewed(cancel, async {
+            // Each ask again takes a fresh proof of the same lease, and is
+            // not made past the latest moment of its renewal
+            // (`Lease::start_lease`).
+            let live = &live;
+            let fresh = move || async move {
+                let (b, p, state) = live.proof().await?;
+                Ok::<_, NativeError>((b, p, state.start_lease()))
+            };
+            let lease = state.start_lease();
             #[cfg(feature = "shared-budget-execution")]
             if live.authority.is_budget() {
                 return super::budget_context_io::start(
-                    &b,
+                    &live.io,
+                    b,
                     &live.registry,
                     start,
                     &work,
                     &input,
-                    state.lease.authority,
-                    state.until,
+                    lease,
+                    fresh,
                 )
                 .await;
             }
             super::context_io::start(
-                &b,
+                &live.io,
+                b,
                 &live.registry,
                 start,
                 &work,
                 &input,
-                state.lease.authority,
-                state.until,
+                lease,
+                fresh,
             )
             .await
         })

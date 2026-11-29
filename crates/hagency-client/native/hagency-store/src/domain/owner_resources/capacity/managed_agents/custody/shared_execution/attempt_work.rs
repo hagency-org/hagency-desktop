@@ -200,13 +200,10 @@ pub(super) async fn issue(
     let a = attempt.activity;
     let w = attempt.work;
     a.work(&w)?;
-    if !start.newly_started
-        || start.activity_epoch != a.epoch
-        || start.work_digest != canonical::digest(&serde_json::to_value(&w)?)?
-        || canonical::digest(&serde_json::to_value(&start.work)?)? != start.work_digest
-    {
+    if !work::start_answered(&start, a.epoch, &w, attempt.unanswered)? {
         return Err(Error::OutcomeUnknown);
     }
+    let saved = work::confirmed(&start, attempt.unanswered)?;
     if !Arc::ptr_eq(&registry.0, a.sink.registry()) {
         return Err(Error::LocalAuthority);
     }
@@ -232,7 +229,7 @@ pub(super) async fn issue(
             if h.state != "prepared" || h.prepare_revision != attempt.call.prepare_revision {
                 return Err(Error::OutcomeUnknown);
             }
-            work::event(&tx, &w, "start_confirmed", serde_json::to_value(&start)?)?;
+            work::event(&tx, &w, "start_confirmed", saved)?;
             let rev = revision(&tx)?;
             tx.execute(
                 "UPDATE owner_managed_calls SET state='issued' WHERE id=?1 AND state='prepared'",
