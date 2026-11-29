@@ -239,13 +239,13 @@ come to this:
    change. The log says whether the answer had the date (`dated`); after
    one without it, the next renewal asks for the default window, as after
    any undated answer. A sign-in on the owner's Matrix token, its restore,
-   and a sign-in in the console name it the same way (#NNN); before, they
+   and a sign-in in the console name it the same way (#284); before, they
    read it as `authorization_time_window_unavailable`, or the restore as
    `native_resume_unavailable`. The daemon asks such a sign-in again, as
    one that got no answer, and the saved credential is kept.
 
    An answer that came across a sleep of this computer is no answer
-   (#NNN). The monotonic clock that counts a request stands still while
+   (#284). The monotonic clock that counts a request stands still while
    the computer sleeps, so a proof the server gave before the sleep reads
    as over after it, by the server's date as well, and was decided as a
    clock ahead: the session paused for 30 seconds, and each run ended as
@@ -338,7 +338,7 @@ come to this:
    the next dated answer asks for the longer window again. A session's first
    renewal asks for the longer window only when the answers that made it, a
    sign-in's grant and identity, carried the date; a restored session, made by
-   no answer, asks for 30 seconds first (#NNN). Before, every session started
+   no answer, asks for 30 seconds first (#284). Before, every session started
    as if its answers had been dated, so behind such a proxy its first renewal
    asked for the longer window (Known bounds). A sign-in asks for no longer
    window, and its server gives the default one, but without the date a
@@ -677,7 +677,7 @@ decided.
   end this renewal states, when that lies before its own end: always when
   the stated end has not moved on since that read, and otherwise when it lies
   more than 2 seconds before, which round trips and the second a date
-  rounds away do not explain (Desktop #279, #NNN). A read that places the end
+  rounds away do not explain (Desktop #279, #284). A read that places the end
   more than 2 seconds earlier than that one does is not read against: after
   an answer that lost its date while the server granted the longer window,
   the renewals after it are read against the dated read before it, and keep
@@ -693,7 +693,7 @@ decided.
   once, at the first renewal after that expiry came within the window. A
   sleep of this computer between two reads, seen as the wall clock running
   on by more than 2 seconds beyond the monotonic clock, leaves the earlier
-  read nothing to say of the later one (#NNN): the server's clock ran on
+  read nothing to say of the later one (#284): the server's clock ran on
   while the monotonic clock stood still. A session on this computer's own
   token is held to that token's expiry as well, counted from its answer. So
   each proof after the first one of a process, or after a sleep, ends here no
@@ -881,7 +881,7 @@ point is in the release notes. Pull requests named "in review" are open.
 | 6. The notice says why a message held by the allowance is not offered after its end (`allowance_spent`), reads why a message is not offered before the end of a block on usage, and offers what the newest read offers; a message its timeline has not loaded says to scroll to it; a press has one 30-second deadline | implemented (Desktop #267); `allowance_spent` needs a server whose status sends it (server #119) |
 | 6. One click per Agent: a new message names the Agents it was sent to, and its first message stays offered for the others; nothing is offered before the room list's first sync since the app started; the notice's lines, hint and button come from the newest read that lists its message; a line for an Agent that will never take messages in the room again (`agent_retired`) and one for an allowance without periods (`allowance_spent_no_period`) | implemented (Desktop #273); the two lines need a server whose status sends those values (server #120) |
 | 3, 4. A session's proof renewed without the server's date is held to 30 seconds from its request, and renewals ask for 30 seconds under both headers until a dated answer comes; a clock ahead of the server's by the whole window is decided and named (`execution_clock_ahead`) at every step that needs the session's proof | implemented (Desktop #246) |
-| 3, 4. A session asks for the longer window first only when the answers that made it carried the date; a renewal without the date is held to where the read that places the session's end the latest places it, so a longer end the server kept leaves no time without a proof; an answer that came across a sleep is asked again, not decided as a clock ahead; a sign-in and a restore name a clock ahead (`execution_clock_ahead`) | in review (Desktop #NNN) |
+| 3, 4. A session asks for the longer window first only when the answers that made it carried the date; a renewal without the date is held to where the read that places the session's end the latest places it, so a longer end the server kept leaves no time without a proof; an answer that came across a sleep is asked again, not decided as a clock ahead; a sign-in and a restore name a clock ahead (`execution_clock_ahead`) | in review (Desktop #284) |
 | 3. An owned Agent's turn start is asked again with the same execution id while an ask decides nothing, and an answer that it is not new is taken only after an ask of the same process got no answer | implemented (Desktop #246) |
 | 3, 4. A sign-in reads a proof without the date as a renewal does; an execution lease or a reply's authorization without the date is held to the session's proof, and a lease to what was asked, so no lease is refused for a clock behind; a renewal refused for a reason of the request ends the session once the proof in hand has ended; a run whose lease the wall clock ended early is named (`execution_lease_elapsed`) | implemented (Desktop #246) |
 | 3, 4. Without the server's date: a reply's authorization is held to 30 seconds from its request and to the session's proof, and nothing is refused for a clock behind (`execution_clock_behind` is made no more); every proof of the session is held to 30 seconds from its request, and one whose stated end moved on by less than the time since the proof before it is held to that proof; a clock ahead is named (`execution_clock_ahead`) from an answer that says it was not stored, with the same pause | in review (Desktop #279) |
