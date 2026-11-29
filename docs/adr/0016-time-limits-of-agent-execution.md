@@ -507,14 +507,35 @@ For the room:
    would be if the message were for that Agent (`ifMentioned`: its state,
    reason, end and why it is not offered), the offer it would make then
    (`canSendAgainIfMentioned`), and how to tell (`addressing`). The Desktop
-   tells from the message as its timeline decrypted it. For `"mention"`, the
-   message is for the Agent when its `m.mentions` names the Agent. For
+   tells from the message as its timeline decrypted it, by the rule by
+   which the Agent's computer takes a message: one function of the
+   `hagency` library (`encrypted_requests`), which both call. Only a
+   request can be for an Agent: a text message (`m.text`; not an image or
+   a file, also with a caption, nor a notice or an emote), not an edit,
+   whose body is not blank and is at most 64 KiB, and whose sender Megolm
+   authenticates from a device linked to that sender. A device its owner
+   has not cross-signed is linked; an unknown device, a key from an
+   insecure source, a mismatched sender and a verification violation are
+   not. Each device judges the sender's device by what it knows itself,
+   and after an edit the Desktop's timeline holds the edit's device, of the
+   same sender. Where the two judge differently, the row reads as the
+   Desktop judges until the Agent's computer reads the message; a message
+   the computer does not take is then no longer listed. For `"mention"`, a
+   request is for the Agent when its `m.mentions` names the Agent. For
    `"mention_or_direct"`, which the server writes when the sender manages
    the Agent in its pool's room, it is for the Agent also when the room's
    joined and invited members are only the sender, who has joined, the Agent
    and the Hagency service of the Agent's server (`_hagency_service`): the
    rule by which the Agent's computer takes such a message without a
-   mention. The members are read only for a room of at most three, and read
+   mention. These are the members now, not those when the message was
+   written, as the Agent's computer reads them too: the server answers it
+   from the room's current members. The cost is that a member's departure
+   can make a message one for the Agent. The manager writes "Bob, lunch?"
+   in a room with Bob and the Agent while the Agent's computer is away, and
+   Bob leaves. If the computer reads the message after that, within its 24
+   hours, the Agent takes it; if its 24 hours ended first, it is described
+   and offered as a message for the Agent, and runs if the manager sends it
+   again. The members are read only for a room of at most three, and read
    again after 30 seconds. A message for the Agent is described and offered
    as that row is, on the card and on the notice alike. For another Agent,
    and while the timeline has not loaded or decrypted the message, nothing
@@ -551,10 +572,12 @@ never started, and a message waiting when its Agent's executor ledger is
 replaced ends at once; their sender can send the message again too. Work that
 a process accepted and never begins, as one that waits for a room key that
 never arrives, holds its message, and the Agent's later messages, for that
-message's 24 hours at most: since server #120 the first work poll after them
-gives the work up, and the message reads as expired (`event_expired`), which
-its sender can send again. "Send again" is what the sender has until it is
-decided.
+message's 24 hours at most: the first step of its process after them gives
+the work up, a work poll since server #120, and since server #121 also
+either start route (the plain one and the one with context) and the renewal
+of the process's activity lease. The message then reads as expired
+(`event_expired`), which its sender can send again. "Send again" is what
+the sender has until it is decided.
 
 ## Known bounds
 
@@ -581,8 +604,11 @@ decided.
   read has a scope, the room or one of its threads, and lists the 16
   newest messages its reader is shown there, each with a row for every one
   of its Agents: the reader's own messages and every message to an Agent
-  whose computer is the reader's. In an encrypted room, such messages that
-  wait for an outdated or absent daemon to read them count too. The cut
+  whose computer is the reader's. In an encrypted room, the messages whose
+  addressing the server does not know (`addressing_unknown`) count too,
+  also those for no Agent, which the Desktop does not show, and, for the 7
+  days the server keeps their record, those whose 24 hours ended before a
+  computer read them. The cut
   falls between messages, so a message is never listed, nor offered, for
   only some of its Agents. A message that ended without a turn is no
   longer offered by a read of its scope once 16 newer messages stand above
@@ -590,6 +616,8 @@ decided.
   does not list a message says nothing of it, so an offer that a read of
   another scope made (a thread's read lists the message its thread starts
   from) stays until a read lists the message again.
+  <!-- TODO: the server's cap on the rows whose addressing it does not know
+  is changing; state the final rule here. -->
 - What a device knows of messages sent again is kept for 1024 entries,
   one for each message and Agent it was sent again to. Past that, the
   oldest entries of rooms of which no timeline is read on the device are
