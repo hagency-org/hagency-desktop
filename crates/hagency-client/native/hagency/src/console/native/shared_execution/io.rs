@@ -811,7 +811,9 @@ pub(super) const START_ASKED_AGAIN: u32 = 3;
 /// `again_by` of the lease the ask was under and within
 /// `RUNNING_CHECK_SETTLE` of the first ask. `again_by` is the latest moment
 /// of the lease's renewal, which no driver makes while the start is asked
-/// (`renewal_due_by`, `context_io::StartLease`). `again` takes the
+/// (`renewal_due_by`, `context_io::StartLease`); a renewal that falls due
+/// within the asks is made before them (`start_renewal_moment`). The
+/// line that ends the asks says which of these ended them. `again` takes the
 /// proof for it, which reads the lease on the wall clock first, and is told
 /// whether the ask before was sent and got no answer (`Said::NoAnswer`):
 /// only then may the server's record of the start be that ask's.
@@ -854,10 +856,28 @@ where
             Ok(answer) => return Ok((back, answer)),
             Err(error) => error,
         };
-        if !transient(&error)
-            || asked_again == START_ASKED_AGAIN
-            || Instant::now() + RETRY_GAP >= again_by(&back).min(settle)
-        {
+        if !transient(&error) {
+            return Err(error);
+        }
+        let renewal = again_by(&back);
+        if asked_again == START_ASKED_AGAIN || Instant::now() + RETRY_GAP >= renewal.min(settle) {
+            // What ended the asks of a start that got no answer: their number,
+            // the renewal of the lease (`again_by`), or their time.
+            let stopped_by = if asked_again == START_ASKED_AGAIN {
+                "asks"
+            } else if renewal < settle {
+                "renewal"
+            } else {
+                "time"
+            };
+            tracing::warn!(
+                code = %error.code,
+                said = ?error.said(),
+                asked_again,
+                stopped_by,
+                renewal_in_ms = renewal.saturating_duration_since(Instant::now()).as_millis() as u64,
+                "The start of a pooled turn got no answer and is not asked again"
+            );
             return Err(error);
         }
         asked_again += 1;
@@ -1264,6 +1284,27 @@ pub(super) fn renewal_due_by(renew_at: Instant, until: Instant) -> Instant {
     until
         .checked_sub(RENEWAL_LEAD)
         .map_or(renew_at, |latest| latest.max(renew_at))
+}
+/// The time the asks of a start take when each comes back at once without
+/// an answer: the first ask and `START_ASKED_AGAIN` more, `RETRY_GAP` apart,
+/// and one gap more for the asks themselves. Eight seconds.
+pub(super) const START_ASKS: Duration = RETRY_GAP.saturating_mul(START_ASKED_AGAIN + 1);
+/// When the start of a turn renews its lease before its first ask: at the
+/// lease's renewal moment `renew_at`, or earlier, once the latest moment of
+/// that renewal (`renewal_due_by`), where the start's asks stop, is less
+/// than `START_ASKS` away. Under a lease of thirty seconds or less the two
+/// moments are one, ten seconds or less after the grant, and a start begun
+/// a second before it was asked once. After the renewal its asks have what
+/// the new lease leaves before its own renewal: under a thirty-second lease
+/// ten seconds, less the renewal's round trip, which fits four asks that
+/// come back at once, but not a second ask after a first that waits out its
+/// fifteen seconds. Under a longer lease the renewal moment comes first,
+/// and the asks have their whole time.
+pub(super) fn start_renewal_moment(renew_at: Instant, until: Instant) -> Instant {
+    let due_by = renewal_due_by(renew_at, until);
+    due_by
+        .checked_sub(START_ASKS)
+        .map_or(renew_at, |early| early.min(renew_at))
 }
 /// The local end of an activity lease: what the server issued, counted from
 /// the moment the request for it was sent, and never past the end of the
@@ -1960,6 +2001,59 @@ mod settle_tests {
         assert_eq!(error.status, 409);
         assert_eq!(error.said(), crate::console::native::Said::Decided);
         assert_eq!(*asks.under.lock().unwrap(), [0, 1]);
+    }
+
+    /// When the start of a turn renews its lease first, by the lease's
+    /// length: eight seconds (`START_ASKS`) before the latest moment of its
+    /// renewal, where the asks stop, or at the renewal moment when that comes
+    /// first. Before, only at the renewal moment: under a thirty-second
+    /// lease that is where the asks stop, so a start begun a second before
+    /// it was asked once.
+    #[test]
+    fn a_start_renews_its_lease_first_once_the_renewal_falls_due_within_its_asks() {
+        assert_eq!(START_ASKS, Duration::from_secs(8));
+        let granted = Instant::now() + Duration::from_secs(60);
+        let moment = |length: u64| {
+            let until = granted + Duration::from_secs(length);
+            start_renewal_moment(renewal_moment(granted, until), until)
+        };
+        assert_eq!(moment(30), granted + Duration::from_secs(2));
+        assert_eq!(moment(40), granted + Duration::from_secs(10));
+        assert_eq!(moment(120), granted + Duration::from_secs(10));
+        assert_eq!(moment(16), granted);
+        assert_eq!(moment(25), granted - Duration::from_secs(3));
+    }
+
+    /// The renewal of a thirty-second lease falls due a second after the
+    /// start of a turn begins. Asked under that lease, the start was asked
+    /// once, and a lost answer left its message unknown. The lease is renewed
+    /// first, and under the lease that renewal grants the start is asked four
+    /// times, two seconds apart, before the next renewal is due. Real time:
+    /// the bound reads the clock the drivers read.
+    #[tokio::test]
+    async fn a_start_whose_renewal_falls_due_within_its_asks_is_asked_four_times_once_renewed() {
+        let granted = Instant::now() - Duration::from_secs(9);
+        let until = granted + Duration::from_secs(30);
+        let renew_at = renewal_moment(granted, until);
+        assert!(
+            Instant::now() >= start_renewal_moment(renew_at, until),
+            "renewed before the start"
+        );
+        let renewed = Instant::now();
+        let until = renewed + Duration::from_secs(30);
+        let again_by = renewal_due_by(renewal_moment(renewed, until), until);
+        let asks = Asks::default();
+        let error = asked_start(&asks, again_by, (0..10).map(|_| lost()).collect(), |_| {
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "management_outcome_unknown");
+        assert_eq!(*asks.under.lock().unwrap(), [0, 1, 2, 3]);
+        assert!(
+            Instant::now() < again_by,
+            "the asking ended before the renewal is due"
+        );
     }
 
     #[tokio::test(start_paused = true)]
