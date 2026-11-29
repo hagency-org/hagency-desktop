@@ -354,6 +354,7 @@ def main():
         ("owner-daemon-handoff", "hagency::backend::retirement_tests"),
         ("owner-renewal-warnings", "renewal_warning_tests"),
         ("article-editor", "article_app::"),
+        ("pool-phone-gate", "a_phone_refuses_making_offering_and_publishing_a_pool"),
     ]:
         run(name, ["cargo", "test", "--locked", "--lib", "--features", "onboarding-test-support", pattern], rust_tests=True)
     run("native-share-bridge", ["cargo", "test", "--locked", "-p", "robius-share", "--lib"], rust_tests=True)
