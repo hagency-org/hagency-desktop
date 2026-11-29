@@ -81,9 +81,9 @@ pub(crate) fn octos_review_text(language: crate::i18n::Language) -> &'static str
 }
 pub(crate) fn octos_limit_text(language: crate::i18n::Language) -> &'static str {
     if language == crate::i18n::Language::Chinese {
-        "每个 Octos 配置有独立的每月 token 上限；该上限由你设置，并非服务商余额。登记不会发布额度或启动 Agent。"
+        "每个 Octos 配置有独立的每月 token 上限；该上限由你设置，并非服务商余额。资源池绑定这台电脑和你的账号。登记不会发布额度或启动 Agent。"
     } else {
-        "Each Octos profile has its own monthly token limit, set by you rather than read from a provider balance. Enrollment does not publish capacity or start an agent."
+        "Each Octos profile has its own monthly token limit, set by you rather than read from a provider balance. A pool is bound to this computer and your account. Enrollment does not publish capacity or start an agent."
     }
 }
 /// What the review says it will do for a Claude Code resource. The Codex
