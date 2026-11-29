@@ -4,17 +4,19 @@
 //! record as a row whose addressing it does not know (`state:
 //! "addressing_unknown"`), with the row it would be if the message were for
 //! the Agent (`ifMentioned`) and its offer then (`canSendAgainIfMentioned`).
-//! This client holds the message decrypted, and decides: for the Agent, the
+//! This client holds the message decrypted, and decides by the rule of the
+//! Agent's computer (`hagency::encrypted_requests`): for the Agent, the
 //! row is that one; for another, or a message this client has not read,
 //! nothing is said of that Agent and nothing is offered. The notice at the
 //! end of the timeline and the card on the message both read rows through
 //! `shown`.
 
 use makepad_widgets::Cx;
-use matrix_sdk::ruma::{OwnedUserId, UserId};
+use matrix_sdk::deserialized_responses::EncryptionInfo;
+use matrix_sdk::ruma::{events::AnySyncTimelineEvent, serde::Raw, OwnedUserId, UserId};
 use matrix_sdk_ui::timeline::EventTimelineItem;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,7 +29,7 @@ pub const ADDRESSING_UNKNOWN: &str = "addressing_unknown";
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub sender: OwnedUserId,
-    pub mentions: Vec<OwnedUserId>,
+    pub mentions: BTreeSet<String>,
 }
 
 /// The joined and invited members of a room that has no more than three.
@@ -41,7 +43,8 @@ pub struct Members {
 /// addressing the server does not know stands for the row it would be if the
 /// message were for its Agent (`ifMentioned`: its state, reason, end and why
 /// it is not offered), offered as `canSendAgainIfMentioned` says, when the
-/// message is for the Agent:
+/// message is for the Agent, by the rule of the Agent's computer
+/// (`hagency::encrypted_requests::is_for`):
 /// - `addressing: "mention"`: the message mentions the Agent;
 /// - `addressing: "mention_or_direct"` (the sender manages the Agent in its
 ///   pool's room): it mentions the Agent, or the room is a conversation of
@@ -60,12 +63,14 @@ pub fn addressed(rows: &[&Value], message: Option<&Message>, members: impl Fn() 
         }
         let message = message?;
         let agent = crate::hagency::resend_offers::row_agent(row).and_then(|id| <&UserId>::try_from(id).ok())?;
-        let mentioned = message.mentions.iter().any(|user| user == agent);
-        let for_agent = match row["addressing"].as_str()? {
-            "mention" => mentioned,
-            "mention_or_direct" => mentioned || members().is_some_and(|members| direct(&members, &message.sender, agent)),
-            _ => false,
+        let may_be_direct = match row["addressing"].as_str()? {
+            "mention" => false,
+            "mention_or_direct" => true,
+            _ => return None,
         };
+        let for_agent = ::hagency::encrypted_requests::is_for(&message.mentions, agent.as_str(), || {
+            may_be_direct && members().is_some_and(|members| direct(&members, &message.sender, agent))
+        });
         if for_agent { as_addressed(row) } else { None }
     }).collect()
 }
@@ -102,31 +107,24 @@ pub fn direct(members: &Members, sender: &UserId, agent: &UserId) -> bool {
         })
 }
 
-/// What a timeline of this client reads of `event`: a message decrypted (or
-/// sent in the clear) and back from the server. None for any other item: not
-/// decrypted, not a message, removed, or not yet sent.
+/// What a timeline of this client reads of `event`: a request to an Agent,
+/// back from the server and decrypted. None for any other item: not
+/// decrypted, sent in the clear (the server reads those itself), removed,
+/// not yet sent, or no request.
 pub fn read(event: &EventTimelineItem) -> Option<Message> {
-    event.content().as_message()?;
-    Some(Message { sender: event.sender().to_owned(), mentions: mentions_in(event.original_json()?)? })
+    read_parts(event.original_json()?, event.encryption_info(), event.sender())
 }
 
-/// The users that an event's `m.mentions.user_ids` names; none when it has
-/// no `m.mentions`. None when its content cannot be read.
-fn mentions_in(json: &matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncTimelineEvent>) -> Option<Vec<OwnedUserId>> {
-    #[derive(serde::Deserialize)]
-    struct Content {
-        #[serde(rename = "m.mentions", default)]
-        mentions: Mentioned,
-    }
-    #[derive(serde::Deserialize, Default)]
-    struct Mentioned {
-        #[serde(default)]
-        user_ids: Vec<Value>,
-    }
-    let content = json.get_field::<Content>("content").ok().flatten()?;
-    Some(content.mentions.user_ids.iter()
-        .filter_map(|id| id.as_str().and_then(|id| OwnedUserId::try_from(id).ok()))
-        .collect())
+/// What a timeline reads of a message from what its item holds: the event
+/// as it was sent and decrypted, how it was decrypted (None: it was not),
+/// and its sender. It is a request by the rule of the Agent's computer
+/// (`hagency::encrypted_requests::request`): text, not an edit, a body that
+/// is not blank and is at most 64 KiB, from a device linked to its sender.
+/// After an edit, the item holds the edit's decryption (the SDK's timeline
+/// keeps the newest), so the device is the edit's, of the same sender.
+fn read_parts(event: &Raw<AnySyncTimelineEvent>, info: Option<&EncryptionInfo>, sender: &UserId) -> Option<Message> {
+    let request = ::hagency::encrypted_requests::request(event, info, sender.as_str())?;
+    Some(Message { sender: sender.to_owned(), mentions: request.mentions })
 }
 
 /// How long what this client read of a room's members is used before it is
@@ -286,7 +284,7 @@ pub(crate) fn test_read(room: &str, event: &str, sender: &str, mentions: &[&str]
     let timeline = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let message = Message {
         sender: OwnedUserId::try_from(sender).unwrap(),
-        mentions: mentions.iter().map(|user| OwnedUserId::try_from(*user).unwrap()).collect(),
+        mentions: mentions.iter().map(|user| (*user).to_owned()).collect(),
     };
     note(timeline, room, [(event.to_owned(), Some(message))], false);
 }
@@ -358,7 +356,7 @@ mod tests {
     fn sent_by(sender: &str, mentions: &[&str]) -> Message {
         Message {
             sender: OwnedUserId::try_from(sender).unwrap(),
-            mentions: mentions.iter().map(|user| OwnedUserId::try_from(*user).unwrap()).collect(),
+            mentions: mentions.iter().map(|user| (*user).to_owned()).collect(),
         }
     }
 
@@ -473,22 +471,63 @@ mod tests {
         assert!(addressed(&[&mention_only], Some(&from_manager), unread).is_empty());
     }
 
-    #[test]
-    fn a_message_is_read_from_the_mentions_of_its_event_as_it_was_sent() {
-        use matrix_sdk::ruma::{events::AnySyncTimelineEvent, serde::Raw};
-        let event = |content: Value| -> Raw<AnySyncTimelineEvent> {
-            Raw::from_json_string(json!({"type":"m.room.message","event_id":"$e","sender":"@alice:x",
-                "origin_server_ts":1,"content":content}).to_string()).unwrap()
-        };
-        let ids = |users: &[&str]| users.iter().map(|user| OwnedUserId::try_from(*user).unwrap()).collect::<Vec<_>>();
-        assert_eq!(mentions_in(&event(json!({"msgtype":"m.text","body":"@x hi","m.mentions":{"user_ids":["@x:x","@y:x"]}}))), Some(ids(&["@x:x", "@y:x"])));
-        // No mentions: none, also for a body that names the Agent.
-        assert_eq!(mentions_in(&event(json!({"msgtype":"m.text","body":"@x:x hi"}))), Some(ids(&[])));
-        assert_eq!(mentions_in(&event(json!({"msgtype":"m.text","body":"hi","m.mentions":{}}))), Some(ids(&[])));
-        // What is not a Matrix ID is not a mention.
-        assert_eq!(mentions_in(&event(json!({"msgtype":"m.text","body":"hi","m.mentions":{"user_ids":["@x:x","x",7]}}))), Some(ids(&["@x:x"])));
-        // Mentions that cannot be read are not read as none.
-        assert_eq!(mentions_in(&event(json!({"msgtype":"m.text","body":"hi","m.mentions":"@x:x"}))), None);
+    /// What a timeline reads of `event`. A timeline item holds what
+    /// `TimelineEvent::raw` and `TimelineEventKind::encryption_info` give, as
+    /// its `original_json` and `encryption_info`; an item cannot be made
+    /// outside the SDK, so this reads those.
+    fn read_as_a_timeline(event: matrix_sdk::deserialized_responses::DecryptedRoomEvent) -> Option<Message> {
+        // The item's sender is the event's, as its envelope names it.
+        let sender: OwnedUserId = event.event.get_field("sender").unwrap().unwrap();
+        let event = matrix_sdk::deserialized_responses::TimelineEvent::from_decrypted(event, None);
+        read_parts(event.raw(), event.kind.encryption_info().map(|info| &**info), &sender)
+    }
+
+    #[tokio::test]
+    async fn a_message_is_for_an_agent_here_exactly_when_the_agents_computer_takes_it() {
+        use ::hagency::encrypted_requests::{decrypted_request, test_support::{decrypted, READER, SENDER}, MAX_BODY_BYTES};
+        use matrix_sdk::deserialized_responses::{DeviceLinkProblem, VerificationLevel, VerificationState};
+        let text = |body: &str, mentions: &[&str]| json!({"msgtype":"m.text","body":body,"m.mentions":{"user_ids":mentions}});
+        let cases = [
+            ("text that mentions the Agent", text("@agent summarise this", &[READER]), true),
+            ("text that mentions nobody", text("Bob, lunch?", &[]), true),
+            ("an image with a caption", json!({"msgtype":"m.image","body":"@agent what is this?",
+                "url":"mxc://example.test/image","m.mentions":{"user_ids":[READER]}}), false),
+            ("a notice", json!({"msgtype":"m.notice","body":"@agent build finished","m.mentions":{"user_ids":[READER]}}), false),
+            ("a body over 64 KiB", text(&"a".repeat(MAX_BODY_BYTES + 1), &[READER]), false),
+            ("an edit", json!({"msgtype":"m.text","body":"* @agent summarise this","m.mentions":{"user_ids":[READER]},
+                "m.new_content":{"msgtype":"m.text","body":"@agent summarise this","m.mentions":{"user_ids":[READER]}},
+                "m.relates_to":{"rel_type":"m.replace","event_id":"$original"}}), false),
+        ];
+        let events = decrypted(&cases.iter().map(|(_, content, _)| content.clone()).collect::<Vec<_>>()).await;
+        // Each message as its sender's device sent it, from a device that
+        // its owner has not cross-signed, and as if it came from a device of
+        // each other kind.
+        let devices = [
+            (None, true),
+            (Some(VerificationLevel::UnverifiedIdentity), true),
+            (Some(VerificationLevel::None(DeviceLinkProblem::MissingDevice)), false),
+            (Some(VerificationLevel::None(DeviceLinkProblem::InsecureSource)), false),
+            (Some(VerificationLevel::MismatchedSender), false),
+            (Some(VerificationLevel::VerificationViolation), false),
+        ];
+        for ((case, _, request), mut event) in cases.iter().zip(events) {
+            for (device, linked) in &devices {
+                if let Some(level) = device {
+                    std::sync::Arc::make_mut(&mut event.encryption_info).verification_state = VerificationState::Unverified(level.clone());
+                } else {
+                    assert_eq!(event.encryption_info.verification_state, VerificationState::Unverified(VerificationLevel::UnsignedDevice));
+                }
+                let taken = decrypted_request(&event, SENDER);
+                assert_eq!(taken.is_some(), *request && *linked, "{case}, {device:?}");
+                let read = read_as_a_timeline(event.clone());
+                assert_eq!(read.as_ref().map(|message| &message.mentions), taken.as_ref().map(|request| &request.mentions), "{case}, {device:?}");
+                assert!(read.is_none_or(|message| message.sender.as_str() == SENDER), "{case}");
+            }
+        }
+        // A message for the Agent here is one for it there.
+        let for_agent = read_as_a_timeline(decrypted(&[text("@agent summarise this", &[READER])]).await.remove(0)).unwrap();
+        let row = server_rows::of(server_rows::parsed(ENDED), "!room:example.org", "$ev", Some(READER));
+        assert_eq!(addressed(&[&row], Some(&for_agent), unread).len(), 1);
     }
 
     #[test]
