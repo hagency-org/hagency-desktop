@@ -140,13 +140,12 @@ const UNAVAILABLE_BY:&str="{agent} did not process this message and is not avail
 const ALLOWANCE_SPENT:&str="This message was not processed. Its Agent's allowance is used up; it can be sent again once the allowance period turns or a budget is applied.";
 const ALLOWANCE_SPENT_BY:&str="{agent} did not process this message and its allowance is used up. It can be sent again once the allowance period turns or a budget is applied.";
 /// The same, for an Agent whose allowance has no periods, which only a
-/// budget applied to it lifts (`allowance_spent_without_periods`; the name
-/// the server is to give it).
-const ALLOWANCE_SPENT_WITHOUT_PERIODS:&str="This message was not processed. Its Agent's allowance is used up; it can be sent again once a budget is applied to the Agent.";
-const ALLOWANCE_SPENT_WITHOUT_PERIODS_BY:&str="{agent} did not process this message and its allowance is used up. It can be sent again once a budget is applied to {agent}.";
+/// budget applied to it lifts (`allowance_spent_no_period`).
+const ALLOWANCE_SPENT_NO_PERIOD:&str="This message was not processed. Its Agent's allowance is used up; it can be sent again once a budget is applied to the Agent.";
+const ALLOWANCE_SPENT_NO_PERIOD_BY:&str="{agent} did not process this message and its allowance is used up. It can be sent again once a budget is applied to {agent}.";
 /// The same, for an Agent that will never take a new message in this room
-/// again (`agent_retired`; the name the server is to give it): a copy could
-/// never be offered, and a new message is the way on.
+/// again (`agent_retired`): a copy could never be offered, and a new message
+/// is the way on.
 const RETIRED:&str="This message was not processed. Its Agent can no longer take messages here; write a new message if you still need it.";
 const RETIRED_BY:&str="{agent} did not process this message and can no longer take messages here. Write a new message if you still need it.";
 /// The line that names its Agent in its sentence, for a text that does.
@@ -156,7 +155,7 @@ fn named(text:&str)->Option<&'static str> {
         STOPPED=>Some(STOPPED_BY),
         UNAVAILABLE=>Some(UNAVAILABLE_BY),
         ALLOWANCE_SPENT=>Some(ALLOWANCE_SPENT_BY),
-        ALLOWANCE_SPENT_WITHOUT_PERIODS=>Some(ALLOWANCE_SPENT_WITHOUT_PERIODS_BY),
+        ALLOWANCE_SPENT_NO_PERIOD=>Some(ALLOWANCE_SPENT_NO_PERIOD_BY),
         RETIRED=>Some(RETIRED_BY),
         _=>None,
     }
@@ -243,16 +242,16 @@ fn row_notice(row:&Value,stopped:&impl Fn(&str)->bool)->Option<&'static str> {
         });
     }
     // Ended without a turn and not offered to its sender: the server says
-    // why there is no "Send again". It says so only when a copy sent now
-    // could run but for its Agent, or would wait for the same allowance. An
-    // Agent it does not name, and a server that does not say, keep the lines
-    // below.
+    // why there is no "Send again". It says so only when no Agent a copy is
+    // sent to could run it, when a copy sent now would wait for the same
+    // allowance, or when it could run but for its Agent. An Agent it does
+    // not name, and a server that does not say, keep the lines below.
     match row["notOfferedBecause"].as_str() {
         Some("agent_stopped")=>return Some(STOPPED),
         Some("agent_unavailable")=>return Some(UNAVAILABLE),
         Some("agent_retired")=>return Some(RETIRED),
         Some("allowance_spent")=>return Some(ALLOWANCE_SPENT),
-        Some("allowance_spent_without_periods")=>return Some(ALLOWANCE_SPENT_WITHOUT_PERIODS),
+        Some("allowance_spent_no_period")=>return Some(ALLOWANCE_SPENT_NO_PERIOD),
         _=>{},
     }
     // A block on usage: nothing settles the Agent's uncounted usage within its
@@ -1316,7 +1315,7 @@ mod tests {
         assert_eq!(line(not_offered("expired",None,None)).shown(),"@a:x did not process this message. It will not retry automatically.");
         assert_eq!(line(not_offered("paused",Some("paused_at_receipt"),None)).text,"Agent is paused.");
         // An Agent whose allowance has no periods: only a budget lifts it.
-        let for_good=not_offered("expired",Some("event_expired"),Some("allowance_spent_without_periods"));
+        let for_good=not_offered("expired",Some("event_expired"),Some("allowance_spent_no_period"));
         assert_eq!(line(for_good.clone()).shown(),"@a:x did not process this message and its allowance is used up. It can be sent again once a budget is applied to @a:x.");
         assert_eq!(line(unnamed(for_good.clone())).shown(),"This message was not processed. Its Agent's allowance is used up; it can be sent again once a budget is applied to the Agent.");
         assert!(offered(for_good).is_none());
@@ -1338,7 +1337,7 @@ mod tests {
         assert_eq!(line(usage).text,STOPPED);
         // Every text has its translation.
         for text in [STOPPED,STOPPED_BY,UNAVAILABLE,UNAVAILABLE_BY,ALLOWANCE_SPENT,ALLOWANCE_SPENT_BY,
-            ALLOWANCE_SPENT_WITHOUT_PERIODS,ALLOWANCE_SPENT_WITHOUT_PERIODS_BY,RETIRED,RETIRED_BY] {
+            ALLOWANCE_SPENT_NO_PERIOD,ALLOWANCE_SPENT_NO_PERIOD_BY,RETIRED,RETIRED_BY] {
             assert_ne!(crate::i18n::text_for(crate::i18n::Language::Chinese,text),text,"{text}");
         }
     }

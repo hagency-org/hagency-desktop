@@ -226,8 +226,9 @@ For the room:
    When the status says why a message that ended without a turn is not
    offered to its sender (`notOfferedBecause`), the notice says so, and
    names the Agent when the status gives its Matrix ID. The status says it
-   only when a copy sent now could run but for its Agent, or would wait for
-   the same allowance. For an Agent that is stopped (`agent_stopped`), the
+   only when no Agent a copy is sent to could run it, when a copy sent now
+   would wait for the same allowance, or when it could run but for its
+   Agent. For an Agent that is stopped (`agent_stopped`), the
    line says that the Agent did not process the message, that it is
    stopped, and that the message can be sent again once the Agent runs
    again. For one that runs but cannot take a new message in the room now
@@ -237,12 +238,12 @@ For the room:
    message did (`allowance_spent`, server #119), it says that the Agent's
    allowance is used up, and that the message can be sent again once the
    allowance period turns or a budget is applied; for an Agent whose
-   allowance has no periods (`allowance_spent_without_periods`, which the
-   server does not send yet), that it can be once a budget is applied to
-   the Agent. For an Agent that will never take a new message in the room
-   again (`agent_retired`, which the server does not send yet), it says that
-   the Agent can no longer take messages there, and to write a new message
-   if it is still needed. For an Agent the status does not name
+   allowance has no periods (`allowance_spent_no_period`, which server #120,
+   in review, adds), that it can be once a budget is applied to the Agent.
+   For an Agent that will never take a new message in the room again
+   (`agent_retired`, which server #120 adds too), it says that the Agent can
+   no longer take messages there, and to write a new message if it is
+   still needed. For an Agent the status does not name
    (`agent_unnamed`), and from a server that does not say why, the line
    stays as rule 5 has it.
 
@@ -294,9 +295,11 @@ For the room:
    sent for and the Agents it was sent to (`org.hagency.sent_again` in its
    content, encrypted with the rest in an encrypted room); one that names
    no Agents, as one sent before new messages named them, is read as sent
-   to every Agent. Every device of its sender reads those names from the
-   sender's own messages: from each one
-   the room's timeline, or a thread's, holds when it is opened, from each
+   to every Agent. A window that does not read the Agents, as one from
+   before them, reads a new message that names them as sent to every Agent
+   too: it offers less than it could, never a second copy. Every device of
+   its sender reads those names from the sender's own messages: from each
+   one the room's timeline, or a thread's, holds when it is opened, from each
    one that arrives later, and, for a new message that has not left the
    device yet, from the device's send queue, which keeps it across a
    restart. A device that has not read the new message (it did not load
@@ -569,5 +572,5 @@ point is in the release notes. Pull requests named "in review" are open.
 | 6. One click: a new message read on the device is kept apart from a press there, which a failure that another try can fix takes back; a timeline offers nothing before it has read the new messages it starts with and its send queue; the record keeps 1024 messages; the notice says why a message that ended without a turn is not offered | implemented (Desktop #263); the reasons need a server whose status sends `notOfferedBecause` (server #112) |
 | 6. The review of original task records only for a reader who can read them; anyone else reads who can | implemented (Desktop #264, #267); needs a server whose status sends `viewerCanReview` (server #112) |
 | 6. The notice says why a message held by the allowance is not offered after its end (`allowance_spent`), reads why a message is not offered before the end of a block on usage, and offers what the newest read offers; a message its timeline has not loaded says to scroll to it; a press has one 30-second deadline | implemented (Desktop #267); `allowance_spent` needs a server whose status sends it (server #119) |
-| 6. One click per Agent: a new message names the Agents it was sent to, and its first message stays offered for the others; nothing is offered before the room list's first sync since the app started; the notice's lines, hint and button come from the newest read that lists its message; a line for an Agent that will never take messages in the room again (`agent_retired`) and one for an allowance without periods (`allowance_spent_without_periods`) | in review (Desktop #273); the two lines need a server that sends those values, which none does yet |
+| 6. One click per Agent: a new message names the Agents it was sent to, and its first message stays offered for the others; nothing is offered before the room list's first sync since the app started; the notice's lines, hint and button come from the newest read that lists its message; a line for an Agent that will never take messages in the room again (`agent_retired`) and one for an allowance without periods (`allowance_spent_no_period`) | in review (Desktop #273); the two lines need a server that sends those values, in review (server #120) |
 | 3, 4. A session's proof renewed without the server's date is held to 30 seconds from its request, and renewals ask for 30 seconds under both headers until a dated answer comes; a clock ahead of the server's by the whole window is decided and named (`execution_clock_ahead`) at every step that needs the session's proof | in review (Desktop #246) |
