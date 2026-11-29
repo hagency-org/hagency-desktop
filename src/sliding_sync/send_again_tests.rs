@@ -193,9 +193,11 @@ fn a_new_message_read_here_outlives_a_press_that_failed_for_now() {
     for first in [pressed_first, read_first] {
         assert!(resend_offers::for_event(room.as_str(), first.as_str()).is_some());
     }
-    let copy = |first: &EventId| raw(message("$from_elsewhere", "@me:x", json!({SENT_AGAIN_FIELD: {"event_id": first.as_str()}})));
+    // A new message sent for `first` to the Agent it is offered for.
+    let copy = |first: &EventId| raw(message("$from_elsewhere", "@me:x", json!({SENT_AGAIN_FIELD: {"event_id": first.as_str(), "agents": ["@first:x"]}})));
     // Pressed here; then the new message another device sent for it arrives.
-    // It was not offered while pressed, so nothing on screen changes.
+    // It was not offered for that Agent while pressed, so nothing on screen
+    // changes.
     note_sent_again(room, pressed_first, &first_agent());
     assert!(!note_sent_again_by(room, [(true, Some(&copy(pressed_first)))]));
     // The other way round: read first, pressed afterwards from a card drawn
