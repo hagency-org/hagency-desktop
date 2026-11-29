@@ -157,6 +157,11 @@ struct State {
     room_reads: HashMap<String, Vec<String>>,
     /// When the own scope of each message, by room and event, was last read.
     own_reads: HashMap<(String, String), Instant>,
+    /// The Agents that a row of each room named since the account's reads
+    /// began, and whether one takes a message of its manager without a
+    /// mention (`mention_or_direct`): `AGENTS_KEPT` at most a room. An Agent
+    /// whose messages the room's reads no longer list is still looked for.
+    agents: HashMap<String, HashMap<String, bool>>,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
@@ -166,6 +171,9 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
 const LISTED: usize = 16;
 /// How often the own scope of one message is read at most.
 const OWN_SCOPE_EVERY: Duration = Duration::from_secs(30);
+/// How many Agents of a room are kept (`State::agents`), as many as a message
+/// sent again can name.
+const AGENTS_KEPT: usize = 64;
 
 /// How the key of the reads of a message's own scope starts: no thread's
 /// does, whose key is its root's event ID.
@@ -218,6 +226,15 @@ fn merge(identity: &str, room: &str, scope: String, rows: &[&Value]) -> bool {
         state.refused.clear();
         state.room_reads.clear();
         state.own_reads.clear();
+        state.agents.clear();
+    }
+    let agents = state.agents.entry(room.to_owned()).or_default();
+    for row in rows {
+        if let Some(agent) = row_agent(row)
+            && (agents.contains_key(agent) || agents.len() < AGENTS_KEPT)
+        {
+            *agents.entry(agent.to_owned()).or_default() |= row["addressing"] == "mention_or_direct";
+        }
     }
     // A change: a message this read lists that the room's reads kept other
     // rows of, or none, and a message the last read of this scope listed
@@ -254,43 +271,42 @@ fn merge(identity: &str, room: &str, scope: String, rows: &[&Value]) -> bool {
 /// The messages of `room` whose own scope is read now. A read of the room
 /// lists its 16 newest messages; in an encrypted room, messages whose
 /// addressing the server does not know count among them, also those for no
-/// Agent, which this client does not show. So a message for an Agent can be
-/// left out of the room's read by such messages above it. While the room's
-/// read is full and lists messages that say nothing here
+/// Agent, which this client does not show: the rows of a stopped Agent,
+/// which no computer reads, stay so. So a message for an Agent can be left
+/// out of the room's read by such messages above it, also one for an Agent
+/// that none of the read's rows names. While the room's read is full and
+/// lists messages that say nothing here
 /// (`addressing::shown`), as many of the newest messages that no read of the
 /// room or of its threads lists, that a timeline here has loaded and that
-/// are for an Agent the room's reads name, are read in their own scope
-/// (`executionThread`: the message's event ID): each at most once in 30
-/// seconds. A server that cannot narrow a read is not asked.
+/// are for an Agent, are read in their own scope (`executionThread`: the
+/// message's event ID): each at most once in 30 seconds, and no more once
+/// its rows there are final (`settled`). An Agent is one that a row of the
+/// room has named since the account's reads began (`State::agents`), or one
+/// that the message mentions (`agent_questions::is_agent`). A reply in a
+/// thread is not read so: the server lists it in its thread's scope, which
+/// the notice of its thread, open while the reply is loaded, reads. A server
+/// that cannot narrow a read is not asked.
 pub fn own_reads_due(room: &str) -> Vec<String> {
     use crate::hagency::addressing;
-    let (listed, agents, known) = {
+    let (listed, agents, known, own) = {
         let state = STATE.lock().unwrap();
         let Some(events) = state.room_reads.get(room).filter(|events| events.len() >= LISTED) else {
             return Vec::new();
         };
-        // The room's Agents, and whether one takes a message of its manager
-        // without a mention.
-        let mut agents: HashMap<String, bool> = HashMap::new();
         // The messages a read of the room or of one of its threads lists,
-        // each with its rows.
+        // and those only a read of their own scope lists, each with its rows.
         let mut known: HashMap<String, Vec<Value>> = HashMap::new();
+        let mut own: HashMap<String, Vec<Value>> = HashMap::new();
         for ((_, scope), messages) in state.reads.iter().filter(|((r, _), _)| r == room) {
+            let kept = if scope.starts_with(OWN_SCOPE) { &mut own } else { &mut known };
             for message in messages {
-                if !scope.starts_with(OWN_SCOPE) {
-                    known.insert(message.event.clone(), message.rows.clone());
-                }
-                for row in &message.rows {
-                    if let Some(agent) = row_agent(row) {
-                        *agents.entry(agent.to_owned()).or_default() |= row["addressing"] == "mention_or_direct";
-                    }
-                }
+                kept.insert(message.event.clone(), message.rows.clone());
             }
         }
         // What the room's read listed, as the newest read that lists each
         // message says it.
         let listed = events.iter().filter_map(|event| known.get(event).cloned()).collect::<Vec<_>>();
-        (listed, agents, known)
+        (listed, state.agents.get(room).cloned().unwrap_or_default(), known, own)
     };
     let silent = listed.iter().filter(|rows| addressing::shown(room, &rows.iter().collect::<Vec<_>>()).is_empty()).count();
     if silent == 0 {
@@ -298,15 +314,23 @@ pub fn own_reads_due(room: &str) -> Vec<String> {
     }
     let mut unlisted = addressing::loaded(room).into_iter()
         .filter(|(event, message)| {
-            !known.contains_key(event) && agents.iter().any(|(agent, direct)| addressing::for_agent(room, message, agent, *direct))
+            message.thread_root.is_none()
+                && !known.contains_key(event)
+                && (message.mentions.iter().any(|user| ::hagency::agent_questions::is_agent(user))
+                    || agents.iter().any(|(agent, direct)| addressing::for_agent(room, message, agent, *direct)))
         })
         .collect::<Vec<_>>();
     unlisted.sort_by(|(_, a), (_, b)| b.at.cmp(&a.at));
+    // A message whose rows are final keeps its place, and is read no more.
+    let unsettled = unlisted.into_iter().take(silent)
+        .filter(|(event, message)| !own.get(event).is_some_and(|rows| settled(room, rows, message.own)))
+        .map(|(event, _)| event)
+        .collect::<Vec<_>>();
     let now = Instant::now();
     let mut state = STATE.lock().unwrap();
     state.own_reads.retain(|_, at| now.duration_since(*at) < OWN_SCOPE_EVERY);
     let mut due = Vec::new();
-    for (event, _) in unlisted.into_iter().take(silent) {
+    for event in unsettled {
         let key = (room.to_owned(), event);
         if !state.own_reads.contains_key(&key) {
             due.push(key.1.clone());
@@ -314,6 +338,30 @@ pub fn own_reads_due(room: &str) -> Vec<String> {
         }
     }
     due
+}
+
+/// Whether `rows`, the rows of a message of `room` that a read of its own
+/// scope listed, are final as this client shows them (`addressing::shown`):
+/// nothing the server can still learn changes what this client says of the
+/// message, or offers for it. A row is final when
+/// - its Agent replied (`replied`);
+/// - the message was sent again to its Agent (`sentAgain`): it is offered
+///   no more;
+/// - for a reader who did not send the message (`own`: one who did), the
+///   message ended without a turn (`cancelled`, `expired`) or its run failed
+///   (`failed`): only its sender is ever offered it, and its line stays.
+///
+/// Every other row can still change: a message that waits, is paused or
+/// runs, a reply not yet delivered or confirmed, a run whose outcome is
+/// unknown, and, for its sender, a message that is offered (a press on
+/// another device lists it as sent again) or that is not offered for a
+/// reason that can lift (`notOfferedBecause`).
+fn settled(room: &str, rows: &[Value], own: bool) -> bool {
+    crate::hagency::addressing::shown(room, &rows.iter().collect::<Vec<_>>()).iter().all(|row| {
+        row["sentAgain"] == true
+            || row["state"] == "replied"
+            || (!own && matches!(row["state"].as_str(), Some("cancelled" | "expired" | "failed")))
+    })
 }
 
 /// Reads the own scope of each message of `room` that is due
@@ -763,6 +811,111 @@ mod tests {
         assert!(merge_read(READER, room, "", &newer));
         assert!(for_event(room, "$left_out").is_none());
         assert!(!STATE.lock().unwrap().reads.contains_key(&(room.to_owned(), own_scope("$left_out"))));
+    }
+
+    /// A full read of `room`, newest first, from a server that can narrow a
+    /// read to a scope.
+    fn narrowed(rows: Vec<Value>) -> Value {
+        json!({"approvals": [], "executionThreadFilter": true, "executions": rows})
+    }
+
+    /// Sixteen messages for no one in `room`, newer than any before, each
+    /// with a row of the stopped Agent `stopped`, which no computer reads:
+    /// the room's read lists them alone, and none says anything here.
+    fn crowd(room: &str, stopped: &str) -> Value {
+        use crate::hagency::addressing::{test_read, server_rows::{self, ENDED}};
+        let chats = (0..16).map(|i| format!("$chat_{i}")).collect::<Vec<_>>();
+        for chat in &chats {
+            test_read(room, chat, "@alice:x", &[]);
+        }
+        let paused = json!({"state":"paused","reason":"paused_at_receipt","endReason":"paused_at_receipt","notOfferedBecause":"agent_stopped"});
+        narrowed(chats.iter().rev().map(|chat| server_rows::of(server_rows::then(ENDED, paused.clone(), false), room, chat, Some(stopped))).collect())
+    }
+
+    /// X is stopped, Y runs. Y's computer sets aside the rows of messages not
+    /// for Y; X's stay. Sixteen chat lines then fill the room's read with
+    /// X's rows alone, which name no Y: a message for Y left out of it is
+    /// still read in its own scope, also after a restart, when no read since
+    /// has named Y.
+    #[test]
+    fn a_message_for_a_running_agent_left_out_by_a_stopped_agents_rows_is_read_in_its_own_scope() {
+        let _turn = test_turn();
+        use crate::hagency::addressing::{test_read, server_rows::{self, ENDED}};
+        // Y is named by an earlier read, or, after a restart, by its Agent ID.
+        for (room, x, y, named) in [("!stopped-x:x", "@x:x", "@y:x", true), ("!stopped-x-restarted:x", "@_hagency_agt_x:x", "@_hagency_agt_y:x", false)] {
+            crate::sliding_sync::test_read_copies(room, None);
+            // "@Y draft …" ended without a turn, and is offered for Y.
+            test_read(room, "$for_y", READER, &[y]);
+            let rows = [x, y].map(|agent| server_rows::of(server_rows::parsed(ENDED), room, "$for_y", Some(agent)));
+            if named {
+                assert!(merge_read(READER, room, "", &narrowed(rows.to_vec())));
+                assert_eq!(for_event(room, "$for_y").unwrap().agents, [y]);
+            }
+            merge_read(READER, room, "", &crowd(room, x));
+            assert!(for_event(room, "$for_y").is_none(), "{room}");
+            assert_eq!(own_reads_due(room), ["$for_y"], "{room}");
+            // Its own scope lists it: offered again.
+            assert!(merge_message_read(READER, room, "$for_y", &narrowed(rows.to_vec())));
+            assert_eq!(for_event(room, "$for_y").unwrap().agents, [y], "{room}");
+        }
+    }
+
+    /// A message whose rows in its own scope are final keeps its place, and
+    /// its own scope is read no more; one that can still change is read
+    /// again after 30 seconds.
+    #[test]
+    fn a_message_whose_rows_in_its_own_scope_are_final_is_read_no_more() {
+        let _turn = test_turn();
+        let room = "!settled:x";
+        const Y: &str = "@_hagency_agt_y:x";
+        crate::sliding_sync::test_read_copies(room, None);
+        let row = |event: &str, state: &str, again: bool| json!({"roomId":room,"threadRoot":event,"eventId":event,
+            "agentMxid":Y,"state":state,"canSendAgain":again});
+        let mut sent = row("$sent_again", "expired", false);
+        sent["sentAgain"] = json!(true);
+        let mut stopped = row("$stopped", "paused", false);
+        stopped["notOfferedBecause"] = json!("agent_stopped");
+        let cases = [
+            // The reader's own messages: replied, sent again, offered, and
+            // not offered while Y is stopped.
+            ("$replied", READER, row("$replied", "replied", false), true),
+            ("$sent_again", READER, sent, true),
+            ("$offered", READER, row("$offered", "expired", true), false),
+            ("$stopped", READER, stopped, false),
+            // Another's, ended: only its sender is ever offered it.
+            ("$theirs", "@alice:x", row("$theirs", "expired", false), true),
+        ];
+        for (event, sender, _, _) in &cases {
+            crate::hagency::addressing::test_read(room, event, sender, &[Y]);
+        }
+        merge_read(READER, room, "", &crowd(room, "@_hagency_agt_x:x"));
+        let mut due = own_reads_due(room);
+        due.sort();
+        assert_eq!(due, ["$offered", "$replied", "$sent_again", "$stopped", "$theirs"]);
+        for (event, _, row, _) in &cases {
+            merge_message_read(READER, room, event, &narrowed(vec![row.clone()]));
+        }
+        // Thirty seconds later.
+        STATE.lock().unwrap().own_reads.clear();
+        let mut due = own_reads_due(room);
+        due.sort();
+        let unsettled = cases.iter().filter(|(.., is_final)| !is_final).map(|(event, ..)| *event).collect::<Vec<_>>();
+        assert_eq!(due, unsettled);
+    }
+
+    /// A reply in a thread is listed in its thread's scope, not its own: it
+    /// is left to the read of its thread, which the notice of its open thread
+    /// makes.
+    #[test]
+    fn a_reply_in_a_thread_is_not_read_in_its_own_scope() {
+        let _turn = test_turn();
+        let room = "!thread-reply:x";
+        const Y: &str = "@_hagency_agt_y:x";
+        crate::sliding_sync::test_read_copies(room, None);
+        crate::hagency::addressing::test_read_in(room, "$reply", Some("$root"), READER, &[Y]);
+        crate::hagency::addressing::test_read(room, "$in_the_room", READER, &[Y]);
+        merge_read(READER, room, "", &crowd(room, "@_hagency_agt_x:x"));
+        assert_eq!(own_reads_due(room), ["$in_the_room"]);
     }
 
     #[test]
