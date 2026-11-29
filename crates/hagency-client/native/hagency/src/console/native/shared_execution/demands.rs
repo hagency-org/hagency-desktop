@@ -44,6 +44,18 @@ fn ends_here(s: &Status) -> bool {
         || matches!(s.state.as_str(), "budget_blocked" | "usage_unrepresentable")
             && s.retry.is_some()
 }
+/// The server blocked this message for its allowance before it made any start
+/// of it: its status names no start, no binding and no retry. The server
+/// makes no start of it after that, since its start route refuses a message
+/// that no longer waits. A first start saved here before the Agent's budget
+/// was applied is sent once more, unchanged (ADR 0016, rule 3).
+#[cfg(feature = "shared-budget-execution")]
+fn sends_saved_start(s: &Status) -> bool {
+    s.state == "budget_blocked"
+        && s.retry.is_none()
+        && s.binding.is_none()
+        && s.runtime_command_id.is_none()
+}
 fn enabled() -> Result<(), NativeError> {
     if cfg!(feature = "shared-intake") {
         Ok(())
@@ -225,6 +237,34 @@ impl SharedExecutionTransport {
                     s.offer.clone(),
                     s.binding.clone().ok_or_else(invalid)?,
                 ).await.map_err(store)?;
+            }
+            #[cfg(feature = "shared-budget-execution")]
+            if sends_saved_start(&s) {
+                // Only the start saved here before the budget, with its saved
+                // bytes, and only once this computer has applied a budget to
+                // the Agent; without one, nothing is sent. The server's start
+                // route reads the applied budget before the message's state
+                // (`fresh()` in the server's management_shared_demand_start.rs,
+                // :14-16 at f0557de4, pinned by its test
+                // `a_saved_start_of_a_message_blocked_on_allowance_is_refused_budget_first`),
+                // so it refuses this start with
+                // `shared_budget_execution_required` and makes none; that
+                // refusal gives the start's place back (`submit_attempt`), and
+                // the budget lane takes the message up.
+                let proof = offer_proof(&b, r, target.original(), &s, observed).await?;
+                if let Some(submission) = r
+                    .shared_demand_start_for_budget_refusal(proof, target.original().clone())
+                    .await
+                    .map_err(store)?
+                {
+                    match self.submit_attempt(r, &b, &target, &s, observed, submission, None).await {
+                        Err(e) if e.status == 409 && e.code == SHARED_BUDGET_EXECUTION_REQUIRED => {}
+                        Err(e) => return Err(e),
+                        Ok(progress) => {
+                            return Ok(SharedDemandProgress::Execution { demand_id: id, progress });
+                        }
+                    }
+                }
             }
             if ends_here(&s) {
                 r.retain_shared_demand_terminal(
@@ -839,6 +879,12 @@ mod end_tests {
     /// A demand read as the server shows it: no binding, its start named,
     /// and `retry` when the server showed one.
     fn read(state: &str, retry: Option<u64>) -> Status {
+        shown(state, retry, Some("attempt_started"), false)
+    }
+
+    /// A demand read as the server shows it: the start it names, if any, and
+    /// a binding to that start when `bound`.
+    fn shown(state: &str, retry: Option<u64>, start: Option<&str>, bound: bool) -> Status {
         let offer: SharedDemandOffer = serde_json::from_value(json!({
             "version": 1, "demandId": "demand_queue_end", "assignmentId": "assignment_queue_end",
             "eventId": "$queue_end:test", "eventDigest": "d".repeat(64), "controlRevision": 1,
@@ -846,9 +892,17 @@ mod end_tests {
             "predecessorCommandDigest": "c".repeat(64),
         }))
         .unwrap();
+        let demand_digest = offer.digest().unwrap();
+        let binding = bound.then(|| json!({
+            "version": 1, "demandId": "demand_queue_end", "demandDigest": demand_digest,
+            "controlRevision": 1, "assignmentId": "assignment_queue_end",
+            "eventId": "$queue_end:test", "receivedAtMs": 1_000,
+            "runtimeCommandId": start.unwrap(), "runtimeCommandDigest": "a".repeat(64),
+            "workId": "work_bound", "workDigest": "b".repeat(64),
+        }));
         let s: Status = serde_json::from_value(json!({
-            "offer": offer, "demandDigest": offer.digest().unwrap(), "state": state,
-            "runtimeCommandId": "attempt_started", "binding": null, "retry": retry,
+            "offer": offer, "demandDigest": demand_digest, "state": state,
+            "runtimeCommandId": start, "binding": binding, "retry": retry,
         }))
         .unwrap();
         s.validate().unwrap();
@@ -877,6 +931,28 @@ mod end_tests {
         // A message that still waits for a start ends nothing.
         for state in ["offered", "start_committed"] {
             assert!(!ends_here(&read(state, None)), "{state}");
+        }
+    }
+
+    /// The server blocked the message for its allowance before it made any
+    /// start of it: no start named, no binding, no retry. Only then is a
+    /// first start saved here before the budget sent once more, so that the
+    /// server's refusal for the Agent's budget gives its place back.
+    #[cfg(feature = "shared-budget-execution")]
+    #[test]
+    fn a_message_blocked_before_any_start_sends_its_saved_start_again() {
+        assert!(sends_saved_start(&shown("budget_blocked", None, None, false)));
+        // A start named, a retry, or a binding each say that the server made
+        // a start of the message: nothing is sent. (A binding always names
+        // its start, so it is read together with one.)
+        assert!(!sends_saved_start(&shown("budget_blocked", None, Some("attempt_started"), false)));
+        assert!(!sends_saved_start(&shown("budget_blocked", Some(1), None, false)));
+        assert!(!sends_saved_start(&shown("budget_blocked", None, Some("attempt_started"), true)));
+        // Every other state, with nothing named.
+        for state in [
+            "usage_unrepresentable", "blocked", "expired", "cancelled", "head_changed", "offered",
+        ] {
+            assert!(!sends_saved_start(&shown(state, None, None, false)), "{state}");
         }
     }
 }
