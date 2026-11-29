@@ -708,7 +708,7 @@ point is in the release notes. Pull requests named "in review" are open.
 |---|---|
 | 2. Token refresh ahead of the expiry; one local session shared between calls | implemented |
 | 2. One renewal moment for the activity lease, in all four drivers | implemented (Desktop #243 and #251) |
-| 3. A step before the turn that this process's own renewal got refused is asked again under the later epoch | implemented (Desktop #251) |
+| 3. A step before the turn that this process's own renewal got refused is asked again under the later epoch | implemented (Desktop #251); when the renewal's answer comes after the step's gap, within the lease the step was asked under, in review (Desktop #276) |
 | 5, 6. The notice names the Agent and offers "Send again", and so does each message that can be sent again | implemented (Desktop #244, #245, #248; server #99); the name and the button need a server whose status names the Agent of each row and says whether the message can be sent again |
 | 3. Three classes of failure | implemented (Desktop #242, #247; an owned Agent's steps and the session's renewal: #246). The server's list of the 503 answers that are decisions is pinned by tests (server #101) |
 | 3. A refused start gives its place back when its message ends | implemented (Desktop #252); for an Agent with an applied budget, implemented (Desktop #256) |
