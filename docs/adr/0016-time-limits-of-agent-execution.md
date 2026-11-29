@@ -341,7 +341,7 @@ For the room:
    and anyone else that the Agent is paused; from a server that does not
    say why a message is not offered, its sender reads that too. Once the
    Agent runs again, its sender reads that the Agent did not process it.
-   An encrypted message reads as a plain one: since server PR (pending),
+   An encrypted message reads as a plain one: since server #122,
    the row it would be if it were for the Agent (`ifMentioned`) has the
    same state, reason, end and why it is not offered as a plain message's
    row (`paused` at receipt or until a manual start, `cancelled` by an
@@ -505,7 +505,7 @@ For the room:
    because the name is inside the encrypted content. So once the new
    message's send has returned its event ID, the device that sent it tells
    the server which message it was sent again for, and to which Agents
-   (`approvals/sent-again`, since server PR (pending)). The server keeps one
+   (`approvals/sent-again`, since server #122). The server keeps one
    record for a message and an Agent, with the first new message's ID, and
    then lists the message on its sender's rows as sent again
    (`sentAgain`): not offered, and without saying why. The card and the
@@ -643,7 +643,7 @@ the sender has until it is decided.
   another scope made (a thread's read lists the message its thread starts
   from) stays until a read lists the message again. The owner's computer
   reads such a message, and so settles whom it is for, for as long as the
-  server keeps it, 7 days at most (server PR (pending)): once the computer
+  server keeps it, 7 days at most (server #122): once the computer
   is back, only messages for an Agent stay listed. While it is away, those
   for no Agent still take places, and can push a message for an Agent out
   of the room's read. The Desktop then reads that message's own scope
