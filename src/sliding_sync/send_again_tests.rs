@@ -155,6 +155,119 @@ async fn copies_are_read_from_a_timelines_first_items_and_from_the_send_queue() 
     assert!(!note_queued_copies(room.room_id(), queued_contents(&queued)));
 }
 
+/// The content of a new message sent again for `first` to the tests' Agent,
+/// as the send queue keeps it.
+fn copy_content(first: &EventId) -> Raw<AnyMessageLikeEventContent> {
+    Raw::from_json_string(json!({"msgtype":"m.text","body":"hello",
+        SENT_AGAIN_FIELD: {"event_id": first.as_str(), "agents": ["@first:x"]}}).to_string()).unwrap()
+}
+
+/// A new message sent again keeps its first message from being offered
+/// while it waits in the send queue. Sent, it keeps it for good. Cancelled,
+/// as the user cancels one that failed for good (it waits as any message of
+/// theirs that failed, to be retried or cancelled), it keeps it no longer:
+/// the first message is offered again. So it is for one read from the queue
+/// when a timeline starts, as after a restart.
+#[test]
+fn a_copy_cancelled_in_the_send_queue_offers_its_message_again() {
+    let _turn = resend_offers::test_turn();
+    let room = room_id!("!copy-leaves-queue:x");
+    let (cancelled, sent_out, from_before, edited) =
+        (event_id!("$copy_cancelled"), event_id!("$copy_sent"), event_id!("$copy_from_before"), event_id!("$copy_edited"));
+    test_read_copies(room.as_str(), None);
+    assert!(resend_offers::merge_read(resend_offers::TEST_READER, room.as_str(), "", &offered(room, &[cancelled, sent_out, from_before, edited])));
+    let offers = |first: &EventId| resend_offers::for_event(room.as_str(), first.as_str()).is_some();
+    let cancel = |transaction: &TransactionId| note_copies_in(room, &RoomSendQueueUpdate::CancelledLocalEvent { transaction_id: transaction.to_owned() });
+    // Pressed here; its copy waits in the queue.
+    let (one, two, three, four) = (TransactionId::new(), TransactionId::new(), TransactionId::new(), TransactionId::new());
+    note_sent_again(room, cancelled, &first_agent());
+    assert!(!note_queued_copies(room, [(&*one, &copy_content(cancelled))]));
+    assert!(!offers(cancelled));
+    // A cancel of another message changes nothing, nor one of another
+    // room's message with the same transaction.
+    assert!(!cancel(&two));
+    assert!(!note_copies_in(room_id!("!another-queue:x"), &RoomSendQueueUpdate::CancelledLocalEvent { transaction_id: one.clone() }));
+    assert!(!offers(cancelled));
+    // Cancelled: offered again.
+    assert!(cancel(&one));
+    assert!(!sent(room, cancelled));
+    assert!(offers(cancelled));
+    // Sent: not offered again, also once a later press of it fails for now.
+    note_sent_again(room, sent_out, &first_agent());
+    note_queued_copies(room, [(&*two, &copy_content(sent_out))]);
+    assert!(!note_copies_in(room, &RoomSendQueueUpdate::SentEvent { transaction_id: two.clone(), event_id: event_id!("$the_copy").to_owned() }));
+    assert!(!cancel(&two));
+    send_again_failed(room, sent_out, &first_agent(), &SendAgain::Later);
+    assert!(sent(room, sent_out));
+    assert!(!offers(sent_out));
+    // Read from the queue when a timeline starts, without a press here.
+    assert!(note_queued_copies(room, [(&*three, &copy_content(from_before))]));
+    assert!(!offers(from_before));
+    assert!(cancel(&three));
+    assert!(offers(from_before));
+    // Edited while it waits: one that still names its message keeps it; one
+    // that no longer does leaves it offered.
+    note_sent_again(room, edited, &first_agent());
+    note_queued_copies(room, [(&*four, &copy_content(edited))]);
+    let edit = |content: Raw<AnyMessageLikeEventContent>| note_copies_in(room, &RoomSendQueueUpdate::ReplacedLocalEvent {
+        transaction_id: four.clone(),
+        new_content: matrix_sdk::store::SerializableEventContent::from_raw(content, "m.room.message".to_owned()),
+    });
+    edit(copy_content(edited));
+    assert!(!offers(edited));
+    edit(Raw::from_json_string(json!({"msgtype":"m.text","body":"hello again"}).to_string()).unwrap());
+    assert!(offers(edited));
+}
+
+/// The send queue as the app runs it: a new message sent again starts to
+/// wait there, and leaves it cancelled, each with its transaction.
+#[tokio::test]
+async fn the_send_queue_tells_when_a_copy_waits_and_when_it_is_cancelled() {
+    let _turn = resend_offers::test_turn();
+    let server = MockServer::start().await;
+    let room_id = room_id!("!copy-in-queue:example.org");
+    let first = event_id!("$queued_then_cancelled");
+    Mock::given(method("GET")).and(path_regex(".*/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(first_sync(room_id.as_str(), vec![
+            message(first.as_str(), "@me:example.org", json!({})),
+        ])))
+        .mount(&server).await;
+    let client = signed_in(&server, None, "QUEUE").await;
+    client.sync_once(matrix_sdk::config::SyncSettings::default().timeout(Duration::ZERO)).await.unwrap();
+    // Nothing leaves the queue: the copy waits, as one that failed does.
+    client.send_queue().set_enabled(false).await;
+    let room = client.get_room(room_id).unwrap();
+    let timeline = room.timeline_builder().build().await.unwrap();
+    test_read_copies(room_id.as_str(), None);
+    assert!(resend_offers::merge_read(resend_offers::TEST_READER, room_id.as_str(), "", &offered(room_id, &[first])));
+    let (_, mut updates) = room.send_queue().subscribe().await.unwrap();
+    note_sent_again(room_id, first, &first_agent());
+    let handle = timeline.send_with_extra_content(
+        RoomMessageEventContent::text_plain("hello").into(),
+        Some(resend_offers::marker(first.as_str(), ["@first:x"])),
+    ).await.unwrap();
+    // It waits: it was not offered since the press, and is not now.
+    assert!(!read_until(room_id, &mut updates, |update| matches!(update, RoomSendQueueUpdate::NewLocalEvent(_))).await);
+    assert!(resend_offers::for_event(room_id.as_str(), first.as_str()).is_none());
+    // The user cancels it: offered again.
+    assert!(handle.abort().await.unwrap());
+    assert!(read_until(room_id, &mut updates, |update| matches!(update, RoomSendQueueUpdate::CancelledLocalEvent { .. })).await);
+    assert!(resend_offers::for_event(room_id.as_str(), first.as_str()).is_some());
+}
+
+/// Reads each update of a room's send queue as the app does
+/// (`note_copies_in`), until one that is `wanted`. True when what it read of
+/// that one changed an offer.
+async fn read_until(room_id: &RoomId, updates: &mut broadcast::Receiver<RoomSendQueueUpdate>, wanted: fn(&RoomSendQueueUpdate) -> bool) -> bool {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let update = updates.recv().await.unwrap();
+            let changed = note_copies_in(room_id, &update);
+            if wanted(&update) { break changed; }
+        }
+    }).await.expect("the send queue tells")
+}
+
 /// The room's status, offering each of `events` to its sender.
 fn offered(room: &RoomId, events: &[&EventId]) -> Value {
     json!({"executions": events.iter().map(|event| json!({"roomId":room.as_str(),"threadRoot":event.as_str(),

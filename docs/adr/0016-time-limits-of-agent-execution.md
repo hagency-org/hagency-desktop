@@ -362,11 +362,14 @@ For the room:
    sent again once the allowance period turns or a budget is applied; for an
    Agent whose allowance has no periods (`allowance_spent_no_period`, server
    #120), that it can be once a budget is applied to the Agent. For an Agent
-   that will never take a new message in the room again (`agent_retired`,
-   server #120), it says that the Agent can no longer take messages there,
-   and to write a new message if it is still needed. For an Agent the status
-   does not name (`agent_unnamed`), and from a server that does not say why,
-   the line stays as rule 5 has it.
+   whose reservation has ended (`agent_retired`, server #120), it says that
+   the Agent cannot take messages in the room now, and that the message can
+   be sent again if the Agent is reserved again: the server offers it again
+   then. For an Agent the status does not name (`agent_unnamed`), and from a
+   server that does not say why, the line stays as rule 5 has it. A server
+   before #119 gives a message that has ended no allowance state: one that
+   ended while it waited for allowance reads as a message that was not
+   processed, with no line about the allowance.
 
    A message that the computer blocked because it could not count the
    Agent's earlier usage cannot run in that period, whatever anyone does.
@@ -426,9 +429,13 @@ For the room:
    restart. A device that has not read the new message (it did not load
    it, cannot decrypt it yet, or read the room only after the new message
    was removed) offers the first one again; the new message stands in the
-   room for its sender to see. A new message whose sending is cancelled on
-   its device before it left keeps the first one from being offered for its
-   Agents by that window until the app starts again.
+   room for its sender to see. A new message that waits in the send queue
+   keeps the first one from being offered for its Agents while it waits:
+   one that failed for good waits there as any message of its sender's
+   that failed, to be retried or cancelled. Once its sending is cancelled
+   on its device before it left, or it is edited so that it no longer names
+   the first one, that window offers the first one again where the status
+   offers it.
 
    The device keeps what it read apart from what was pressed on it. A press
    whose new message could not be sent now ("try again in a moment", or
@@ -461,6 +468,35 @@ For the room:
    could not, because the name is inside the encrypted content, so there the
    server cannot link a message sent again to its first one, and an
    operator cannot tell it from a new request.
+
+   The server cannot tell for which of the room's Agents an encrypted
+   message is: it keeps a record of the message for each Agent that could
+   take it, and lists it as a row whose addressing it does not know
+   (`state: "addressing_unknown"`, not offered). The row carries the row it
+   would be if the message were for that Agent (`ifMentioned`: its state,
+   reason, end and why it is not offered), the offer it would make then
+   (`canSendAgainIfMentioned`), and how to tell (`addressing`). The Desktop
+   tells from the message as its timeline decrypted it. For `"mention"`, the
+   message is for the Agent when its `m.mentions` names the Agent. For
+   `"mention_or_direct"`, which the server writes when the sender manages
+   the Agent in its pool's room, it is for the Agent also when the room's
+   joined and invited members are only the sender, who has joined, the Agent
+   and the Hagency service of the Agent's server (`_hagency_service`): the
+   rule by which the Agent's computer takes such a message without a
+   mention. The members are read only for a room of at most three, and read
+   again after 30 seconds. A message for the Agent is described and offered
+   as that row is, on the card and on the notice alike. For another Agent,
+   and while the timeline has not loaded or decrypted the message, nothing
+   is said of the Agent and nothing is offered for it; nor for an
+   `addressing` the Desktop does not know, nor for a row without the Agent's
+   Matrix ID, whose mention cannot be checked. A message that is for none of
+   its Agents, as one that mentions nobody or only people, says nothing, and
+   the notice describes the newest message before it that says something. A
+   reply in a thread is read by its thread's timeline, which runs once the
+   thread is opened: until then the room's notice says nothing of it. The
+   mentions are those of the message as it was sent: an edit does not change
+   whom it is for. A Desktop from before these rows does not know the state
+   and shows nothing for them.
 
 A server that does not yet describe each Agent of a message is read as it
 always was: one line from the message's first row, in the words each state
