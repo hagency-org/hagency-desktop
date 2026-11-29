@@ -74,6 +74,7 @@ impl ServerLogin {
                 })?,
         )
         .await?;
+        let grant_took = grant_sent.at.elapsed();
         let token = grant["token"]
             .as_str()
             .filter(|s| s.len() == 64)
@@ -108,7 +109,7 @@ impl ServerLogin {
             if self.stopped.load(Ordering::Acquire) { return Err("matrix_account_changed"); }
             for previous in sessions.values_mut() { self.queue_revocation(previous).await; }
             sessions.clear();
-            sessions.insert(session_key(&cookie), RemoteSession { matrix_source: Some(source), token: token.clone(), oauth_token: String::new(), user_id: user.into(), device: Some(device), refresh_token: None, oauth_expires: until, authorized_until: until, authorized_until_ms: stated_end(&[&grant, &identity]), last_read: Some(ProofRead { end: until, stated: stated_end(&[&grant]), sent: grant_sent }), clock_allowance: Duration::ZERO, full_window: Duration::ZERO, sdk_refreshed: None, server_clock: ServerClock::of(dated), invalidated: false, binding, checked: Instant::now(), expires: Instant::now() + Duration::from_secs(900) });
+            sessions.insert(session_key(&cookie), RemoteSession { matrix_source: Some(source), token: token.clone(), oauth_token: String::new(), user_id: user.into(), device: Some(device), refresh_token: None, oauth_expires: until, authorized_until: until, authorized_until_ms: stated_end(&[&grant, &identity]), last_read: Some(ProofRead { end: until, stated: stated_end(&[&grant]), sent: grant_sent, slack: grant_took }), clock_allowance: Duration::ZERO, full_window: Duration::ZERO, sdk_refreshed: None, server_clock: ServerClock::of(dated), invalidated: false, binding, checked: Instant::now(), expires: Instant::now() + Duration::from_secs(900) });
             *self.status.lock().await = json!({"state":"device_authorized","deviceAuthorized":true,"transportOnline":false});
             Self::start_worker(console);
             tracing::info!(stage="owner_adoption",elapsed_ms=started.elapsed().as_millis() as u64,"SDK owner authorization ready");
@@ -330,11 +331,46 @@ mod tests {
         fixture_with_project_gate(mxid, late_epoch, behavior, None).await
     }
 
+    /// How late a sign-in's grant and a renewal reach the fixture server: it
+    /// waits that long before it reads its clock, or, for late answers, after.
+    #[derive(Default)]
+    struct FixtureDelays {
+        grant_ms: std::sync::atomic::AtomicU64,
+        renewal_ms: std::sync::atomic::AtomicU64,
+        late_answers: AtomicBool,
+    }
+
+    async fn fixture_delayed(
+        mxid: &str,
+        behavior: Arc<std::sync::atomic::AtomicU16>,
+        delays: Arc<FixtureDelays>,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        fixture_server(mxid, None, behavior, None, Some(delays)).await
+    }
+
     async fn fixture_with_project_gate(
         mxid: &str,
         late_epoch: Option<Arc<AtomicBool>>,
         behavior: Arc<std::sync::atomic::AtomicU16>,
         project_gate: Option<Arc<ProjectResponseGate>>,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        fixture_server(mxid, late_epoch, behavior, project_gate, None).await
+    }
+
+    async fn fixture_server(
+        mxid: &str,
+        late_epoch: Option<Arc<AtomicBool>>,
+        behavior: Arc<std::sync::atomic::AtomicU16>,
+        project_gate: Option<Arc<ProjectResponseGate>>,
+        delays: Option<Arc<FixtureDelays>>,
     ) -> (
         String,
         Arc<std::sync::Mutex<Vec<(String, Value)>>>,
@@ -360,6 +396,7 @@ mod tests {
                 let late_epoch = late_epoch.clone();
                 let behavior = behavior.clone();
                 let project_gate = project_gate.clone();
+                let delays = delays.clone();
                 tokio::spawn(async move {
                     let mut raw = Vec::new();
                     let mut chunk = [0; 4096];
@@ -438,6 +475,19 @@ mod tests {
                     let short_proof = token.starts_with("sdk-short");
                     let aging_proof = token.starts_with("sdk-aging");
                     records.lock().unwrap().push((path.clone(), body));
+                    let (delay, late_answer) = delays.as_ref().map_or((Duration::ZERO, false), |delays| {
+                        let ms = match path.as_str() {
+                            "/hagency/api/v1/sessions/pasion" => delays.grant_ms.load(Ordering::Acquire),
+                            "/hagency/api/v1/sessions/current/renew" => {
+                                delays.renewal_ms.load(Ordering::Acquire)
+                            }
+                            _ => 0,
+                        };
+                        (Duration::from_millis(ms), delays.late_answers.load(Ordering::Acquire))
+                    });
+                    if !late_answer && !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
                     if path == "/hagency/api/v1/devices" && behavior.load(Ordering::Acquire) == 8 {
                         return; // The device registration committed, but its reply was lost.
                     }
@@ -596,6 +646,9 @@ mod tests {
                         "HTTP/1.1 {status} Fixture\r\n{proof_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
+                    if late_answer && !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
                     let _ = stream.write_all(response.as_bytes()).await;
                 });
             }
@@ -1140,17 +1193,18 @@ mod tests {
             .map(|(_, body)| body["fixtureAuthorizationWindow"].clone())
             .collect()
     }
-    #[tokio::test]
-    async fn a_sign_in_without_the_servers_date_asks_for_the_default_window_and_keeps_a_proof() {
-        // Behind a proxy that drops the date, on a server that grants two
-        // minutes when asked. The session started as if its answers had been
-        // dated: the first renewal asked for 120 s and was granted it, which
-        // this host could not read, and held its proof to 30 s from that
-        // request. The renewals after it asked for 30 s, the server kept the
-        // end it had given, and each proof was held to the first one's end:
-        // for about a minute the host had no proof, and every lease ended.
+    /// Signs in behind a proxy that drops the date, on a server that grants
+    /// two minutes when asked, renews twice, and checks that each renewal
+    /// asked for the default window and that the proof is held to 30 s from
+    /// the later request. The grant and each renewal reach the server
+    /// `grant_ms` and `renewal_ms` late, or their answers come back that late.
+    async fn undated_sign_in_keeps_a_proof(grant_ms: u64, renewal_ms: u64, late_answers: bool) {
         let mode = Arc::new(std::sync::atomic::AtomicU16::new(GRANTED_AS_ASKED_UNDATED));
-        let (origin, requests, task) = fixture_controlled("@owner:test", None, mode).await;
+        let delays = Arc::new(FixtureDelays::default());
+        delays.grant_ms.store(grant_ms, Ordering::Release);
+        delays.renewal_ms.store(renewal_ms, Ordering::Release);
+        delays.late_answers.store(late_answers, Ordering::Release);
+        let (origin, requests, task) = fixture_delayed("@owner:test", mode, delays).await;
         let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
         let source = Arc::new(Source {
             token: std::sync::Mutex::new("sdk-first".into()),
@@ -1175,12 +1229,42 @@ mod tests {
         login.forget_recent_check().await;
         let device = login.authorized_device().await.unwrap();
         // Held to 30 s from the later request, not to the earlier one's end.
-        assert!(device.valid_until >= sent + Duration::from_secs(30));
+        assert!(
+            device.valid_until >= sent + Duration::from_secs(30),
+            "grant {grant_ms} ms, renewals {renewal_ms} ms, late answers {late_answers}"
+        );
         let windows = renewal_windows(&requests);
         assert!(windows.len() >= 2, "{windows:?}");
         assert!(windows.iter().all(|window| window == "30000"), "{windows:?}");
         native.shutdown().await;
         task.abort();
+    }
+    #[tokio::test]
+    async fn a_sign_in_without_the_servers_date_asks_for_the_default_window_and_keeps_a_proof() {
+        // Behind a proxy that drops the date, on a server that grants two
+        // minutes when asked. The session started as if its answers had been
+        // dated: the first renewal asked for 120 s and was granted it, which
+        // this host could not read, and held its proof to 30 s from that
+        // request. The renewals after it asked for 30 s, the server kept the
+        // end it had given, and each proof was held to the first one's end:
+        // for about a minute the host had no proof, and every lease ended.
+        // A grant that reached the server late placed the session's end that
+        // much later than its proof here, and each renewal after it read as
+        // one whose end moved on by less than the time that passed: its proof
+        // was held short by as much, beyond two seconds.
+        for grant_ms in [0, 500, 2_000, 5_000] {
+            undated_sign_in_keeps_a_proof(grant_ms, 0, false).await;
+        }
+        undated_sign_in_keeps_a_proof(5_000, 0, true).await;
+    }
+    #[tokio::test]
+    async fn a_sign_in_without_the_servers_date_keeps_a_proof_through_slow_renewals() {
+        // A renewal that the caller waits for gets no answer after 8 s: the
+        // longest delay leaves that room for a loaded machine.
+        for renewal_ms in [500, 2_000, 4_000] {
+            undated_sign_in_keeps_a_proof(0, renewal_ms, false).await;
+        }
+        undated_sign_in_keeps_a_proof(0, 2_000, true).await;
     }
     #[tokio::test]
     async fn a_sign_in_on_a_clock_ahead_by_the_whole_window_names_it() {

@@ -177,8 +177,11 @@ impl ProofClock {
         // wall clock did not: a proof the server gave before the sleep reads
         // as over, as on a clock ahead of the server's, and its date says the
         // same. Nothing can be read of such an answer, and the request is
-        // asked again, as one that got none.
-        if (Sent { at: self.started, wall_ms: self.wall_started_ms }).slept_before(now, local_ms) {
+        // asked again, as one that got none. The monotonic clock is read once
+        // more after the wall clock, so that a thread held up between the two
+        // readings does not read as a sleep.
+        let wall_read = Instant::now();
+        if (Sent { at: self.started, wall_ms: self.wall_started_ms }).slept_before(wall_read, local_ms) {
             tracing::info!(
                 stage = "proof_clock",
                 request_ms = elapsed.as_millis() as u64,
