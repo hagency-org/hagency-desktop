@@ -471,6 +471,19 @@ fn failure(status: u16, code: &str) -> NativeError {
         code: code.into(),
     }
 }
+/// A failed SDK sign-in: unavailable when no answer decided it, a clock
+/// ahead of the server's by the whole window as at every other proof step,
+/// and otherwise refused.
+fn sign_in_failure(code: &str) -> NativeError {
+    if code == super::CLOCK_AHEAD_FAILURE.1 {
+        let (status, code) = super::CLOCK_AHEAD_FAILURE;
+        failure(status, code)
+    } else if code.ends_with("unavailable") {
+        failure(503, code)
+    } else {
+        failure(401, code)
+    }
+}
 /// What a failure says about the step that returned it.
 ///
 /// This is the one table of it. Whoever decides to wait, to send again, to
@@ -1651,10 +1664,7 @@ impl NativeOwner {
             }
             Err(e) => {
                 let _ = native.suspend().await;
-                Err(failure(
-                    if e.ends_with("unavailable") { 503 } else { 401 },
-                    e,
-                ))
+                Err(sign_in_failure(e))
             }
         }
     }
@@ -1715,9 +1725,7 @@ impl NativeOwner {
                             source.clone(),
                         )
                         .await
-                        .map_err(|e| {
-                            failure(if e.ends_with("unavailable") { 503 } else { 401 }, e)
-                        })?,
+                        .map_err(sign_in_failure)?,
                 ),
             };
             if let Some(next) = next {

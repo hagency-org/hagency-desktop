@@ -54,11 +54,20 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Codes that resolve without owner action. A root still locked by another
-/// process appears as `native_owner_state_unavailable`.
+/// Codes that are asked again: they resolve without owner action. A root
+/// still locked by another process appears as `native_owner_state_unavailable`.
+/// A clock ahead of the server's by the whole window needs the owner to set
+/// it, but nothing was refused: the sign-in is asked again and passes once the
+/// clock is set, while the code says to set it.
 pub(crate) fn retryable(code: &str) -> bool {
     code.ends_with("_unavailable")
-        || matches!(code, "server_unavailable" | "source_root_changed" | "native_owner_drain_required")
+        || matches!(
+            code,
+            "server_unavailable"
+                | "source_root_changed"
+                | "native_owner_drain_required"
+                | "execution_clock_ahead"
+        )
 }
 
 #[derive(Default)]
@@ -1471,6 +1480,8 @@ mod tests {
         assert!(retryable("native_owner_state_unavailable"));
         assert!(retryable("matrix_authorization_unavailable"));
         assert!(retryable("server_unavailable"));
+        // Until the clock is set; it was `authorization_time_window_unavailable`.
+        assert!(retryable("execution_clock_ahead"));
         for code in ["matrix_authorization_required", "matrix_account_mismatch", "current_profile_scope_changed", "native_resume_revoked"] {
             assert!(!retryable(code), "{code}");
         }

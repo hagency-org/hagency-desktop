@@ -19,7 +19,7 @@ use tokio::sync::Mutex;
 pub(super) mod matrix_creations;
 mod profiles;
 mod proof_clock;
-use proof_clock::ProofClock;
+use proof_clock::{ProofClock, Sent};
 pub(super) use proof_clock::server_date_ms;
 mod sdk_resume;
 mod shared_matrix;
@@ -64,9 +64,10 @@ struct RemoteSession {
     /// still while the computer sleeps; after a sleep past the end it still
     /// lay ahead. The proof is held to both (see `follow_wall_clock`).
     authorized_until_ms: u64,
-    /// What the last renewal of this process read of the proof it brought,
-    /// or the sign-in on the Matrix token of the grant (see `token_cut_end`).
-    /// None before either.
+    /// The read of a proof that the next renewal's proof is held against: of
+    /// the renewals of this process, or of the sign-in's grant, the one that
+    /// places the end of the server's session here the latest (see
+    /// `read_proof`). None before either.
     last_read: Option<ProofRead>,
     /// How far the end of the window, as the local clock reads it, lies beyond
     /// `authorized_until`: what the proof clock left out. Each renewal sets it;
@@ -89,8 +90,9 @@ struct RemoteSession {
 /// What the answers to a session's renewals said of the server's clock.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ServerClock {
-    /// The last one carried the server's date, or none came yet: a renewal
-    /// asks for the longer window.
+    /// The last one carried the server's date: a renewal asks for the longer
+    /// window. A session starts so only when the answers that made it carried
+    /// the date (`ServerClock::of`).
     Dated,
     /// The last one came without it: a renewal asks for the default window
     /// (see `proof_clock::requested_window_ms`).
@@ -104,8 +106,17 @@ enum ServerClock {
     Ahead { at: Instant, wall_ms: u64, dated: bool },
 }
 impl ServerClock {
+    /// What the answers that made a session said of the server's clock.
+    /// Without them, or when one came without the date, its first renewal
+    /// asks for the default window: a server that grants more makes the end
+    /// of its session lie further ahead than an undated proof can be held
+    /// to, and keeps that end while later renewals ask for less (see
+    /// `read_proof`).
+    fn of(dated: bool) -> Self {
+        if dated { Self::Dated } else { Self::Undated }
+    }
     /// Whether the last answer that said anything of the server's clock
-    /// carried its date; true while none has.
+    /// carried its date.
     fn dated(self) -> bool {
         !matches!(self, Self::Undated | Self::Ahead { dated: false, .. })
     }
@@ -275,68 +286,92 @@ fn stated_end(bodies: &[&Value]) -> u64 {
 }
 /// What was read of a proof of the session: where it ends here at the latest,
 /// the end the server stated for it, and when its request went out.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct ProofRead {
     end: Instant,
     stated: u64,
-    asked: Instant,
+    sent: Sent,
+    /// How much later than `end` the stated end may lie here when the server
+    /// counted the window from the request: as long as the request took, from
+    /// its send to its answer, since the server read its clock in between. A
+    /// read held to an earlier one (`read_proof`) keeps that one's.
+    slack: Duration,
 }
-/// Where a renewed proof that ends at `until` here ends at the latest: an
-/// undated one is also held by `token_cut_end` to the proof read before it.
-/// A dated one is counted by the server's date, which shows the window it
-/// counted.
-fn held_undated(
-    until: Instant,
-    dated: bool,
-    stated: u64,
-    asked: Instant,
-    read: Option<ProofRead>,
-) -> Instant {
-    match token_cut_end(stated, asked, read) {
-        Some(end) if !dated && end < until => {
-            tracing::debug!(
-                held_ms = end.saturating_duration_since(Instant::now()).as_millis() as u64,
-                read_ms = until.saturating_duration_since(Instant::now()).as_millis() as u64,
-                "An undated proof whose end the server moved on by less than the time since the proof read before it is held to that proof"
-            );
-            end
-        }
-        _ => until,
+/// How far apart two readings of where the server's session ends here may lie
+/// and still be read as one, beyond what the requests took (`ProofRead::slack`):
+/// a dated proof is charged the whole second its date rounds away, and every
+/// reading is cut to its millisecond.
+const READ_TOLERANCE: Duration = Duration::from_secs(2);
+/// Where a renewed proof (`read`, whose `end` the proof clock gave) ends here
+/// at the latest, and the read that the next one is held against.
+///
+/// A proof read with the server's date ends where that date counts it, and
+/// later proofs are held against it. One read without the date is held to the
+/// default window from its request (see `proof_clock::renewed_remaining_ms`),
+/// which ends here before the server's session only if the server counted
+/// that window from the request. It does not always: the server never moves a
+/// session's end back, so when the Matrix token's own expiry cuts a renewal,
+/// it keeps the end the session had, or moves it on by less than the time
+/// that passed. The read held against (`base`) places the stated end here
+/// (`chain_end`). When that lies before the proof's own end, the proof is
+/// held to it: always when the stated end did not move on since the base,
+/// and otherwise when it lies before by more than the base's request took and
+/// `READ_TOLERANCE`. The server counted the base's window at some moment
+/// between that request's send and its answer, so its end lies here up to
+/// that much later than the base's end. A base request that reached the
+/// server late makes the end of each later proof look as if it moved on by
+/// less than the time that passed, by as much as that request was late; such
+/// a proof is not cut for it.
+///
+/// The next proof is held against the read that places the session's end
+/// here the latest, which bounds it best: each earlier read still bounds it.
+/// So a read that places it much earlier than the base does is not taken, as
+/// after an answer to a request for a longer window, whose end the server
+/// keeps while later requests ask for the default one: held against that
+/// read, every later proof would end where it ends here, its request and 30
+/// seconds, until the server's clock passed that end.
+fn read_proof(base: Option<ProofRead>, read: ProofRead, dated: bool) -> (Instant, ProofRead) {
+    if dated {
+        return (read.end, read);
+    }
+    let Some((base, bound)) = base.and_then(|base| Some((base, chain_end(base, &read)?))) else {
+        return (read.end, read);
+    };
+    let kept = read.stated <= base.stated;
+    if bound < read.end && (kept || bound + base.slack + READ_TOLERANCE < read.end) {
+        tracing::debug!(
+            held_ms = bound.saturating_duration_since(Instant::now()).as_millis() as u64,
+            read_ms = read.end.saturating_duration_since(Instant::now()).as_millis() as u64,
+            kept,
+            "An undated proof whose end the server moved on by less than the time that passed is held to where the read before places that end"
+        );
+        return (bound, ProofRead { end: bound, slack: base.slack, ..read });
+    }
+    if bound <= read.end + READ_TOLERANCE {
+        (read.end, read)
+    } else {
+        (read.end, base)
     }
 }
-/// Where a proof the server stated to end at `stated`, asked for at `asked`,
-/// ends here at the latest, when the server counted no new window from its
-/// request. Without the server's date, the proof is held to the default
-/// window from its request (see `proof_clock::renewed_remaining_ms`), which
-/// ends before the server's own only if the server counted that window from
-/// the request. It does not always: it never moves a session's end back, so
-/// a renewal whose proof ends sooner than the session, as one does when the
-/// token's own expiry cuts it, keeps the session's end, and one cut that way
-/// moves it on by less than the time that passed. So when `stated` lies less
-/// far beyond the end stated for the proof read before (`read`) than `asked`
-/// lies after that proof's request, the proof is held to that one's end here,
-/// moved on by as much as the stated end moved. That end lies here no later
-/// than the server's, so this one does too. None when the stated end moved
-/// on at least as far as time did: when the end stated before lay a whole
-/// default window or more after its own request, the new one then lies at
-/// least that far after this request, and the default window counted from it
-/// ends first. None as well for the first proof of this process, when
-/// nothing was read before, and when either proof has no stated end.
-fn token_cut_end(stated: u64, asked: Instant, read: Option<ProofRead>) -> Option<Instant> {
-    let read = read?;
-    if [stated, read.stated].iter().any(|end| *end == 0 || *end == u64::MAX) {
+/// Where the end that `read` states lies here at the earliest, by `base`: as
+/// far beyond the base's end as the stated end moved on. The base's end lies
+/// here no later than the end the server stated for it, and the two clocks
+/// run alike, so this end does too. None when `base` says nothing of it: a
+/// sleep of this computer came between the two requests, which the
+/// monotonic clock does not count and the server's clock does, or either
+/// proof has no stated end.
+fn chain_end(base: ProofRead, read: &ProofRead) -> Option<Instant> {
+    if [base.stated, read.stated].iter().any(|end| *end == 0 || *end == u64::MAX)
+        || base.sent.slept_before(read.sent.at, read.sent.wall_ms)
+    {
         return None;
     }
-    let since = asked.checked_duration_since(read.asked)?;
-    match stated.checked_sub(read.stated) {
-        Some(moved) => {
-            let moved = Duration::from_millis(moved);
-            (moved < since).then(|| read.end.checked_add(moved).unwrap_or(read.end))
-        }
+    match read.stated.checked_sub(base.stated) {
+        Some(on) => base.end.checked_add(Duration::from_millis(on)),
         None => Some(
-            read.end
-                .checked_sub(Duration::from_millis(read.stated - stated))
-                .unwrap_or(asked.min(read.end)),
+            base.end
+                .checked_sub(Duration::from_millis(base.stated - read.stated))
+                .unwrap_or(read.sent.at.min(base.end)),
         ),
     }
 }
@@ -1132,7 +1167,7 @@ async fn renew(session: &mut RemoteSession) -> Result<(), Error> {
             return Err(Error::Unauthorized);
         }
     }
-    let request_started = Instant::now();
+    let request_sent = Sent::now();
     let renewal_response = client
         .post(
             server
@@ -1156,23 +1191,17 @@ async fn renew(session: &mut RemoteSession) -> Result<(), Error> {
             renewal_response.status().as_u16()
         );
     }
-    let (renewed, clock) = proof_answer(request_started, renewal_response)
+    let (renewed, clock) = proof_answer(request_sent, renewal_response)
         .await
         .map_err(|refusal| renewal_refused(refusal, session.proof_ended()))?;
+    let took = request_sent.at.elapsed();
     // The next renewal asks for the window this answer could show.
-    session.server_clock = if clock.dated() {
-        ServerClock::Dated
-    } else {
-        ServerClock::Undated
-    };
+    session.server_clock = ServerClock::of(clock.dated());
     // The server's session now ends with this proof, by its clock too.
     let mut stated = stated_end(&[&renewed]);
-    let mut asked = request_started;
     session.authorized_until_ms = session.authorized_until_ms.min(stated);
-    let (mut until, mut taken) = match clock.bounds(&renewed) {
-        Ok((until, taken)) => {
-            (held_undated(until, clock.dated(), stated, asked, session.last_read), taken)
-        }
+    let (until, mut taken) = match clock.bounds(&renewed) {
+        Ok(bounds) => bounds,
         Err(refusal) => {
             // The server answered with a proof this host cannot use, one that
             // has no time left for instance. Its session ends with that proof
@@ -1188,6 +1217,9 @@ async fn renew(session: &mut RemoteSession) -> Result<(), Error> {
             return Err(unusable_proof(refusal));
         }
     };
+    // Held against what the renewals before read (see `read_proof`).
+    let read = ProofRead { end: until, stated, sent: request_sent, slack: took };
+    let (mut until, mut base) = read_proof(session.last_read, read, clock.dated());
     // The server has answered, and its session now ends with this proof. If
     // a later step gets no answer, the proof that stays in hand is the one
     // the server holds: an earlier one that ran longer no longer stands.
@@ -1227,17 +1259,16 @@ async fn renew(session: &mut RemoteSession) -> Result<(), Error> {
             .await
             {
                 Ok(refreshed) => {
-                    // Read against the proof this renewal just brought: a
+                    // Read against what this renewal just read as well: a
                     // source may give the same token back.
-                    let just_read = ProofRead { end: until, stated, asked };
-                    until = held_undated(
-                        refreshed.until,
-                        refreshed.dated,
-                        refreshed.stated,
-                        refreshed.asked,
-                        Some(just_read),
-                    );
-                    (taken, stated, asked) = (refreshed.taken, refreshed.stated, refreshed.asked);
+                    let read = ProofRead {
+                        end: refreshed.until,
+                        stated: refreshed.stated,
+                        sent: refreshed.sent,
+                        slack: refreshed.took,
+                    };
+                    (until, base) = read_proof(Some(base), read, refreshed.dated);
+                    (taken, stated) = (refreshed.taken, refreshed.stated);
                     proof_window = window_left(until, taken);
                     // The window a fresh token gets, also when the server now
                     // grants a shorter one than before.
@@ -1293,7 +1324,7 @@ async fn renew(session: &mut RemoteSession) -> Result<(), Error> {
     }
     session.authorized_until = until.min(identity_until).min(session.oauth_expires);
     session.authorized_until_ms = stated.min(stated_end(&[&identity]));
-    session.last_read = Some(ProofRead { end: until, stated, asked });
+    session.last_read = Some(base);
     session.clock_allowance = window.saturating_duration_since(session.authorized_until);
     session.full_window = session.full_window.max(proof_window);
     session.checked = Instant::now();
@@ -1381,12 +1412,14 @@ pub(crate) fn proof_refused<E>(
 }
 /// The proof a renewal with a refreshed token brought: its end here and what
 /// the proof clock left out of its window, the end the server stated, when
-/// its request went out, and whether the answer carried the server's date.
+/// its request went out and how long it took, and whether the answer carried
+/// the server's date.
 struct RefreshedProof {
     until: Instant,
     taken: Duration,
     stated: u64,
-    asked: Instant,
+    sent: Sent,
+    took: Duration,
     dated: bool,
 }
 /// Has the SDK refresh its token and renews the proof with the new one, asking
@@ -1414,7 +1447,7 @@ async fn renew_with_refreshed_token(
     if refreshed.client_id != client_id || refreshed.access_token.is_empty() {
         return Err(Error::Unauthorized);
     }
-    let request_started = Instant::now();
+    let request_sent = Sent::now();
     let response = client
         .post(
             server
@@ -1435,15 +1468,17 @@ async fn renew_with_refreshed_token(
             response.status().as_u16()
         );
     }
-    let (refreshed, clock) = proof_answer(request_started, response)
+    let (refreshed, clock) = proof_answer(request_sent, response)
         .await
         .map_err(|refusal| renewal_refused(refusal, proof_ended))?;
+    let took = request_sent.at.elapsed();
     let (until, taken) = clock.bounds(&refreshed).map_err(unusable_proof)?;
     Ok(RefreshedProof {
         until,
         taken,
         stated: stated_end(&[&refreshed]),
-        asked: request_started,
+        sent: request_sent,
+        took,
         dated: clock.dated(),
     })
 }
@@ -1514,15 +1549,15 @@ async fn response(response: reqwest::Response) -> Result<Value, &'static str> {
     }
     Ok(value)
 }
-async fn proof_response(started: Instant, reply: reqwest::Response) -> Result<(Value, ProofClock), &'static str> {
-    let clock = ProofClock::new(started, reply.headers());
+async fn proof_response(sent: Sent, reply: reqwest::Response) -> Result<(Value, ProofClock), &'static str> {
+    let clock = ProofClock::new(sent, reply.headers());
     Ok((response(reply).await?, clock))
 }
 async fn get_identity(client: &Client, server: &Url, token: &str) -> Result<(Value, ProofClock), &'static str> {
-    let started = Instant::now();
+    let sent = Sent::now();
     let reply = client.get(server.join("/hagency/api/v1/identity").unwrap())
         .bearer_auth(token).send().await.map_err(|_| "server_unavailable")?;
-    proof_response(started, reply).await
+    proof_response(sent, reply).await
 }
 /// The server's answer to a step of the session renewal, or its refusal with
 /// the status and code it gave, which `renewal_refused` reads by `said()`. The
@@ -1552,10 +1587,10 @@ async fn answer(reply: reqwest::Response) -> Result<Value, NativeError> {
     Err(renewal_failure(status, code))
 }
 async fn proof_answer(
-    started: Instant,
+    sent: Sent,
     reply: reqwest::Response,
 ) -> Result<(Value, ProofClock), NativeError> {
-    let clock = ProofClock::new(started, reply.headers());
+    let clock = ProofClock::new(sent, reply.headers());
     Ok((answer(reply).await?, clock))
 }
 async fn identity_answer(
@@ -1563,14 +1598,14 @@ async fn identity_answer(
     server: &Url,
     token: &str,
 ) -> Result<(Value, ProofClock), NativeError> {
-    let started = Instant::now();
+    let sent = Sent::now();
     let reply = client
         .get(server.join("/hagency/api/v1/identity").unwrap())
         .bearer_auth(token)
         .send()
         .await
         .map_err(|_| renewal_failure(503, "server_unavailable"))?;
-    proof_answer(started, reply).await
+    proof_answer(sent, reply).await
 }
 fn cookie(req: &Request, name: &str) -> Option<String> {
     req.headers()
@@ -1926,8 +1961,9 @@ async fn finish(req: &mut Request, depot: &Depot) -> Result<(String, Value), &'s
     let (token, refresh_token, oauth_lifetime) = oauth_credentials(&tokens)?;
     let mut issued_session = String::new();
     let completed = async {
+        let grant_sent = Sent::now();
         let (grant, grant_clock) = proof_response(
-            Instant::now(),
+            grant_sent,
             client
                 .post(server.join("/hagency/api/v1/sessions/pasion").unwrap())
                 .json(&json!({"accessToken":token}))
@@ -1936,6 +1972,7 @@ async fn finish(req: &mut Request, depot: &Depot) -> Result<(String, Value), &'s
                 .map_err(|_| "server_unavailable")?,
         )
         .await?;
+        let grant_took = grant_sent.at.elapsed();
         let session_token = grant["token"]
             .as_str()
             .filter(|t| t.len() == 64)
@@ -1944,6 +1981,7 @@ async fn finish(req: &mut Request, depot: &Depot) -> Result<(String, Value), &'s
         let verified = async {
             let (identity, identity_clock) = get_identity(&client, &server, session_token).await?;
             let authorized_until = grant_clock.deadline(&grant)?.min(identity_clock.deadline(&identity)?);
+            let dated = grant_clock.dated() && identity_clock.dated();
             identity["userId"]
                 .as_str()
                 .filter(|v| !v.is_empty() && v.len() <= 128)
@@ -1996,13 +2034,13 @@ async fn finish(req: &mut Request, depot: &Depot) -> Result<(String, Value), &'s
             }
             Ok((
                 identity.clone(),
-                authorized_until,
+                (authorized_until, dated),
                 user.to_owned(),
                 subject.to_owned(),
             ))
         }
         .await;
-        let (identity, authorized_until, user, subject) = verified?;
+        let (identity, (authorized_until, dated), user, subject) = verified?;
         if pending.known_identity_only {
             console
                 .0
@@ -2050,11 +2088,16 @@ async fn finish(req: &mut Request, depot: &Depot) -> Result<(String, Value), &'s
                 oauth_expires: Instant::now() + oauth_lifetime,
                 authorized_until: authorized_until.min(Instant::now() + oauth_lifetime),
                 authorized_until_ms: stated_end(&[&grant, &identity]),
-                last_read: None,
+                last_read: Some(ProofRead {
+                    end: authorized_until,
+                    stated: stated_end(&[&grant]),
+                    sent: grant_sent,
+                    slack: grant_took,
+                }),
                 clock_allowance: std::time::Duration::ZERO,
                 full_window: std::time::Duration::ZERO,
                 sdk_refreshed: None,
-                server_clock: ServerClock::Dated,
+                server_clock: ServerClock::of(dated),
                 invalidated: false,
                 binding: pending.binding.clone(),
                 checked: Instant::now(),
@@ -2109,7 +2152,7 @@ async fn register_device(
     user_id: &str,
 ) -> Result<(Value, AuthorizedDevice), &'static str> {
     let (value, clock) = proof_response(
-        Instant::now(),
+        Sent::now(),
         client
             .post(server.join("/hagency/api/v1/devices").unwrap())
             .bearer_auth(token)
@@ -3354,31 +3397,133 @@ mod renewal_reading_tests {
     #[test]
     fn a_proof_whose_end_moved_on_by_less_than_the_time_that_passed_is_held_to_the_one_read_before() {
         let before = Instant::now();
+        let wall = wall_now_ms();
         let s = Duration::from_secs;
-        // The proof read before: asked at `before`, stated to end at
-        // 1 030 000, held here to 30 s from its request.
-        let read = Some(ProofRead { end: before + s(30), stated: 1_030_000, asked: before });
-        let asked = before + s(5);
-        // A new window: the stated end moved on as far as time did, or more.
-        assert_eq!(token_cut_end(1_035_000, asked, read), None);
-        assert_eq!(token_cut_end(1_036_000, asked, read), None);
+        // A read whose request went out `at` seconds after `before`, stated
+        // to end at `stated`, held here to `end` seconds after `before`.
+        let read = |at: u64, stated: u64, end: u64| ProofRead {
+            end: before + s(end),
+            stated,
+            sent: Sent { at: before + s(at), wall_ms: wall + at * 1_000 },
+            slack: Duration::ZERO,
+        };
+        let held = |base, read: ProofRead| read_proof(Some(base), read, false);
+        // The proof read before, held to 30 s from its request.
+        let base = read(0, 1_030_000, 30);
+        // A new window: the stated end moved on as far as time did, or a
+        // little more; it is held to 30 s from its own request, and the
+        // next one is read against it.
+        let moved = read(5, 1_035_000, 35);
+        assert_eq!(held(base, moved), (before + s(35), moved));
+        let further = read(5, 1_036_000, 35);
+        assert_eq!(held(base, further), (before + s(35), further));
         // The token's own end within the window: the server kept the
         // session's end, or moved it on by less than the 5 s that passed.
-        assert_eq!(token_cut_end(1_030_000, asked, read), Some(before + s(30)));
-        assert_eq!(token_cut_end(1_032_000, asked, read), Some(before + s(32)));
-        // An end stated earlier than the one in hand, moved back as far.
-        assert_eq!(token_cut_end(1_029_000, asked, read), Some(before + s(29)));
+        let kept = read(5, 1_030_000, 35);
+        assert_eq!(held(base, kept), (before + s(30), read(5, 1_030_000, 30)));
+        let short = read(5, 1_032_000, 35);
+        assert_eq!(held(base, short), (before + s(32), read(5, 1_032_000, 32)));
+        // An end stated earlier than the one before, moved back as far.
+        let back = read(5, 1_029_000, 35);
+        assert_eq!(held(base, back).0, before + s(29));
+        // Less than the two seconds that round trips and a dated second
+        // explain, when the end moved on at all.
+        let near = read(5, 1_033_500, 35);
+        assert_eq!(held(base, near), (before + s(35), near));
         // Nothing to read against before the first renewal of this process,
-        // nor when either proof has no stated end.
-        assert_eq!(token_cut_end(1_030_000, asked, None), None);
-        assert_eq!(token_cut_end(u64::MAX, asked, read), None);
-        let unstated = Some(ProofRead { end: before + s(30), stated: u64::MAX, asked: before });
-        assert_eq!(token_cut_end(1_030_000, asked, unstated), None);
+        // across a sleep of this computer, or when either proof has no
+        // stated end.
+        assert_eq!(read_proof(None, kept, false), (before + s(35), kept));
+        let slept = ProofRead { sent: Sent { at: before + s(5), wall_ms: wall + 65_000 }, ..kept };
+        assert_eq!(held(base, slept), (before + s(35), slept));
+        let unstated = ProofRead { stated: u64::MAX, ..kept };
+        assert_eq!(held(base, unstated), (before + s(35), unstated));
+        assert_eq!(held(ProofRead { stated: u64::MAX, ..base }, kept), (before + s(35), kept));
         // Only an undated proof is held so: a dated one is counted by the
         // server's date.
-        assert_eq!(held_undated(asked + s(30), false, 1_030_000, asked, read), before + s(30));
-        assert_eq!(held_undated(asked + s(30), true, 1_030_000, asked, read), asked + s(30));
-        assert_eq!(held_undated(asked + s(30), false, 1_035_000, asked, read), asked + s(30));
+        assert_eq!(read_proof(Some(base), kept, true), (before + s(35), kept));
+    }
+
+    #[test]
+    fn a_proof_read_after_a_request_that_reached_the_server_late_is_not_held_short() {
+        let before = Instant::now();
+        let wall = wall_now_ms();
+        let s = Duration::from_secs;
+        let read = |at: u64, stated: u64, end: u64| ProofRead {
+            end: before + s(end),
+            stated,
+            sent: Sent { at: before + s(at), wall_ms: wall + at * 1_000 },
+            slack: Duration::ZERO,
+        };
+        let held = |base, read: ProofRead| read_proof(Some(base), read, false);
+        // The base's request went out at 0 s and was answered at 5 s. The
+        // server counted its window when it got it, 5 s late: the end it
+        // stated lies here at 35 s, not at the 30 s the base is held to.
+        let late = ProofRead { slack: s(5), ..read(0, 1_030_000, 30) };
+        // The next request went out at 8 s and reached the server at once.
+        // Its stated end moved on 3 s while 8 s passed since the base's
+        // request: as far as time passed since the base's answer. Held
+        // against the base's send it read as cut by 5 s, and its proof and
+        // every one held to it ended 5 s early.
+        let prompt = read(8, 1_033_000, 38);
+        assert_eq!(held(late, prompt), (before + s(38), prompt));
+        // A stated end that moved on by less than the time since the base's
+        // answer, by more than the tolerance, is still held to where the
+        // base places it, and the read held so keeps the base's slack.
+        let short = read(10, 1_031_000, 40);
+        assert_eq!(
+            held(late, short),
+            (before + s(31), ProofRead { end: before + s(31), slack: s(5), ..short })
+        );
+        // The proof after it, which the server gave a full window again, is
+        // read against the read held so, and is not held short for the late
+        // request either.
+        let next = read(12, 1_037_000, 42);
+        assert_eq!(held(held(late, short).1, next), (before + s(42), next));
+        // An end the server kept is held to the base's whatever the request
+        // took.
+        let kept = read(8, 1_030_000, 38);
+        assert_eq!(held(late, kept).0, before + s(30));
+    }
+
+    #[test]
+    fn an_undated_proof_in_the_shadow_of_a_longer_window_is_read_against_the_proof_that_bounds_it_best() {
+        let before = Instant::now();
+        let wall = wall_now_ms();
+        let s = Duration::from_secs;
+        let read = |at: u64, stated: u64, end: u64| ProofRead {
+            end: before + s(end),
+            stated,
+            sent: Sent { at: before + s(at), wall_ms: wall + at * 1_000 },
+            slack: Duration::ZERO,
+        };
+        // A dated answer granted 120 s, and its date places that end here.
+        let dated = read(0, 1_120_000, 120);
+        assert_eq!(read_proof(None, dated, true), (before + s(120), dated));
+        // The next answer lost its date. It was asked for 120 s too, and the
+        // server moved its end on by the 5 s that passed; without the date
+        // the proof is held to 30 s from its request. Its end lies here 90 s
+        // later than that, so the dated read still bounds the next ones best.
+        let loose = read(5, 1_125_000, 35);
+        assert_eq!(read_proof(Some(dated), loose, false), (before + s(35), dated));
+        // The renewals after it ask for 30 s, and the server keeps the end it
+        // gave. Held against the undated read, each was held to its end, 35 s
+        // after `before`: the proof ran out a minute before the server's
+        // session did, every lease with it, and each later renewal read the
+        // same until the server's clock passed that end.
+        for at in [20, 40, 60, 80] {
+            let kept = read(at, 1_125_000, at + 30);
+            assert_eq!(read_proof(Some(dated), kept, false), (before + s(at + 30), dated), "{at}");
+        }
+        // Once the server's own window passes that end, the stated end moves
+        // on with time, and the newer read bounds as well as the dated one.
+        let moving = read(96, 1_126_000, 126);
+        assert_eq!(read_proof(Some(dated), moving, false), (before + s(126), moving));
+        // Had the token's own end kept the server's end where the undated
+        // read left it, a proof read later than 30 s before it is held to
+        // where the dated read places it.
+        let kept = read(100, 1_125_000, 130);
+        assert_eq!(read_proof(Some(dated), kept, false).0, before + s(125));
     }
 
     #[tokio::test]
@@ -3416,6 +3561,55 @@ mod renewal_reading_tests {
         assert_eq!(session.authorized_until, first);
         assert_eq!(session.authorized_until_ms, end);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn renewals_after_the_answers_lost_their_date_keep_a_proof_while_the_server_keeps_a_longer_end() {
+        let (listener, origin) = bind().await;
+        let identity = |until: u64| json!({"mxid":"@owner:test","subject":"subject","clientId":"client","issuer":format!("{origin}auth/"),"userId":"owner","validUntilMs": until});
+        // A dated answer grants the 120 s asked for. The next answer lost its
+        // date on the way: it was asked for 120 s too, the server moved its
+        // end on, and without the date its proof is held to 30 s from the
+        // request. The renewals after it ask for 30 s, and the server keeps
+        // the end it gave, which lies 90 s beyond what this host holds.
+        let date = wall_now_ms();
+        let long = date + 120_000;
+        let server = serve_dated(listener, vec![
+            (200, json!({"validUntilMs": long}), Some(date)),
+            (200, identity(long), Some(date)),
+            (200, json!({"validUntilMs": long + 1_000}), None),
+            (200, identity(long + 1_000), None),
+            (200, json!({"validUntilMs": long + 1_000}), None),
+            (200, identity(long + 1_000), None),
+        ]);
+        let mut session = session_at(&origin, Instant::now() + Duration::from_secs(20), wall_now_ms() + 20_000);
+        session.checked = Instant::now() - Duration::from_secs(30);
+        renew(&mut session).await.unwrap();
+        assert!(session.authorized_until > Instant::now() + Duration::from_secs(100));
+        session.checked = Instant::now() - Duration::from_secs(30);
+        renew(&mut session).await.unwrap();
+        assert!(session.authorized_until <= Instant::now() + Duration::from_secs(30));
+        assert_eq!(session.server_clock, ServerClock::Undated);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        session.checked = Instant::now() - Duration::from_secs(30);
+        let sent = Instant::now();
+        renew(&mut session).await.unwrap();
+        // Held to 30 s from its own request. It was held to the end of the
+        // undated proof before it, 300 ms earlier, and each renewal after it
+        // the same, until the server's clock passed its end less 30 s: the
+        // proof here, and every lease cut to it, ended for about a minute
+        // while the server's session ran on.
+        assert!(session.authorized_until >= sent + Duration::from_secs(30));
+        assert_eq!(session.authorized_until_ms, long + 1_000);
+        let asked = |window: &str| Some(window.to_owned());
+        assert_eq!(server.await.unwrap(), [
+            (RENEW.to_owned(), asked("120000")),
+            (IDENTITY.to_owned(), None),
+            (RENEW.to_owned(), asked("120000")),
+            (IDENTITY.to_owned(), None),
+            (RENEW.to_owned(), asked("30000")),
+            (IDENTITY.to_owned(), None),
+        ]);
     }
 
     #[tokio::test]
