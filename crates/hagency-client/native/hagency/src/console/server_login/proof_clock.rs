@@ -33,9 +33,42 @@ pub(super) fn requested_window_ms(dated: bool) -> u64 {
 /// `clock_ahead`). It is decided, unlike a proof with no time left: asked
 /// again, every proof the server gives reads the same until the clock is set.
 pub(in crate::console) const CLOCK_AHEAD: &str = super::CLOCK_AHEAD_FAILURE.1;
+/// An answer read across a sleep of this computer (see `Sent::slept_before`):
+/// as one with no time left, it is no answer, and is asked again.
+pub(super) const ACROSS_SLEEP: &str = "authorization_time_window_unavailable";
+
+/// When a request went out, on the monotonic clock and on the wall clock. The
+/// monotonic clock stands still while the computer sleeps and the wall clock
+/// does not, so the two together show a request that a sleep came across.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Sent {
+    pub(super) at: Instant,
+    pub(super) wall_ms: u64,
+}
+
+impl Sent {
+    pub(super) fn now() -> Self {
+        Self { at: Instant::now(), wall_ms: super::wall_now_ms() }
+    }
+
+    /// Whether the wall clock ran on by more than the monotonic clock between
+    /// this send and a later reading of both, `later_at` and `later_wall_ms`
+    /// (another send, or now): a sleep came between them, or the wall clock
+    /// was set forward. Two seconds are left for the two clocks to disagree.
+    pub(super) fn slept_before(&self, later_at: Instant, later_wall_ms: u64) -> bool {
+        let monotonic = later_at.saturating_duration_since(self.at).as_millis() as u64;
+        later_wall_ms.saturating_sub(self.wall_ms) > monotonic.saturating_add(SLEEP_TOLERANCE_MS)
+    }
+}
+
+/// How far the wall clock may run ahead of the monotonic clock before a sleep
+/// is assumed to lie between two readings of both.
+const SLEEP_TOLERANCE_MS: u64 = 2_000;
 
 pub(super) struct ProofClock {
     started: Instant,
+    /// The wall clock when the request went out (see `Sent`).
+    wall_started_ms: u64,
     server_second_ms: Option<u64>,
     /// Whether the answer says it was not served from a store
     /// (`fresh_answer`), with or without its date.
@@ -68,11 +101,12 @@ pub(in crate::console) fn server_date_ms(headers: &HeaderMap) -> Option<u64> {
 }
 
 impl ProofClock {
-    pub(super) fn new(started: Instant, headers: &HeaderMap) -> Self {
+    pub(super) fn new(sent: Sent, headers: &HeaderMap) -> Self {
         // Only use the date on this fresh, non-storable authorization response.
         // An undated response retains the original local-clock check.
         Self {
-            started,
+            started: sent.at,
+            wall_started_ms: sent.wall_ms,
             server_second_ms: server_date_ms(headers),
             fresh: fresh_answer(headers),
         }
@@ -93,10 +127,10 @@ impl ProofClock {
 
     /// The deadline of a proof of a sign-in, which asks for no longer window.
     /// It is read as the answer to a renewal is: an undated proof is held to
-    /// the default window from the send (see `renewed_remaining_ms`). Only a
-    /// clock ahead keeps the code it had here.
+    /// the default window from the send (see `renewed_remaining_ms`), and a
+    /// clock ahead of the server's by the whole window is named (`CLOCK_AHEAD`).
     pub(super) fn deadline_ms(&self, until: u64) -> Result<Instant, &'static str> {
-        self.bounds_ms(until, false).map(|(deadline, _)| deadline)
+        self.bounds_ms(until).map(|(deadline, _)| deadline)
     }
 
     /// The proof's deadline, and how much of its window the deadline leaves
@@ -115,7 +149,6 @@ impl ProofClock {
             body["validUntilMs"]
                 .as_u64()
                 .ok_or("invalid_server_response")?,
-            true,
         )
     }
 
@@ -133,24 +166,38 @@ impl ProofClock {
             .checked_add(Duration::from_millis(window.checked_sub(1_000)?))
     }
 
-    fn bounds_ms(&self, until: u64, renewal: bool) -> Result<(Instant, Duration), &'static str> {
+    fn bounds_ms(&self, until: u64) -> Result<(Instant, Duration), &'static str> {
         let now = Instant::now();
         let local_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "invalid_local_clock")?
             .as_millis() as u64;
         let elapsed = now.duration_since(self.started);
+        // The monotonic clock stood still while the computer slept, and the
+        // wall clock did not: a proof the server gave before the sleep reads
+        // as over, as on a clock ahead of the server's, and its date says the
+        // same. Nothing can be read of such an answer, and the request is
+        // asked again, as one that got none.
+        if (Sent { at: self.started, wall_ms: self.wall_started_ms }).slept_before(now, local_ms) {
+            tracing::info!(
+                stage = "proof_clock",
+                request_ms = elapsed.as_millis() as u64,
+                wall_ms = local_ms.saturating_sub(self.wall_started_ms),
+                "An answer came across a sleep of this computer, or a wall clock set forward; it is read as no answer and asked again"
+            );
+            return Err(ACROSS_SLEEP);
+        }
         if let Some(ahead) = self
             .server_second_ms
             .and_then(|server| clock_lead_ms(local_ms, server, elapsed))
         {
             say_clock_lead(ahead);
         }
-        // A sign-in and a renewal read the window by one rule; `renewal` only
-        // names a clock ahead.
+        // A sign-in and a renewal read the window by one rule, and both name a
+        // clock ahead.
         let remaining = renewed_remaining_ms(until, local_ms, self.server_second_ms, elapsed);
         let remaining = remaining.ok_or_else(|| {
-            if renewal && clock_ahead(until, local_ms, self.server_second_ms, elapsed, self.fresh) {
+            if clock_ahead(until, local_ms, self.server_second_ms, elapsed, self.fresh) {
                 CLOCK_AHEAD
             } else {
                 "authorization_time_window_unavailable"
@@ -273,9 +320,9 @@ fn remaining_ms(
 /// proof of the default window or longer ends here first, on a clock behind
 /// as well. The server does not move the session's end back for a proof that
 /// ends sooner, as one does near the token's own expiry, and keeps the end it
-/// had: the renewal holds such an answer to the proof in hand (see
-/// `token_cut_end` in `server_login`). The next renewal asks for the default
-/// window only (see `requested_window_ms`).
+/// had: the renewal holds such an answer to where an earlier read places that
+/// end (see `read_proof` in `server_login`). The next renewal asks for the
+/// default window only (see `requested_window_ms`).
 fn renewed_remaining_ms(
     until: u64,
     local_ms: u64,
@@ -329,6 +376,24 @@ fn clock_ahead(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A clock for an answer to a request that went out at `started`, with
+    /// the wall clock read as the monotonic clock ran since.
+    fn test_clock(started: Instant, server_second_ms: Option<u64>, fresh: bool) -> ProofClock {
+        ProofClock {
+            started,
+            wall_started_ms: sent_at(started).wall_ms,
+            server_second_ms,
+            fresh,
+        }
+    }
+
+    /// A request that went out at `started`, with the wall clock read as the
+    /// monotonic clock ran since.
+    fn sent_at(started: Instant) -> Sent {
+        let wall_ms = super::super::wall_now_ms() - started.elapsed().as_millis() as u64;
+        Sent { at: started, wall_ms }
+    }
 
     #[test]
     fn a_stated_end_that_has_passed_falls_on_now() {
@@ -432,25 +497,25 @@ mod tests {
         let mut headers = HeaderMap::new();
         let started = Instant::now();
         headers.insert(DATE, "Thu, 01 Jan 1970 00:02:12 GMT".parse().unwrap());
-        assert_eq!(ProofClock::new(started, &headers).server_second_ms, None);
+        assert_eq!(ProofClock::new(sent_at(started), &headers).server_second_ms, None);
         headers.insert(CACHE_CONTROL, "private, no-store".parse().unwrap());
         assert_eq!(
-            ProofClock::new(started, &headers).server_second_ms,
+            ProofClock::new(sent_at(started), &headers).server_second_ms,
             Some(132_000)
         );
-        assert!(ProofClock::new(started, &headers).fresh);
+        assert!(ProofClock::new(sent_at(started), &headers).fresh);
         headers.insert(AGE, "2".parse().unwrap());
-        assert_eq!(ProofClock::new(started, &headers).server_second_ms, None);
-        assert!(!ProofClock::new(started, &headers).fresh);
+        assert_eq!(ProofClock::new(sent_at(started), &headers).server_second_ms, None);
+        assert!(!ProofClock::new(sent_at(started), &headers).fresh);
         headers.remove(AGE);
         headers.append(DATE, "Thu, 01 Jan 1970 00:02:13 GMT".parse().unwrap());
-        assert_eq!(ProofClock::new(started, &headers).server_second_ms, None);
+        assert_eq!(ProofClock::new(sent_at(started), &headers).server_second_ms, None);
         // Without its date, an answer still says whether it is fresh.
         headers.remove(DATE);
-        let undated = ProofClock::new(started, &headers);
+        let undated = ProofClock::new(sent_at(started), &headers);
         assert!(undated.fresh && undated.server_second_ms.is_none());
         headers.remove(CACHE_CONTROL);
-        assert!(!ProofClock::new(started, &headers).fresh);
+        assert!(!ProofClock::new(sent_at(started), &headers).fresh);
     }
 
     #[test]
@@ -459,7 +524,7 @@ mod tests {
         let started = Instant::now();
         // This computer's clock is ten seconds ahead of the server's, which
         // grants a thirty-second window.
-        let ahead = ProofClock { started, server_second_ms: Some(now_ms - 10_000), fresh: true };
+        let ahead = test_clock(started, Some(now_ms - 10_000), true);
         let fresh = serde_json::json!({"validUntilMs": now_ms + 20_000});
         let (deadline, _) = ahead.bounds(&fresh).unwrap();
         // The deadline is cut by the clock that is ahead: by it alone, every
@@ -474,7 +539,7 @@ mod tests {
         let short = serde_json::json!({"validUntilMs": now_ms + 5_000});
         assert_eq!(ahead.counted_end(&short), Some(started + Duration::from_secs(14)));
         // A clock that is behind: both ends are the window.
-        let behind = ProofClock { started, server_second_ms: Some(now_ms + 10_000), fresh: true };
+        let behind = test_clock(started, Some(now_ms + 10_000), true);
         let fresh = serde_json::json!({"validUntilMs": now_ms + 40_000});
         let (deadline, _) = behind.bounds(&fresh).unwrap();
         assert!(deadline <= started + Duration::from_secs(29));
@@ -487,7 +552,7 @@ mod tests {
             ahead.counted_end(&long),
             Some(started + Duration::from_millis(MAX_REQUESTED_WINDOW_MS - 1_000))
         );
-        let undated = ProofClock { started, server_second_ms: None, fresh: true };
+        let undated = test_clock(started, None, true);
         assert_eq!(undated.counted_end(&fresh), None);
         assert_eq!(ahead.counted_end(&serde_json::json!({"validUntilMs": now_ms - 20_000})), None);
         assert_eq!(ahead.counted_end(&serde_json::json!({})), None);
@@ -510,10 +575,63 @@ mod tests {
         // As the bounds of an answer read it.
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
         let proof = serde_json::json!({"validUntilMs": now_ms - 10_000});
-        let ahead = ProofClock { started: Instant::now(), server_second_ms: Some(now_ms - 40_000), fresh: true };
+        let ahead = test_clock(Instant::now(), Some(now_ms - 40_000), true);
         assert_eq!(ahead.bounds(&proof).unwrap_err(), CLOCK_AHEAD);
-        // A sign-in keeps the code it had.
-        assert_eq!(ahead.deadline(&proof).unwrap_err(), "authorization_time_window_unavailable");
+    }
+
+    #[test]
+    fn a_sign_in_names_a_clock_ahead_as_a_renewal_does() {
+        // At a sign-in this computer's clock reads the server's proof as over:
+        // by the server's date, and without it in a fresh answer. It read
+        // only as "authorization_time_window_unavailable", and nothing said
+        // that the clock has to be set.
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let proof = serde_json::json!({"validUntilMs": now_ms - 10_000});
+        let dated = test_clock(Instant::now(), Some(now_ms - 40_000), true);
+        assert_eq!(dated.deadline(&proof).unwrap_err(), CLOCK_AHEAD);
+        let undated = test_clock(Instant::now(), None, true);
+        assert_eq!(undated.deadline(&proof).unwrap_err(), CLOCK_AHEAD);
+        // An answer that may come from a store, or one just over, still says
+        // nothing of the clock.
+        let stored = test_clock(Instant::now(), None, false);
+        assert_eq!(stored.deadline(&proof).unwrap_err(), "authorization_time_window_unavailable");
+        let just_over = serde_json::json!({"validUntilMs": now_ms - 100});
+        assert_eq!(undated.deadline(&just_over).unwrap_err(), "authorization_time_window_unavailable");
+    }
+
+    #[test]
+    fn an_answer_read_across_a_sleep_is_no_answer_and_names_no_clock() {
+        // The request went out a minute ago by the wall clock, but the
+        // monotonic clock, which stood still while the computer slept, says
+        // it took half a second. The server gave its thirty-second proof
+        // before the sleep. By its date, and without it, this read as a
+        // clock ahead of the server's by the whole window: the session
+        // paused for 30 s and the owner was told to set a clock that is right.
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let started = Instant::now() - Duration::from_millis(500);
+        let proof = serde_json::json!({"validUntilMs": now_ms - 30_000});
+        for second in [Some(now_ms - 60_000), None] {
+            let slept = ProofClock {
+                started,
+                wall_started_ms: now_ms - 60_000,
+                server_second_ms: second,
+                fresh: true,
+            };
+            assert_eq!(slept.bounds(&proof).unwrap_err(), ACROSS_SLEEP, "{second:?}");
+            assert_eq!(slept.deadline(&proof).unwrap_err(), ACROSS_SLEEP, "{second:?}");
+            // So too a proof that would still have time left by the wall clock.
+            let fresh = serde_json::json!({"validUntilMs": now_ms + 20_000});
+            assert_eq!(slept.bounds(&fresh).unwrap_err(), ACROSS_SLEEP, "{second:?}");
+        }
+        assert_ne!(ACROSS_SLEEP, CLOCK_AHEAD);
+        // The two clocks may disagree by two seconds without that.
+        let sent = Sent { at: started, wall_ms: now_ms - 2_400 };
+        assert!(!sent.slept_before(Instant::now(), now_ms));
+        let sent = Sent { at: started, wall_ms: now_ms - 3_000 };
+        assert!(sent.slept_before(Instant::now(), now_ms));
+        // A wall clock set back says nothing of a sleep.
+        let sent = Sent { at: started, wall_ms: now_ms + 60_000 };
+        assert!(!sent.slept_before(Instant::now(), now_ms));
     }
 
     #[test]
@@ -536,21 +654,19 @@ mod tests {
         // As the bounds of an answer read it.
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
         let proof = serde_json::json!({"validUntilMs": now_ms - 10_000});
-        let undated = ProofClock { started: Instant::now(), server_second_ms: None, fresh: true };
+        let undated = test_clock(Instant::now(), None, true);
         assert_eq!(undated.bounds(&proof).unwrap_err(), CLOCK_AHEAD);
-        let stored = ProofClock { started: Instant::now(), server_second_ms: None, fresh: false };
+        let stored = test_clock(Instant::now(), None, false);
         assert_eq!(stored.bounds(&proof).unwrap_err(), "authorization_time_window_unavailable");
         let just_over = serde_json::json!({"validUntilMs": now_ms - 100});
         assert_eq!(undated.bounds(&just_over).unwrap_err(), "authorization_time_window_unavailable");
-        // A sign-in keeps the code it had.
-        assert_eq!(undated.deadline(&proof).unwrap_err(), "authorization_time_window_unavailable");
     }
 
     #[test]
     fn an_undated_proof_longer_than_the_default_window_is_held_to_it_from_the_send() {
         let started = Instant::now();
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
-        let undated = ProofClock { started, server_second_ms: None, fresh: true };
+        let undated = test_clock(started, None, true);
         let (deadline, allowance) =
             undated.bounds(&serde_json::json!({"validUntilMs": now_ms + 120_000})).unwrap();
         assert!(deadline >= started + Duration::from_secs(30), "{:?}", deadline - started);
@@ -585,7 +701,7 @@ mod tests {
         }
         // One sent too long ago has no time left, as a renewal's has none.
         let late =
-            ProofClock { started: Instant::now() - Duration::from_secs(30), server_second_ms: None, fresh: true };
+            test_clock(Instant::now() - Duration::from_secs(30), None, true);
         assert_eq!(
             late.deadline_ms(now_ms + 35_000).unwrap_err(),
             "authorization_time_window_unavailable"
