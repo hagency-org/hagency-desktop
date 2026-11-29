@@ -735,6 +735,10 @@ async fn fixture_modes(unknown: bool, budget: u64, processing_failure: u8, conti
             s.processing,
             if continuous { 4 } else if unknown {
                 3
+            } else if budget > 0 && processing_failure == 1 {
+                // A 404 with the server's code decides the notice (`said()`),
+                // so it is not asked again; a timeout is.
+                1
             } else if budget > 0 {
                 2
             } else {
