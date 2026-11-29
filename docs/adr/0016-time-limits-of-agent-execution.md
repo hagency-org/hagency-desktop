@@ -152,6 +152,20 @@ come to this:
    and `budget/writer.rs`), in `managed_agents/reserve.rs` and
    `managed_agents/periods.rs`, and in `capacity.rs`.
 
+   A reservation is not refused for the start of its grant's period either.
+   The server offers an Agent's reservation, and a project's reservation of
+   capacity, only inside its grant's period on its own clock. A grant this
+   computer made for its current period started before any command under
+   it, so the store does not check that start. A pool's renewal is made
+   ahead of its period, and the store counts capacity under it only from
+   its start on this clock, so a reservation under a renewal that arrives
+   before then waits: the store answers that it is busy, saves nothing, and
+   takes the command when the server offers it again after its delivery has
+   lapsed. The commands of the coordinator protocol that the store checks
+   itself, an Agent's stop, start, retirement, cleanup or rename and a
+   project's setup, do not read their issue time against this computer's
+   clock either.
+
    In review (Desktop #246): an Agent's execution lease and the
    authorization of each reply of an owned Agent are counted from their
    request with the answer's date, and the session's proof is held against
@@ -434,16 +448,32 @@ describes. "Send again" is what the sender has until it is decided.
 - A computer whose clock is behind takes the commands of its managed Agents
   for the whole of their delivery: none waits for this computer's clock to
   reach the time the server issued it (rule 4), so a pooled Agent's work
-  does not depend on how far the clock is behind. The wall clock still
-  refuses two things from below. The renewal of an Agent's period is taken
-  only once this computer's clock has reached the start of the new period,
-  which the owner's calendar sets: until then the store refuses it
-  (`management_access_required`), and on a clock behind by some seconds the
-  new period begins that many seconds late here, when the renewal is
-  offered again. The commands of the coordinator protocol (an Agent's stop,
-  start, retirement, cleanup or rename, and a project's setup) are still
-  refused while the time they were issued is ahead of this computer's
-  clock.
+  does not depend on how far the clock is behind. Two commands still wait
+  for this computer's clock to reach the start of a period, which the
+  owner's calendar sets: the renewal of an Agent's period, which the store
+  refuses until then (`management_access_required`), and a new Agent's
+  reservation under a pool's renewal, which waits without being saved
+  (`management_capacity`). The server offers each again, and the store
+  takes it then. On a clock behind by some seconds, the new period begins
+  here that many seconds late, plus the time until the command is offered
+  again. Both commands live until their period ends, a reservation outside
+  an owner's calendar for 7 days at most, so the wait loses neither. A
+  reservation under an amendment that this computer took before its clock
+  stepped back waits the same way. A step back of this clock across a
+  period's start does two more things until the clock reaches that start
+  again: the store refuses the starts of an Agent reserved in that period
+  (`management_access_required`), and it refuses a raise of that Agent's
+  budget for good (`authority_changed`).
+- The coordinator protocol's approvals, of a project or of an Agent, and
+  its top-ups are decided by the Palpo contract crate this Desktop pins
+  (`palpo-hagency-contract`). That crate still refuses a command while its
+  issue time is ahead of this computer's clock, and the store saves the
+  refusal as the command's outcome (`authority_changed`). Nothing but its
+  delegation's end bounds how long such a command lives. This costs
+  nothing today: no route of this Desktop delivers the coordinator
+  protocol's commands, and only the store's tests call it. Once a route
+  does, a command issued by a clock ahead of this one and delivered within
+  that lead is refused for good, until the crate changes.
 - An Agent's execution lease that its daemon did not release stays with
   that daemon for up to 120 seconds from its last renewal. The same device
   under the same sign-in takes it back at once. Another device, or this one
@@ -537,7 +567,7 @@ point is in the release notes. Pull requests named "in review" are open.
 | 3. A refused start gives its place back when its message ends | implemented (Desktop #252); for an Agent with an applied budget, implemented (Desktop #256) |
 | 3. No new start in the protocol before the budget for an Agent with an applied budget; a start the server refused for that budget gives its place back at once | implemented (Desktop #259) |
 | 1. Leases follow the server's lease | Agent execution leases do. A session's end only grows, and an Agent is fenced only when its session is revoked (server #98, #103); each fence is recorded with its reason (server #100). Activity leases follow the window in review (Desktop #243, server #97). What is offered keeps 30 seconds |
-| 4. The wall clock only ends a lease early | holds for a ticket, a start window and every command of a managed Agent, none of which is refused for a clock behind (Desktop #268); a period's renewal still waits for its start on the wall clock. Not yet for the session's proof, whose wall-clock end is in review (Desktop #246). For the activity lease it is in review (Desktop #243 and #251); on main the store still refuses an activity lease that reads longer than allowed by the wall clock, which a slow clock makes of every fresh lease. The Agent execution lease, the authorization of an owned Agent's reply and the session's proof: in review (Desktop #246) |
+| 4. The wall clock only ends a lease early | holds for a ticket, a start window and every command of a managed Agent, none of which is refused for a clock behind (Desktop #268; for a grant's period start and the coordinator protocol's own checks, Desktop #PRNUM); a period's renewal, and a reservation under a pool's renewal, still wait for their period's start on the wall clock. Not yet for the session's proof, whose wall-clock end is in review (Desktop #246). For the activity lease it is in review (Desktop #243 and #251); on main the store still refuses an activity lease that reads longer than allowed by the wall clock, which a slow clock makes of every fresh lease. The Agent execution lease, the authorization of an owned Agent's reply and the session's proof: in review (Desktop #246) |
 | 1. The window is asked for under the header that a server granting more than 30 seconds reads (`x-hagency-authorization-window-v2-ms`), and under the older one | implemented (Desktop #262, server #110); that server grants builds that send only the older header 30 seconds |
 | 6. One click: a new message read on the device is kept apart from a press there, which a failure that another try can fix takes back; a timeline offers nothing before it has read the new messages it starts with and its send queue; the record keeps 1024 messages; the notice says why a message that ended without a turn is not offered | implemented (Desktop #263); the reasons need a server whose status sends `notOfferedBecause` (server #112) |
 | 6. The review of original task records only for a reader who can read them; anyone else reads who can | implemented (Desktop #264), the line that names who can in review (Desktop #267); needs a server whose status sends `viewerCanReview` (server #112) |

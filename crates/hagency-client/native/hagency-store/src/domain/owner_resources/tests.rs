@@ -1233,3 +1233,21 @@ async fn a_project_reservation_issued_ahead_of_this_clock_is_taken() {
     assert_eq!((receipt.state.as_str(), receipt.reason), ("reserved", None));
     registry.shutdown().await.unwrap();
 }
+#[tokio::test]
+async fn a_project_reservation_on_a_clock_behind_its_period_start_is_taken() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = OwnerResourceRegistry::open_root(&temp.path().join("owner")).unwrap();
+    let a = authority('a');
+    let resource = enroll(&registry, &a, "enroll").await;
+    let g = grant(&registry, &a, &resource.resource_id, "parent", 700)
+        .await
+        .unwrap();
+    // The server offered it inside the grant's month; this computer's clock
+    // has since stepped back to 10 seconds before that month.
+    let c = command(&g, "before_month", 300);
+    let clock = registry.skew_clock(0).await;
+    clock.store(g.period_start_ms - 10_000, std::sync::atomic::Ordering::SeqCst);
+    let receipt = apply(&registry, &a, c).await;
+    assert_eq!((receipt.state.as_str(), receipt.reason), ("reserved", None));
+    registry.shutdown().await.unwrap();
+}

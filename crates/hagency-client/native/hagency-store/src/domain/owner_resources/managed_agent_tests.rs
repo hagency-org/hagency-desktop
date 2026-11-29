@@ -880,3 +880,15 @@ async fn managed_agent_reservation_issued_ahead_of_this_clock_is_taken() {
     assert_eq!((saved.state.as_str(), saved.reason), ("reserved", None));
     f.registry.shutdown().await.unwrap();
 }
+#[tokio::test]
+async fn managed_agent_reservation_on_a_clock_behind_its_period_start_is_taken() {
+    let f = fixture().await;
+    // The server offered it inside the grant's month; this computer's clock
+    // has since stepped back to 10 seconds before that month.
+    let c = agent(&f, "before_month", 100);
+    let clock = f.registry.skew_clock(0).await;
+    clock.store(f.grant.period_start_ms - 10_000, std::sync::atomic::Ordering::SeqCst);
+    let saved = reserve(&f, c).await;
+    assert_eq!((saved.state.as_str(), saved.reason), ("reserved", None));
+    f.registry.shutdown().await.unwrap();
+}
