@@ -1324,11 +1324,15 @@ pub(super) const START_ASKS: Duration = RETRY_GAP.saturating_mul(START_ASKED_AGA
 /// than `START_ASKS` away. Under a lease of thirty seconds or less the two
 /// moments are one, ten seconds or less after the grant, and a start begun
 /// a second before it was asked once. After the renewal its asks have what
-/// the new lease leaves before its own renewal: under a thirty-second lease
-/// ten seconds, less the renewal's round trip, which fits four asks that
-/// come back at once, but not a second ask after a first that waits out its
-/// fifteen seconds. Under a longer lease the renewal moment comes first,
-/// and the asks have their whole time.
+/// the new lease leaves before its own renewal, less the renewal's round
+/// trip and the step that begins the start. The lease ends with the
+/// session's proof (`lease_end`), which a step takes up to 5 seconds old
+/// under a shared Matrix session and up to 20 under the host's own token,
+/// so under a thirty-second window it lasts 25 to 30 seconds, or 10 to 30,
+/// and leaves five to ten seconds. That fits four asks that come back at
+/// once at ten, two or three at five, and at neither a second ask after a
+/// first that waits out its fifteen seconds. Under a longer lease the
+/// renewal moment comes first, and the asks have their whole time.
 pub(super) fn start_renewal_moment(renew_at: Instant, until: Instant) -> Instant {
     let due_by = renewal_due_by(renew_at, until);
     due_by
@@ -2147,6 +2151,59 @@ mod settle_tests {
         .unwrap_err();
         assert_eq!(error.code, "management_outcome_unknown");
         assert_eq!(*asks.under.lock().unwrap(), [0, 1, 2, 3]);
+        assert!(
+            Instant::now() < again_by,
+            "the asking ended before the renewal is due"
+        );
+    }
+
+    /// What a lease renewed before the start leaves its asks, by its length:
+    /// the time from its grant to the latest moment of its next renewal
+    /// (`renewal_due_by`). Under a thirty-second window a lease lasts 25 to
+    /// 30 seconds, or 10 to 30 under the host's own token (`lease_end`), and
+    /// every such length leaves five to ten seconds, though not in order of
+    /// length: 20 seconds leave ten, 21 leave five.
+    #[test]
+    fn a_lease_of_ten_to_thirty_seconds_leaves_the_start_s_asks_five_to_ten_seconds() {
+        let granted = Instant::now() + Duration::from_secs(60);
+        let left = |length_ms: u64| {
+            let until = granted + Duration::from_millis(length_ms);
+            renewal_due_by(renewal_moment(granted, until), until) - granted
+        };
+        for (length, asks_have) in [(30, 10), (25, 5), (21, 5), (20, 10), (10, 5)] {
+            assert_eq!(
+                left(length * 1000),
+                Duration::from_secs(asks_have),
+                "{length} s"
+            );
+        }
+        for length in (10_000..=30_000).step_by(250) {
+            let have = left(length);
+            assert!(
+                (Duration::from_secs(5)..=Duration::from_secs(10)).contains(&have),
+                "{length} ms: {have:?}"
+            );
+        }
+    }
+
+    /// The short end: a lease renewed before the start lasts 25 seconds,
+    /// under a shared session whose proof was 5 seconds old, and leaves the
+    /// asks five seconds. A start whose asks come back at once without an
+    /// answer is asked three times, not four, and the asks stop before the
+    /// renewal is due. Real time, as above.
+    #[tokio::test]
+    async fn a_start_under_a_renewed_lease_of_twenty_five_seconds_is_asked_three_times() {
+        let renewed = Instant::now();
+        let until = renewed + Duration::from_secs(25);
+        let again_by = renewal_due_by(renewal_moment(renewed, until), until);
+        let asks = Asks::default();
+        let error = asked_start(&asks, again_by, (0..10).map(|_| lost()).collect(), |_| {
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "management_outcome_unknown");
+        assert_eq!(*asks.under.lock().unwrap(), [0, 1, 2]);
         assert!(
             Instant::now() < again_by,
             "the asking ended before the renewal is due"

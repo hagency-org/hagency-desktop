@@ -110,6 +110,7 @@ messages! {
     StateStoppedBody => "Your resources and settings are saved. Resume hosting when you are ready.", "资源和设置已保留，您可以随时恢复托管。";
     StateOfflineTitle => "Hosting is offline", "托管离线";
     StateOfflineBody => "The Hagency server can't be reached. Work resumes when the connection returns.", "无法连接 Hagency 服务器。连接恢复后会继续工作。";
+    StateClockAheadBody => "This computer's clock is ahead of the Hagency server's by more than the server allows. Turn on automatic date and time in the system settings; hosting then resumes by itself within about a minute.", "本机时钟比 Hagency 服务器的时钟快，超出了服务器允许的范围。请在系统设置中开启自动设置日期与时间，托管会在约一分钟内自动恢复。";
     StateFailedTitle => "Hosting stopped with an error", "托管因错误停止";
     StateFailedBody => "Review the details, then resume hosting.", "请查看详细信息，然后恢复托管。";
 
