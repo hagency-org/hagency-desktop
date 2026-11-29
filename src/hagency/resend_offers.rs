@@ -25,14 +25,16 @@ pub struct Resend {
 }
 
 /// The field a message sent again carries in its content: the message it
-/// was sent for. Every device of the sender that has the new message stops
-/// offering the first one, also after a restart. In an encrypted room it is
-/// encrypted with the rest of the content.
+/// was sent for, and the Agents it was sent to. Every device of the sender
+/// that has the new message stops offering the first one to them, also after
+/// a restart. In an encrypted room it is encrypted with the rest of the
+/// content.
 pub const SENT_AGAIN_FIELD: &str = "org.hagency.sent_again";
 
-/// The extra content of a message sent again for `event`.
-pub fn marker(event: &str) -> serde_json::Map<String, Value> {
-    serde_json::Map::from_iter([(SENT_AGAIN_FIELD.to_owned(), serde_json::json!({"event_id": event}))])
+/// The extra content of a message sent again for `event` to `agents`.
+pub fn marker<'a>(event: &str, agents: impl IntoIterator<Item = &'a str>) -> serde_json::Map<String, Value> {
+    let agents = agents.into_iter().collect::<Vec<_>>();
+    serde_json::Map::from_iter([(SENT_AGAIN_FIELD.to_owned(), serde_json::json!({"event_id": event, "agents": agents}))])
 }
 
 /// Whether `json`, a message or its content, may name the message it was
@@ -47,6 +49,19 @@ pub fn original_of(content: &Value) -> Option<&str> {
     content[SENT_AGAIN_FIELD]["event_id"].as_str().filter(|id| {
         id.starts_with('$') && (2..=255).contains(&id.len()) && !id.chars().any(|c| c.is_control() || c.is_whitespace())
     })
+}
+
+/// The Agents that `content`, the content of a message sent again, says it
+/// was sent to. None when it gives no list of them, as a message sent again
+/// before copies named their Agents does: such a message was sent to every
+/// Agent the first one was offered for, and is read as sent to every Agent.
+/// A list that is not one of Matrix IDs is read the same way.
+pub fn agents_of(content: &Value) -> Option<Vec<&matrix_sdk::ruma::UserId>> {
+    let agents = content[SENT_AGAIN_FIELD]["agents"].as_array()?;
+    let agents = agents.iter()
+        .map(|agent| agent.as_str().and_then(|id| <&matrix_sdk::ruma::UserId>::try_from(id).ok()))
+        .collect::<Option<Vec<_>>>()?;
+    (!agents.is_empty()).then_some(agents)
 }
 
 /// What some message offers changed: the cards on the messages are drawn
@@ -111,12 +126,21 @@ pub fn of_read(value: &Value, room: &str, thread: &str) -> Vec<Resend> {
     offers_of(&rows, &listed(&rows))
 }
 
+/// A message as a read of the status lists it: one row for each Agent it was
+/// sent to.
+#[derive(Clone, Debug, PartialEq)]
+struct Listed {
+    event: String,
+    rows: Vec<Value>,
+}
+
 #[derive(Default)]
 struct State {
     /// The account the reads below belong to.
     identity: String,
-    /// What the last read of each room, or thread of a room, offered.
-    reads: HashMap<(String, String), Vec<Resend>>,
+    /// The messages the last read of each room, or thread of a room, listed.
+    /// A message is kept by the newest read that lists it only.
+    reads: HashMap<(String, String), Vec<Listed>>,
     /// Messages whose offer named something that cannot be addressed. They
     /// are not offered again by this client.
     refused: Vec<(String, String)>,
@@ -124,57 +148,87 @@ struct State {
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
 
-/// Keep what a read of `room`, or of its thread `thread`, offers. Returns
-/// whether that changed what this client offers.
+/// Keep what a read of `room`, or of its thread `thread`, says of the
+/// messages it lists. Returns whether that changed what this client says of
+/// a message, or offers for it.
 pub fn merge_read(identity: &str, room: &str, thread: &str, value: &Value) -> bool {
     let rows = rows_of(value, room, thread);
-    let listed = listed(&rows);
-    let offers = offers_of(&rows, &listed);
+    let messages = listed(&rows).into_iter()
+        .map(|event| Listed {
+            event: event.to_owned(),
+            rows: rows.iter().filter(|r| r["eventId"] == event).map(|r| (*r).clone()).collect(),
+        })
+        .collect::<Vec<_>>();
     let mut state = STATE.lock().unwrap();
     if state.identity != identity {
         state.identity = identity.to_owned();
         state.reads.clear();
         state.refused.clear();
     }
+    // A change: a message this read lists that the room's reads kept other
+    // rows of, or none, and a message the last read of this scope listed
+    // that this one does not.
+    let key = (room.to_owned(), thread.to_owned());
+    let mut changed = messages.iter().any(|message| {
+        state.reads.iter()
+            .filter(|((r, _), _)| r == room)
+            .flat_map(|(_, kept)| kept)
+            .find(|kept| kept.event == message.event)
+            .is_none_or(|kept| kept.rows != message.rows)
+    });
+    changed |= state.reads.get(&key)
+        .is_some_and(|kept| kept.iter().any(|kept| !messages.iter().any(|message| message.event == kept.event)));
     // What this read says of a message replaces what an earlier read of the
     // room, or of another of its threads, said of it: an old read of a thread
     // does not keep an offer that a newer read of the room no longer makes. A
     // read that does not list a message says nothing of it.
-    let mut changed = false;
     for ((kept_room, kept_thread), kept) in state.reads.iter_mut() {
         if kept_room == room && kept_thread != thread {
-            let before = kept.len();
-            kept.retain(|offer| !listed.contains(&offer.event.as_str()));
-            changed |= kept.len() != before;
+            kept.retain(|kept| !messages.iter().any(|message| message.event == kept.event));
         }
     }
-    let key = (room.to_owned(), thread.to_owned());
-    if state.reads.get(&key).map_or(offers.is_empty(), |kept| *kept == offers) {
-        return changed;
+    if messages.is_empty() {
+        state.reads.remove(&key);
+    } else {
+        state.reads.insert(key, messages);
     }
-    state.reads.insert(key, offers);
-    true
+    changed
 }
 
-/// What "Send again" offers on `event` of `room`, unless this client has
-/// already sent it again, or has yet to read the copies of the timeline its
-/// copy would stand in.
+/// The rows of `event` of `room` in the newest read of the status that lists
+/// it, one for each Agent it was sent to: what this client says of the
+/// message, on its card and on the notice alike.
+pub fn newest_rows(room: &str, event: &str) -> Option<Vec<Value>> {
+    let state = STATE.lock().unwrap();
+    state.reads.iter()
+        .filter(|((r, _), _)| r == room)
+        .flat_map(|(_, messages)| messages)
+        .find(|message| message.event == event)
+        .map(|message| message.rows.clone())
+}
+
+/// What "Send again" offers on `event` of `room`, as the newest read that
+/// lists it offers it (`offered`).
 pub fn for_event(room: &str, event: &str) -> Option<Resend> {
-    if sent_again(room, event) {
-        return None;
-    }
-    let offer = {
-        let state = STATE.lock().unwrap();
-        if state.refused.iter().any(|(r, e)| r == room && e == event) {
-            return None;
-        }
-        state.reads.iter()
-            .filter(|((r, _), _)| r == room)
-            .flat_map(|(_, offers)| offers)
-            .find(|offer| offer.event == event)
-            .cloned()?
-    };
-    copies_read(room, &offer).then_some(offer)
+    let rows = newest_rows(room, event)?;
+    offered(room, of_message(&rows.iter().collect::<Vec<_>>())?)
+}
+
+/// `offer`, a message of `room`, as this client offers it now: to the Agents
+/// it has not sent the message again to (`unsent`), once the timeline its
+/// copy would stand in has read the copies it holds.
+pub fn offered(room: &str, offer: Resend) -> Option<Resend> {
+    unsent(room, offer).filter(|offer| copies_read(room, offer))
+}
+
+/// `offer`, a message of `room`, without the Agents this client has already
+/// sent it again to. None when no Agent is left, or when the message cannot
+/// be sent again. An Agent whose end came after the message was sent again
+/// to others is offered on its own.
+pub fn unsent(room: &str, mut offer: Resend) -> Option<Resend> {
+    let event = &offer.event;
+    offer.agents.retain(|agent| !sent_again(room, event, agent));
+    (!offer.agents.is_empty()).then_some(offer)
 }
 
 /// Whether the timeline that a copy of `offer` would stand in, the room's
@@ -192,13 +246,13 @@ pub fn copies_read(room: &str, offer: &Resend) -> bool {
     }
 }
 
-/// Whether this client has already sent `event` of `room` again, or found
-/// that it cannot be.
-pub fn sent_again(room: &str, event: &str) -> bool {
-    use matrix_sdk::ruma::{EventId, RoomId};
+/// Whether this client has already sent `event` of `room` again to `agent`,
+/// or found that it cannot be sent again.
+pub fn sent_again(room: &str, event: &str, agent: &str) -> bool {
+    use matrix_sdk::ruma::{EventId, RoomId, UserId};
     let sent = matches!(
-        (<&RoomId>::try_from(room), <&EventId>::try_from(event)),
-        (Ok(room), Ok(event)) if crate::sliding_sync::sent_again(room, event)
+        (<&RoomId>::try_from(room), <&EventId>::try_from(event), <&UserId>::try_from(agent)),
+        (Ok(room), Ok(event), Ok(agent)) if crate::sliding_sync::sent_again(room, event, agent)
     );
     sent || STATE.lock().unwrap().refused.iter().any(|(r, e)| r == room && e == event)
 }
@@ -211,10 +265,8 @@ pub fn sent_again(room: &str, event: &str) -> bool {
 pub fn send(room: &str, offer: &Resend) -> bool {
     use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedUserId};
     // The notice and the card offer the newest message both: whichever is
-    // pressed second finds it sent.
-    if sent_again(room, &offer.event) {
-        return true;
-    }
+    // pressed second finds it sent, to every Agent it offers it for.
+    let Some(offer) = unsent(room, offer.clone()) else { return true };
     let parsed = (|| {
         let room = OwnedRoomId::try_from(room).ok()?;
         let event = OwnedEventId::try_from(offer.event.as_str()).ok()?;
@@ -233,8 +285,9 @@ pub fn send(room: &str, offer: &Resend) -> bool {
         state.refused.push((room.to_owned(), offer.event.clone()));
         return false;
     };
-    // One click sends once, also after the room was left and opened again.
-    crate::sliding_sync::note_sent_again(&room_id, &event_id);
+    // One click sends once to each Agent, also after the room was left and
+    // opened again.
+    crate::sliding_sync::note_sent_again(&room_id, &event_id, &agents);
     crate::sliding_sync::submit_async_request(crate::sliding_sync::MatrixRequest::SendAgainToAgents {
         room_id,
         event_id,
@@ -260,6 +313,7 @@ pub(crate) fn test_turn() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use matrix_sdk::ruma::OwnedUserId;
     use serde_json::json;
 
     fn row(event: &str, agent: &str, again: bool) -> Value {
@@ -298,8 +352,17 @@ mod tests {
     #[test]
     fn a_message_sent_again_names_the_message_it_was_sent_for() {
         let mut content = json!({"msgtype":"m.text","body":"hello"});
-        content.as_object_mut().unwrap().extend(marker("$first"));
+        content.as_object_mut().unwrap().extend(marker("$first", ["@first:x", "@second:x"]));
         assert_eq!(original_of(&content), Some("$first"));
+        // And the Agents it was sent to.
+        let agents = agents_of(&content).unwrap();
+        assert_eq!(agents.iter().map(|agent| agent.as_str()).collect::<Vec<_>>(), ["@first:x", "@second:x"]);
+        // One sent before copies named their Agents names none: it was sent
+        // to every Agent. So is one whose list is not one of Matrix IDs.
+        assert!(agents_of(&json!({SENT_AGAIN_FIELD: {"event_id": "$first"}})).is_none());
+        for bad in [json!([]), json!("@first:x"), json!(["@first:x", "first"]), json!(["@first:x", 7])] {
+            assert!(agents_of(&json!({SENT_AGAIN_FIELD: {"event_id": "$first", "agents": bad}})).is_none(), "{bad}");
+        }
         // Any other message names none, and a malformed name is no name.
         assert_eq!(original_of(&json!({"msgtype":"m.text","body":"hello"})), None);
         for bad in [json!("$first"), json!({"event_id":"first"}), json!({"event_id":"$ first"}), json!({"event_id":7})] {
@@ -351,6 +414,7 @@ mod tests {
         // thread's older read does not keep the offer.
         assert!(merge_read(READER, "!newest:x", "", &reply(false)));
         assert!(for_event("!newest:x", "$newest_reply").is_none());
+        assert_eq!(newest_rows("!newest:x", "$newest_reply").unwrap()[0]["canSendAgain"], false);
         // The thread's next read offers it again, and decides.
         assert!(merge_read(READER, "!newest:x", "$newest_root", &reply(true)));
         assert!(for_event("!newest:x", "$newest_reply").is_some());
@@ -359,9 +423,10 @@ mod tests {
         assert!(!merge_read(READER, "!newest:x", "", &empty));
         assert!(!merge_read(READER, "!newest:x", "$other_root", &empty));
         assert!(for_event("!newest:x", "$newest_reply").is_some());
-        // The other way round: a newer read of the thread withdraws what the
+        // A read that says the same of it changes nothing on screen; the
+        // other way round, a newer read of the thread withdraws what the
         // room's read offered.
-        assert!(merge_read(READER, "!newest:x", "", &reply(true)));
+        assert!(!merge_read(READER, "!newest:x", "", &reply(true)));
         assert!(merge_read(READER, "!newest:x", "$newest_root", &reply(false)));
         assert!(for_event("!newest:x", "$newest_reply").is_none());
     }
@@ -375,7 +440,8 @@ mod tests {
         assert!(merge_read(READER, "!refused:x", "", &offered("!refused:x", "$refused", "@not an id")));
         let offer = for_event("!refused:x", "$refused").unwrap();
         assert!(!send("!refused:x", &offer));
-        assert!(sent_again("!refused:x", "$refused"));
+        assert!(sent_again("!refused:x", "$refused", "@not an id"));
+        assert!(sent_again("!refused:x", "$refused", "@first:x"));
         assert!(for_event("!refused:x", "$refused").is_none());
         // A later read that offers it again does not bring it back.
         merge_read(READER, "!refused:x", "", &offered("!refused:x", "$refused", "@first:x"));
@@ -391,9 +457,36 @@ mod tests {
         let offer = for_event("!twice:x", "$twice").unwrap();
         // The notice sent it: the card no longer offers it, and a press that
         // raced the notice sends nothing.
-        crate::sliding_sync::note_sent_again(&OwnedRoomId::try_from("!twice:x").unwrap(), &OwnedEventId::try_from("$twice").unwrap());
+        crate::sliding_sync::note_sent_again(&OwnedRoomId::try_from("!twice:x").unwrap(), &OwnedEventId::try_from("$twice").unwrap(),
+            &[OwnedUserId::try_from("@first:x").unwrap()]);
         assert!(for_event("!twice:x", "$twice").is_none());
         assert!(send("!twice:x", &offer));
+    }
+
+    #[test]
+    fn a_message_sent_again_to_some_agents_is_offered_for_the_others() {
+        let _turn = test_turn();
+        crate::sliding_sync::test_read_copies("!per-agent:x", None);
+        let read = |agents: &[&str]| json!({"executions": agents.iter().map(|agent| json!({"roomId":"!per-agent:x",
+            "threadRoot":"$per_agent","eventId":"$per_agent","agentMxid":agent,"canSendAgain":true})).collect::<Vec<_>>()});
+        // The first Agent did not process the message; the second still
+        // waits on its allowance. The message is sent again to the first.
+        assert!(merge_read(READER, "!per-agent:x", "", &read(&["@first:x"])));
+        let offer = for_event("!per-agent:x", "$per_agent").unwrap();
+        assert_eq!(offer.agents, ["@first:x"]);
+        assert!(send("!per-agent:x", &offer));
+        assert!(for_event("!per-agent:x", "$per_agent").is_none());
+        // The second one's wait ends later: the server offers the message for
+        // both, as it does not know of the copy. It is offered for the second
+        // one only, and a press sends it to the second one only.
+        assert!(merge_read(READER, "!per-agent:x", "", &read(&["@first:x", "@second:x"])));
+        let offer = for_event("!per-agent:x", "$per_agent").unwrap();
+        assert_eq!(offer.agents, ["@second:x"]);
+        assert_eq!(unsent("!per-agent:x", Resend { agents: vec!["@first:x".into(), "@second:x".into()], ..offer.clone() }), Some(offer.clone()));
+        assert!(send("!per-agent:x", &offer));
+        assert!(sent_again("!per-agent:x", "$per_agent", "@second:x"));
+        assert!(for_event("!per-agent:x", "$per_agent").is_none());
+        assert!(!sent_again("!per-agent:x", "$per_agent", "@third:x"));
     }
 
     #[test]
