@@ -206,3 +206,90 @@ impl OwnerResourceRegistry {
         Ok(result)
     }
 }
+
+#[cfg(feature = "shared-budget-execution")]
+impl OwnerResourceRegistry {
+    /// The first start saved here for a message the server blocked before
+    /// it made any start of it, to be sent once more with its saved bytes.
+    /// Once this computer has reported the Agent's applied budget, the server
+    /// refuses that start for the budget (`shared_budget_execution_required`)
+    /// before it reads the message's state, so the refusal gives the start's
+    /// place back (schema 116) and the budget lane takes the message up.
+    ///
+    /// `None` unless every one of these holds: this computer has applied a
+    /// budget to the Agent; a first start of the message is saved here, for
+    /// the Run in force; the server has not refused it for the budget; no
+    /// command was issued here for it (no claim, no fence); and the message
+    /// has no end and no binding here. It never decides a start: a message
+    /// without a saved one has nothing to send.
+    pub async fn shared_demand_start_for_budget_refusal(
+        &self,
+        proof: VerifiedSharedDemand,
+        original: SharedRuntimeCommand,
+    ) -> Result<Option<SharedDemandSubmission>, Error> {
+        if !cfg!(feature = "shared-intake") {
+            return Err(Error::Unqualified);
+        }
+        proof.check()?;
+        original.validate(&proof.enrollment.profile.account)?;
+        let p = proof.enrollment.profile.clone();
+        let expires = proof.expires;
+        let registry = self.0.clone();
+        let result = self.0.store.call(64 * 1024, move |db| {
+            proof.check()?;
+            after(&p, &registry, expires)?;
+            let tx = db.db.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let child = &original.agent_reservation_id;
+            let b = authority::original(&tx, &proof.enrollment, child, false)?;
+            if b.digest != original.reserve_command_digest
+                || proof.offer.assignment_id != original.assignment_id
+                || original.reserve_command.executor_device_id != proof.enrollment.executor_device_id
+                || original.reserve_command.executor_generation != proof.enrollment.executor_generation
+            {
+                return Err(Error::LocalAuthority);
+            }
+            if !super::super::super::budget::execution::applied(&tx, child)? {
+                return Ok(None);
+            }
+            let Some(saved) = journal::load(&tx, &p.digest, child, &proof.offer.demand_id)? else {
+                return Ok(None);
+            };
+            if saved.offer.digest()? != proof.offer.digest()? {
+                return Err(Error::Conflict);
+            }
+            if saved.disposition != SharedDemandDisposition::StartPrepared {
+                return Ok(None);
+            }
+            let Some(input) = saved.input else {
+                return Ok(None);
+            };
+            // A Run this computer no longer runs sends nothing.
+            match journal::control(&tx, &p.digest, child, proof.offer.control_revision) {
+                Err(Error::LocalAuthority) => return Ok(None),
+                other => other?,
+            }
+            let id = &input.start.start_intent_id;
+            let held: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM owner_shared_budget_demand_terminals WHERE demand_id=?1) OR EXISTS(SELECT 1 FROM owner_shared_demand_bindings WHERE demand_id=?1) OR EXISTS(SELECT 1 FROM owner_shared_successor_attempts WHERE start_intent_id=?2) OR EXISTS(SELECT 1 FROM owner_shared_successor_fences WHERE start_intent_id=?2)",
+                params![proof.offer.demand_id, id],
+                |r| r.get(0),
+            )?;
+            if held || refused(&tx, id)? {
+                return Ok(None);
+            }
+            let start = start_selection::saved_start(&tx, &p, id)?;
+            if canonical::digest(&serde_json::to_value(start.original())?)?
+                != canonical::digest(&serde_json::to_value(&original)?)?
+            {
+                return Err(Error::Conflict);
+            }
+            proof.check()?;
+            tx.commit()?;
+            Ok(Some(SharedDemandSubmission { registry, proof, original, input }))
+        }).await?;
+        if let Some(s) = &result {
+            after(&s.proof.enrollment.profile, &self.0, expires)?;
+        }
+        Ok(result)
+    }
+}

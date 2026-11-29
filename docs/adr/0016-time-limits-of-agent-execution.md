@@ -80,6 +80,11 @@ come to this:
    both protocols, the budget one and the one before it, and each names only
    the starts of its own protocol. It keeps the end each one shows, so a
    start of either kind gives its place back whichever end it read first.
+   A message that the Agent's budget queue ended, or whose reservation was
+   fenced, has no block in the protocol before the budget and reads there
+   as its intake, `blocked`, which never changes again. The daemon keeps
+   that as the message's end, as it keeps `expired` and `cancelled`, so the
+   message frees its place in the queue.
    The starts of an Agent with an applied budget have no allowance period:
    one that does not give its place back holds it for as long as the
    Agent's reservation lasts.
@@ -98,11 +103,15 @@ come to this:
    and the digest of the request it answered, and the start gives its place
    back at once and is never sent again. A message whose first start was
    refused is then taken up by the budget protocol, as if no start had been
-   decided for it. A message whose retry was refused has a start the server
-   made, so the budget protocol ends it, and the retry holds no place a
-   later message needs. No other refusal gives a place back before its
-   message ends: the server's other refusals of a start can change from one
-   try to the next, or name a start it made.
+   decided for it. A message that the server blocked for its used-up
+   allowance before the start reached it reads `budget_blocked` with no
+   start named; once a budget is applied here, the daemon sends its saved
+   start again, unchanged, so that this refusal gives the place back too.
+   A message whose retry was refused has a start the server made, so the
+   budget protocol ends it, and the retry holds no place a later message
+   needs. No other refusal gives a place back before its message ends: the
+   server's other refusals of a start can change from one try to the next,
+   or name a start it made.
 
    The start of a turn, the request that has the server record that a
    message's work began, is asked again within its process when it gets no
