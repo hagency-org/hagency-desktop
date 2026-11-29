@@ -39,8 +39,11 @@ fn header_values<'a>(request: &'a str, name: &str) -> Vec<&'a str> {
         .collect()
 }
 
-#[tokio::test]
-async fn both_renewals_ask_for_the_window_under_the_old_and_the_v2_header() {
+/// The windows that the two renewals of one `renew` ask for, the plain one
+/// and the one after the SDK refreshed its token, each as the old and the v2
+/// header carry it, for a session whose answers so far read `server_clock`
+/// and a server whose answers carry its date when `dated`.
+async fn windows_asked(server_clock: ServerClock, dated: bool) -> Vec<(Vec<String>, Vec<String>)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}/", listener.local_addr().unwrap());
     let now = Instant::now();
@@ -53,9 +56,11 @@ async fn both_renewals_ask_for_the_window_under_the_old_and_the_v2_header() {
         refresh_token: None,
         oauth_expires: now + Duration::from_secs(900),
         authorized_until: now,
+        authorized_until_ms: u64::MAX,
         clock_allowance: Duration::ZERO,
         full_window: Duration::ZERO,
         sdk_refreshed: None,
+        server_clock,
         invalidated: false,
         binding: Binding {
             origin: origin.clone(),
@@ -104,10 +109,16 @@ async fn both_renewals_ask_for_the_window_under_the_old_and_the_v2_header() {
             }
             requests.push(String::from_utf8(raw).unwrap());
             let body = body.to_string();
+            let date = if dated {
+                let date = httpdate::fmt_http_date(SystemTime::now());
+                format!("Date: {date}\r\nCache-Control: no-store\r\n")
+            } else {
+                String::new()
+            };
             socket
                 .write_all(
                     format!(
-                        "HTTP/1.1 200 Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 200 Fixture\r\nContent-Type: application/json\r\n{date}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     )
                     .as_bytes(),
@@ -124,19 +135,43 @@ async fn both_renewals_ask_for_the_window_under_the_old_and_the_v2_header() {
     let requests = server.await.unwrap();
     assert_eq!(requests.len(), 3);
     assert!(requests[2].starts_with("GET /hagency/api/v1/identity "));
-    let window = proof_clock::REQUESTED_WINDOW_MS.to_string();
-    for request in &requests[..2] {
-        assert!(request.starts_with("POST /hagency/api/v1/sessions/current/renew "));
-        assert_eq!(
-            header_values(request, "x-hagency-authorization-window-v2-ms"),
-            [window.as_str()]
-        );
-        assert_eq!(
-            header_values(request, "x-hagency-authorization-window-ms"),
-            [window.as_str()]
-        );
-    }
     // The identity check asks for no window.
     assert!(header_values(&requests[2], "x-hagency-authorization-window-v2-ms").is_empty());
     assert!(header_values(&requests[2], "x-hagency-authorization-window-ms").is_empty());
+    let owned =
+        |values: Vec<&str>| -> Vec<String> { values.into_iter().map(str::to_owned).collect() };
+    requests[..2]
+        .iter()
+        .map(|request| {
+            assert!(request.starts_with("POST /hagency/api/v1/sessions/current/renew "));
+            (
+                owned(header_values(request, "x-hagency-authorization-window-ms")),
+                owned(header_values(request, "x-hagency-authorization-window-v2-ms")),
+            )
+        })
+        .collect()
+}
+
+/// Both headers, old and v2, each carrying `window` once.
+fn both(window: u64) -> (Vec<String>, Vec<String>) {
+    (vec![window.to_string()], vec![window.to_string()])
+}
+
+#[tokio::test]
+async fn both_renewals_ask_for_the_window_under_the_old_and_the_v2_header() {
+    let window = proof_clock::REQUESTED_WINDOW_MS;
+    assert_eq!(windows_asked(ServerClock::Dated, true).await, [both(window), both(window)]);
+}
+
+#[tokio::test]
+async fn an_undated_session_asks_for_the_default_window_under_both_headers() {
+    // Its answers so far came without the server's date: both renewals ask
+    // for the default window only, under either header.
+    assert_eq!(windows_asked(ServerClock::Undated, false).await, [both(30_000), both(30_000)]);
+    // An answer without it, within one renewal: the refreshed token's
+    // renewal that follows already asks for no more.
+    let window = proof_clock::REQUESTED_WINDOW_MS;
+    assert_eq!(windows_asked(ServerClock::Dated, false).await, [both(window), both(30_000)]);
+    // A dated answer brings the longer window back for the one after it.
+    assert_eq!(windows_asked(ServerClock::Undated, true).await, [both(30_000), both(window)]);
 }

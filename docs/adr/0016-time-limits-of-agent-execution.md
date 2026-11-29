@@ -160,13 +160,48 @@ come to this:
 
    In review (Desktop #246): an owned Agent's own steps and the session's
    renewal are read by the same rule. A refusal this computer makes itself
-   is decided and says why: an answer with no time, on a computer whose
-   clock is behind, ends the run as `execution_clock_behind` instead of being
-   asked again until the lease is gone, and the Agent's panel then says that
-   this computer's clock is wrong and what to change (#255). An answer that
+   is decided and says why: a reply's authorization with no time, which a
+   computer whose clock is behind reads as longer than any the server
+   issues, ends the run as `execution_clock_behind` instead of being asked
+   again until the lease is gone, and the Agent's panel then says that this
+   computer's clock is wrong and what to change (#255). A lease with no time
+   is not refused for that (Known bounds). An answer that
    does not carry the server's code is not a decision, so a 401 or 403
    without one no longer signs the owner out; the proof in hand is kept and
    the renewal asked again.
+
+   The start of an owned Agent's turn is asked once on main, and any failure
+   that is not a decision ends the turn as unknown, even one that never left
+   this computer (no proof of the device to send it with, no connection). In
+   review (Desktop #246) it follows the rule of a pooled turn's start
+   (Desktop #270): asked again with the same execution id while an ask
+   decides nothing, at most three more times, 2 seconds apart, within 20
+   seconds of the first ask and not once the runtime has stopped at the end
+   of its lease, each time with the device's proof as it is then. A failure
+   before anything was sent (`execution_not_sent`) is asked again and marks
+   nothing. An ask that was sent and got no answer marks the attempt, and
+   the mark stays. Only after such an ask is the server's answer that the
+   start is not new (`newlyStarted: false`) taken as that ask's record, and
+   the turn runs; on a first ask that answer keeps the turn from running, as
+   on main. After a marked ask, a refusal leaves the turn unknown: the
+   device path has no answer that says a start was never made, and the
+   checks that refuse a repeat (an owner's stop, the lease, the room) come
+   before the server reads the execution id. The mark is kept in memory
+   only. A restart turns every attempt it finds prepared or running unknown
+   before it asks anything, and the ledger makes an execution id only for a
+   message just acknowledged, so no later process asks with that id or takes
+   such an answer for it.
+
+   A renewal that the server refuses for a reason of the request, not of
+   the session, keeps the proof in hand to its end too: the server still
+   trusts that proof. The server makes such a refusal only for a request it
+   cannot read, one that reaches no route of it, or a fault of its own
+   configuration, and it answers the same every time it is asked. On main
+   the renewal is then asked again every second for as long as it is
+   refused. In review (Desktop #246), once the proof in hand has ended, the
+   same refusal ends the session as a refusal of the session does: a
+   session shared with the Matrix sign-in is resumed with a fresh proof,
+   and any other one asks for a sign-in.
 
    In review (Desktop #246), a renewal of the session whose answer, by the
    server's date, shows this computer's clock ahead of the server's by the
@@ -238,8 +273,13 @@ come to this:
    authorization of each reply of an owned Agent are counted from their
    request with the answer's date, and the session's proof is held against
    both ends, so a proof slept through is not used for its last awake
-   seconds. Whether the token needs refreshing is decided on the end the
-   server counted, not on what the wall clock left of it. Counting takes the
+   seconds. An owned Agent's run whose execution lease the wall clock ended
+   while its counted end still lay ahead, as after a sleep through it or a
+   clock set forward, ends as `execution_lease_elapsed`; on main it ends as
+   `device_transport_unavailable`, as if the server could not be reached.
+   The service starts it again either way. Whether the token needs
+   refreshing is decided on the end the server counted, not on what the
+   wall clock left of it. Counting takes the
    time in the answer's `Date` header, which the server process or a proxy
    in front of it writes, against the end the server wrote from its database
    clock: it assumes the two clocks agree to within a second.
@@ -255,7 +295,14 @@ come to this:
    #246), until an answer carries the date again, every renewal asks for 30
    seconds only, under both headers, which a server that grants what is
    asked gives, and the next dated answer asks for the longer window again.
-   A sign-in asks for no longer window, and refuses such a proof as on main.
+   A sign-in asks for no longer window, and its server gives the default
+   one, but without the date a computer whose clock is behind reads that
+   one as longer too. On main a sign-in refuses such a proof, so behind
+   such a proxy a computer whose clock is more than a second behind cannot
+   sign in at all. In review (Desktop #246), a sign-in, and the restore of
+   a session, read their proofs as a renewal does: an undated one that
+   reads longer than the default window is held to 30 seconds from its
+   request.
 
 For the room:
 
@@ -536,13 +583,28 @@ again" is what the sender has until it is decided.
   computer whose clock is behind by more than a second is refused a
   full-length lease. In review (Desktop #246) the lease is counted from its
   request with the answer's date. Only an answer without a date, behind a
-  proxy that drops it, still leaves the wall clock as the only witness; on a
-  computer whose clock is behind, the run then ends as
-  `execution_clock_behind` and says that the clock is behind. Behind such a
-  proxy the session's renewal is refused on main once the server grants
-  more than 30 seconds, and asked again every second; in review (Desktop
-  #246) the session runs at the default window of 30 seconds instead,
-  whatever window the server would grant (rule 4).
+  proxy that drops it, still leaves the wall clock as the only witness,
+  and on a computer whose clock is behind it reads the lease as longer
+  than the server gave it. Behind such a proxy the session's renewal is
+  refused on main once the server grants more than 30 seconds, and asked
+  again every second; in review (Desktop #246) the session runs at the
+  default window of 30 seconds instead, whatever window the server would
+  grant (rule 4). The server cuts each lease to the session's end, so the
+  lease asked for after a renewal of the session reads as that renewal's
+  30 seconds, less the time since it, plus however far the clock is
+  behind. In review (Desktop #246), a lease, and the authorization of a
+  reply, read without the date are held no longer than the session's
+  proof that was in hand when they were asked for. That proof ends here no
+  later than the server's session does, so the lease ends here first, and
+  no other device of the owner can take it over while this one still runs
+  the Agent. A lease that reads longer than was asked is also held to what
+  was asked, counted from its request: the server counted no more than
+  that, from when it handled the request, which is later. So it is refused
+  for nothing, and behind such a proxy the run goes on however far the
+  clock is behind. A reply's authorization asks for no length, and one that
+  reads longer than any the server issues (60 seconds and the rounded
+  second) is still refused as `execution_clock_behind`, which ends the run
+  and says that the clock is behind.
 - A computer whose clock is behind takes the commands of its managed Agents
   for the whole of their delivery: none waits for this computer's clock to
   reach the time the server issued it (rule 4), so a pooled Agent's work
@@ -674,3 +736,5 @@ point is in the release notes. Pull requests named "in review" are open.
 | 6. The notice says why a message held by the allowance is not offered after its end (`allowance_spent`), reads why a message is not offered before the end of a block on usage, and offers what the newest read offers; a message its timeline has not loaded says to scroll to it; a press has one 30-second deadline | implemented (Desktop #267); `allowance_spent` needs a server whose status sends it (server #119) |
 | 6. One click per Agent: a new message names the Agents it was sent to, and its first message stays offered for the others; nothing is offered before the room list's first sync since the app started; the notice's lines, hint and button come from the newest read that lists its message; a line for an Agent that will never take messages in the room again (`agent_retired`) and one for an allowance without periods (`allowance_spent_no_period`) | in review (Desktop #273); the two lines need a server that sends those values, in review (server #120) |
 | 3, 4. A session's proof renewed without the server's date is held to 30 seconds from its request, and renewals ask for 30 seconds under both headers until a dated answer comes; a clock ahead of the server's by the whole window is decided and named (`execution_clock_ahead`) at every step that needs the session's proof | in review (Desktop #246) |
+| 3. An owned Agent's turn start is asked again with the same execution id while an ask decides nothing, and an answer that it is not new is taken only after an ask of the same process got no answer | in review (Desktop #246) |
+| 3, 4. A sign-in reads a proof without the date as a renewal does; an execution lease or a reply's authorization without the date is held to the session's proof, and a lease to what was asked, so no lease is refused for a clock behind; a renewal refused for a reason of the request ends the session once the proof in hand has ended; a run whose lease the wall clock ended early is named (`execution_lease_elapsed`) | in review (Desktop #246) |
