@@ -87,36 +87,31 @@ struct RemoteSession {
     checked: Instant,
     expires: Instant,
 }
-/// What the answers to a session's renewals said of the server's clock.
+/// What the answers to a session's renewals said of the server's clock. A
+/// renewal asks for the same window whatever they said
+/// (`proof_clock::REQUESTED_WINDOW_MS`); a clock ahead is named by what showed
+/// it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ServerClock {
-    /// The last one carried the server's date: a renewal asks for the longer
-    /// window. A session starts so only when the answers that made it carried
-    /// the date (`ServerClock::of`).
+    /// The last one carried the server's time, in its body or as its date.
     Dated,
-    /// The last one came without it: a renewal asks for the default window
-    /// (see `proof_clock::requested_window_ms`).
+    /// The last one came without it, or no answer made the session.
     Undated,
     /// This computer's clock is ahead of the server's by the whole window, as
-    /// found at `at`, when the wall clock read `wall_ms`: by the date of the
-    /// answer when `dated`, or without it (see `proof_clock::clock_ahead`).
-    /// Asked again the server answers the same until the clock is set, so the
-    /// session is not asked again at once (see `clock_ahead_now`); then a
-    /// renewal asks for the window it asked for after an answer like that one.
+    /// found at `at`, when the wall clock read `wall_ms`: by the server's
+    /// time in the answer when `dated`, or without it (see
+    /// `proof_clock::clock_ahead`). Asked again the server answers the same
+    /// until the clock is set, so the session is not asked again at once (see
+    /// `clock_ahead_now`).
     Ahead { at: Instant, wall_ms: u64, dated: bool },
 }
 impl ServerClock {
     /// What the answers that made a session said of the server's clock.
-    /// Without them, or when one came without the date, its first renewal
-    /// asks for the default window: a server that grants more makes the end
-    /// of its session lie further ahead than an undated proof can be held
-    /// to, and keeps that end while later renewals ask for less (see
-    /// `read_proof`).
     fn of(dated: bool) -> Self {
         if dated { Self::Dated } else { Self::Undated }
     }
     /// Whether the last answer that said anything of the server's clock
-    /// carried its date.
+    /// carried its time.
     fn dated(self) -> bool {
         !matches!(self, Self::Undated | Self::Ahead { dated: false, .. })
     }
@@ -327,9 +322,8 @@ const READ_TOLERANCE: Duration = Duration::from_secs(2);
 /// here the latest, which bounds it best: each earlier read still bounds it.
 /// So a read that places it much earlier than the base does is not taken, as
 /// after an answer to a request for a longer window, whose end the server
-/// keeps while later requests ask for the default one: held against that
-/// read, every later proof would end where it ends here, its request and 30
-/// seconds, until the server's clock passed that end.
+/// keeps while later requests ask for less: held against that read, every
+/// later proof would end where it ends here, its request and 30 seconds.
 fn read_proof(base: Option<ProofRead>, read: ProofRead, dated: bool) -> (Instant, ProofRead) {
     if dated {
         return (read.end, read);
@@ -339,12 +333,28 @@ fn read_proof(base: Option<ProofRead>, read: ProofRead, dated: bool) -> (Instant
     };
     let kept = read.stated <= base.stated;
     if bound < read.end && (kept || bound + base.slack + READ_TOLERANCE < read.end) {
-        tracing::debug!(
-            held_ms = bound.saturating_duration_since(Instant::now()).as_millis() as u64,
-            read_ms = read.end.saturating_duration_since(Instant::now()).as_millis() as u64,
-            kept,
-            "An undated proof whose end the server moved on by less than the time that passed is held to where the read before places that end"
+        let now = Instant::now();
+        let (held_ms, read_ms) = (
+            bound.saturating_duration_since(now).as_millis() as u64,
+            read.end.saturating_duration_since(now).as_millis() as u64,
         );
+        if held_ms == 0 {
+            // It leaves no proof: every lease cut to it ends, and an Agent
+            // that needs the proof stops, while the server's session may run
+            // on. Said where an owner's log shows it.
+            tracing::info!(
+                read_ms,
+                kept,
+                "An undated proof is held to where the read before places the session's end, which has passed; this computer holds no proof until a renewal places it later"
+            );
+        } else {
+            tracing::debug!(
+                held_ms,
+                read_ms,
+                kept,
+                "An undated proof whose end the server moved on by less than the time that passed is held to where the read before places that end"
+            );
+        }
         return (bound, ProofRead { end: bound, slack: base.slack, ..read });
     }
     if bound <= read.end + READ_TOLERANCE {
@@ -1175,8 +1185,8 @@ async fn renew(session: &mut RemoteSession) -> Result<(), Error> {
                 .unwrap(),
         )
         .bearer_auth(&session.token)
-        .header(AUTHORIZATION_WINDOW_V2_HEADER, requested_window_ms(session))
-        .header(AUTHORIZATION_WINDOW_HEADER, requested_window_ms(session))
+        .header(AUTHORIZATION_WINDOW_V2_HEADER, proof_clock::REQUESTED_WINDOW_MS)
+        .header(AUTHORIZATION_WINDOW_HEADER, proof_clock::REQUESTED_WINDOW_MS)
         .header(ACTIVITY_WINDOW_HEADER, ACTIVITY_WINDOW_FOLLOWS_SESSION)
         .json(&json!({"accessToken":shared_token.as_ref().unwrap_or(&session.oauth_token)}))
         .send()
@@ -1191,11 +1201,10 @@ async fn renew(session: &mut RemoteSession) -> Result<(), Error> {
             renewal_response.status().as_u16()
         );
     }
-    let (renewed, clock) = proof_answer(request_sent, renewal_response)
+    let (renewed, clock) = proof_answer(request_sent, renewal_response, true)
         .await
         .map_err(|refusal| renewal_refused(refusal, session.proof_ended()))?;
     let took = request_sent.at.elapsed();
-    // The next renewal asks for the window this answer could show.
     session.server_clock = ServerClock::of(clock.dated());
     // The server's session now ends with this proof, by its clock too.
     let mut stated = stated_end(&[&renewed]);
@@ -1253,7 +1262,6 @@ async fn renew(session: &mut RemoteSession) -> Result<(), Error> {
                 &session.token,
                 &session.binding.client_id,
                 source.as_ref(),
-                requested_window_ms(session),
                 session.proof_ended(),
             )
             .await
@@ -1362,11 +1370,6 @@ fn proof_shortened(window: Duration, full: Duration, refreshed: Option<Duration>
     window + SHORTENED_PROOF <= full
         && refreshed.is_none_or(|ago| ago >= SHORTENED_PROOF_REFRESH_SPACING)
 }
-/// The window a renewal of `session` asks for. While the server's answers come
-/// without its date, a longer window could not be held, and is not asked for.
-fn requested_window_ms(session: &RemoteSession) -> u64 {
-    proof_clock::requested_window_ms(session.server_clock.dated())
-}
 /// What a renewal reports for an answer whose proof this host cannot use: a
 /// clock ahead of the server's by the whole window is decided, and named;
 /// any other such answer, with no time left for instance, is not.
@@ -1422,8 +1425,8 @@ struct RefreshedProof {
     took: Duration,
     dated: bool,
 }
-/// Has the SDK refresh its token and renews the proof with the new one, asking
-/// for `window_ms`: the proof it brought (`RefreshedProof`). A refusal is read
+/// Has the SDK refresh its token and renews the proof with the new one: the
+/// proof it brought (`RefreshedProof`). A refusal is read
 /// with `proof_ended`, whether the proof in hand has ended (see
 /// `renewal_refused`).
 async fn renew_with_refreshed_token(
@@ -1432,7 +1435,6 @@ async fn renew_with_refreshed_token(
     session_token: &str,
     client_id: &str,
     source: &dyn super::native::MatrixTokenSource,
-    window_ms: u64,
     proof_ended: bool,
 ) -> Result<RefreshedProof, Error> {
     let refreshed = source.refresh_access_token().await.map_err(|error| {
@@ -1455,8 +1457,8 @@ async fn renew_with_refreshed_token(
                 .unwrap(),
         )
         .bearer_auth(session_token)
-        .header(AUTHORIZATION_WINDOW_V2_HEADER, window_ms)
-        .header(AUTHORIZATION_WINDOW_HEADER, window_ms)
+        .header(AUTHORIZATION_WINDOW_V2_HEADER, proof_clock::REQUESTED_WINDOW_MS)
+        .header(AUTHORIZATION_WINDOW_HEADER, proof_clock::REQUESTED_WINDOW_MS)
         .header(ACTIVITY_WINDOW_HEADER, ACTIVITY_WINDOW_FOLLOWS_SESSION)
         .json(&json!({"accessToken":refreshed.access_token}))
         .send()
@@ -1468,7 +1470,7 @@ async fn renew_with_refreshed_token(
             response.status().as_u16()
         );
     }
-    let (refreshed, clock) = proof_answer(request_sent, response)
+    let (refreshed, clock) = proof_answer(request_sent, response, true)
         .await
         .map_err(|refusal| renewal_refused(refusal, proof_ended))?;
     let took = request_sent.at.elapsed();
@@ -1549,15 +1551,24 @@ async fn response(response: reqwest::Response) -> Result<Value, &'static str> {
     }
     Ok(value)
 }
-async fn proof_response(sent: Sent, reply: reqwest::Response) -> Result<(Value, ProofClock), &'static str> {
+/// A sign-in step's answer, and what it says of the server's clock: its date,
+/// or the time in its body (`ProofClock::timed_by`), which an answer to a
+/// request that `posted` gives whether or not it says it was not stored.
+async fn proof_response(
+    sent: Sent,
+    reply: reqwest::Response,
+    posted: bool,
+) -> Result<(Value, ProofClock), &'static str> {
     let clock = ProofClock::new(sent, reply.headers());
-    Ok((response(reply).await?, clock))
+    let value = response(reply).await?;
+    let clock = clock.timed_by(&value, posted);
+    Ok((value, clock))
 }
 async fn get_identity(client: &Client, server: &Url, token: &str) -> Result<(Value, ProofClock), &'static str> {
     let sent = Sent::now();
     let reply = client.get(server.join("/hagency/api/v1/identity").unwrap())
         .bearer_auth(token).send().await.map_err(|_| "server_unavailable")?;
-    proof_response(sent, reply).await
+    proof_response(sent, reply, false).await
 }
 /// The server's answer to a step of the session renewal, or its refusal with
 /// the status and code it gave, which `renewal_refused` reads by `said()`. The
@@ -1586,12 +1597,17 @@ async fn answer(reply: reqwest::Response) -> Result<Value, NativeError> {
         .unwrap_or("server_request_failed");
     Err(renewal_failure(status, code))
 }
+/// `answer`, and what it says of the server's clock, read as `proof_response`
+/// reads it.
 async fn proof_answer(
     sent: Sent,
     reply: reqwest::Response,
+    posted: bool,
 ) -> Result<(Value, ProofClock), NativeError> {
     let clock = ProofClock::new(sent, reply.headers());
-    Ok((answer(reply).await?, clock))
+    let value = answer(reply).await?;
+    let clock = clock.timed_by(&value, posted);
+    Ok((value, clock))
 }
 async fn identity_answer(
     client: &Client,
@@ -1605,7 +1621,7 @@ async fn identity_answer(
         .send()
         .await
         .map_err(|_| renewal_failure(503, "server_unavailable"))?;
-    proof_answer(sent, reply).await
+    proof_answer(sent, reply, false).await
 }
 fn cookie(req: &Request, name: &str) -> Option<String> {
     req.headers()
@@ -1970,6 +1986,7 @@ async fn finish(req: &mut Request, depot: &Depot) -> Result<(String, Value), &'s
                 .send()
                 .await
                 .map_err(|_| "server_unavailable")?,
+            true,
         )
         .await?;
         let grant_took = grant_sent.at.elapsed();
@@ -2160,6 +2177,7 @@ async fn register_device(
             .send()
             .await
             .map_err(|_| "server_unavailable")?,
+        true,
     )
     .await?;
     let device = value["deviceId"]
@@ -2893,6 +2911,9 @@ mod shared_protocol_tests;
 mod authorization_window_tests;
 
 #[cfg(test)]
+mod kept_end_tests;
+
+#[cfg(test)]
 mod shortened_proof_tests {
     use super::*;
     #[test]
@@ -3354,7 +3375,7 @@ mod renewal_reading_tests {
     }
 
     #[tokio::test]
-    async fn an_undated_proof_is_held_to_the_default_window_and_no_more_is_asked_for_until_a_dated_answer() {
+    async fn an_undated_proof_is_held_to_the_default_window_and_the_longer_window_is_still_asked_for() {
         let (listener, origin) = bind().await;
         let identity = |until: u64| json!({"mxid":"@owner:test","subject":"subject","clientId":"client","issuer":format!("{origin}auth/"),"userId":"owner","validUntilMs": until});
         // An answer that lost the server's date on the way grants the 120 s
@@ -3377,8 +3398,9 @@ mod renewal_reading_tests {
         assert!(session.authorized_until >= sent + Duration::from_secs(30));
         assert!(session.authorized_until <= Instant::now() + Duration::from_millis(30_001));
         assert_eq!(session.server_clock, ServerClock::Undated);
-        // The next renewal asks for the default window only; after a dated
-        // answer the one after it asks for the longer window again.
+        // Every renewal asks for the longer window all the same, before and
+        // after a dated answer: the server's end then moves on with its clock
+        // from one renewal to the next.
         session.checked = Instant::now() - Duration::from_secs(30);
         renew(&mut session).await.unwrap();
         assert_eq!(session.server_clock, ServerClock::Dated);
@@ -3388,7 +3410,7 @@ mod renewal_reading_tests {
         assert_eq!(server.await.unwrap(), [
             (RENEW.to_owned(), asked("120000")),
             (IDENTITY.to_owned(), None),
-            (RENEW.to_owned(), asked("30000")),
+            (RENEW.to_owned(), asked("120000")),
             (IDENTITY.to_owned(), None),
             (RENEW.to_owned(), asked("120000")),
         ]);
@@ -3570,8 +3592,9 @@ mod renewal_reading_tests {
         // A dated answer grants the 120 s asked for. The next answer lost its
         // date on the way: it was asked for 120 s too, the server moved its
         // end on, and without the date its proof is held to 30 s from the
-        // request. The renewals after it ask for 30 s, and the server keeps
-        // the end it gave, which lies 90 s beyond what this host holds.
+        // request. The server keeps the end it gave for the renewal after it,
+        // which lies 90 s beyond what this host holds, as for a request that
+        // asked for less.
         let date = wall_now_ms();
         let long = date + 120_000;
         let server = serve_dated(listener, vec![
@@ -3607,13 +3630,13 @@ mod renewal_reading_tests {
             (IDENTITY.to_owned(), None),
             (RENEW.to_owned(), asked("120000")),
             (IDENTITY.to_owned(), None),
-            (RENEW.to_owned(), asked("30000")),
+            (RENEW.to_owned(), asked("120000")),
             (IDENTITY.to_owned(), None),
         ]);
     }
 
     #[tokio::test]
-    async fn an_undated_answer_read_as_over_names_a_clock_ahead_and_keeps_asking_for_the_default_window() {
+    async fn an_undated_answer_read_as_over_names_a_clock_ahead() {
         let (listener, origin) = bind().await;
         // Behind a proxy that drops the date, this computer's clock is forty
         // seconds ahead: the server's thirty-second proof reads as over by ten
@@ -3627,7 +3650,7 @@ mod renewal_reading_tests {
         session.checked = Instant::now() - Duration::from_secs(30);
         login.sessions.lock().await.insert("ahead".into(), session);
         assert!(matches!(login.renew_session("ahead").await, Err(Error::ClockAhead)));
-        assert_eq!(listener_served.await.unwrap(), [(RENEW.to_owned(), Some("30000".to_owned()))]);
+        assert_eq!(listener_served.await.unwrap(), [(RENEW.to_owned(), Some("120000".to_owned()))]);
         assert_eq!(login.status.lock().await["code"], proof_clock::CLOCK_AHEAD);
         {
             let sessions = login.sessions.lock().await;
@@ -3635,9 +3658,8 @@ mod renewal_reading_tests {
             assert!(!session.invalidated);
             assert!(session.authorized_until <= Instant::now());
             assert!(session.clock_ahead_now());
-            // Once asked again, it asks for the window it asked for before.
+            // Named as found without the date.
             assert!(!session.server_clock.dated());
-            assert_eq!(requested_window_ms(session), 30_000);
         }
         // The same pause as for a dated answer.
         assert!(matches!(login.authorized_device().await, Err(Error::ClockAhead)));

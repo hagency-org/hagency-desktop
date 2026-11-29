@@ -399,7 +399,7 @@ mod sdk_resume_tests {
 
     /// Restores a session behind a proxy that drops the date, on a server
     /// that grants two minutes when asked, renews it once more, and checks
-    /// that each renewal asked for the default window and that the proof is
+    /// that each renewal asked for the longer window and that the proof is
     /// held to 30 s from the later request. The restore's renewal reaches
     /// the server `restore_ms` late and the one after it `renewal_ms` late,
     /// or their answers come back that late.
@@ -432,16 +432,15 @@ mod sdk_resume_tests {
         assert_eq!(count(&records, "/sessions/pasion"), 1);
         let windows = renewal_windows(&records);
         assert!(windows.len() >= 2, "{windows:?}");
-        assert!(windows.iter().all(|window| window == "30000"), "{windows:?}");
+        assert!(windows.iter().all(|window| window == "120000"), "{windows:?}");
         resumed.shutdown().await;
         task.abort();
     }
 
     #[tokio::test]
-    async fn sdk_resume_without_the_servers_date_asks_for_the_default_window_and_keeps_a_proof() {
-        // As after a sign-in: the restored session started as if its answers
-        // had been dated, its first renewal asked for 120 s, and each renewal
-        // after it was held to that one's end while the server kept its own.
+    async fn sdk_resume_without_the_servers_date_asks_for_the_longer_window_and_keeps_a_proof() {
+        // As after a sign-in: once a renewal asked for 120 s, renewals that
+        // asked for less were held to its end while the server kept its own.
         // A restore whose renewal reached the server late held the renewal
         // after it short by as much, beyond two seconds.
         for restore_ms in [0, 500, 2_000, 5_000] {

@@ -165,14 +165,20 @@ async fn both_renewals_ask_for_the_window_under_the_old_and_the_v2_header() {
 }
 
 #[tokio::test]
-async fn an_undated_session_asks_for_the_default_window_under_both_headers() {
-    // Its answers so far came without the server's date: both renewals ask
-    // for the default window only, under either header.
-    assert_eq!(windows_asked(ServerClock::Undated, false).await, [both(30_000), both(30_000)]);
-    // An answer without it, within one renewal: the refreshed token's
-    // renewal that follows already asks for no more.
+async fn an_undated_session_asks_for_the_same_window_under_both_headers() {
+    // Whatever the answers so far said of the server's clock, and whether
+    // these carry its date or not, both renewals ask for the longer window:
+    // how long a proof is held depends only on what its answer can show.
     let window = proof_clock::REQUESTED_WINDOW_MS;
-    assert_eq!(windows_asked(ServerClock::Dated, false).await, [both(window), both(30_000)]);
-    // A dated answer brings the longer window back for the one after it.
-    assert_eq!(windows_asked(ServerClock::Undated, true).await, [both(30_000), both(window)]);
+    for (clock, dated) in [
+        (ServerClock::Undated, false),
+        (ServerClock::Dated, false),
+        (ServerClock::Undated, true),
+    ] {
+        assert_eq!(
+            windows_asked(clock, dated).await,
+            [both(window), both(window)],
+            "{clock:?}, dated {dated}"
+        );
+    }
 }

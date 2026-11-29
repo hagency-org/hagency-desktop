@@ -1,0 +1,300 @@
+//! Renewals of a session whose answers lose the server's date, over real TCP,
+//! through minutes that the test moves on in place of waiting for them.
+use super::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// A server that grants each renewal the window it asks for, up to two
+/// minutes, never moves a session's end back, and ends none past the owner's
+/// token, as the Hagency server does. Its clock is this computer's wall
+/// clock; the test moves time on by moving back every time that the server
+/// and the session keep (`pass`). Its answers carry its date when `dated`,
+/// and its time in their body when `timed`, to a renewal, and to an identity
+/// check as well when `timed_identity`.
+struct Server {
+    session_until: AtomicU64,
+    token_until: AtomicU64,
+    dated: AtomicBool,
+    timed: AtomicBool,
+    timed_identity: AtomicBool,
+    asked: std::sync::Mutex<Vec<u64>>,
+}
+
+impl Server {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            session_until: AtomicU64::new(0),
+            token_until: AtomicU64::new(u64::MAX),
+            dated: AtomicBool::new(false),
+            timed: AtomicBool::new(false),
+            timed_identity: AtomicBool::new(false),
+            asked: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Where its session ends here, by this computer's clocks.
+    fn session_end(&self) -> Instant {
+        let left = self.session_until.load(Ordering::Acquire).saturating_sub(wall_now_ms());
+        Instant::now() + Duration::from_millis(left)
+    }
+}
+
+async fn serve(server: Arc<Server>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}/", listener.local_addr().unwrap());
+    let issuer = format!("{origin}auth/");
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let head = loop {
+                let mut chunk = [0u8; 4096];
+                let size = socket.read(&mut chunk).await.unwrap();
+                assert!(size > 0, "request ended before its declared body");
+                raw.extend_from_slice(&chunk[..size]);
+                let request = String::from_utf8_lossy(&raw).into_owned();
+                if let Some((head, body)) = request.split_once("\r\n\r\n") {
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        break head.to_owned();
+                    }
+                }
+            };
+            let line = head.lines().next().unwrap().to_owned();
+            let asked = head.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case(AUTHORIZATION_WINDOW_V2_HEADER)
+                    .then(|| value.trim().parse::<u64>().ok())
+                    .flatten()
+            });
+            let now = wall_now_ms();
+            let (status, mut body, timed) = if line.starts_with("POST /hagency/api/v1/sessions/current/renew ") {
+                let asked = asked.unwrap_or(30_000).clamp(30_000, 120_000);
+                server.asked.lock().unwrap().push(asked);
+                let token = server.token_until.load(Ordering::Acquire);
+                if token <= now {
+                    (401, json!({"code":"authorization_expired"}), false)
+                } else {
+                    let end = (now + asked).min(token);
+                    let end = server.session_until.fetch_max(end, Ordering::AcqRel).max(end);
+                    (200, json!({"validUntilMs": end}), server.timed.load(Ordering::Acquire))
+                }
+            } else if line.starts_with("GET /hagency/api/v1/identity ") {
+                (
+                    200,
+                    json!({"mxid":"@owner:test","subject":"subject","clientId":"client","issuer":issuer,"userId":"owner",
+                        "validUntilMs": server.session_until.load(Ordering::Acquire)}),
+                    server.timed_identity.load(Ordering::Acquire),
+                )
+            } else {
+                (404, json!({"code":"not_found"}), false)
+            };
+            if timed {
+                body["observedAtMs"] = json!(now);
+            }
+            let date = if server.dated.load(Ordering::Acquire) {
+                format!("Date: {}\r\n", httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_millis(now)))
+            } else {
+                String::new()
+            };
+            let body = body.to_string();
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n{date}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    origin
+}
+
+/// A session of this host on the server at `origin`, made by no answer, as a
+/// restored one is.
+fn session(origin: &str) -> RemoteSession {
+    let now = Instant::now();
+    RemoteSession {
+        matrix_source: None,
+        token: "owner-session".into(),
+        oauth_token: "access".into(),
+        user_id: "owner".into(),
+        device: None,
+        refresh_token: None,
+        oauth_expires: now + Duration::from_secs(3_600),
+        authorized_until: now,
+        authorized_until_ms: 0,
+        last_read: None,
+        clock_allowance: Duration::ZERO,
+        full_window: Duration::ZERO,
+        sdk_refreshed: None,
+        server_clock: ServerClock::of(false),
+        invalidated: false,
+        binding: Binding {
+            origin: origin.into(),
+            client_id: "client".into(),
+            installation_id: "installation".into(),
+            name: "fixture".into(),
+            owner: Some("@owner:test".into()),
+            subject: Some("subject".into()),
+        },
+        checked: now,
+        expires: now + Duration::from_secs(3_600),
+    }
+}
+
+/// Moves time on by `by`, in place of waiting for it: every time that the
+/// session and the server keep moves back by as much. Across a sleep of this
+/// computer, `slept`, the monotonic clock stood still while the wall clock
+/// and the server's ran on, so only the times by those move.
+fn pass(session: &mut RemoteSession, server: &Server, by: Duration, slept: bool) {
+    let ms = by.as_millis() as u64;
+    if !slept {
+        let back = |at: Instant| at.checked_sub(by).expect("a monotonic clock older than one step");
+        session.authorized_until = back(session.authorized_until);
+        session.checked = back(session.checked);
+        session.oauth_expires = back(session.oauth_expires);
+        session.expires = back(session.expires);
+        if let Some(read) = &mut session.last_read {
+            read.end = back(read.end);
+            read.sent.at = back(read.sent.at);
+        }
+    }
+    session.authorized_until_ms = session.authorized_until_ms.saturating_sub(ms);
+    if let Some(read) = &mut session.last_read {
+        read.stated -= ms;
+        read.sent.wall_ms -= ms;
+    }
+    server.session_until.fetch_sub(ms, Ordering::AcqRel);
+    let _ = server.token_until.fetch_update(Ordering::AcqRel, Ordering::Acquire, |until| {
+        (until != u64::MAX).then(|| until - ms)
+    });
+}
+
+/// Renews the session now, as the worker does once its proof was checked a
+/// while ago, and gives back when the request went out at the earliest.
+async fn renew_now(session: &mut RemoteSession) -> Result<Instant, Error> {
+    session.checked = Instant::now() - Duration::from_secs(30);
+    let sent = Instant::now();
+    renew(session).await.map(|()| sent)
+}
+
+/// The renewals ten seconds apart that the test runs: five minutes of them.
+const RENEWALS: u32 = 30;
+const SPACING: Duration = Duration::from_secs(10);
+
+/// Runs `RENEWALS` renewals `SPACING` apart, and checks after each that the
+/// proof in hand is held to 30 s from its request, so that this host is
+/// never without one between two renewals, and to no later than the
+/// server's session ends.
+async fn renewals_keep_a_proof(session: &mut RemoteSession, server: &Server, what: &str) {
+    for renewal in 0..RENEWALS {
+        let sent = renew_now(session)
+            .await
+            .unwrap_or_else(|error| panic!("{what}, renewal {renewal}: {error:?}"));
+        assert!(
+            session.authorized_until >= sent + Duration::from_secs(30),
+            "{what}, renewal {renewal}: held {:?} from its request",
+            session.authorized_until.saturating_duration_since(sent)
+        );
+        assert!(session.authorized_until <= server.session_end(), "{what}, renewal {renewal}");
+        pass(session, server, SPACING, false);
+    }
+}
+
+#[tokio::test]
+async fn after_a_dated_longer_window_and_a_sleep_undated_renewals_keep_a_proof_for_minutes() {
+    let server = Server::new();
+    let origin = serve(server.clone()).await;
+    // A session that dated answers made, as a sign-in's.
+    let mut session = session(&origin);
+    session.server_clock = ServerClock::of(true);
+    // A dated answer grants the two minutes asked for.
+    server.dated.store(true, Ordering::Release);
+    let sent = renew_now(&mut session).await.unwrap();
+    assert!(session.authorized_until >= sent + Duration::from_secs(118));
+    // The lid closes for 30 s, and opens behind a proxy that drops the date.
+    // The first proof after the sleep has nothing before it to be read
+    // against, and is held to 30 s from its request, while the server ends
+    // the session two minutes after it. When the renewals after it asked for
+    // the default window, the server kept that end, each proof was held to
+    // the first one's end, and from there on to 90 s before where the server
+    // placed it: this host held no proof until the answers carried the date
+    // again, the computer slept again, or the process restarted.
+    pass(&mut session, &server, Duration::from_secs(30), true);
+    server.dated.store(false, Ordering::Release);
+    renewals_keep_a_proof(&mut session, &server, "after a sleep").await;
+    assert!(server.asked.lock().unwrap().iter().all(|window| *window == 120_000));
+}
+
+#[tokio::test]
+async fn a_new_process_against_a_kept_longer_end_keeps_a_proof_for_minutes() {
+    // A process before this one was granted two minutes 30 s ago; this one
+    // starts from no answer, behind a proxy that drops the date.
+    let server = Server::new();
+    server.session_until.store(wall_now_ms() + 90_000, Ordering::Release);
+    let origin = serve(server.clone()).await;
+    let mut session = session(&origin);
+    renewals_keep_a_proof(&mut session, &server, "after a restart").await;
+}
+
+#[tokio::test]
+async fn an_undated_proof_that_the_owners_token_cut_is_still_held_to_it() {
+    // The owner's token ends 50 s from now, and the server ends the session
+    // with it: the end it states stops moving on with its clock.
+    let server = Server::new();
+    server.token_until.store(wall_now_ms() + 50_000, Ordering::Release);
+    let origin = serve(server.clone()).await;
+    let mut session = session(&origin);
+    let mut held_short = 0;
+    for renewal in 0..5 {
+        let sent = renew_now(&mut session).await.unwrap();
+        // Never held past the server's session.
+        assert!(session.authorized_until <= server.session_end(), "renewal {renewal}");
+        if session.authorized_until < sent + Duration::from_secs(30) {
+            held_short += 1;
+        }
+        pass(&mut session, &server, SPACING, false);
+    }
+    // Every renewal after the first was held short of 30 s from its request,
+    // to where the first one placed the session's end.
+    assert_eq!(held_short, 4);
+    // Once the token has ended, the server refuses the renewal.
+    assert!(renew_now(&mut session).await.is_err());
+}
+
+#[tokio::test]
+async fn an_answer_with_the_servers_time_in_its_body_is_dated_without_the_date() {
+    // As after a sleep behind a proxy that drops the date, against a server
+    // whose renewals carry its time in their body: the proofs are read with
+    // that time, as with the date.
+    let server = Server::new();
+    server.timed.store(true, Ordering::Release);
+    let origin = serve(server.clone()).await;
+    let mut session = session(&origin);
+    let sent = renew_now(&mut session).await.unwrap();
+    assert_eq!(session.server_clock, ServerClock::Dated);
+    // Its identity check carries no time, and holds the proof to 30 s from
+    // its own request.
+    assert!(session.authorized_until >= sent + Duration::from_secs(30));
+    assert!(session.authorized_until <= sent + Duration::from_secs(31));
+    // With the time in the identity check too, the proof is held to the two
+    // minutes the server granted, less the second a date rounds away.
+    server.timed_identity.store(true, Ordering::Release);
+    pass(&mut session, &server, SPACING, false);
+    let sent = renew_now(&mut session).await.unwrap();
+    assert!(session.authorized_until >= sent + Duration::from_secs(118));
+    assert!(session.authorized_until <= server.session_end());
+    assert!(server.asked.lock().unwrap().iter().all(|window| *window == 120_000));
+}
