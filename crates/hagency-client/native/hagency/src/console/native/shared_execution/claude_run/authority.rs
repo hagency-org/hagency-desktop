@@ -507,6 +507,13 @@ mod tests {
             here: Arc<AtomicU64>,
             sent: Arc<AtomicBool>,
             answer_after: Duration,
+            /// The answer to the first send is lost: that send fails after
+            /// this long, its request's timeout, with no answer. The renewal
+            /// stays made ready and without its answer, as `Active::renew`
+            /// leaves it after any failure.
+            lost_after: Option<Duration>,
+            /// How many times the renewal was sent.
+            sends: u32,
         }
         impl Renewing {
             fn due_in(after: Duration) -> Self {
@@ -517,6 +524,8 @@ mod tests {
                     here: Arc::new(AtomicU64::new(1)),
                     sent: Arc::default(),
                     answer_after: Duration::from_millis(200),
+                    lost_after: None,
+                    sends: 0,
                 }
             }
         }
@@ -524,12 +533,18 @@ mod tests {
             fn times(&self) -> (Instant, Instant) {
                 (self.until, self.renew_at)
             }
-            fn transient(&self, _: &NativeError) -> bool {
-                false
+            /// As `Io::transient` reads a failure under a lease not revoked.
+            fn transient(&self, error: &NativeError) -> bool {
+                error.passes()
             }
             async fn renew(&mut self) -> Result<(), NativeError> {
+                self.sends += 1;
                 if !self.sent.swap(true, Ordering::SeqCst) {
                     self.server.fetch_add(1, Ordering::SeqCst);
+                }
+                if let Some(lost_after) = self.lost_after.take() {
+                    tokio::time::sleep(lost_after).await;
+                    return Err(failure(503, "server_unavailable"));
                 }
                 tokio::time::sleep(self.answer_after).await;
                 self.here
@@ -663,6 +678,36 @@ mod tests {
                 if read {
                     assert_eq!(result.unwrap(), 2, "asked again under the epoch the renewal moved to");
                     assert_eq!(asks.load(Ordering::SeqCst), 2);
+                } else {
+                    assert_eq!(result.unwrap_err().code, io::EPOCH_REPLACED);
+                    assert_eq!(asks.load(Ordering::SeqCst), 1);
+                }
+            }
+        }
+        /// The renewal beside the exchange is applied by the server at once,
+        /// and its answer is lost: the send fails after its request's
+        /// timeout, with no answer. `Active::renew` clears `Live::renewing`
+        /// only once the lease an answer granted is in place, so the failure
+        /// leaves the renewal waiting for its answer, and `wait` sends it
+        /// again as itself. The exchange, refused under the epoch the first
+        /// send replaced, waits through the lost answer, and is asked again
+        /// under the epoch that the answer to the renewal sent again brings.
+        #[tokio::test(start_paused = true)]
+        async fn an_exchange_refused_while_the_renewal_s_answer_is_lost_is_asked_again() {
+            let (_send, mut cancel) = watch::channel(false);
+            let under_way = Duration::from_millis(300);
+            for read in [false, true] {
+                let mut driver = Renewing::due_in(Duration::from_millis(20));
+                driver.lost_after = Some(Duration::from_secs(15));
+                let (server, here, sent) = (driver.server.clone(), driver.here.clone(), driver.sent.clone());
+                let asks = AtomicU32::new(0);
+                let renewing = read.then_some(&*sent);
+                let result = wait(&mut driver, &mut cancel, asked(true, renewing, &server, &here, &asks, under_way)).await;
+                if read {
+                    assert_eq!(result.unwrap(), 2, "asked again under the epoch the renewal sent again brought");
+                    assert_eq!(asks.load(Ordering::SeqCst), 2);
+                    assert_eq!(driver.sends, 2, "the renewal was sent again after its answer was lost");
+                    assert_eq!(server.load(Ordering::SeqCst), 2, "the renewal sent again moved no epoch");
                 } else {
                     assert_eq!(result.unwrap_err().code, io::EPOCH_REPLACED);
                     assert_eq!(asks.load(Ordering::SeqCst), 1);

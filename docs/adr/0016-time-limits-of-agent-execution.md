@@ -253,7 +253,9 @@ come to this:
    A renewal whose answer has not come by then, lost or held toward its
    timeout, may already have moved the epoch on the server. The fresh
    proof then waits for that answer, looked for a gap at a time, at most
-   until the lease the step was asked under ends (Desktop #276). When the
+   until the lease the step was asked under ends (Desktop #276). A lost
+   answer does not end the wait: the same renewal is sent again, and the
+   server answers it with the epoch it moved to the first time. When the
    epoch has not moved and no renewal of this process is waiting for its
    answer, an owner's stop or the sweep of ended leases refused the step,
    and the refusal is decided. It is handed on as decided too when that
