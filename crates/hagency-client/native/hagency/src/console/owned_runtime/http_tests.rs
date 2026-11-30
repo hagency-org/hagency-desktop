@@ -1416,6 +1416,7 @@ async fn heartbeat_goes_on_when_an_undated_renewal_reads_long() {
         epoch: 1,
         expires_at_ms: wall_ms() + 20_000,
         held_until: None,
+        wall_until_ms: None,
     };
     let (stop, receiver) = watch::channel(false);
     let failed = Arc::new(std::sync::atomic::AtomicU8::new(0));
@@ -1480,6 +1481,7 @@ async fn heartbeat_names_a_lease_that_a_sleep_ran_past() {
         epoch: 1,
         expires_at_ms: wall_ms() - 1_000,
         held_until: Some(Instant::now() + Duration::from_secs(20)),
+        wall_until_ms: None,
     };
     let (stop, receiver) = watch::channel(false);
     let failed = Arc::new(std::sync::atomic::AtomicU8::new(0));
@@ -1541,6 +1543,7 @@ async fn heartbeat_retries_transport_failure_but_never_extends_unconfirmed_lease
             epoch: 1,
             expires_at_ms: wall_ms() + 6_000,
             held_until: None,
+            wall_until_ms: None,
         };
         let (stop, receiver) = watch::channel(false);
         let failed = Arc::new(std::sync::atomic::AtomicU8::new(0));

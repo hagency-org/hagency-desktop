@@ -1461,10 +1461,14 @@ fn deadline(lease: &Lease) -> Result<Instant, RuntimeError> {
 /// device layer has already held the lease to what was asked for it, and
 /// counted it from its request with the server's time where the answer had
 /// it. The wall clock, which runs on while the computer sleeps, may then only
-/// end the lease early. A lease that came without that count is read with the
-/// wall clock alone, which refuses one that ends later than any lease asked.
+/// end the lease early. It is read against the lease's end in this
+/// computer's terms (`wall_until_ms`), so that on a clock behind the
+/// server's a sleep past the end ends the lease as on any other. A lease that
+/// came without that count is read with the wall clock alone, which refuses
+/// one that ends later than any lease asked.
 fn lease_deadline(lease: &Lease, now: Instant, local_ms: i64) -> Result<Instant, RuntimeError> {
-    let remaining = i128::from(lease.expires_at_ms) - i128::from(local_ms);
+    let wall_end = lease.wall_until_ms.map_or(lease.expires_at_ms, |held| held.min(lease.expires_at_ms));
+    let remaining = i128::from(wall_end) - i128::from(local_ms);
     if remaining <= 0 {
         return Err(RuntimeError::Authorization);
     }
@@ -3611,6 +3615,7 @@ mod tests {
             epoch: 1,
             expires_at_ms,
             held_until,
+            wall_until_ms: None,
         };
         let held = now + Duration::from_millis(119_000);
         // This computer's clock is 5 s behind the server's: by the wall clock
@@ -6241,6 +6246,7 @@ for raw in sys.stdin:
             epoch: 2,
             expires_at_ms: wall_ms() + 30000,
             held_until: None,
+            wall_until_ms: None,
         });
         let fake = HistoryFake {
             pages: StdMutex::new([history_page("b", history, 2, None), Ok(response)].into()),
@@ -6272,6 +6278,7 @@ for raw in sys.stdin:
                         epoch: 2,
                         expires_at_ms: wall_ms() + 30000,
                         held_until: None,
+                        wall_until_ms: None,
                     })),
                 ]
                 .into(),
@@ -6667,6 +6674,7 @@ for raw in sys.stdin:
                             epoch: 2,
                             expires_at_ms: wall_ms() + 30000,
                             held_until: None,
+                            wall_until_ms: None,
                         }))
                     }
                 }
@@ -6946,6 +6954,7 @@ for raw in sys.stdin:
             epoch: 1,
             expires_at_ms,
             held_until,
+            wall_until_ms: None,
         };
         // The renewal went out before the lid closed, and its answer came
         // after the wake, past the lease's end by the wall clock while its
@@ -6972,6 +6981,32 @@ for raw in sys.stdin:
         }
     }
     #[test]
+    fn a_clock_behind_the_servers_ends_a_lease_a_sleep_ran_past() {
+        let now = Instant::now();
+        // The server's clock is two minutes ahead of this one. It grants
+        // 120 s, which end at 1_240_000 on its clock, while its count runs
+        // out at 1_120_000 on this one's: the request went out at 1_000_000.
+        let lease = Lease {
+            agent_id: "agent-a".into(),
+            owner_user_id: "uid".into(),
+            device_id: "device-a".into(),
+            device_generation: 1,
+            epoch: 1,
+            expires_at_ms: 1_240_000,
+            held_until: Some(now + Duration::from_secs(120)),
+            wall_until_ms: Some(1_120_000),
+        };
+        // Awake, the count ends it.
+        assert_eq!(lease_deadline(&lease, now, 1_000_000).unwrap(), now + Duration::from_secs(120));
+        // The lid closed at once and opened 130 s later. The count, kept on a
+        // clock that stops in sleep, has 120 s to run; read against the
+        // server's end, this clock would have left the lease 110 s more.
+        assert!(lease_deadline(&lease, now, 1_130_000).is_err());
+        assert_eq!(refused(&lease, "lease_renewal_rejected", now, 1_130_000), LEASE_ELAPSED);
+        // Within its end in this computer's terms it runs on, to that end.
+        assert_eq!(lease_deadline(&lease, now, 1_110_000).unwrap(), now + Duration::from_secs(10));
+    }
+    #[test]
     fn a_lease_the_wall_clock_ended_ahead_of_its_count_is_named_as_elapsed() {
         let now = Instant::now();
         let lease = |expires_at_ms: i64, held_until: Option<Instant>| Lease {
@@ -6982,6 +7017,7 @@ for raw in sys.stdin:
             epoch: 1,
             expires_at_ms,
             held_until,
+            wall_until_ms: None,
         };
         // After a sleep through its end: the wall clock has passed it, while
         // the count, kept on a clock that stops in sleep, has 20 s to run.
@@ -7032,6 +7068,7 @@ for raw in sys.stdin:
             epoch: 1,
             expires_at_ms: wall_ms() + 30000,
             held_until: None,
+            wall_until_ms: None,
         });
         let fake = HistoryFake {
             pages: StdMutex::new(
