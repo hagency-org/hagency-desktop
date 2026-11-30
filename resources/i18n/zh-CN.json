@@ -2279,6 +2279,7 @@
   "Not processed": "未处理",
   "Can be sent again": "可以重新发送",
   "Sent again": "已重新发送",
+  "Cannot be sent again now": "现在不能重新发送",
   "This message was sent again.": "这条消息已重新发送。",
   "This message was sent again to {agent}.": "这条消息已重新发送给 {agent}。",
   "Open its thread to send it again.": "打开它所在的话题即可重新发送。",

@@ -174,6 +174,10 @@ const ALLOWANCE_SPENT_NO_PERIOD_BY:&str="{agent} did not process this message an
 /// message again if the Agent is reserved again.
 const RETIRED:&str="This message was not processed. Its Agent cannot take messages in this room now; it can be sent again if the Agent is reserved again.";
 const RETIRED_BY:&str="{agent} did not process this message and cannot take messages in this room now. It can be sent again if {agent} is reserved again.";
+/// A message that ended at once because its Agent's earlier usage could not
+/// be counted (`endReason: usage_unrepresentable`), in the period a copy
+/// would run in too.
+const USAGE_ENDED:&str="This message ended without a turn: the Agent's earlier usage could not be counted, so a copy sent now would end the same way.";
 /// The line that names its Agent in its sentence, for a text that does.
 fn named(text:&str)->Option<&'static str> {
     match text {
@@ -289,7 +293,7 @@ fn row_notice(row:&Value,stopped:&impl Fn(&str)->bool)->Option<&'static str> {
     // ends such a message at once says so (`endReason`). Once the Agent's next
     // period has begun it offers "Send again" (above), or says why not (just
     // above).
-    if row["endReason"]=="usage_unrepresentable" {return Some("This message ended without a turn: the Agent's earlier usage could not be counted, so a copy sent now would end the same way.");}
+    if row["endReason"]=="usage_unrepresentable" {return Some(USAGE_ENDED);}
     // Otherwise (an older server) it waits out its time.
     if row["reason"]=="usage_unrepresentable" {return Some("This message cannot start: the Agent's earlier usage could not be counted. It ends after waiting at most a day.");}
     match row["state"].as_str()? {
@@ -307,6 +311,20 @@ fn row_notice(row:&Value,stopped:&impl Fn(&str)->bool)->Option<&'static str> {
         "reply_unknown"=>Some("Answer delivery could not be confirmed."),
         _=>None,
     }
+}
+/// The line the notice has for `row`, a row of the reader's own message,
+/// when the message ended without a turn and is not offered for its Agent:
+/// why (`notOfferedBecause`), or that a copy sent now would end the same way
+/// (`endReason`). The card on the message shows it too, with no button, so
+/// an older message still says it once a newer one has the notice.
+pub(crate) fn not_offered(row:&Value)->Option<&'static str> {
+    row_notice(row,&|_:&str| false)
+        .filter(|text| matches!(*text,STOPPED|UNAVAILABLE|RETIRED|ALLOWANCE_SPENT|ALLOWANCE_SPENT_NO_PERIOD|USAGE_ENDED))
+}
+/// `text`, a line of the notice, as the notice shows it for the Agent named
+/// `agent`: in the sentence that names it, or after its name.
+pub(crate) fn line_for(text:&'static str,agent:&str)->String {
+    ExecutionLine{agent:Some(agent.to_owned()),name:None,text}.shown()
 }
 script_mod! {
     use mod.prelude.widgets.*
@@ -1530,8 +1548,42 @@ mod tests {
         assert_eq!(line(usage).text,STOPPED);
         // Every text has its translation.
         for text in [STOPPED,STOPPED_BY,UNAVAILABLE,UNAVAILABLE_BY,ALLOWANCE_SPENT,ALLOWANCE_SPENT_BY,
-            ALLOWANCE_SPENT_NO_PERIOD,ALLOWANCE_SPENT_NO_PERIOD_BY,RETIRED,RETIRED_BY] {
+            ALLOWANCE_SPENT_NO_PERIOD,ALLOWANCE_SPENT_NO_PERIOD_BY,RETIRED,RETIRED_BY,USAGE_ENDED,"Cannot be sent again now"] {
             assert_ne!(crate::i18n::text_for(crate::i18n::Language::Chinese,text),text,"{text}");
+        }
+    }
+    /// The card on the reader's own message says, for each Agent it ended
+    /// without a turn for and is not offered for, the notice's line for it,
+    /// so an older message says why once a newer one has the notice. A row
+    /// that is offered, sent again or still waits has no such line.
+    #[test]
+    fn the_card_on_a_message_not_offered_has_the_notices_line_for_it() {
+        let held=|why:Option<&str>,end:Option<&str>|{
+            let mut r=row("$e","@a:x","expired",Some("event_expired"),false);
+            r["notOfferedBecause"]=json!(why);
+            r["endReason"]=json!(end);
+            r
+        };
+        for (why,text) in [("agent_stopped",STOPPED),("agent_unavailable",UNAVAILABLE),("agent_retired",RETIRED),
+            ("allowance_spent",ALLOWANCE_SPENT),("allowance_spent_no_period",ALLOWANCE_SPENT_NO_PERIOD)] {
+            let row=held(Some(why),Some("event_expired"));
+            assert_eq!(not_offered(&row),Some(text),"{why}");
+            // In the words the notice has for it, with the Agent's name.
+            let notice=execution_lines(&json!({"executions":[row]}),"!room:x","",|_|false).remove(0);
+            assert_eq!(line_for(text,"Agent Y"),ExecutionLine{name:Some("Agent Y".into()),..notice}.shown(),"{why}");
+        }
+        assert_eq!(line_for(STOPPED,"Agent Y"),"Agent Y did not process this message and is stopped. It can be sent again once Agent Y runs again.");
+        // A copy sent now would end the same way: the line after the name.
+        let usage=held(None,Some("usage_unrepresentable"));
+        assert_eq!(not_offered(&usage),Some(USAGE_ENDED));
+        assert_eq!(line_for(USAGE_ENDED,"Agent Y"),format!("Agent Y: {USAGE_ENDED}"));
+        // Offered, sent again, ended for a reason the server does not give,
+        // or still waiting: no line of this kind.
+        let mut sent=held(None,Some("event_expired"));
+        sent["sentAgain"]=json!(true);
+        for row in [row("$e","@a:x","expired",Some("event_expired"),true),sent,held(None,Some("event_expired")),
+            row("$e","@a:x","pending",None,false),row("$e","@a:x","blocked",Some("owner_daemon_unavailable"),false)] {
+            assert_eq!(not_offered(&row),None,"{row}");
         }
     }
     #[test]
