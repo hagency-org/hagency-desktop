@@ -369,17 +369,25 @@ pub fn own_reads_due(room: &str) -> Vec<String> {
 /// reader, read in its own scope, are final as this client shows them
 /// (`addressing::shown`): nothing the server can still learn changes what
 /// this client says of the message, or offers for it. A row is final when
-/// its Agent replied (`replied`), or when the message was sent again to its
-/// Agent (`sentAgain`), which is offered no more.
+/// its Agent replied (`replied`); when its run began and failed (`failed`
+/// with no `endReason`: a failed run's record never changes, and one that
+/// began is never offered); or when the message was sent again to its Agent
+/// (`sentAgain`), which is offered no more.
 ///
 /// Every other row can still change: a message that waits, is paused or
-/// runs, a reply not yet delivered or confirmed, a run whose outcome is
-/// unknown, a message that is offered (a press on another device lists it
-/// as sent again), and one that is not offered for a reason that can lift
-/// (`notOfferedBecause`).
+/// runs; a start its Agent refused (`failed` with an `endReason`), which
+/// ended without a turn and may be offered; a message that is offered (a
+/// press on another device lists it as sent again), or not offered for a
+/// reason that can lift (`notOfferedBecause`); a reply not yet delivered;
+/// and an unknown outcome. The server can still learn one: a run whose
+/// outcome is `unknown` may record its result late, and its reply then
+/// reads as waiting, delivered or unknown; and a reply whose delivery is
+/// unknown (`reply_unknown`) is sent again under its original transaction
+/// until its delivery is confirmed (`replied`) or blocked.
 fn settled(room: &str, rows: &[Value]) -> bool {
     crate::hagency::addressing::shown(room, &rows.iter().collect::<Vec<_>>()).iter()
-        .all(|row| row["sentAgain"] == true || row["state"] == "replied")
+        .all(|row| row["sentAgain"] == true || row["state"] == "replied"
+            || (row["state"] == "failed" && row["endReason"].is_null()))
 }
 
 /// Reads the own scope of each message of `room` that is due
@@ -900,12 +908,19 @@ mod tests {
         sent["sentAgain"] = json!(true);
         let mut stopped = row("$stopped", "paused", false);
         stopped["notOfferedBecause"] = json!("agent_stopped");
-        // Replied, sent again, offered, and not offered while Y is stopped.
+        let mut refused = row("$refused", "failed", true);
+        refused["endReason"] = json!("never_started");
+        // Replied, failed after it began, sent again; offered, refused before
+        // it began, not offered while Y is stopped, and outcome unknown.
         let cases = [
             ("$replied", row("$replied", "replied", false), true),
+            ("$failed", row("$failed", "failed", false), true),
             ("$sent_again", sent, true),
             ("$offered", row("$offered", "expired", true), false),
+            ("$refused", refused, false),
             ("$stopped", stopped, false),
+            ("$unknown", row("$unknown", "unknown", false), false),
+            ("$reply_unknown", row("$reply_unknown", "reply_unknown", false), false),
         ];
         for (event, _, _) in &cases {
             crate::hagency::addressing::test_read(room, event, READER, &[Y]);
@@ -913,7 +928,7 @@ mod tests {
         merge_read(READER, room, "", &crowd(room, "@_hagency_agt_x:x"));
         let mut due = own_reads_due(room);
         due.sort();
-        assert_eq!(due, ["$offered", "$replied", "$sent_again", "$stopped"]);
+        assert_eq!(due, ["$failed", "$offered", "$refused", "$replied", "$reply_unknown", "$sent_again", "$stopped", "$unknown"]);
         for (event, row, _) in &cases {
             merge_message_read(READER, room, event, &narrowed(vec![row.clone()]));
         }
@@ -921,7 +936,8 @@ mod tests {
         STATE.lock().unwrap().own_reads.clear();
         let mut due = own_reads_due(room);
         due.sort();
-        let unsettled = cases.iter().filter(|(.., is_final)| !is_final).map(|(event, ..)| *event).collect::<Vec<_>>();
+        let mut unsettled = cases.iter().filter(|(.., is_final)| !is_final).map(|(event, ..)| *event).collect::<Vec<_>>();
+        unsettled.sort();
         assert_eq!(due, unsettled);
     }
 
