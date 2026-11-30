@@ -714,10 +714,12 @@ the sender has until it is decided.
   its first lease. After a sleep through a lease's end, the turn ends within
   a second of waking (plus up to three seconds while a Claude turn is
   interrupted), whether or not the server answers, unless a step's request
-  was under way across the sleep (below). Every wait under the lease looks
-  at the wall clock when it begins and once a second after. Without these
-  looks, the wait's timers, which count only awake time, first fired at the
-  next renewal moment, up to ten seconds later. On every driver, the lease
+  was under way across the sleep (below). Every wait of a running turn
+  under the lease looks at the wall clock when it begins and once a second
+  after; the waits before a turn starts last only as long as the start's own
+  requests (below). Without these looks, a running turn's timers, which count
+  only awake time, first fired at the next renewal moment, up to ten seconds
+  later. On every driver, the lease
   is first read on the wall clock by every step that asks the server under
   it: its proof and renewal, the check
   of a room call, the scope of the idle pass of a turn with owner approvals,
