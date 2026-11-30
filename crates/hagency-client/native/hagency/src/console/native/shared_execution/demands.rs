@@ -932,23 +932,25 @@ mod end_tests {
     /// A message's end ends that message only, `cancelled` included: the
     /// server writes `cancelled` for an owner's Stop and also when the
     /// message's room no longer holds the Agent, which leaves the Agent's
-    /// run as it was, and the status does not say which. So nothing here
-    /// stops an Agent's run (the store's `stopped_through`, the manager's
-    /// stop of its processes) except the functions that send the owner's
-    /// Stop. Read from the sources of shared execution, its tests left out.
+    /// run as it was, and the status does not say which. So nothing in the
+    /// daemon stops an Agent's run (the manager's stop of its processes, or
+    /// the store's `stopped_through`, which a Stop's command writes as it is
+    /// saved) or records a Stop, except the functions that make the owner's
+    /// Stop. Read from all the daemon's sources, with its test files and the
+    /// test modules inside other files left out.
     #[test]
     fn only_an_owner_stop_stops_the_agents_run() {
-        let owner_stops = [
-            "stop_demand_assignment",
-            "resume_next_demand_stop",
-            "prepare_reviewed_owner_stop",
+        let calls = [
+            "stop_assignment",
+            "stop_shared_demand_revision",
+            "prepare_shared_demand_stop",
+            "prepare_reviewed_shared_demand_stop",
+            "prepare_local_owner_demand_stop",
+            "record_shared_demand_stop",
         ];
-        let dir = std::path::Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/console/native/shared_execution"
-        ));
+        let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
         let mut files = Vec::new();
-        let mut dirs = vec![dir.to_path_buf()];
+        let mut dirs = vec![root.to_path_buf()];
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -964,16 +966,35 @@ mod end_tests {
         assert!(files.iter().any(|p| p.ends_with("budget_demands.rs")));
         let mut stopping = Vec::new();
         for path in &files {
+            let file = path.strip_prefix(root).unwrap().to_str().unwrap().replace('\\', "/");
             let source = std::fs::read_to_string(path).unwrap();
             let mut within = String::new();
             let mut previous = "";
+            // The indentation of the closing brace of a test module being
+            // skipped. A module declared here and kept in a file of its own
+            // (`mod name;`) skips nothing: that file is read by its name.
+            let mut test_module: Option<usize> = None;
             for line in source.lines() {
                 let code = line.trim_start();
-                // A test module inside the file ends what is read of it.
-                if code.starts_with("mod ") && previous.starts_with("#[cfg(") && previous.contains("test") {
-                    break;
+                let indent = line.len() - code.len();
+                if let Some(end) = test_module {
+                    if code.trim_end() == "}" && indent == end {
+                        test_module = None;
+                    }
+                    continue;
                 }
-                previous = code;
+                let module = code.starts_with("mod ") || (code.starts_with("pub") && code.contains(" mod "));
+                if module
+                    && code.trim_end().ends_with('{')
+                    && previous.starts_with("#[cfg(")
+                    && previous.contains("test")
+                {
+                    test_module = Some(indent);
+                    continue;
+                }
+                if !code.is_empty() {
+                    previous = code;
+                }
                 if code.starts_with("//") {
                     continue;
                 }
@@ -986,21 +1007,35 @@ mod end_tests {
                         within = name;
                     }
                 }
-                if (code.contains("stop_assignment(") && !code.contains("fn stop_assignment("))
-                    || code.contains("stop_shared_demand_revision(")
-                {
-                    let file = path.file_name().unwrap().to_str().unwrap().to_owned();
-                    stopping.push((file, within.clone()));
+                for call in calls {
+                    let Some(at) = code.find(&format!("{call}(")) else {
+                        continue;
+                    };
+                    let before = &code[..at];
+                    if before.ends_with("fn ")
+                        || before.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                    {
+                        continue;
+                    }
+                    stopping.push((file.clone(), within.clone(), call.to_owned()));
                 }
             }
+            assert!(test_module.is_none(), "a test module in {file} is not closed");
         }
         stopping.sort();
         stopping.dedup();
-        let expected: Vec<_> = {
-            let mut v: Vec<_> = owner_stops.iter().map(|f| ("demands.rs".to_owned(), (*f).to_owned())).collect();
-            v.sort();
-            v
-        };
+        let demands = "console/native/shared_execution/demands.rs";
+        let expected: Vec<_> = [
+            ("prepare_reviewed_owner_stop", "prepare_local_owner_demand_stop"),
+            ("prepare_reviewed_owner_stop", "stop_assignment"),
+            ("resume_next_demand_stop", "stop_assignment"),
+            ("send_demand_stop", "record_shared_demand_stop"),
+            ("stop_demand_assignment", "prepare_shared_demand_stop"),
+            ("stop_demand_assignment", "stop_assignment"),
+        ]
+        .iter()
+        .map(|(f, call)| (demands.to_owned(), (*f).to_owned(), (*call).to_owned()))
+        .collect();
         assert_eq!(stopping, expected);
     }
 

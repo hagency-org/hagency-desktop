@@ -785,6 +785,12 @@ the sender has until it is decided.
   as long as the Agent's reservation lasts. Only the end of the
   reservation, or the same start sent again and made, would end the wait;
   there is no other way out.
+- A host before Desktop #304, 0.5.0-rc.19 included, reads every
+  `cancelled` end as an owner's Stop (rule 3). When a message ends so
+  because its room no longer holds the Agent, the Agent stops on that host:
+  its turns in every room end, and it takes no later message until the
+  owner presses Stop and Run again. Hosts are upgraded before pooled Agents
+  are removed from rooms.
 - A reader who did not send a message that arrived while its Agent was
   stopped keeps reading that the Agent is paused after it runs again, in
   an encrypted room as in a plain one (rule 5).
@@ -859,33 +865,34 @@ the sender has until it is decided.
   here, 32 at most. A server that cannot narrow a read to a scope is not
   asked. The notice speaks of the messages its own read lists.
 - A run card says what the Agent's computer last edited into it. That
-  computer saves the card's end before it reports the run, but publishes
-  it on its own, so the status can say first how the run ended. A
-  computer that is away when its run ends, as when its lease lapsed while
-  it slept or was cut off, edits the card once it is back, and one that
-  never comes back, or whose Agent device is revoked first, never does. On
-  the Desktop of the message's sender, a card that still says the run goes
-  on shows the end that the message's status implies, with no input: a
-  run that failed failed, or stopped when the card says it is stopping;
-  one whose reply was delivered completed, and shows no card, as a run
-  that completed does; and one whose outcome is unknown, or whose reply's
-  delivery is, went offline. A reply that waits for delivery says nothing
-  yet. The Desktop keeps that end in memory from the read that says it,
-  whether the card is on screen or not (a card that arrives after that
-  read takes it from the next read that lists the message, or when it is
-  drawn while one does), also when no read lists the message any more (16
-  newer messages that say something here push it out of the room's read)
-  and when a later row no longer says it, as when a run whose outcome was
-  unknown records its result late. Nothing is written to the card: an
-  edit of the Agent's that ends the run shows as it says, and one that
-  says the run goes on shows so until a read says again how it ended.
-  While the card shows such an end, an action of the sender's that has no
-  receipt reads as unconfirmed, as the Agent's end would have it; and the
-  notice reads a run that failed while its card says it is stopping as
-  stopped, as the card does. After a restart the card says the run goes
-  on until a read lists the message again, or, when none does, until the
-  computer is back. Every other reader's card says the run goes on until
-  the computer is back: only the sender is shown this change, as the
+  computer saves the card's end before it reports the run, but publishes it
+  on its own, so the status can say first how the run ended. A computer that
+  is away when its run ends, as when its lease lapsed while it slept or was
+  cut off, edits the card once it is back. One whose Agent device is revoked
+  first edits it with the Agent's newer device on that computer, once that
+  device is in use there (Desktop #303); one that never comes back, or where
+  the Agent gets no newer device, never does. On the Desktop of the
+  message's sender, a card that still says the run goes on shows the end
+  that the message's status implies, with no input: a run that failed
+  failed, or stopped when the card says it is stopping; one whose reply was
+  delivered completed, and shows no card, as a run that completed does; and
+  one whose outcome is unknown, or whose reply's delivery is, went offline.
+  A reply that waits for delivery says nothing yet. The Desktop keeps that
+  end in memory from the read that says it, whether the card is on screen or
+  not (a card that arrives after that read takes it from the next read that
+  lists the message, or when it is drawn while one does), also when no read
+  lists the message any more (16 newer messages that say something here push
+  it out of the room's read) and when a later row no longer says it, as when
+  a run whose outcome was unknown records its result late. Nothing is
+  written to the card: an edit of the Agent's that ends the run shows as it
+  says, and one that says the run goes on shows so until a read says again
+  how it ended. While the card shows such an end, an action of the sender's
+  that has no receipt reads as unconfirmed, as the Agent's end would have
+  it; and the notice reads a run that failed while its card says it is
+  stopping as stopped, as the card does. After a restart the card says the
+  run goes on until a read lists the message again, or, when none does,
+  until the computer is back. Every other reader's card says the run goes on
+  until the computer is back: only the sender is shown this change, as the
   status shows the message's row to no other reader but the owner of the
   Agent's computer.
 - What a device knows of messages sent again is kept for 1024 entries,
