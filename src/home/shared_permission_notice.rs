@@ -425,13 +425,20 @@ pub(crate) fn card_state(card:&MessageCard,mut name:impl FnMut(&str)->String)->c
     }
 }
 /// Opens the review that the card on `event` of `room` offers, for a
-/// message the reader sent (`message_card`).
+/// message the reader sent (`card_review`).
 #[cfg(feature="agent_chat")]
 pub(crate) fn review_from_card(cx:&mut Cx,room:&str,event:&str,own:bool) {
-    let rows=resend_offers::shown_rows(room,event);
-    if let Some(row)=message_card(&rows,None,own).and_then(|card|card.review) {
+    if let Some(row)=card_review(room,event,own) {
         open_review(cx,room,&row);
     }
+}
+/// The row of the run whose review the card on `event` of `room` offers, as
+/// the newest read that lists the message has its rows
+/// (`resend_offers::shown_rows`): for a message the reader sent (`own`)
+/// whose outcome is unknown, and that the reader may review (`message_card`).
+#[cfg(feature="agent_chat")]
+fn card_review(room:&str,event:&str,own:bool)->Option<Value> {
+    message_card(&resend_offers::shown_rows(room,event),None,own).and_then(|card|card.review)
 }
 script_mod! {
     use mod.prelude.widgets.*
@@ -1126,6 +1133,22 @@ mod tests {
         assert!(execution_notice(&v,"!room","",|_|true).unwrap().contains("unknown"));
     }
 
+    /// A run whose card says it is stopping when the status says it failed
+    /// was stopped, as its card shows it then: the notice, which reads the
+    /// run cards (`run_controls::stopped`), says so too. One whose card says
+    /// it goes on failed.
+    #[test]
+    fn a_run_that_failed_while_its_card_says_it_is_stopping_reads_as_stopped() {
+        use ::hagency::agent_run_controls::State;
+        let room="!stopping-notice:x";
+        let _cards=crate::hagency::run_controls::test_cards(&[(room,"$stopping",State::Stopping),(room,"$running",State::Running)]);
+        let stopped=|event:&str|crate::hagency::run_controls::stopped(room,event);
+        for (event,text) in [("$stopping","Run stopped."),("$running","Agent run failed.")] {
+            let v=json!({"executions":[{"roomId":room,"eventId":event,"state":"failed"}]});
+            assert_eq!(execution_notice(&v,room,"",stopped),Some(text),"{event}");
+        }
+    }
+
     /// The last decision belongs to its run. Once that run ends, a later run
     /// shows neither its "last request" hint nor "previous request" context.
     #[test]
@@ -1698,6 +1721,36 @@ mod tests {
             row("$e","@a:x","pending",None,false),row("$e","@a:x","blocked",Some("owner_daemon_unavailable"),false),
             row("$e","@a:x","started",None,false),row("$e","@a:x","replied",None,false)] {
             assert_eq!(own_line(&row),None,"{row}");
+        }
+    }
+    /// The review that the card on a message opens (`review_from_card`): of
+    /// the run the newest read that lists the message says has an unknown
+    /// outcome, for its sender alone, and only one who may review it.
+    #[cfg(feature="agent_chat")]
+    #[test]
+    fn the_card_opens_the_review_of_the_newest_read() {
+        let _turn=resend_offers::test_turn();
+        let room="!card-review:x";
+        let read=|state:&str,can:Option<bool>|{
+            let mut r=row("$reviewed","@a:x",state,None,false);
+            r["roomId"]=json!(room);
+            if let Some(can)=can {r["viewerCanReview"]=json!(can);}
+            (json!({"executions":[r.clone()]}),r)
+        };
+        let (value,unknown)=read("unknown",Some(true));
+        resend_offers::merge_read(resend_offers::TEST_READER,room,"",&value);
+        assert_eq!(card_review(room,"$reviewed",true),Some(unknown));
+        // Another's message, and one no read lists: none.
+        assert_eq!(card_review(room,"$reviewed",false),None);
+        assert_eq!(card_review(room,"$unlisted",true),None);
+        // A newer read: of a reply whose delivery is unknown, the review;
+        // for a reader who may not review it, or of a reply delivered, none.
+        let (value,reply)=read("reply_unknown",None);
+        resend_offers::merge_read(resend_offers::TEST_READER,room,"",&value);
+        assert_eq!(card_review(room,"$reviewed",true),Some(reply));
+        for (state,can) in [("reply_unknown",Some(false)),("replied",None)] {
+            resend_offers::merge_read(resend_offers::TEST_READER,room,"",&read(state,can).0);
+            assert_eq!(card_review(room,"$reviewed",true),None,"{state}");
         }
     }
     /// What the card on a message says and offers (`message_card`,

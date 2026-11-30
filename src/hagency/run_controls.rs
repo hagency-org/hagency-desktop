@@ -30,9 +30,11 @@ pub struct Entry {
     pending_drafts: Vec<PendingDraft>,
     retry: Option<Requested>,
     /// How the run ended, as a read of the status of the reader's message
-    /// said while the card said the run goes on (`told_end`). The card shows
-    /// it while it says so, also once no read lists the message. It is kept
-    /// in memory alone, and the Agent's next edit of the card forgets it.
+    /// said while the card said the run goes on (`told_end`): kept once the
+    /// read is merged (`read_merged`), whether the card is on screen or not,
+    /// or once the card is drawn. The card shows it while it says so, also
+    /// once no read lists the message. It is kept in memory alone, and the
+    /// Agent's next edit of the card forgets it.
     told: Option<RunState>,
 }
 #[derive(Clone, Debug)]
@@ -145,8 +147,20 @@ fn apply_receipts(entry: &mut Entry, card: &Card) {
         restore_next_draft(entry);
         entry.hint = crate::i18n::tr("Some instructions were not carried out; the original text is kept. Copy it to send, or resubmit while the run is active.").into();
     } else if !card.state.active() && entry.sent_event.is_some() && !last_acknowledged {
-        entry.hint = crate::i18n::tr("The run has ended and the action's result is unconfirmed. Check first; it will not be resent automatically.").into();
+        entry.hint = ended_unconfirmed().into();
     }
+}
+/// The hint of a card whose run ended while the reader's action had no
+/// receipt (`apply_receipts`).
+fn ended_unconfirmed() -> &'static str {
+    crate::i18n::tr("The run has ended and the action's result is unconfirmed. Check first; it will not be resent automatically.")
+}
+/// Whether the card of `entry` holds a receipt of the reader's last action.
+fn acknowledged(entry: &Entry) -> bool {
+    entry.card.action_receipts.iter().chain(entry.card.last_action.iter()).any(|receipt|
+        entry.sent_event.as_deref() == Some(&receipt.event_id)
+            && entry.sent_owner.as_deref() == Some(&receipt.sender)
+    )
 }
 fn restore_next_draft(entry: &mut Entry) -> bool {
     if !entry.draft.is_empty() || entry.recovered_drafts.is_empty() { return false; }
@@ -259,10 +273,11 @@ pub fn for_event(room: &RoomId, event: &str, include_thread: bool) -> Vec<Entry>
 /// that lists it (`resend_offers::shown_rows`): those of the message that
 /// started each run, the reply in a thread for the run of a reply. Where
 /// they say how a run of the reader's own message ended while its card says
-/// it goes on (`told_end`), the store keeps that (`Entry::told`), and the
-/// card shows it (`shown_state`); the card in the store keeps the Agent's
-/// state. A run that a read said completed shows no card, as one whose
-/// Agent said so.
+/// it goes on (`told_end`), the store keeps that (`Entry::told`), as a read
+/// merged since did (`read_merged`), and the card shows it (`shown_state`),
+/// with the hint the Agent's end would give an action of the reader's that
+/// has no receipt; the card in the store keeps the Agent's state. A run that
+/// a read said completed shows no card, as one whose Agent said so.
 pub fn shown_for_event(
     room: &RoomId,
     event: &str,
@@ -273,26 +288,17 @@ pub fn shown_for_event(
         e.card.room_id == room.as_str()
             && (e.card.event_id == event || (include_thread && e.card.thread_root == event))
     };
-    // The rows are read without the store's lock.
-    let events = {
-        let store = STORE.lock().unwrap_or_else(|e| e.into_inner());
-        store.entries.iter()
-            .filter(|e| shows(e) && e.may_append && e.card.state.active())
-            .map(|e| e.card.event_id.clone())
-            .collect::<std::collections::BTreeSet<_>>()
-    };
-    let rows = events.into_iter().map(|event| {
-        let rows = rows_of(event.as_str());
-        (event, rows)
-    }).collect::<std::collections::HashMap<_, _>>();
-    let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    tell(&shows, rows_of);
+    let store = STORE.lock().unwrap_or_else(|e| e.into_inner());
     let mut entries = Vec::new();
-    for entry in store.entries.iter_mut().filter(|e| shows(e)) {
-        if let Some(end) = rows.get(&entry.card.event_id).and_then(|rows| told_end(entry, rows)) {
-            entry.told = Some(end);
-        }
+    for entry in store.entries.iter().filter(|e| shows(e)) {
         let mut shown = entry.clone();
         shown.card.state = shown_state(entry);
+        if !shown.card.state.active() && entry.card.state.active()
+            && entry.sent_event.is_some() && !acknowledged(entry)
+        {
+            shown.hint = ended_unconfirmed().into();
+        }
         if !shown.completed_quietly() {
             entries.push(shown);
         }
@@ -300,6 +306,44 @@ pub fn shown_for_event(
     entries.sort_by_key(|e| !e.card.state.active());
     entries.truncate(3);
     entries
+}
+/// Keep how the status says each run of the reader's own messages in `room`
+/// ended (`told_end`) while its card says it goes on, as the newest read
+/// that lists each message has its rows (`resend_offers::shown_rows`): once
+/// a read of the room's status is merged, so that a card that is not on
+/// screen then keeps it too, also once no read lists its message any more.
+pub fn read_merged(room: &str) {
+    tell(
+        |e| e.card.room_id == room,
+        |event| crate::hagency::resend_offers::shown_rows(room, event),
+    );
+}
+/// Keep how the rows that `rows_of` gives for the message that started each
+/// run of the cards that `cards` picks say the run ended (`told_end`), for
+/// the runs of the reader's own messages whose cards say they go on
+/// (`Entry::told`). The rows are read without the store's lock: the store's
+/// lock is never held while another is taken.
+fn tell(cards: impl Fn(&Entry) -> bool, rows_of: impl Fn(&str) -> Vec<Value>) {
+    let events = {
+        let store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        store.entries.iter()
+            .filter(|e| cards(e) && e.may_append && e.card.state.active())
+            .map(|e| e.card.event_id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    if events.is_empty() {
+        return;
+    }
+    let rows = events.into_iter().map(|event| {
+        let rows = rows_of(event.as_str());
+        (event, rows)
+    }).collect::<std::collections::HashMap<_, _>>();
+    let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    for entry in store.entries.iter_mut().filter(|e| cards(e)) {
+        if let Some(end) = rows.get(&entry.card.event_id).and_then(|rows| told_end(entry, rows)) {
+            entry.told = Some(end);
+        }
+    }
 }
 /// How `rows`, the status rows of the reader's own message that started the
 /// run of `entry`, say the run ended, while its card says it goes on: the
@@ -347,15 +391,64 @@ fn shown_state(entry: &Entry) -> RunState {
     }
 }
 /// Whether this room's run for the message `event` ended because it was
-/// stopped, as its run card says. The Agent's record of such a run is
-/// `failed`, which must not read as a failure to the person who sent it.
+/// stopped, as its run card says: it stopped, or it is stopping, as the card
+/// shows a run that failed then (`told_end`). The Agent's record of such a
+/// run is `failed`, which must not read as a failure to the person who sent
+/// it.
 pub fn stopped(room: &str, event: &str) -> bool {
     STORE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .entries
         .iter()
-        .any(|e| e.card.room_id == room && e.card.event_id == event && e.card.state == RunState::Interrupted)
+        .any(|e| e.card.room_id == room && e.card.event_id == event
+            && matches!(e.card.state, RunState::Interrupted | RunState::Stopping))
+}
+/// Run cards in the store for a test elsewhere, one for each room, message
+/// and state of `cards`, until the guard is dropped. The guard holds the
+/// lock of the tests that fill the store meanwhile.
+#[cfg(test)]
+pub(crate) fn test_cards(cards: &[(&str, &str, RunState)]) -> TestCards {
+    let serial = super::pending_questions::test_serial();
+    let entries = cards.iter().enumerate().map(|(n, (room, event, state))| {
+        let card: Card = serde_json::from_value(serde_json::json!({
+            "version":1,"id":format!("run_test_{n}"),"dispatchId":"dispatch","executionId":"execution",
+            "roomId":room,"eventId":event,"threadRoot":room,"requester":"@requester:test",
+            "owner":"@owner:test","runtime":"codex","state":state,"revision":1
+        })).unwrap();
+        Entry {
+            key: format!("$test-card-{n}-{event}"),
+            agent: "@_hagency_agt_test:test".into(),
+            name: "Agent".into(),
+            card,
+            draft: String::new(),
+            hint: String::new(),
+            sending: false,
+            may_append: true,
+            may_stop: true,
+            recovered_drafts: Vec::new(),
+            sent_event: None,
+            sent_owner: None,
+            pending_drafts: Vec::new(),
+            retry: None,
+            told: None,
+        }
+    }).collect::<Vec<_>>();
+    let keys = entries.iter().map(|e| e.key.clone()).collect();
+    STORE.lock().unwrap_or_else(|e| e.into_inner()).entries.extend(entries);
+    TestCards { keys, _serial: serial }
+}
+/// The run cards of `test_cards`, taken out of the store when dropped.
+#[cfg(test)]
+pub(crate) struct TestCards {
+    keys: Vec<String>,
+    _serial: tokio::sync::MutexGuard<'static, ()>,
+}
+#[cfg(test)]
+impl Drop for TestCards {
+    fn drop(&mut self) {
+        STORE.lock().unwrap_or_else(|e| e.into_inner()).entries.retain(|e| !self.keys.contains(&e.key));
+    }
 }
 pub fn draft(key: &str, value: String) {
     if value.len() > protocol::MAX_INPUT_BYTES {
@@ -655,6 +748,52 @@ mod tests {
         STORE.lock().unwrap_or_else(|e| e.into_inner()).entries
             .retain(|entry| cards.iter().all(|card| card.key != entry.key));
     }
+    /// A read of the room's status that says how a run of the reader's own
+    /// message ended is kept once it is merged, also for a card that is not
+    /// drawn then: drawn once no read lists the message, the card shows
+    /// that end. An action of the reader's that has no receipt then reads as
+    /// unconfirmed, as the Agent's end would have it.
+    #[test]
+    fn a_read_says_how_a_run_ended_also_for_a_card_not_drawn() {
+        use crate::hagency::resend_offers;
+        let _turn = resend_offers::test_turn();
+        let _guard = super::super::pending_questions::test_serial();
+        let room = matrix_sdk::ruma::room_id!("!undrawn:test");
+        let mut e = entry();
+        (e.key, e.card.event_id, e.card.room_id) = ("$undrawn-card".into(), "$undrawn".into(), room.as_str().into());
+        e.hint = crate::i18n::tr("Sent; waiting for the Agent to confirm.").into();
+        let waiting = e.hint.clone();
+        STORE.lock().unwrap_or_else(|e| e.into_inner()).entries.push(e);
+        let read = |state: &str| serde_json::json!({"executions":[{
+            "roomId":room.as_str(),"eventId":"$undrawn","agentMxid":"@_hagency_agt_test:test","state":state}]});
+        let kept = || STORE.lock().unwrap_or_else(|e| e.into_inner()).entries.iter()
+            .find(|e| e.key == "$undrawn-card").map(|e| (e.card.state, e.told));
+        let drawn = || {
+            let shown = shown_for_event(room, "$undrawn", false, |event| resend_offers::shown_rows(room.as_str(), event));
+            (shown[0].card.state, shown[0].hint.clone())
+        };
+        // A read that says the run goes on: nothing is kept.
+        resend_offers::merge_read(resend_offers::TEST_READER, room.as_str(), "", &read("started"));
+        assert_eq!(kept(), Some((RunState::Running, None)));
+        // One that says its outcome is unknown, merged while the card is
+        // not drawn: kept, and the card in the store keeps the Agent's state.
+        resend_offers::merge_read(resend_offers::TEST_READER, room.as_str(), "", &read("unknown"));
+        assert_eq!(kept(), Some((RunState::Running, Some(RunState::Unknown))));
+        // A newer read of the room lists the message no more.
+        resend_offers::merge_read(resend_offers::TEST_READER, room.as_str(), "", &serde_json::json!({"executions":[]}));
+        assert!(resend_offers::shown_rows(room.as_str(), "$undrawn").is_empty());
+        assert_eq!(drawn(), (RunState::Unknown, ended_unconfirmed().to_owned()));
+        // An action that has its receipt keeps the hint the store has for it.
+        {
+            let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+            let e = store.entries.iter_mut().find(|e| e.key == "$undrawn-card").unwrap();
+            e.card.last_action = Some(protocol::Receipt {
+                event_id: "$action".into(), sender: "@requester:test".into(), outcome: "accepted".into(),
+            });
+        }
+        assert_eq!(drawn(), (RunState::Unknown, waiting));
+        STORE.lock().unwrap_or_else(|e| e.into_inner()).entries.retain(|e| e.key != "$undrawn-card");
+    }
     #[test]
     fn reordered_edits_cannot_change_identity_or_reactivate_a_finished_run() {
         let mut e = entry();
@@ -829,8 +968,8 @@ mod tests {
         }
     }
 
-    /// A stopped run is found by its room and message; a failed or running
-    /// one, or another message's, is not.
+    /// A stopped run, or one that is stopping, is found by its room and
+    /// message; a failed or running one, or another message's, is not.
     #[test]
     fn a_stopped_run_is_found_for_its_own_message_only() {
         let _guard = super::super::pending_questions::test_serial();
@@ -839,6 +978,7 @@ mod tests {
             ("$card-stopped", "$stopped", RunState::Interrupted),
             ("$card-failed", "$failed", RunState::Failed),
             ("$card-running", "$running", RunState::Running),
+            ("$card-stopping", "$stopping", RunState::Stopping),
         ] {
             let mut e = entry();
             (e.key, e.card.event_id, e.card.state) = (key.into(), event.into(), state);
@@ -851,10 +991,11 @@ mod tests {
             stopped("!room:test", "$failed"),
             stopped("!room:test", "$running"),
             stopped("!room:test", "$trigger"),
+            stopped("!room:test", "$stopping"),
         ];
         STORE.lock().unwrap_or_else(|e| e.into_inner()).entries
             .retain(|entry| cards.iter().all(|card| card.key != entry.key));
-        assert_eq!(found, [true, false, false, false, false]);
+        assert_eq!(found, [true, false, false, false, false, true]);
     }
 
     /// A completed run shows no card under its message: its result is the
