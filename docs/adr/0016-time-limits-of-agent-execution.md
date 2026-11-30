@@ -990,13 +990,21 @@ the sender has until it is decided.
   this computer held no proof until an answer carried the date again, the
   computer slept again or the process restarted: owned Agents stopped as
   not authorized, running pooled turns lost their leases and were fenced
-  for good, and nothing new started. The same still happens, by the
-  difference, when the server grants less than its session had left at the
-  first proof: after its configured window was lowered while a longer end
-  it gave still stands. Behind a proxy that drops the date, lower the
-  window only with no computer of the owner's hosting, or when the server
-  puts its time in the body of its answers. A server that does (rule 4) has
-  no such gap: every proof is read with its time.
+  for good, and nothing new started. The same still happens when the server
+  grants less than its session has left: after its configured window was
+  lowered while a longer end it gave still stands. A renewal whose answer
+  states that end again is held to the proof before it, itself held to 30
+  seconds from its request, and every proof from there on ends here short of
+  the server's end by what the session had left beyond those 30 seconds. That
+  carries on after the server's clock has passed that end: the end it states
+  then moves on as its clock does, and each proof by as much. It happens to a
+  computer that keeps running as well as to one that restarts or wakes: from
+  30 seconds after the request of that proof before, it holds no proof until
+  an answer carries the server's time, or until it sleeps or restarts once
+  that end has passed. Behind a proxy that drops the date, lower the window
+  only with no computer of the owner's hosting, or when the server puts its
+  time in the body of its answers. A server that does (rule 4) has no such
+  gap: every proof is read with its time.
 - Without the date a clock ahead is read from the round trip: a proof that
   this computer's clock reads as over by more than the request took and 2
   seconds more. That shows the clock ahead by more than 2 seconds plus what
