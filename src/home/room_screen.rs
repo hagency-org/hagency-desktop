@@ -4522,6 +4522,13 @@ impl RoomScreen {
             self.view.portal_list(cx, ids!(timeline.list)).redraw(cx);
             return;
         }
+        // The review of a run whose outcome is unknown, from the card on the
+        // reader's own message.
+        if action.id == crate::home::shared_permission_notice::REVIEW_RECORDS {
+            let own = event_tl_item.is_own();
+            crate::home::shared_permission_notice::review_from_card(cx, tl.kind.room_id().as_str(), event_id.as_str(), own);
+            return;
+        }
         if let Some(pending) = crate::hagency::pending_approvals::for_event(tl.kind.room_id(), event_id.as_str(), in_room_timeline) {
             let decision = match action.id.as_str() {
                 "approve_once" | "approve_session" | "deny" => action.id.as_str(),
@@ -6492,9 +6499,10 @@ fn populate_shared_permission_card(
 /// every message the status lists and not only on the newest. A message
 /// that the status says its reader sent again (`sentAgain`, from any of the
 /// reader's devices) says so, and is offered for none of those Agents. On
-/// the reader's own message, an Agent it ended without a turn for and is not
-/// offered for has the notice's line for it, which says why, with no button
-/// (`shared_permission_notice::not_offered`).
+/// the reader's own message, an Agent it is not offered for, or whose run's
+/// outcome is unknown, has the notice's line for it, with the review of
+/// original task records or who can review them
+/// (`shared_permission_notice::message_card`).
 #[cfg(feature = "agent_chat")]
 fn populate_resend_card(
     cx: &mut Cx,
@@ -6502,50 +6510,18 @@ fn populate_resend_card(
     event_tl_item: &EventTimelineItem,
     timeline_kind: &TimelineKind,
 ) {
-    use crate::agent_chat::approval::{ActionStyle, ApprovalAction, ApprovalDecisionState};
     use crate::hagency::resend_offers;
-    use super::shared_permission_notice::{line_for, not_offered};
+    use super::shared_permission_notice::{card_state, message_card};
     let Some(event_id) = event_tl_item.event_id() else { return };
     let room = timeline_kind.room_id();
     let offer = resend_offers::for_event(room.as_str(), event_id.as_str());
-    let sent = resend_offers::sent_again_to(room.as_str(), event_id.as_str());
-    let held = if event_tl_item.is_own() {
-        resend_offers::shown_rows(room.as_str(), event_id.as_str()).iter()
-            .filter_map(|row| Some((resend_offers::row_agent(row)?.to_owned(), not_offered(row)?)))
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    if offer.is_none() && sent.is_empty() && held.is_empty() { return }
-    let mut name_of = |agent: &str| OwnedUserId::try_from(agent).ok()
+    let rows = resend_offers::shown_rows(room.as_str(), event_id.as_str());
+    let Some(shown) = message_card(&rows, offer.as_ref(), event_tl_item.is_own()) else { return };
+    let state = card_state(&shown, |agent| OwnedUserId::try_from(agent).ok()
         .and_then(|id| crate::profile::user_profile_cache::get_user_display_name_for_room(cx, id, Some(room), true).into_option())
         .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| agent.to_owned());
-    let mut summary = Vec::new();
-    for agent in offer.iter().flat_map(|offer| &offer.agents) {
-        summary.push(crate::i18n::format(resend_offers::UNPROCESSED_BY, &[("agent", name_of(agent))]));
-    }
-    for agent in &sent {
-        summary.push(crate::i18n::format(resend_offers::SENT_AGAIN_BY, &[("agent", name_of(agent))]));
-    }
-    for (agent, line) in held {
-        summary.push(line_for(line, &name_of(&agent)));
-    }
-    let (decision, actions) = match offer {
-        Some(_) => (
-            ApprovalDecisionState::Offered("Can be sent again".into()),
-            vec![ApprovalAction { id: "send_again".into(), label: "Send again".into(), style: ActionStyle::Primary }],
-        ),
-        None if !sent.is_empty() => (ApprovalDecisionState::Confirmed("Sent again".into()), Vec::new()),
-        None => (ApprovalDecisionState::Confirmed("Cannot be sent again now".into()), Vec::new()),
-    };
-    let card = item.agent_approval_card(cx, ids!(content.agent_approval_card));
-    card.set_state(cx, Some(&crate::agent_chat::approval_card::ApprovalCardState {
-        title: crate::i18n::tr("Not processed").to_owned(),
-        summary: summary.join("\n"),
-        decision,
-        actions,
-    }));
+        .unwrap_or_else(|| agent.to_owned()));
+    item.agent_approval_card(cx, ids!(content.agent_approval_card)).set_state(cx, Some(&state));
 }
 
 fn populate_agent_run_cards(

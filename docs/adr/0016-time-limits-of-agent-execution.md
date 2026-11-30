@@ -552,8 +552,13 @@ For the room:
    reader's own is not offered for an Agent, or that a copy would end the
    same way (above), the card on the message says so too, in the notice's
    words, with no button, so an older message keeps saying it when a newer
-   one has the notice. The newest read of the status that lists a message,
-   of the room or of one of its threads, decides whether it is offered, on
+   one has the notice. So does it where the notice would say that the
+   outcome of the message's run, or of its reply's delivery, is unknown:
+   with the review of the original task records for a reader whom the
+   status allows to read them, or the line that says who can review them,
+   as the notice has them. Another's message says neither. The newest read
+   of the status that lists a message, of the room or of one of its
+   threads, decides whether it is offered, on
    the card and on the notice alike, and what the notice says of it: its
    lines, its hint and its button come from that one read. An older read of
    a thread does not keep an offer that a newer read of the room no longer
@@ -786,10 +791,11 @@ the sender has until it is decided.
   and those whose Agent's computer is away, take places, and can push a
   message for another Agent out of the room's read. When the reader sent
   that message, the Desktop then reads its own scope (`executionThread`:
-  its event ID), and its card offers it, says it was sent again, or says
-  why it is not offered (rule 6). Another's message is not read so: only
-  its sender is offered a message or told why not, and of another's
-  message a reader is shown only the rows of Agents whose computer is the
+  its event ID), and its card offers it, says it was sent again, says why
+  it is not offered, or says that its outcome is unknown, with its review
+  (rule 6). Another's message is not read so: only its sender is offered
+  a message or told why not, and of another's message a reader is shown
+  only the rows of Agents whose computer is the
   reader's, which its card does not show. The own scope of a message is
   the message alone, which lists it while the server keeps a row of it;
   that of a thread's root is its whole thread, which, as a read of that
@@ -813,8 +819,11 @@ the sender has until it is decided.
   thread is open, whose notice reads that scope; a reply that 16 newer
   messages of its thread push out of that read is not listed. Each
   message is read at most once in 30 seconds, and no more once its rows
-  there are final: for each of its Agents, the Agent replied or the
-  message was sent again to it. A message whose own scope listed nothing
+  there are final: for each of its Agents, the Agent replied, its run
+  began and failed, or the message was sent again to it. A run whose
+  outcome is unknown, and a reply whose delivery is, are read on: the
+  server can still learn their outcome, from a result recorded late or a
+  delivery confirmed. A message whose own scope listed nothing
   is not read so again, and takes no place of another, until a read of
   the room or of a thread lists it: one the server keeps no row of, as
   one whose rows' 7 days are over, or a root pushed out of its thread's
@@ -1144,14 +1153,15 @@ point is in the release notes. Pull requests named "in review" are open.
 | 3, 4. A session's proof renewed without the server's date is held to 30 seconds from its request, and renewals asked for 30 seconds under both headers until a dated answer came (until Desktop #291); a clock ahead of the server's by the whole window is decided and named (`execution_clock_ahead`) at every step that needs the session's proof | implemented (Desktop #246) |
 | 3, 4. A session asks for the longer window first only when the answers that made it carried the date (until Desktop #291); a renewal without the date is held to where the read that places the session's end the latest places it, so a longer end the server kept leaves no time without a proof, except after a sleep or a restart (until Desktop #291), and a request that reached the server late cuts no proof after it; an answer that came across a sleep is asked again, not decided as a clock ahead; a sign-in and a restore name a clock ahead (`execution_clock_ahead`) | implemented (Desktop #284) |
 | 3, 4. Every renewal asks for the longer window, whatever the answers before it said of the server's clock, so a proof without the server's time after a sleep or a restart is held to 30 seconds from its request again; the server's time in the body of an answer (`observedAtMs`) is read in place of its date; a hold that leaves no proof is logged at info level; an owned Agent's run whose renewal was refused once its lease was over ends as `execution_lease_elapsed`; the daemon reads a failed opening of the owner by the one table first | implemented (Desktop #291); the time in the body needs a server that sends it (server #126), on the identity check too for a renewal to hold the longer window |
-| 3, 4. Each change between proofs read with the server's time and without it is logged at info level, once, with the answer that lacked it and why | in review (Desktop #294) |
-| 4. The session's proof, an owned Agent's execution lease and its replies' authorizations are held on the wall clock to their end in this computer's terms, so that a clock behind the server's holds none of them past the server's end after a sleep | in review (Desktop #294); the activity lease of a pooled turn and the store's commit gate still read the stated end |
+| 3, 4. Each change between proofs read with the server's time and without it is logged at info level, once, with the answer that lacked it and why | implemented (Desktop #294) |
+| 4. The session's proof, an owned Agent's execution lease and its replies' authorizations are held on the wall clock to their end in this computer's terms, so that a clock behind the server's holds none of them past the server's end after a sleep | implemented (Desktop #294); the activity lease of a pooled turn and the store's commit gate still read the stated end |
 | 3. An owned Agent's turn start is asked again with the same execution id while an ask decides nothing, and an answer that it is not new is taken only after an ask of the same process got no answer | implemented (Desktop #246) |
 | 3, 4. A sign-in reads a proof without the date as a renewal does; an execution lease or a reply's authorization without the date is held to the session's proof, and a lease to what was asked, so no lease is refused for a clock behind; a renewal refused for a reason of the request ends the session once the proof in hand has ended; a run whose lease the wall clock ended early is named (`execution_lease_elapsed`) | implemented (Desktop #246) |
 | 3, 4. Without the server's date: a reply's authorization is held to 30 seconds from its request and to the session's proof, and nothing is refused for a clock behind (`execution_clock_behind` is made no more); every proof of the session is held to 30 seconds from its request, and one whose stated end moved on by less than the time since the proof before it is held to that proof; a clock ahead is named (`execution_clock_ahead`) from an answer that says it was not stored, with the same pause | implemented (Desktop #279) |
 | 5, 6. A message whose addressing the server does not know (`addressing_unknown`) is described and offered only for the Agents it is for, as the Desktop reads the decrypted message (`mention`, `mention_or_direct`), on the card and on the notice; a copy cancelled in the send queue, or edited so that it no longer names its message, offers that message again | implemented (Desktop #277); the rows need a server whose status lists them (server #121) |
 | 5, 6. The Desktop and the Agent's computer read whom an encrypted message is for by one rule | implemented (Desktop #283) |
 | 5, 6. An encrypted message for a paused or stopped Agent reads as a plain one; the device that sent a message again tells the server, so every device of its sender says it was sent again and offers nothing for it | implemented (Desktop #285); needs a server that keeps these (server #122); a server without the record keeps only the new message's name, read by the devices that load it, as before |
+| 5, 6. The card on the reader's own message says that its run's outcome, or its reply's delivery, is unknown, in the notice's words, with the review of the original task records or who can review them; a message whose run began and failed is read in its own scope no more | implemented (Desktop #296) |
 | 2, 3. The lease's renewal is made before a turn's start when it is due or falls due within the start's asks (8 seconds), in all five drivers; the asks still end at the latest moment of that renewal, and the line that ends them says what ended them; work that ends before the start is asked is named with the step it ended at | implemented (Desktop #278, #282); the renewed lease leaves the asks 5 to 10 seconds, so 2 to 4 asks, and under a 30-second window a first ask that waits out its 15-second timeout gets no second ask, and its message stays unknown (Known bounds) |
 | 3. A message whose intake ended `blocked` has an end the daemon keeps, so it frees its place in the queue; the saved first start of a message blocked for its allowance before that start reached the server is sent again once a budget is applied here, so that the server's refusal for the budget gives its place back | implemented (Desktop #280); the server refuses such a start for the budget before it reads the message's state (pinned by a test in server #121) |
 | 5, 6. A message for an Agent that messages saying nothing here push out of a full read of the room is read in its own scope: for an Agent that a row of the room named or that the message mentions by its Agent ID, never for a reply in a thread, and no more once its rows there are final | implemented (Desktop #285, #289); a read lists the messages that no computer may ever read besides its 16 (server #127), and the rows do not tell those apart, so a read counts as full also when they fill it (Known bounds) |
