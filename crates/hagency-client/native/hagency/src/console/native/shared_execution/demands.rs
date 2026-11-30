@@ -281,19 +281,14 @@ impl SharedExecutionTransport {
                     s.runtime_command_id.clone(),
                 ).await.map_err(store)?;
             }
-            // Terminal history never becomes fresh launch authority. A central
-            // cancellation restricts the original Run revision locally too.
-            if s.state == "cancelled" {
-                let a = b.cleanup(r, target.original()).await?;
-                r.stop_shared_demand_revision(a, s.offer.control_revision)
-                    .await
-                    .map_err(store)?;
-                self.manager
-                    .owner
-                    .0
-                    .shared_execution
-                    .stop_assignment(&s.offer.assignment_id, s.offer.control_revision)?;
-            }
+            // Terminal history never becomes fresh launch authority. An end
+            // ends this message only, `cancelled` included: the server writes
+            // it for an owner's Stop and also when the message's room no
+            // longer holds the Agent, which leaves the Agent's run as it was,
+            // and the status does not say which. So the run is not stopped
+            // here (`only_an_owner_stop_stops_the_agents_run`). An owner's
+            // Stop reaches the Agent's turns through the server, which
+            // refuses their next renewal.
             return Ok(SharedDemandProgress::Historical {
                 demand_id: id,
                 status: s.state,
@@ -954,6 +949,81 @@ mod end_tests {
         for state in ["offered", "start_committed"] {
             assert!(!ends_here(&read(state, None)), "{state}");
         }
+    }
+
+    /// A message's end ends that message only, `cancelled` included: the
+    /// server writes `cancelled` for an owner's Stop and also when the
+    /// message's room no longer holds the Agent, which leaves the Agent's
+    /// run as it was, and the status does not say which. So nothing here
+    /// stops an Agent's run (the store's `stopped_through`, the manager's
+    /// stop of its processes) except the functions that send the owner's
+    /// Stop. Read from the sources of shared execution, its tests left out.
+    #[test]
+    fn only_an_owner_stop_stops_the_agents_run() {
+        let owner_stops = [
+            "stop_demand_assignment",
+            "resume_next_demand_stop",
+            "prepare_reviewed_owner_stop",
+        ];
+        let dir = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/console/native/shared_execution"
+        ));
+        let mut files = Vec::new();
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_str().unwrap();
+                if path.is_dir() {
+                    dirs.push(path.clone());
+                } else if name.ends_with(".rs") && !name.ends_with("tests.rs") {
+                    files.push(path.clone());
+                }
+            }
+        }
+        files.sort();
+        assert!(files.iter().any(|p| p.ends_with("budget_demands.rs")));
+        let mut stopping = Vec::new();
+        for path in &files {
+            let source = std::fs::read_to_string(path).unwrap();
+            let mut within = String::new();
+            let mut previous = "";
+            for line in source.lines() {
+                let code = line.trim_start();
+                // A test module inside the file ends what is read of it.
+                if code.starts_with("mod ") && previous.starts_with("#[cfg(") && previous.contains("test") {
+                    break;
+                }
+                previous = code;
+                if code.starts_with("//") {
+                    continue;
+                }
+                if let Some(at) = code.find("fn ") {
+                    let name: String = code[at + 3..]
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    if !name.is_empty() {
+                        within = name;
+                    }
+                }
+                if (code.contains("stop_assignment(") && !code.contains("fn stop_assignment("))
+                    || code.contains("stop_shared_demand_revision(")
+                {
+                    let file = path.file_name().unwrap().to_str().unwrap().to_owned();
+                    stopping.push((file, within.clone()));
+                }
+            }
+        }
+        stopping.sort();
+        stopping.dedup();
+        let expected: Vec<_> = {
+            let mut v: Vec<_> = owner_stops.iter().map(|f| ("demands.rs".to_owned(), (*f).to_owned())).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(stopping, expected);
     }
 
     /// The server blocked the message for its allowance before it made any
