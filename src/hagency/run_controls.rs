@@ -19,6 +19,9 @@ pub struct Entry {
     pub draft: String,
     pub hint: String,
     pub sending: bool,
+    /// The reader sent the message that started the run (`requester`): only
+    /// they add to it, and only they read how its status says it ended
+    /// (`shown_state`).
     pub may_append: bool,
     pub may_stop: bool,
     pub recovered_drafts: Vec<String>,
@@ -255,6 +258,35 @@ pub fn for_event(room: &RoomId, event: &str, include_thread: bool) -> Vec<Entry>
     entries.truncate(3);
     entries
 }
+/// Whether `row`, the status row of the message that started a run for the
+/// run's Agent, says that the run is over: it failed, its reply was
+/// delivered or its delivery is unknown, or the run's outcome is unknown,
+/// as when its lease lapsed. Each holds for good: a lapsed lease is renewed
+/// no more. A reply that waits for delivery (`reply_pending`) is not
+/// counted: the Agent's edit that ends the card comes before it, and that
+/// row reads as delivered or unknown soon after.
+fn run_over(row: &Value) -> bool {
+    matches!(row["state"].as_str(), Some("unknown" | "failed" | "replied" | "reply_unknown"))
+}
+/// The state the run card of `entry` shows: the Agent's, as its last edit
+/// says it, except where that edit says the run goes on while the status of
+/// the reader's own message that started it says the run is over
+/// (`run_over`). `rows` are that message's rows in the newest read that
+/// lists it (`resend_offers::shown_rows`). The Agent's computer edits the
+/// card when the run ends, also after a lapse once it is back; one that is
+/// gone for good, or whose Agent device is revoked first, leaves it running.
+/// The card then shows the run as gone offline (`Unknown`), with no input.
+/// Nothing is written to the card: a later edit from the Agent that ends
+/// the run shows as it says. Only the sender reads that row, so another
+/// reader's card says the run goes on until the Agent's computer is back.
+pub fn shown_state(entry: &Entry, rows: &[Value]) -> RunState {
+    let over = entry.may_append
+        && entry.card.state.active()
+        && rows.iter().any(|row| {
+            crate::hagency::resend_offers::row_agent(row) == Some(entry.agent.as_str()) && run_over(row)
+        });
+    if over { RunState::Unknown } else { entry.card.state }
+}
 /// Whether this room's run for the message `event` ended because it was
 /// stopped, as its run card says. The Agent's record of such a run is
 /// `failed`, which must not read as a failure to the person who sent it.
@@ -440,6 +472,50 @@ mod tests {
             pending_drafts: Vec::new(),
             retry: None,
         }
+    }
+    /// A card that says the run goes on shows it as gone offline when the
+    /// status of the reader's own message says the run is over for the
+    /// card's Agent; the Agent's edit that ends it shows as it says, and the
+    /// card keeps the Agent's state.
+    #[test]
+    fn a_run_whose_status_says_it_is_over_shows_as_gone_offline() {
+        let row = |agent: &str, state: &str| serde_json::json!({"eventId":"$trigger","agentMxid":agent,"state":state});
+        let agent = "@_hagency_agt_test:test";
+        let mut e = entry();
+        // Over, or its outcome unknown: the lease lapsed, the run failed, or
+        // its reply was delivered or its delivery is unknown.
+        for state in ["unknown", "failed", "replied", "reply_unknown"] {
+            for card in [RunState::Running, RunState::Stopping] {
+                e.card.state = card;
+                assert_eq!(shown_state(&e, &[row(agent, state)]), RunState::Unknown, "{state}");
+            }
+        }
+        // Still running or waiting, or a reply that waits for delivery; no
+        // row; a row of another Agent.
+        e.card.state = RunState::Running;
+        for rows in [vec![row(agent, "started")], vec![row(agent, "reply_pending")], vec![row(agent, "pending")],
+            vec![], vec![row("@_hagency_agt_other:test", "unknown")]] {
+            assert_eq!(shown_state(&e, &rows), RunState::Running, "{rows:?}");
+        }
+        // Another's message: its sender reads that row, not this reader.
+        e.may_append = false;
+        assert_eq!(shown_state(&e, &[row(agent, "unknown")]), RunState::Running);
+        e.may_append = true;
+        // The lease lapsed while the Agent's computer was slow; it comes back
+        // and ends the run: its edit shows, whatever the status says.
+        for end in [RunState::Completed, RunState::Failed, RunState::Interrupted, RunState::Unknown] {
+            let mut update = e.card.clone();
+            update.revision += 1;
+            update.state = end;
+            let mut later = e.clone();
+            assert!(apply(&mut later, update));
+            assert_eq!(shown_state(&later, &[row(agent, "unknown")]), end);
+        }
+        // Nothing is written: the card keeps the Agent's state, and a status
+        // that no longer says the run is over shows it as the Agent says.
+        assert_eq!(shown_state(&e, &[row(agent, "unknown")]), RunState::Unknown);
+        assert_eq!(e.card.state, RunState::Running);
+        assert_eq!(shown_state(&e, &[row(agent, "started")]), RunState::Running);
     }
     #[test]
     fn reordered_edits_cannot_change_identity_or_reactivate_a_finished_run() {
