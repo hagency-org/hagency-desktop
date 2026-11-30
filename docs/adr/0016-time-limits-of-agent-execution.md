@@ -731,29 +731,41 @@ the sender has until it is decided.
   Agent that runs reads such a message, and so settles whom it is for, for
   as long as the server keeps the row, 7 days at most (server #122): once
   that computer is back, of its Agent's rows only those of messages for
-  the Agent stay listed. No computer reads the rows of an Agent that is
-  stopped or waits for a manual start: they stay listed for the 7 days,
-  also those of messages for no one. Such rows, and those of an Agent
-  whose computer is away, take places, and can push a message for another
-  Agent out of the room's read. The Desktop then reads that message's own
-  scope (`executionThread`: its event ID), which lists it, and its card
-  shows its rows. It does so while the room's read is full (16 messages)
-  and lists messages that say nothing here: for as many of them, the
-  newest messages that a timeline of the Desktop has loaded, that are for
-  an Agent, and that no read of the room or of one of its threads lists.
-  An Agent is one that a row of the room has named since the app started,
-  or one that the message mentions by an Agent's Matrix ID
-  (`@_hagency_agt_…`): a message for an Agent that runs is found behind a
-  stopped Agent's rows also after a restart. A reply in a thread is not
-  read so: the server lists it in its thread's scope, not in its own, and
-  the Desktop loads a reply only while its thread is open, whose notice
-  reads that scope; a reply that 16 newer messages of its thread push out
-  of that read is not listed. Each message is read at most once in 30
-  seconds, and no more once its rows there are final: its Agent replied,
-  it was sent again to its Agent, or, for a reader who did not send it, it
-  ended without a turn or its run failed, which only its sender is ever
-  offered. A server that cannot narrow a read to a scope is not asked. The
-  notice speaks of the messages its own read lists.
+  the Agent stay listed. Messages whose rows are all candidates no
+  computer may ever read (Agent not running when they arrived, stopped
+  since, or reservation fenced for good) take no place among the 16; the
+  server lists the newest 16 of them besides, so a read lists at most 32
+  messages (server #127). Cost: a message about a stopped Agent alone is
+  listed only while among the newest 16 of those; one a running Agent's
+  computer cannot decrypt keeps its place for its 7 days. Such a message,
+  and those whose Agent's computer is away, take places, and can push a
+  message for another Agent out of the room's read. The Desktop then
+  reads that message's own scope (`executionThread`: its event ID), which
+  lists it, and its card shows its rows. It does so while the room's read
+  lists 16 messages or more and lists messages that say nothing here: for
+  as many of them, the newest messages that a timeline of the Desktop has
+  loaded, that are for an Agent, and that no read of the room or of one of
+  its threads lists. The rows do not say which messages take places, so a
+  read counts as full also when fewer than 16 of its messages do: the
+  Desktop then reads, in their own scope, messages that the read leaves
+  out for another reason, as one about a stopped Agent alone past the
+  newest 16 of those, or one to an Agent whose computer is not the
+  reader's, which the reader did not send and is not shown. These reads
+  are bounded as the others are (below). An Agent is one that a row of
+  the room has named since the app started, or one that the message
+  mentions by an Agent's Matrix ID (`@_hagency_agt_…`), so a message for
+  an Agent is found also after a restart, when no read since has named
+  that Agent. A reply in a thread is not read so: the server lists it in
+  its thread's scope, not in its own, and the Desktop loads a reply only
+  while its thread is open, whose notice reads that scope; a reply that 16
+  newer messages of its thread push out of that read is not listed. Each
+  message is read at most once in 30 seconds, and no more once its rows
+  there are final: its Agent replied, it was sent again to its Agent, or,
+  for a reader who did not send it, it ended without a turn or its run
+  failed, which only its sender is ever offered. No more messages are read
+  at a time than the room's read lists that say nothing here, 32 at most.
+  A server that cannot narrow a read to a scope is not asked. The notice
+  speaks of the messages its own read lists.
 - What a device knows of messages sent again is kept for 1024 entries,
   one for each message and Agent it was sent again to. Past that, the
   oldest entries of rooms of which no timeline is read on the device are
@@ -1075,3 +1087,4 @@ point is in the release notes. Pull requests named "in review" are open.
 | 5, 6. An encrypted message for a paused or stopped Agent reads as a plain one; the device that sent a message again tells the server, so every device of its sender says it was sent again and offers nothing for it | implemented (Desktop #285); needs a server that keeps these (server #122); a server without the record keeps only the new message's name, read by the devices that load it, as before |
 | 2, 3. The lease's renewal is made before a turn's start when it is due or falls due within the start's asks (8 seconds), in all five drivers; the asks still end at the latest moment of that renewal, and the line that ends them says what ended them; work that ends before the start is asked is named with the step it ended at | implemented (Desktop #278, #282); the renewed lease leaves the asks 5 to 10 seconds, so 2 to 4 asks, and under a 30-second window a first ask that waits out its 15-second timeout gets no second ask, and its message stays unknown (Known bounds) |
 | 3. A message whose intake ended `blocked` has an end the daemon keeps, so it frees its place in the queue; the saved first start of a message blocked for its allowance before that start reached the server is sent again once a budget is applied here, so that the server's refusal for the budget gives its place back | implemented (Desktop #280); the server refuses such a start for the budget before it reads the message's state (pinned by a test in server #121) |
+| 5, 6. A message for an Agent that messages saying nothing here push out of a full read of the room is read in its own scope: for an Agent that a row of the room named or that the message mentions by its Agent ID, never for a reply in a thread, and no more once its rows there are final | implemented (Desktop #285, #289); a read lists the messages that no computer may ever read besides its 16 (server #127), and the rows do not tell those apart, so a read counts as full also when they fill it (Known bounds) |

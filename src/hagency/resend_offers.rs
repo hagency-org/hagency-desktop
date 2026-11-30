@@ -166,8 +166,11 @@ struct State {
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
 
-/// How many messages a read of a scope lists at most (ADR 0016, "Known
-/// bounds").
+/// How many messages take places in a read of a scope (ADR 0016, "Known
+/// bounds"). Besides them, a read lists at most as many messages whose rows
+/// no computer may ever read, so 32 in all; the rows do not say which are
+/// which. A read that lists this many or more is taken as full, also when
+/// fewer of its messages take places.
 const LISTED: usize = 16;
 /// How often the own scope of one message is read at most.
 const OWN_SCOPE_EVERY: Duration = Duration::from_secs(30);
@@ -269,13 +272,14 @@ fn merge(identity: &str, room: &str, scope: String, rows: &[&Value]) -> bool {
 }
 
 /// The messages of `room` whose own scope is read now. A read of the room
-/// lists its 16 newest messages; in an encrypted room, messages whose
-/// addressing the server does not know count among them, also those for no
-/// Agent, which this client does not show: the rows of a stopped Agent,
-/// which no computer reads, stay so. So a message for an Agent can be left
-/// out of the room's read by such messages above it, also one for an Agent
-/// that none of the read's rows names. While the room's read is full and
-/// lists messages that say nothing here
+/// lists its 16 newest messages (`LISTED`); in an encrypted room, messages
+/// whose addressing the server does not know count among them, also those
+/// for no Agent, which this client does not show, until a computer of their
+/// Agents has read them; those that no computer may ever read are listed
+/// besides. So a message for an Agent can be left out of the room's read by
+/// such messages above it, also one for an Agent that none of the read's
+/// rows names. While the room's read is full and lists messages that say
+/// nothing here
 /// (`addressing::shown`), as many of the newest messages that no read of the
 /// room or of its threads lists, that a timeline here has loaded and that
 /// are for an Agent, are read in their own scope (`executionThread`: the
