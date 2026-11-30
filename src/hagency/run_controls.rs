@@ -21,7 +21,7 @@ pub struct Entry {
     pub sending: bool,
     /// The reader sent the message that started the run (`requester`): only
     /// they add to it, and only they read how its status says it ended
-    /// (`shown_state`).
+    /// (`shown_for_event`).
     pub may_append: bool,
     pub may_stop: bool,
     pub recovered_drafts: Vec<String>,
@@ -29,6 +29,11 @@ pub struct Entry {
     sent_owner: Option<String>,
     pending_drafts: Vec<PendingDraft>,
     retry: Option<Requested>,
+    /// How the run ended, as a read of the status of the reader's message
+    /// said while the card said the run goes on (`told_end`). The card shows
+    /// it while it says so, also once no read lists the message. It is kept
+    /// in memory alone, and the Agent's next edit of the card forgets it.
+    told: Option<RunState>,
 }
 #[derive(Clone, Debug)]
 struct PendingDraft {
@@ -99,6 +104,8 @@ fn apply(entry: &mut Entry, card: Card) -> bool {
     }
     apply_receipts(entry, &card);
     entry.card = card;
+    // The Agent's own word on the run replaces what a read said of it.
+    entry.told = None;
     true
 }
 fn apply_receipts(entry: &mut Entry, card: &Card) {
@@ -219,6 +226,7 @@ pub(super) fn authenticated(
         pending_drafts: Vec::new(),
         recovered_drafts: Vec::new(),
         retry: None,
+        told: None,
     };
     let mut edits: Vec<_> = store
         .edits
@@ -239,53 +247,104 @@ pub(super) fn authenticated(
     store.entries.push(entry);
     true
 }
-/// The run cards shown under the message `event`, running ones first. A run
+/// The run cards shown under the message `event`, running ones first, with
+/// what the store keeps of the status of each (`shown_for_event`). A run
 /// that completed quietly shows none: its result is the Agent's reply.
 pub fn for_event(room: &RoomId, event: &str, include_thread: bool) -> Vec<Entry> {
-    let store = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut entries: Vec<_> = store
-        .entries
-        .iter()
-        .filter(|e| {
-            e.card.room_id == room.as_str()
-                && (e.card.event_id == event
-                    || (include_thread && e.card.thread_root == event))
-                && !e.completed_quietly()
-        })
-        .cloned()
-        .collect();
+    shown_for_event(room, event, include_thread, |_| Vec::new())
+}
+/// The run cards shown under the message `event` of `room`, as `for_event`
+/// has them, also those of the runs of its thread when `include_thread`.
+/// `rows_of` gives the rows of a message in the newest read of the status
+/// that lists it (`resend_offers::shown_rows`): those of the message that
+/// started each run, the reply in a thread for the run of a reply. Where
+/// they say how a run of the reader's own message ended while its card says
+/// it goes on (`told_end`), the store keeps that (`Entry::told`), and the
+/// card shows it (`shown_state`); the card in the store keeps the Agent's
+/// state. A run that a read said completed shows no card, as one whose
+/// Agent said so.
+pub fn shown_for_event(
+    room: &RoomId,
+    event: &str,
+    include_thread: bool,
+    rows_of: impl Fn(&str) -> Vec<Value>,
+) -> Vec<Entry> {
+    let shows = |e: &Entry| {
+        e.card.room_id == room.as_str()
+            && (e.card.event_id == event || (include_thread && e.card.thread_root == event))
+    };
+    // The rows are read without the store's lock.
+    let events = {
+        let store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        store.entries.iter()
+            .filter(|e| shows(e) && e.may_append && e.card.state.active())
+            .map(|e| e.card.event_id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let rows = events.into_iter().map(|event| {
+        let rows = rows_of(event.as_str());
+        (event, rows)
+    }).collect::<std::collections::HashMap<_, _>>();
+    let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut entries = Vec::new();
+    for entry in store.entries.iter_mut().filter(|e| shows(e)) {
+        if let Some(end) = rows.get(&entry.card.event_id).and_then(|rows| told_end(entry, rows)) {
+            entry.told = Some(end);
+        }
+        let mut shown = entry.clone();
+        shown.card.state = shown_state(entry);
+        if !shown.completed_quietly() {
+            entries.push(shown);
+        }
+    }
     entries.sort_by_key(|e| !e.card.state.active());
     entries.truncate(3);
     entries
 }
-/// Whether `row`, the status row of the message that started a run for the
-/// run's Agent, says that the run is over: it failed, its reply was
-/// delivered or its delivery is unknown, or the run's outcome is unknown,
-/// as when its lease lapsed. Each holds for good: a lapsed lease is renewed
-/// no more. A reply that waits for delivery (`reply_pending`) is not
-/// counted: the Agent's edit that ends the card comes before it, and that
-/// row reads as delivered or unknown soon after.
-fn run_over(row: &Value) -> bool {
-    matches!(row["state"].as_str(), Some("unknown" | "failed" | "replied" | "reply_unknown"))
+/// How `rows`, the status rows of the reader's own message that started the
+/// run of `entry`, say the run ended, while its card says it goes on: the
+/// state the row of the card's Agent implies. The Agent's computer saves the
+/// card's end before it reports the run, but publishes it on its own, so a
+/// read can say it first; and a computer that is away when the run ends
+/// edits the card once it is back, and one that is gone for good, or whose
+/// Agent device is revoked first, never does.
+///
+/// A run that failed (`failed`) failed, or stopped when the card says it is
+/// stopping, as its Agent records a stopped run; one whose reply was
+/// delivered (`replied`) completed; and one whose outcome is unknown
+/// (`unknown`), or whose reply's delivery is (`reply_unknown`), went offline
+/// (`Unknown`). A reply that waits for delivery (`reply_pending`) says
+/// nothing yet: it reads as delivered or unknown soon after. None of these
+/// rows is final: a run whose outcome is unknown can record its result
+/// late, and its row then reads as a reply that waits; so the store keeps
+/// what a row said (`Entry::told`) until the Agent edits the card.
+fn told_end(entry: &Entry, rows: &[Value]) -> Option<RunState> {
+    if !entry.may_append || !entry.card.state.active() {
+        return None;
+    }
+    let row = rows.iter()
+        .find(|row| crate::hagency::resend_offers::row_agent(row) == Some(entry.agent.as_str()))?;
+    match row["state"].as_str()? {
+        "failed" if entry.card.state == RunState::Stopping => Some(RunState::Interrupted),
+        "failed" => Some(RunState::Failed),
+        "replied" => Some(RunState::Completed),
+        "unknown" | "reply_unknown" => Some(RunState::Unknown),
+        _ => None,
+    }
 }
 /// The state the run card of `entry` shows: the Agent's, as its last edit
-/// says it, except where that edit says the run goes on while the status of
-/// the reader's own message that started it says the run is over
-/// (`run_over`). `rows` are that message's rows in the newest read that
-/// lists it (`resend_offers::shown_rows`). The Agent's computer edits the
-/// card when the run ends, also after a lapse once it is back; one that is
-/// gone for good, or whose Agent device is revoked first, leaves it running.
-/// The card then shows the run as gone offline (`Unknown`), with no input.
-/// Nothing is written to the card: a later edit from the Agent that ends
-/// the run shows as it says. Only the sender reads that row, so another
-/// reader's card says the run goes on until the Agent's computer is back.
-pub fn shown_state(entry: &Entry, rows: &[Value]) -> RunState {
-    let over = entry.may_append
-        && entry.card.state.active()
-        && rows.iter().any(|row| {
-            crate::hagency::resend_offers::row_agent(row) == Some(entry.agent.as_str()) && run_over(row)
-        });
-    if over { RunState::Unknown } else { entry.card.state }
+/// says it, except where that edit says the run goes on and a read of the
+/// status of the reader's message said how it ended (`Entry::told`): then
+/// that end, with no input. Nothing is written to the card, and the Agent's
+/// next edit replaces it. Only the sender reads that row, so another
+/// reader's card says the run goes on until the Agent edits it; and the
+/// store forgets it at a restart, so the card then says the run goes on
+/// until a read lists the message again.
+fn shown_state(entry: &Entry) -> RunState {
+    match entry.told {
+        Some(end) if entry.card.state.active() => end,
+        _ => entry.card.state,
+    }
 }
 /// Whether this room's run for the message `event` ended because it was
 /// stopped, as its run card says. The Agent's record of such a run is
@@ -471,23 +530,27 @@ mod tests {
             sent_owner: Some("@requester:test".into()),
             pending_drafts: Vec::new(),
             retry: None,
+            told: None,
         }
     }
-    /// A card that says the run goes on shows it as gone offline when the
-    /// status of the reader's own message says the run is over for the
-    /// card's Agent; the Agent's edit that ends it shows as it says, and the
-    /// card keeps the Agent's state.
+    /// A read of the status of the reader's message says how a run ended
+    /// while its card says it goes on: by the state the row of the card's
+    /// Agent implies. The card shows that end until the Agent edits it, and
+    /// the store keeps the Agent's state.
     #[test]
-    fn a_run_whose_status_says_it_is_over_shows_as_gone_offline() {
+    fn a_read_of_the_status_says_how_a_run_ended_until_the_agent_does() {
         let row = |agent: &str, state: &str| serde_json::json!({"eventId":"$trigger","agentMxid":agent,"state":state});
         let agent = "@_hagency_agt_test:test";
         let mut e = entry();
-        // Over, or its outcome unknown: the lease lapsed, the run failed, or
-        // its reply was delivered or its delivery is unknown.
-        for state in ["unknown", "failed", "replied", "reply_unknown"] {
-            for card in [RunState::Running, RunState::Stopping] {
+        for (state, running, stopping) in [
+            ("failed", RunState::Failed, RunState::Interrupted),
+            ("replied", RunState::Completed, RunState::Completed),
+            ("unknown", RunState::Unknown, RunState::Unknown),
+            ("reply_unknown", RunState::Unknown, RunState::Unknown),
+        ] {
+            for (card, end) in [(RunState::Running, running), (RunState::Stopping, stopping)] {
                 e.card.state = card;
-                assert_eq!(shown_state(&e, &[row(agent, state)]), RunState::Unknown, "{state}");
+                assert_eq!(told_end(&e, &[row(agent, state)]), Some(end), "{state} {card:?}");
             }
         }
         // Still running or waiting, or a reply that waits for delivery; no
@@ -495,27 +558,102 @@ mod tests {
         e.card.state = RunState::Running;
         for rows in [vec![row(agent, "started")], vec![row(agent, "reply_pending")], vec![row(agent, "pending")],
             vec![], vec![row("@_hagency_agt_other:test", "unknown")]] {
-            assert_eq!(shown_state(&e, &rows), RunState::Running, "{rows:?}");
+            assert_eq!(told_end(&e, &rows), None, "{rows:?}");
         }
         // Another's message: its sender reads that row, not this reader.
         e.may_append = false;
-        assert_eq!(shown_state(&e, &[row(agent, "unknown")]), RunState::Running);
+        assert_eq!(told_end(&e, &[row(agent, "unknown")]), None);
         e.may_append = true;
-        // The lease lapsed while the Agent's computer was slow; it comes back
-        // and ends the run: its edit shows, whatever the status says.
+        // A card the Agent ended says its own end.
         for end in [RunState::Completed, RunState::Failed, RunState::Interrupted, RunState::Unknown] {
-            let mut update = e.card.clone();
-            update.revision += 1;
-            update.state = end;
-            let mut later = e.clone();
-            assert!(apply(&mut later, update));
-            assert_eq!(shown_state(&later, &[row(agent, "unknown")]), end);
+            e.card.state = end;
+            assert_eq!(told_end(&e, &[row(agent, "unknown")]), None);
+            e.told = Some(RunState::Unknown);
+            assert_eq!(shown_state(&e), end);
         }
-        // Nothing is written: the card keeps the Agent's state, and a status
-        // that no longer says the run is over shows it as the Agent says.
-        assert_eq!(shown_state(&e, &[row(agent, "unknown")]), RunState::Unknown);
+        // What a read said shows while the card says the run goes on; the
+        // card keeps the Agent's state.
+        e.card.state = RunState::Running;
+        e.told = Some(RunState::Unknown);
+        assert_eq!(shown_state(&e), RunState::Unknown);
         assert_eq!(e.card.state, RunState::Running);
-        assert_eq!(shown_state(&e, &[row(agent, "started")]), RunState::Running);
+        e.told = None;
+        assert_eq!(shown_state(&e), RunState::Running);
+        // The Agent's next edit replaces it: one that says the run goes on,
+        // as from a computer that was slow, and one that ends it.
+        e.told = Some(RunState::Unknown);
+        let mut update = e.card.clone();
+        update.revision += 1;
+        update.preview = "still working".into();
+        assert!(apply(&mut e, update.clone()));
+        assert_eq!((e.told, shown_state(&e)), (None, RunState::Running));
+        e.told = Some(RunState::Unknown);
+        update.revision += 1;
+        update.state = RunState::Completed;
+        assert!(apply(&mut e, update));
+        assert_eq!(shown_state(&e), RunState::Completed);
+    }
+    /// The run cards of a message and of its thread: each reads the rows of
+    /// the message that started its run, and keeps what a read said of its
+    /// end once no read lists that message, until the Agent edits it.
+    #[test]
+    fn a_run_card_keeps_how_a_read_said_its_run_ended() {
+        let _guard = super::super::pending_questions::test_serial();
+        let row = |state: &str| serde_json::json!({"agentMxid":"@_hagency_agt_test:test","state":state});
+        let room = matrix_sdk::ruma::room_id!("!told:test");
+        let card = |key: &str, event: &str, own: bool| {
+            let mut e = entry();
+            (e.key, e.card.event_id, e.card.thread_root) = (key.into(), event.into(), "$told-root".into());
+            e.card.room_id = room.as_str().into();
+            (e.may_append, e.draft, e.sent_event, e.sent_owner) = (own, String::new(), None, None);
+            e
+        };
+        // The root's run, a reply's run in its thread, another's reply's run,
+        // and a reply's run that completed.
+        let cards = [card("$told-card-root", "$told-root", true), card("$told-card-reply", "$told-reply", true),
+            card("$told-card-other", "$told-other", false), card("$told-card-done", "$told-done", true)];
+        STORE.lock().unwrap_or_else(|e| e.into_inner()).entries.extend(cards.iter().cloned());
+        let shown = |event: &str, thread: bool, rows: &dyn Fn(&str) -> Vec<Value>| {
+            let mut shown = shown_for_event(room, event, thread, rows).into_iter()
+                .map(|e| (e.key, e.card.state)).collect::<Vec<_>>();
+            shown.sort_by(|a, b| a.0.cmp(&b.0));
+            shown
+        };
+        let listed = |event: &str| match event {
+            "$told-root" => vec![row("started")],
+            "$told-reply" | "$told-other" => vec![row("unknown")],
+            "$told-done" => vec![row("replied")],
+            _ => Vec::new(),
+        };
+        // On the root: each card by the rows of its own message; the run a
+        // read said completed shows no card.
+        let on_root = vec![
+            ("$told-card-other".to_owned(), RunState::Running),
+            ("$told-card-reply".to_owned(), RunState::Unknown),
+            ("$told-card-root".to_owned(), RunState::Running),
+        ];
+        assert_eq!(shown("$told-root", true, &listed), on_root);
+        assert_eq!(shown("$told-reply", false, &listed), [("$told-card-reply".to_owned(), RunState::Unknown)]);
+        // No read lists the messages, as after 16 newer ones: the same.
+        assert_eq!(shown("$told-root", true, &|_| Vec::new()), on_root);
+        assert_eq!(for_event(room, "$told-reply", false)[0].card.state, RunState::Unknown);
+        // A row that no longer says the run ended, as a late result of a run
+        // whose outcome was unknown: the same.
+        assert_eq!(shown("$told-root", true, &|_| vec![row("reply_pending")]), on_root);
+        // The store keeps the Agent's state, and its next edit shows.
+        let edit = {
+            let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+            let reply = store.entries.iter_mut().find(|e| e.key == "$told-card-reply").unwrap();
+            assert_eq!(reply.card.state, RunState::Running);
+            let mut update = reply.card.clone();
+            update.revision += 1;
+            update.preview = "back".into();
+            apply(reply, update)
+        };
+        assert!(edit);
+        assert_eq!(shown("$told-reply", false, &|_| Vec::new()), [("$told-card-reply".to_owned(), RunState::Running)]);
+        STORE.lock().unwrap_or_else(|e| e.into_inner()).entries
+            .retain(|entry| cards.iter().all(|card| card.key != entry.key));
     }
     #[test]
     fn reordered_edits_cannot_change_identity_or_reactivate_a_finished_run() {

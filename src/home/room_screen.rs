@@ -6531,23 +6531,20 @@ fn populate_agent_run_cards(
     kind: &TimelineKind,
 ) {
     use super::agent_run_card::AgentRunCardWidgetRefExt;
-    let mut entries = event
+    // A run that the status of the reader's own message says ended shows that
+    // end, also while its card says it goes on (`run_controls::shown_for_event`).
+    let room = kind.room_id();
+    let entries = event
         .event_id()
         .map(|id| {
-            crate::hagency::run_controls::for_event(
-                kind.room_id(),
+            crate::hagency::run_controls::shown_for_event(
+                room,
                 id.as_str(),
                 matches!(kind, TimelineKind::MainRoom { .. }),
+                |event| crate::hagency::resend_offers::shown_rows(room.as_str(), event),
             )
         })
         .unwrap_or_default();
-    // A run that the status of the reader's own message says is over shows as
-    // gone offline, also while its card says it goes on; the store keeps the
-    // Agent's state (`run_controls::shown_state`).
-    for entry in &mut entries {
-        let rows = crate::hagency::resend_offers::shown_rows(kind.room_id().as_str(), &entry.card.event_id);
-        entry.card.state = crate::hagency::run_controls::shown_state(entry, &rows);
-    }
     for (index, path) in [
         ids!(content.agent_run_card),
         ids!(content.agent_run_card_1),
