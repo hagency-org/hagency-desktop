@@ -17417,7 +17417,20 @@ mod.widgets.HagencyInput = mod.widgets.RinxInput{width:Fill{max:640} height:max(
         border_color_hover:mod.widgets.RINX_ACCENT border_color_focus:mod.widgets.RINX_ACCENT border_color_down:mod.widgets.RINX_ACCENT
         border_color_2:mod.widgets.RINX_MUTED border_color_2_empty:mod.widgets.RINX_MUTED
         border_color_2_hover:mod.widgets.RINX_ACCENT border_color_2_focus:mod.widgets.RINX_ACCENT border_color_2_down:mod.widgets.RINX_ACCENT}}
-mod.widgets.HagencyNumberInput = mod.widgets.RinxNumberInput{millions:true slider_mode:true width:Fill{max:640} empty_text:"" input +: {draw_bg +: {border_size:1.5 border_color:mod.widgets.RINX_MUTED border_color_2:mod.widgets.RINX_MUTED}}}
+// An amount's box looks like HagencyInput. It shows no placeholder, so its empty
+// look keeps the value's ink and border: a value set as the box was made showed
+// in the placeholder's grey, as if the box were empty or disabled.
+mod.widgets.HagencyNumberInput = mod.widgets.RinxNumberInput{millions:true slider_mode:true width:Fill{max:640} empty_text:""
+    input +: {
+        draw_bg +: {color:mod.widgets.RINX_SURFACE color_hover:mod.widgets.RINX_SURFACE color_focus:mod.widgets.RINX_SURFACE color_down:mod.widgets.RINX_SURFACE color_empty:mod.widgets.RINX_SURFACE
+            color_2:mod.widgets.RINX_SURFACE color_2_hover:mod.widgets.RINX_SURFACE color_2_focus:mod.widgets.RINX_SURFACE color_2_down:mod.widgets.RINX_SURFACE color_2_empty:mod.widgets.RINX_SURFACE
+            border_size:1.5 border_color:mod.widgets.RINX_MUTED border_color_empty:mod.widgets.RINX_MUTED
+            border_color_hover:mod.widgets.RINX_ACCENT border_color_focus:mod.widgets.RINX_ACCENT border_color_down:mod.widgets.RINX_ACCENT
+            border_color_2:mod.widgets.RINX_MUTED border_color_2_empty:mod.widgets.RINX_MUTED
+            border_color_2_hover:mod.widgets.RINX_ACCENT border_color_2_focus:mod.widgets.RINX_ACCENT border_color_2_down:mod.widgets.RINX_ACCENT}
+        draw_text +: {color_empty:mod.widgets.RINX_INK color_empty_hover:mod.widgets.RINX_INK color_empty_focus:mod.widgets.RINX_INK}}
+    // The unit beside the box reads like Hagency's other secondary text.
+    unit +: {draw_text +: {color:mod.widgets.HAGENCY_HINT_INK text_style.font_size:mod.widgets.HAGENCY_HINT_SIZE}}}
 // The pool page's sliders: the track and a compact value box on one row, as in the new-pool sheet;
 // with large text the box drops under a full-width track, as in the native sheets.
 mod.widgets.HagencyPoolSlider = mod.widgets.HagencyNumberInput{flow:(if mod.widgets.RINX_TEXT_SCALE>1.2 {Flow.Right{wrap:true}} else {Flow.Right}) input +: {width:(62+22*mod.widgets.RINX_TEXT_SCALE)}}
