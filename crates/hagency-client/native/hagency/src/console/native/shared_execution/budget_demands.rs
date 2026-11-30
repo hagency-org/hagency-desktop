@@ -57,10 +57,8 @@ impl SharedExecutionTransport {
             if matches!(s.state.as_str(),"expired"|"cancelled"|"head_changed") {
                 r.retain_shared_budget_demand_terminal(offer_proof(&b,r,&original,&s,observed).await?,original.clone()).await.map_err(store)?;
             }
-            if s.state=="cancelled" {
-                r.stop_shared_demand_revision(b.cleanup(r,&original).await?,s.offer.control_revision).await.map_err(store)?;
-                self.manager.owner.0.shared_execution.stop_assignment(&s.offer.assignment_id,s.offer.control_revision)?;
-            }
+            // The end is this message's only, `cancelled` included (as in
+            // `demands.rs`): the Agent's run is not stopped here.
             return Ok(SharedDemandProgress::Historical{demand_id:id,status:s.state});
         }
         let saved=r.prepare_shared_budget_demand(offer_proof(&b,r,&original,&s,observed).await?,original.clone()).await.map_err(store)?;
