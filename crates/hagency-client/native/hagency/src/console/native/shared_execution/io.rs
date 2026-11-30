@@ -1355,17 +1355,48 @@ pub(super) fn start_renewal_moment(renew_at: Instant, until: Instant) -> Instant
 /// keeps the lease, renewed sooner. Counted from the request alone, the lease
 /// was renewed after the wall clock had ended it, and the process ended at
 /// its first renewal.
+///
+/// This is where every driver reads the answer that grants a lease, and the
+/// one place that sets the lease's end on the wall clock: `expires_at_ms` is
+/// replaced with that end in this computer's terms (`hagency_core::wall_end`),
+/// so that every step that reads the wall clock under the lease (`wall_held`
+/// before each request, `Held` for the steps beside the turn) and the store's
+/// commit gate (`authorize_activity`) hold the same end. A clock behind the
+/// server's reads the end the server stated late, by as much as it is behind;
+/// held to it, a lease that a sleep ran past was held that much past the
+/// server's end. The store reads the value it is given and saves none of it,
+/// so no stored record changes.
 pub(super) fn lease_end(
-    token: &str,
-    until: u64,
+    lease: &mut SharedActivityLease,
     observed: u64,
     started: Instant,
     authority_end: Instant,
 ) -> Result<Instant, NativeError> {
     let wall_now_ms = hagency_store::owner_resources::wall_clock_ms().map_err(store)?;
-    lease_end_at(token, until, observed, started, authority_end, wall_now_ms)
+    let (end, wall_end_ms) = lease_end_at(
+        &lease.authority.token,
+        lease.expires_at_ms,
+        observed,
+        started,
+        authority_end,
+        wall_now_ms,
+    )?;
+    lease.expires_at_ms = wall_end_ms;
+    Ok(end)
 }
-/// `lease_end`, with the wall clock read at `wall_now_ms`.
+/// `lease_end`, with the wall clock read at `wall_now_ms`: the lease's end on
+/// this computer's monotonic clock, and its end on the wall clock in this
+/// computer's terms.
+///
+/// This is the one place where the wall clock at the request's send is
+/// reconstructed rather than recorded: it is taken as the wall clock reads
+/// now, less the awake time since the request went out (`started`). The
+/// session's proof, an owned Agent's lease and a reply's authorization record
+/// it when their request goes out. Recording it here would mean carrying it
+/// beside `started` through every driver, from the claim on. A sleep while
+/// the request was under way is not seen: the end then lies up to that sleep
+/// past the server's on a clock behind it, and never past the end the server
+/// stated.
 fn lease_end_at(
     token: &str,
     until: u64,
@@ -1373,7 +1404,7 @@ fn lease_end_at(
     started: Instant,
     authority_end: Instant,
     wall_now_ms: u64,
-) -> Result<Instant, NativeError> {
+) -> Result<(Instant, u64), NativeError> {
     hash(token)?;
     let longest = hagency_runtime::owned::LONGEST_ACTIVITY_LEASE.as_millis() as u64;
     let remaining = until
@@ -1381,8 +1412,15 @@ fn lease_end_at(
         .filter(|v| *v > 0 && *v <= longest)
         .ok_or_else(invalid)?;
     let now = Instant::now();
+    let awake = u64::try_from(now.saturating_duration_since(started).as_millis()).unwrap_or(u64::MAX);
+    // The wall clock at the send, reconstructed, not recorded (see above).
+    let wall_end_ms = hagency_core::wall_end::held_wall_end_ms(
+        until,
+        wall_now_ms.saturating_sub(awake),
+        Duration::from_millis(remaining),
+    );
     // No more than the lease: a clock that is slow gives it more.
-    let wall_left = until.saturating_sub(wall_now_ms).min(remaining);
+    let wall_left = wall_end_ms.saturating_sub(wall_now_ms).min(remaining);
     let wall_end = now + Duration::from_millis(wall_left);
     let end = (started + Duration::from_millis(remaining))
         .min(authority_end)
@@ -1390,7 +1428,7 @@ fn lease_end_at(
     if now >= end {
         return Err(failure(409, "shared_execution_expired"));
     }
-    Ok(end)
+    Ok((end, wall_end_ms))
 }
 pub(super) fn window(
     token: &str,
@@ -1425,6 +1463,7 @@ mod lease_tests {
             started + Duration::from_secs(authority_in),
             1_000_000,
         )
+        .map(|(end, _)| end)
     }
     /// A lease issued with `lease_ms`, on a computer whose wall clock is
     /// `ahead_ms` ahead of the server's (behind, if negative).
@@ -1438,6 +1477,7 @@ mod lease_tests {
             started + Duration::from_secs(300),
             1_000_000u64.saturating_add_signed(ahead_ms),
         )
+        .map(|(end, _)| end)
     }
     fn secs(until: Instant) -> u64 {
         until.saturating_duration_since(Instant::now()).as_secs()
@@ -1487,6 +1527,53 @@ mod lease_tests {
         assert!(renewal_moment(started, until) <= started + Duration::from_secs(10));
         // Ahead by the whole lease: nothing is left of it.
         assert_eq!(end_ahead(30_000, 30_000).unwrap_err().code, "shared_execution_expired");
+    }
+
+    /// On a clock behind the server's, the end the server stated reads late
+    /// by as much as the clock is behind. Where the answer is read, the
+    /// lease's end on the wall clock is put in this computer's terms, and
+    /// every reader of that clock under the lease, and the store's commit
+    /// gate, holds that end: after a sleep past it the next step under the
+    /// lease is refused, where the stated end would have let it go on.
+    #[test]
+    fn a_clock_behind_the_servers_ends_an_activity_lease_a_sleep_ran_past() {
+        let wall = hagency_store::owner_resources::wall_clock_ms().unwrap();
+        let started = Instant::now();
+        let far = started + Duration::from_secs(300);
+        // The server's clock is two minutes ahead of this one, and it grants
+        // 120 s.
+        let observed = wall + 120_000;
+        let mut lease: SharedActivityLease = serde_json::from_value(json!({
+            "authority": {"runtimeCommandId": "command-a", "epoch": 1, "token": "c".repeat(64)},
+            "commandDigest": "d".repeat(64),
+            "processDigest": "e".repeat(64),
+            "expiresAtMs": observed + 120_000,
+        }))
+        .unwrap();
+        let until = lease_end(&mut lease, observed, started, far).unwrap();
+        // Counted from the request, it is the 120 s granted...
+        assert!(until > started + Duration::from_secs(119));
+        assert!(until <= started + Duration::from_secs(120));
+        // ...and on the wall clock it ends there too, in this computer's
+        // terms: what the store and every step beside the turn read.
+        let local = lease.expires_at_ms;
+        let read = hagency_store::owner_resources::wall_clock_ms().unwrap();
+        assert!(local <= read + 120_000, "{}", local.saturating_sub(read));
+        assert!(local + 110_000 < observed + 120_000, "{}", local.saturating_sub(wall));
+        // An answer read 130 s ago on the wall clock, and then the lid closed:
+        // the count, kept on a clock that stops in sleep, has the whole lease
+        // to run. The server's end, read on this clock, would hold it 110 s
+        // more; its end in this computer's terms has passed.
+        let slept = wall - 130_000;
+        let stated = slept + 120_000 + 120_000;
+        let (until, local) =
+            lease_end_at(&"c".repeat(64), stated, slept + 120_000, started, far, slept).unwrap();
+        assert!(until > Instant::now() + Duration::from_secs(110));
+        assert!(local < wall, "{}", local.saturating_sub(wall));
+        let ended = wall_held("proof", until, local).unwrap_err();
+        assert_eq!((ended.status, ended.code.as_str()), (409, "shared_execution_expired"));
+        assert!(Held::new(until, local).check("control").is_err());
+        assert!(wall_held("proof", until, stated).is_ok());
     }
 
     #[test]
