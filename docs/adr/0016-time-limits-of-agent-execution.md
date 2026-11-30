@@ -89,6 +89,26 @@ come to this:
    one that does not give its place back holds it for as long as the
    Agent's reservation lasts.
 
+   A message that ends `cancelled` ends only itself, in both protocols. The
+   server writes that end when the owner stops the Agent, and also when the
+   message's room no longer holds the Agent (`room_authority_changed`),
+   which leaves the Agent's run as it was; the status does not say which.
+   So the daemon keeps it as the message's end and stops nothing else: the
+   Agent's turns in its other rooms go on, and its next message of the same
+   run starts. Before, the daemon read every `cancelled` as a Stop. It
+   stopped the Agent's run on this computer, which ended its turns in every
+   room and refused its later messages until the owner pressed Stop and Run
+   again. A Stop made on this computer still stops the Agent's turns here at
+   once. One made elsewhere reaches them through the server: the Stop ends
+   the activity of each of the Agent's processes and fences them, so the
+   next renewal of a turn's activity lease is refused
+   (`shared_activity_expired_or_changed`) and the turn stops, as at any
+   refused renewal. That renewal comes at most ten seconds after the last
+   one, and while a turn's start is being asked for it may wait for those
+   asks, eight seconds at most. A renewal that gets no answer keeps the
+   lease to its end, as when the network is lost. The server starts nothing
+   more in the stopped run, and the Stop ends the Agent's waiting messages.
+
    The daemon decides no new start in the protocol before the budget, first
    or retry, for an Agent this computer has applied a budget to, also when
    that protocol offers the message, and it starts no such Agent in that
@@ -1213,3 +1233,4 @@ point is in the release notes. Pull requests named "in review" are open.
 | 3. A message whose intake ended `blocked` has an end the daemon keeps, so it frees its place in the queue; the saved first start of a message blocked for its allowance before that start reached the server is sent again once a budget is applied here, so that the server's refusal for the budget gives its place back | implemented (Desktop #280); the server refuses such a start for the budget before it reads the message's state (pinned by a test in server #121) |
 | 5, 6. A message for an Agent that messages saying nothing here push out of a full read of the room is read in its own scope: for an Agent that a row of the room named or that the message mentions by its Agent ID, never for a reply in a thread, and no more once its rows there are final | implemented (Desktop #285, #289); a read lists the messages that no computer may ever read besides its 16 (server #127), and the rows do not tell those apart, so a read counts as full also when they fill it (Known bounds) |
 | 5, 6. Only the reader's own messages are read in their own scope, and one whose own scope listed nothing is not read so again until a read of the room or of a thread lists it; the card on the reader's own message says why it is not offered for an Agent, or that a copy would end the same way, in the notice's words and with no button | implemented (Desktop #293) |
+| 3. A message that ends `cancelled` ends only itself and stops nothing else, since the server also ends a message so when its room no longer holds the Agent; an owner's Stop made on another computer reaches the Agent's turns through the server, which refuses their next renewal | implemented (Desktop #304) |

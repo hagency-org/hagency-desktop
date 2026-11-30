@@ -184,21 +184,18 @@ async fn budget_execution_v3_a_refused_start_gives_its_place_back_when_its_messa
         // The server refused that start (a 409 such as
         // `shared_demand_not_current`) and saved nothing for it. Until the
         // message ends it may be sent again, so it keeps its place. The next
-        // message names the same predecessor; a cancelled message's comes in
-        // the next Run.
+        // message names the same predecessor, in the same Run: a cancelled
+        // message's room may only have lost the Agent, which leaves the Run
+        // as it was.
         assert!(manual_start(&f,&c).await.is_err(),"{state}");
-        let run=if state=="cancelled"{2}else{1};
-        let mut next=offer(&c,"next_message",run);next.received_at_ms=refused.received_at_ms+1;
-        if run==1 {
-            let saved=prepare(&f,&c,status(&f,&c,&next).await).await.unwrap();
-            assert_eq!(*saved.disposition(),SharedDemandDisposition::Pending,"{state}: the earlier message still holds the queue");
-        }
+        let mut next=offer(&c,"next_message",1);next.received_at_ms=refused.received_at_ms+1;
+        let saved=prepare(&f,&c,status(&f,&c,&next).await).await.unwrap();
+        assert_eq!(*saved.disposition(),SharedDemandDisposition::Pending,"{state}: the earlier message still holds the queue");
         // The next read of the message shows it ended, with no start of it;
         // that read may come twice.
         for _ in 0..2 {
             f.registry.retain_shared_budget_demand_terminal(verified(&f,ended(&s,state,None)),c.clone()).await.unwrap();
         }
-        if state=="cancelled" {f.registry.stop_shared_demand_revision(cleanup(&f,&c,1).await,1).await.unwrap();}
         let saved=prepare(&f,&c,status(&f,&c,&next).await).await.unwrap();
         if *saved.disposition()!=SharedDemandDisposition::StartPrepared {
             waiting.push(state);f.registry.shutdown().await.unwrap();continue;
