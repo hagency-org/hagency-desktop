@@ -783,11 +783,17 @@ the sender has until it is decided.
 - A computer whose clock is ahead holds what its clock leaves of each lease
   (Desktop #243 and #251), and renews it by rule 2 before that runs out. Only
   a clock ahead by the whole lease loses it, and every process then ends at
-  its first lease. After a sleep through a lease's end, the turn ends by its
-  next renewal moment, at most ten seconds of awake time (plus up to three
-  seconds while a Claude turn is interrupted), whether or not the server
-  answers. On every driver, the lease is first read on the wall clock by
-  every step that asks the server under it: its proof and renewal, the check
+  its first lease. After a sleep through a lease's end, the turn ends within
+  a second of waking (plus up to three seconds while a Claude turn is
+  interrupted), whether or not the server answers, unless a step's request
+  was under way across the sleep (below). Every wait of a running turn
+  under the lease looks at the wall clock when it begins and once a second
+  after; the waits before a turn starts last only as long as the start's own
+  requests (below). Without these looks, a running turn's timers, which count
+  only awake time, first fired at the next renewal moment, up to ten seconds
+  later. On every driver, the lease
+  is first read on the wall clock by every step that asks the server under
+  it: its proof and renewal, the check
   of a room call, the scope of the idle pass of a turn with owner approvals,
   an approval's registration and reading, a tool's permission, the delivery
   of a run message, and the opening of the provider thread. It is also read
@@ -795,7 +801,9 @@ the sender has until it is decided.
   between the room and the turn. Each is refused once that clock has ended
   the lease. If the computer slept while such a request was under way, that
   request finishes first (it gives up after 15 seconds), and the next one is
-  refused. From the wall-clock end on, the store refuses its records, those
+  refused. A renewal is the exception: the wall clock is read beside it each
+  second, and one under way across a sleep gives up within a second of
+  waking. From the wall-clock end on, the store refuses its records, those
   queued under an earlier proof included (the commit gate).
 - A lapsed activity lease is not revived. A process whose activity lease ran
   out is ended, and a renewal that gets no answer, or that the server cannot
