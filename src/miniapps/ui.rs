@@ -70,6 +70,22 @@ fn eligible_project_room(room: &matrix_sdk::Room, account: &ruma::UserId) -> boo
         && room.create_content().is_some_and(|c| c.creator == account)
 }
 
+/// The services that make, offer or publish a resource pool. A pool runs on
+/// the computer it was made on; a phone signed in to the same account never
+/// runs one, so on a phone these are refused before anything is asked.
+const POOL_SERVICES: [&str; 6] = [
+    crate::host::hagency::enrollment::ENROLL,
+    crate::host::hagency::resource_create::CREATE,
+    "hagency.resources.publish",
+    "hagency.connections.create",
+    "hagency.connections.reoffer",
+    crate::host::hagency::grants::REVIEW_GRANT,
+];
+fn pool_needs_a_computer(service: &str, phone: bool) -> bool {
+    phone && POOL_SERVICES.contains(&service)
+}
+const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios", target_env = "ohos"));
+
 #[derive(Clone, Debug)]
 pub enum MiniAppsAction {
     Open,
@@ -1687,6 +1703,9 @@ impl MiniAppsPanel {
         let owned_heaps: Vec<_> = heap.into_iter().collect();
         for req in take_splash_host_requests_for(&owned_heaps) {
             let result = rinx_miniapp_core::parse_arguments(&req.args_json).and_then(|args| {
+                if pool_needs_a_computer(&req.service, PHONE) {
+                    return Err("pool_needs_computer".into());
+                }
                 if req.service == "hagency.navigation.open" {
                     self.open_hagency_navigation(cx, args)
                 } else if req.service == crate::host::hagency::accounts::LOGIN {
@@ -2258,6 +2277,18 @@ mod tests {
 
     fn tempfile_path_for_room_test() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("rinx-import-room-test-{}", std::process::id()))
+    }
+
+    #[test]
+    fn a_phone_refuses_making_offering_and_publishing_a_pool() {
+        for service in POOL_SERVICES {
+            assert!(pool_needs_a_computer(service, true));
+            assert!(!pool_needs_a_computer(service, false));
+        }
+        // Reading pools, and closing one's connection, stay open on a phone.
+        for service in ["hagency.resources.list", "hagency.connections.list", "hagency.connections.get", "hagency.connections.revoke"] {
+            assert!(!pool_needs_a_computer(service, true));
+        }
     }
 
     #[test]

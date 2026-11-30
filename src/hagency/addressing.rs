@@ -25,13 +25,17 @@ pub const ADDRESSING_UNKNOWN: &str = "addressing_unknown";
 
 /// A message as a timeline of this client reads it: who sent it, the users
 /// its `m.mentions.user_ids` names in the event as it was sent (an edit does
-/// not change whom the message was for), and when the sender's server took
-/// it (`origin_server_ts`, in milliseconds).
+/// not change whom the message was for), when the sender's server took it
+/// (`origin_server_ts`, in milliseconds), the thread it was sent in (its
+/// root's event ID; the server lists a reply in its thread's scope), and
+/// whether the user of this client sent it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub sender: OwnedUserId,
     pub mentions: BTreeSet<String>,
     pub at: u64,
+    pub thread_root: Option<String>,
+    pub own: bool,
 }
 
 /// The joined and invited members of a room that has no more than three.
@@ -114,7 +118,8 @@ pub fn direct(members: &Members, sender: &UserId, agent: &UserId) -> bool {
 /// decrypted, sent in the clear (the server reads those itself), removed,
 /// not yet sent, or no request.
 pub fn read(event: &EventTimelineItem) -> Option<Message> {
-    read_parts(event.original_json()?, event.encryption_info(), event.sender())
+    let message = read_parts(event.original_json()?, event.encryption_info(), event.sender())?;
+    Some(Message { own: event.is_own(), ..message })
 }
 
 /// What a timeline reads of a message from what its item holds: the event
@@ -123,11 +128,12 @@ pub fn read(event: &EventTimelineItem) -> Option<Message> {
 /// (`hagency::encrypted_requests::request`): text, not an edit, a body that
 /// is not blank and is at most 64 KiB, from a device linked to its sender.
 /// After an edit, the item holds the edit's decryption (the SDK's timeline
-/// keeps the newest), so the device is the edit's, of the same sender.
+/// keeps the newest), so the device is the edit's, of the same sender. Who
+/// the user of this client is the item knows (`read`); here it is no one.
 fn read_parts(event: &Raw<AnySyncTimelineEvent>, info: Option<&EncryptionInfo>, sender: &UserId) -> Option<Message> {
     let request = ::hagency::encrypted_requests::request(event, info, sender.as_str())?;
     let at = event.get_field::<u64>("origin_server_ts").ok().flatten().unwrap_or_default();
-    Some(Message { sender: sender.to_owned(), mentions: request.mentions, at })
+    Some(Message { sender: sender.to_owned(), mentions: request.mentions, at, thread_root: request.thread_root, own: false })
 }
 
 /// How long what this client read of a room's members is used before it is
@@ -306,12 +312,22 @@ pub fn shown(room: &str, rows: &[&Value]) -> Vec<Value> {
 /// the one before. Each test keeps to rooms of its own.
 #[cfg(test)]
 pub(crate) fn test_read(room: &str, event: &str, sender: &str, mentions: &[&str]) {
+    test_read_in(room, event, None, sender, mentions);
+}
+
+/// As `test_read`, for a message sent in the thread of `root` (None: in the
+/// room's own timeline). The tests' account (`resend_offers::TEST_READER`)
+/// is the user of this client.
+#[cfg(test)]
+pub(crate) fn test_read_in(room: &str, event: &str, root: Option<&str>, sender: &str, mentions: &[&str]) {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX / 2);
     let timeline = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let message = Message {
         sender: OwnedUserId::try_from(sender).unwrap(),
         mentions: mentions.iter().map(|user| (*user).to_owned()).collect(),
         at: timeline,
+        thread_root: root.map(str::to_owned),
+        own: sender == crate::hagency::resend_offers::TEST_READER,
     };
     note(timeline, room, [(event.to_owned(), Some(message))], false);
 }
@@ -385,6 +401,8 @@ mod tests {
             sender: OwnedUserId::try_from(sender).unwrap(),
             mentions: mentions.iter().map(|user| (*user).to_owned()).collect(),
             at: 0,
+            thread_root: None,
+            own: false,
         }
     }
 
@@ -518,6 +536,9 @@ mod tests {
         let cases = [
             ("text that mentions the Agent", text("@agent summarise this", &[READER]), true),
             ("text that mentions nobody", text("Bob, lunch?", &[]), true),
+            ("a reply in a thread", json!({"msgtype":"m.text","body":"@agent and in the thread","m.mentions":{"user_ids":[READER]},
+                "m.relates_to":{"rel_type":"m.thread","event_id":"$root","is_falling_back":true,
+                    "m.in_reply_to":{"event_id":"$root"}}}), true),
             ("an image with a caption", json!({"msgtype":"m.image","body":"@agent what is this?",
                 "url":"mxc://example.test/image","m.mentions":{"user_ids":[READER]}}), false),
             ("a notice", json!({"msgtype":"m.notice","body":"@agent build finished","m.mentions":{"user_ids":[READER]}}), false),
@@ -549,9 +570,13 @@ mod tests {
                 assert_eq!(taken.is_some(), *request && *linked, "{case}, {device:?}");
                 let read = read_as_a_timeline(event.clone());
                 assert_eq!(read.as_ref().map(|message| &message.mentions), taken.as_ref().map(|request| &request.mentions), "{case}, {device:?}");
+                // The same thread: the server lists a reply in its thread's scope.
+                assert_eq!(read.as_ref().map(|message| &message.thread_root), taken.as_ref().map(|request| &request.thread_root), "{case}, {device:?}");
                 assert!(read.is_none_or(|message| message.sender.as_str() == SENDER), "{case}");
             }
         }
+        let reply = read_as_a_timeline(decrypted(&[cases[2].1.clone()]).await.remove(0)).unwrap();
+        assert_eq!(reply.thread_root.as_deref(), Some("$root"));
         // A message for the Agent here is one for it there.
         let for_agent = read_as_a_timeline(decrypted(&[text("@agent summarise this", &[READER])]).await.remove(0)).unwrap();
         let row = server_rows::of(server_rows::parsed(ENDED), "!room:example.org", "$ev", Some(READER));

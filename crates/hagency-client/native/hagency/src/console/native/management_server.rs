@@ -358,18 +358,36 @@ impl ManagementCommand {
 /// Created only after package authorization. Only this module can construct it.
 pub(in crate::console) struct ServerOperation {
     method: reqwest::Method,
+    /// The route under the management API. Empty only for [`Self::discovery`].
     suffix: String,
     input: Option<Value>,
+}
+/// The capability of a server that reads the provider account an offer names.
+const CONTRIBUTION_ACCOUNT: &str = "contribution-account-v1";
+#[derive(Deserialize)]
+struct Discovery {
+    capabilities: Vec<String>,
 }
 impl ServerOperation {
     pub(in crate::console) fn request(
         self,
     ) -> Result<(reqwest::Method, String, Option<Value>), OwnerError> {
-        Ok((
-            self.method,
-            format!("/hagency/api/v1/management/{}", self.suffix),
-            self.input,
-        ))
+        let path = if self.suffix.is_empty() {
+            "/hagency/api/v1/discovery".into()
+        } else {
+            format!("/hagency/api/v1/management/{}", self.suffix)
+        };
+        Ok((self.method, path, self.input))
+    }
+    /// The server's discovery document, a plain read.
+    fn discovery() -> Self {
+        Self { method: reqwest::Method::GET, suffix: String::new(), input: None }
+    }
+    /// Names on an offer the provider account its resource runs on.
+    fn name_account(&mut self, account: String) {
+        if let Some(input) = &mut self.input {
+            input["accountKey"] = json!(account);
+        }
     }
     fn prepare(
         command: &ManagementCommand,
@@ -846,7 +864,7 @@ impl NativeManagement {
         } else {
             resource
         };
-        let operation = ServerOperation::prepare(&command, resource.as_ref())?;
+        let mut operation = ServerOperation::prepare(&command, resource.as_ref())?;
         if let ManagementCommand::Reoffer { contribution_id, .. } = &command {
             // with_intent already holds the account mutation lane. Reconcile
             // local originals before exposure recording or any mutation HTTP.
@@ -859,6 +877,23 @@ impl NativeManagement {
             .await
             .map_err(crate::console::proof_refused(failure, 401, "owner_authorization_required"))?;
         let pin = DeviceIdentity::from(&device);
+        if let ManagementCommand::Contribute { resource_id, .. } = &command {
+            // The offer names the provider account its resource runs on, and
+            // the server refuses it while a pool of that account is offered
+            // from another of the owner's computers. A server without that
+            // capability is sent no account. The server leaves the account
+            // out of the command's replay digest, so an offer first sent
+            // without it is answered with its first receipt when sent again.
+            let account = session
+                .contribution_account(&context, resource_id.clone())
+                .await
+                .map_err(super::management::store_error)?;
+            if let Some(account) = account {
+                if self.reads_contribution_account(&pin).await? {
+                    operation.name_account(account);
+                }
+            }
+        }
         if matches!(
             &command,
             ManagementCommand::Contribute { .. } | ManagementCommand::Reoffer { .. }
@@ -949,6 +984,26 @@ impl NativeManagement {
         let value = allocations::project_reply(&command, value)?;
         let value = agent_budget::project_reply(&command, value)?;
         agent_settlement::project_reply(&command, value)
+    }
+    /// Whether the server reads the provider account an offer names, asked
+    /// of the device the offer is sent from before anything of it is sent.
+    async fn reads_contribution_account(&self, pin: &DeviceIdentity) -> Result<bool, NativeError> {
+        let reply = self
+            .owner
+            .0
+            .host
+            .console
+            .owner_api_pinned(pin, OwnerOperation::Management(ServerOperation::discovery()))
+            .await
+            .map_err(|error| failure(error.status, &error.code))?;
+        let discovery: Discovery = serde_json::from_value(reply.value)
+            .map_err(|_| failure(502, "management_discovery_invalid"))?;
+        if discovery.capabilities.len() > 64
+            || discovery.capabilities.iter().any(|c| c.len() > 128)
+        {
+            return Err(failure(502, "management_discovery_invalid"));
+        }
+        Ok(discovery.capabilities.iter().any(|c| c == CONTRIBUTION_ACCOUNT))
     }
     /// Isolated tests replace only the external provider observation. Canonical
     /// storage, native authority, HTTP and original command journals stay real.

@@ -162,23 +162,26 @@ async fn maybe_renew(
     }
     Ok(())
 }
-/// Renews the lease before the start of a turn when its renewal is due, or
-/// falls due within the start's asks (`io::start_renewal_moment`): none is
-/// made while the start is asked, and its asks stop at that renewal
-/// (`StartLease::between_renewals`).
-async fn renew_before_start(
-    io: &Io,
-    r: &OwnerResourceRegistry,
-    sink: &Arc<SharedProcessSink>,
-    control: &SharedTextActivityControl,
-    a: &mut Activity,
-) -> Result<(), NativeError> {
-    if Instant::now() >= io::start_renewal_moment(a.renew_at, a.until) {
-        renew(io, r, sink, control, a).await.inspect_err(|error| {
-            tracing::warn!(code = %error.code, "Shared activity renewal before a turn's start failed");
-        })?;
+/// This driver's lease, as the steps before the start of a turn renew it and
+/// take its proof (`before_start::begin_start`).
+struct LeaseForStart<'a> {
+    io: &'a Io,
+    r: &'a OwnerResourceRegistry,
+    sink: &'a Arc<SharedProcessSink>,
+    control: &'a SharedTextActivityControl,
+    a: &'a mut Activity,
+}
+impl super::before_start::BeforeStart for LeaseForStart<'_> {
+    type Proof = (Bound, VerifiedSharedActivity);
+    fn times(&self) -> (Instant, Instant) {
+        (self.a.until, self.a.renew_at)
     }
-    Ok(())
+    async fn renew(&mut self) -> Result<(), NativeError> {
+        renew(self.io, self.r, self.sink, self.control, self.a).await
+    }
+    async fn proof(&self) -> Result<Self::Proof, NativeError> {
+        proof(self.io, self.r, self.sink, &*self.a).await
+    }
 }
 // Matrix recovery and provider thread setup can outlive the first 30-second
 // lease. Keep the SAME future and process alive; refresh the proof only after
@@ -659,19 +662,26 @@ async fn work_loop(
     let mut run_controls = Some(super::run_controls::Controls::new(&work, &call_id, &message_root, a.held.clone())?);
     // A renewal that falls due within the start's asks is made before the
     // proof the start is begun under.
-    guarded(cancel, a.until, || {
-        renew_before_start(io, r, sink, control, a)
-    })
-    .await
-    .inspect_err(|error| io::ended_before_its_turn("renew", error))?;
-    let (b, p) = guarded(cancel, a.until, || proof(io, r, sink, a))
-        .await
-        .inspect_err(|error| io::ended_before_its_turn("begin", error))?;
-    let attempt = r
-        .begin_shared_input_start(p, work.clone(), call.call_id, input.clone())
-        .await
-        .map_err(store)
-        .inspect_err(|error| io::ended_before_its_turn("begin", error))?;
+    let begun = (work.clone(), call.call_id, input.clone());
+    let (b, attempt) = super::before_start::begin_start(
+        cancel,
+        &mut LeaseForStart {
+            io,
+            r,
+            sink,
+            control,
+            a: &mut *a,
+        },
+        move |(b, p)| async move {
+            let (work, call_id, input) = begun;
+            let attempt = r
+                .begin_shared_input_start(p, work, call_id, input)
+                .await
+                .map_err(store)?;
+            Ok::<_, NativeError>((b, attempt))
+        },
+    )
+    .await?;
     // Each ask of the start takes its own proof of the lease. The lease is
     // renewed only between steps, so the start is not asked again past the
     // latest moment of its renewal (`StartLease::between_renewals`).

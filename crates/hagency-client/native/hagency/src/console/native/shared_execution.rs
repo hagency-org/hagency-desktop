@@ -16,6 +16,7 @@ mod demands;
 mod io;
 mod project_folder;
 mod guarded;
+mod before_start;
 mod stop_capture;
 mod run_controls;
 mod cooperative;

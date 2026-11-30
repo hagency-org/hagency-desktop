@@ -244,6 +244,8 @@ A.error_text = fn(code){
     if code == "management_revision_conflict" || code == "management_revision_changed" || code == "revision_conflict" { return A.t("This record changed. Refresh and review its latest state before trying again.", "此记录已变化，请刷新后再试。") }
     if code == "management_action_closed" { return A.t("This request has already been completed or expired. Refresh to view its latest result.", "此请求已处理或已过期，请刷新查看最新结果。") }
     if code == "contribution_already_exists" { return A.t("This resource already has a connection. Open Connections to review it.", "此资源已有关联，请打开连接列表查看。") }
+    if code == "pool_needs_computer" { return A.t("Resource pools run on a computer. Create, connect and publish pools in Hagency on your computer.", "资源池在电脑上运行。请在电脑上的 Hagency 里新建、连接和发布资源池。") }
+    if code == "contribution_account_on_another_device" { return A.t("Your pools of this provider account are offered from another computer. A pool is bound to one computer and your account: close its connection on that computer first, then connect here.", "这个模型服务账号的资源池已经在另一台电脑上提供。资源池绑定一台电脑和你的账号：请先在那台电脑上关闭它的连接，再在这里连接。") }
     if code == "invalid_management_user" { return A.t("Sign in with the resource owner account on this server.", "请使用此服务器上的资源所有者账号登录。") }
     if code == "resource_owner_is_coordinator" {return A.t("The resource owner automatically coordinates its capacity. Refresh this resource and submit again.", "资源所有者自动协调其容量。请刷新资源后重新提交。")}
     if code == "invalid_resource_offer" { return A.t("Check the resource name before submitting again.", "请检查资源名称后重新提交。") }
@@ -6815,17 +6817,19 @@ A.dev_account=fn(){
     let parts=H.session.account.split(":")
     return parts[0]
 }
+// A pool is offered from one computer: the server refuses a pool of the
+// same provider account from another of the owner's computers.
+A.pool_binding_text=fn(){return A.t("A pool is bound to this computer and your account. A pool of the same provider account can’t also be offered from another computer: to move, close its connection here first.","资源池绑定这台电脑和你的账号。同一个模型服务账号的资源池不能再在其他电脑上提供：要换电脑，请先在这里关闭它的连接。")}
 A.dev_move_new=fn(){return [
     {title:A.t("Install Hagency and sign in","安装 Hagency 并登录") text:A.t("Use the same account: ","用同一个账号：")+A.dev_account() go:""},
     {title:A.t("Set up the new computer","设置新电脑") text:A.t("On the new computer, the first time Hagency opens, follow This Computer › Getting Started there.","在新电脑上第一次打开 Hagency 时，按那台电脑的「这台电脑 › 上手步骤」完成设置。") go:""},
     {title:A.t("Connect your coding tool","接入编码工具") text:A.t("On the new computer, connect your Codex account on Coding Tools.","在新电脑的「编码工具」里接入 Codex 账号。") go:""},
-    {title:A.t("Create pools and connect them","新建资源池并连接服务器") text:A.t("On the new computer, tap ⊕ New Pool on Resource Pools, connect to a server and wait for approval.","在新电脑的「资源池」里点「⊕ 新建」，连接服务器，等服务器管理员批准。") go:""},
+    {title:A.t("Create pools and connect them","新建资源池并连接服务器") text:A.t("Once the pools on this computer are closed, tap ⊕ New Pool on Resource Pools on the new computer, connect to a server and wait for approval.","这台电脑上的资源池关闭后，在新电脑的「资源池」里点「⊕ 新建」，连接服务器，等服务器管理员批准。") go:""},
     {title:A.t("Publish this month’s capacity","发布本月额度") text:A.t("Then Agents can request the new computer’s pools.","发布后，Agent 就能申请新电脑上的资源池。") go:""}
 ]}
 A.dev_move_old=fn(){return [
-    {title:A.t("Keep it on and online for now","先保持开机联网") text:A.t("Agents’ tasks run here. Until the new pools are published, these pools keep working.","Agent 的任务在这里运行。新电脑的资源池发布前，这里的资源池照常工作。") go:""},
-    {title:A.t("Don’t publish next month here","下个月不在这里发布") text:A.t("Each month’s capacity ends with the month. Without a new publication, these pools give Agents nothing new.","每个月的额度到月底结束。不再发布，这里的资源池就不会再给 Agent 新额度。") go:""},
-    {title:A.t("To stop now, close the connection","想马上停用，就关闭连接") text:A.t("Open the pool below, then close its connection on Server & Publishing.","打开下面的资源池，在「服务器与发布」里关闭连接。") go:""}
+    {title:A.t("Close the pools here first","先在这里关闭资源池") text:A.t("A pool is bound to one computer and your account. Open each pool below and close its connection on Server & Publishing. Until then, the new computer can’t connect a pool of the same provider account.","资源池绑定一台电脑和你的账号。打开下面每个资源池，在「服务器与发布」里关闭连接。关闭之前，新电脑不能连接同一个模型服务账号的资源池。") go:""},
+    {title:A.t("Agents request the new pools","Agent 改向新资源池申请") text:A.t("Closing a pool ends what it gave Agents. Once the new computer’s pools are published, Agents request them.","资源池关闭后，它给 Agent 的额度随之结束。新电脑的资源池发布后，Agent 再向它们申请。") go:""}
 ]}
 A.dev_tasks_title=fn(ready,loading,partial){
     let runs=A.dev_restart_count()
@@ -10441,6 +10445,7 @@ A.render_page = fn(){
             let ready=A.pool_create_ready()
             let quota=A.pool_create_quota()
             mod.widgets.HagencyListNote{padding:Inset{left:2 right:7 top:0 bottom:4} text:A.t("A pool shares one coding tool and model with Agents, up to a monthly maximum.","资源池把一个编码工具和模型分享给 Agent，每月不超过你设定的上限。")}
+            mod.widgets.HagencyListNote{padding:Inset{left:2 right:7 top:0 bottom:4} text:A.pool_binding_text()}
             if H.notice!="" && !H.busy {View{width:Fill height:Fit padding:Inset{bottom:4} mod.widgets.HagencyStatus{draw_bg.color:mod.widgets.RINX_WARNING_BG
                 mod.widgets.HagencyCopy{text:A.notice_text() draw_text.color:mod.widgets.RINX_WARNING_FG}
             }}}
@@ -11502,6 +11507,7 @@ A.render_page = fn(){
             mod.widgets.HagencySection{
                 mod.widgets.HagencySectionTitle{text:A.t("What happens next","下一步")}
                 mod.widgets.HagencyCopy{text:if sourceRequired{A.t("Create a separate resource pool using this account's existing login. The original pool and its published grants stay unchanged.","复用此账号的登录，创建独立资源池。原有资源池及其已发布授权保持不变。")}else{A.t("Hagency verifies this account and model, then saves an unpublished resource. You can review it before requesting a connection to this Matrix server.","Hagency 将验证此账号与模型，并保存未发布的资源。你可以先检查资源，再申请连接到此 Matrix 服务器。")}}
+                mod.widgets.HagencyHint{text:A.pool_binding_text()}
                 enrollment_review := mod.widgets.RinxKeyPrimaryButton{enabled:!H.busy && H.command==nil && (!sourceRequired || source!=nil) text:A.t("Review in Hagency","在 Hagency 中确认") icon_walk:Walk{width:16 height:16} draw_icon.svg:mod.rinx_icons.resources on_click: || A.enroll_account()}
             }
         }}
@@ -14444,7 +14450,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                 mod.widgets.HagencyAvatarSmall{draw_bg.color:mod.widgets.RINX_INFO_BG mod.widgets.HagencyAvatarSmallGlyph{draw_icon.svg:mod.rinx_icons.info draw_icon.color:mod.widgets.RINX_INFO_FG}}
                 View{width:Fill height:Fit flow:Down spacing:4
                     mod.widgets.HagencyWrapTitle{draw_text +: {text_style:theme.font_bold{font_size:mod.widgets.RINX_BODY_SIZE}} text:A.t("A pool stays with the computer that publishes it","资源池跟着发布它的电脑")}
-                    pool_device_move_rule := mod.widgets.HagencyWrapSubtitle{text:A.t("This version can’t move a pool to another computer. Your pools stay as they are, and approved Agents keep working until the month ends. To switch computers, create new pools on the new one.","此版本还不能把资源池搬到另一台电脑。已有资源池保持不变，已批准的 Agent 可以用到月底。要换电脑，就在新电脑上新建资源池。")}
+                    pool_device_move_rule := mod.widgets.HagencyWrapSubtitle{text:A.t("A pool can’t move to another computer: it is bound to this computer and your account. To switch computers, close the pools here first, then create new pools on the new one.","资源池不能搬到另一台电脑：它绑定这台电脑和你的账号。要换电脑，先在这里关闭资源池，再到新电脑上新建。")}
                 }
             }}
             mod.widgets.HagencyListLabel{text:A.t("ON THE NEW COMPUTER","在新电脑上")}
@@ -16694,6 +16700,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                     resource_name := mod.widgets.HagencyInput{width:Fill text:H.wizard.label empty_text:A.t("For example: Research","例如：Research") on_change: |text| A.fields_changed("label", text)}
                 }}
                 mod.widgets.HagencyListNote{text:A.t("People who can request see this name and your account.","能申请的人会看到这个名称和你的账号。")}
+                mod.widgets.HagencyListNote{text:A.pool_binding_text()}
                 mod.widgets.HagencyListLabel{text:A.t("WHO APPROVES","谁来批准")}
                 mod.widgets.HagencyList{mod.widgets.HagencySwitchRow{
                     mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_INFO_BG mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.person draw_icon.color:mod.widgets.RINX_INFO_FG}}

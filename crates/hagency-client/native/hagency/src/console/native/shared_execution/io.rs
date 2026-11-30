@@ -568,7 +568,7 @@ impl Io {
         S: Fn(P) -> SF,
         SF: std::future::Future<Output = Result<T, NativeError>>,
     {
-        ask_again(|error: &NativeError| self.transient(error), |_: &P| None, until, first, next, step).await
+        ask_again(|error: &NativeError| self.transient(error), |_: &P| None, || false, until, first, next, step).await
     }
     /// `asked_again` for a driver that renews the lease beside these
     /// exchanges: the Claude and Octos drivers poll, bind, acknowledge and
@@ -585,15 +585,23 @@ impl Io {
     /// the exchange, so the exchange counts as not asked. After the gap it
     /// is asked again under a fresh proof, if that proof carries a later
     /// epoch than the one `epoch` reads from the proof it was refused
-    /// under. When the epoch has not moved, an owner's stop or the sweep of
-    /// ended leases refused it, and the refusal is handed on. The server
-    /// answers these exchanges again with what it answered the first time,
-    /// so asking one again is safe.
+    /// under. While a renewal of this process has no answer yet
+    /// (`renewing`, `claude_run::authority::Live::renewing`), the server may
+    /// have applied it before this host holds the epoch it moved to, so the
+    /// fresh proof waits for that answer, at most until the lease the
+    /// exchange was asked under ends (`ask_again`). When the epoch has not
+    /// moved, and no renewal of this process was left without its answer,
+    /// an owner's stop or the sweep of ended leases refused it, and the
+    /// refusal is handed on. It is handed on too when that lease ends before
+    /// the renewal's answer comes, as the lease's end would end the run. The
+    /// server answers these exchanges again with what it answered the first
+    /// time, so asking one again is safe.
     pub(super) async fn asked_again_renewed<P, T, N, NF, S, SF>(
         &self,
         until: Instant,
         first: P,
         epoch: impl Fn(&P) -> u64,
+        renewing: impl Fn() -> bool,
         next: N,
         step: S,
     ) -> Result<T, NativeError>
@@ -606,6 +614,7 @@ impl Io {
         ask_again(
             |error: &NativeError| self.transient(error),
             |held: &P| (!self.revoked()).then(|| epoch(held)),
+            renewing,
             until,
             first,
             next,
@@ -901,9 +910,19 @@ pub(super) const EPOCH_REPLACED: &str = "shared_activity_expired_or_changed";
 /// it was made under and the fresh proof taken after the gap carries a
 /// later one: this process's own renewal moved it. Any other result is
 /// handed on as it is.
+///
+/// `renewing` says whether a renewal of this process has been made ready
+/// and its answer is not taken yet. The server may have applied it, and
+/// moved the epoch, while its answer is lost or held toward its timeout;
+/// this host holds the later epoch only once it takes that answer. So the
+/// fresh proof is taken once that renewal is answered, looked for a gap at
+/// a time, or once no more gap fits before `until`. Taken after one gap
+/// only, it still carried the epoch the refusal replaced, and the refusal
+/// was handed on as the server's word.
 pub(super) async fn ask_again<P, T, N, NF, S, SF>(
     transient: impl Fn(&NativeError) -> bool,
     epoch: impl Fn(&P) -> Option<u64>,
+    renewing: impl Fn() -> bool,
     until: Instant,
     first: P,
     next: N,
@@ -933,6 +952,16 @@ where
             return Err(error);
         };
         tokio::time::sleep(RETRY_GAP).await;
+        if renewing() {
+            tracing::info!(
+                code = %error.code,
+                refused_under = under,
+                "Pooled work step before its turn was refused while a renewal of this process had no answer yet; waiting for that answer"
+            );
+            while renewing() && Instant::now() + RETRY_GAP < until {
+                tokio::time::sleep(RETRY_GAP).await;
+            }
+        }
         let fresh = next().await?;
         match epoch(&fresh) {
             Some(renewed) if renewed > under => {
@@ -1619,6 +1648,7 @@ mod settle_tests {
         let answered = ask_again(
             transient_boundary,
             |epoch: &u64| Some(*epoch),
+            || false,
             until,
             1_u64,
             || async { Ok::<_, NativeError>(2_u64) },
@@ -1636,6 +1666,7 @@ mod settle_tests {
         let error = ask_again(
             transient_boundary,
             |_: &u64| None,
+            || false,
             until,
             1_u64,
             || async { Ok::<_, NativeError>(2_u64) },
@@ -1664,6 +1695,7 @@ mod settle_tests {
             let error = ask_again(
                 transient_boundary,
                 |epoch: &u64| Some(*epoch),
+                || false,
                 until,
                 1_u64,
                 || async {
@@ -1682,6 +1714,7 @@ mod settle_tests {
         let error = ask_again(
             transient_boundary,
             |epoch: &u64| Some(*epoch),
+            || false,
             Instant::now() + Duration::from_secs(1),
             1_u64,
             || async { Ok::<_, NativeError>(2_u64) },
@@ -1690,6 +1723,70 @@ mod settle_tests {
         .await
         .unwrap_err();
         assert_eq!(error.code, "shared_activity_expired_or_changed");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The same refusal while a renewal of this process has no answer yet
+    /// (`renewing`): the server may have applied it, and moved the epoch,
+    /// before this host holds the later one. Here that answer comes three
+    /// gaps after the refusal. The fresh proof is taken once it is in, and
+    /// the exchange is asked again under the epoch it moved to. Looked at
+    /// once, after one gap, the proof still carried the epoch the exchange
+    /// was refused under, and the refusal was handed on as the server's.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_while_a_renewal_has_no_answer_waits_for_that_answer() {
+        let until = Instant::now() + Duration::from_secs(20);
+        for (read, asked_under) in [(true, vec![1, 2]), (false, vec![1])] {
+            let calls = AtomicU32::new(0);
+            let under = std::sync::Mutex::new(Vec::new());
+            let answered_at = tokio::time::Instant::now() + 3 * RETRY_GAP;
+            let renewing = || tokio::time::Instant::now() < answered_at;
+            let held = || if renewing() { 1_u64 } else { 2_u64 };
+            let result = ask_again(
+                transient_boundary,
+                |epoch: &u64| Some(*epoch),
+                || read && renewing(),
+                until,
+                1_u64,
+                || async { Ok::<_, NativeError>(held()) },
+                |epoch| {
+                    under.lock().unwrap().push(epoch);
+                    async { flaky(&calls, 1, EPOCH_REPLACED) }
+                },
+            )
+            .await;
+            assert_eq!(*under.lock().unwrap(), asked_under, "renewing read: {read}");
+            if read {
+                assert_eq!(result.unwrap(), 2, "answered under the epoch the renewal moved to");
+            } else {
+                assert_eq!(result.unwrap_err().code, EPOCH_REPLACED);
+            }
+        }
+    }
+
+    /// A renewal that still has no answer when the lease ends holds the
+    /// refusal no longer: once no more gap fits before that end, the fresh
+    /// proof is taken, and the refusal is handed on.
+    #[tokio::test]
+    async fn a_renewal_without_an_answer_holds_no_refusal_past_the_lease() {
+        let calls = AtomicU32::new(0);
+        let until = Instant::now() + RETRY_GAP + Duration::from_millis(500);
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            ask_again(
+                transient_boundary,
+                |epoch: &u64| Some(*epoch),
+                || true,
+                until,
+                1_u64,
+                || async { Ok::<_, NativeError>(1_u64) },
+                |_| async { flaky(&calls, 1, EPOCH_REPLACED) },
+            ),
+        )
+        .await
+        .expect("handed on by the end of the lease")
+        .unwrap_err();
+        assert_eq!(error.code, EPOCH_REPLACED);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 

@@ -71,3 +71,24 @@ mod retirement_tests;
 mod resource_publication_tests;
 #[path="web_connection_tests.rs"]
 mod web_connection_tests;
+
+/// The key an offer names for its provider account is the same on two
+/// computers of one owner with the same Claude or Codex account. An account
+/// the owner mapped, as an Octos profile is, has none.
+#[tokio::test]
+async fn an_offer_s_account_reads_the_same_on_another_computer() {
+    let first=fixture().await;
+    let second=fixture().await;
+    let key=current_backing(&first).await.contribution_account(&first.profile,first.resource.id()).await.unwrap();
+    let elsewhere=current_backing(&second).await.contribution_account(&second.profile,second.resource.id()).await.unwrap();
+    let key=key.expect("a verified provider account has a key");
+    assert_eq!(key.len(),64);
+    assert_eq!(Some(key.clone()),elsewhere);
+    // The key is no local identifier of the account.
+    assert_ne!(key,provider().digest);
+    first.registry.0.store.call(4096,|db|{
+        db.db.execute("UPDATE owner_resource_accounts SET identity_kind='explicit_owner_mapping'",[])?;
+        Ok(())
+    }).await.unwrap();
+    assert_eq!(current_backing(&first).await.contribution_account(&first.profile,first.resource.id()).await.unwrap(),None);
+}
