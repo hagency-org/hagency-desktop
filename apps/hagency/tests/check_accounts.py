@@ -9,12 +9,14 @@ def main():
     source=(APP/'bundle/main.splash').read_text()
     recovery=source[source.index('A.recover_native = fn('):source.index('A.saved_label = fn(')]
     helpers=source[source.index('A.begin_setup = fn('):source.index('A.fields_changed = fn(')]
+    # The pool glossary on the New Pool sheet reads the device's zone through this.
+    optional=source[source.index('A.recipient_optional=fn('):source.index('A.recipient_option_detail=fn(')]
     start=source.index('        if H.page == "provider_accounts" {View{')
     pages=source[start:source.index('        if A.sub_page() &&',start)]
     pool_start=source.index('        if H.page == "pool_create" && H.pool_create!=nil')
     pool_page=source[pool_start:source.index('        if H.page=="web_connections"',pool_start)]
     fixture='''
-let Down=3
+let Down=3 let Right=2
 mod.widgets.RINX_FIELD=1
 mod.widgets.RINX_INFO_BG=1 mod.widgets.RINX_INFO_FG=1
 mod.widgets.HagencyList=base mod.widgets.HagencyFitRow=base mod.widgets.HagencyRowBody=base mod.widgets.HagencyRowIcon=base
@@ -25,11 +27,11 @@ mod.widgets.HagencyColumn=base mod.widgets.HagencyLargeTitle=base mod.widgets.Ha
 mod.widgets.HagencyListRow=base mod.widgets.HagencyListBody=base mod.widgets.HagencyListValue=base mod.widgets.HagencyListDivider=base
 mod.widgets.HagencyListTap=base mod.widgets.HagencyListTitle=base mod.widgets.HagencyAccentText=base mod.widgets.RINX_MUTED=1
 mod.widgets.HagencyListTall=base mod.widgets.HagencyListSubtitle=base mod.widgets.HagencyCheck=base
-mod.widgets.HagencyPreset=base mod.widgets.HagencyPresetOn=base
+mod.widgets.HagencyPreset=base mod.widgets.HagencyPresetOn=base mod.widgets.HagencyInputWaiting=base mod.widgets.HagencyNumberInputWaiting=base mod.widgets.HagencyPresetWaiting=base mod.widgets.HagencyTermTitle=base
 mod.widgets.HagencyPullValue=base mod.widgets.HagencyPullText=base mod.widgets.HagencyPullHint=base mod.widgets.HagencyPullArrow=base
 mod.widgets.HagencyMark=base mod.widgets.HagencyMarkText=base mod.widgets.HagencyMarkTile=base mod.widgets.HagencyMarkGlyph=base
 mod.widgets.HagencyMenu=base mod.widgets.HagencyMenuBody=base mod.widgets.HagencyMenuDivider=base mod.widgets.HagencySpinner=base
-mod.widgets.RINX_SPACING=1 mod.rinx_icons.connection=1 mod.rinx_icons.close=1 mod.rinx_icons.cpu=1 mod.rinx_icons.chevron_back=1
+mod.widgets.RINX_SPACING=1 mod.widgets.RINX_TEXT_SCALE=1 mod.rinx_icons.connection=1 mod.rinx_icons.close=1 mod.rinx_icons.cpu=1 mod.rinx_icons.chevron_back=1
 H.ux.accountId="" H.ux.resourceJourney=false
 H.owner={accountId:"" accountLabel:"" accountTab:"login" creatingPool:false setupOpen:false}
 A.resource_title=fn(r){return r.model}
@@ -44,6 +46,7 @@ H.wizard={step:0 resource:nil admission:nil}
 H.entry_role=""
 A.navigate=fn(page){H.page=page}
 A.reasoning_label=fn(effort){return effort}
+A.reasoning_note=fn(effort){return ""}
 A.refresh=fn(){if H.page=="provider_accounts"{A.open_accounts(H.account_after)}else{A.open_account(H.account_id,H.account_resource_after)}}
 A.open_resource=fn(id){H.page="resource_detail" H.resource_id=id}
 let row={id:"account_original" identityKey:"identity_one" kind:"managed_namespace" runtime:"codex" state:"active" ordinal:1 revision:"revision" profile:"codex-default-namespace-v1" readiness:"unknown" resourceCount:1}
@@ -53,7 +56,7 @@ let second={id:"account_second" identityKey:"identity_one" kind:"managed_namespa
 let claude={id:"account_claude_code" kind:"local_configuration" runtime:"claude" state:"active" revision:"revision_claude" readiness:"subscription" resourceCount:1}
 let octos={id:"account_octos_coding" kind:"local_configuration" runtime:"octos" state:"active" revision:"revision_octos" profile:"coding" readiness:"unknown" resourceCount:0}
 A.open_personal_agents=fn(after,page){H.page="personal_agents"}
-H.pool_create=nil H.pool_create_seq=0
+H.pool_create=nil H.pool_create_seq=0 H.glossary_open=""
 '''
     cases={
       'fresh_setup_entry':('', 'A.begin_setup()\nassert(H.page=="provider_accounts" && H.calls.len()==1 && H.calls[0].service=="hagency.accounts.list")'),
@@ -115,7 +118,7 @@ H.pool_create=nil H.pool_create_seq=0
     def run(name,code):
         path=a.output/(name+'.splash');path.write_text(code+'\ntrue\n');r=subprocess.run([str(a.vm.resolve()),'eval',str(path)],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT);(a.output/(name+'.log')).write_text(r.stdout);results.append({'case':name,'passed':r.returncode==0})
     for lang in ['en','zh']:
-        base=PREFIX+helpers+fixture+('A.t=fn(en,zh){return zh}\n' if lang=='zh' else '')
+        base=PREFIX+optional+helpers+fixture+('A.t=fn(en,zh){return zh}\n' if lang=='zh' else '')
         for name,(state,checks) in cases.items():
             tab='H.owner.accountTab="pools"\n' if name.startswith('models_') or name in {'detail','detail_pagination'} else ''
             run(name+'-'+lang,base+state+'\n'+tab+'let root=View{'+pages+'}\ncollect(root)\n'+checks)
@@ -242,6 +245,13 @@ let root=View{'''+pool_page+'''}
 collect(root)
 assert(has(A.t("Choose","请选择")) && has("Claude Code") && has("Octos · coding"))
 assert(!button("pool_menu_tool").enabled && button("pool_menu_model")==nil && button("pool_create_account")!=nil)
+// The rest of the sheet shows from the start and waits for a tool.
+assert(has(A.t("Choose a coding tool first","先选编码工具")) && has(A.t("NAME","名称")) && has(A.t("MONTHLY MAXIMUM","每月上限")))
+assert(button("pool_create_name")==nil && button("pool_create_tokens")==nil && !button("pool_create_preset").enabled)
+assert(has(A.t("WHAT THESE WORDS MEAN","这些词是什么意思")) && has(A.t("Monthly maximum","每月上限")) && has("1 M") && has(A.t("Publish","发布")))
+// button() finds the last word's row: Publish.
+button("pool_create_glossary_row").on_click()
+assert(H.glossary_open=="publish")
 button("pool_create_account").on_click()
 assert(H.pool_create.account.id==octos.id && A.pool_menu_is("") && H.calls.len()==1 && H.calls[0].service=="hagency.accounts.get")
 ''')
@@ -268,7 +278,7 @@ assert(H.pool_saved.rid=="resource_r" && H.pool_saved.at=="top" && H.pool_saved.
 A.pool_containers_recovered({resourceId:"resource_r" containers:"preparing"})
 assert(H.pool_saved.tone=="running")
 ''')
-        switch_base=PREFIX+'H.rendered_name=""\nlet ui={pool_create_name:{set_text:fn(value){H.rendered_name=value}}}\n'+helpers+fixture+('A.t=fn(en,zh){return zh}\n' if lang=='zh' else '')
+        switch_base=PREFIX+'H.rendered_name=""\nlet ui={pool_create_name:{set_text:fn(value){H.rendered_name=value}}}\n'+optional+helpers+fixture+('A.t=fn(en,zh){return zh}\n' if lang=='zh' else '')
         run('octos_model_switch_updates_visible_default_name-'+lang,switch_base+'''
 let one={model:"deepseek" label:"local · deepseek" enrolled:false sharedReasoning:[nil] sharedDefaultReasoning:nil}
 let two={model:"llama" label:"local · llama" enrolled:false sharedReasoning:[nil] sharedDefaultReasoning:nil}
