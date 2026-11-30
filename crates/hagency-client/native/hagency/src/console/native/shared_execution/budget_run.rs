@@ -81,7 +81,7 @@ pub(super) async fn upload_end(
 }
 fn activity(
     sink: &SharedBudgetAttemptProcessSink,
-    lease: SharedActivityLease,
+    mut lease: SharedActivityLease,
     observed: u64,
     started: Instant,
     b: &Bound,
@@ -93,13 +93,9 @@ fn activity(
     {
         return Err(invalid());
     }
-    let until = io::lease_end(
-        &lease.authority.token,
-        lease.expires_at_ms,
-        observed,
-        started,
-        b.scope.authority_end,
-    )?;
+    // From here on the lease's `expires_at_ms` is its end in this computer's
+    // terms (`io::lease_end`).
+    let until = io::lease_end(&mut lease, observed, started, b.scope.authority_end)?;
     if Instant::now() >= until {
         return Err(failure(409, "shared_execution_expired"));
     }
