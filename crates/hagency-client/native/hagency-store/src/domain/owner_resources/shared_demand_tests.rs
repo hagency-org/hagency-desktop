@@ -1376,23 +1376,18 @@ async fn shared_demand_v2_a_refused_start_gives_its_place_back_when_its_event_en
         // The server refused that start (a 409 such as
         // `shared_demand_not_current`) and saved nothing for it. Until the
         // event ends it may still be sent again, so it keeps its place. The
-        // next message names the same predecessor; a cancelled event's comes
-        // in the next Run.
+        // next message names the same predecessor, in the same Run: a
+        // cancelled event's room may only have lost the Agent, which leaves
+        // the Run as it was.
         assert!(manual_start(&f, &c).await.is_err(), "{state}");
-        let run = if state == "cancelled" { 2 } else { 1 };
-        let mut next = offer(&c, "next_message", run);
+        let mut next = offer(&c, "next_message", 1);
         next.received_at_ms = refused.received_at_ms + 1;
-        if run == 1 {
-            let saved = f.registry.prepare_shared_demand(verified(&f, next.clone()), c.clone(), None).await.unwrap();
-            assert_eq!(*saved.disposition(), SharedDemandDisposition::Pending, "{state}: the earlier event still holds the queue");
-        }
+        let saved = f.registry.prepare_shared_demand(verified(&f, next.clone()), c.clone(), None).await.unwrap();
+        assert_eq!(*saved.disposition(), SharedDemandDisposition::Pending, "{state}: the earlier event still holds the queue");
         // The next read of the event shows it ended, with no start of it;
         // that read may come twice.
         for _ in 0..2 {
             f.registry.retain_shared_demand_terminal(cleanup(&f, &c, 1).await, refused.clone(), state.into(), None).await.unwrap();
-        }
-        if state == "cancelled" {
-            f.registry.stop_shared_demand_revision(cleanup(&f, &c, 1).await, 1).await.unwrap();
         }
         let saved = f.registry.prepare_shared_demand(verified(&f, next.clone()), c.clone(), None).await.unwrap();
         if *saved.disposition() != SharedDemandDisposition::StartPrepared {
@@ -1442,11 +1437,9 @@ async fn shared_demand_v2_a_refused_retry_gives_its_place_back_when_its_event_en
             .retain_shared_demand_terminal(cleanup(&f, &c, 1).await, lost.clone(), state.into(), Some(failed.command_id.clone()))
             .await
             .unwrap();
-        let run = if state == "cancelled" { 2 } else { 1 };
-        if state == "cancelled" {
-            f.registry.stop_shared_demand_revision(cleanup(&f, &c, 1).await, 1).await.unwrap();
-        }
-        let mut next = offer(&c, "next_message", run);
+        // The next message comes in the same Run, also after a cancelled
+        // event, whose room may only have lost the Agent.
+        let mut next = offer(&c, "next_message", 1);
         next.received_at_ms = lost.received_at_ms + 1;
         next.predecessor_command_id = failed.command_id.clone();
         next.predecessor_command_digest = digest(&failed);
@@ -1464,6 +1457,61 @@ async fn shared_demand_v2_a_refused_retry_gives_its_place_back_when_its_event_en
         f.registry.shutdown().await.unwrap();
     }
     assert!(waiting.is_empty(), "the next message waits after: {waiting:?}");
+}
+
+/// A message that ends `cancelled` ends only itself. The server writes that
+/// end when the owner stops the Agent, and also when the message's room no
+/// longer holds the Agent, which leaves the Agent's Run as it was. Kept as
+/// the message's end, it leaves that Run open here: the Agent's message
+/// started before it still gets its process, and the Agent's next message
+/// in the same Run is taken. Only an owner's Stop closes the Run here
+/// (`stop_shared_demand_revision`, which nothing but the Stop's own steps
+/// call), and then neither goes on.
+#[tokio::test]
+async fn shared_demand_v2_a_cancelled_message_leaves_its_run_open() {
+    for owner_stopped in [false, true] {
+        let (f, c) = original(true).await;
+        call(&f, &c, "retained_unknown", "unknown", 40, 7, false, false).await;
+        // The Agent's first message was started; its process has not been
+        // claimed yet.
+        let first = offer(&c, "started_in_another_room", 1);
+        let input = f.registry.prepare_shared_demand(verified(&f, first.clone()), c.clone(), None).await.unwrap().input().unwrap().clone();
+        let mut started = attempt(&f, &c).await;
+        started.start_intent_id = input.start.start_intent_id.clone();
+        started.predecessor = input.start.predecessor.clone();
+        started.budget_observation = input.start.budget_observation.clone();
+        let now = graphs::now_ms().unwrap();
+        started.issued_at_ms = now;
+        started.expires_at_ms = now + 20_000;
+        // A later message of the same Run waits behind it.
+        let mut left = offer(&c, "room_left", 1);
+        left.received_at_ms = first.received_at_ms + 1;
+        let saved = f.registry.prepare_shared_demand(verified(&f, left.clone()), c.clone(), None).await.unwrap();
+        assert_eq!(*saved.disposition(), SharedDemandDisposition::Pending);
+        // Its room no longer holds the Agent, so it reads `cancelled`, and
+        // that end is kept here; the read may come twice.
+        for _ in 0..2 {
+            f.registry.retain_shared_demand_terminal(cleanup(&f, &c, 1).await, left.clone(), "cancelled".into(), None).await.unwrap();
+        }
+        if owner_stopped {
+            f.registry.stop_shared_demand_revision(cleanup(&f, &c, 1).await, 1).await.unwrap();
+        }
+        let claim = f.registry.claim_shared_successor(attempt_proof(&f, started.clone())).await;
+        let mut next = offer(&c, "next_in_the_run", 1);
+        next.received_at_ms = left.received_at_ms + 1;
+        next.predecessor_command_id = started.command_id.clone();
+        next.predecessor_command_digest = digest(&started);
+        let taken = f.registry.prepare_shared_demand(verified(&f, next.clone()), c.clone(), Some(started.clone())).await;
+        if owner_stopped {
+            assert!(!matches!(claim, Ok(SharedAttemptClaim::Issued(_))), "a Stop ends the Run's started message");
+            assert!(matches!(taken, Err(Error::LocalAuthority)), "a Stop refuses the Run's later messages");
+        } else {
+            assert!(matches!(claim.unwrap(), SharedAttemptClaim::Issued(_)), "the started message gets its process");
+            // Taken, and waiting for the process before it.
+            assert_eq!(*taken.unwrap().disposition(), SharedDemandDisposition::Pending);
+        }
+        f.registry.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
