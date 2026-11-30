@@ -96,6 +96,32 @@ mod sdk_resume_tests {
     }
 
     #[tokio::test]
+    async fn a_restore_on_a_clock_behind_the_servers_holds_its_proof_to_where_the_devices_count_ends() {
+        let mode = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let (origin, requests, task) = fixture_controlled("@owner:test", None, mode.clone()).await;
+        let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let state = root.path().join("state");
+        let owner = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", source()).await.unwrap();
+        owner.suspend().await.unwrap();
+        drop(owner);
+        // This computer's clock is now 32 s behind the server's, which dates
+        // its answers: the end the device's proof states reads 32 s late
+        // here. The restore's renewal is granted two minutes, so the restored
+        // proof ends with the device's. Held to its stated end, a proof that
+        // a sleep soon after the restore ran past would be kept up to 32 s
+        // past the server's end.
+        mode.store(SERVER_CLOCK_32_SECONDS_AHEAD_DEVICE_ENDS_FIRST, Ordering::Release);
+        let renewals = count(&requests, "/renew");
+        let owner = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", source()).await.unwrap();
+        // The end the restore gave, after its own renewal and no other.
+        assert_eq!(count(&requests, "/renew"), renewals + 1);
+        assert_eq!(count(&requests, "/devices/current"), 1);
+        held_to_its_count(held_end_ms(&owner).await, Duration::from_secs(30), "restore");
+        owner.shutdown().await;
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn sdk_successful_authorization_consumes_signin_before_later_remote_revocation() {
         for restore in [false, true] {
             let mode = Arc::new(std::sync::atomic::AtomicU16::new(0));

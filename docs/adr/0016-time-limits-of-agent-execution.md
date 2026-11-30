@@ -377,16 +377,22 @@ come to this:
    server checks succeeded in that time, but an owned Agent ran on while
    another device of the owner could take its lease over, and a reply could
    still be sent to the room. The second is not to be tightened or widened.
-   On a clock that is right the two ends lie up to a second apart: the
-   stated end is in whole milliseconds, while the count reads the server's
-   time to its second, as a `Date` gives it, and charges that second whole
-   (the time in the body is charged the same), so within a second the
-   readings agree and the server's own figure is kept. A clock behind by
-   less than that keeps an end at most a second late, the same second the
-   wall clock is read with everywhere here (`WALL_CLOCK_SLACK`,
-   `LEASE_COUNT_SLACK`); wider, it would keep an end later than that. The
-   activity lease of a pooled turn and the store's commit gate still read
-   the stated end (Known bounds).
+   On a clock that is right the end in this computer's terms lies a second
+   plus the request's transit before the stated one: the count runs from
+   the request's send, while the server read its clock when the request
+   reached it, and it charges a whole second for the server's time, which a
+   `Date` gives to its second. What the `Date` rounds away comes off that
+   second, so with a `Date` the server's own figure is kept when the
+   request took less than that, and the end in this computer's terms is
+   used otherwise. The time in the body is read to the millisecond and
+   charged the same second, so an answer timed in its body always gets the
+   end in this computer's terms: that is the end the monotonic count gives
+   the proof, and nothing ends sooner for it while the computer is awake. A
+   clock behind by less than the second keeps an end at most a second late,
+   the same second the wall clock is read with everywhere here
+   (`WALL_CLOCK_SLACK`, `LEASE_COUNT_SLACK`); wider, it would keep an end
+   later than that. The activity lease of a pooled turn and the store's
+   commit gate still read the stated end (Known bounds).
 
    An answer to a renewal of the session that comes without the date, behind
    a proxy that drops it, cannot show a window longer than the default one,

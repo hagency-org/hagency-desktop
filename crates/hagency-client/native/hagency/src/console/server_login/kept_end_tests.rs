@@ -6,17 +6,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A server that grants each renewal the window it asks for, up to two
-/// minutes, never moves a session's end back, and ends none past the owner's
-/// token, as the Hagency server does. Its clock is this computer's wall
-/// clock, `ahead_ms` ahead of it; the test moves time on by moving back
-/// every time that the server and the session keep (`pass`). Its answers
-/// carry its date when `dated`, and its time in their body when `timed`, to a
-/// renewal, and to an identity check as well when `timed_identity`. They say
-/// that they were not stored, but for an identity check's when
-/// `identity_stored`, as behind a proxy that drops `Cache-Control` there.
+/// minutes or the window it is configured for, `window_ms`, never moves a
+/// session's end back, and ends none past the owner's token, as the Hagency
+/// server does. Its clock is this computer's wall clock, `ahead_ms` ahead of
+/// it; the test moves time on by moving back every time that the server and
+/// the session keep (`pass`). Its answers carry its date when `dated`, and
+/// its time in their body when `timed`, to a renewal, and to an identity
+/// check as well when `timed_identity`. They say that they were not stored,
+/// but for an identity check's when `identity_stored`, as behind a proxy
+/// that drops `Cache-Control` there.
 struct Server {
     session_until: AtomicU64,
     token_until: AtomicU64,
+    window_ms: AtomicU64,
     ahead_ms: AtomicU64,
     dated: AtomicBool,
     timed: AtomicBool,
@@ -30,6 +32,7 @@ impl Server {
         Arc::new(Self {
             session_until: AtomicU64::new(0),
             token_until: AtomicU64::new(u64::MAX),
+            window_ms: AtomicU64::new(120_000),
             ahead_ms: AtomicU64::new(0),
             dated: AtomicBool::new(false),
             timed: AtomicBool::new(false),
@@ -95,7 +98,7 @@ async fn serve(server: Arc<Server>) -> String {
                 if token <= now {
                     (401, json!({"code":"authorization_expired"}), false)
                 } else {
-                    let end = (now + asked).min(token);
+                    let end = (now + asked.min(server.window_ms.load(Ordering::Acquire))).min(token);
                     let end = server.session_until.fetch_max(end, Ordering::AcqRel).max(end);
                     (200, json!({"validUntilMs": end}), server.timed.load(Ordering::Acquire))
                 }
@@ -262,6 +265,43 @@ async fn a_new_process_against_a_kept_longer_end_keeps_a_proof_for_minutes() {
     let origin = serve(server.clone()).await;
     let mut session = session(&origin);
     renewals_keep_a_proof(&mut session, &server, "after a restart").await;
+}
+
+#[tokio::test]
+async fn a_lowered_window_under_a_kept_longer_end_holds_undated_proofs_short_by_what_it_had_left() {
+    // A process before this one was granted two minutes 30 s ago, and the
+    // server's window has since been lowered to the default 30 s; its
+    // answers come without the date. The first proof has nothing before it
+    // to be read against, and is held to 30 s from its request while the
+    // server's session has 90 s left. The server grants each renewal after it
+    // 30 s, which keeps that end until its clock passes it, and every proof is
+    // held as far before the server's end as the first one was: the 60 s the
+    // session had left beyond 30 s. So from 30 s after the first renewal
+    // this host holds no proof (ADR 0016, Known bounds). This pins that gap:
+    // a change that widens it fails here, and one that closes it changes
+    // this test and that text together.
+    let server = Server::new();
+    server.window_ms.store(30_000, Ordering::Release);
+    server.session_until.store(wall_now_ms() + 90_000, Ordering::Release);
+    let origin = serve(server.clone()).await;
+    let mut session = session(&origin);
+    let mut without_proof = 0;
+    for renewal in 0..RENEWALS {
+        renew_now(&mut session)
+            .await
+            .unwrap_or_else(|error| panic!("renewal {renewal}: {error:?}"));
+        let short = server.session_end().saturating_duration_since(session.authorized_until);
+        assert!(
+            short >= Duration::from_secs(59) && short <= Duration::from_secs(61),
+            "renewal {renewal}: held {short:?} before the server's end"
+        );
+        if session.authorized_until < Instant::now() + Duration::from_secs(1) {
+            without_proof += 1;
+        }
+        pass(&mut session, &server, SPACING, false);
+    }
+    assert_eq!(without_proof, RENEWALS - 3);
+    assert!(server.asked.lock().unwrap().iter().all(|window| *window == 120_000));
 }
 
 #[tokio::test]
