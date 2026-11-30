@@ -178,6 +178,11 @@ const RETIRED_BY:&str="{agent} did not process this message and cannot take mess
 /// be counted (`endReason: usage_unrepresentable`), in the period a copy
 /// would run in too.
 const USAGE_ENDED:&str="This message ended without a turn: the Agent's earlier usage could not be counted, so a copy sent now would end the same way.";
+/// A run whose outcome is unknown (`unknown`): it may have acted or cost
+/// something, and has the review of its original task records.
+const OUTCOME_UNKNOWN:&str="Run outcome is unknown. External actions or charges may already exist. Review the original message and task records before starting a separate request.";
+/// A reply whose delivery is unknown (`reply_unknown`).
+const REPLY_UNKNOWN:&str="Answer delivery could not be confirmed.";
 /// The line that names its Agent in its sentence, for a text that does.
 fn named(text:&str)->Option<&'static str> {
     match text {
@@ -299,7 +304,7 @@ fn row_notice(row:&Value,stopped:&impl Fn(&str)->bool)->Option<&'static str> {
     match row["state"].as_str()? {
         "started"=>Some("Agent is working…"),
         "pending"|"queued"|"acknowledged"|"bound"=>Some("Message queued; waiting for Agent."),
-        "unknown"=>Some("Run outcome is unknown. External actions or charges may already exist. Review the original message and task records before starting a separate request."),
+        "unknown"=>Some(OUTCOME_UNKNOWN),
         // The Agent records a stopped run as failed; its run card tells them apart.
         "failed" if row["eventId"].as_str().is_some_and(stopped)=>Some("Run stopped."),
         "failed"=>Some("Agent run failed."),
@@ -308,23 +313,125 @@ fn row_notice(row:&Value,stopped:&impl Fn(&str)->bool)->Option<&'static str> {
         "paused"=>Some("Agent is paused."),
         "cancelled"|"expired"=>Some(UNPROCESSED),
         "reply_pending"=>Some("Answer generated; waiting for delivery."),
-        "reply_unknown"=>Some("Answer delivery could not be confirmed."),
+        "reply_unknown"=>Some(REPLY_UNKNOWN),
         _=>None,
     }
 }
+/// Opens the review of the original task records of the run of `row`, a row
+/// of a message of `room`, for the account signed in now.
+fn open_review(cx:&mut Cx,room:&str,row:&Value) {
+    if let Some(client)=crate::sliding_sync::get_client()
+        && let (Ok(room),Some(event),Some(agent),Some(session))=(room.parse(),row["eventId"].as_str().and_then(|e|e.parse().ok()),row["agentId"].as_str(),crate::matrix_context::SessionPin::capture(&client))
+        && session.is_current() {
+        cx.action(crate::hagency::work_review::WorkReviewAction::Open(crate::hagency::work_review::OriginalWork{session,room,event,agent:agent.into()}));
+    }
+}
 /// The line the notice has for `row`, a row of the reader's own message,
-/// when the message ended without a turn and is not offered for its Agent:
-/// why (`notOfferedBecause`), or that a copy sent now would end the same way
-/// (`endReason`). The card on the message shows it too, with no button, so
-/// an older message still says it once a newer one has the notice.
-pub(crate) fn not_offered(row:&Value)->Option<&'static str> {
-    row_notice(row,&|_:&str| false)
-        .filter(|text| matches!(*text,STOPPED|UNAVAILABLE|RETIRED|ALLOWANCE_SPENT|ALLOWANCE_SPENT_NO_PERIOD|USAGE_ENDED))
+/// that the card on the message shows too: the message ended without a turn
+/// and is not offered for its Agent, and why (`notOfferedBecause`), or a
+/// copy sent now would end the same way (`endReason`); or the outcome of its
+/// run, or of its reply's delivery, is unknown. So an older message still
+/// says it once a newer one has the notice.
+#[cfg(feature="agent_chat")]
+fn own_line(row:&Value)->Option<&'static str> {
+    row_notice(row,&|_:&str| false).filter(|text| matches!(*text,
+        STOPPED|UNAVAILABLE|RETIRED|ALLOWANCE_SPENT|ALLOWANCE_SPENT_NO_PERIOD|USAGE_ENDED|OUTCOME_UNKNOWN|REPLY_UNKNOWN))
 }
 /// `text`, a line of the notice, as the notice shows it for the Agent named
-/// `agent`: in the sentence that names it, or after its name.
-pub(crate) fn line_for(text:&'static str,agent:&str)->String {
-    ExecutionLine{agent:Some(agent.to_owned()),name:None,text}.shown()
+/// `agent`, in the sentence that names it or after its name; or, for an
+/// Agent the status does not name, as it is.
+#[cfg(feature="agent_chat")]
+fn line_for(text:&'static str,agent:Option<&str>)->String {
+    ExecutionLine{agent:agent.map(str::to_owned),name:None,text}.shown()
+}
+/// The action of the card's review button.
+#[cfg(feature="agent_chat")]
+pub(crate) const REVIEW_RECORDS:&str="review_records";
+/// What the card on a message says and offers, besides an approval request.
+#[cfg(feature="agent_chat")]
+#[derive(Clone,Debug,Default,PartialEq)]
+pub(crate) struct MessageCard {
+    /// A line for each Agent that has something to say: its Matrix ID, when
+    /// the status gives it, and the notice's text (`line_for`).
+    lines:Vec<(Option<String>,&'static str)>,
+    /// "Send again" is offered.
+    send_again:bool,
+    /// The row of the run whose outcome is unknown, when the reader may
+    /// review its original task records (`Review::Offered`).
+    review:Option<Value>,
+    /// Only others may review them: a line says who (`OWNER_REVIEWS`).
+    others_review:bool,
+}
+/// What the card on a message says and offers, from `rows`, its rows in the
+/// newest read of the status that lists it, for the Agents it is for
+/// (`resend_offers::shown_rows`); `offer`, what "Send again" offers for it
+/// here now (`resend_offers::for_event`); and `own`, whether the reader sent
+/// it. Every message says for which Agents it is offered, and was sent
+/// again. The reader's own message also has the notice's line for each
+/// Agent that it is not offered for, or whose outcome is unknown, with the
+/// review of the first such run or who can review it, as the notice has
+/// them for the newest message (`own_line`, `review_of`): only its sender is
+/// offered a message or told why not, and the review is the sender's to
+/// make. None: there is nothing to say.
+#[cfg(feature="agent_chat")]
+pub(crate) fn message_card(rows:&[Value],offer:Option<&Resend>,own:bool)->Option<MessageCard> {
+    let mut card=MessageCard{send_again:offer.is_some(),..MessageCard::default()};
+    card.lines.extend(offer.into_iter().flat_map(|offer|&offer.agents).map(|agent|(Some(agent.clone()),UNPROCESSED)));
+    card.lines.extend(rows.iter().filter(|row|row["sentAgain"]==true)
+        .filter_map(|row|Some((Some(row_agent(row)?.to_owned()),SENT_AGAIN))));
+    if own {
+        card.lines.extend(rows.iter().filter_map(|row|Some((row_agent(row).map(str::to_owned),own_line(row)?))));
+        let unknown=rows.iter().find(|row|matches!(row["state"].as_str(),Some("unknown"|"reply_unknown")));
+        match unknown.and_then(|row|Some((row,review_of(row)?))) {
+            Some((row,Review::Offered))=>card.review=Some(row.clone()),
+            Some((_,Review::ByOwner))=>card.others_review=true,
+            None=>{},
+        }
+    }
+    (!card.lines.is_empty()).then_some(card)
+}
+/// The card's state for `card`: its lines, with each Agent named by `name`;
+/// its title and badge; and its buttons, "Send again" and the review of
+/// original task records (`REVIEW_RECORDS`). The badge says what the reader
+/// can do: send it again, review what an unknown outcome may have done, or
+/// nothing now, as it was sent again or is not offered.
+#[cfg(feature="agent_chat")]
+pub(crate) fn card_state(card:&MessageCard,mut name:impl FnMut(&str)->String)->crate::agent_chat::approval_card::ApprovalCardState {
+    use crate::agent_chat::approval::{ActionStyle,ApprovalAction,ApprovalDecisionState};
+    use crate::i18n::tr;
+    let mut summary=Vec::new();
+    for (agent,text) in &card.lines {
+        let agent=agent.as_deref().map(&mut name);
+        summary.push(line_for(*text,agent.as_deref()));
+    }
+    if card.others_review {summary.push(tr(OWNER_REVIEWS).to_owned());}
+    let unknown=card.lines.iter().any(|(_,text)|matches!(*text,OUTCOME_UNKNOWN|REPLY_UNKNOWN));
+    let mut actions=Vec::new();
+    if card.send_again {
+        actions.push(ApprovalAction{id:"send_again".into(),label:"Send again".into(),style:ActionStyle::Primary});
+    }
+    if card.review.is_some() {
+        actions.push(ApprovalAction{id:REVIEW_RECORDS.into(),label:"Review original task records".into(),style:ActionStyle::Secondary});
+    }
+    let badge=if card.send_again {"Can be sent again"}
+        else if unknown {"Review needed"}
+        else if card.lines.iter().any(|(_,text)|*text==SENT_AGAIN) {"Sent again"}
+        else {"Cannot be sent again now"};
+    crate::agent_chat::approval_card::ApprovalCardState {
+        title:tr(if unknown {"Outcome unknown"} else {"Not processed"}).to_owned(),
+        summary:summary.join("\n"),
+        decision:if actions.is_empty() {ApprovalDecisionState::Confirmed(badge.into())} else {ApprovalDecisionState::Offered(badge.into())},
+        actions,
+    }
+}
+/// Opens the review that the card on `event` of `room` offers, for a
+/// message the reader sent (`message_card`).
+#[cfg(feature="agent_chat")]
+pub(crate) fn review_from_card(cx:&mut Cx,room:&str,event:&str,own:bool) {
+    let rows=resend_offers::shown_rows(room,event);
+    if let Some(row)=message_card(&rows,None,own).and_then(|card|card.review) {
+        open_review(cx,room,&row);
+    }
 }
 script_mod! {
     use mod.prelude.widgets.*
@@ -855,10 +962,8 @@ impl Widget for SharedPermissionNotice {
             if self.view.button(cx,ids!(refresh)).clicked(actions){self.poll(cx,true);}
             if self.view.button(cx,ids!(execution_review)).clicked(actions) && !self.loading
                 && self.review()==Some(Review::Offered)
-                && let (Some(row),Some(client))=(self.execution_source.as_ref(),crate::sliding_sync::get_client())
-                && let (Ok(room),Some(event),Some(agent),Some(session))=(self.room.parse(),row["eventId"].as_str().and_then(|e|e.parse().ok()),row["agentId"].as_str(),crate::matrix_context::SessionPin::capture(&client))
-                && session.is_current() {
-                cx.action(crate::hagency::work_review::WorkReviewAction::Open(crate::hagency::work_review::OriginalWork{session,room,event,agent:agent.into()}));
+                && let Some(row)=self.execution_source.as_ref() {
+                open_review(cx,&self.room,row);
             }
             if self.view.button(cx,ids!(execution_resend)).clicked(actions) && self.active && self.rows.is_empty() && !self.shows_error()
                 && let Some(resend)=self.resend_offered() {
@@ -1548,16 +1653,19 @@ mod tests {
         assert_eq!(line(usage).text,STOPPED);
         // Every text has its translation.
         for text in [STOPPED,STOPPED_BY,UNAVAILABLE,UNAVAILABLE_BY,ALLOWANCE_SPENT,ALLOWANCE_SPENT_BY,
-            ALLOWANCE_SPENT_NO_PERIOD,ALLOWANCE_SPENT_NO_PERIOD_BY,RETIRED,RETIRED_BY,USAGE_ENDED,"Cannot be sent again now"] {
+            ALLOWANCE_SPENT_NO_PERIOD,ALLOWANCE_SPENT_NO_PERIOD_BY,RETIRED,RETIRED_BY,USAGE_ENDED,OUTCOME_UNKNOWN,REPLY_UNKNOWN,
+            "Cannot be sent again now","Review needed","Outcome unknown"] {
             assert_ne!(crate::i18n::text_for(crate::i18n::Language::Chinese,text),text,"{text}");
         }
     }
-    /// The card on the reader's own message says, for each Agent it ended
-    /// without a turn for and is not offered for, the notice's line for it,
-    /// so an older message says why once a newer one has the notice. A row
-    /// that is offered, sent again or still waits has no such line.
+    /// The card on the reader's own message has the notice's line for each
+    /// Agent it ended without a turn for and is not offered for, and for one
+    /// whose run's or reply's outcome is unknown, so an older message says it
+    /// once a newer one has the notice. A row that is offered, sent again or
+    /// still waits has no such line.
+    #[cfg(feature="agent_chat")]
     #[test]
-    fn the_card_on_a_message_not_offered_has_the_notices_line_for_it() {
+    fn the_card_on_a_message_has_the_notices_line_for_it() {
         let held=|why:Option<&str>,end:Option<&str>|{
             let mut r=row("$e","@a:x","expired",Some("event_expired"),false);
             r["notOfferedBecause"]=json!(why);
@@ -1567,23 +1675,94 @@ mod tests {
         for (why,text) in [("agent_stopped",STOPPED),("agent_unavailable",UNAVAILABLE),("agent_retired",RETIRED),
             ("allowance_spent",ALLOWANCE_SPENT),("allowance_spent_no_period",ALLOWANCE_SPENT_NO_PERIOD)] {
             let row=held(Some(why),Some("event_expired"));
-            assert_eq!(not_offered(&row),Some(text),"{why}");
+            assert_eq!(own_line(&row),Some(text),"{why}");
             // In the words the notice has for it, with the Agent's name.
             let notice=execution_lines(&json!({"executions":[row]}),"!room:x","",|_|false).remove(0);
-            assert_eq!(line_for(text,"Agent Y"),ExecutionLine{name:Some("Agent Y".into()),..notice}.shown(),"{why}");
+            assert_eq!(line_for(text,Some("Agent Y")),ExecutionLine{name:Some("Agent Y".into()),..notice}.shown(),"{why}");
         }
-        assert_eq!(line_for(STOPPED,"Agent Y"),"Agent Y did not process this message and is stopped. It can be sent again once Agent Y runs again.");
-        // A copy sent now would end the same way: the line after the name.
+        assert_eq!(line_for(STOPPED,Some("Agent Y")),"Agent Y did not process this message and is stopped. It can be sent again once Agent Y runs again.");
+        assert_eq!(line_for(STOPPED,None),STOPPED);
+        // A copy sent now would end the same way, or the outcome is unknown:
+        // the line after the name.
         let usage=held(None,Some("usage_unrepresentable"));
-        assert_eq!(not_offered(&usage),Some(USAGE_ENDED));
-        assert_eq!(line_for(USAGE_ENDED,"Agent Y"),format!("Agent Y: {USAGE_ENDED}"));
+        assert_eq!(own_line(&usage),Some(USAGE_ENDED));
+        assert_eq!(line_for(USAGE_ENDED,Some("Agent Y")),format!("Agent Y: {USAGE_ENDED}"));
+        assert_eq!(own_line(&row("$e","@a:x","unknown",None,false)),Some(OUTCOME_UNKNOWN));
+        assert_eq!(own_line(&row("$e","@a:x","reply_unknown",None,false)),Some(REPLY_UNKNOWN));
+        assert_eq!(line_for(OUTCOME_UNKNOWN,Some("Agent Y")),format!("Agent Y: {OUTCOME_UNKNOWN}"));
         // Offered, sent again, ended for a reason the server does not give,
-        // or still waiting: no line of this kind.
+        // still waiting, working or replied: no line of this kind.
         let mut sent=held(None,Some("event_expired"));
         sent["sentAgain"]=json!(true);
         for row in [row("$e","@a:x","expired",Some("event_expired"),true),sent,held(None,Some("event_expired")),
-            row("$e","@a:x","pending",None,false),row("$e","@a:x","blocked",Some("owner_daemon_unavailable"),false)] {
-            assert_eq!(not_offered(&row),None,"{row}");
+            row("$e","@a:x","pending",None,false),row("$e","@a:x","blocked",Some("owner_daemon_unavailable"),false),
+            row("$e","@a:x","started",None,false),row("$e","@a:x","replied",None,false)] {
+            assert_eq!(own_line(&row),None,"{row}");
+        }
+    }
+    /// What the card on a message says and offers (`message_card`,
+    /// `card_state`): its title, lines, badge and buttons, and that only the
+    /// reader's own message says why it is not offered, or that its outcome
+    /// is unknown, with the review.
+    #[cfg(feature="agent_chat")]
+    #[test]
+    fn the_card_says_and_offers_what_the_reader_can_do() {
+        use crate::agent_chat::approval::ApprovalDecisionState::{Confirmed,Offered};
+        let state=|rows:&[Value],offer:Option<&Resend>,own:bool|
+            message_card(rows,offer,own).map(|card|card_state(&card,|agent:&str|agent[1..2].to_uppercase()));
+        let ids=|state:&crate::agent_chat::approval_card::ApprovalCardState|state.actions.iter().map(|a|a.id.clone()).collect::<Vec<_>>();
+        let offer=Resend{event:"$e".into(),thread:None,agents:vec!["@a:x".into()]};
+        let offered=row("$e","@a:x","expired",Some("event_expired"),true);
+        let mut sent=row("$e","@a:x","expired",Some("event_expired"),false);
+        sent["sentAgain"]=json!(true);
+        let mut stopped=row("$e","@a:x","paused",Some("paused_at_receipt"),false);
+        stopped["notOfferedBecause"]=json!("agent_stopped");
+        let unknown=|agent:&str,state:&str,can:Option<bool>|{
+            let mut r=row("$e",agent,state,None,false);
+            if let Some(can)=can {r["viewerCanReview"]=json!(can);}
+            r
+        };
+        // Offered: "Send again".
+        let s=state(&[offered.clone()],Some(&offer),true).unwrap();
+        assert_eq!((s.title.as_str(),s.summary.as_str()),("Not processed","A did not process this message. It will not retry automatically."));
+        assert_eq!((s.decision.clone(),ids(&s)),(Offered("Can be sent again".into()),vec!["send_again".to_owned()]));
+        // Sent again, from any device: no button.
+        let s=state(&[sent.clone()],None,true).unwrap();
+        assert_eq!((s.summary.as_str(),s.decision.clone()),("This message was sent again to A.",Confirmed("Sent again".into())));
+        assert!(s.actions.is_empty());
+        // Not offered: why, and no button.
+        let s=state(&[stopped.clone()],None,true).unwrap();
+        assert_eq!(s.summary,"A did not process this message and is stopped. It can be sent again once A runs again.");
+        assert_eq!((s.decision.clone(),s.actions.len()),(Confirmed("Cannot be sent again now".into()),0));
+        // An outcome unknown: the review, for a reader who may read the
+        // records, and of the first such run.
+        for (kind,text) in [("unknown",OUTCOME_UNKNOWN),("reply_unknown",REPLY_UNKNOWN)] {
+            for can in [Some(true),None] {
+                let rows=[unknown("@a:x",kind,can),unknown("@b:x",kind,can)];
+                let card=message_card(&rows,None,true).unwrap();
+                assert_eq!(card.review.as_ref(),Some(&rows[0]),"{kind}");
+                let s=card_state(&card,|agent:&str|agent[1..2].to_uppercase());
+                assert_eq!(s.title,"Outcome unknown","{kind}");
+                assert_eq!(s.summary,format!("A: {text}\nB: {text}"),"{kind}");
+                assert_eq!((s.decision.clone(),ids(&s)),(Offered("Review needed".into()),vec![REVIEW_RECORDS.to_owned()]),"{kind}");
+            }
+            // For anyone else, a line says who can review them.
+            let s=state(&[unknown("@a:x",kind,Some(false))],None,true).unwrap();
+            assert_eq!(s.summary,format!("A: {text}\n{OWNER_REVIEWS}"),"{kind}");
+            assert_eq!((s.decision.clone(),s.actions.len()),(Confirmed("Review needed".into()),0),"{kind}");
+        }
+        // One Agent offered, another's outcome unknown: both buttons.
+        let s=state(&[offered.clone(),unknown("@b:x","unknown",Some(true))],Some(&offer),true).unwrap();
+        assert_eq!(s.title,"Outcome unknown");
+        assert_eq!((s.decision.clone(),ids(&s)),(Offered("Can be sent again".into()),vec!["send_again".to_owned(),REVIEW_RECORDS.to_owned()]));
+        // Another's message: neither why it is not offered nor an unknown
+        // outcome, which only its sender is told; and no review.
+        for rows in [vec![stopped.clone()],vec![unknown("@a:x","unknown",Some(true))],vec![unknown("@a:x","reply_unknown",None)]] {
+            assert!(message_card(&rows,None,false).is_none(),"{rows:?}");
+        }
+        // A message that waits, works or was answered: no card.
+        for kind in ["pending","started","replied","reply_pending"] {
+            assert!(message_card(&[row("$e","@a:x",kind,None,false)],None,true).is_none(),"{kind}");
         }
     }
     #[test]

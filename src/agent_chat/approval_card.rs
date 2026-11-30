@@ -254,13 +254,15 @@ impl ApprovalCardState {
 
 /// The button slots, in the order hagency lists them. A shared-execution
 /// request offers `approve_session` instead of `approve_task`; both share the
-/// second slot because no request ever offers both. A message that can be
-/// sent again offers `send_again` alone, in the first slot.
-const BUTTON_SLOTS: [(&str, &[LiveId]); 6] = [
+/// second slot because no request ever offers both. The card on a message
+/// is no request: it offers `send_again`, in the first slot, and the review
+/// of a run's original task records (`review_records`), in the second.
+const BUTTON_SLOTS: [(&str, &[LiveId]); 7] = [
     ("approve_once", ids!(button_row.approve_once_button)),
     ("send_again", ids!(button_row.approve_once_button)),
     ("approve_task", ids!(button_row.approve_task_button)),
     ("approve_session", ids!(button_row.approve_task_button)),
+    ("review_records", ids!(button_row.approve_task_button)),
     ("approve_always", ids!(button_row.approve_always_button)),
     ("deny", ids!(button_row.deny_button)),
 ];
@@ -468,6 +470,18 @@ mod tests {
         assert!(shown(&mut cx, &card, ids!(button_row.approve_task_button)).is_none());
         assert!(shown(&mut cx, &card, ids!(button_row.deny_button)).is_none());
         assert!(!card.borrow().unwrap().view.label(&mut cx, ids!(hint_label)).visible());
+        assert_eq!(click(&mut cx, &card, ids!(button_row.approve_once_button)), Some(action("send_again")));
+        // And the review of a run's original task records, in the second slot.
+        card.set_state(&mut cx, Some(&ApprovalCardState {
+            title: "Outcome unknown".into(),
+            summary: String::new(),
+            decision: ApprovalDecisionState::Offered("Can be sent again".into()),
+            actions: vec![action("send_again"), action("review_records")],
+        }));
+        assert_eq!(shown(&mut cx, &card, ids!(button_row.approve_once_button)).as_deref(), Some("send_again label"));
+        assert_eq!(shown(&mut cx, &card, ids!(button_row.approve_task_button)).as_deref(), Some("review_records label"));
+        assert!(!card.borrow().unwrap().view.label(&mut cx, ids!(hint_label)).visible());
+        assert_eq!(click(&mut cx, &card, ids!(button_row.approve_task_button)), Some(action("review_records")));
         assert_eq!(click(&mut cx, &card, ids!(button_row.approve_once_button)), Some(action("send_again")));
         // A card that shows no live button reports no click.
         card.set_state(&mut cx, None);

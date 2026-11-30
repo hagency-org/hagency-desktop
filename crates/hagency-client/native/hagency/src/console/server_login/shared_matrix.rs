@@ -243,6 +243,11 @@ mod tests {
     /// a renewal and an identity check carry its time in their body
     /// (`observedAtMs`), which a proxy that drops the date leaves.
     const GRANTED_AS_ASKED_TIMED: u16 = 17;
+    /// As `SERVER_CLOCK_32_SECONDS_AHEAD`, but the server grants a sign-in, a
+    /// renewal and an identity check the two-minute window, while a device's
+    /// proof keeps the default thirty seconds: the proof a restore holds ends
+    /// with the device's.
+    const SERVER_CLOCK_32_SECONDS_AHEAD_DEVICE_ENDS_FIRST: u16 = 18;
     struct Source {
         token: std::sync::Mutex<String>,
         current: Arc<AtomicBool>,
@@ -508,7 +513,11 @@ mod tests {
                     {
                         flag.store(false, Ordering::Release);
                     }
-                    let server_now = if behavior.load(Ordering::Acquire) == SERVER_CLOCK_32_SECONDS_AHEAD {
+                    let device_ends_first =
+                        behavior.load(Ordering::Acquire) == SERVER_CLOCK_32_SECONDS_AHEAD_DEVICE_ENDS_FIRST;
+                    let server_now = if behavior.load(Ordering::Acquire) == SERVER_CLOCK_32_SECONDS_AHEAD
+                        || device_ends_first
+                    {
                         SystemTime::now() + Duration::from_secs(32)
                     } else if behavior.load(Ordering::Acquire) == SERVER_CLOCK_40_SECONDS_BEHIND {
                         SystemTime::now() - Duration::from_secs(40)
@@ -517,7 +526,9 @@ mod tests {
                     };
                     let timed = behavior.load(Ordering::Acquire) == GRANTED_AS_ASKED_TIMED;
                     let as_asked = timed || behavior.load(Ordering::Acquire) == GRANTED_AS_ASKED_UNDATED;
-                    let window_ms: u64 = if behavior.load(Ordering::Acquire) == TWO_MINUTE_WINDOW {
+                    let window_ms: u64 = if device_ends_first && path.starts_with("/hagency/api/v1/devices") {
+                        30_000
+                    } else if behavior.load(Ordering::Acquire) == TWO_MINUTE_WINDOW || device_ends_first {
                         120_000
                     } else if as_asked && path == "/hagency/api/v1/sessions/current/renew" {
                         headers
@@ -550,6 +561,11 @@ mod tests {
                     let value = match path.as_str() {
                         "/hagency/api/v1/discovery" => {
                             json!({"product":"hagency-server","version":"0.1.0","protocolVersion":3,"capabilities":["pasion-oauth","owner-agent-appservice-v1","global-agent-identity-v2","execution-device-v1","owner-direct-v1"],"homeserver":issuer.strip_suffix("auth/").unwrap(),"issuer":issuer})
+                        }
+                        // A sign-in through the browser, as the SDK's client.
+                        "/auth/oauth2/registration" => json!({"client_id":"sdk-client"}),
+                        "/auth/oauth2/token" => {
+                            json!({"access_token":"oauth-access","token_type":"Bearer","expires_in":900})
                         }
                         "/hagency/api/v1/sessions/pasion" => {
                             json!({"token":"a".repeat(64),"userId":"uid","mxid":mxid,"validUntilMs":session_end(until)})
@@ -660,6 +676,7 @@ mod tests {
                     let proof_headers = if mode == SERVER_CLOCK_32_SECONDS_AHEAD
                         || mode == TWO_MINUTE_WINDOW
                         || mode == SERVER_CLOCK_40_SECONDS_BEHIND
+                        || mode == SERVER_CLOCK_32_SECONDS_AHEAD_DEVICE_ENDS_FIRST
                     {
                         format!("Date: {}\r\nCache-Control: no-store\r\n", httpdate::fmt_http_date(server_now))
                     } else if mode == GRANTED_AS_ASKED_UNDATED || mode == GRANTED_AS_ASKED_TIMED {
@@ -1350,6 +1367,90 @@ mod tests {
         .err()
         .expect("a grant read as over cannot sign in");
         assert_eq!((error.status, error.code.as_str()), super::super::CLOCK_AHEAD_FAILURE);
+        task.abort();
+    }
+    /// The end on the wall clock that the owner's one session holds its proof
+    /// to, as it stands now.
+    async fn held_end_ms(native: &NativeOwner) -> u64 {
+        let sessions = native.test_console().0.server_login.sessions.lock().await;
+        assert_eq!(sessions.len(), 1);
+        sessions.values().next().unwrap().authorized_until_ms
+    }
+    /// Checks that the end a session was just given on the wall clock is where
+    /// the count of its proof ends, at most `window` from its request, and
+    /// not the end the server stated, which reads 32 s late here.
+    fn held_to_its_count(held_ms: u64, window: Duration, what: &str) {
+        let now = wall_now_ms();
+        let window = window.as_millis() as u64;
+        assert!(
+            held_ms <= now + window,
+            "{what}: held {} ms from now, past where its count ends",
+            held_ms.saturating_sub(now)
+        );
+        assert!(held_ms >= now + window - 5_000, "{what}: held {} ms from now", held_ms.saturating_sub(now));
+    }
+    #[tokio::test]
+    async fn a_browser_sign_in_on_a_clock_behind_the_servers_holds_its_proof_to_where_its_count_ends() {
+        // This computer's clock is 32 s behind the server's, which dates its
+        // answers: the end its grant states reads 32 s late here. A proof
+        // held to that end, which a sleep soon after the sign-in ran past,
+        // would be kept up to 32 s past the server's end.
+        let mode = Arc::new(std::sync::atomic::AtomicU16::new(SERVER_CLOCK_32_SECONDS_AHEAD));
+        let (origin, requests, task) = fixture_controlled("@owner:test", None, mode).await;
+        let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let native = NativeOwner::open(&root.path().join("state"), &origin, "@owner:test")
+            .await
+            .unwrap();
+        let begun = native.execute(Command::BeginLogin).await.unwrap();
+        let url = reqwest::Url::parse(begun["url"].as_str().unwrap()).unwrap();
+        let fields = url
+            .query_pairs()
+            .into_owned()
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut redirect = reqwest::Url::parse(&fields["redirect_uri"]).unwrap();
+        redirect
+            .query_pairs_mut()
+            .append_pair("state", &fields["state"])
+            .append_pair("code", "fixture-code");
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(redirect)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        // The end the sign-in gave, which no renewal has replaced.
+        assert!(renewal_windows(&requests).is_empty());
+        held_to_its_count(held_end_ms(&native).await, Duration::from_secs(30), "browser sign-in");
+        native.shutdown().await;
+        task.abort();
+    }
+    #[tokio::test]
+    async fn a_shared_sign_in_on_a_clock_behind_the_servers_holds_its_proof_to_where_its_count_ends() {
+        // As above, through the SDK's sign-in.
+        let mode = Arc::new(std::sync::atomic::AtomicU16::new(SERVER_CLOCK_32_SECONDS_AHEAD));
+        let (origin, requests, task) = fixture_controlled("@owner:test", None, mode).await;
+        let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let source = Arc::new(Source {
+            token: std::sync::Mutex::new("sdk-first".into()),
+            current: Arc::new(AtomicBool::new(true)),
+            error_code: "matrix_account_changed",
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            refreshes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let native = NativeOwner::open_with_matrix(
+            &root.path().join("state"),
+            &origin,
+            "@owner:test",
+            source,
+        )
+        .await
+        .unwrap();
+        assert!(renewal_windows(&requests).is_empty());
+        held_to_its_count(held_end_ms(&native).await, Duration::from_secs(30), "shared sign-in");
+        native.shutdown().await;
         task.abort();
     }
     #[tokio::test]

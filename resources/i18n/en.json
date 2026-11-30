@@ -2283,6 +2283,8 @@
   "Can be sent again": "Can be sent again",
   "Sent again": "Sent again",
   "Cannot be sent again now": "Cannot be sent again now",
+  "Outcome unknown": "Outcome unknown",
+  "Review needed": "Review needed",
   "This message was sent again.": "This message was sent again.",
   "This message was sent again to {agent}.": "This message was sent again to {agent}.",
   "Open its thread to send it again.": "Open its thread to send it again.",
