@@ -802,11 +802,24 @@ again, whether or not its process had been given it:
   block, and the chat status names it (`endReason` `retry_not_requested`).
 - An Agent with an applied budget keeps the behaviour of main: the server
   takes nothing back from it, and the daemon asks for no retry for it.
-  A message given back before the budget was applied that the Agent's
-  budget queue then ends first gets no block and reads as its intake,
-  `blocked`; the daemon keeps that as the message's end, as it keeps
-  `expired` and `cancelled`, so the message holds none of the Agent's
-  later messages and none of its starts is sent again.
+  A message given back before the budget was applied ends at the first
+  write that reaches it after the budget, as the budget queue ends it.
+  That write may be any of these:
+
+  - the budget queue;
+  - the daemon's request for its retry;
+  - a demand poll or recover;
+  - the sweep at the bound of its wait.
+
+  The message gets no block and reads as its intake, `blocked`, in the
+  answer to the retry request as in every read. No retry is opened, and a
+  start of its retry is refused (`shared_budget_execution_required`). The
+  chat status reads it as `blocked`, with reason `head_changed` and
+  `endReason` `budget_applied`.
+  The daemon keeps `blocked` as the message's end, as it keeps `expired`
+  and `cancelled`. So the message holds none of the Agent's later
+  messages, a retry start saved for it gives its place back, and none of
+  its starts is sent again.
 
 "Send again" is what the sender has until it is decided.
 
