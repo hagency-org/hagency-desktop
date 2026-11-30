@@ -383,7 +383,9 @@ pub fn own_reads_due(room: &str) -> Vec<String> {
 /// outcome is `unknown` may record its result late, and its reply then
 /// reads as waiting, delivered or unknown; and a reply whose delivery is
 /// unknown (`reply_unknown`) is sent again under its original transaction
-/// until its delivery is confirmed (`replied`) or blocked.
+/// until its delivery is confirmed (`replied`). A reply that can no longer
+/// be sent (blocked) reads `reply_unknown` too, and the row does not tell
+/// the two apart, so it is read on as well.
 fn settled(room: &str, rows: &[Value]) -> bool {
     crate::hagency::addressing::shown(room, &rows.iter().collect::<Vec<_>>()).iter()
         .all(|row| row["sentAgain"] == true || row["state"] == "replied"
