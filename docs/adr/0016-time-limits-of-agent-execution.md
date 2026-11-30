@@ -740,6 +740,21 @@ again, whether or not its process had been given it:
 - A retry the daemon prepares while the server no longer lists the
   re-offer goes out without `reoffers`, and the message's later stops are
   reported as before.
+- A message whose sender has recorded that they sent it again to the
+  Agent (rule 6, `approvals/sent-again`) is never given back or run
+  again, as its copy runs instead. The server reads the record at each
+  step of option A:
+  - at the fence of the process that holds the message, it gives nothing
+    back (`release_terms`);
+  - at the daemon's request for a retry, it opens none and ends the
+    message (`head_changed`, block payload `retry_not_requested`);
+  - a message given back, or with a retry offered, before the record was
+    made ends the same way at the daemon's next read, and a start of its
+    retry is refused (`shared_demand_not_current`).
+
+  The daemon reads only the state, `head_changed`, and keeps it as the
+  message's end, as it keeps any other. The cause is in the server's
+  block, and the chat status names it (`endReason` `retry_not_requested`).
 - An Agent with an applied budget keeps the behaviour of main: the server
   takes nothing back from it, and the daemon asks for no retry for it.
   A message given back before the budget was applied that the Agent's
