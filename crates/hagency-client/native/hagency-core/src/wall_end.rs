@@ -12,12 +12,15 @@
 use std::time::Duration;
 
 /// How much earlier the end in this computer's terms has to lie before it
-/// replaces the stated one. On a clock that is right the two lie up to this
-/// far apart: the stated end is in whole milliseconds, while the count reads
-/// the server's time to its second, as a `Date` gives it, and charges that
-/// second whole. A clock behind by less keeps an end at most this late, the
-/// second the wall clock is read with anyway. Do not tighten or widen it
-/// (ADR 0016, rule 4).
+/// replaces the stated one. On a clock that is right it lies this second
+/// plus the request's transit earlier: the count runs from the send and
+/// charges a whole second for the server's time, which a `Date` gives to its
+/// second. What the `Date` rounds away comes off that second, so the stated
+/// end is kept when the request took less; an answer timed in its body, to
+/// the millisecond, always gets the end in this computer's terms, which is
+/// where the monotonic count ends it. A clock behind by less than this keeps
+/// an end at most this late, the second the wall clock is read with anyway.
+/// Do not tighten or widen it (ADR 0016, rule 4).
 pub const WALL_END_TOLERANCE_MS: u64 = 1_000;
 
 /// The end of a grant on this computer's wall clock, in milliseconds since
