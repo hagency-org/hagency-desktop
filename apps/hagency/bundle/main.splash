@@ -7665,7 +7665,7 @@ A.pool_model_mark=fn(model){
     return if family==nil {nil} else {A.pool_family_mark(family)}
 }
 // Under its provider's mark a model shows its ID; otherwise its label.
-A.pool_model_text=fn(model){return if A.pool_model_family_id(model)!=nil {model.model} else {A.pool_model_label(model)}}
+A.pool_menu_model_text=fn(model){return if A.pool_model_family_id(model)!=nil {model.model} else {A.pool_model_label(model)}}
 // Why a model can't be chosen; else its provider, unless the menu shows only
 // that provider's models; else its ID where its label hides it.
 A.pool_model_note=fn(model,in_provider){
@@ -10672,7 +10672,7 @@ A.render_page = fn(){
                             if c.models!=nil {mod.widgets.HagencyPullValue{padding:Inset{left:(if mark!=nil {5} else {10}) right:10} draw_bg.color:if model_open {mod.widgets.RINX_SELECTED} else {mod.widgets.RINX_FIELD}
                                 if mark!=nil && mark!="" {mod.widgets.HagencyMark{mod.widgets.HagencyMarkText{text:mark}}}
                                 if mark=="" {mod.widgets.HagencyMarkTile{mod.widgets.HagencyMarkGlyph{draw_icon.svg:mod.rinx_icons.cpu}}}
-                                if chosen!=nil {mod.widgets.HagencyPullText{text:A.pool_model_text(chosen)}}
+                                if chosen!=nil {mod.widgets.HagencyPullText{text:A.pool_menu_model_text(chosen)}}
                                 if chosen==nil {mod.widgets.HagencyPullHint{text:if A.pool_models_usable(c.models.provider.models) {A.t("Choose","请选择")} else {A.t("None available","没有可用的模型")}}}
                                 mod.widgets.HagencyPullArrow{draw_icon.svg:if model_open {mod.rinx_icons.collapse} else {mod.rinx_icons.expand}}
                             }}
@@ -10714,7 +10714,7 @@ A.render_page = fn(){
                                         if entry.mark!=nil && entry.mark!="" {mod.widgets.HagencyMark{mod.widgets.HagencyMarkText{text:entry.mark}}}
                                         if entry.mark=="" {mod.widgets.HagencyMarkTile{mod.widgets.HagencyMarkGlyph{draw_icon.svg:mod.rinx_icons.cpu}}}
                                         mod.widgets.HagencyListText{
-                                            mod.widgets.HagencyListTitle{text:A.pool_model_text(entry.model) draw_text.color:if entry.usable {mod.widgets.RINX_INK} else {mod.widgets.RINX_MUTED}}
+                                            mod.widgets.HagencyListTitle{text:A.pool_menu_model_text(entry.model) draw_text.color:if entry.usable {mod.widgets.RINX_INK} else {mod.widgets.RINX_MUTED}}
                                             if entry.note!="" {mod.widgets.HagencyListSubtitle{text:entry.note}}
                                         }
                                         if chosen!=nil && chosen.model==entry.model.model {mod.widgets.HagencyCheck{}}
