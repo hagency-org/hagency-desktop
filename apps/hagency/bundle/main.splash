@@ -7371,6 +7371,13 @@ A.pool_glossary=fn(){
     ]
 }
 A.glossary_toggle=fn(key){H.glossary_open=if H.glossary_open==key {""} else {key} A.redraw()}
+// The pool words the new-pool sheet uses, in the order it uses them.
+A.pool_create_glossary=fn(){
+    let all=A.pool_glossary()
+    let out=[]
+    for key in ["max","m","publish"] {for entry in all {if entry.key==key {out.push(entry)}}}
+    return out
+}
 // "What is …?" on a secondary page: the glossary, opened at that word.
 A.glossary_term_open=fn(key,rid){if H.busy || rid==nil || rid=="" {return} H.glossary_open=key A.pool_sub_open("pool_glossary",rid)}
 // Create a pool in a sheet on this tab: tool, model, reasoning and monthly maximum.
@@ -8478,6 +8485,17 @@ A.reasoning_label = fn(value){
     if value == "max" {return A.t("Maximum", "最大")}
     if value == "ultra" {return A.t("Ultra", "超高")}
     return value
+}
+// What a reasoning level means, shown under its name where one is chosen.
+A.reasoning_note = fn(value){
+    if value == "none" {return A.t("Answers without reasoning first", "不先推理，直接回答")}
+    if value == "minimal" {return A.t("Fastest, with very little reasoning", "最快，几乎不推理")}
+    if value == "low" {return A.t("Quick, with light reasoning", "较快，推理较少")}
+    if value == "medium" {return A.t("Balances speed and depth", "兼顾速度和深度")}
+    if value == "high" {return A.t("Thinks longer on hard problems", "遇到难题想得更久")}
+    if value == "xhigh" {return A.t("Thinks even longer and uses more", "想得更久，也更耗额度")}
+    if value == "max" || value == "ultra" {return A.t("Thinks the longest and uses the most", "想得最久，最耗额度")}
+    return ""
 }
 A.route_identity=fn(){
     if H.page=="pool_agent" && H.pool_detail!=nil{return H.pool_detail.id}
@@ -10571,17 +10589,20 @@ A.render_page = fn(){
                 }}
             }}
         }}}
-        if H.page == "pool_create" && H.pool_create!=nil {View{width:Fill height:Fit align:Align{x:0.5} padding:Inset{top:18 bottom:28} mod.widgets.HagencyColumn{
+        if H.page == "pool_create" && H.pool_create!=nil {View{width:Fill height:Fit align:Align{x:0.5} padding:Inset{top:14 bottom:28} mod.widgets.HagencyColumn{
             let c=H.pool_create
             let d=H.enrollment_draft
             let ready=A.pool_create_ready()
             let quota=A.pool_create_quota()
-            mod.widgets.HagencyListNote{padding:Inset{left:2 right:7 top:0 bottom:4} text:A.t("A pool shares one coding tool and model with Agents, up to a monthly maximum.","资源池把一个编码工具和模型分享给 Agent，每月不超过你设定的上限。")}
-            mod.widgets.HagencyListNote{padding:Inset{left:2 right:7 top:0 bottom:4} text:A.pool_binding_text()}
+            mod.widgets.HagencyListNote{padding:Inset{left:7 right:7 top:0 bottom:4} text:A.t("A pool shares one coding tool and model with Agents, up to a monthly maximum.","资源池把一个编码工具和模型分享给 Agent，每月不超过你设定的上限。")}
+            mod.widgets.HagencyListNote{padding:Inset{left:7 right:7 top:0 bottom:4} text:A.pool_binding_text()}
             if H.notice!="" && !H.busy {View{width:Fill height:Fit padding:Inset{bottom:4} mod.widgets.HagencyStatus{draw_bg.color:mod.widgets.RINX_WARNING_BG
                 mod.widgets.HagencyCopy{text:A.notice_text() draw_text.color:mod.widgets.RINX_WARNING_FG}
             }}}
-            // One card of settings. Each row's value opens a menu under it.
+            // One card of settings. Each row's value opens a menu under it. A menu
+            // starts as far under its row's words as one section is from the next,
+            // and ends a row's space before what follows; the model's row carries a
+            // taller mark, so its menu starts a little lower inside.
             let chosen=if d!=nil && c.account!=nil && d.account.accountId==c.account.id {d.model} else {nil}
             mod.widgets.HagencyList{
                 if c.accounts==nil && c.error=="" {mod.widgets.HagencyListRow{mod.widgets.HagencyListBody{mod.widgets.HagencySpinner{} mod.widgets.HagencyListValue{text:A.t("Reading your coding tools…","正在读取编码工具…")}}}}
@@ -10616,7 +10637,7 @@ A.render_page = fn(){
                         }
                     }
                     if tool_open {
-                        mod.widgets.HagencyMenu{
+                        mod.widgets.HagencyMenu{padding:Inset{top:7 bottom:4} margin:Inset{left:8 right:8 bottom:5}
                             for item in c.accounts {let account=item mod.widgets.HagencyFitRow{
                                 mod.widgets.HagencyMenuBody{
                                     mod.widgets.HagencyListText{
@@ -10629,6 +10650,14 @@ A.render_page = fn(){
                             }}
                         }
                     }
+                }}
+                // Before a tool is chosen, the model's row is there and waits for it.
+                if c.accounts!=nil && c.accounts.len()>0 && c.account==nil {View{width:Fill height:Fit flow:Down
+                    mod.widgets.HagencyListDivider{margin:Inset{left:14}}
+                    mod.widgets.HagencyListRow{mod.widgets.HagencyListBody{
+                        mod.widgets.HagencyListTitle{text:A.t("Model","模型")}
+                        mod.widgets.HagencyListValue{text:A.t("Choose a coding tool first","先选编码工具")}
+                    }}
                 }}
                 if c.account!=nil {View{width:Fill height:Fit flow:Down
                     let model_open=c.models!=nil && (chosen==nil || A.pool_menu_is("model"))
@@ -10658,7 +10687,7 @@ A.render_page = fn(){
                         }
                     }}
                     if model_open {
-                        mod.widgets.HagencyMenu{
+                        mod.widgets.HagencyMenu{padding:Inset{top:12 bottom:9} margin:Inset{left:8 right:8 bottom:9}
                             for item in A.pool_model_menu(c.models.provider.models,chosen) {let entry=item View{width:Fill height:Fit flow:Down
                                 if entry.kind=="divider" {mod.widgets.HagencyMenuDivider{}}
                                 if entry.kind=="back" {mod.widgets.HagencyFitRow{
@@ -10710,10 +10739,13 @@ A.render_page = fn(){
                         }
                     }
                     if reasoning_open {
-                        mod.widgets.HagencyMenu{
+                        mod.widgets.HagencyMenu{padding:Inset{top:7 bottom:9} margin:Inset{left:8 right:8 bottom:9}
                             for effort in chosen.sharedReasoning {let value=effort mod.widgets.HagencyFitRow{
                                 mod.widgets.HagencyMenuBody{
-                                    mod.widgets.HagencyListTitle{text:A.reasoning_label(value)}
+                                    mod.widgets.HagencyListText{
+                                        mod.widgets.HagencyListTitle{text:A.reasoning_label(value)}
+                                        if A.reasoning_note(value)!="" {mod.widgets.HagencyListSubtitle{text:A.reasoning_note(value)}}
+                                    }
                                     if d.reasoning==value {mod.widgets.HagencyCheck{}}
                                 }
                                 pool_create_effort := mod.widgets.HagencyRowCover{enabled:!H.busy && H.command==nil on_click:||A.pool_menu_reasoning(value)}
@@ -10741,14 +10773,22 @@ A.render_page = fn(){
                 }
                 }
             }}
-            if d!=nil && c.account!=nil && d.account.accountId==c.account.id {View{width:Fill height:Fit flow:Down spacing:6
-                mod.widgets.HagencyListLabel{text:A.t("NAME","名称")}
+            // The name and the monthly maximum show from the start. Until a model is
+            // chosen they wait for it: read-only, and the amounts can't be tapped.
+            // NAME follows the settings card's note, or the card itself when it has
+            // none; a card already ends in a row's space, so the label sits closer.
+            let active=d!=nil && c.account!=nil && d.account.accountId==c.account.id
+            let card_note=c.account!=nil && (c.account.runtime=="octos" || chosen!=nil)
+            let waiting=!active && c.accounts!=nil && c.accounts.len()>0 && !A.pool_create_duplicate()
+            if active || waiting {View{width:Fill height:Fit flow:Down spacing:6
+                mod.widgets.HagencyListLabel{padding:Inset{left:7 right:7 top:(if card_note {9} else {5}) bottom:0} text:A.t("NAME","名称")}
                 mod.widgets.HagencyList{View{width:Fill height:Fit padding:Inset{left:12 right:12 top:6 bottom:6}
-                    pool_create_name := mod.widgets.HagencyInput{width:Fill text:A.pool_create_name_text(d) empty_text:A.pool_model_label(d.model) on_change:|text| A.pool_create_name(text)}
+                    if active {pool_create_name := mod.widgets.HagencyInput{width:Fill text:A.pool_create_name_text(d) empty_text:A.pool_model_label(d.model) on_change:|text| A.pool_create_name(text)}}
+                    if !active {mod.widgets.HagencyInputWaiting{width:Fill empty_text:A.t("Filled in with the model’s name","将填入模型的名称")}}
                 }}
                 mod.widgets.HagencyListNote{text:A.t("Shown only on this computer. It starts as the model’s name.","只在这台电脑上显示，默认是模型的名称。")}
-                if A.pool_containers_offered(c.account) {View{width:Fill height:Fit flow:Down spacing:6
-                mod.widgets.HagencyListLabel{text:A.t("RUNS IN","运行环境")}
+                if active && A.pool_containers_offered(c.account) {View{width:Fill height:Fit flow:Down spacing:6
+                mod.widgets.HagencyListLabel{padding:Inset{left:7 right:7 top:9 bottom:0} text:A.t("RUNS IN","运行环境")}
                 mod.widgets.HagencyList{
                     mod.widgets.HagencySwitchRow{
                         mod.widgets.HagencyListTitle{text:A.t("Run Agents in containers","在容器中运行 Agent")}
@@ -10758,17 +10798,40 @@ A.render_page = fn(){
                 if A.pool_containers_chosen(d) {mod.widgets.HagencyListNote{text:A.t("Each Agent of this pool runs in its own container and sees only its own folders. Until containers are ready on this computer its Agents do not start; they never fall back to the sandbox. You can change this later on the Hosting dashboard.","此资源池的每个 Agent 都在自己的容器中运行，只能看到自己的文件夹。这台电脑的容器就绪之前，Agent 不会启动，也不会改用沙盒。之后可在托管控制台更改。")}}
                 if !A.pool_containers_chosen(d) {mod.widgets.HagencyListNote{text:A.t("Off: this pool’s Agents run in this computer’s sandbox. Turn this on to run each one in its own container (Docker Desktop, OrbStack or Colima) that sees only its own folders.","关闭时，此资源池的 Agent 在这台电脑的沙盒中运行。开启后，每个 Agent 会在自己的容器（Docker Desktop、OrbStack 或 Colima）中运行，只能看到自己的文件夹。")}}
                 }}
-                mod.widgets.HagencyListLabel{text:A.t("MONTHLY MAXIMUM","每月上限")}
-                mod.widgets.HagencyList{View{width:Fill height:Fit flow:Down spacing:8 padding:Inset{left:16 right:16 top:12 bottom:12}
-                    pool_create_tokens := mod.widgets.HagencyNumberInput{minimum:1 maximum:quota text:d.tokens empty_text:A.t("e.g. 1.5","例如 1.5") on_change:|text| A.pool_create_tokens(text)}
+                mod.widgets.HagencyListLabel{padding:Inset{left:7 right:7 top:9 bottom:0} text:A.t("MONTHLY MAXIMUM","每月上限")}
+                mod.widgets.HagencyList{View{width:Fill height:Fit flow:Down spacing:2 padding:Inset{left:14 right:14 top:7 bottom:12}
+                    if active {pool_create_tokens := mod.widgets.HagencyNumberInput{minimum:1 maximum:quota text:d.tokens empty_text:A.t("e.g. 1.5","例如 1.5") on_change:|text| A.pool_create_tokens(text)}}
+                    if !active {mod.widgets.HagencyNumberInputWaiting{empty_text:A.t("e.g. 1.5","例如 1.5")}}
                     View{width:Fill height:Fit flow:Flow.Right{wrap:true} spacing:8
-                        for amount in [500000,1000000,2000000,5000000] {let value=amount let on=A.pool_whole(d.tokens)==value View{width:Fit height:Fit
+                        for amount in [500000,1000000,2000000,5000000] {let value=amount let on=active && A.pool_whole(d.tokens)==value View{width:Fit height:Fit
                             if on {pool_create_preset := mod.widgets.HagencyPresetOn{text:A.tokens(value) enabled:!H.busy && H.command==nil && (quota<0 || value<=quota) on_click:||A.pool_create_preset(value)}}
-                            if !on {pool_create_preset := mod.widgets.HagencyPreset{text:A.tokens(value) enabled:!H.busy && H.command==nil && (quota<0 || value<=quota) on_click:||A.pool_create_preset(value)}}
+                            if !on && active {pool_create_preset := mod.widgets.HagencyPreset{text:A.tokens(value) enabled:!H.busy && H.command==nil && (quota<0 || value<=quota) on_click:||A.pool_create_preset(value)}}
+                            if !active {pool_create_preset := mod.widgets.HagencyPresetWaiting{text:A.tokens(value) enabled:false}}
                         }}
                     }
                 }}
-                mod.widgets.HagencyListNote{text:(if quota>0 {A.t("Pools on this account share its limit of "+A.tokens(quota)+". ","此账号的资源池共用账号上限 "+A.tokens(quota)+"；")} else if c.account.runtime=="octos" {A.t("This first pool also sets the total limit shared by this Octos profile. ","第一个资源池的上限也将作为此 Octos 配置的共享总上限；")} else {""})+A.t("Next, connect it to a server and publish it from its page.","创建后在资源池页面连接服务器并发布。")}
+                mod.widgets.HagencyListNote{text:(if !active {""} else if quota>0 {A.t("Pools on this account share its limit of "+A.tokens(quota)+". ","此账号的资源池共用账号上限 "+A.tokens(quota)+"；")} else if c.account.runtime=="octos" {A.t("This first pool also sets the total limit shared by this Octos profile. ","第一个资源池的上限也将作为此 Octos 配置的共享总上限；")} else {""})+A.t("Next, connect it to a server and publish it from its page.","创建后在资源池页面连接服务器并发布。")}
+            }}
+            // The pool words this sheet uses, as on the glossary page: a tap shows
+            // what one means.
+            if c.accounts!=nil && c.accounts.len()>0 {View{width:Fill height:Fit flow:Down
+                mod.widgets.HagencyListLabel{padding:Inset{left:7 right:7 top:9 bottom:0} text:A.t("WHAT THESE WORDS MEAN","这些词是什么意思")}
+                mod.widgets.HagencyList{for index entry in A.pool_create_glossary() {let item=entry View{width:Fill height:Fit flow:Down
+                    if index>0 {mod.widgets.HagencyListDivider{margin:Inset{left:14}}}
+                    mod.widgets.HagencyFitRow{
+                        View{width:Fill height:Fit flow:Right spacing:10 padding:Inset{left:14 right:14 top:13 bottom:15} align:Align{y:0.5}
+                            View{width:Fill height:Fit flow:Down spacing:2
+                                mod.widgets.HagencyTermTitle{text:item.term}
+                                mod.widgets.HagencyWrapSubtitle{text:item.gist}
+                            }
+                            mod.widgets.HagencyRowGlyph{draw_icon.svg:if H.glossary_open==item.key {mod.rinx_icons.collapse} else {mod.rinx_icons.expand} draw_icon.color:mod.widgets.RINX_MUTED}
+                        }
+                        pool_create_glossary_row := mod.widgets.HagencyRowCover{enabled:!H.busy on_click:||A.glossary_toggle(item.key)}
+                    }
+                    if H.glossary_open==item.key {View{width:Fill height:Fit padding:Inset{left:14 right:14 top:0 bottom:12}
+                        pool_create_glossary_text := mod.widgets.HagencyWrapSubtitle{text:item.text draw_text.color:mod.widgets.RINX_INK}
+                    }}
+                }}}
             }}
         }}}
         if H.page=="web_connections"{mod.widgets.HagencyDetailCard{
@@ -17403,23 +17466,33 @@ mod.widgets.HagencyIconButton = mod.widgets.HagencyButton{width:44 height:44 tex
 mod.widgets.HagencyTitle = mod.widgets.RinxPageTitle{width:Fill padding:0 flow:Flow.Right{wrap:true}}
 mod.widgets.HagencyCopy = mod.widgets.RinxLabel{width:Fill padding:0 flow:Flow.Right{wrap:true}}
 // Hagency's secondary text: notes, section labels, row subtitles and values.
-// It sits a step from the theme's muted ink toward the primary ink, and a
-// little above meta size, so the small print stays readable on the page, on
-// cards and on tinted panels in light and dark themes.
-mod.widgets.HAGENCY_HINT_INK = mod.widgets.RINX_INK*0.35+mod.widgets.RINX_MUTED*0.65
-mod.widgets.HAGENCY_HINT_SIZE = 10.25*mod.widgets.RINX_TEXT_SCALE
+// Its ink is nearer the primary ink than the theme's muted ink, and it is half
+// a point under body size, so even the thin edges of its strokes stay readable
+// on the page, on cards and on tinted panels in light and dark themes.
+mod.widgets.HAGENCY_HINT_INK = mod.widgets.RINX_INK*0.6+mod.widgets.RINX_MUTED*0.4
+mod.widgets.HAGENCY_HINT_SIZE = 10.5*mod.widgets.RINX_TEXT_SCALE
 mod.widgets.HagencySecondary = mod.widgets.RinxHint{draw_text +: {color:mod.widgets.HAGENCY_HINT_INK text_style.font_size:mod.widgets.HAGENCY_HINT_SIZE}}
 mod.widgets.HagencyHint = mod.widgets.HagencySecondary{width:Fill padding:0 flow:Flow.Right{wrap:true}}
+// A field: the card's fill and a 1.5-point muted border that turns accent on
+// hover and focus. Its placeholder is in Hagency's secondary ink, readable like
+// the notes around it.
 mod.widgets.HagencyInput = mod.widgets.RinxInput{width:Fill{max:640} height:max(44,mod.widgets.RINX_CONTROL_HEIGHT) empty_text:""
     draw_bg +: {color:mod.widgets.RINX_SURFACE color_hover:mod.widgets.RINX_SURFACE color_focus:mod.widgets.RINX_SURFACE color_down:mod.widgets.RINX_SURFACE color_empty:mod.widgets.RINX_SURFACE
         color_2:mod.widgets.RINX_SURFACE color_2_hover:mod.widgets.RINX_SURFACE color_2_focus:mod.widgets.RINX_SURFACE color_2_down:mod.widgets.RINX_SURFACE color_2_empty:mod.widgets.RINX_SURFACE
         border_size:1.5 border_color:mod.widgets.RINX_MUTED border_color_empty:mod.widgets.RINX_MUTED
         border_color_hover:mod.widgets.RINX_ACCENT border_color_focus:mod.widgets.RINX_ACCENT border_color_down:mod.widgets.RINX_ACCENT
         border_color_2:mod.widgets.RINX_MUTED border_color_2_empty:mod.widgets.RINX_MUTED
-        border_color_2_hover:mod.widgets.RINX_ACCENT border_color_2_focus:mod.widgets.RINX_ACCENT border_color_2_down:mod.widgets.RINX_ACCENT}}
-// An amount's box looks like HagencyInput. It shows no placeholder, so its empty
-// look keeps the value's ink and border: a value set as the box was made showed
-// in the placeholder's grey, as if the box were empty or disabled.
+        border_color_2_hover:mod.widgets.RINX_ACCENT border_color_2_focus:mod.widgets.RINX_ACCENT border_color_2_down:mod.widgets.RINX_ACCENT}
+    draw_text +: {color_empty:mod.widgets.HAGENCY_HINT_INK color_empty_hover:mod.widgets.HAGENCY_HINT_INK}}
+// A field that waits for an earlier choice: read-only, and it takes no accent on
+// hover or focus.
+mod.widgets.HagencyInputWaiting = mod.widgets.HagencyInput{is_read_only:true
+    draw_bg +: {border_color_hover:mod.widgets.RINX_MUTED border_color_focus:mod.widgets.RINX_MUTED border_color_down:mod.widgets.RINX_MUTED
+        border_color_2_hover:mod.widgets.RINX_MUTED border_color_2_focus:mod.widgets.RINX_MUTED border_color_2_down:mod.widgets.RINX_MUTED}}
+// An amount's box looks like HagencyInput, placeholder included. A value set as
+// the box was made showed in the box's empty look (then the placeholder's grey,
+// as if the box were empty or disabled), so that look keeps the field's border
+// and a readable ink.
 mod.widgets.HagencyNumberInput = mod.widgets.RinxNumberInput{millions:true slider_mode:true width:Fill{max:640} empty_text:""
     input +: {
         draw_bg +: {color:mod.widgets.RINX_SURFACE color_hover:mod.widgets.RINX_SURFACE color_focus:mod.widgets.RINX_SURFACE color_down:mod.widgets.RINX_SURFACE color_empty:mod.widgets.RINX_SURFACE
@@ -17428,9 +17501,16 @@ mod.widgets.HagencyNumberInput = mod.widgets.RinxNumberInput{millions:true slide
             border_color_hover:mod.widgets.RINX_ACCENT border_color_focus:mod.widgets.RINX_ACCENT border_color_down:mod.widgets.RINX_ACCENT
             border_color_2:mod.widgets.RINX_MUTED border_color_2_empty:mod.widgets.RINX_MUTED
             border_color_2_hover:mod.widgets.RINX_ACCENT border_color_2_focus:mod.widgets.RINX_ACCENT border_color_2_down:mod.widgets.RINX_ACCENT}
-        draw_text +: {color_empty:mod.widgets.RINX_INK color_empty_hover:mod.widgets.RINX_INK color_empty_focus:mod.widgets.RINX_INK}}
+        draw_text +: {color_empty:mod.widgets.HAGENCY_HINT_INK color_empty_hover:mod.widgets.HAGENCY_HINT_INK}}
     // The unit beside the box reads like Hagency's other secondary text.
     unit +: {draw_text +: {color:mod.widgets.HAGENCY_HINT_INK text_style.font_size:mod.widgets.HAGENCY_HINT_SIZE}}}
+// An amount that waits for an earlier choice: read-only, its slider drawn in the
+// track's colour as a slider that is off, and its box takes no accent on hover or
+// focus. (The slider set off as the box is made kept its accent.)
+mod.widgets.HagencyNumberInputWaiting = mod.widgets.HagencyNumberInput{is_read_only:true
+    slider_wrap +: {amount_slider +: {draw_bg +: {fill_color:mod.widgets.RINX_BORDER}}}
+    input +: {draw_bg +: {border_color_hover:mod.widgets.RINX_MUTED border_color_focus:mod.widgets.RINX_MUTED border_color_down:mod.widgets.RINX_MUTED
+        border_color_2_hover:mod.widgets.RINX_MUTED border_color_2_focus:mod.widgets.RINX_MUTED border_color_2_down:mod.widgets.RINX_MUTED}}}
 // The pool page's sliders: the track and a compact value box on one row, as in the new-pool sheet;
 // with large text the box drops under a full-width track, as in the native sheets.
 mod.widgets.HagencyPoolSlider = mod.widgets.HagencyNumberInput{flow:(if mod.widgets.RINX_TEXT_SCALE>1.2 {Flow.Right{wrap:true}} else {Flow.Right}) input +: {width:(62+22*mod.widgets.RINX_TEXT_SCALE)}}
@@ -17486,6 +17566,8 @@ mod.widgets.HagencyListTap = mod.widgets.RinxKeyButton{width:Fill height:Fill ma
 mod.widgets.HagencyListBody = View{width:Fill height:Fill flow:Right padding:Inset{left:14 right:14} spacing:12 align:Align{y:0.5}}
 mod.widgets.HagencyListText = View{width:Fill height:Fit flow:Down spacing:2}
 mod.widgets.HagencyListTitle = mod.widgets.RinxLabel{width:Fill padding:0}
+// A word the glossary explains: bold, at body size, as wide as the word.
+mod.widgets.HagencyTermTitle = mod.widgets.HagencyListTitle{width:Fit draw_text +: {text_style:theme.font_bold{font_size:mod.widgets.RINX_BODY_SIZE}}}
 mod.widgets.HagencyListSubtitle = mod.widgets.HagencySecondary{width:Fill padding:0}
 mod.widgets.HagencyListValue = mod.widgets.HagencySecondary{width:Fit padding:0}
 mod.widgets.HagencyChevron = mod.widgets.RinxChevron{width:(4+4*mod.widgets.RINX_TEXT_SCALE) height:(6+8*mod.widgets.RINX_TEXT_SCALE)}
@@ -17556,6 +17638,9 @@ mod.widgets.HagencyHintCenter = mod.widgets.HagencySecondary{width:Fill padding:
 mod.widgets.HagencyPreset = mod.widgets.RinxKeyButton{width:Fit height:max(44,mod.widgets.RINX_CONTROL_HEIGHT) margin:0 padding:Inset{left:16 right:16} align:Align{x:0.5 y:0.5}
     draw_bg +: {border_size:0.0 border_radius:12.0 color:mod.widgets.RINX_FIELD color_focus:mod.widgets.RINX_FIELD color_hover:mod.widgets.RINX_HOVER color_down:mod.widgets.RINX_PRESSED color_disabled:mod.widgets.RINX_FIELD color_2_disabled:mod.widgets.RINX_FIELD}
     draw_text +: {color:mod.widgets.RINX_INK color_hover:mod.widgets.RINX_INK color_down:mod.widgets.RINX_INK color_focus:mod.widgets.RINX_INK}}
+// A preset that waits for an earlier choice: its amount stays readable, in the
+// secondary ink, and it can't be tapped.
+mod.widgets.HagencyPresetWaiting = mod.widgets.HagencyPreset{draw_text +: {color_disabled:mod.widgets.HAGENCY_HINT_INK}}
 // The preset that matches the amount shown, tinted like a selected segment.
 mod.widgets.HagencyPresetOn = mod.widgets.HagencyPreset{draw_bg +: {color:mod.widgets.RINX_SELECTED color_focus:mod.widgets.RINX_SELECTED color_disabled:mod.widgets.RINX_SELECTED color_2_disabled:mod.widgets.RINX_SELECTED} draw_text +: {color:mod.widgets.RINX_ACCENT color_hover:mod.widgets.RINX_ACCENT color_down:mod.widgets.RINX_ACCENT color_focus:mod.widgets.RINX_ACCENT}}
 mod.widgets.HagencyPresetCard = mod.widgets.HagencyPreset{draw_bg +: {color:mod.widgets.RINX_SURFACE color_focus:mod.widgets.RINX_SURFACE color_disabled:mod.widgets.RINX_SURFACE color_2_disabled:mod.widgets.RINX_SURFACE}}
@@ -17599,7 +17684,7 @@ mod.widgets.HagencyMarkGlyph = Icon{width:(10+4*mod.widgets.RINX_TEXT_SCALE) hei
 // HagencyFitRow: a HagencyMenuBody, then a HagencyRowCover.
 mod.widgets.HagencyMenu = RoundedView{width:Fill height:Fit flow:Down margin:Inset{left:8 right:8 bottom:8} padding:Inset{top:4 bottom:4} show_bg:true draw_bg +: {color:mod.widgets.RINX_FIELD border_radius:10.0 border_size:0.0}}
 mod.widgets.HagencyMenuBody = View{width:Fill height:Fit flow:Right spacing:10 padding:Inset{left:6 right:10 top:8 bottom:8} align:Align{y:0.5}}
-mod.widgets.HagencyMenuDivider = SolidView{width:Fill height:1 margin:Inset{left:6 right:6 top:4 bottom:4} draw_bg.color:mod.widgets.RINX_BORDER}
+mod.widgets.HagencyMenuDivider = SolidView{width:Fill height:1 margin:Inset{left:6 right:6 top:6 bottom:6} draw_bg.color:mod.widgets.RINX_BORDER}
 mod.widgets.HagencyMutedBadge = mod.widgets.HagencyCountBadge{draw_bg +: {color:mod.widgets.RINX_FIELD}}
 mod.widgets.HagencyMutedCount = mod.widgets.HagencyCountText{draw_text +: {color:mod.widgets.RINX_MUTED}}
 mod.widgets.HagencyWrapTitle = mod.widgets.HagencyListTitle{flow:Flow.Right{wrap:true}}
