@@ -236,7 +236,7 @@ pub(in crate::console::native::shared_execution) struct Lease {
 impl Lease {
     fn new(
         authority: &Authority,
-        lease: SharedActivityLease,
+        mut lease: SharedActivityLease,
         observed: u64,
         started: Instant,
         b: &Bound,
@@ -248,13 +248,9 @@ impl Lease {
         {
             return Err(invalid());
         }
-        let until = io::lease_end(
-            &lease.authority.token,
-            lease.expires_at_ms,
-            observed,
-            started,
-            b.scope.authority_end,
-        )?;
+        // From here on the lease's `expires_at_ms` is its end in this
+        // computer's terms (`io::lease_end`).
+        let until = io::lease_end(&mut lease, observed, started, b.scope.authority_end)?;
         if until <= Instant::now() {
             return Err(failure(409, "shared_execution_expired"));
         }

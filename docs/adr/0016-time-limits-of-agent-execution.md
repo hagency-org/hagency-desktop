@@ -732,7 +732,23 @@ the sender has until it is decided.
   refused. A renewal is the exception: the wall clock is read beside it each
   second, and one under way across a sleep gives up within a second of
   waking. From the wall-clock end on, the store refuses its records, those
-  queued under an earlier proof included (the commit gate).
+  queued under an earlier proof included (the commit gate). Each of these
+  reads one end, which the answer that grants the lease is read into in one
+  place (`io::lease_end`, Desktop #PR2): the end in this computer's terms
+  (`hagency_core::wall_end`), where what the server granted runs out,
+  counted from the request on the wall clock as it read then, when that lies
+  more than a second before the end the server stated. A clock behind the
+  server's reads the stated end late, by as much as it is behind. Before,
+  after a sleep that went past the end by less than that, a turn ran on, and
+  the store took its records, until the server refused its next renewal or,
+  without an answer, until its counted end. This is the one place where the
+  wall clock at the request's send is reconstructed rather than recorded:
+  it is taken as it reads when the answer is read, less the awake time since
+  the request went out. Recorded, it would be carried beside the send's
+  moment through every driver, from the claim on. A sleep while that
+  request was under way is therefore not seen: on a clock behind the
+  server's the end then lies up to that sleep past the server's, and never
+  past the one it stated.
 - A lapsed activity lease is not revived. A process whose activity lease ran
   out is ended, and a renewal that gets no answer, or that the server cannot
   check against Matrix, is asked again until the lease ends (rule 3). So a
@@ -1004,3 +1020,4 @@ point is in the release notes. Pull requests named "in review" are open.
 | 5, 6. An encrypted message for a paused or stopped Agent reads as a plain one; the device that sent a message again tells the server, so every device of its sender says it was sent again and offers nothing for it | implemented (Desktop #285); needs a server that keeps these (server #122); a server without the record keeps only the new message's name, read by the devices that load it, as before |
 | 2, 3. The lease's renewal is made before a turn's start when it is due or falls due within the start's asks (8 seconds), in all five drivers; the asks still end at the latest moment of that renewal, and the line that ends them says what ended them; work that ends before the start is asked is named with the step it ended at | implemented (Desktop #278, #282); the renewed lease leaves the asks 5 to 10 seconds, so 2 to 4 asks, and under a 30-second window a first ask that waits out its 15-second timeout gets no second ask, and its message stays unknown (Known bounds) |
 | 3. A message whose intake ended `blocked` has an end the daemon keeps, so it frees its place in the queue; the saved first start of a message blocked for its allowance before that start reached the server is sent again once a budget is applied here, so that the server's refusal for the budget gives its place back | implemented (Desktop #280); the server refuses such a start for the budget before it reads the message's state (pinned by a test in server #121) |
+| 4. An activity lease is held on the wall clock to its end in this computer's terms, by every step under it and by the store's commit gate, so that a clock behind the server's does not hold it past the server's end after a sleep | in review (Desktop #PR2) |

@@ -8,7 +8,8 @@ pub struct VerifiedSharedActivity {
     pub(super) epoch: u64,
     pub(super) expires: Instant,
     /// The end of the lease on the wall clock, in milliseconds since the Unix
-    /// epoch, as the server issued it.
+    /// epoch: `SharedActivityLease::expires_at_ms` as the host gives it, in
+    /// this computer's terms. The commit gate reads this same value.
     pub(super) wall_end_ms: u64,
 }
 impl SharedProcessSink {
