@@ -156,9 +156,10 @@ come to this:
    is named with the step it ended at: the renewal before the start, or
    the step that takes the start's proof and records its attempt. The
    Claude and Octos drivers make the renewal and the start through one
-   function, tested with a stand-in lease. The Codex drivers' renewal
-   before the start is reached only by a test that needs the offline
-   runtime probe, and the native regression gate runs it
+   function, and the three Codex drivers make the renewal, the proof and
+   the record of the attempt through another; both are tested with a
+   stand-in lease. A test that needs the offline runtime probe runs the
+   Codex steps in a driver, and the native regression gate runs it
    (`native-unanswered-exchange`).
 
    The server answers a start it recorded before with `newlyStarted: false`,

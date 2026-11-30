@@ -805,10 +805,12 @@ async fn native_shared_execution_runs_a_turn_once_when_the_answer_to_its_start_w
 /// and the turn runs once. Begun past its renewal moment without it, the
 /// start was asked once, and its message stayed unknown.
 ///
-/// No test without the probe reaches the Codex drivers' renewal before the
-/// start. The native regression gate runs this one with the probe it needs:
-/// `tools/check-hagency-regressions.py`, entry `native-unanswered-exchange`,
-/// whose pattern `again_when` this name matches.
+/// The steps before the start that the three Codex drivers share are
+/// tested without the probe, with a stand-in lease (`before_start`). This
+/// test runs them in a driver, with the probe it needs, and the native
+/// regression gate runs it: `tools/check-hagency-regressions.py`, entry
+/// `native-unanswered-exchange`, whose pattern `again_when` this name
+/// matches.
 #[tokio::test]
 #[ignore = "requires explicitly built offline supervised probe"]
 async fn native_shared_execution_renews_before_the_start_and_asks_it_again_when_its_answer_is_lost() {
