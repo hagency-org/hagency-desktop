@@ -15,6 +15,7 @@ use mod.math.*
 let base={text:"" draw_bg:{} draw_icon:{} draw_text:{text_style:{}}}
 let View=base
 let RoundedView=base
+let RoundedShadowView=base
 let SolidView=base
 let ScrollYView={..base body:{}}
 let Icon=base

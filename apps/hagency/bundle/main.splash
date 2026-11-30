@@ -7379,6 +7379,7 @@ A.pool_create_open=fn(){
     H.ux.resourceJourney=false
     let keep=H.pool_create!=nil && H.enrollment_draft!=nil
     if !keep {H.pool_create_seq+=1 H.pool_create={epoch:H.pool_create_seq accounts:nil error:"" account:nil models:nil modelsError:"" loadingModels:false}}
+    A.pool_menu_close()
     H.page="pool_create" H.notice="" H.bar_past=false A.redraw()
     A.pool_create_accounts()
 }
@@ -7542,6 +7543,137 @@ A.pool_create_valid=fn(){
 A.pool_create_submit=fn(){if !A.pool_create_valid() {return} A.enroll_account()}
 // A model as owners read it: its label, else its ID.
 A.pool_model_label=fn(model){let {label=nil}=model return if label!=nil && label!="" {label} else {model.model}}
+// The New Pool form's menus (`H.pool_menu`): one is open at a time, a second
+// tap on its row closes it, and a choice from it closes it. A model menu of
+// more than six models from several providers lists the providers first;
+// `H.pool_menu_family` is the provider whose models it shows ("" for models
+// that name none), nil while it lists the providers.
+A.pool_menu_is=fn(name){let {pool_menu=""}=H return pool_menu==name}
+A.pool_menu_family=fn(){let {pool_menu_family=nil}=H return pool_menu_family}
+A.pool_menu_close=fn(){H.pool_menu="" H.pool_menu_family=nil}
+A.pool_menu=fn(name){
+    if H.busy || H.command!=nil {return}
+    let open=A.pool_menu_is(name)
+    A.pool_menu_close()
+    if !open {H.pool_menu=name}
+    A.redraw()
+}
+A.pool_menu_provider=fn(family){if H.busy || H.command!=nil {return} H.pool_menu_family=family A.redraw()}
+// Choosing the tool already chosen keeps its model and settings.
+A.pool_menu_account=fn(row){
+    if H.busy || H.command!=nil {return}
+    A.pool_menu_close()
+    let c=H.pool_create
+    if c==nil || c.account==nil || c.account.id!=row.id {A.pool_create_account(row)}
+    A.redraw()
+}
+A.pool_menu_model=fn(model){if H.busy || H.command!=nil {return} A.pool_menu_close() A.pool_create_model(model) A.redraw()}
+A.pool_menu_reasoning=fn(value){
+    let d=H.enrollment_draft
+    if d==nil || H.busy || H.command!=nil {return}
+    d.reasoning=value A.pool_menu_close() A.redraw()
+}
+A.pool_model_usable=fn(model){return model.sharedReasoning.len()>0 && !A.pool_model_enrolled(model)}
+A.pool_models_usable=fn(models){for model in models {if A.pool_model_usable(model) {return true}} return false}
+// An Octos model's provider; Codex and Claude Code models name none.
+A.pool_model_family_id=fn(model){let {family=nil}=model return family}
+// Models by provider ("" for those that name none), in the order the tool lists them.
+A.pool_model_families=fn(models){
+    let groups=[]
+    for model in models {
+        let id=A.pool_model_family_id(model)
+        let family=if id==nil {""} else {id}
+        let found=nil for group in groups {if group.family==family {found=group}}
+        if found==nil {found={family:family models:[]} groups.push(found)}
+        found.models.push(model)
+    }
+    return groups
+}
+// The model menu's rows: every model; or, past six models from several
+// providers, the default and chosen models above the providers; or, with a
+// provider open, a row back to the providers above its models.
+A.pool_model_menu=fn(models,chosen){
+    let rows=[]
+    let groups=A.pool_model_families(models)
+    if models.len()<=6 || groups.len()<2 {
+        for model in models {rows.push(A.pool_model_row(model,false))}
+        return rows
+    }
+    let family=A.pool_menu_family()
+    if family!=nil {
+        rows.push({kind:"back" family:family})
+        rows.push({kind:"divider"})
+        for group in groups {if group.family==family {for model in group.models {rows.push(A.pool_model_row(model,true))}}}
+        return rows
+    }
+    for model in models {
+        let {default=false}=model
+        if default==true || (chosen!=nil && chosen.model==model.model) {rows.push(A.pool_model_row(model,false))}
+    }
+    if rows.len()>0 {rows.push({kind:"divider"})}
+    for group in groups {rows.push({kind:"family" family:group.family mark:A.pool_family_mark(group.family) note:A.pool_family_note(group)})}
+    return rows
+}
+A.pool_model_row=fn(model,in_provider){return {kind:"model" model:model usable:A.pool_model_usable(model) mark:A.pool_model_mark(model) note:A.pool_model_note(model,in_provider)}}
+A.pool_family_name=fn(family){
+    if family=="anthropic" {return "Anthropic"}
+    if family=="openai" {return "OpenAI"}
+    if family=="zai" || family=="zhipu" || family=="glm" {return "GLM"}
+    if family=="moonshot" || family=="kimi" {return "Kimi"}
+    if family=="deepseek" {return "DeepSeek"}
+    if family=="gemini" || family=="google" || family=="vertex" {return "Gemini"}
+    if family=="qwen" || family=="dashscope" {return "Qwen"}
+    if family=="minimax" {return "MiniMax"}
+    if family=="xai" || family=="grok" {return "Grok"}
+    if family=="mistral" {return "Mistral"}
+    if family=="openrouter" {return "OpenRouter"}
+    if family=="groq" {return "Groq"}
+    if family=="nvidia" {return "NVIDIA"}
+    if family=="ollama" {return "Ollama"}
+    if family=="local" {return A.t("On this computer","本机模型")}
+    if family=="custom" {return A.t("Custom endpoint","自定义端点")}
+    if family==nil || family=="" {return A.t("Other","其他")}
+    return family
+}
+// A provider's initial on its mark. A local, custom or unknown one has none
+// and shows a glyph instead.
+A.pool_family_mark=fn(family){
+    if family=="anthropic" {return "A"}
+    if family=="openai" {return "O"}
+    if family=="zai" || family=="zhipu" || family=="glm" {return "Z"}
+    if family=="moonshot" || family=="kimi" {return "K"}
+    if family=="deepseek" {return "D"}
+    if family=="gemini" || family=="google" || family=="vertex" {return "G"}
+    if family=="qwen" || family=="dashscope" {return "Q"}
+    if family=="minimax" || family=="mistral" {return "M"}
+    if family=="xai" || family=="grok" {return "X"}
+    if family=="openrouter" {return "R"}
+    if family=="nvidia" {return "N"}
+    return ""
+}
+// A model's mark: its provider's, "" for a provider shown by a glyph, nil without one.
+A.pool_model_mark=fn(model){
+    if model==nil {return nil}
+    let family=A.pool_model_family_id(model)
+    return if family==nil {nil} else {A.pool_family_mark(family)}
+}
+// Under its provider's mark a model shows its ID; otherwise its label.
+A.pool_menu_model_text=fn(model){return if A.pool_model_family_id(model)!=nil {model.model} else {A.pool_model_label(model)}}
+// Why a model can't be chosen; else its provider, unless the menu shows only
+// that provider's models; else its ID where its label hides it.
+A.pool_model_note=fn(model,in_provider){
+    if A.pool_model_enrolled(model) {return A.t("Already has a pool","已有资源池")}
+    if model.sharedReasoning.len()==0 {return A.t("Can’t be shared","不能共享")}
+    let family=A.pool_model_family_id(model)
+    if family!=nil {return if in_provider {""} else {A.pool_family_name(family)}}
+    return if A.pool_model_label(model)!=model.model {model.model} else {""}
+}
+// A provider's row: how many models it has. The chosen model is listed above
+// the providers with its check, so it is not repeated here.
+A.pool_family_note=fn(group){
+    let count=group.models.len()
+    return if count==1 {A.t("1 model","1 个模型")} else {A.t(""+count+" models",""+count+" 个模型")}
+}
 A.pool_create_name=fn(text){let d=H.enrollment_draft if d==nil || H.busy || H.command!=nil {return} d.name=text d.named=true}
 A.pool_create_name_text=fn(d){let {name=nil}=d return if name==nil {A.pool_model_label(d.model)} else {name}}
 // The name chosen in the form becomes the new pool's name once it exists.
@@ -10449,7 +10581,8 @@ A.render_page = fn(){
             if H.notice!="" && !H.busy {View{width:Fill height:Fit padding:Inset{bottom:4} mod.widgets.HagencyStatus{draw_bg.color:mod.widgets.RINX_WARNING_BG
                 mod.widgets.HagencyCopy{text:A.notice_text() draw_text.color:mod.widgets.RINX_WARNING_FG}
             }}}
-            mod.widgets.HagencyListLabel{text:A.t("CODING TOOL","编码工具")}
+            // One card of settings. Each row's value opens a menu under it.
+            let chosen=if d!=nil && c.account!=nil && d.account.accountId==c.account.id {d.model} else {nil}
             mod.widgets.HagencyList{
                 if c.accounts==nil && c.error=="" {mod.widgets.HagencyListRow{mod.widgets.HagencyListBody{mod.widgets.HagencySpinner{} mod.widgets.HagencyListValue{text:A.t("Reading your coding tools…","正在读取编码工具…")}}}}
                 if c.error!="" {View{width:Fill height:Fit flow:Down
@@ -10468,65 +10601,145 @@ A.render_page = fn(){
                         mod.widgets.HagencyListBody{mod.widgets.HagencyAccentText{text:A.t("Open Coding Tools","前往编码工具")} mod.widgets.HagencyChevron{}}
                     }
                 }}
-                if c.accounts!=nil {for index item in c.accounts {let account=item View{width:Fill height:Fit flow:Down
-                    if index>0 {mod.widgets.HagencyListDivider{}}
-                    mod.widgets.HagencyListTall{
-                        pool_create_account := mod.widgets.HagencyListTap{enabled:!H.busy && H.command==nil on_click:||A.pool_create_account(account)}
+                if c.accounts!=nil && c.accounts.len()>0 {View{width:Fill height:Fit flow:Down
+                    let tool_open=c.account==nil || A.pool_menu_is("tool")
+                    mod.widgets.HagencyListRow{
+                        pool_menu_tool := mod.widgets.HagencyListTap{enabled:!H.busy && H.command==nil && c.account!=nil on_click:||A.pool_menu("tool")}
                         mod.widgets.HagencyListBody{
-                            mod.widgets.HagencyRowIcon{mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.connection}}
-                            mod.widgets.HagencyListText{
-                                mod.widgets.HagencyListTitle{text:A.pool_account_name(account,c.accounts.len()>1)}
-                                mod.widgets.HagencyListSubtitle{text:A.pool_login_text(account)}
+                            mod.widgets.HagencyListTitle{text:A.t("Coding tool","编码工具")}
+                            mod.widgets.HagencyPullValue{padding:Inset{left:(if c.account!=nil {5} else {10}) right:10} draw_bg.color:if tool_open {mod.widgets.RINX_SELECTED} else {mod.widgets.RINX_FIELD}
+                                if c.account!=nil {mod.widgets.HagencyMarkTile{mod.widgets.HagencyMarkGlyph{draw_icon.svg:mod.rinx_icons.connection}}}
+                                if c.account!=nil {mod.widgets.HagencyPullText{text:A.pool_account_name(c.account,c.accounts.len()>1)}}
+                                if c.account==nil {mod.widgets.HagencyPullHint{text:A.t("Choose","请选择")}}
+                                mod.widgets.HagencyPullArrow{draw_icon.svg:if tool_open {mod.rinx_icons.collapse} else {mod.rinx_icons.expand}}
                             }
-                            if c.account!=nil && c.account.id==account.id {mod.widgets.HagencyCheck{}}
                         }
                     }
-                }}}
-            }
-            if c.account!=nil && c.account.runtime=="octos" {mod.widgets.HagencyListNote{text:if A.pool_create_duplicate() {A.t("All configured models already have pools. Add another model in Octos to share it.","已为所有已配置模型创建资源池。请先在 Octos 中添加模型，再共享它。")} else {A.t("Models in one Octos profile share its monthly limit. Local models and custom endpoints are supported.","同一 Octos 配置中的模型共用每月上限，支持本地模型和自定义端点。")}}}
-            if c.account!=nil {View{width:Fill height:Fit flow:Down spacing:6
-                mod.widgets.HagencyListLabel{text:A.t("MODEL","模型")}
-                mod.widgets.HagencyList{
-                    if c.loadingModels {mod.widgets.HagencyListRow{mod.widgets.HagencyListBody{mod.widgets.HagencySpinner{} mod.widgets.HagencyListValue{text:A.t("Checking the models this tool can share…","正在检查此工具可共享的模型…")}}}}
+                    if tool_open {
+                        mod.widgets.HagencyMenu{
+                            for item in c.accounts {let account=item mod.widgets.HagencyFitRow{
+                                mod.widgets.HagencyMenuBody{
+                                    mod.widgets.HagencyListText{
+                                        mod.widgets.HagencyListTitle{text:A.pool_account_name(account,c.accounts.len()>1)}
+                                        mod.widgets.HagencyListSubtitle{text:A.pool_login_text(account)}
+                                    }
+                                    if c.account!=nil && c.account.id==account.id {mod.widgets.HagencyCheck{}}
+                                }
+                                pool_create_account := mod.widgets.HagencyRowCover{enabled:!H.busy && H.command==nil on_click:||A.pool_menu_account(account)}
+                            }}
+                        }
+                    }
+                }}
+                if c.account!=nil {View{width:Fill height:Fit flow:Down
+                    let model_open=c.models!=nil && (chosen==nil || A.pool_menu_is("model"))
+                    let mark=A.pool_model_mark(chosen)
+                    mod.widgets.HagencyListDivider{margin:Inset{left:14}}
+                    mod.widgets.HagencyListRow{
+                        pool_menu_model := mod.widgets.HagencyListTap{enabled:!H.busy && H.command==nil && c.models!=nil && chosen!=nil on_click:||A.pool_menu("model")}
+                        mod.widgets.HagencyListBody{
+                            mod.widgets.HagencyListTitle{text:A.t("Model","模型")}
+                            if c.loadingModels {mod.widgets.HagencySpinner{}}
+                            if c.loadingModels {mod.widgets.HagencyPullHint{text:A.t("Checking…","正在检查…")}}
+                            if c.models!=nil {mod.widgets.HagencyPullValue{padding:Inset{left:(if mark!=nil {5} else {10}) right:10} draw_bg.color:if model_open {mod.widgets.RINX_SELECTED} else {mod.widgets.RINX_FIELD}
+                                if mark!=nil && mark!="" {mod.widgets.HagencyMark{mod.widgets.HagencyMarkText{text:mark}}}
+                                if mark=="" {mod.widgets.HagencyMarkTile{mod.widgets.HagencyMarkGlyph{draw_icon.svg:mod.rinx_icons.cpu}}}
+                                if chosen!=nil {mod.widgets.HagencyPullText{text:A.pool_menu_model_text(chosen)}}
+                                if chosen==nil {mod.widgets.HagencyPullHint{text:if A.pool_models_usable(c.models.provider.models) {A.t("Choose","请选择")} else {A.t("None available","没有可用的模型")}}}
+                                mod.widgets.HagencyPullArrow{draw_icon.svg:if model_open {mod.rinx_icons.collapse} else {mod.rinx_icons.expand}}
+                            }}
+                        }
+                    }
                     if c.modelsError!="" {View{width:Fill height:Fit flow:Down
-                        View{width:Fill height:Fit padding:Inset{left:14 right:14 top:12 bottom:12} mod.widgets.HagencyListSubtitle{text:c.modelsError draw_text.color:mod.widgets.RINX_DANGER_FG}}
+                        View{width:Fill height:Fit padding:Inset{left:14 right:14 top:0 bottom:12} mod.widgets.HagencyListSubtitle{text:c.modelsError draw_text.color:mod.widgets.RINX_DANGER_FG}}
                         mod.widgets.HagencyListDivider{margin:Inset{left:14}}
                         mod.widgets.HagencyListRow{
                             pool_create_models_retry := mod.widgets.HagencyListTap{enabled:!H.busy on_click:||A.pool_create_account(c.account)}
                             mod.widgets.HagencyListBody{mod.widgets.HagencyAccentText{text:A.t("Try Again","重试")}}
                         }
                     }}
-                    if c.models!=nil {for index item in c.models.provider.models {let model=item let usable=model.sharedReasoning.len()>0 && !A.pool_model_enrolled(model) View{width:Fill height:Fit flow:Down
-                        if index>0 {mod.widgets.HagencyListDivider{margin:Inset{left:14}}}
-                        mod.widgets.HagencyListTall{
-                            pool_create_model := mod.widgets.HagencyListTap{enabled:!H.busy && H.command==nil && usable on_click:||A.pool_create_model(model)}
-                            mod.widgets.HagencyListBody{
-                                mod.widgets.HagencyListText{
-                                    mod.widgets.HagencyListTitle{text:model.label draw_text.color:if usable {mod.widgets.RINX_INK} else {mod.widgets.RINX_MUTED}}
-                                    mod.widgets.HagencyListSubtitle{text:if usable {model.model} else if A.pool_model_enrolled(model) {A.t("Already has a pool","已有资源池")} else {A.t("Can’t be shared","不能共享")}}
-                                }
-                                if d!=nil && d.model.model==model.model {mod.widgets.HagencyCheck{}}
-                            }
+                    if model_open {
+                        mod.widgets.HagencyMenu{
+                            for item in A.pool_model_menu(c.models.provider.models,chosen) {let entry=item View{width:Fill height:Fit flow:Down
+                                if entry.kind=="divider" {mod.widgets.HagencyMenuDivider{}}
+                                if entry.kind=="back" {mod.widgets.HagencyFitRow{
+                                    mod.widgets.HagencyMenuBody{
+                                        mod.widgets.HagencyMark{show_bg:false mod.widgets.HagencyMarkGlyph{draw_icon.svg:mod.rinx_icons.chevron_back}}
+                                        mod.widgets.HagencyAccentText{text:A.pool_family_name(entry.family)}
+                                    }
+                                    pool_menu_back := mod.widgets.HagencyRowCover{enabled:!H.busy && H.command==nil on_click:||A.pool_menu_provider(nil)}
+                                }}
+                                if entry.kind=="family" {mod.widgets.HagencyFitRow{
+                                    mod.widgets.HagencyMenuBody{
+                                        if entry.mark!="" {mod.widgets.HagencyMark{mod.widgets.HagencyMarkText{text:entry.mark}}}
+                                        if entry.mark=="" {mod.widgets.HagencyMarkTile{mod.widgets.HagencyMarkGlyph{draw_icon.svg:mod.rinx_icons.cpu}}}
+                                        mod.widgets.HagencyListText{
+                                            mod.widgets.HagencyListTitle{text:A.pool_family_name(entry.family)}
+                                            mod.widgets.HagencyListSubtitle{text:entry.note}
+                                        }
+                                        mod.widgets.HagencyChevron{}
+                                    }
+                                    pool_menu_family := mod.widgets.HagencyRowCover{enabled:!H.busy && H.command==nil on_click:||A.pool_menu_provider(entry.family)}
+                                }}
+                                if entry.kind=="model" {mod.widgets.HagencyFitRow{
+                                    mod.widgets.HagencyMenuBody{
+                                        if entry.mark!=nil && entry.mark!="" {mod.widgets.HagencyMark{mod.widgets.HagencyMarkText{text:entry.mark}}}
+                                        if entry.mark=="" {mod.widgets.HagencyMarkTile{mod.widgets.HagencyMarkGlyph{draw_icon.svg:mod.rinx_icons.cpu}}}
+                                        mod.widgets.HagencyListText{
+                                            mod.widgets.HagencyListTitle{text:A.pool_menu_model_text(entry.model) draw_text.color:if entry.usable {mod.widgets.RINX_INK} else {mod.widgets.RINX_MUTED}}
+                                            if entry.note!="" {mod.widgets.HagencyListSubtitle{text:entry.note}}
+                                        }
+                                        if chosen!=nil && chosen.model==entry.model.model {mod.widgets.HagencyCheck{}}
+                                    }
+                                    pool_create_model := mod.widgets.HagencyRowCover{enabled:!H.busy && H.command==nil && entry.usable on_click:||A.pool_menu_model(entry.model)}
+                                }}
+                            }}
                         }
-                    }}}
-                }
-                if c.models!=nil && !ready && !A.pool_create_duplicate() {View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{top:4}
-                    let {unavailableReason=nil}=c.models
-                    if unavailableReason=="unsupported_platform" {mod.widgets.HagencyListNote{text:A.t("Sharing Octos pools currently requires macOS.","目前共享 Octos 资源池需要 macOS。")}}
-                    if unavailableReason!="unsupported_platform" {
-                    mod.widgets.HagencyList{
-                        View{width:Fill height:Fit flow:Right spacing:12 padding:Inset{left:14 right:14 top:12 bottom:12} align:Align{y:0.5}
-                            mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_WARNING_BG mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.alert draw_icon.color:mod.widgets.RINX_WARNING_FG}}
-                            mod.widgets.HagencyListSubtitle{text:A.t("This computer must finish setup before it can share a pool.","这台电脑要先设置好，才能共享资源池。")}
-                        }
-                        mod.widgets.HagencyListDivider{margin:Inset{left:14}}
-                        mod.widgets.HagencyListRow{
-                            pool_create_setup := mod.widgets.HagencyListTap{enabled:!H.busy on_click:||A.pool_device_open("create")}
-                            mod.widgets.HagencyListBody{mod.widgets.HagencyAccentText{text:A.t("Open This Computer","打开「这台电脑」")} mod.widgets.HagencyChevron{}}
-                        }
-                    }
                     }
                 }}
+                if chosen!=nil && c.account.runtime!="octos" {View{width:Fill height:Fit flow:Down
+                    let reasoning_open=A.pool_menu_is("reasoning")
+                    mod.widgets.HagencyListDivider{margin:Inset{left:14}}
+                    mod.widgets.HagencyListRow{
+                        pool_menu_reasoning := mod.widgets.HagencyListTap{enabled:!H.busy && H.command==nil on_click:||A.pool_menu("reasoning")}
+                        mod.widgets.HagencyListBody{
+                            mod.widgets.HagencyListTitle{text:A.t("Reasoning","推理强度")}
+                            mod.widgets.HagencyPullValue{draw_bg.color:if reasoning_open {mod.widgets.RINX_SELECTED} else {mod.widgets.RINX_FIELD}
+                                mod.widgets.HagencyPullText{text:A.reasoning_label(d.reasoning)}
+                                mod.widgets.HagencyPullArrow{draw_icon.svg:if reasoning_open {mod.rinx_icons.collapse} else {mod.rinx_icons.expand}}
+                            }
+                        }
+                    }
+                    if reasoning_open {
+                        mod.widgets.HagencyMenu{
+                            for effort in chosen.sharedReasoning {let value=effort mod.widgets.HagencyFitRow{
+                                mod.widgets.HagencyMenuBody{
+                                    mod.widgets.HagencyListTitle{text:A.reasoning_label(value)}
+                                    if d.reasoning==value {mod.widgets.HagencyCheck{}}
+                                }
+                                pool_create_effort := mod.widgets.HagencyRowCover{enabled:!H.busy && H.command==nil on_click:||A.pool_menu_reasoning(value)}
+                            }}
+                        }
+                    }
+                }}
+            }
+            if c.account!=nil && c.account.runtime=="octos" {mod.widgets.HagencyListNote{text:if A.pool_create_duplicate() {A.t("All configured models already have pools. Add another model in Octos to share it.","已为所有已配置模型创建资源池。请先在 Octos 中添加模型，再共享它。")} else {A.t("Models in one Octos profile share its monthly limit and its reasoning settings. Local models and custom endpoints are supported.","同一 Octos 配置中的模型共用每月上限和推理设置，支持本地模型和自定义端点。")}}}
+            if chosen!=nil && c.account.runtime!="octos" {mod.widgets.HagencyListNote{text:A.t("Higher reasoning thinks longer and uses more of the pool.","推理强度越高，思考越久，也更耗额度。")}}
+            if c.account!=nil && c.models!=nil && !ready && !A.pool_create_duplicate() {View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{top:4}
+                let {unavailableReason=nil}=c.models
+                if unavailableReason=="unsupported_platform" {mod.widgets.HagencyListNote{text:A.t("Sharing Octos pools currently requires macOS.","目前共享 Octos 资源池需要 macOS。")}}
+                if unavailableReason!="unsupported_platform" {
+                mod.widgets.HagencyList{
+                    View{width:Fill height:Fit flow:Right spacing:12 padding:Inset{left:14 right:14 top:12 bottom:12} align:Align{y:0.5}
+                        mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_WARNING_BG mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.alert draw_icon.color:mod.widgets.RINX_WARNING_FG}}
+                        mod.widgets.HagencyListSubtitle{text:A.t("This computer must finish setup before it can share a pool.","这台电脑要先设置好，才能共享资源池。")}
+                    }
+                    mod.widgets.HagencyListDivider{margin:Inset{left:14}}
+                    mod.widgets.HagencyListRow{
+                        pool_create_setup := mod.widgets.HagencyListTap{enabled:!H.busy on_click:||A.pool_device_open("create")}
+                        mod.widgets.HagencyListBody{mod.widgets.HagencyAccentText{text:A.t("Open This Computer","打开「这台电脑」")} mod.widgets.HagencyChevron{}}
+                    }
+                }
+                }
             }}
             if d!=nil && c.account!=nil && d.account.accountId==c.account.id {View{width:Fill height:Fit flow:Down spacing:6
                 mod.widgets.HagencyListLabel{text:A.t("NAME","名称")}
@@ -10534,17 +10747,6 @@ A.render_page = fn(){
                     pool_create_name := mod.widgets.HagencyInput{width:Fill text:A.pool_create_name_text(d) empty_text:A.pool_model_label(d.model) on_change:|text| A.pool_create_name(text)}
                 }}
                 mod.widgets.HagencyListNote{text:A.t("Shown only on this computer. It starts as the model’s name.","只在这台电脑上显示，默认是模型的名称。")}
-                if c.account.runtime!="octos" {View{width:Fill height:Fit flow:Down spacing:6
-                mod.widgets.HagencyListLabel{text:A.t("REASONING","推理强度")}
-                mod.widgets.HagencyList{View{width:Fill height:Fit padding:12
-                    mod.widgets.HagencySegments{for effort in d.model.sharedReasoning {let value=effort View{width:Fill height:Fit
-                        if d.reasoning==value {pool_create_effort := mod.widgets.HagencyTallSegmentOn{text:A.reasoning_label(value) on_click:||{d.reasoning=value A.redraw()}}}
-                        if d.reasoning!=value {pool_create_effort := mod.widgets.HagencyTallSegment{text:A.reasoning_label(value) on_click:||{d.reasoning=value A.redraw()}}}
-                    }}}
-                }}
-                mod.widgets.HagencyListNote{text:A.t("Higher reasoning thinks longer and uses more of the pool.","推理强度越高，思考越久，也更耗额度。")}
-                }}
-                if c.account.runtime=="octos" {mod.widgets.HagencyListNote{text:A.t("Octos uses the reasoning settings in this profile.","Octos 使用该配置中的推理设置。")}}
                 if A.pool_containers_offered(c.account) {View{width:Fill height:Fit flow:Down spacing:6
                 mod.widgets.HagencyListLabel{text:A.t("RUNS IN","运行环境")}
                 mod.widgets.HagencyList{
@@ -17359,6 +17561,25 @@ mod.widgets.HagencyListTriple = View{width:Fill height:(18+56*mod.widgets.RINX_T
 mod.widgets.HagencyFitRow = View{width:Fill height:Fit flow:Overlay}
 mod.widgets.HagencyRowBody = View{width:Fill height:Fit flow:Right spacing:12 padding:Inset{left:14 right:14 top:13 bottom:13} align:Align{y:0.5}}
 mod.widgets.HagencyRowCover = mod.widgets.HagencyListTap{draw_bg +: {color_hover:if mod.widgets.RINX_DARK {#ffffff14} else {#0000000a} color_down:if mod.widgets.RINX_DARK {#ffffff24} else {#00000014}}}
+// A setting whose value opens a menu under its row (the New Pool form). The row
+// is a HagencyListRow: a HagencyListTap, then a HagencyListBody with the
+// setting's name and its value in a capsule with an arrow.
+mod.widgets.HagencyPullValue = RoundedView{width:Fit height:(26+6*mod.widgets.RINX_TEXT_SCALE) flow:Right spacing:7 padding:Inset{left:10 right:10} align:Align{y:0.5} show_bg:true draw_bg +: {color:mod.widgets.RINX_FIELD border_radius:(13+3*mod.widgets.RINX_TEXT_SCALE)}}
+mod.widgets.HagencyPullText = mod.widgets.RinxLabel{width:Fit padding:0}
+mod.widgets.HagencyPullHint = mod.widgets.RinxHint{width:Fit padding:0}
+mod.widgets.HagencyPullArrow = Icon{width:(9+3*mod.widgets.RINX_TEXT_SCALE) height:(9+3*mod.widgets.RINX_TEXT_SCALE) icon_walk:Walk{width:(9+3*mod.widgets.RINX_TEXT_SCALE) height:(9+3*mod.widgets.RINX_TEXT_SCALE)} draw_icon.svg:mod.rinx_icons.expand draw_icon.color:mod.widgets.RINX_MUTED}
+// A model provider's mark: its initial on a dark tile. A coding tool, and a
+// local or custom model, show a glyph on a light tile instead.
+mod.widgets.HagencyMark = RoundedView{width:(16+6*mod.widgets.RINX_TEXT_SCALE) height:(16+6*mod.widgets.RINX_TEXT_SCALE) align:Align{x:0.5 y:0.5} show_bg:true draw_bg +: {color:mod.widgets.RINX_INK border_radius:6.0}}
+mod.widgets.HagencyMarkText = mod.widgets.RinxLabel{width:Fit padding:0 draw_text +: {color:mod.widgets.RINX_SURFACE text_style:theme.font_bold{font_size:(9*mod.widgets.RINX_TEXT_SCALE)}}}
+mod.widgets.HagencyMarkTile = mod.widgets.HagencyMark{draw_bg +: {color:mod.widgets.RINX_SELECTED}}
+mod.widgets.HagencyMarkGlyph = Icon{width:(10+4*mod.widgets.RINX_TEXT_SCALE) height:(10+4*mod.widgets.RINX_TEXT_SCALE) icon_walk:Walk{width:(10+4*mod.widgets.RINX_TEXT_SCALE) height:(10+4*mod.widgets.RINX_TEXT_SCALE)} draw_icon.color:mod.widgets.RINX_ACCENT}
+// The menu: a tinted panel under the setting's row that pushes the rows below
+// it down. Its choices start where the setting names do. Each choice is a
+// HagencyFitRow: a HagencyMenuBody, then a HagencyRowCover.
+mod.widgets.HagencyMenu = RoundedView{width:Fill height:Fit flow:Down margin:Inset{left:8 right:8 bottom:8} padding:Inset{top:4 bottom:4} show_bg:true draw_bg +: {color:mod.widgets.RINX_FIELD border_radius:10.0 border_size:0.0}}
+mod.widgets.HagencyMenuBody = View{width:Fill height:Fit flow:Right spacing:10 padding:Inset{left:6 right:10 top:8 bottom:8} align:Align{y:0.5}}
+mod.widgets.HagencyMenuDivider = SolidView{width:Fill height:1 margin:Inset{left:6 right:6 top:4 bottom:4} draw_bg.color:mod.widgets.RINX_BORDER}
 mod.widgets.HagencyMutedBadge = mod.widgets.HagencyCountBadge{draw_bg +: {color:mod.widgets.RINX_FIELD}}
 mod.widgets.HagencyMutedCount = mod.widgets.HagencyCountText{draw_text +: {color:mod.widgets.RINX_MUTED}}
 mod.widgets.HagencyWrapTitle = mod.widgets.HagencyListTitle{flow:Flow.Right{wrap:true}}
