@@ -305,6 +305,85 @@ async fn a_lowered_window_under_a_kept_longer_end_holds_undated_proofs_short_by_
 }
 
 #[tokio::test]
+async fn a_window_lowered_under_a_running_host_leaves_it_no_proof_until_a_dated_answer() {
+    // A host that keeps running renews every 10 s; the server grants two
+    // minutes, its answers come without the date, and each proof is held to
+    // 30 s from its request. Then the server's window is lowered to 30 s. It
+    // keeps the end it gave last, so the next renewal states that end again
+    // and is held to the proof before it, and every proof from there on ends
+    // here 90 s before the server's end: also once the server's clock has
+    // passed that end, since the end it states then moves on by as much as
+    // each proof does. So from 30 s after the last renewal before the window
+    // was lowered, this host holds no proof, though it neither slept nor
+    // restarted (ADR 0016, Known bounds). One answer with the server's date
+    // places the end where the server has it, and every proof after it ends
+    // with the server's session again. This pins the scope of that gap: a
+    // change that ends it at the kept end fails here, and changes this test
+    // and that text together.
+    let server = Server::new();
+    let origin = serve(server.clone()).await;
+    let mut session = session(&origin);
+    for renewal in 0..3 {
+        let sent = renew_now(&mut session)
+            .await
+            .unwrap_or_else(|error| panic!("before, renewal {renewal}: {error:?}"));
+        assert!(
+            session.authorized_until >= sent + Duration::from_secs(30),
+            "before, renewal {renewal}"
+        );
+        pass(&mut session, &server, SPACING, false);
+    }
+    server.window_ms.store(30_000, Ordering::Release);
+    // Past the end the server kept, two minutes after the last renewal
+    // above, by half a minute.
+    for renewal in 0..15 {
+        renew_now(&mut session)
+            .await
+            .unwrap_or_else(|error| panic!("lowered, renewal {renewal}: {error:?}"));
+        let short = server.session_end().saturating_duration_since(session.authorized_until);
+        assert!(
+            short >= Duration::from_secs(89) && short <= Duration::from_secs(91),
+            "lowered, renewal {renewal}: held {short:?} before the server's end"
+        );
+        // Held to the last proof before the window was lowered: 20 s and
+        // 10 s left, and none from then on.
+        let left = session.authorized_until.saturating_duration_since(Instant::now());
+        assert_eq!(
+            left < Duration::from_secs(1),
+            renewal >= 2,
+            "lowered, renewal {renewal}: {left:?} left"
+        );
+        pass(&mut session, &server, SPACING, false);
+    }
+    server.dated.store(true, Ordering::Release);
+    let sent = renew_now(&mut session).await.unwrap();
+    assert!(
+        session.authorized_until >= sent + Duration::from_secs(28),
+        "dated: held {:?} from its request",
+        session.authorized_until.saturating_duration_since(sent)
+    );
+    assert!(session.authorized_until <= server.session_end(), "dated");
+    pass(&mut session, &server, SPACING, false);
+    server.dated.store(false, Ordering::Release);
+    // The window is still 30 s, so each proof now ends with the server's
+    // session: 30 s from its request, but for the millisecond that the
+    // stated end and this computer's wall clock round away.
+    for renewal in 0..RENEWALS {
+        let sent = renew_now(&mut session)
+            .await
+            .unwrap_or_else(|error| panic!("after a dated answer, renewal {renewal}: {error:?}"));
+        let short = server.session_end().saturating_duration_since(session.authorized_until);
+        assert!(
+            session.authorized_until >= sent + Duration::from_secs(29) && short < Duration::from_secs(1),
+            "after a dated answer, renewal {renewal}: held {:?} from its request, {short:?} before the server's end",
+            session.authorized_until.saturating_duration_since(sent)
+        );
+        pass(&mut session, &server, SPACING, false);
+    }
+    assert!(server.asked.lock().unwrap().iter().all(|window| *window == 120_000));
+}
+
+#[tokio::test]
 async fn an_undated_proof_that_the_owners_token_cut_is_still_held_to_it() {
     // The owner's token ends 50 s from now, and the server ends the session
     // with it: the end it states stops moving on with its clock.
