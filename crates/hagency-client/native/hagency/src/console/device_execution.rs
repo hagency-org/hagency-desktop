@@ -179,6 +179,14 @@ pub struct Lease {
     /// a lease that has none is read with the wall clock alone.
     #[serde(skip)]
     pub held_until: Option<std::time::Instant>,
+    /// Where the lease ends on the wall clock, in this computer's terms:
+    /// `expires_at_ms`, the server's end on the server's clock, or, on a
+    /// clock that is behind the server's, where `held_until` lies on the wall
+    /// clock as it stood when the request went out, when that is earlier
+    /// (see `hagency_core::wall_end`). After a sleep, the wall clock is read
+    /// against it. A lease that has none is read against `expires_at_ms`.
+    #[serde(skip)]
+    pub wall_until_ms: Option<i64>,
 }
 impl Lease {
     pub fn reference(&self) -> LeaseRef {
@@ -358,6 +366,11 @@ pub struct AgentMessageAuthorization {
     /// `message_end`). None until an answer was read.
     #[serde(skip)]
     pub held_until: Option<std::time::Instant>,
+    /// Where it ends on the wall clock, in this computer's terms, as a lease
+    /// does (`Lease::wall_until_ms`). None until an answer was read; then
+    /// `wall_end_ms` reads `valid_until_ms`.
+    #[serde(skip)]
+    pub wall_until_ms: Option<i64>,
 }
 /// The longest a message authorization may last by the server's date.
 const MAX_MESSAGE_AUTHORIZATION_MS: i64 = 60_000;
@@ -399,9 +412,15 @@ fn message_end(
     }
 }
 impl AgentMessageAuthorization {
+    /// Where it ends on the wall clock: in this computer's terms once read
+    /// from an answer, never later than the end the server stated.
+    pub(in crate::console) fn wall_end_ms(&self) -> i64 {
+        self.wall_until_ms.map_or(self.valid_until_ms, |held| held.min(self.valid_until_ms))
+    }
     /// Whether the authorization is for this route and still holds: its end
     /// as counted from its request has not come, and the wall clock, which
-    /// may only end it early, has not passed it either.
+    /// may only end it early, has not passed its end in this computer's terms
+    /// either (`wall_end_ms`).
     pub(super) fn validate(&self, lease: &LeaseRef, binding: &str, generation: i64,
         room: &str, puppet: &str, device_generation: u64, now: i64) -> Result<(), DeviceError> {
         if self.agent_id != lease.agent_id || self.binding_id != binding
@@ -409,7 +428,7 @@ impl AgentMessageAuthorization {
             || self.puppet_mxid != puppet || self.lease_epoch != lease.epoch
             || u64::try_from(self.device_generation).ok() != Some(device_generation)
             || self.held_until.is_none_or(|end| end <= std::time::Instant::now())
-            || self.valid_until_ms <= now
+            || self.wall_end_ms() <= now
         {
             return Err(error(502, "execution_scope_mismatch"));
         }
@@ -894,16 +913,37 @@ fn check_reply(
     // Durable acceptance and historical sent receipts do not permit model replay.
     Ok(())
 }
-/// When a request went out, and the server's time in its answer.
+/// When a request went out, on the monotonic and the wall clock, and the
+/// server's time in its answer.
 #[derive(Clone, Copy)]
 struct AnswerClock {
     started: std::time::Instant,
+    wall_started_ms: u64,
     server_second_ms: Option<u64>,
 }
 impl AnswerClock {
     #[cfg(test)]
     fn undated() -> Self {
-        Self { started: std::time::Instant::now(), server_second_ms: None }
+        Self::at(std::time::Instant::now(), None)
+    }
+    /// A request that went out at `started`, with the wall clock as it reads
+    /// now, and an answer with `server_second_ms`.
+    #[cfg(test)]
+    fn at(started: std::time::Instant, server_second_ms: Option<u64>) -> Self {
+        let wall_started_ms = now_ms().unwrap() as u64;
+        Self { started, wall_started_ms, server_second_ms }
+    }
+    /// Where `end`, the end on the monotonic clock that this answer's count
+    /// gave, lies on the wall clock in this computer's terms, against
+    /// `stated_ms`, the end the server stated on its clock: the earlier one
+    /// (see `hagency_core::wall_end`).
+    fn wall_end(&self, stated_ms: i64, end: std::time::Instant) -> i64 {
+        let held = hagency_core::wall_end::held_wall_end_ms(
+            u64::try_from(stated_ms).unwrap_or(0),
+            self.wall_started_ms,
+            end.saturating_duration_since(self.started),
+        );
+        i64::try_from(held).unwrap_or(i64::MAX)
     }
 }
 /// The device whose proof an answer is held to: `device`, read before the
@@ -1111,6 +1151,7 @@ fn parse_response(
             }
             Ok(DeviceResponse::Lease(Lease {
                 held_until: Some(end),
+                wall_until_ms: Some(clock.wall_end(lease.expires_at_ms, end)),
                 ..lease
             }))
         }
@@ -1177,13 +1218,15 @@ fn parse_response(
         DeviceOperation::AuthorizeMessage { lease, binding_id, binding_generation, room_id, puppet_mxid } => {
             let mut authorization: AgentMessageAuthorization = decode(&value, "authorization")?;
             let local_ms = now_ms()?;
-            authorization.held_until = Some(message_end(
+            let held_until = message_end(
                 authorization.valid_until_ms,
                 clock,
                 std::time::Instant::now(),
                 local_ms,
                 device.valid_until(),
-            )?);
+            )?;
+            authorization.held_until = Some(held_until);
+            authorization.wall_until_ms = Some(clock.wall_end(authorization.valid_until_ms, held_until));
             authorization.validate(lease, binding_id, *binding_generation, room_id, puppet_mxid,
                 device.generation(), local_ms)?;
             Ok(DeviceResponse::MessageAuthorized(authorization))
@@ -1319,8 +1362,10 @@ impl Console {
         let bearer = device
             .bearer()
             .map_err(|_| error(401, "device_authorization_required"))?;
-        // A lease is counted from before its request goes out.
+        // A lease is counted from before its request goes out, and placed on
+        // the wall clock as it read then.
         let started = std::time::Instant::now();
+        let wall_started_ms = u64::try_from(now_ms()?).unwrap_or(0);
         let mut response = client
             .post(
                 server
@@ -1340,6 +1385,7 @@ impl Console {
             })?;
         let clock = AnswerClock {
             started,
+            wall_started_ms,
             server_second_ms: super::server_login::server_date_ms(response.headers()),
         };
         let status = response.status().as_u16();
@@ -1464,10 +1510,7 @@ mod processing_tests {
         let read = |device: &AuthorizedDevice| {
             let answer = answer(30_000);
             let expires = answer["lease"]["expiresAtMs"].as_i64().unwrap();
-            let clock = AnswerClock {
-                started: std::time::Instant::now(),
-                server_second_ms: Some((expires - 30_500) as u64),
-            };
+            let clock = AnswerClock::at(std::time::Instant::now(), Some((expires - 30_500) as u64));
             parse_response(&renew, answer, device, clock)
         };
         let refused = |device: &AuthorizedDevice| {
@@ -1522,7 +1565,7 @@ mod processing_tests {
         assert!(held <= device.valid_until(), "{past:?}");
         assert!(held + Duration::from_millis(500) > device.valid_until());
         // With the date, the window as the local clock reads it is the bound.
-        let dated = AnswerClock { started: std::time::Instant::now(), server_second_ms: Some(1) };
+        let dated = AnswerClock::at(std::time::Instant::now(), Some(1));
         assert_eq!(lease_bound(&device, dated), device.window_until());
         assert_eq!(lease_bound(&device, AnswerClock::undated()), device.valid_until());
         // An undated answer is held to the proof read before its request went
@@ -1558,7 +1601,7 @@ mod processing_tests {
             "deviceGeneration":1,"epoch":3,"expiresAtMs":now_ms().unwrap() + 35_000
         }});
         let started = std::time::Instant::now();
-        let clock = AnswerClock { started, server_second_ms: None };
+        let clock = AnswerClock::at(started, None);
         let Ok(DeviceResponse::Lease(lease)) = parse_response(&renew, answer, &device, clock) else {
             panic!("an undated lease that reads long was refused");
         };
@@ -1570,7 +1613,7 @@ mod processing_tests {
         assert!(held + Duration::from_millis(500) > device.valid_until());
         // What was asked ends it where the wall clock and the proof would not.
         let started = std::time::Instant::now();
-        let clock = AnswerClock { started, server_second_ms: None };
+        let clock = AnswerClock::at(started, None);
         let far = started + Duration::from_secs(3_600);
         assert_eq!(undated_lease_end(far, clock, 30_000), started + Duration::from_secs(30));
         let early = started + Duration::from_secs(10);
@@ -1580,8 +1623,8 @@ mod processing_tests {
     fn a_lease_is_counted_from_its_request_with_the_server_date_and_cut_by_the_wall_clock() {
         let started = std::time::Instant::now();
         let now = started + Duration::from_millis(400);
-        let dated = |second: u64| AnswerClock { started, server_second_ms: Some(second) };
-        let undated = AnswerClock { started, server_second_ms: None };
+        let dated = |second: u64| AnswerClock::at(started, Some(second));
+        let undated = AnswerClock::at(started, None);
         // No proof in hand ends before the lease, unless it is said.
         let far = started + Duration::from_secs(3_600);
         // The server granted 120 s at 1 000 s by its own date. This
@@ -1641,15 +1684,12 @@ mod processing_tests {
         // The server's clock is 5 s ahead of this computer's.
         let server_ms = now_ms().unwrap() + 5_000;
         let second = server_ms - server_ms % 1_000;
-        let clock = AnswerClock {
-            started: std::time::Instant::now(),
-            server_second_ms: Some(second as u64),
-        };
+        let clock = AnswerClock::at(std::time::Instant::now(), Some(second as u64));
         // Read with this computer's clock alone, the lease ends 125 s away,
         // more than was asked, as on a clock that is behind. It is held to
         // what was asked and to the proof in hand, and refused for nothing.
         let started = std::time::Instant::now();
-        let undated = AnswerClock { started, server_second_ms: None };
+        let undated = AnswerClock::at(started, None);
         let Ok(DeviceResponse::Lease(behind)) =
             parse_response(&renew, answer(server_ms + 120_000), &device, undated)
         else {
@@ -1668,15 +1708,18 @@ mod processing_tests {
         let held = lease.held_until.unwrap();
         assert!(held >= clock.started + Duration::from_millis(119_000));
         assert!(held < clock.started + Duration::from_millis(120_000));
+        // On the wall clock it ends in this computer's terms: the server's
+        // end, read on this clock, lies 5 s later than its count runs out.
+        let wall_until = lease.wall_until_ms.unwrap();
+        assert!(wall_until <= clock.wall_started_ms as i64 + 120_000, "{wall_until}");
+        assert!(wall_until < server_ms + 120_000 - 4_000, "{wall_until}");
+        assert!(behind.wall_until_ms.unwrap() <= undated.wall_started_ms as i64 + 120_000);
         // A lease that ends past what was asked and the rounded second is
         // refused, even when this computer's clock, 3 s ahead of the
         // server's, reads it as short enough.
         let local_ms = now_ms().unwrap() - 3_000;
         let slow_second = local_ms - local_ms % 1_000;
-        let slow_server = AnswerClock {
-            started: std::time::Instant::now(),
-            server_second_ms: Some(slow_second as u64),
-        };
+        let slow_server = AnswerClock::at(std::time::Instant::now(), Some(slow_second as u64));
         assert_eq!(
             code(parse_response(&renew, answer(slow_second + 121_500), &device, slow_server)),
             "invalid_execution_response"
@@ -1722,7 +1765,7 @@ mod processing_tests {
             &renew(30_000),
             answer(119_000),
             &device(120_000),
-            AnswerClock { started, server_second_ms: None },
+            AnswerClock::at(started, None),
         ) else {
             panic!("an undated lease that reads long was refused");
         };
@@ -1767,8 +1810,8 @@ mod processing_tests {
     fn a_message_authorization_is_counted_from_its_request_and_cut_by_the_wall_clock() {
         let started = std::time::Instant::now();
         let now = started + Duration::from_millis(400);
-        let dated = |second: u64| AnswerClock { started, server_second_ms: Some(second) };
-        let undated = AnswerClock { started, server_second_ms: None };
+        let dated = |second: u64| AnswerClock::at(started, Some(second));
+        let undated = AnswerClock::at(started, None);
         let far = started + Duration::from_secs(3_600);
         // The server issued 30 s at 1 000 s by its own date. This computer's
         // clock is a minute behind, which read the authorization as 90 s and
@@ -1820,7 +1863,7 @@ mod processing_tests {
             "roomId":"!room:example.test","puppetMxid":"@agent:example.test",
             "encrypted":false,"leaseEpoch":3,"deviceGeneration":1,"validUntilMs":second + 30_000
         }});
-        let clock = AnswerClock { started: std::time::Instant::now(), server_second_ms: Some(second as u64) };
+        let clock = AnswerClock::at(std::time::Instant::now(), Some(second as u64));
         let Ok(DeviceResponse::MessageAuthorized(proof)) =
             parse_response(&op, answer, &device, clock)
         else {
@@ -1829,12 +1872,31 @@ mod processing_tests {
         let held = proof.held_until.unwrap();
         assert!(held >= clock.started + Duration::from_millis(29_000));
         assert!(held < clock.started + Duration::from_millis(30_000));
+        // On the wall clock it ends where its count does, in this computer's
+        // terms, not where the server's end reads on a clock a minute behind.
+        let wall_end = proof.wall_end_ms();
+        assert!(wall_end <= clock.wall_started_ms as i64 + 30_000, "{wall_end}");
+        assert!(wall_end < second + 30_000 - 58_000, "{wall_end}");
+        // The lid closes and opens 40 s later: the count, kept on a clock that
+        // stops in sleep, has most of its 30 s to run, and the server's end,
+        // read on this clock, 50 s. The authorization is over all the same.
+        let woke = clock.wall_started_ms as i64 + 40_000;
+        assert!(proof.held_until.unwrap() > std::time::Instant::now());
+        assert!(
+            proof
+                .validate(
+                    &LeaseRef { agent_id: "agent-a".into(), epoch: 3 },
+                    "binding-a", 4, "!room:example.test", "@agent:example.test", 1, woke,
+                )
+                .is_err()
+        );
+        assert!(woke < second + 30_000);
     }
     #[test]
     fn an_undated_reply_authorization_that_reads_long_is_held_not_refused() {
         let started = std::time::Instant::now();
         let now = started + Duration::from_millis(400);
-        let undated = AnswerClock { started, server_second_ms: None };
+        let undated = AnswerClock::at(started, None);
         let far = started + Duration::from_secs(3_600);
         // Behind a proxy that drops the date, on a clock a minute behind: the
         // server's 30 s read as 90 s. It was refused as

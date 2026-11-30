@@ -8,16 +8,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// A server that grants each renewal the window it asks for, up to two
 /// minutes, never moves a session's end back, and ends none past the owner's
 /// token, as the Hagency server does. Its clock is this computer's wall
-/// clock; the test moves time on by moving back every time that the server
-/// and the session keep (`pass`). Its answers carry its date when `dated`,
-/// and its time in their body when `timed`, to a renewal, and to an identity
-/// check as well when `timed_identity`.
+/// clock, `ahead_ms` ahead of it; the test moves time on by moving back
+/// every time that the server and the session keep (`pass`). Its answers
+/// carry its date when `dated`, and its time in their body when `timed`, to a
+/// renewal, and to an identity check as well when `timed_identity`. They say
+/// that they were not stored, but for an identity check's when
+/// `identity_stored`, as behind a proxy that drops `Cache-Control` there.
 struct Server {
     session_until: AtomicU64,
     token_until: AtomicU64,
+    ahead_ms: AtomicU64,
     dated: AtomicBool,
     timed: AtomicBool,
     timed_identity: AtomicBool,
+    identity_stored: AtomicBool,
     asked: std::sync::Mutex<Vec<u64>>,
 }
 
@@ -26,16 +30,23 @@ impl Server {
         Arc::new(Self {
             session_until: AtomicU64::new(0),
             token_until: AtomicU64::new(u64::MAX),
+            ahead_ms: AtomicU64::new(0),
             dated: AtomicBool::new(false),
             timed: AtomicBool::new(false),
             timed_identity: AtomicBool::new(false),
+            identity_stored: AtomicBool::new(false),
             asked: std::sync::Mutex::new(Vec::new()),
         })
     }
 
+    /// The server's clock now.
+    fn now_ms(&self) -> u64 {
+        wall_now_ms() + self.ahead_ms.load(Ordering::Acquire)
+    }
+
     /// Where its session ends here, by this computer's clocks.
     fn session_end(&self) -> Instant {
-        let left = self.session_until.load(Ordering::Acquire).saturating_sub(wall_now_ms());
+        let left = self.session_until.load(Ordering::Acquire).saturating_sub(self.now_ms());
         Instant::now() + Duration::from_millis(left)
     }
 }
@@ -75,7 +86,8 @@ async fn serve(server: Arc<Server>) -> String {
                     .then(|| value.trim().parse::<u64>().ok())
                     .flatten()
             });
-            let now = wall_now_ms();
+            let now = server.now_ms();
+            let mut stored = false;
             let (status, mut body, timed) = if line.starts_with("POST /hagency/api/v1/sessions/current/renew ") {
                 let asked = asked.unwrap_or(30_000).clamp(30_000, 120_000);
                 server.asked.lock().unwrap().push(asked);
@@ -88,6 +100,7 @@ async fn serve(server: Arc<Server>) -> String {
                     (200, json!({"validUntilMs": end}), server.timed.load(Ordering::Acquire))
                 }
             } else if line.starts_with("GET /hagency/api/v1/identity ") {
+                stored = server.identity_stored.load(Ordering::Acquire);
                 (
                     200,
                     json!({"mxid":"@owner:test","subject":"subject","clientId":"client","issuer":issuer,"userId":"owner",
@@ -105,11 +118,12 @@ async fn serve(server: Arc<Server>) -> String {
             } else {
                 String::new()
             };
+            let unstored = if stored { "" } else { "Cache-Control: no-store\r\n" };
             let body = body.to_string();
             socket
                 .write_all(
                     format!(
-                        "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n{date}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\n{unstored}{date}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     )
                     .as_bytes(),
@@ -140,6 +154,7 @@ fn session(origin: &str) -> RemoteSession {
         full_window: Duration::ZERO,
         sdk_refreshed: None,
         server_clock: ServerClock::of(false),
+        time_read: None,
         invalidated: false,
         binding: Binding {
             origin: origin.into(),
@@ -286,7 +301,8 @@ async fn an_answer_with_the_servers_time_in_its_body_is_dated_without_the_date()
     let sent = renew_now(&mut session).await.unwrap();
     assert_eq!(session.server_clock, ServerClock::Dated);
     // Its identity check carries no time, and holds the proof to 30 s from
-    // its own request.
+    // its own request: the proof is read without the server's time.
+    assert_eq!(session.time_read, Some(false));
     assert!(session.authorized_until >= sent + Duration::from_secs(30));
     assert!(session.authorized_until <= sent + Duration::from_secs(31));
     // With the time in the identity check too, the proof is held to the two
@@ -296,5 +312,111 @@ async fn an_answer_with_the_servers_time_in_its_body_is_dated_without_the_date()
     let sent = renew_now(&mut session).await.unwrap();
     assert!(session.authorized_until >= sent + Duration::from_secs(118));
     assert!(session.authorized_until <= server.session_end());
+    assert_eq!(session.time_read, Some(true));
     assert!(server.asked.lock().unwrap().iter().all(|window| *window == 120_000));
+}
+
+#[tokio::test]
+async fn a_clock_behind_the_servers_ends_a_proof_a_sleep_ran_past() {
+    // The server's clock is two minutes ahead of this one: the end it states
+    // reads two minutes late here.
+    let server = Server::new();
+    server.ahead_ms.store(120_000, Ordering::Release);
+    server.dated.store(true, Ordering::Release);
+    let origin = serve(server.clone()).await;
+    let mut session = session(&origin);
+    let sent = renew_now(&mut session).await.unwrap();
+    // By the server's date, the proof is held to the two minutes granted...
+    assert!(session.authorized_until >= sent + Duration::from_secs(118));
+    // ...and on the wall clock it ends two minutes from the request too, in
+    // this computer's terms, not where the stated end reads on this clock.
+    assert!(session.authorized_until_ms <= wall_now_ms() + 120_000, "{}", session.authorized_until_ms);
+    // The lid closes at once and opens 130 s later: the count, kept on a
+    // clock that stops in sleep, still has two minutes to run, and the stated
+    // end, read on this clock, 110 s. The proof is over all the same.
+    pass(&mut session, &server, Duration::from_secs(130), true);
+    session.follow_wall_clock();
+    assert!(session.authorized_until <= Instant::now());
+    assert!(session.proof_ended());
+}
+
+/// `run`, and what it logged at info level and above on this thread.
+async fn logged<T>(run: impl std::future::Future<Output = T>) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Lines {
+        type Writer = Lines;
+        fn make_writer(&'a self) -> Lines {
+            self.clone()
+        }
+    }
+    let lines = Lines::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(lines.clone())
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .without_time()
+        .finish();
+    let value = {
+        let _logging = tracing::subscriber::set_default(subscriber);
+        run.await
+    };
+    let log = String::from_utf8_lossy(&lines.0.lock().unwrap()).into_owned();
+    (value, log)
+}
+
+const WITHOUT_TIME: &str = "The session's proofs are read without the server's time";
+const WITH_TIME_AGAIN: &str = "The session's proofs are read with the server's time again";
+
+#[tokio::test]
+async fn a_change_in_reading_the_servers_time_is_logged_once_with_the_answer_that_lacked_it() {
+    let server = Server::new();
+    server.dated.store(true, Ordering::Release);
+    let origin = serve(server.clone()).await;
+    let mut session = session(&origin);
+    let ((), log) = logged(async {
+        // A restored session whose first proof is read with the date: nothing
+        // changed that an owner needs to know.
+        renew_now(&mut session).await.unwrap();
+        // The date is dropped on the way: once, however many renewals follow.
+        server.dated.store(false, Ordering::Release);
+        for _ in 0..3 {
+            pass(&mut session, &server, SPACING, false);
+            renew_now(&mut session).await.unwrap();
+        }
+        // It comes back: once.
+        server.dated.store(true, Ordering::Release);
+        for _ in 0..2 {
+            pass(&mut session, &server, SPACING, false);
+            renew_now(&mut session).await.unwrap();
+        }
+        // The renewals carry the server's time in their body, while a proxy
+        // drops `Cache-Control` on the identity check: its date is not taken,
+        // and the proof is read without the time again, by the identity check.
+        server.timed.store(true, Ordering::Release);
+        server.timed_identity.store(true, Ordering::Release);
+        server.identity_stored.store(true, Ordering::Release);
+        for _ in 0..2 {
+            pass(&mut session, &server, SPACING, false);
+            renew_now(&mut session).await.unwrap();
+        }
+    })
+    .await;
+    let lines = |what: &str| log.lines().filter(|line| line.contains(what)).collect::<Vec<_>>();
+    let without = lines(WITHOUT_TIME);
+    assert_eq!(without.len(), 2, "{log}");
+    assert!(without[0].contains("answer=\"renewal\"") && without[0].contains("why=\"no_time\""), "{log}");
+    assert!(without[1].contains("answer=\"identity\"") && without[1].contains("why=\"maybe_stored\""), "{log}");
+    assert!(without.iter().all(|line| line.contains("held_ms=30000")), "{log}");
+    assert_eq!(lines(WITH_TIME_AGAIN).len(), 1, "{log}");
+    assert_eq!(session.time_read, Some(false));
 }

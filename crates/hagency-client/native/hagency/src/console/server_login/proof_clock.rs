@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const MAX_WINDOW_MS: u64 = 31_000;
 /// The window the server trusts a proof for when it grants no longer one,
 /// counted from the moment it handles the request.
-const DEFAULT_WINDOW_MS: u64 = 30_000;
+pub(super) const DEFAULT_WINDOW_MS: u64 = 30_000;
 /// The authorization window this host asks the server for when it renews its
 /// proof. A server that grants no more than the default one ignores the ask.
 /// It is the longest activity lease a process accepts: a lease follows the
@@ -73,6 +73,9 @@ pub(super) struct ProofClock {
     /// Whether the answer says it was not served from a store
     /// (`fresh_answer`), with or without its date.
     fresh: bool,
+    /// Whether the answer carried the server's time at all, as a date or in
+    /// its body, whether or not it was taken (see `untimed`).
+    offered: bool,
 }
 
 /// Whether a response was not served from a cache: it is non-storable, and
@@ -109,6 +112,7 @@ impl ProofClock {
             wall_started_ms: sent.wall_ms,
             server_second_ms: server_date_ms(headers),
             fresh: fresh_answer(headers),
+            offered: headers.contains_key(DATE),
         }
     }
 
@@ -126,11 +130,32 @@ impl ProofClock {
         if let Some(observed) = body["observedAtMs"]
             .as_u64()
             .filter(|ms| *ms > 0 && *ms <= hagency_core::JSON_SAFE_MAX)
-            && (posted || self.fresh)
         {
-            self.server_second_ms = Some(observed);
+            self.offered = true;
+            if posted || self.fresh {
+                self.server_second_ms = Some(observed);
+            }
         }
         self
+    }
+
+    /// Why the answer gave this computer no server's time, when it gave
+    /// none: `no_time`, as it carried neither a date nor a time in its body;
+    /// `maybe_stored`, as it did not say that it was not stored (no
+    /// `Cache-Control: no-store`, or an `Age` other than 0), so that the time
+    /// it carried was not taken; or `unreadable_date`, as its date could not
+    /// be read (more than one, or not a date). A proof read from such an answer
+    /// is held to the default window from its request.
+    pub(super) fn untimed(&self) -> Option<&'static str> {
+        if self.dated() {
+            None
+        } else if !self.offered {
+            Some("no_time")
+        } else if !self.fresh {
+            Some("maybe_stored")
+        } else {
+            Some("unreadable_date")
+        }
     }
 
     /// Whether the answer carried the server's time, in its body or as its
@@ -410,6 +435,7 @@ mod tests {
             wall_started_ms: sent_at(started).wall_ms,
             server_second_ms,
             fresh,
+            offered: server_second_ms.is_some(),
         }
     }
 
@@ -580,6 +606,36 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_without_the_servers_time_says_why() {
+        let started = Instant::now();
+        let untimed = |headers: &HeaderMap, body: &Value, posted: bool| {
+            ProofClock::new(sent_at(started), headers).timed_by(body, posted).untimed()
+        };
+        let timed = serde_json::json!({"observedAtMs": 132_500});
+        let plain = serde_json::json!({});
+        let mut fresh = HeaderMap::new();
+        fresh.insert(CACHE_CONTROL, "no-store".parse().unwrap());
+        // Neither a date nor a time in its body.
+        assert_eq!(untimed(&fresh, &plain, true), Some("no_time"));
+        assert_eq!(untimed(&HeaderMap::new(), &plain, false), Some("no_time"));
+        // A time it carried, but not said to be unstored: an identity check
+        // behind a proxy that drops `Cache-Control` or adds an `Age`.
+        let stored = HeaderMap::new();
+        assert_eq!(untimed(&stored, &timed, false), Some("maybe_stored"));
+        let mut aged = fresh.clone();
+        aged.insert(AGE, "3".parse().unwrap());
+        aged.insert(DATE, "Thu, 01 Jan 1970 00:02:12 GMT".parse().unwrap());
+        assert_eq!(untimed(&aged, &plain, true), Some("maybe_stored"));
+        // A date that cannot be read.
+        let mut unreadable = fresh.clone();
+        unreadable.insert(DATE, "yesterday".parse().unwrap());
+        assert_eq!(untimed(&unreadable, &plain, true), Some("unreadable_date"));
+        // Read with the server's time, there is nothing to say.
+        assert_eq!(untimed(&stored, &timed, true), None);
+        assert_eq!(untimed(&fresh, &timed, false), None);
+    }
+
+    #[test]
     fn a_proof_is_expiring_by_the_end_the_server_counted_not_by_a_clock_that_is_ahead() {
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
         let started = Instant::now();
@@ -677,6 +733,7 @@ mod tests {
                 wall_started_ms: now_ms - 60_000,
                 server_second_ms: second,
                 fresh: true,
+                offered: second.is_some(),
             };
             assert_eq!(slept.bounds(&proof).unwrap_err(), ACROSS_SLEEP, "{second:?}");
             assert_eq!(slept.deadline(&proof).unwrap_err(), ACROSS_SLEEP, "{second:?}");
