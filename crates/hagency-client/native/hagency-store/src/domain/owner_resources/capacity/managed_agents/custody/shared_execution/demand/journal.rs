@@ -326,6 +326,10 @@ impl OwnerResourceRegistry {
     }
     /// Restriction only. A later fresh authenticated Run revision is needed to
     /// admit a newer offer; nothing here clears old fences or process history.
+    /// Built into tests only: in the daemon, only an owner's Stop writes
+    /// `stopped_through`, as its command is saved (`prepare_shared_demand_stop`,
+    /// `prepare_local_owner_demand_stop`).
+    #[cfg(test)]
     pub async fn stop_shared_demand_revision(
         &self,
         authority: ManagedCleanupAuthority,

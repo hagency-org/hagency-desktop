@@ -1464,9 +1464,11 @@ async fn shared_demand_v2_a_refused_retry_gives_its_place_back_when_its_event_en
 /// longer holds the Agent, which leaves the Agent's Run as it was. Kept as
 /// the message's end, it leaves that Run open here: the Agent's message
 /// started before it still gets its process, and the Agent's next message
-/// in the same Run is taken. Only an owner's Stop closes the Run here
-/// (`stop_shared_demand_revision`, which nothing but the Stop's own steps
-/// call), and then neither goes on.
+/// in the same Run is taken. Only an owner's Stop closes the Run here, and
+/// then neither goes on. The Stop writes the Run's `stopped_through` as its
+/// command is saved (`prepare_shared_demand_stop`,
+/// `prepare_local_owner_demand_stop`); this test writes it with
+/// `stop_shared_demand_revision`, which is built into tests only.
 #[tokio::test]
 async fn shared_demand_v2_a_cancelled_message_leaves_its_run_open() {
     for owner_stopped in [false, true] {

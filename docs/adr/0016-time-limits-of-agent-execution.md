@@ -875,6 +875,12 @@ the sender has.
   as long as the Agent's reservation lasts. Only the end of the
   reservation, or the same start sent again and made, would end the wait;
   there is no other way out.
+- A host before Desktop #304, 0.5.0-rc.19 included, reads every
+  `cancelled` end as an owner's Stop (rule 3). When a message ends so
+  because its room no longer holds the Agent, the Agent stops on that host:
+  its turns in every room end, and it takes no later message until the
+  owner presses Stop and Run again. Hosts are upgraded before pooled Agents
+  are removed from rooms.
 - A reader who did not send a message that arrived while its Agent was
   stopped keeps reading that the Agent is paused after it runs again, in
   an encrypted room as in a plain one (rule 5).
@@ -948,6 +954,37 @@ the sender has.
   messages are read at a time than the room's read lists that say nothing
   here, 32 at most. A server that cannot narrow a read to a scope is not
   asked. The notice speaks of the messages its own read lists.
+- A run card says what the Agent's computer last edited into it. That
+  computer saves the card's end before it reports the run, but publishes it
+  on its own, so the status can say first how the run ended. A computer that
+  is away when its run ends, as when its lease lapsed while it slept or was
+  cut off, edits the card once it is back. One whose Agent device is revoked
+  first edits it with the Agent's newer device on that computer, once that
+  device is in use there (Desktop #303); one that never comes back, or where
+  the Agent gets no newer device, never does. On the Desktop of the
+  message's sender, a card that still says the run goes on shows the end
+  that the message's status implies, with no input: a run that failed
+  failed, or stopped when the card says it is stopping; one whose reply was
+  delivered completed, and shows no card, as a run that completed does; and
+  one whose outcome is unknown, or whose reply's delivery is, went offline.
+  A reply that waits for delivery says nothing yet. The Desktop keeps that
+  end in memory from the read that says it, whether the card is on screen or
+  not (a card that arrives after that read takes it from the next read that
+  lists the message, or when it is drawn while one does), also when no read
+  lists the message any more (16 newer messages that say something here push
+  it out of the room's read) and when a later row no longer says it, as when
+  a run whose outcome was unknown records its result late. Nothing is
+  written to the card: an edit of the Agent's that ends the run shows as it
+  says, and one that says the run goes on shows so until a read says again
+  how it ended. While the card shows such an end, an action of the sender's
+  that has no receipt reads as unconfirmed, as the Agent's end would have
+  it; and the notice reads a run that failed while its card says it is
+  stopping as stopped, as the card does. After a restart the card says the
+  run goes on until a read lists the message again, or, when none does,
+  until the computer is back. Every other reader's card says the run goes on
+  until the computer is back: only the sender is shown this change, as the
+  status shows the message's row to no other reader but the owner of the
+  Agent's computer.
 - What a device knows of messages sent again is kept for 1024 entries,
   one for each message and Agent it was sent again to. Past that, the
   oldest entries of rooms of which no timeline is read on the device are
@@ -1088,13 +1125,21 @@ the sender has.
   this computer held no proof until an answer carried the date again, the
   computer slept again or the process restarted: owned Agents stopped as
   not authorized, running pooled turns lost their leases and were fenced
-  for good, and nothing new started. The same still happens, by the
-  difference, when the server grants less than its session had left at the
-  first proof: after its configured window was lowered while a longer end
-  it gave still stands. Behind a proxy that drops the date, lower the
-  window only with no computer of the owner's hosting, or when the server
-  puts its time in the body of its answers. A server that does (rule 4) has
-  no such gap: every proof is read with its time.
+  for good, and nothing new started. The same still happens when the server
+  grants less than its session has left: after its configured window was
+  lowered while a longer end it gave still stands. A renewal whose answer
+  states that end again is held to the proof before it, itself held to 30
+  seconds from its request, and every proof from there on ends here short of
+  the server's end by what the session had left beyond those 30 seconds. That
+  carries on after the server's clock has passed that end: the end it states
+  then moves on as its clock does, and each proof by as much. It happens to a
+  computer that keeps running as well as to one that restarts or wakes: from
+  30 seconds after the request of that proof before, it holds no proof until
+  an answer carries the server's time, or until it sleeps or restarts once
+  that end has passed. Behind a proxy that drops the date, lower the window
+  only with no computer of the owner's hosting, or when the server puts its
+  time in the body of its answers. A server that does (rule 4) has no such
+  gap: every proof is read with its time.
 - Without the date a clock ahead is read from the round trip: a proof that
   this computer's clock reads as over by more than the request took and 2
   seconds more. That shows the clock ahead by more than 2 seconds plus what
@@ -1279,6 +1324,9 @@ point is in the release notes. Pull requests named "in review" are open.
 | 5, 6. The Desktop and the Agent's computer read whom an encrypted message is for by one rule | implemented (Desktop #283) |
 | 5, 6. An encrypted message for a paused or stopped Agent reads as a plain one; the device that sent a message again tells the server, so every device of its sender says it was sent again and offers nothing for it | implemented (Desktop #285); needs a server that keeps these (server #122); a server without the record keeps only the new message's name, read by the devices that load it, as before |
 | 5, 6. The card on the reader's own message says that its run's outcome, or its reply's delivery, is unknown, in the notice's words, with the review of the original task records or who can review them; a message whose run began and failed is read in its own scope no more | implemented (Desktop #296) |
+| 6. A run card that says its run goes on shows the run as gone offline on the Desktop of the message's sender once the message's status says the run is over or its outcome unknown (until Desktop #300); the Agent's later edit that ends the run shows as it says | implemented (Desktop #298); every other reader's card says the run goes on until the Agent's computer is back (Known bounds) |
+| 6. The run card of a run that the status of its sender's message says ended shows the end that row implies (failed, or stopped when the card says it is stopping; completed; gone offline for an unknown outcome or delivery), and keeps it in memory until the Agent edits the card, also when no read lists the message any more (for a card drawn while a read said it, until Desktop #303) | implemented (Desktop #300); after a restart the card says the run goes on until a read lists the message again (Known bounds) |
+| 6. The end that a read of the status of the sender's message says of its run is kept from that read on, also for a run card that is not on screen; while a card shows such an end, an action of the sender's that has no receipt reads as unconfirmed; the notice reads a run that failed while its card says it is stopping as stopped, as the card does | implemented (Desktop #303) |
 | 2, 3. The lease's renewal is made before a turn's start when it is due or falls due within the start's asks (8 seconds), in all five drivers; the asks still end at the latest moment of that renewal, and the line that ends them says what ended them; work that ends before the start is asked is named with the step it ended at | implemented (Desktop #278, #282); the renewed lease leaves the asks 5 to 10 seconds, so 2 to 4 asks, and under a 30-second window a first ask that waits out its 15-second timeout gets no second ask, and its message stays unknown (Known bounds) |
 | 3. A message whose intake ended `blocked` has an end the daemon keeps, so it frees its place in the queue; the saved first start of a message blocked for its allowance before that start reached the server is sent again once a budget is applied here, so that the server's refusal for the budget gives its place back | implemented (Desktop #280); the server refuses such a start for the budget before it reads the message's state (pinned by a test in server #121) |
 | 5, 6. A message for an Agent that messages saying nothing here push out of a full read of the room is read in its own scope: for an Agent that a row of the room named or that the message mentions by its Agent ID, never for a reply in a thread, and no more once its rows there are final | implemented (Desktop #285, #289); a read lists the messages that no computer may ever read besides its 16 (server #127), and the rows do not tell those apart, so a read counts as full also when they fill it (Known bounds) |

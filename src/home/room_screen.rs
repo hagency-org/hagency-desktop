@@ -6531,13 +6531,17 @@ fn populate_agent_run_cards(
     kind: &TimelineKind,
 ) {
     use super::agent_run_card::AgentRunCardWidgetRefExt;
+    // A run that the status of the reader's own message says ended shows that
+    // end, also while its card says it goes on (`run_controls::shown_for_event`).
+    let room = kind.room_id();
     let entries = event
         .event_id()
         .map(|id| {
-            crate::hagency::run_controls::for_event(
-                kind.room_id(),
+            crate::hagency::run_controls::shown_for_event(
+                room,
                 id.as_str(),
                 matches!(kind, TimelineKind::MainRoom { .. }),
+                |event| crate::hagency::resend_offers::shown_rows(room.as_str(), event),
             )
         })
         .unwrap_or_default();
