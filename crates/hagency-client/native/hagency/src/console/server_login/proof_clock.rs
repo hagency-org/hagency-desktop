@@ -10,22 +10,20 @@ const DEFAULT_WINDOW_MS: u64 = 30_000;
 /// proof. A server that grants no more than the default one ignores the ask.
 /// It is the longest activity lease a process accepts: a lease follows the
 /// window, and one constant says how long both may be.
+///
+/// Every renewal asks for it, whatever the answers so far said of the
+/// server's clock: how long a proof is held here depends only on what its
+/// answer lets this host read (see `ProofClock::timed_by`). An answer without
+/// the server's time is held to the default window from its request, and the
+/// end the server states moves on with the server's clock from one renewal to
+/// the next, which is what an undated proof is read against (see `read_proof`
+/// in `server_login`). Asking for less after such an answer left the end the
+/// server had given to an earlier ask standing, and each undated proof after
+/// it was held to the first one's end.
 pub(super) const REQUESTED_WINDOW_MS: u64 =
     hagency_runtime::owned::LONGEST_ACTIVITY_LEASE.as_millis() as u64;
 /// The longest window of a proof from a server that granted what was asked.
 const MAX_REQUESTED_WINDOW_MS: u64 = REQUESTED_WINDOW_MS + 1_000;
-/// The window a renewal asks for: the longer one after an answer that carried
-/// the server's date, and the default one after an answer without it. Only
-/// the date can show a longer window, and an undated proof is held to the
-/// default one (see `renewed_remaining_ms`): a server that grants what is asked then
-/// gives what this host can hold, and the next dated answer asks for more.
-pub(super) fn requested_window_ms(dated: bool) -> u64 {
-    if dated {
-        REQUESTED_WINDOW_MS
-    } else {
-        DEFAULT_WINDOW_MS
-    }
-}
 /// A proof the server still holds but this computer's clock reads as over:
 /// the clock is ahead of the server's by the whole window. By the server's
 /// date that is read directly; without it, from a fresh answer whose proof
@@ -69,6 +67,8 @@ pub(super) struct ProofClock {
     started: Instant,
     /// The wall clock when the request went out (see `Sent`).
     wall_started_ms: u64,
+    /// The server's time in the answer, read as the date is, cut to its
+    /// second: the time in its body (`timed_by`), or else its date.
     server_second_ms: Option<u64>,
     /// Whether the answer says it was not served from a store
     /// (`fresh_answer`), with or without its date.
@@ -112,7 +112,29 @@ impl ProofClock {
         }
     }
 
-    /// Whether the answer carried the server's date.
+    /// Takes the server's time from the body of the answer, `observedAtMs`,
+    /// in place of its date, which a proxy may drop. The server reads it on
+    /// the clock it counts the session's end on, once it has stored that
+    /// end, so no earlier than the time the end was counted from. It is read
+    /// as the date is, the second the date rounds away charged too although
+    /// it is in milliseconds: one rule for both, and either can only end a
+    /// proof early. It is taken from the answer to a request
+    /// that no store serves, `posted`, and from another one only when that
+    /// says it was not stored, as the date is. A body without it leaves the
+    /// date, or none.
+    pub(super) fn timed_by(mut self, body: &Value, posted: bool) -> Self {
+        if let Some(observed) = body["observedAtMs"]
+            .as_u64()
+            .filter(|ms| *ms > 0 && *ms <= hagency_core::JSON_SAFE_MAX)
+            && (posted || self.fresh)
+        {
+            self.server_second_ms = Some(observed);
+        }
+        self
+    }
+
+    /// Whether the answer carried the server's time, in its body or as its
+    /// date.
     pub(super) fn dated(&self) -> bool {
         self.server_second_ms.is_some()
     }
@@ -325,7 +347,7 @@ fn remaining_ms(
 /// ends sooner, as one does near the token's own expiry, and keeps the end it
 /// had: the renewal holds such an answer to where an earlier read places that
 /// end (see `read_proof` in `server_login`). The next renewal asks for the
-/// default window only (see `requested_window_ms`).
+/// longer window all the same (see `REQUESTED_WINDOW_MS`).
 fn renewed_remaining_ms(
     until: u64,
     local_ms: u64,
@@ -522,6 +544,42 @@ mod tests {
     }
 
     #[test]
+    fn the_servers_time_in_the_body_is_read_in_place_of_its_date() {
+        let started = Instant::now();
+        let read = |headers: &HeaderMap, body: &Value, posted: bool| {
+            ProofClock::new(sent_at(started), headers).timed_by(body, posted).server_second_ms
+        };
+        let body = serde_json::json!({"validUntilMs": 252_500, "observedAtMs": 132_500});
+        let mut fresh = HeaderMap::new();
+        fresh.insert(CACHE_CONTROL, "no-store".parse().unwrap());
+        fresh.insert(DATE, "Thu, 01 Jan 1970 00:02:12 GMT".parse().unwrap());
+        // In place of the date, to the millisecond it gives.
+        assert_eq!(read(&fresh, &body, true), Some(132_500));
+        // Behind a proxy that drops the date, the answer is dated all the same.
+        fresh.remove(DATE);
+        assert!(ProofClock::new(sent_at(started), &fresh).timed_by(&body, false).dated());
+        assert_eq!(read(&fresh, &body, false), Some(132_500));
+        // An answer that does not say it was not stored gives it only to a
+        // request that no store serves.
+        let stored = HeaderMap::new();
+        assert_eq!(read(&stored, &body, false), None);
+        assert_eq!(read(&stored, &body, true), Some(132_500));
+        // A body without it, or with one that is no time, leaves the date, or
+        // none.
+        for other in [
+            serde_json::json!({"validUntilMs": 252_500}),
+            serde_json::json!({"observedAtMs": 0}),
+            serde_json::json!({"observedAtMs": -1}),
+            serde_json::json!({"observedAtMs": "132500"}),
+            serde_json::json!({"observedAtMs": hagency_core::JSON_SAFE_MAX + 1}),
+        ] {
+            assert_eq!(read(&stored, &other, true), None, "{other}");
+        }
+        fresh.insert(DATE, "Thu, 01 Jan 1970 00:02:12 GMT".parse().unwrap());
+        assert_eq!(read(&fresh, &serde_json::json!({}), true), Some(132_000));
+    }
+
+    #[test]
     fn a_proof_is_expiring_by_the_end_the_server_counted_not_by_a_clock_that_is_ahead() {
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
         let started = Instant::now();
@@ -713,8 +771,5 @@ mod tests {
         let within = undated.deadline_ms(now_ms + 20_000).unwrap();
         assert!(within > Instant::now() + Duration::from_secs(19));
         assert!(within < Instant::now() + Duration::from_secs(21));
-        // Until a dated answer comes, a renewal asks for no more.
-        assert_eq!(requested_window_ms(false), DEFAULT_WINDOW_MS);
-        assert_eq!(requested_window_ms(true), REQUESTED_WINDOW_MS);
     }
 }

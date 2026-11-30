@@ -1481,6 +1481,20 @@ fn lease_deadline(lease: &Lease, now: Instant, local_ms: i64) -> Result<Instant,
     }
     Ok(end)
 }
+/// Why the heartbeat stops when a renewal of `lease`, or the check of the
+/// device after it, was decided against with `reason`, read at `now` with the
+/// wall clock at `local_ms`. A lease that is over by then, as when the answer
+/// came after a sleep through its end, is named as `lease_over` names it: the
+/// proof the request went out under ended with it, and this computer's check
+/// of that proof once the answer came, or the server's, refuses it for that
+/// alone. Otherwise `reason` stands.
+fn refused(lease: &Lease, reason: &'static str, now: Instant, local_ms: i64) -> &'static str {
+    if lease_deadline(lease, now, local_ms).is_err() {
+        lease_over(lease, now)
+    } else {
+        reason
+    }
+}
 fn heartbeat_next(now: Instant, expiry: Instant) -> Instant {
     now + Duration::from_secs(5).min(expiry.saturating_duration_since(now) / 2)
 }
@@ -1522,10 +1536,13 @@ async fn heartbeat(
                     _=tokio::time::sleep_until(next.min(expiry).into())=>{}}
                     continue;
                 }
-                // Asked again, the same answer reads the same: the runtime
-                // stops now and says why, rather than once the lease is gone.
-                Err(error) if error.code == CLOCK_AHEAD => break CLOCK_AHEAD,
-                _ => break "lease_renewal_rejected",
+                // Asked again, a clock ahead reads the same: the runtime stops
+                // now and says why, rather than once the lease is gone.
+                Err(error) => {
+                    let reason = if error.code == CLOCK_AHEAD { CLOCK_AHEAD } else { "lease_renewal_rejected" };
+                    break refused(&lease, reason, Instant::now(), wall_ms());
+                }
+                Ok(_) => break "lease_renewal_rejected",
             };
             lease = value;
             // The successful renewal replaces the lease deadline. Waiting for a
@@ -1556,8 +1573,8 @@ async fn heartbeat(
                     tokio::select! { biased; _=canceled(&mut receiver)=>return, _=tokio::time::sleep_until(next.min(fresh_expiry).into())=>{} }
                     continue;
                 }
-                Err(super::Error::ClockAhead) => break CLOCK_AHEAD,
-                _ => break "device_authorization_required",
+                Err(super::Error::ClockAhead) => break refused(&lease, CLOCK_AHEAD, Instant::now(), wall_ms()),
+                _ => break refused(&lease, "device_authorization_required", Instant::now(), wall_ms()),
             };
             refresh_unanswered = None;
             if fresh.origin() != device.origin()
@@ -6917,6 +6934,42 @@ for raw in sys.stdin:
             heartbeat_result(0, Err(RuntimeError::Stopped)),
             Err(RuntimeError::Stopped)
         ));
+    }
+    #[test]
+    fn a_renewal_refused_once_a_sleep_ran_past_the_lease_names_the_lease_elapsed() {
+        let now = Instant::now();
+        let lease = |expires_at_ms: i64, held_until: Option<Instant>| Lease {
+            agent_id: "agent-a".into(),
+            owner_user_id: "uid".into(),
+            device_id: "device-a".into(),
+            device_generation: 1,
+            epoch: 1,
+            expires_at_ms,
+            held_until,
+        };
+        // The renewal went out before the lid closed, and its answer came
+        // after the wake, past the lease's end by the wall clock while its
+        // count, kept on a clock that stops in sleep, has 20 s to run. The
+        // device's check of its proof, which ended as well, refused it.
+        let slept = lease(1_100_000, Some(now + Duration::from_secs(20)));
+        for reason in ["lease_renewal_rejected", "device_authorization_required", CLOCK_AHEAD] {
+            assert_eq!(refused(&slept, reason, now, 1_100_500), LEASE_ELAPSED, "{reason}");
+        }
+        assert_eq!(
+            failure_code(&heartbeat_result(5, Ok(()))),
+            Some("execution_lease_elapsed")
+        );
+        // A lease whose count ran out is named as before.
+        let unrenewed = lease(1_100_000, Some(now));
+        assert_eq!(
+            refused(&unrenewed, "lease_renewal_rejected", now, 1_100_000),
+            "lease_deadline_elapsed"
+        );
+        // Within the lease, the refusal is named as it was.
+        let running = lease(1_120_000, Some(now + Duration::from_secs(20)));
+        for reason in ["lease_renewal_rejected", "device_authorization_required", CLOCK_AHEAD] {
+            assert_eq!(refused(&running, reason, now, 1_100_000), reason);
+        }
     }
     #[test]
     fn a_lease_the_wall_clock_ended_ahead_of_its_count_is_named_as_elapsed() {

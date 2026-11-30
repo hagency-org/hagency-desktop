@@ -72,6 +72,7 @@ impl ServerLogin {
                     );
                     "server_unavailable"
                 })?,
+            true,
         )
         .await?;
         let grant_took = grant_sent.at.elapsed();
@@ -238,6 +239,10 @@ mod tests {
     /// The server's clock is forty seconds behind this computer's: its
     /// thirty-second proofs read here as over by ten seconds. Dated.
     const SERVER_CLOCK_40_SECONDS_BEHIND: u16 = 16;
+    /// As `GRANTED_AS_ASKED_UNDATED`, and the server's answers to a sign-in,
+    /// a renewal and an identity check carry its time in their body
+    /// (`observedAtMs`), which a proxy that drops the date leaves.
+    const GRANTED_AS_ASKED_TIMED: u16 = 17;
     struct Source {
         token: std::sync::Mutex<String>,
         current: Arc<AtomicBool>,
@@ -510,7 +515,8 @@ mod tests {
                     } else {
                         SystemTime::now()
                     };
-                    let as_asked = behavior.load(Ordering::Acquire) == GRANTED_AS_ASKED_UNDATED;
+                    let timed = behavior.load(Ordering::Acquire) == GRANTED_AS_ASKED_TIMED;
+                    let as_asked = timed || behavior.load(Ordering::Acquire) == GRANTED_AS_ASKED_UNDATED;
                     let window_ms: u64 = if behavior.load(Ordering::Acquire) == TWO_MINUTE_WINDOW {
                         120_000
                     } else if as_asked && path == "/hagency/api/v1/sessions/current/renew" {
@@ -633,7 +639,19 @@ mod tests {
                     } else {
                         200
                     };
-                    let value = if status == 200 {
+                    let value = if status == 200 && timed && matches!(
+                        path.as_str(),
+                        "/hagency/api/v1/sessions/pasion"
+                            | "/hagency/api/v1/sessions/current/renew"
+                            | "/hagency/api/v1/identity"
+                    ) {
+                        let mut value = value;
+                        value["observedAtMs"] = json!(server_now
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis() as u64);
+                        value
+                    } else if status == 200 {
                         value
                     } else {
                         json!({"code":if status==401 {"sign_in_required"} else {"server_unavailable"}})
@@ -644,7 +662,7 @@ mod tests {
                         || mode == SERVER_CLOCK_40_SECONDS_BEHIND
                     {
                         format!("Date: {}\r\nCache-Control: no-store\r\n", httpdate::fmt_http_date(server_now))
-                    } else if mode == GRANTED_AS_ASKED_UNDATED {
+                    } else if mode == GRANTED_AS_ASKED_UNDATED || mode == GRANTED_AS_ASKED_TIMED {
                         "Cache-Control: no-store\r\n".to_owned()
                     } else {
                         String::new()
@@ -1202,7 +1220,7 @@ mod tests {
     }
     /// Signs in behind a proxy that drops the date, on a server that grants
     /// two minutes when asked, renews twice, and checks that each renewal
-    /// asked for the default window and that the proof is held to 30 s from
+    /// asked for the longer window and that the proof is held to 30 s from
     /// the later request. The grant and each renewal reach the server
     /// `grant_ms` and `renewal_ms` late, or their answers come back that late.
     async fn undated_sign_in_keeps_a_proof(grant_ms: u64, renewal_ms: u64, late_answers: bool) {
@@ -1242,19 +1260,17 @@ mod tests {
         );
         let windows = renewal_windows(&requests);
         assert!(windows.len() >= 2, "{windows:?}");
-        assert!(windows.iter().all(|window| window == "30000"), "{windows:?}");
+        assert!(windows.iter().all(|window| window == "120000"), "{windows:?}");
         native.shutdown().await;
         task.abort();
     }
     #[tokio::test]
-    async fn a_sign_in_without_the_servers_date_asks_for_the_default_window_and_keeps_a_proof() {
+    async fn a_sign_in_without_the_servers_date_asks_for_the_longer_window_and_keeps_a_proof() {
         // Behind a proxy that drops the date, on a server that grants two
-        // minutes when asked. The session started as if its answers had been
-        // dated: the first renewal asked for 120 s and was granted it, which
-        // this host could not read, and held its proof to 30 s from that
-        // request. The renewals after it asked for 30 s, the server kept the
-        // end it had given, and each proof was held to the first one's end:
-        // for about a minute the host had no proof, and every lease ended.
+        // minutes when asked. A renewal asked for 120 s and was granted it,
+        // which this host could not read, and held its proof to 30 s from
+        // that request. Renewals that asked for less after it were held to
+        // its end while the server kept the end it had given.
         // A grant that reached the server late placed the session's end that
         // much later than its proof here, and each renewal after it read as
         // one whose end moved on by less than the time that passed: its proof
@@ -1272,6 +1288,41 @@ mod tests {
             undated_sign_in_keeps_a_proof(0, renewal_ms, false).await;
         }
         undated_sign_in_keeps_a_proof(0, 2_000, true).await;
+    }
+    #[tokio::test]
+    async fn a_sign_in_whose_answers_carry_the_servers_time_in_their_body_holds_the_longer_window() {
+        // Behind a proxy that drops the date, the server's time in the body
+        // of its answers shows the two minutes it grants: the session starts
+        // dated, and its proof is held to the window, not to 30 s.
+        let mode = Arc::new(std::sync::atomic::AtomicU16::new(GRANTED_AS_ASKED_TIMED));
+        let (origin, requests, task) = fixture_controlled("@owner:test", None, mode).await;
+        let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let source = Arc::new(Source {
+            token: std::sync::Mutex::new("sdk-first".into()),
+            current: Arc::new(AtomicBool::new(true)),
+            error_code: "matrix_account_changed",
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            refreshes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let native = NativeOwner::open_with_matrix(
+            &root.path().join("state"),
+            &origin,
+            "@owner:test",
+            source,
+        )
+        .await
+        .unwrap();
+        let login = &native.test_console().0.server_login;
+        let sent = Instant::now();
+        login.forget_recent_check().await;
+        let device = login.authorized_device().await.unwrap();
+        // Two minutes from the request, less the second a date rounds away
+        // and the identity check's round trip.
+        assert!(device.valid_until >= sent + Duration::from_secs(118), "{:?}", device.valid_until - sent);
+        let windows = renewal_windows(&requests);
+        assert!(!windows.is_empty() && windows.iter().all(|window| window == "120000"), "{windows:?}");
+        native.shutdown().await;
+        task.abort();
     }
     #[tokio::test]
     async fn a_sign_in_on_a_clock_ahead_by_the_whole_window_names_it() {

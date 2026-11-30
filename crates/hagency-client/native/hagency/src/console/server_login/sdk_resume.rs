@@ -376,8 +376,7 @@ impl ServerLogin {
             clock_allowance: std::time::Duration::ZERO,
             full_window: std::time::Duration::ZERO,
             sdk_refreshed: None,
-            // No answer made this session: its first renewal asks for the
-            // default window, and the one after a dated answer for more.
+            // No answer made this session.
             server_clock: ServerClock::of(false),
             invalidated: false,
             binding: record.binding.clone(),
@@ -410,7 +409,7 @@ impl ServerLogin {
                 .map_err(|_| "local_state_unavailable")?;
             return Err("sign_in_required");
         }
-        let (value, clock) = proof_response(sent, response).await.map_err(|code| match code {
+        let (value, clock) = proof_response(sent, response, false).await.map_err(|code| match code {
             "sign_in_required" | "authorization_expired" | "authentication_required" => {
                 "sign_in_required"
             }
