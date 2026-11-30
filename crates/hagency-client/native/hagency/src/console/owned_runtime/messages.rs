@@ -304,7 +304,9 @@ pub(in crate::console) struct PersonalReportPermit {
     room_id: String,
     puppet: String,
     encrypted: bool,
-    valid_until_ms: i64,
+    /// Where the proof ends on the wall clock, in this computer's terms
+    /// (`AgentMessageAuthorization::wall_end_ms`).
+    wall_until_ms: i64,
     deadline: std::time::Instant,
 }
 impl PersonalReportPermit {
@@ -321,16 +323,17 @@ impl PersonalReportPermit {
         proof.validate(lease, &dispatch.binding_id, dispatch.binding_generation,
             &dispatch.room_id, puppet, generation, now).map_err(|_| ())?;
         let route = Route::personal(dispatch, execution).ok_or(())?;
-        let remaining = u64::try_from(proof.valid_until_ms.checked_sub(now).ok_or(())?).map_err(|_| ())?;
+        let wall_until_ms = proof.wall_end_ms();
+        let remaining = u64::try_from(wall_until_ms.checked_sub(now).ok_or(())?).map_err(|_| ())?;
         let by_wall = std::time::Instant::now().checked_add(std::time::Duration::from_millis(remaining)).ok_or(())?;
         // Counted from its request; the wall clock may only end it earlier.
         let deadline = proof.held_until.ok_or(())?.min(by_wall);
         Ok(Self { route_id: route.id, room_id: route.room_id, puppet: puppet.into(),
-            encrypted: proof.encrypted, valid_until_ms: proof.valid_until_ms, deadline })
+            encrypted: proof.encrypted, wall_until_ms, deadline })
     }
     fn allows(&self, route: &Route, puppet: &str, now: i64) -> bool {
         self.route_id == route.id && self.room_id == route.room_id
-            && self.puppet == puppet && self.valid_until_ms > now && std::time::Instant::now() < self.deadline
+            && self.puppet == puppet && self.wall_until_ms > now && std::time::Instant::now() < self.deadline
     }
 }
 impl Outbox {
@@ -685,7 +688,7 @@ impl Outbox {
         }
         // Do not let a slow room-state check continue into a send after this
         // proof expires. A request already in flight remains an unknown send.
-        let wall_remaining = u64::try_from(permit.valid_until_ms.checked_sub(super::wall_ms()).ok_or(())?)
+        let wall_remaining = u64::try_from(permit.wall_until_ms.checked_sub(super::wall_ms()).ok_or(())?)
             .map_err(|_| ())?;
         let timeout = permit.deadline.saturating_duration_since(std::time::Instant::now())
             .min(std::time::Duration::from_millis(wall_remaining))
@@ -1133,7 +1136,7 @@ mod tests {
         let mut proof = AgentMessageAuthorization { agent_id: "agent".into(), binding_id: "binding".into(),
             binding_generation: 4, room_id: "!room:test".into(), puppet_mxid: "@agent:test".into(),
             encrypted: true, lease_epoch: 3, device_generation: 2, valid_until_ms: 40_000,
-            held_until: Some(counted) };
+            held_until: Some(counted), wall_until_ms: None };
         let permit = PersonalReportPermit::new(&proof, &lease, &dispatch, "execution", 2,
             "@agent:test", 10_000).unwrap();
         // The 30 s the wall clock reads are cut to the 20 s counted from the
@@ -1147,6 +1150,18 @@ mod tests {
         let early = PersonalReportPermit::new(&proof, &lease, &dispatch, "execution", 2,
             "@agent:test", 35_000).unwrap();
         assert!(early.deadline <= std::time::Instant::now() + std::time::Duration::from_secs(5));
+        // On a clock 20 s behind the server's, it ends at 20 s in this
+        // computer's terms. After a sleep to 25 s, with the count still
+        // running, the server's end of 40 s, read on this clock, would have
+        // let it send for 15 s more.
+        proof.wall_until_ms = Some(20_000);
+        let behind = PersonalReportPermit::new(&proof, &lease, &dispatch, "execution", 2,
+            "@agent:test", 10_000).unwrap();
+        assert!(behind.allows(&route, "@agent:test", 19_000));
+        assert!(!behind.allows(&route, "@agent:test", 25_000));
+        assert!(PersonalReportPermit::new(&proof, &lease, &dispatch, "execution", 2,
+            "@agent:test", 25_000).is_err());
+        proof.wall_until_ms = None;
         // One not counted from an answer is not taken.
         proof.held_until = None;
         assert!(PersonalReportPermit::new(&proof, &lease, &dispatch, "execution", 2, "@agent:test", 10_000).is_err());

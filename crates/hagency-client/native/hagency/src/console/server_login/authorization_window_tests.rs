@@ -62,6 +62,7 @@ async fn windows_asked(server_clock: ServerClock, dated: bool) -> Vec<(Vec<Strin
         full_window: Duration::ZERO,
         sdk_refreshed: None,
         server_clock,
+        time_read: Some(server_clock.dated()),
         invalidated: false,
         binding: Binding {
             origin: origin.clone(),

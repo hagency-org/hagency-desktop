@@ -378,6 +378,7 @@ impl ServerLogin {
             sdk_refreshed: None,
             // No answer made this session.
             server_clock: ServerClock::of(false),
+            time_read: None,
             invalidated: false,
             binding: record.binding.clone(),
             checked: now,
@@ -439,7 +440,9 @@ impl ServerLogin {
                 }
             })?,
         );
-        session.authorized_until_ms = session.authorized_until_ms.min(proof.valid_until_ms);
+        session.authorized_until_ms = session
+            .authorized_until_ms
+            .min(wall_end(proof.valid_until_ms, sent, session.authorized_until));
         let after = source
             .access_token()
             .await

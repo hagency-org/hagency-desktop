@@ -59,10 +59,12 @@ struct RemoteSession {
     refresh_token: Option<String>,
     oauth_expires: Instant,
     authorized_until: Instant,
-    /// The end of the proof in hand as the server stated it, by the wall
-    /// clock. `authorized_until` is read on the monotonic clock, which stands
-    /// still while the computer sleeps; after a sleep past the end it still
-    /// lay ahead. The proof is held to both (see `follow_wall_clock`).
+    /// The end of the proof in hand on the wall clock: as the server stated
+    /// it, or, on a clock that is behind the server's, where its count runs
+    /// out on this computer's wall clock (see `wall_end`). `authorized_until`
+    /// is read on the monotonic clock, which stands still while the computer
+    /// sleeps; after a sleep past the end it still lay ahead. The proof is
+    /// held to both (see `follow_wall_clock`).
     authorized_until_ms: u64,
     /// The read of a proof that the next renewal's proof is held against: of
     /// the renewals of this process, or of the sign-in's grant, the one that
@@ -82,6 +84,12 @@ struct RemoteSession {
     sdk_refreshed: Option<Instant>,
     /// What the answers to its renewals said of the server's clock.
     server_clock: ServerClock,
+    /// Whether the proof in hand was read with the server's time, from
+    /// answers that all carried it (see `server_time_read`). None while no
+    /// answer made the session, as for a restored one before its renewal.
+    /// Not kept in `server_clock`: a renewal sets that from its first answer
+    /// and keeps it when a later step fails, so a change would go unlogged.
+    time_read: Option<bool>,
     invalidated: bool,
     binding: Binding,
     checked: Instant,
@@ -115,6 +123,33 @@ impl ServerClock {
     fn dated(self) -> bool {
         !matches!(self, Self::Undated | Self::Ahead { dated: false, .. })
     }
+}
+/// Whether a session's proof is read with the server's time
+/// (`RemoteSession::time_read`), when the answers it was read from lacked it
+/// as `lacking` says, by the first that came without it and why
+/// (`ProofClock::untimed`), and the proof before was read as `was` says. A
+/// change is said at info level, once, not at every renewal: without the
+/// server's time every proof is held to the default window from its request,
+/// whatever longer window the server grants, and every lease held to the
+/// proof with it, so the window is in effect 30 seconds until the time comes
+/// back. A session that no answer made yet, a restored one, says nothing
+/// until a proof is read without it.
+fn server_time_read(was: Option<bool>, lacking: Option<(&'static str, &'static str)>) -> Option<bool> {
+    let dated = lacking.is_none();
+    if was.map_or(!dated, |was| was != dated) {
+        match lacking {
+            Some((answer, why)) => tracing::info!(
+                answer,
+                why,
+                held_ms = proof_clock::DEFAULT_WINDOW_MS,
+                "The session's proofs are read without the server's time: each is held to the default window from its request, whatever window the server grants, until an answer carries the time again"
+            ),
+            None => tracing::info!(
+                "The session's proofs are read with the server's time again: each is held to the window the server grants"
+            ),
+        }
+    }
+    Some(dated)
 }
 /// A host-only credential; never serialized into a browser response.
 #[derive(Clone)]
@@ -217,12 +252,14 @@ impl AuthorizedDevice {
     }
 }
 impl RemoteSession {
-    /// Holds the proof in hand to the end the server stated for it, read with
-    /// the wall clock, as well as to its monotonic end: the earlier one ends
-    /// it. After a sleep past that end the proof is over and is renewed at
-    /// once, where on the monotonic clock alone it still lay ahead. It only
-    /// ever shortens the proof, and leaves it as it is while the two ends lie
-    /// within `WALL_CLOCK_SLACK` of each other.
+    /// Holds the proof in hand to its end on the wall clock
+    /// (`authorized_until_ms`), as well as to its monotonic end: the earlier
+    /// one ends it. After a sleep past that end the proof is over and is
+    /// renewed at once, where on the monotonic clock alone it still lay
+    /// ahead; on a clock that is behind the server's as well, as that end is
+    /// in this computer's terms. It only ever shortens the proof, and leaves
+    /// it as it is while the two ends lie within `WALL_CLOCK_SLACK` of each
+    /// other.
     fn follow_wall_clock(&mut self) {
         let left = Duration::from_millis(self.authorized_until_ms.saturating_sub(wall_now_ms()));
         if let Some(by_wall) = Instant::now().checked_add(left)
@@ -269,6 +306,20 @@ fn wall_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+}
+/// Where a proof the server stated to end at `stated_ms` ends on this
+/// computer's wall clock: there, or where `until`, its end on the monotonic
+/// clock, lies on the wall clock as both stood when `sent` went out, when
+/// that is earlier (see `hagency_core::wall_end`). A clock that is behind
+/// the server's reads the stated end late by as much; held to it, a proof
+/// that a sleep ran past would be used for that long after the server ended
+/// it.
+fn wall_end(stated_ms: u64, sent: Sent, until: Instant) -> u64 {
+    hagency_core::wall_end::held_wall_end_ms(
+        stated_ms,
+        sent.wall_ms,
+        until.saturating_duration_since(sent.at),
+    )
 }
 /// The earliest end the server stated for the proofs in `bodies`, by its
 /// clock. A body that states none sets no end.
@@ -1205,6 +1256,8 @@ async fn renew(session: &mut RemoteSession) -> Result<(), Error> {
         .await
         .map_err(|refusal| renewal_refused(refusal, session.proof_ended()))?;
     let took = request_sent.at.elapsed();
+    // The renewal answer the proof rests on, if it lacked the server's time.
+    let mut renewal_untimed = clock.untimed().map(|why| ("renewal", why));
     session.server_clock = ServerClock::of(clock.dated());
     // The server's session now ends with this proof, by its clock too.
     let mut stated = stated_end(&[&renewed]);
@@ -1277,6 +1330,7 @@ async fn renew(session: &mut RemoteSession) -> Result<(), Error> {
                     };
                     (until, base) = read_proof(Some(base), read, refreshed.dated);
                     (taken, stated) = (refreshed.taken, refreshed.stated);
+                    renewal_untimed = refreshed.untimed.map(|why| ("renewal", why));
                     proof_window = window_left(until, taken);
                     // The window a fresh token gets, also when the server now
                     // grants a shorter one than before.
@@ -1290,7 +1344,7 @@ async fn renew(session: &mut RemoteSession) -> Result<(), Error> {
             }
         }
     }
-    let (identity, clock) = identity_answer(
+    let (identity, identity_clock) = identity_answer(
         &client,
         &server,
         &session.token,
@@ -1309,7 +1363,7 @@ async fn renew(session: &mut RemoteSession) -> Result<(), Error> {
         return Err(Error::Unauthorized);
     }
     let (identity_until, identity_taken) =
-        clock.bounds(&identity).map_err(unusable_proof)?;
+        identity_clock.bounds(&identity).map_err(unusable_proof)?;
     // The same window as the local clock alone reads it. A lease the server
     // cuts to this window is read that way too.
     let mut window = (until + taken).min(identity_until + identity_taken);
@@ -1331,7 +1385,14 @@ async fn renew(session: &mut RemoteSession) -> Result<(), Error> {
         window = window.min(session.oauth_expires);
     }
     session.authorized_until = until.min(identity_until).min(session.oauth_expires);
-    session.authorized_until_ms = stated.min(stated_end(&[&identity]));
+    session.authorized_until_ms =
+        wall_end(stated.min(stated_end(&[&identity])), request_sent, session.authorized_until);
+    // Held to the earlier end of the renewal's proof and the identity check's,
+    // the proof is read with the server's time only when both carried it.
+    session.time_read = server_time_read(
+        session.time_read,
+        renewal_untimed.or(identity_clock.untimed().map(|why| ("identity", why))),
+    );
     session.last_read = Some(base);
     session.clock_allowance = window.saturating_duration_since(session.authorized_until);
     session.full_window = session.full_window.max(proof_window);
@@ -1424,6 +1485,8 @@ struct RefreshedProof {
     sent: Sent,
     took: Duration,
     dated: bool,
+    /// Why its answer gave no server's time (`ProofClock::untimed`).
+    untimed: Option<&'static str>,
 }
 /// Has the SDK refresh its token and renews the proof with the new one: the
 /// proof it brought (`RefreshedProof`). A refusal is read
@@ -1482,6 +1545,7 @@ async fn renew_with_refreshed_token(
         sent: request_sent,
         took,
         dated: clock.dated(),
+        untimed: clock.untimed(),
     })
 }
 fn random() -> Result<String, &'static str> {
@@ -1998,7 +2062,10 @@ async fn finish(req: &mut Request, depot: &Depot) -> Result<(String, Value), &'s
         let verified = async {
             let (identity, identity_clock) = get_identity(&client, &server, session_token).await?;
             let authorized_until = grant_clock.deadline(&grant)?.min(identity_clock.deadline(&identity)?);
-            let dated = grant_clock.dated() && identity_clock.dated();
+            let lacking = grant_clock
+                .untimed()
+                .map(|why| ("grant", why))
+                .or(identity_clock.untimed().map(|why| ("identity", why)));
             identity["userId"]
                 .as_str()
                 .filter(|v| !v.is_empty() && v.len() <= 128)
@@ -2051,13 +2118,13 @@ async fn finish(req: &mut Request, depot: &Depot) -> Result<(String, Value), &'s
             }
             Ok((
                 identity.clone(),
-                (authorized_until, dated),
+                (authorized_until, lacking),
                 user.to_owned(),
                 subject.to_owned(),
             ))
         }
         .await;
-        let (identity, (authorized_until, dated), user, subject) = verified?;
+        let (identity, (authorized_until, lacking), user, subject) = verified?;
         if pending.known_identity_only {
             console
                 .0
@@ -2104,7 +2171,7 @@ async fn finish(req: &mut Request, depot: &Depot) -> Result<(String, Value), &'s
                 refresh_token: refresh_token.clone(),
                 oauth_expires: Instant::now() + oauth_lifetime,
                 authorized_until: authorized_until.min(Instant::now() + oauth_lifetime),
-                authorized_until_ms: stated_end(&[&grant, &identity]),
+                authorized_until_ms: wall_end(stated_end(&[&grant, &identity]), grant_sent, authorized_until),
                 last_read: Some(ProofRead {
                     end: authorized_until,
                     stated: stated_end(&[&grant]),
@@ -2114,7 +2181,8 @@ async fn finish(req: &mut Request, depot: &Depot) -> Result<(String, Value), &'s
                 clock_allowance: std::time::Duration::ZERO,
                 full_window: std::time::Duration::ZERO,
                 sdk_refreshed: None,
-                server_clock: ServerClock::of(dated),
+                server_clock: ServerClock::of(lacking.is_none()),
+                time_read: server_time_read(None, lacking),
                 invalidated: false,
                 binding: pending.binding.clone(),
                 checked: Instant::now(),
@@ -2959,6 +3027,7 @@ mod oauth_refresh_tests {
             full_window: std::time::Duration::ZERO,
             sdk_refreshed: None,
             server_clock: ServerClock::Dated,
+            time_read: Some(true),
             invalidated: false,
             binding: Binding {
                 origin: origin.clone(),
@@ -3087,6 +3156,7 @@ mod renewal_reading_tests {
             full_window: Duration::ZERO,
             sdk_refreshed: None,
             server_clock: ServerClock::Dated,
+            time_read: Some(true),
             invalidated: false,
             binding: Binding {
                 origin: origin.into(),
@@ -3581,7 +3651,11 @@ mod renewal_reading_tests {
         // there had ended while the proof here, and the leases held to it,
         // ran on for up to the window.
         assert_eq!(session.authorized_until, first);
-        assert_eq!(session.authorized_until_ms, end);
+        // On the wall clock it ends where it does here, in this computer's
+        // terms: 30 s from the first request, not where the stated end reads
+        // on a clock 20 s behind.
+        let short = end as i64 - session.authorized_until_ms as i64;
+        assert!((19_000..=21_000).contains(&short), "{short}");
         server.await.unwrap();
     }
 
@@ -3616,6 +3690,7 @@ mod renewal_reading_tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         session.checked = Instant::now() - Duration::from_secs(30);
         let sent = Instant::now();
+        let sent_ms = wall_now_ms();
         renew(&mut session).await.unwrap();
         // Held to 30 s from its own request. It was held to the end of the
         // undated proof before it, 300 ms earlier, and each renewal after it
@@ -3623,7 +3698,13 @@ mod renewal_reading_tests {
         // proof here, and every lease cut to it, ended for about a minute
         // while the server's session ran on.
         assert!(session.authorized_until >= sent + Duration::from_secs(30));
-        assert_eq!(session.authorized_until_ms, long + 1_000);
+        // On the wall clock it ends there too, in this computer's terms, not
+        // at the end the server keeps 90 s beyond it.
+        assert!(
+            (sent_ms + 29_000..=wall_now_ms() + 30_000).contains(&session.authorized_until_ms),
+            "{} after the request",
+            session.authorized_until_ms.saturating_sub(sent_ms)
+        );
         let asked = |window: &str| Some(window.to_owned());
         assert_eq!(server.await.unwrap(), [
             (RENEW.to_owned(), asked("120000")),

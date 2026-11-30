@@ -22,6 +22,8 @@ pub mod workflows;
 
 pub const JSON_SAFE_MAX: u64 = 9_007_199_254_740_991;
 
+pub mod wall_end;
+
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct InvalidInput(pub &'static str);

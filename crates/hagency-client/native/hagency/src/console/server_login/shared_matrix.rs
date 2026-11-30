@@ -91,7 +91,7 @@ impl ServerLogin {
             if let Some(previous) = &previous && previous.origin == expected_origin && previous.owner.as_deref() == Some(expected_owner) && previous.subject.as_deref().is_some_and(|s| s != subject) { return Err("matrix_account_mismatch"); }
             let binding = Binding { origin: expected_origin.into(), client_id: snapshot.client_id.clone(), installation_id: previous.as_ref().filter(|p| p.origin == expected_origin && p.client_id == snapshot.client_id && p.owner.as_deref() == Some(expected_owner) && p.subject.as_deref() == Some(subject)).map(|p| p.installation_id.clone()).unwrap_or(random()?), name: "Hagency Desktop".into(), owner: Some(expected_owner.into()), subject: Some(subject.into()) };
             let until = grant_clock.deadline(&grant)?.min(identity_clock.deadline(&identity)?);
-            let dated = grant_clock.dated() && identity_clock.dated();
+            let lacking = grant_clock.untimed().map(|why| ("grant", why)).or(identity_clock.untimed().map(|why| ("identity", why)));
             tracing::debug!(stage="owner_adoption_device",elapsed_ms=started.elapsed().as_millis() as u64,"Registering execution device");
             if explicit && (!source.permits_explicit_reenrollment() || !source.consume_explicit_reenrollment()) { return Err("matrix_account_changed"); }
             self.sdk_resume.registering(&binding, user, &token, &self.stopped, replaces.as_deref())?;
@@ -110,7 +110,7 @@ impl ServerLogin {
             if self.stopped.load(Ordering::Acquire) { return Err("matrix_account_changed"); }
             for previous in sessions.values_mut() { self.queue_revocation(previous).await; }
             sessions.clear();
-            sessions.insert(session_key(&cookie), RemoteSession { matrix_source: Some(source), token: token.clone(), oauth_token: String::new(), user_id: user.into(), device: Some(device), refresh_token: None, oauth_expires: until, authorized_until: until, authorized_until_ms: stated_end(&[&grant, &identity]), last_read: Some(ProofRead { end: until, stated: stated_end(&[&grant]), sent: grant_sent, slack: grant_took }), clock_allowance: Duration::ZERO, full_window: Duration::ZERO, sdk_refreshed: None, server_clock: ServerClock::of(dated), invalidated: false, binding, checked: Instant::now(), expires: Instant::now() + Duration::from_secs(900) });
+            sessions.insert(session_key(&cookie), RemoteSession { matrix_source: Some(source), token: token.clone(), oauth_token: String::new(), user_id: user.into(), device: Some(device), refresh_token: None, oauth_expires: until, authorized_until: until, authorized_until_ms: wall_end(stated_end(&[&grant, &identity]), grant_sent, until), last_read: Some(ProofRead { end: until, stated: stated_end(&[&grant]), sent: grant_sent, slack: grant_took }), clock_allowance: Duration::ZERO, full_window: Duration::ZERO, sdk_refreshed: None, server_clock: ServerClock::of(lacking.is_none()), time_read: server_time_read(None, lacking), invalidated: false, binding, checked: Instant::now(), expires: Instant::now() + Duration::from_secs(900) });
             *self.status.lock().await = json!({"state":"device_authorized","deviceAuthorized":true,"transportOnline":false});
             Self::start_worker(console);
             tracing::info!(stage="owner_adoption",elapsed_ms=started.elapsed().as_millis() as u64,"SDK owner authorization ready");

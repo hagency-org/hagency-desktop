@@ -448,6 +448,7 @@ mod tests {
             full_window: std::time::Duration::ZERO,
             sdk_refreshed: None,
             server_clock: ServerClock::Dated,
+            time_read: Some(true),
             invalidated: false,
             binding: alice.clone(),
             checked: Instant::now(),
