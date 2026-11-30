@@ -26,7 +26,10 @@ mod.widgets.HagencyListRow=base mod.widgets.HagencyListBody=base mod.widgets.Hag
 mod.widgets.HagencyListTap=base mod.widgets.HagencyListTitle=base mod.widgets.HagencyAccentText=base mod.widgets.RINX_MUTED=1
 mod.widgets.HagencyListTall=base mod.widgets.HagencyListSubtitle=base mod.widgets.HagencyCheck=base
 mod.widgets.HagencyPreset=base mod.widgets.HagencyPresetOn=base
-mod.widgets.RINX_SPACING=1 mod.rinx_icons.connection=1 mod.rinx_icons.close=1
+mod.widgets.HagencyPullValue=base mod.widgets.HagencyPullText=base mod.widgets.HagencyPullHint=base mod.widgets.HagencyPullArrow=base
+mod.widgets.HagencyMark=base mod.widgets.HagencyMarkText=base mod.widgets.HagencyMarkTile=base mod.widgets.HagencyMarkGlyph=base
+mod.widgets.HagencyMenu=base mod.widgets.HagencyMenuBody=base mod.widgets.HagencyMenuDivider=base mod.widgets.HagencySpinner=base
+mod.widgets.RINX_SPACING=1 mod.rinx_icons.connection=1 mod.rinx_icons.close=1 mod.rinx_icons.cpu=1 mod.rinx_icons.chevron_back=1
 H.ux.accountId="" H.ux.resourceJourney=false
 H.owner={accountId:"" accountLabel:"" accountTab:"login" creatingPool:false setupOpen:false}
 A.resource_title=fn(r){return r.model}
@@ -121,11 +124,18 @@ H.page="pool_create" H.pool_create={epoch:1 account:octos accounts:[octos] error
 H.enrollment_draft={account:{accountId:octos.id expectedRevision:octos.revision} model:H.pool_create.models.provider.models[0] reasoning:nil tokens:"1000000" name:"coding"}
 let root=View{'''+pool_page+'''}
 collect(root)
-assert(has("Octos · coding"))
-assert(has(A.t("Models in one Octos profile share its monthly limit. Local models and custom endpoints are supported.","同一 Octos 配置中的模型共用每月上限，支持本地模型和自定义端点。")))
-assert(has(A.t("Octos uses the reasoning settings in this profile.","Octos 使用该配置中的推理设置。")))
+assert(has("Octos · coding") && has("coding · local-model"))
+assert(has(A.t("Models in one Octos profile share its monthly limit and its reasoning settings. Local models and custom endpoints are supported.","同一 Octos 配置中的模型共用每月上限和推理设置，支持本地模型和自定义端点。")))
 assert(A.pool_create_ready() && A.pool_create_valid())
-assert(button("pool_create_model")!=nil && button("pool_create_effort")==nil && button("pool_create_setup")==nil)
+assert(button("pool_menu_tool").enabled && button("pool_menu_model").enabled && button("pool_menu_reasoning")==nil)
+assert(button("pool_create_account")==nil && button("pool_create_model")==nil && button("pool_create_effort")==nil && button("pool_create_setup")==nil)
+button("pool_menu_model").on_click()
+assert(A.pool_menu_is("model"))
+let menu_root=View{'''+pool_page+'''}
+collect(menu_root)
+assert(button("pool_create_model")!=nil && button("pool_create_model").enabled && button("pool_create_account")==nil && has("local-model"))
+button("pool_create_model").on_click()
+assert(A.pool_menu_is("") && H.enrollment_draft.model.model=="local-model")
 ''')
         run('octos_pool_existing-'+lang,base+'''
 octos.resourceCount=1 H.page="pool_create" H.pool_create={epoch:1 account:octos accounts:[octos] error:"" models:{enrollmentReady:true provider:{models:[{id:"coding" model:"local-model" label:"coding · local-model" enrolled:true sharedReasoning:[nil] sharedDefaultReasoning:nil}]}} modelsError:"" loadingModels:false}
@@ -133,7 +143,8 @@ let root=View{'''+pool_page+'''}
 collect(root)
 assert(A.pool_create_duplicate() && !A.pool_create_ready() && !A.pool_create_valid())
 assert(has(A.t("All configured models already have pools. Add another model in Octos to share it.","已为所有已配置模型创建资源池。请先在 Octos 中添加模型，再共享它。")))
-assert(!button("pool_create_model").enabled && button("pool_create_setup")==nil)
+assert(has(A.t("None available","没有可用的模型")) && has(A.t("Already has a pool","已有资源池")))
+assert(!button("pool_menu_model").enabled && !button("pool_create_model").enabled && button("pool_create_setup")==nil)
 ''')
         run('octos_add_second_model_shared_limit-'+lang,base+'''
 octos.resourceCount=1 H.account_inventory=inventory inventory.accounts=[octos]
@@ -155,7 +166,6 @@ assert(H.calls[3].service=="hagency.accounts.enroll" && H.calls[3].args.model=="
         # A Claude pool can be created with its Agents in containers, where
         # this computer offers them; the choice is sent only when it is made.
         claude_pool=base+'''
-mod.widgets.HagencySegments=base mod.widgets.HagencyTallSegment=base mod.widgets.HagencyTallSegmentOn=base
 mod.widgets.HagencySwitchRow=base mod.widgets.HagencySwitch=base
 let offered=A.t("Run Agents in containers","在容器中运行 Agent")
 let pick={id:"open-model-a" model:"open-model-a" label:"Open model A" sharedReasoning:["medium","high"] sharedDefaultReasoning:"medium"}
@@ -196,6 +206,45 @@ let root=View{'''+pool_page+'''}
 collect(root)
 assert(has(A.t("Each Agent of this pool runs in its own container and sees only its own folders. Until containers are ready on this computer its Agents do not start; they never fall back to the sandbox. You can change this later on the Hosting dashboard.","此资源池的每个 Agent 都在自己的容器中运行，只能看到自己的文件夹。这台电脑的容器就绪之前，Agent 不会启动，也不会改用沙盒。之后可在托管控制台更改。")))
 ''')
+        # The tool, model and reasoning are rows whose values open menus under
+        # them: one at a time, closed by a second tap or a choice.
+        run('pool_menus_open_one_at_a_time-'+lang,claude_pool+'''
+let root=View{'''+pool_page+'''}
+collect(root)
+assert(has("Claude Code") && has("Open model A") && has("medium"))
+assert(has(A.t("Higher reasoning thinks longer and uses more of the pool.","推理强度越高，思考越久，也更耗额度。")))
+assert(button("pool_create_account")==nil && button("pool_create_model")==nil && button("pool_create_effort")==nil)
+button("pool_menu_tool").on_click()
+assert(A.pool_menu_is("tool"))
+button("pool_menu_model").on_click()
+assert(A.pool_menu_is("model") && !A.pool_menu_is("tool"))
+button("pool_menu_model").on_click()
+assert(A.pool_menu_is(""))
+button("pool_menu_tool").on_click()
+let tools=View{'''+pool_page+'''}
+collect(tools)
+button("pool_create_account").on_click()
+assert(A.pool_menu_is("") && H.calls.len()==0 && H.enrollment_draft.model.model=="open-model-a")
+button("pool_menu_reasoning").on_click()
+assert(A.pool_menu_is("reasoning"))
+let efforts=View{'''+pool_page+'''}
+collect(efforts)
+assert(button("pool_create_effort")!=nil && has("high"))
+button("pool_create_effort").on_click()
+assert(H.enrollment_draft.reasoning=="high" && A.pool_menu_is(""))
+H.command={service:"hagency.accounts.enroll"}
+button("pool_menu_tool").on_click()
+assert(A.pool_menu_is(""))
+''')
+        run('pool_tool_menu_open_until_a_tool_is_chosen-'+lang,claude_pool+'''
+H.pool_create.account=nil H.pool_create.accounts=[claude,octos] H.pool_create.models=nil H.enrollment_draft=nil
+let root=View{'''+pool_page+'''}
+collect(root)
+assert(has(A.t("Choose","请选择")) && has("Claude Code") && has("Octos · coding"))
+assert(!button("pool_menu_tool").enabled && button("pool_menu_model")==nil && button("pool_create_account")!=nil)
+button("pool_create_account").on_click()
+assert(H.pool_create.account.id==octos.id && A.pool_menu_is("") && H.calls.len()==1 && H.calls[0].service=="hagency.accounts.get")
+''')
         run('pool_containers_result_notes-'+lang,base+'''
 H.pool_saved={rid:"resource_new" at:"top" tone:"running" text:"Created."}
 A.pool_containers_noted({resourceId:"resource_new"})
@@ -230,6 +279,42 @@ assert(H.enrollment_draft.model.model=="llama" && H.enrollment_draft.name==two.l
 H.enrollment_draft.name="Custom" H.enrollment_draft.named=true
 A.pool_create_model(one)
 assert(H.enrollment_draft.model.model=="deepseek" && H.enrollment_draft.name=="Custom" && H.rendered_name==two.label)
+''')
+        # Past six models from several providers, the model menu lists the
+        # default and chosen models, then each provider, which opens its own.
+        run('octos_models_grouped_by_provider-'+lang,switch_base+'''
+let row=fn(id,family,enrolled){return {id:id model:id label:family+" · "+id family:family enrolled:enrolled sharedReasoning:[nil] sharedDefaultReasoning:nil}}
+let ms=[row("kimi-k3.1-pro","moonshot",false) row("kimi-k3.1","moonshot",false) row("deepseek-v4","deepseek",true) row("deepseek-v4-flash","deepseek",false) row("glm-5.3","zai",false) row("glm-5.3-flash","zai",false) row("qwen3-coder","local",false)]
+ms[0].default=true
+H.page="pool_create" H.pool_create={epoch:1 account:octos accounts:[octos] error:"" models:{enrollmentReady:true provider:{models:ms}} modelsError:"" loadingModels:false}
+H.enrollment_draft={account:{accountId:octos.id expectedRevision:octos.revision} model:ms[4] models:ms reasoning:nil tokens:"1000" name:ms[4].label named:false}
+let root=View{'''+pool_page+'''}
+collect(root)
+assert(has("glm-5.3") && has("Z") && button("pool_create_model")==nil)
+let rows=A.pool_model_menu(ms,H.enrollment_draft.model)
+assert(rows.len()==7 && rows[0].model.model=="kimi-k3.1-pro" && rows[1].model.model=="glm-5.3" && rows[2].kind=="divider")
+assert(rows[0].mark=="K" && rows[0].note=="Kimi" && rows[1].note=="GLM")
+assert(rows[3].kind=="family" && rows[3].family=="moonshot" && rows[3].mark=="K" && rows[3].note==A.t("2 models","2 个模型"))
+assert(rows[4].family=="deepseek" && rows[5].family=="zai" && rows[5].note==A.t("2 models","2 个模型"))
+assert(rows[6].family=="local" && rows[6].mark=="" && A.pool_family_name("local")==A.t("On this computer","本机模型"))
+button("pool_menu_model").on_click()
+let top=View{'''+pool_page+'''}
+collect(top)
+assert(button("pool_menu_family")!=nil && button("pool_menu_back")==nil && has("Kimi") && has("DeepSeek"))
+A.pool_menu_provider("deepseek")
+let inner=View{'''+pool_page+'''}
+collect(inner)
+assert(button("pool_menu_back")!=nil)
+let deep=A.pool_model_menu(ms,H.enrollment_draft.model)
+assert(deep.len()==4 && deep[0].kind=="back" && deep[1].kind=="divider")
+assert(!deep[2].usable && deep[2].note==A.t("Already has a pool","已有资源池") && deep[3].usable && deep[3].note=="")
+button("pool_create_model").on_click()
+assert(H.enrollment_draft.model.model=="deepseek-v4-flash" && A.pool_menu_is("") && A.pool_menu_family()==nil)
+assert(H.rendered_name=="deepseek · deepseek-v4-flash")
+let few=[ms[0] ms[2] ms[4]]
+let flat=A.pool_model_menu(few,ms[0])
+assert(flat.len()==3 && flat[0].kind=="model" && flat[1].note==A.t("Already has a pool","已有资源池") && flat[2].note=="GLM")
+assert(A.pool_model_menu([ms[0] ms[1] ms[0] ms[1] ms[0] ms[1] ms[0]],nil).len()==7)
 ''')
         for name,checks in {
           'late_list':'A.open_accounts(nil)\nH.page="overview"\nH.callback(inventory)\nassert(H.account_inventory==nil)',
