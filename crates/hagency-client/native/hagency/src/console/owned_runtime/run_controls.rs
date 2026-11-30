@@ -12,9 +12,9 @@ use std::{
 };
 
 static ACTIVE: LazyLock<StdMutex<BTreeSet<PathBuf>>> = LazyLock::new(Default::default);
-/// The directories of run records being flushed (`device_ready`), each with
-/// whether a record there became due during the pass under way (`again`).
-static FLUSHING: LazyLock<StdMutex<BTreeMap<PathBuf, bool>>> = LazyLock::new(Default::default);
+/// The flushes of run records under way (`device_ready`).
+static FLUSHING: LazyLock<Flushes<Arc<e2ee::AgentDevice>>> =
+    LazyLock::new(|| Flushes(Default::default()));
 const IO_WAIT: Duration = Duration::from_secs(10);
 const RECORD_BYTES: u64 = 64 * 1024;
 // The UI's send is bounded at 30 seconds. Continue receiving after closing so
@@ -746,73 +746,128 @@ fn may_forget_closed_record(record: &Record, drained: bool, at: i64) -> bool {
         && at.saturating_sub(record.closed_at_ms.unwrap_or(i64::MAX)) >= CLOSED_RECEIPT_GRACE_MS
 }
 
-/// Whether a flush of the run records in `directory` starts now: none is
-/// under way. One that is under way passes over its directory once more
-/// before it ends (`again`), so a record that became due after its pass
-/// read past it, as a run's end saved meanwhile (`CardHost::finish`), is
-/// published by that flush and does not wait for the next one.
-fn begin_flush(directory: &Path) -> bool {
-    let mut flushing = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    match flushing.get_mut(directory) {
-        Some(again) => {
-            *again = true;
-            false
-        }
-        None => {
-            flushing.insert(directory.to_owned(), false);
-            true
-        }
+/// A device that a flush of run records publishes them with.
+trait FlushDevice: Clone {
+    fn revoked(&self) -> bool;
+}
+impl FlushDevice for Arc<e2ee::AgentDevice> {
+    fn revoked(&self) -> bool {
+        self.is_revoked()
     }
 }
-/// At the end of a pass of the flush of `directory` that left nothing
-/// pending: whether the flush ends. It ends, and gives its directory up,
-/// unless a record there became due during the pass (`begin_flush`): then
-/// it passes once more. Both under one lock, so no record that becomes due
-/// is left to a later flush.
-fn flush_ends(directory: &Path) -> bool {
-    let mut flushing = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    if flushing.get(directory) == Some(&true) {
-        flushing.insert(directory.to_owned(), false);
-        return false;
-    }
-    flushing.remove(directory);
-    true
+/// A flush under way of the run records of one directory, which all the
+/// Agent's devices on this computer share.
+struct Flush<D> {
+    /// A record there became due during the pass under way.
+    again: bool,
+    /// The newest device not revoked that asked for a flush meanwhile: the
+    /// flush goes on with it from its next pass.
+    device: Option<D>,
 }
-/// Passes over the run records in `directory`, which `begin_flush` gave
-/// this flush, until none is left pending, or until `revoked`. Each record
-/// that no run holds (`ACTIVE`) is closed and saved, and `settle` publishes
-/// it and says whether it is still pending. Records left pending are passed
-/// over again after a pause that grows to 16 seconds.
-async fn flush<S, F>(directory: &Path, revoked: impl Fn() -> bool, mut settle: S)
-where
-    S: FnMut(PathBuf, Record) -> F,
+/// The flushes under way, by directory.
+struct Flushes<D>(StdMutex<BTreeMap<PathBuf, Flush<D>>>);
+impl<D: FlushDevice> Flushes<D> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<PathBuf, Flush<D>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Whether a flush of the run records in `directory` starts now, with
+    /// `device`: none is under way. One that is under way passes over its
+    /// directory once more before it ends (`again`), so a record that became
+    /// due after its pass read past it, as a run's end saved meanwhile
+    /// (`CardHost::finish`), is published by that flush and does not wait
+    /// for the next one; and it goes on with `device` unless that is revoked,
+    /// so a flush of a device revoked meanwhile does not end with records
+    /// that a newer device can publish.
+    fn begin(&self, directory: &Path, device: &D) -> bool {
+        let mut flushes = self.lock();
+        match flushes.get_mut(directory) {
+            Some(flush) => {
+                flush.again = true;
+                if !device.revoked() {
+                    flush.device = Some(device.clone());
+                }
+                false
+            }
+            None => {
+                flushes.insert(
+                    directory.to_owned(),
+                    Flush {
+                        again: false,
+                        device: None,
+                    },
+                );
+                true
+            }
+        }
+    }
+    /// At the start of a pass of the flush of `directory`, which passed with
+    /// `device` so far: the device it passes with now, the newest that asked
+    /// for a flush meanwhile (`begin`), or `device`. None: that is revoked,
+    /// and the flush has given its directory up, under the same lock, so a
+    /// device that asks later starts a flush of its own.
+    fn pass(&self, directory: &Path, device: D) -> Option<D> {
+        let mut flushes = self.lock();
+        let flush = flushes.get_mut(directory)?;
+        flush.again = false;
+        let device = flush.device.take().unwrap_or(device);
+        if device.revoked() {
+            flushes.remove(directory);
+            return None;
+        }
+        Some(device)
+    }
+    /// At the end of a pass of the flush of `directory` that left nothing
+    /// pending: whether the flush ends. It ends, and gives its directory up,
+    /// unless a record there became due during the pass (`begin`): then it
+    /// passes once more. Both under one lock, so a device that asks later
+    /// starts a flush of its own.
+    fn ends(&self, directory: &Path) -> bool {
+        let mut flushes = self.lock();
+        if flushes.get(directory).is_some_and(|flush| flush.again) {
+            return false;
+        }
+        flushes.remove(directory);
+        true
+    }
+}
+/// Passes over the run records in `directory`, which `Flushes::begin` gave
+/// this flush of `flushes`, with `device` or the newest device that asked
+/// for a flush since (`Flushes::pass`), until none is left pending, or until
+/// that device is revoked. Each record that no run holds (`ACTIVE`) is
+/// closed and saved, and `settle` publishes it with that device and says
+/// whether it is still pending. Records left pending are passed over again
+/// after a pause that grows to 16 seconds.
+async fn flush<D: FlushDevice, S, F>(
+    flushes: &Flushes<D>,
+    directory: &Path,
+    mut device: D,
+    mut settle: S,
+) where
+    S: FnMut(D, PathBuf, Record) -> F,
     F: std::future::Future<Output = bool>,
 {
-    // Gives the directory up however the flush ends: revoked, cancelled or
-    // failed. A flush that ends by `flush_ends` has given it up already.
-    struct Guard<'a>(Option<&'a Path>);
-    impl Drop for Guard<'_> {
+    // Gives the directory up however the flush ends: cancelled or failed. A
+    // flush that ends by `Flushes::pass` or `Flushes::ends` has given it up
+    // already.
+    struct Guard<'a, G>(Option<(&'a Flushes<G>, &'a Path)>);
+    impl<G> Drop for Guard<'_, G> {
         fn drop(&mut self) {
-            if let Some(directory) = self.0 {
-                FLUSHING
+            if let Some((flushes, directory)) = self.0 {
+                flushes
+                    .0
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(directory);
             }
         }
     }
-    let mut guard = Guard(Some(directory));
+    let mut guard = Guard(Some((flushes, directory)));
     for attempt in 0_u64.. {
-        if revoked() {
+        let Some(current) = flushes.pass(directory, device) else {
+            guard.0 = None;
             return;
-        }
-        if let Some(again) = FLUSHING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(directory)
-        {
-            *again = false;
-        }
+        };
+        device = current;
         let mut paths: Vec<_> = std::fs::read_dir(directory)
             .into_iter()
             .flatten()
@@ -842,11 +897,11 @@ where
                 pending = true;
                 continue;
             }
-            pending |= settle(path, record).await;
+            pending |= settle(device.clone(), path, record).await;
         }
         if pending {
             tokio::time::sleep(Duration::from_secs(1 << attempt.min(4))).await;
-        } else if flush_ends(directory) {
+        } else if flushes.ends(directory) {
             guard.0 = None;
             return;
         }
@@ -857,37 +912,31 @@ where
 /// card/edit transactions, including when the previous HTTP reply was lost.
 pub(in crate::console) fn device_ready(device: Arc<e2ee::AgentDevice>) {
     let directory = directory(&device);
-    if !begin_flush(&directory) {
+    if !FLUSHING.begin(&directory, &device) {
         return;
     }
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        FLUSHING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&directory);
+        FLUSHING.lock().remove(&directory);
         return;
     };
     runtime.spawn(async move {
         // Keep already received but unchecked events recoverable beyond the
         // arrival grace. Network/membership failures are retried with capped
         // backoff; no native process or admission slot remains attached here.
-        let revoked = device.clone();
         flush(
+            &FLUSHING,
             &directory,
-            move || revoked.is_revoked(),
-            |path, mut record| {
-                let device = device.clone();
-                async move {
-                    let actions = close_actions(&device, &path, &mut record).await;
-                    if publish(&device, &mut record).await.is_ok()
-                        && may_forget_closed_record(&record, actions == Ok(true), wall_ms())
-                    {
-                        forget(&path);
-                        return false;
-                    }
-                    let _ = save(&path, &record);
-                    true
+            device,
+            |device, path, mut record| async move {
+                let actions = close_actions(&device, &path, &mut record).await;
+                if publish(&device, &mut record).await.is_ok()
+                    && may_forget_closed_record(&record, actions == Ok(true), wall_ms())
+                {
+                    forget(&path);
+                    return false;
                 }
+                let _ = save(&path, &record);
+                true
             },
         )
         .await;
@@ -1199,6 +1248,46 @@ mod tests {
         assert!(!claim(&path, "$same-event"));
         assert!(claim(&path, "$new-explicit-action"));
     }
+    /// A device of the tests' flushes: its name, and whether it is revoked.
+    #[derive(Clone, Debug)]
+    struct TestDevice(&'static str, Arc<std::sync::atomic::AtomicBool>);
+    impl TestDevice {
+        fn new(name: &'static str) -> Self {
+            Self(name, Default::default())
+        }
+        fn revoke(&self) {
+            self.1.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    impl FlushDevice for TestDevice {
+        fn revoked(&self) -> bool {
+            self.1.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+    /// A record of a published run card that says `state`, edited
+    /// `revision` times.
+    fn published_record(state: CardState, revision: u64) -> Record {
+        let original = crate::agent_run_controls::tests::card();
+        let mut record = Record {
+            card: original.clone(),
+            original,
+            event: Some("$card".into()),
+            published: Some(0),
+            closed_at_ms: None,
+        };
+        (record.card.state, record.card.revision) = (state, revision);
+        record
+    }
+    /// What each step of a flush settled: the device, the record's file
+    /// name, and the state its card says.
+    type Settled = Arc<StdMutex<Vec<(&'static str, String, CardState)>>>;
+    fn settled(settled: &Settled, device: &TestDevice, path: &Path, record: &Record) {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        settled
+            .lock()
+            .unwrap()
+            .push((device.0, name, record.card.state));
+    }
     /// A run that ends while a flush of its directory is under way, after
     /// that flush's pass read past its record (still held by the run), is
     /// published by that flush: the pass is followed by one more, not left
@@ -1209,67 +1298,125 @@ mod tests {
         let directory =
             hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
         let cards = directory.path().join("runs.d");
-        let original = crate::agent_run_controls::tests::card();
-        let record = Record {
-            card: original.clone(),
-            original,
-            event: Some("$card".into()),
-            published: Some(0),
-            closed_at_ms: None,
-        };
         // A run that goes on, read first, and one that ended before.
-        let (running, ended) = (cards.join("a.json"), cards.join("b.json"));
-        save(&running, &record).unwrap();
-        let mut failed = record.clone();
-        (failed.card.state, failed.card.revision) = (CardState::Failed, 1);
-        save(&ended, &failed).unwrap();
-        ACTIVE.lock().unwrap().insert(running.clone());
-        assert!(begin_flush(&cards));
-        let published = Arc::new(StdMutex::new(Vec::new()));
-        flush(
-            &cards,
-            || false,
-            |path, record| {
-                let (published, running, ended, cards) = (
-                    published.clone(),
-                    running.clone(),
-                    ended.clone(),
-                    cards.clone(),
-                );
-                async move {
-                    if path == ended {
-                        // The run ends now, as `CardHost::finish` does: its
-                        // end is saved, the run lets its record go, and its
-                        // `device_ready` finds this flush under way.
-                        let mut end = read(&running).unwrap();
-                        (end.card.state, end.card.revision) = (CardState::Completed, 1);
-                        save(&running, &end).unwrap();
-                        ACTIVE.lock().unwrap().remove(&running);
-                        assert!(!begin_flush(&cards));
-                    }
-                    published.lock().unwrap().push((
-                        path.clone(),
-                        record.card.state,
-                        record.card.revision,
-                    ));
-                    // Published and done with, as a record past its grace is.
-                    forget(&path);
-                    false
-                }
-            },
+        let running = cards.join("a.json");
+        save(&running, &published_record(CardState::Running, 0)).unwrap();
+        save(
+            &cards.join("b.json"),
+            &published_record(CardState::Failed, 1),
         )
+        .unwrap();
+        ACTIVE.lock().unwrap().insert(running.clone());
+        let (flushes, device) = (Flushes(Default::default()), TestDevice::new("device"));
+        assert!(flushes.begin(&cards, &device));
+        let published = Settled::default();
+        flush(&flushes, &cards, device, |device, path, record| {
+            let (flushes, published, running) = (&flushes, published.clone(), running.clone());
+            async move {
+                if path.ends_with("b.json") {
+                    // The run ends now, as `CardHost::finish` does: its
+                    // end is saved, the run lets its record go, and its
+                    // `device_ready` finds this flush under way.
+                    save(&running, &published_record(CardState::Completed, 1)).unwrap();
+                    ACTIVE.lock().unwrap().remove(&running);
+                    assert!(!flushes.begin(running.parent().unwrap(), &device));
+                }
+                settled(&published, &device, &path, &record);
+                // Published and done with, as a record past its grace is.
+                forget(&path);
+                false
+            }
+        })
         .await;
         assert_eq!(
             *published.lock().unwrap(),
             [
-                (ended, CardState::Failed, 1),
-                (running, CardState::Completed, 1),
+                ("device", "b.json".to_owned(), CardState::Failed),
+                ("device", "a.json".to_owned(), CardState::Completed),
             ]
         );
         // The flush has given its directory up: the next one starts anew.
-        assert!(!FLUSHING.lock().unwrap().contains_key(&cards));
-        assert!(begin_flush(&cards));
-        assert!(flush_ends(&cards));
+        assert!(!flushes.lock().contains_key(&cards));
+        assert!(flushes.begin(&cards, &TestDevice::new("next")));
+        assert!(flushes.ends(&cards));
+    }
+    /// The Agent's device is revoked while a flush of its run records is
+    /// under way, and the newer device that replaces it asks for a flush:
+    /// the flush goes on with the newer device, and publishes the records
+    /// it could not, not leaving them to the newer device's next run or a
+    /// restart. A revoked device that asks after does not take its place.
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_goes_on_with_the_newer_device_of_a_revoked_one() {
+        let directory =
+            hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let cards = directory.path().join("runs.d");
+        for name in ["a.json", "b.json"] {
+            save(&cards.join(name), &published_record(CardState::Failed, 1)).unwrap();
+        }
+        let (old, new) = (TestDevice::new("old"), TestDevice::new("new"));
+        let flushes = Flushes(Default::default());
+        assert!(flushes.begin(&cards, &old));
+        let steps = Settled::default();
+        flush(&flushes, &cards, old.clone(), |device, path, record| {
+            let (flushes, steps, old, new) = (&flushes, steps.clone(), old.clone(), new.clone());
+            let cards = path.parent().unwrap().to_owned();
+            async move {
+                if device.0 == "old" && path.ends_with("a.json") {
+                    // The old device is revoked, and the newer one
+                    // asks for a flush, as a new device does when it
+                    // opens.
+                    old.revoke();
+                    assert!(!flushes.begin(&cards, &new));
+                }
+                if device.0 == "new" && path.ends_with("a.json") {
+                    // A run of the old device ends, and a third record
+                    // is due: the revoked device asks for a flush too.
+                    save(
+                        &cards.join("c.json"),
+                        &published_record(CardState::Interrupted, 1),
+                    )
+                    .unwrap();
+                    assert!(!flushes.begin(&cards, &old));
+                }
+                settled(&steps, &device, &path, &record);
+                // A revoked device publishes nothing.
+                if device.revoked() {
+                    return true;
+                }
+                forget(&path);
+                false
+            }
+        })
+        .await;
+        let steps = steps.lock().unwrap().clone();
+        assert_eq!(
+            steps,
+            [
+                ("old", "a.json".to_owned(), CardState::Failed),
+                ("old", "b.json".to_owned(), CardState::Failed),
+                ("new", "a.json".to_owned(), CardState::Failed),
+                ("new", "b.json".to_owned(), CardState::Failed),
+                ("new", "c.json".to_owned(), CardState::Interrupted),
+            ]
+        );
+        assert!(!flushes.lock().contains_key(&cards));
+        // A flush of a revoked device that no newer one asked to go on with
+        // ends, and gives its directory up.
+        save(
+            &cards.join("d.json"),
+            &published_record(CardState::Failed, 1),
+        )
+        .unwrap();
+        assert!(flushes.begin(&cards, &old));
+        let none = Settled::default();
+        flush(&flushes, &cards, old.clone(), |device, path, record| {
+            settled(&none, &device, &path, &record);
+            async { true }
+        })
+        .await;
+        assert!(none.lock().unwrap().is_empty());
+        assert!(!flushes.lock().contains_key(&cards));
+        assert!(cards.join("d.json").exists());
     }
     #[test]
     fn recovery_keeps_original_identity_revision_and_partial_output() {

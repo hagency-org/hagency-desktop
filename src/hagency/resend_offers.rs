@@ -189,8 +189,9 @@ fn own_scope(event: &str) -> String {
 }
 
 /// Keep what a read of `room`, or of its thread `thread`, says of the
-/// messages it lists. Returns whether that changed what this client says of
-/// a message, or offers for it.
+/// messages it lists, and how it says the runs of the reader's own messages
+/// ended (`run_controls::read_merged`). Returns whether that changed what
+/// this client says of a message, or offers for it.
 pub fn merge_read(identity: &str, room: &str, thread: &str, value: &Value) -> bool {
     let rows = rows_of(value, room, thread);
     let changed = merge(identity, room, thread.to_owned(), &rows);
@@ -202,6 +203,7 @@ pub fn merge_read(identity: &str, room: &str, thread: &str, value: &Value) -> bo
             state.room_reads.remove(room);
         }
     }
+    crate::hagency::run_controls::read_merged(room);
     changed
 }
 
@@ -212,7 +214,9 @@ pub fn merge_message_read(identity: &str, room: &str, event: &str, value: &Value
     let rows = value["executions"].as_array().into_iter().flatten()
         .filter(|r| r["roomId"] == room && r["eventId"] == event)
         .collect::<Vec<_>>();
-    merge(identity, room, own_scope(event), &rows)
+    let changed = merge(identity, room, own_scope(event), &rows);
+    crate::hagency::run_controls::read_merged(room);
+    changed
 }
 
 /// Keep what a read of `scope` of `room` says of the messages of `rows`.
