@@ -1984,7 +1984,7 @@
   "Continue with this Matrix account": "继续使用此 Matrix 账号",
   "Hagency needs a fresh sign-in to restore native access. Existing chats, resource records and saved requests remain on this device.": "Hagency 需要重新登录以恢复原生访问。已有聊天、资源记录和已保存请求会保留在此设备上。",
   "Ask to sign in again with your current Matrix account": "请求使用当前 Matrix 账号重新登录",
-  "Change a resource’s local display name without changing its published label or limits": "修改资源的本地显示名称，不改变已发布名称或额度上限",
+  "Change a resource’s local display name and avatar without changing its published label or limits": "修改资源的本地显示名称和头像，不改变已发布名称或额度上限",
   "Hagency could not finish opening. Select Retry to try again. Saved requests are preserved.": "Hagency 未能完成打开。请选择“重试”，已保存的请求会保留。",
   "Start approved agent": "启动已获批的 Agent",
   "Start process": "启动进程",

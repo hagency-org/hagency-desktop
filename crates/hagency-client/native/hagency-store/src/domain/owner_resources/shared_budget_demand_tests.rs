@@ -574,17 +574,17 @@ async fn budget_execution_v3_schema116_keeps_every_place_given_back(){
     f.registry.retain_shared_demand_terminal(cleanup(&f,&c,1).await,refused.clone(),"expired".into(),None).await.unwrap();
     f.registry.shutdown().await.unwrap();
     // The release table as schema 115 left it: a release named an end.
-    // Schema 117's tables go first, as a store of schema 115 has none.
+    // Schema 117's and 118's tables go first, as a store of schema 115 has none.
     let path=f._temp.path().join("owner/domain.sqlite3");
     let db=Connection::open(&path).unwrap();
-    db.execute_batch("DROP TABLE owner_shared_stop_routes;DROP TABLE owner_shared_demand_released_bindings;DROP TABLE owner_shared_demand_reoffer_lapses;DROP TRIGGER owner_shared_demand_bindings_released;DROP TRIGGER owner_shared_demand_bindings_retained;CREATE TRIGGER owner_shared_demand_bindings_retained BEFORE DELETE ON owner_shared_demand_bindings BEGIN SELECT RAISE(ABORT,'retained demand work binding'); END;DROP TRIGGER owner_shared_start_intent_place;DROP TRIGGER owner_shared_start_releases_proof;DROP VIEW owner_shared_start_releasable;DROP TABLE owner_shared_start_refusals;
+    db.execute_batch("DROP TABLE IF EXISTS owner_resource_display_avatars;DROP TABLE owner_shared_stop_routes;DROP TABLE owner_shared_demand_released_bindings;DROP TABLE owner_shared_demand_reoffer_lapses;DROP TRIGGER owner_shared_demand_bindings_released;DROP TRIGGER owner_shared_demand_bindings_retained;CREATE TRIGGER owner_shared_demand_bindings_retained BEFORE DELETE ON owner_shared_demand_bindings BEGIN SELECT RAISE(ABORT,'retained demand work binding'); END;DROP TRIGGER owner_shared_start_intent_place;DROP TRIGGER owner_shared_start_releases_proof;DROP VIEW owner_shared_start_releasable;DROP TABLE owner_shared_start_refusals;
         CREATE TABLE releases_115(start_intent_id TEXT PRIMARY KEY REFERENCES owner_shared_start_intents(id),demand_id TEXT NOT NULL REFERENCES owner_shared_budget_demand_terminals(demand_id)) STRICT;
         INSERT INTO releases_115 SELECT start_intent_id,demand_id FROM owner_shared_start_releases;DROP TABLE owner_shared_start_releases;
         ALTER TABLE releases_115 RENAME TO owner_shared_start_releases;DELETE FROM hagency_store_migrations WHERE version=116;PRAGMA user_version=115;").unwrap();
     drop(db);
     let mut f=f;f.registry=OwnerResourceRegistry::open_root(&f._temp.path().join("owner")).unwrap();
     let db=Connection::open(&path).unwrap();
-    assert_eq!(db.pragma_query_value::<u64,_>(None,"user_version",|r|r.get(0)).unwrap(),117);
+    assert_eq!(db.pragma_query_value::<u64,_>(None,"user_version",|r|r.get(0)).unwrap(),118);
     let parent:String=db.query_row("SELECT \"table\" FROM pragma_foreign_key_list('owner_shared_start_releases') WHERE \"from\"='demand_id'",[],|r|r.get(0)).unwrap();
     assert_eq!(parent,"owner_shared_demands","a release names its message");
     assert_eq!(schema116_record(&db),schema116_expected(),"the upgrade records this build's step");
@@ -613,17 +613,17 @@ fn budget_execution_v3_schema116_is_recorded_by_name_and_digest(){
     for _ in 0..2 {
         let repo=crate::DomainRepository::open(&state).unwrap();
         assert_eq!(repo.db.total_changes(),0,"reopening writes nothing");
-        assert_eq!(repo.db.pragma_query_value::<i32,_>(None,"user_version",|r|r.get(0)).unwrap(),117);
+        assert_eq!(repo.db.pragma_query_value::<i32,_>(None,"user_version",|r|r.get(0)).unwrap(),118);
         assert_eq!(schema116_record(&repo.db),schema116_expected());
         let count:i64=repo.db.query_row("SELECT count(*) FROM hagency_store_migrations",[],|r|r.get(0)).unwrap();
-        assert_eq!(count,116,"one record for each of versions 2 to 117");
+        assert_eq!(count,117,"one record for each of versions 2 to 118");
     }
 }
 
 /// The budget start table as schema 114 left it: one start for each child
 /// and predecessor, for good; no release rows and no second ends. Schema
-/// 117's tables go first, as a store of schema 114 has none.
-const SCHEMA114_BUDGET_STARTS: &str = "DROP TABLE owner_shared_stop_routes;DROP TABLE owner_shared_demand_released_bindings;DROP TABLE owner_shared_demand_reoffer_lapses;DROP TRIGGER owner_shared_demand_bindings_released;DROP TRIGGER owner_shared_demand_bindings_retained;CREATE TRIGGER owner_shared_demand_bindings_retained BEFORE DELETE ON owner_shared_demand_bindings BEGIN SELECT RAISE(ABORT,'retained demand work binding'); END;DROP TRIGGER owner_shared_budget_start_intent_place;DROP VIEW owner_shared_budget_start_releasable;DROP TABLE owner_shared_budget_start_releases;PRAGMA foreign_keys=OFF;
+/// 117's and 118's tables go first, as a store of schema 114 has none.
+const SCHEMA114_BUDGET_STARTS: &str = "DROP TABLE IF EXISTS owner_resource_display_avatars;DROP TABLE owner_shared_stop_routes;DROP TABLE owner_shared_demand_released_bindings;DROP TABLE owner_shared_demand_reoffer_lapses;DROP TRIGGER owner_shared_demand_bindings_released;DROP TRIGGER owner_shared_demand_bindings_retained;CREATE TRIGGER owner_shared_demand_bindings_retained BEFORE DELETE ON owner_shared_demand_bindings BEGIN SELECT RAISE(ABORT,'retained demand work binding'); END;DROP TRIGGER owner_shared_budget_start_intent_place;DROP VIEW owner_shared_budget_start_releasable;DROP TABLE owner_shared_budget_start_releases;PRAGMA foreign_keys=OFF;
 CREATE TABLE owner_shared_budget_start_intents_schema114 (
  id TEXT PRIMARY KEY,
  child_id TEXT NOT NULL REFERENCES owner_shared_runtime_lifetimes(child_id),
@@ -665,7 +665,7 @@ async fn budget_execution_v3_schema115_gives_back_the_place_an_ended_message_hel
     drop(db);
     f.registry=OwnerResourceRegistry::open_root(&f._temp.path().join("owner")).unwrap();
     let db=Connection::open(&path).unwrap();
-    assert_eq!(db.pragma_query_value::<u64,_>(None,"user_version",|r|r.get(0)).unwrap(),117);
+    assert_eq!(db.pragma_query_value::<u64,_>(None,"user_version",|r|r.get(0)).unwrap(),118);
     assert!(!unique_pair(&db),"the place is the trigger's now");
     let decisions:u64=db.query_row("SELECT count(*) FROM owner_shared_budget_demand_decisions d JOIN owner_shared_budget_start_intents i ON i.id=d.start_intent_id",[],|r|r.get(0)).unwrap();
     assert_eq!(decisions,1,"the rebuilt table keeps the start its decision names");

@@ -25,7 +25,7 @@ assert(H.pool_create.error==expected && H.pool_create.accounts==nil)
 """,
 'current_device_setup_requires_uninitialized_state': '''
 let fresh=A.pool_device_state({state:"uninitialized" canReview:true grantReviewAvailable:false grantIntents:[]},"ready")
-assert(fresh.fix && fresh.detail==A.t("Set up resource management for this account before connecting a coding tool and creating a pool.","先为当前账号完成资源管理初始化，再接入编码工具、创建资源池。"))
+assert(fresh.fix && fresh.detail==A.t("Set up resource management for this account before connecting a coding agent and creating a pool.","先为当前账号完成资源管理初始化，再接入编码智能体、创建资源池。"))
 let ready=A.pool_device_state({state:"active" canReview:false grantReviewAvailable:true grantIntents:[]},"ready")
 assert(ready.key=="ready" && !ready.fix)
 for state in ["active","unavailable","untrusted"] {

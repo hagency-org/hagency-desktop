@@ -70,6 +70,18 @@ mod tests {
             input["name"] = json!(name);
             assert!(parse_rename(RENAME, input).is_err());
         }
+        // The face saved with the name is a short key the app chooses.
+        let mut faced = valid.clone();
+        faced["avatar"] = json!("fox");
+        assert_eq!(
+            parse_rename(RENAME, faced).unwrap().unwrap().avatar.as_deref(),
+            Some("fox")
+        );
+        for avatar in [json!(""), json!("Fox"), json!("fox face"), json!("x".repeat(33)), json!(7)] {
+            let mut input = valid.clone();
+            input["avatar"] = avatar;
+            assert!(parse_rename(RENAME, input).is_err());
+        }
         let mut clear = valid;
         clear["name"] = json!("");
         assert!(parse_rename(RENAME, clear).is_ok());

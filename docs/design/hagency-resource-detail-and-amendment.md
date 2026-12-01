@@ -140,6 +140,13 @@ published label. The review explicitly identifies the change as local.
 Implementation is planned in a separate native metadata table, with name and
 its own monotonically increasing revision; it is excluded from the effective
 resource-definition hash, original grant receipts and provider/seat identity.
+
+The same call may carry an optional `avatar`: the face the resource's coding
+agent wears on this device, a short lowercase key the app chooses (such as
+`fox`). It is saved under the same revision in its own table
+(`owner_resource_display_avatars`, schema 118) and read back with the name; a
+rename without one keeps the saved face. It is local display metadata in the
+same way as the name.
 An effect receipt commits with the metadata under current original
 profile/installation authority. Lost replies recover the original receipt;
 stale revisions do not overwrite a newer name. A read or rename cannot create a

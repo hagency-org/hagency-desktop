@@ -1977,7 +1977,7 @@
   "Continue with this Matrix account": "Continue with this Matrix account",
   "Hagency needs a fresh sign-in to restore native access. Existing chats, resource records and saved requests remain on this device.": "Hagency needs a fresh sign-in to restore native access. Existing chats, resource records and saved requests remain on this device.",
   "Ask to sign in again with your current Matrix account": "Ask to sign in again with your current Matrix account",
-  "Change a resource’s local display name without changing its published label or limits": "Change a resource’s local display name without changing its published label or limits",
+  "Change a resource’s local display name and avatar without changing its published label or limits": "Change a resource’s local display name and avatar without changing its published label or limits",
   "Hagency could not finish opening. Select Retry to try again. Saved requests are preserved.": "Hagency could not finish opening. Select Retry to try again. Saved requests are preserved.",
   "Start approved agent": "Start approved agent",
   "Start process": "Start process",

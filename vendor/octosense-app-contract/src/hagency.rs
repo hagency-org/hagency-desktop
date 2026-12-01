@@ -345,7 +345,7 @@ pub fn words(service: &str) -> Option<&'static str> {
         "hagency.alerts.triage" => "Update an authorized resource alert’s handling state; this does not change budgets or agent permissions",
         "hagency.resources.create" => "Create a locally published configuration using the same account and shared limit; server admission and allocations remain separate",
         "hagency.resources.edit" => "Review and change a never-offered resource’s model and local limit; this does not publish or allocate capacity",
-        "hagency.resources.rename" => "Change a resource’s local display name without changing its published label or limits",
+        "hagency.resources.rename" => "Change a resource’s local display name and avatar without changing its published label or limits",
         "hagency.resources.get" => "Read a resource’s configuration, native budget and measured usage",
         "hagency.resources.publish" => "Publish or withdraw your local resources",
         "hagency.connections.list" => "Read resource connections within your account’s authority",

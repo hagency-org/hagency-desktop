@@ -767,4 +767,28 @@ mod.widgets.RinxProgress = mod.widgets.RinxAmountSlider{height:8 enabled:false
             pause: crate_resource("self://resources/icons/service_pause.svg")
             wallet: crate_resource("self://resources/icons/add_wallet.svg")
         }
+        // The twenty faces a coding agent can wear, drawn in their own colours.
+        // The Hagency bundle picks one by its place in this list.
+        mod.rinx_avatars = [
+            crate_resource("self://resources/avatars/cat.svg")
+            crate_resource("self://resources/avatars/dog.svg")
+            crate_resource("self://resources/avatars/fox.svg")
+            crate_resource("self://resources/avatars/panda.svg")
+            crate_resource("self://resources/avatars/bear.svg")
+            crate_resource("self://resources/avatars/rabbit.svg")
+            crate_resource("self://resources/avatars/koala.svg")
+            crate_resource("self://resources/avatars/tiger.svg")
+            crate_resource("self://resources/avatars/lion.svg")
+            crate_resource("self://resources/avatars/frog.svg")
+            crate_resource("self://resources/avatars/pig.svg")
+            crate_resource("self://resources/avatars/chick.svg")
+            crate_resource("self://resources/avatars/penguin.svg")
+            crate_resource("self://resources/avatars/owl.svg")
+            crate_resource("self://resources/avatars/monkey.svg")
+            crate_resource("self://resources/avatars/mouse.svg")
+            crate_resource("self://resources/avatars/octopus.svg")
+            crate_resource("self://resources/avatars/whale.svg")
+            crate_resource("self://resources/avatars/robot.svg")
+            crate_resource("self://resources/avatars/dino.svg")
+        ]
 }

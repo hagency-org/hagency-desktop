@@ -143,7 +143,7 @@ pub struct DomainRepository {
     _legacy_writer: Option<hagency_platform::legacy_writer::LegacyWriterAdmission>,
 }
 /// Current domain schema version (the last sequential migration).
-pub const DOMAIN_SCHEMA_VERSION: i32 = 117;
+pub const DOMAIN_SCHEMA_VERSION: i32 = 118;
 /// A domain migration by its version and its file in `migrations/`. A store
 /// records both the name and its SQL's digest, and refuses another build's
 /// migration of a number it ran.
@@ -340,6 +340,7 @@ const DOMAIN_MIGRATIONS: &[database::Migration] = &[
     migration!(115, "117-owner-shared-budget-start-releases.sql"),
     migration!(116, "118-owner-shared-start-refusals.sql"),
     migration!(117, "119-owner-shared-demand-work-release.sql"),
+    migration!(118, "120-owner-resource-display-avatars.sql"),
 ];
 
 impl DomainRepository {
@@ -1342,6 +1343,7 @@ impl DomainRepository {
                     "SELECT work_id,demand_id,binding_payload,binding_digest,ledger_revision,released_revision,released_at_ms FROM owner_shared_demand_released_bindings LIMIT 0",
                     "SELECT attempt_id,child_id,profile,observation_id,route,demand_id,retry,ledger_revision FROM owner_shared_stop_routes LIMIT 0",
                     "SELECT demand_id,ledger_revision FROM owner_shared_demand_reoffer_lapses LIMIT 0",
+                    "SELECT profile,resource_id,avatar FROM owner_resource_display_avatars LIMIT 0",
                     "SELECT child_id,command_id,command_payload,command_digest,fence_revision FROM owner_managed_runtime_stops LIMIT 0",
                     "SELECT id,child_id,command_id,payload,digest,ledger_revision FROM owner_managed_runtime_observations LIMIT 0",
                     "SELECT actor_scope,command_id,operation,digest,result FROM management_commands LIMIT 0",
