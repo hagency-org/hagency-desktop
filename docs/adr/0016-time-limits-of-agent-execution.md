@@ -383,20 +383,22 @@ come to this:
    from its database clock: it assumes the two clocks agree to within a
    second.
 
-   On the wall clock, the session's proof, an owned Agent's execution lease
-   and the authorization of each of its replies are held to their end in
-   this computer's terms (Desktop #294, `hagency_core::wall_end`): where
-   what the count of the answer left from the request runs out, read from
-   the wall clock as it stood when the request went out, when that lies more
-   than a second before the end the server stated, and the stated end
-   otherwise. A clock behind the server's reads the stated end late by as
-   much as it is behind, and a clock ahead reads it early already, so only a
-   clock behind moves the end. Before, after a sleep that went past the end
-   by less than this computer's clock was behind, the proof, the lease or
+   On the wall clock, the session's proof, an owned Agent's execution lease and
+   the authorization of each of its replies (Desktop #294), and the activity
+   lease of a pooled turn, which the store's commit gate reads too (Desktop
+   #299), are held to their end in this computer's terms
+   (`hagency_core::wall_end`): where what the count of the answer left from the
+   request runs out, read from the wall clock as it stood when the request went
+   out, when that lies more than a second before the end the server stated, and
+   the stated end otherwise. A clock behind the server's reads the stated end
+   late by as much as it is behind, and a clock ahead reads it early already, so
+   only a clock behind moves the end. Before, after a sleep that went past the
+   end by less than this computer's clock was behind, the proof, the lease or
    the authorization was held that much past the server's end: no step the
-   server checks succeeded in that time, but an owned Agent ran on while
-   another device of the owner could take its lease over, and a reply could
-   still be sent to the room. The second is not to be tightened or widened.
+   server checks succeeded in that time, but an owned Agent ran on while another
+   device of the owner could take its lease over, a reply could still be sent to
+   the room, and a pooled turn ran on while the store took its records. The
+   second is not to be tightened or widened.
    On a clock that is right the end in this computer's terms lies a second
    plus the request's transit before the stated one: the count runs from
    the request's send, while the server read its clock when the request
@@ -411,8 +413,8 @@ come to this:
    clock behind by less than the second keeps an end at most a second late,
    the same second the wall clock is read with everywhere here
    (`WALL_CLOCK_SLACK`, `LEASE_COUNT_SLACK`); wider, it would keep an end
-   later than that. The activity lease of a pooled turn and the store's
-   commit gate still read the stated end (Known bounds).
+   later than that. For the activity lease the wall clock at the request's
+   send is reconstructed rather than recorded (Known bounds).
 
    An answer to a renewal of the session that comes without the date, behind
    a proxy that drops it, cannot show a window longer than the default one,
@@ -1005,14 +1007,23 @@ the sender has.
   its first lease. After a sleep through a lease's end, the turn ends by its
   next renewal moment, at most ten seconds of awake time (plus up to three
   seconds while a Claude turn is interrupted), whether or not the server
-  answers. On a clock behind the server's, the activity lease and the
-  store's commit gate read the server's stated end on the wall clock, which
-  that clock reads late by as much as it is behind: after a sleep that went
-  past the end by less than that, a turn runs on until the server refuses
-  its next renewal, or, while no answer comes, until its counted end, and no
-  step the server checks succeeds meanwhile. The session's proof, an owned
-  Agent's execution lease and the authorization of its replies are held to
-  their end in this computer's terms (rule 4). On every driver, the lease
+  answers. The lease's end on the wall clock is its end in this computer's
+  terms (rule 4), so that a clock behind the server's, which reads the
+  stated end late by as much as it is behind, does not hold the lease past
+  the server's end after a sleep. The answer that grants a lease is read
+  into that end in one place, which every driver goes through
+  (`io::lease_end`, Desktop #299), and every step below and the store's
+  commit gate read that one end. Before, after a sleep that went past the
+  end by less than the clock was behind, a turn ran on, and the store took
+  its records, until the server refused its next renewal or, while no
+  answer came, until its counted end. This is the one place where the wall
+  clock at the request's send is reconstructed rather than recorded: it is
+  taken as it reads when the answer is read, less the awake time since the
+  request went out. Recorded, it would be carried beside the send's moment
+  through every driver, from the claim on. A sleep while that request was
+  under way is therefore not seen: on a clock behind the server's, the end
+  then lies up to that sleep past the server's, and never past the end the
+  server stated. On every driver, the lease
   is first read on the wall clock by every step that asks the server under
   it: its proof and renewal, the check of a room call, the scope of the idle
   pass of a turn with owner approvals, an approval's registration and
@@ -1316,7 +1327,7 @@ point is in the release notes. Pull requests named "in review" are open.
 | 3, 4. A session asks for the longer window first only when the answers that made it carried the date (until Desktop #291); a renewal without the date is held to where the read that places the session's end the latest places it, so a longer end the server kept leaves no time without a proof, except after a sleep or a restart (until Desktop #291), and a request that reached the server late cuts no proof after it; an answer that came across a sleep is asked again, not decided as a clock ahead; a sign-in and a restore name a clock ahead (`execution_clock_ahead`) | implemented (Desktop #284) |
 | 3, 4. Every renewal asks for the longer window, whatever the answers before it said of the server's clock, so a proof without the server's time after a sleep or a restart is held to 30 seconds from its request again; the server's time in the body of an answer (`observedAtMs`) is read in place of its date; a hold that leaves no proof is logged at info level; an owned Agent's run whose renewal was refused once its lease was over ends as `execution_lease_elapsed`; the daemon reads a failed opening of the owner by the one table first | implemented (Desktop #291); the time in the body needs a server that sends it (server #126), on the identity check too for a renewal to hold the longer window |
 | 3, 4. Each change between proofs read with the server's time and without it is logged at info level, once, with the answer that lacked it and why | implemented (Desktop #294) |
-| 4. The session's proof, an owned Agent's execution lease and its replies' authorizations are held on the wall clock to their end in this computer's terms, so that a clock behind the server's holds none of them past the server's end after a sleep | implemented (Desktop #294); the activity lease of a pooled turn and the store's commit gate still read the stated end |
+| 4. The session's proof, an owned Agent's execution lease and its replies' authorizations are held on the wall clock to their end in this computer's terms, so that a clock behind the server's holds none of them past the server's end after a sleep | implemented (Desktop #294); the activity lease of a pooled turn and the store's commit gate since Desktop #299 |
 | 3. An owned Agent's turn start is asked again with the same execution id while an ask decides nothing, and an answer that it is not new is taken only after an ask of the same process got no answer | implemented (Desktop #246) |
 | 3, 4. A sign-in reads a proof without the date as a renewal does; an execution lease or a reply's authorization without the date is held to the session's proof, and a lease to what was asked, so no lease is refused for a clock behind; a renewal refused for a reason of the request ends the session once the proof in hand has ended; a run whose lease the wall clock ended early is named (`execution_lease_elapsed`) | implemented (Desktop #246) |
 | 3, 4. Without the server's date: a reply's authorization is held to 30 seconds from its request and to the session's proof, and nothing is refused for a clock behind (`execution_clock_behind` is made no more); every proof of the session is held to 30 seconds from its request, and one whose stated end moved on by less than the time since the proof before it is held to that proof; a clock ahead is named (`execution_clock_ahead`) from an answer that says it was not stored, with the same pause | implemented (Desktop #279) |
@@ -1332,3 +1343,4 @@ point is in the release notes. Pull requests named "in review" are open.
 | 5, 6. A message for an Agent that messages saying nothing here push out of a full read of the room is read in its own scope: for an Agent that a row of the room named or that the message mentions by its Agent ID, never for a reply in a thread, and no more once its rows there are final | implemented (Desktop #285, #289); a read lists the messages that no computer may ever read besides its 16 (server #127), and the rows do not tell those apart, so a read counts as full also when they fill it (Known bounds) |
 | 5, 6. Only the reader's own messages are read in their own scope, and one whose own scope listed nothing is not read so again until a read of the room or of a thread lists it; the card on the reader's own message says why it is not offered for an Agent, or that a copy would end the same way, in the notice's words and with no button | implemented (Desktop #293) |
 | 3. A message that ends `cancelled` ends only itself and stops nothing else, since the server also ends a message so when its room no longer holds the Agent; an owner's Stop made on another computer reaches the Agent's turns through the server, which refuses their next renewal | implemented (Desktop #304) |
+| 4. A pooled turn's activity lease is held on the wall clock to its end in this computer's terms, by every step under it and by the store's commit gate, so that a clock behind the server's does not hold it past the server's end after a sleep | implemented (Desktop #299); the wall clock at the lease request's send is reconstructed, so a sleep while that request is under way is not seen (Known bounds) |

@@ -200,6 +200,11 @@ pub struct SharedActivityLease {
     pub authority: SharedActivityRef,
     pub command_digest: String,
     pub process_digest: String,
+    /// The lease's end on the wall clock. The server states it on its own
+    /// clock; the host, once it has read the answer, replaces it with the end
+    /// in this computer's terms (`hagency_core::wall_end`), which a clock
+    /// behind the server's does not read late. The store reads it as given
+    /// and saves none of it.
     pub expires_at_ms: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
