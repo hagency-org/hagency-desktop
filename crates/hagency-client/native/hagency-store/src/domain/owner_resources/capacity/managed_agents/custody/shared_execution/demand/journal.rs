@@ -277,7 +277,7 @@ impl OwnerResourceRegistry {
                     if competing.as_ref().is_some_and(|old|old!=&id){
                         (SharedDemandDisposition::Pending,None,None,pending_revision()?)
                     }else if let Some(saved)=start_intent::prepare_in_transaction(&tx,e,original.clone(),predecessor.clone(),id)?{
-                        let input=SharedDemandStartInput{demand_digest:proof.offer.digest()?,expected_control_revision:proof.offer.control_revision,start:saved.input,retry:None};
+                        let input=SharedDemandStartInput{demand_digest:proof.offer.digest()?,expected_control_revision:proof.offer.control_revision,start:saved.input,retry:None,reoffers:proof.reoffers};
                         input.validate_for(&proof.offer)?;let rev=input.start.budget_observation.observed_ledger_revision;
                         (SharedDemandDisposition::StartPrepared,Some(input),None,rev)
                     }else{

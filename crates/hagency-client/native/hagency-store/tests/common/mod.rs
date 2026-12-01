@@ -198,7 +198,7 @@ pub fn remove_upload_schema(db: &rusqlite::Connection) {
         .unwrap();
 }
 
-/// Remove schema99–116 additions before older fixtures alter their parent tables.
+/// Remove schema99–117 additions before older fixtures alter their parent tables.
 pub fn remove_owner_resource_additions_after_schema98(db: &rusqlite::Connection) {
     // These triggers belong to older tables, and the views read older tables,
     // so dropping only their newer referenced tables would leave invalid
@@ -206,6 +206,11 @@ pub fn remove_owner_resource_additions_after_schema98(db: &rusqlite::Connection)
     db.execute_batch(
         "DROP TRIGGER IF EXISTS owner_managed_agent_fence_time;
          DROP TRIGGER IF EXISTS owner_resource_amended_ceiling_retained;
+         DROP TRIGGER IF EXISTS owner_shared_demand_bindings_released;
+         DROP TRIGGER IF EXISTS owner_shared_demand_bindings_retained;
+         DROP TABLE IF EXISTS owner_shared_stop_routes;
+         DROP TABLE IF EXISTS owner_shared_demand_released_bindings;
+         DROP TABLE IF EXISTS owner_shared_demand_reoffer_lapses;
          DROP TRIGGER IF EXISTS owner_shared_budget_start_intent_place;
          DROP VIEW IF EXISTS owner_shared_budget_start_releasable;
          DROP TABLE IF EXISTS owner_shared_budget_start_releases;

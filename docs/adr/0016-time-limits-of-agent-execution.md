@@ -743,28 +743,118 @@ always had, and no "Send again".
 
 ## What is left open
 
-Whether accepted work that never began should be given to the next process
-without anyone asking. The owner's policy says that what is confirmed not to
-have run is run again. For a start that never happened it is: a message has
-its first attempt and at most three more. On main, three kinds of start are
-not tried again and end the message, as the server's document says: one whose
-process reported and then ended before it was given the message, any start of
-an Agent with an applied budget, and any start on a computer whose daemon
-does not ask for retries; their sender can send the message again. Option A,
-drafted as Desktop #249 and server #102, hands the first kind back and runs
-it again, when the server's switch is on and the start asked for it
-(`reoffers`); the other two stay as they are. Server #119 added two more
-ends: a start its computer does not report on in time ends its message as
-never started, and a message waiting when its Agent's executor ledger is
-replaced ends at once; their sender can send the message again too. Work that
-a process accepted and never begins, as one that waits for a room key that
-never arrives, holds its message, and the Agent's later messages, for that
+Whether a message whose process ended before its turn began should be run
+again without anyone asking. The owner's policy says that what is confirmed
+not to have run is run again. For a start that never happened it is: a
+message has its first attempt and at most three more. Without option A,
+three kinds of start are not tried again and end the message, as the
+server's document says: one whose process reported and then ended before it
+was given the message, any start of an Agent with an applied budget, and any
+start on a computer whose daemon does not ask for retries. Work that a
+process was given and accepted, and whose process then ended before the turn
+began, is not run again either. Server #119 added two more ends: a start its
+computer does not report on in time ends its message as never started, and a
+message waiting when its Agent's executor ledger is replaced ends at once.
+Their sender can send any of these messages again. Work that a process
+accepted and never begins, as one that waits for a room key that never
+arrives, holds its message, and the Agent's later messages, for that
 message's 24 hours at most: the first step of its process after them gives
 the work up, a work poll since server #120, and since server #121 also
 either start route (the plain one and the one with context) and the renewal
 of the process's activity lease. The message then reads as expired
-(`event_expired`), which its sender can send again. "Send again" is what
-the sender has until it is decided.
+(`event_expired`), which its sender can send again.
+
+Option A, which the owner chose, is implemented in Desktop #249 and
+server #102. It runs such a message again, whether or not its process had
+been given it:
+
+- The daemon opts in. Each demand start, poll, recover and block request
+  says `reoffers` while the server lists demand retries and the re-offer
+  (`shared-demand-retry-v2`). The server lists the re-offer only while its
+  operator has switched it on; it is off unless configured. A start is
+  always sent with the bytes it was first prepared with.
+- The daemon sends the stop of such a process as a request for the
+  message's next retry, with its evidence that the process stopped. The
+  server opens a retry only at that request, and decides by its own record
+  of the turn's start: work whose turn it never recorded it takes back from
+  the process and shows the retry; the stop of a turn it recorded leaves
+  the message with that process. When the server shows the retry, the
+  daemon releases its binding of the work and starts the retry.
+- The server's decision rests on one premise about the computer: it begins
+  a turn only for a record of the start made by this attempt's own asks,
+  a start that the server recorded for this work under this process's
+  activity lease. The daemon takes an answer that says the record was made
+  now (`newlyStarted`). Where a start is asked again within its process
+  (Desktop #270), it also takes an answer for a record made earlier, but
+  only after an ask of the same attempt got no answer, as nothing else can
+  have made that record. The daemon meets this in three places. The
+  start step of shared execution (`context_io::start`, and the
+  same step for an Agent with a budget) asks only with the attempt that
+  the store gives out once per work, after it has saved that the start was
+  asked for. The attempt lives only in the memory of the process that
+  holds it. The store's issue of a shared call (`issue_shared_call`) takes
+  an answer by one rule, the same for a first process and a successor: it
+  must be for the same work and the same activity lease, and say that the
+  record was made now, or, with #270, follow an unanswered ask of the same
+  attempt. The store saves the answer before it hands the call back. The
+  issued call (`SharedCallCustody`) is the only thing that sends a turn's
+  text to the CLI, for Codex, Claude and Octos alike. Any other answer, or
+  no answer at all, therefore leaves the call unissued: nothing reaches the
+  CLI, and the work's outcome stays unknown. A store test reads the
+  sources and fails when any of this changes.
+- For work the process had been given, this takes a second binding of one
+  message on both sides. Each side keeps the first binding as a released
+  copy, and released work is never bound again.
+- A message that waits for its retry ends if the daemon does not come back
+  for it in time: 3 minutes after the later of the end of the grace before
+  its first process is given up and the daemon's first request to run it
+  again. Its block payload then says `retry_lapsed`. A message given back
+  keeps its 24 hours, counted from its arrival, and they come first: one
+  whose 24 hours are over gets no retry and reads as expired
+  (`event_expired`), and the work of a retry that is still not begun at
+  that time is given up as any other (server #120) and never given back.
+  A message ends once, by its first end.
+- A retry the daemon prepares while the server no longer lists the
+  re-offer goes out without `reoffers`, and the message's later stops are
+  reported as before.
+- A message whose sender has recorded that they sent it again to the
+  Agent (rule 6, `approvals/sent-again`) is never given back or run
+  again, as its copy runs instead. The server reads the record at each
+  step of option A:
+  - at the fence of the process that holds the message, it gives nothing
+    back (`release_terms`);
+  - at the daemon's request for a retry, it opens none and ends the
+    message (`head_changed`, block payload `retry_not_requested`);
+  - a message given back, or with a retry offered, before the record was
+    made ends the same way at the daemon's next read, and a start of its
+    retry is refused (`shared_demand_not_current`).
+
+  The daemon reads only the state, `head_changed`, and keeps it as the
+  message's end, as it keeps any other. The cause is in the server's
+  block, and the chat status names it (`endReason` `retry_not_requested`).
+- An Agent with an applied budget keeps the behaviour of main: the server
+  takes nothing back from it, and the daemon asks for no retry for it.
+  A message given back before the budget was applied ends at the first
+  write that reaches it after the budget, as the budget queue ends it.
+  That write may be any of these:
+
+  - the budget queue;
+  - the daemon's request for its retry;
+  - a demand poll or recover;
+  - the sweep at the bound of its wait.
+
+  The message gets no block and reads as its intake, `blocked`, in the
+  answer to the retry request as in every read. No retry is opened, and a
+  start of its retry is refused (`shared_budget_execution_required`). The
+  chat status reads it as `blocked`, with reason `head_changed` and
+  `endReason` `budget_applied`.
+  The daemon keeps `blocked` as the message's end, as it keeps `expired`
+  and `cancelled`. So the message holds none of the Agent's later
+  messages, a retry start saved for it gives its place back, and none of
+  its starts is sent again.
+
+For every message that option A does not run again, "Send again" is what
+the sender has.
 
 ## Known bounds
 
@@ -1142,14 +1232,14 @@ the sender has until it is decided.
   use ("store migration N" below). They need not be equal, and for the
   recent migrations the file's number is two higher; this record gives
   both. #252's, #256's and #259's place records (files 116, 117 and 118,
-  schema versions 114, 115 and 116) are such steps, and so is every store
-  migration in review here. A store migration is known by its file name and
-  the SHA-256 of its SQL, not by its number alone. The store records both
-  for each migration it runs, and every start compares them with the
-  build's own list. A store that ran another build's migration of the same
-  schema version, such as an earlier draft's, is refused by name ("store
-  migration N was made by another build") before any later migration runs
-  over it.
+  schema versions 114, 115 and 116) are such steps, and so are #249's
+  released bindings (file 119, schema version 117). A store migration is
+  known by its file name and the SHA-256 of its SQL, not by its number
+  alone. The store records both for each migration it runs, and every
+  start compares them with the build's own list. A store that ran another
+  build's migration of the same schema version, such as an earlier
+  draft's, is refused by name ("store migration N was made by another
+  build") before any later migration runs over it.
   A store from before these records takes the build's own for the versions
   it has, once: released builds come from the main branch, where a
   migration's number, name and SQL never change once it lands. A store
@@ -1212,6 +1302,7 @@ point is in the release notes. Pull requests named "in review" are open.
 | 5, 6. The notice names the Agent and offers "Send again", and so does each message that can be sent again | implemented (Desktop #244, #245, #248; server #99); the name and the button need a server whose status names the Agent of each row and says whether the message can be sent again |
 | 3. Three classes of failure | implemented (Desktop #242, #247; an owned Agent's steps and the session's renewal: #246). The server's list of the 503 answers that are decisions is pinned by tests (server #101) |
 | 3. A refused start gives its place back when its message ends | implemented (Desktop #252); for an Agent with an applied budget, implemented (Desktop #256) |
+| 3. A message whose process ended before its turn began is run again (option A, "What is left open") | implemented (Desktop #249, server #102); the server offers it only while its operator switches it on (`enable_shared_demand_reoffers`), off unless configured |
 | 3. No new start in the protocol before the budget for an Agent with an applied budget; a start the server refused for that budget gives its place back at once | implemented (Desktop #259) |
 | 3. The start of a turn without an answer is asked again within its process, at most three more times; `newlyStarted: false` is taken only after an ask of the same attempt got no answer | implemented (Desktop #270); the server answers `newlyStarted: false` only for a start it recorded and refuses one of work that ended before it began (`shared_work_not_started`, server #120), which the daemon reads as decided |
 | 1. Leases follow the server's lease | Agent execution leases do, and so do activity leases (Desktop #243, server #97). A session's end only grows, and an Agent is fenced only when its session is revoked (server #98, #103); each fence is recorded with its reason (server #100). What is offered keeps 30 seconds |
