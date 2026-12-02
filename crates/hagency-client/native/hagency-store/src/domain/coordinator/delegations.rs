@@ -23,11 +23,6 @@ pub struct DelegationCommand {
     pub(crate) change: DelegationChange,
     pub(crate) gate: crate::ResourcePublicationCommand,
 }
-impl DelegationCommand {
-    pub(crate) fn weight(&self) -> Result<u32, Error> {
-        u32::try_from(serialize(&self.change)?.len() + 256).map_err(|_| Error::Capacity)
-    }
-}
 impl DomainRepository {
     pub fn coordinator_authority(&self, fleet: &str) -> Result<Option<ServerEngagement>, Error> {
         binding(&self.db, fleet)
