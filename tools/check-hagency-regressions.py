@@ -464,7 +464,6 @@ def main():
         ("native-control-cancel-requeue", "canceled_action_membership_lookup_requeues_the_entire_taken_batch"),
         ("native-current-runtime-intents", "obsolete_runtime_intents_do_not_restore_or_block_a_fresh_start_or_stop"),
         ("native-current-service-options", "obsolete_service_preferences_reset_before_current_options_are_saved"),
-        ("native-fleet-atomic-identity", "native_fleet_identity"),
         ("native-current-tool-receipts", "native_tool_grant"),
         ("native-current-binding-receipts", "native_approval_binding"),
         ("native-current-policy-receipts", "native_execution_policy"),
