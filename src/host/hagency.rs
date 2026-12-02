@@ -519,7 +519,7 @@ impl Host {
         }
         if let Some(query) = accounts::query(service, args.clone())? {
             let manager = self.manager(&lease).await?;
-            let result = manager.account_inventory(query).await.map_err(|error| error.code);
+            let result = manager.account_inventory(query).await.map_err(|error| error.code).and_then(accounts::current);
             self.check(&lease)?;
             lease.authorize(&account, service, None)?;
             return rinx_miniapp_core::bounded_reply(value(result?)?);

@@ -4,8 +4,11 @@ pub type Label = &'static str;
 use serde::{Deserialize, Deserializer, de::Error};
 
 fn known<E: Error>(text: String) -> Result<&'static str, E> {
+    // A retired sign-in folder still decodes: an owner daemon started before
+    // their retirement lists them, and the Desktop leaves them out.
     const LABELS: &[&str] = &[
-        super::PROTOCOL, "resource_binding", "local_configuration", "subscription",
+        super::PROTOCOL, "resource_binding", super::accounts::RETIRED_SIGN_IN_FOLDER,
+        "local_configuration", "subscription",
         "api_key", "unknown", "current_task_proof_required", "health", "tasks",
         "projects", "createdAt", "binding", "repositories", "worktrees", "specs",
         "issues", "activity", "create", "edit", "delete", "accept", "transition",

@@ -48,6 +48,23 @@ pub struct AccountInventory {
     pub next_after: Option<String>,
 }
 
+/// The kind under which an owner daemon started before the separate Codex
+/// sign-in folders were retired still lists them.
+pub(crate) const RETIRED_SIGN_IN_FOLDER: &str = "managed_namespace";
+
+impl AccountInventory {
+    /// Leaves out the retired sign-in folders that an owner daemon started
+    /// before their retirement still lists. They never run again, and a read
+    /// of one finds nothing.
+    pub fn without_retired_folders(mut self) -> Option<Self> {
+        if self.account.as_ref().is_some_and(|account| account.kind == RETIRED_SIGN_IN_FOLDER) {
+            return None;
+        }
+        self.accounts.retain(|account| account.kind != RETIRED_SIGN_IN_FOLDER);
+        Some(self)
+    }
+}
+
 impl Session {
     /// Native-only read projection; the profile witness is not deserializable
     /// by a miniapp and the lookup has no enrollment side effect.

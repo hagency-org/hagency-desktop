@@ -1,7 +1,7 @@
 //! Closed account selections: reads of the owner's own coding-agent accounts
 //! and their models. Each agent's own CLI signs it in; Hagency does not.
 use super::{parse, Value};
-use ::hagency::native_owner::AccountInventoryQuery;
+use ::hagency::native_owner::{AccountInventory, AccountInventoryQuery};
 
 pub(super) const LIST: &str = "hagency.accounts.list";
 pub(super) const GET: &str = "hagency.accounts.get";
@@ -12,6 +12,12 @@ pub(super) fn query(service: &str, args: Value) -> Result<Option<AccountInventor
     input.validate().map_err(|_| "invalid_management_arguments".to_owned())?;
     if (service == GET) != input.id.is_some() {return Err("invalid_management_arguments".into());}
     Ok(Some(input))
+}
+
+/// An owner daemon started before the separate Codex sign-in folders were
+/// retired still lists them. They never run again: leave them out.
+pub(super) fn current(page: AccountInventory) -> Result<AccountInventory, String> {
+    page.without_retired_folders().ok_or_else(|| "management_not_found".to_owned())
 }
 
 #[cfg(test)]
@@ -41,6 +47,28 @@ mod tests {
             assert!(octosense_app_contract::KNOWN_CAPABILITIES.contains(&service));
             assert!(octosense_app_contract::hagency::words(service).is_some());
         }
+    }
+
+    /// The shape of a page from an owner daemon started before the sign-in
+    /// folders were retired: one of them sits between the current accounts.
+    fn older_daemon_page(account: Option<&str>) -> AccountInventory {
+        let row = |id: &str, kind: &str, runtime: &str| json!({"id":id,"kind":kind,"runtime":runtime,"state":"active",
+            "ordinal":null,"revision":null,"profile":null,"readiness":"unknown","identityKey":null,"resourceCount":1});
+        serde_json::from_value(json!({"protocol":"hagency-management-v1","observedAtMs":1,
+            "accounts":[row("account_claude","local_configuration","claude"),row("account_original","managed_namespace","codex"),
+                row("account_octos_work","local_configuration","octos")],
+            "account":account.map(|kind| row("account_original",kind,"codex")),"resources":[],"nextAfter":"account_octos_work"}))
+            .expect("an older daemon's page still decodes")
+    }
+
+    #[test]
+    fn an_older_daemons_sign_in_folders_are_left_out() {
+        let page = current(older_daemon_page(None)).unwrap();
+        let ids: Vec<_> = page.accounts.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["account_claude", "account_octos_work"]);
+        assert_eq!(page.next_after.as_deref(), Some("account_octos_work"));
+        assert_eq!(current(older_daemon_page(Some("managed_namespace"))).unwrap_err(), "management_not_found");
+        assert!(current(older_daemon_page(Some("local_configuration"))).unwrap().account.is_some());
     }
 }
 
