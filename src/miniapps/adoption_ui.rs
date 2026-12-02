@@ -301,10 +301,9 @@ mod enabled {
             };
             let active = prompt.flow.active();
             let result = close_reply(prompt.phase, prompt.receiver.is_some(), active);
-            splash_host_respond(
+            respond_sheet_host(
                 cx,
-                prompt.reply.0,
-                prompt.reply.1,
+                prompt.reply,
                 result.as_ref().map(String::as_str).map_err(String::as_str),
             );
             self.present_adoption_confirmation(cx);

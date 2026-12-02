@@ -1547,6 +1547,7 @@ pub fn register_widgets(vm: &mut ScriptVm) {
     crate::hagency::work_review::script_mod(vm);
     crate::hagency::ui::script_mod(vm);
     crate::hagency::owner_dashboard::register(vm);
+    crate::hagency::workspace::script_mod(vm);
     // A mini-apps host body, the docked region holding them, and the pop-out window.
     crate::miniapps::surface::script_mod(vm);
     crate::miniapps::side::script_mod(vm);

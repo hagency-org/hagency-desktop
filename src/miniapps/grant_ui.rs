@@ -3023,10 +3023,9 @@ impl MiniAppsPanel {
             prompt.flow.succession_supported() == Some(true),
             now_ms(),
         );
-        splash_host_respond(
+        respond_sheet_host(
             cx,
-            prompt.reply.0,
-            prompt.reply.1,
+            prompt.reply,
             reply.as_ref().map(String::as_str).map_err(String::as_str),
         );
         self.present_grant_confirmation(cx);

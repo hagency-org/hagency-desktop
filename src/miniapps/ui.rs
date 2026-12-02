@@ -103,7 +103,27 @@ pub enum MiniAppsAction {
     OpenActionsRoom(super::palpo::ActionsRoomTarget),
     /// Locally resolved project; the existing native inbox rechecks room markers.
     OpenToolApprovals(crate::host::hagency::tool_approvals::ToolApprovalTarget),
+    /// Emitted when a native Hagency confirmation sheet opened without Splash completes.
+    NativeSheetCompleted { ok: bool, message: String },
     Close,
+}
+
+/// Sentinel reply target for native Hagency confirmation sheets launched directly
+/// from `HagencyWorkspace` without an active Splash isolate.
+pub(super) const NATIVE_SHEET_REPLY: (usize, u64) = (0, 0);
+
+pub(super) fn respond_sheet_host(cx: &mut Cx, reply: (usize, u64), result: Result<&str, &str>) {
+    if reply == NATIVE_SHEET_REPLY {
+        cx.action(MiniAppsAction::NativeSheetCompleted {
+            ok: result.is_ok(),
+            message: match result {
+                Ok(v) => v.to_owned(),
+                Err(e) => e.to_owned(),
+            },
+        });
+        return;
+    }
+    splash_host_respond(cx, reply.0, reply.1, result);
 }
 script_mod! {
     use mod.prelude.widgets.*
@@ -1057,11 +1077,11 @@ impl MiniAppsPanel {
             }
             resource_edit_ui::CeilingClose::Reply(result) => {
                 let text = result.map(|value| value.to_string());
-                splash_host_respond(cx, pending.reply.0, pending.reply.1, text.as_deref().map_err(String::as_str));
+                respond_sheet_host(cx, pending.reply, text.as_deref().map_err(String::as_str));
                 self.reply_redraw = cx.new_next_frame();
             }
             resource_edit_ui::CeilingClose::Cancelled => {
-                splash_host_respond(cx, pending.reply.0, pending.reply.1, Err(pending.consent.cancelled()));
+                respond_sheet_host(cx, pending.reply, Err(pending.consent.cancelled()));
                 self.reply_redraw = cx.new_next_frame();
             }
         }
@@ -1142,7 +1162,7 @@ impl MiniAppsPanel {
         let reply = pending.reply;
         let Some(result) = pending.consent.ceiling_mut().and_then(|prompt| prompt.take_reply()) else { return; };
         let text = result.map(|value| value.to_string());
-        splash_host_respond(cx, reply.0, reply.1, text.as_deref().map_err(String::as_str));
+        respond_sheet_host(cx, reply, text.as_deref().map_err(String::as_str));
         self.reply_redraw = cx.new_next_frame();
     }
     fn finish_provider_confirmation(&mut self, cx: &mut Cx, approved: bool) {
@@ -1157,7 +1177,7 @@ impl MiniAppsPanel {
             else if self.pending.len() >= 16 { Some("management_capacity") }
             else { None };
         if let Some(error) = failure {
-            splash_host_respond(cx, pending.reply.0, pending.reply.1, Err(error));
+            respond_sheet_host(cx, pending.reply, Err(error));
             self.reply_redraw = cx.new_next_frame();
         } else {
             let (tx, receiver) = mpsc::sync_channel(1);
@@ -1829,7 +1849,7 @@ impl MiniAppsPanel {
                 }
                 if let Some((heap, req)) = reply {
                     let text = result.as_ref().map(|v| v.to_string());
-                    splash_host_respond(cx, heap, req, text.as_deref().map_err(|e| e.as_str()));
+                    respond_sheet_host(cx, (heap, req), text.as_deref().map_err(|e| e.as_str()));
                     // Host callbacks run after this event and can replace dynamic
                     // children. Invalidate this panel once after they have run.
                     self.reply_redraw = cx.new_next_frame();
@@ -2119,6 +2139,213 @@ impl Widget for MiniAppsPanel {
         DrawStep::done()
     }
 }
+impl MiniAppsPanel {
+    fn ensure_native_sheet_session(&mut self, cx: &mut Cx) -> Result<(), String> {
+        let account = crate::sliding_sync::current_user_id()
+            .ok_or("matrix_sign_in_required")?
+            .to_string();
+        let valid = self
+            .lease
+            .as_ref()
+            .is_some_and(|l| l.check(&account).is_ok())
+            && self.hagency.is_some();
+        if !valid {
+            static SHEET_GEN: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(100_000);
+            let generation = SHEET_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let lease = super::AUTHORITY.issue(
+                InstanceId {
+                    app: octosense_app_contract::hagency::APP_ID.into(),
+                    account,
+                    room: None,
+                    generation,
+                },
+                octosense_app_contract::hagency::SERVICES
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+                Default::default(),
+                Instant::now() + Duration::from_secs(3600),
+            );
+            let digest = blake3::hash(b"rinx-native-hagency-sheets-v1")
+                .to_hex()
+                .to_string();
+            let host = crate::host::hagency::Host::new(digest, &lease)?;
+            self.lease = Some(lease);
+            self.hagency = Some(host);
+        }
+        self.open = true;
+        self.showing_catalog = false;
+        self.showing_hub = false;
+        self.view.widget(cx, ids!(library)).set_visible(cx, false);
+        self.view.view(cx, ids!(header)).set_visible(cx, false);
+        self.view.view(cx, ids!(import_form)).set_visible(cx, false);
+        self.view.view(cx, ids!(hagency_review)).set_visible(cx, false);
+        self.view.view(cx, ids!(app_content)).set_visible(cx, false);
+        self.view.view(cx, ids!(approval)).set_visible(cx, false);
+        Ok(())
+    }
+
+    pub(super) fn open_native_hagency_sheet(
+        &mut self,
+        cx: &mut Cx,
+        req: &crate::hagency::workspace::NativeSheetRequest,
+    ) -> Result<(), String> {
+        use crate::hagency::workspace::NativeSheetRequest;
+        self.ensure_native_sheet_session(cx)?;
+        let res = match req {
+            NativeSheetRequest::ReviewGrant {
+                contribution_id,
+                proposed_tokens,
+                proposed_per_request_tokens,
+                succession,
+                choose_people,
+            } => {
+                if pool_needs_a_computer(crate::host::hagency::grants::REVIEW_GRANT, PHONE) {
+                    return Err("pool_needs_computer".into());
+                }
+                let mut map = serde_json::Map::new();
+                map.insert("contributionId".into(), json!(contribution_id));
+                if let Some(t) = proposed_tokens {
+                    map.insert("proposedTokens".into(), json!(t));
+                }
+                if let Some(p) = proposed_per_request_tokens {
+                    map.insert("proposedPerRequestTokens".into(), json!(p));
+                }
+                if let Some(s) = succession {
+                    map.insert("succession".into(), json!(s));
+                }
+                if *choose_people {
+                    map.insert("choosePeople".into(), json!(true));
+                }
+                self.begin_grant_confirmation(cx, Value::Object(map), NATIVE_SHEET_REPLY)
+            }
+            NativeSheetRequest::AmendCeiling {
+                resource_id,
+                expected_revision,
+                expected_ceiling_sequence,
+                tokens,
+            } => {
+                let args = json!({
+                    "commandId": uuid::Uuid::new_v4().to_string(),
+                    "resourceId": resource_id,
+                    "expectedRevision": expected_revision,
+                    "expectedCeilingSequence": expected_ceiling_sequence,
+                    "profile": { "kind": "preserve" },
+                    "ceiling": { "kind": "monthly", "tokens": tokens },
+                });
+                self.begin_provider_confirmation(
+                    cx,
+                    crate::host::hagency::resource_edit::EDIT,
+                    args,
+                    NATIVE_SHEET_REPLY,
+                )
+            }
+            NativeSheetRequest::EditResource {
+                resource_id,
+                expected_revision,
+                model,
+                reasoning,
+                monthly_tokens,
+            } => {
+                let ceiling = match monthly_tokens {
+                    Some(t) => json!({ "kind": "monthly", "tokens": t }),
+                    None => json!({ "kind": "preserve" }),
+                };
+                let args = json!({
+                    "commandId": uuid::Uuid::new_v4().to_string(),
+                    "resourceId": resource_id,
+                    "expectedRevision": expected_revision,
+                    "profile": { "kind": "select", "model": model, "reasoning": reasoning },
+                    "ceiling": ceiling,
+                });
+                self.begin_provider_confirmation(
+                    cx,
+                    crate::host::hagency::resource_edit::EDIT,
+                    args,
+                    NATIVE_SHEET_REPLY,
+                )
+            }
+            NativeSheetRequest::CreateResource {
+                source_resource_id,
+                expected_revision,
+                model,
+                reasoning,
+                monthly_tokens,
+            } => {
+                if pool_needs_a_computer(crate::host::hagency::resource_create::CREATE, PHONE) {
+                    return Err("pool_needs_computer".into());
+                }
+                let ceiling = match monthly_tokens {
+                    Some(t) => json!({ "kind": "monthly", "tokens": t }),
+                    None => json!({ "kind": "preserve" }),
+                };
+                let args = json!({
+                    "commandId": uuid::Uuid::new_v4().to_string(),
+                    "sourceResourceId": source_resource_id,
+                    "expectedRevision": expected_revision,
+                    "profile": { "kind": "select", "model": model, "reasoning": reasoning },
+                    "ceiling": ceiling,
+                });
+                self.begin_provider_confirmation(
+                    cx,
+                    crate::host::hagency::resource_create::CREATE,
+                    args,
+                    NATIVE_SHEET_REPLY,
+                )
+            }
+            NativeSheetRequest::EnrollAccount {
+                account_id,
+                model,
+                reasoning,
+                monthly_tokens,
+            } => {
+                if pool_needs_a_computer(crate::host::hagency::enrollment::ENROLL, PHONE) {
+                    return Err("pool_needs_computer".into());
+                }
+                let args = json!({
+                    "commandId": uuid::Uuid::new_v4().to_string(),
+                    "account": { "accountId": account_id, "expectedRevision": "0".repeat(64) },
+                    "model": model,
+                    "reasoning": reasoning,
+                    "monthlyTokens": monthly_tokens,
+                });
+                self.begin_provider_confirmation(
+                    cx,
+                    crate::host::hagency::enrollment::ENROLL,
+                    args,
+                    NATIVE_SHEET_REPLY,
+                )
+            }
+            NativeSheetRequest::Reauthenticate => {
+                self.begin_reauthentication(cx, json!({}), NATIVE_SHEET_REPLY)
+            }
+            NativeSheetRequest::ReviewAdoption => {
+                self.begin_adoption_confirmation(cx, json!({}), NATIVE_SHEET_REPLY)
+            }
+            NativeSheetRequest::ReviewExecution { assignment_id } => {
+                self.begin_execution_confirmation(
+                    cx,
+                    crate::host::hagency::execution::REVIEW,
+                    json!({ "assignmentId": assignment_id }),
+                    NATIVE_SHEET_REPLY,
+                )
+            }
+        };
+        if res.is_ok() {
+            self.view.redraw(cx);
+        }
+        res
+    }
+
+    pub fn has_active_native_sheet(&self) -> bool {
+        self.grant_confirmation.is_some()
+            || self.provider_confirmation.is_some()
+            || self.adoption_confirmation.is_some()
+            || self.execution_confirmation.is_some()
+            || self.reauthentication.is_some()
+    }
+}
 impl MiniAppsPanelRef {
     /// Optional retained-heap hook; it cannot reopen a lease or replay startup.
     pub(super) fn script_visibility(&self, cx: &mut Cx, visible: bool) {
@@ -2168,6 +2395,19 @@ impl MiniAppsPanelRef {
         }
     }
     /// Consume Back synchronously before the underlying Rinx/shell navigation.
+    pub fn open_native_hagency_sheet(
+        &self,
+        cx: &mut Cx,
+        req: &crate::hagency::workspace::NativeSheetRequest,
+    ) -> Result<(), String> {
+        let mut inner = self.borrow_mut().ok_or("Mini app view unavailable")?;
+        inner.open_native_hagency_sheet(cx, req)
+    }
+
+    pub fn has_active_native_sheet(&self) -> bool {
+        self.borrow().is_some_and(|inner| inner.has_active_native_sheet())
+    }
+
     pub fn back(&self, cx: &mut Cx, modal: ModalRef) {
         let mut close = false;
         if let Some(mut inner) = self.borrow_mut() {
@@ -2179,7 +2419,7 @@ impl MiniAppsPanelRef {
     pub fn action(&self, cx: &mut Cx, modal: ModalRef, action: &MiniAppsAction) {
         if let Some(mut inner) = self.borrow_mut() {
             match action {
-                MiniAppsAction::OpenSignupApproval(_) | MiniAppsAction::OpenAgentChat(_) | MiniAppsAction::OpenActionsRoom(_) | MiniAppsAction::OpenToolApprovals(_) => {} // Handled by the account-bound app shell.
+                MiniAppsAction::OpenSignupApproval(_) | MiniAppsAction::OpenAgentChat(_) | MiniAppsAction::OpenActionsRoom(_) | MiniAppsAction::OpenToolApprovals(_) | MiniAppsAction::NativeSheetCompleted { .. } => {} // Handled by the account-bound app shell or MiniAppsSurface.
                 MiniAppsAction::Open => {
                     inner.open = true;
                     inner.show_catalog(cx);

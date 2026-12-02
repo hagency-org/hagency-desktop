@@ -58,13 +58,13 @@ impl MiniAppsPanel {
                 } else {
                     r#"{"state":"cancelled"}"#
                 };
-                splash_host_respond(cx, prompt.reply.0, prompt.reply.1, Ok(response));
+                respond_sheet_host(cx, prompt.reply, Ok(response));
                 if let Some(action) = action {
                     cx.action(action);
                 }
             }
             Err(error) => {
-                splash_host_respond(cx, prompt.reply.0, prompt.reply.1, Err(&error));
+                respond_sheet_host(cx, prompt.reply, Err(&error));
             }
         }
         self.reply_redraw = cx.new_next_frame();
