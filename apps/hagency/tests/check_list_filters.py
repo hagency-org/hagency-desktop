@@ -432,6 +432,54 @@ calls[1].done({is_ok:true data:{items:[t_six[4]] nextAfter:nil}})
 assert(H.pool_agents.len()==2 && H.pool_agents[0].id=="m4")
 t_mp.done({items:[t_six[5]] nextAfter:nil})
 assert(H.pool_agents.len()==1 && H.pool_agents[0].id=="m6")
+// Ended Agents come off My Agents at once: all those the list shows, from its foot, or one from
+// its page, and the note that says so can undo it. They are kept off on this device; one still
+// open never comes off, whatever was kept.
+let t_writes=[]
+let fs={exists:fn(path){return false} read:fn(path){return "{}"} write:fn(path,data){t_writes.push({path:path data:data}) return true}}
+H.pool_agents=[] for q in t_six {H.pool_agents.push(q)}
+H.local_list=[] t_m.filter="all" t_m.query="" t_m.draft="" t_m.order="new" H.my_note=nil H.my_undo=nil
+t_six[2].canCancel=true
+t_mv=A.my_agents_view()
+assert(t_mv.ended.len()==3 && t_mv.ended[0]=="m6" && t_mv.ended[1]=="m4" && t_mv.ended[2]=="m5")
+A.my_agents_filter("removed") t_mv=A.my_agents_view() assert(t_mv.ended.len()==1 && t_mv.ended[0]=="m4")
+A.my_agents_filter("all")
+H.page="pool_agents"
+t_ap=t_draw_applicant()
+assert(has(A.t("Remove 3 Ended Agents","移除 3 个已结束的 Agent")) && find(t_ap,"my_agents_note_done")==nil)
+find(t_ap,"my_agents_clear").on_click()
+t_mv=A.my_agents_view()
+assert(A.alert_kind()=="" && t_mv.total==3 && t_mv.ended.len()==0 && t_mv.counts.removed==1 && t_mv.counts.expired==0)
+assert(t_writes.len()==1 && t_writes[0].path=="my-agents-hidden-v1.json" && A.my_hidden_has("m4") && !A.my_hidden_has("m3"))
+assert(H.my_note==A.t("Removed 3 ended Agents from My Agents.","已从「我的 Agent」中移除 3 个已结束的 Agent。") && H.my_undo.len()==3)
+t_ap=t_draw_applicant()
+assert(has(H.my_note) && find(t_ap,"my_agents_clear")==nil && !has("Delta Bot") && has("Gamma Bot") && find(t_ap,"my_agents_note_undo")!=nil)
+// Undo: they are back, and so is the way to remove them.
+find(t_ap,"my_agents_note_undo").on_click()
+t_mv=A.my_agents_view()
+assert(H.my_note==nil && H.my_undo==nil && t_mv.total==6 && t_mv.ended.len()==3 && !A.my_hidden_has("m4") && t_writes.len()==2)
+// Removed again; OK keeps them off.
+A.my_agents_clear() t_ap=t_draw_applicant()
+find(t_ap,"my_agents_note_done").on_click() assert(H.my_note==nil && H.my_undo==nil && A.my_hidden_has("m4"))
+// An open Agent kept by mistake still shows.
+let t_kept=A.my_hidden_add(["m3"]) t_mv=A.my_agents_view() assert(t_mv.total==3)
+// One ended Agent, from its page: off at once, then back on My Agents, which says so.
+let t_gone=t_mine("m7","cancelled",8000,"Hotel Bot","Pool Alpha","p1",nil)
+H.pool_agents.push(t_gone)
+H.page="pool_agent" H.pool_detail=t_gone H.pool_confirm=""
+assert(A.my_agent_ended(t_gone))
+A.my_agent_hide()
+assert(H.page=="pool_agents" && A.alert_kind()=="" && A.my_hidden_has("m7") && H.my_undo.len()==1 && H.my_undo[0]=="m7")
+assert(H.my_note==A.t("Removed “Hotel Bot” from My Agents.","已从「我的 Agent」中移除「Hotel Bot」。"))
+assert(A.my_agents_view().total==3)
+// The note and its undo are for that visit only.
+H.page="pools" A.nav_track() assert(H.my_note==nil && H.my_undo==nil)
+// What was removed is read back for this account only.
+let t_store={version:1 account:"@me:test" ids:["m4","m5",3,"m6"]}
+fs.exists=fn(path){return path=="my-agents-hidden-v1.json"} fs.read=fn(path){return t_store.to_json()}
+A.my_hidden_load() assert(A.my_hidden_ids().len()==3 && A.my_hidden_has("m4") && A.my_hidden_has("m6") && !A.my_hidden_has("m7") && !A.my_hidden_has("m"))
+t_store.account="@other:test" A.my_hidden_load() assert(A.my_hidden_ids().len()==0 && !A.my_hidden_has("m4"))
+H.pool_agents=[] H.page="pool_agents" H.my_hidden=nil H.busy=false calls.clear()
 '''
 
 def main():

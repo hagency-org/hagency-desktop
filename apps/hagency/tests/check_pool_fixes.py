@@ -36,6 +36,26 @@ let open=fn(row){
 }
 let floor_reply={contributionId:"con_main" heldTokens:9000000 heldAgents:1 perRequestTokens:9000000 mostTokens:9000000 periodEndMs:1793491200000}
 '''
+# Deleting a pool: its connections, requests and template, as the native lists return them.
+DELETE_COMMON='''
+let last=fn(service){let at={i:-1} for index call in H.calls {if call.service==service {at.i=index}} return at.i}
+let fail=fn(service,code){H.callbacks[last(service)]({is_ok:false error:code})}
+let live={id:"con_main" label:"Research" resourceId:"resource_main" ownerMxid:"@owner:test" coordinatorMxid:"@owner:test" executorDeviceId:"device" state:"admitted" revision:4}
+let closed={..live state:"revoked" revision:5}
+let running={id:"req_run" poolId:"con_main" state:"approved_waiting_executor" revision:3 canStopSupply:true canDecide:false resourceOwnerMxid:"@owner:test" definition:{name:"littlewhite"}}
+let asked={id:"req_ask" poolId:"con_main" state:"pending_approval" revision:1 canStopSupply:true canDecide:true resourceOwnerMxid:"@owner:test" definition:{name:"bigwhite"}}
+let ended={id:"req_old" poolId:"con_main" state:"revoked" revision:5 canStopSupply:false canDecide:false resourceOwnerMxid:"@owner:test" definition:{name:"old"}}
+let tpl={id:"tpl_1" name:"Helper" role:"coding" enabled:true}
+// One round of reads: the connections, this pool's requests, its templates.
+let round=fn(conns,requests,templates){
+    reply(last("hagency.connections.list"),{items:conns nextAfter:nil})
+    let at=last("hagency.pools.agents.list")
+    assert(H.calls[at].args.poolId=="con_main")
+    reply(at,{items:requests nextAfter:nil})
+    reply(last("hagency.templates.list"),{resourceId:"resource_main" revision:"tr1" items:templates roles:[]})
+}
+H.resources=[main,spare]
+'''
 CASES={
 'local_agents_refresh_without_pool_support': '''
 H.entry_role="manager" H.page="pool_agents" H.session.features=[] H.session.localAgentsHere=true
@@ -173,22 +193,152 @@ assert(A.pool_limit({publishedTokens:20000000 perRequestTokens:0})==nil)
 assert(A.pool_limit({publishedTokens:20000000 perRequestTokens:20000001})==nil)
 ''',
 
-'pool_deletion_explains_authorization_and_process_blocks_without_claiming_agents_are_running': '''
-H.pool_sub_rid="resource_main" H.pool_adv_state="ready"
-H.web.resourceId="resource_main" H.web.catalog={canRetire:false retireBlockedReason:"active_grant"}
-assert(!A.pool_adv_can_delete() && !A.pool_adv_agents_blocked())
-assert(A.pool_adv_delete_note().search(A.t("authorization","授权"))>=0)
-H.web.catalog.retireBlockedReason="runtime_not_stopped"
-assert(A.pool_adv_agents_blocked())
-assert(A.pool_adv_delete_note().search(A.t("process","进程"))>=0)
-H.web.catalog.retireBlockedReason="agent_templates_exist"
-assert(!A.pool_adv_agents_blocked())
-assert(A.pool_adv_delete_note().search(A.t("templates","模板"))>=0)
-H.web.catalog.retireBlockedReason="resource_in_use"
-assert(!A.pool_adv_agents_blocked())
-H.web.catalog.canRetire=true H.web.catalog.retireBlockedReason=nil
-assert(A.pool_adv_can_delete())
-assert(A.pool_adv_delete_note().search(A.t("unresolved usage","未结清"))>=0)
+# Deleting a pool in use: its page says how many Agents use it and lists every step; once
+# confirmed, each step runs in turn on what is left, then this computer finishes up and the
+# pool is deleted. Nothing changes before the owner confirms.
+'pool_delete_lists_what_it_takes_and_does_each_step_in_turn': DELETE_COMMON+'''
+let writes=[] fs.write=fn(path,data){writes.push({path:path data:data}) return true}
+A.pool_sub_open("pool_delete","resource_main")
+assert(H.page=="pool_delete" && H.pool_del.phase=="loading" && H.pool_del.name=="Research")
+assert(A.pool_sub_title()==A.t("Delete Pool","删除资源池") && A.nav_entry().key=="pool_delete/resource_main")
+round([live,spare_conn],[running,asked,ended],[tpl])
+let d=H.pool_del
+assert(d.phase=="ready" && d.total.using==1 && d.total.waiting==1 && d.total.templates==1 && d.total.server)
+let steps=A.pool_del_steps(d)
+assert(steps.len()==6 && steps[0].key=="agents" && steps[1].key=="requests" && steps[2].key=="templates" && steps[3].key=="server" && steps[4].key=="finish" && steps[5].key=="delete")
+assert(steps[0].title==A.t("Stop 1 Agent","停止 1 个 Agent") && steps[0].text.search("littlewhite")>=0 && steps[0].state=="todo")
+assert(A.pool_del_title(d)==A.t("Delete “Research”?","删除「Research」？"))
+assert(A.pool_del_summary(d)==A.t("1 Agent is using this pool. 1 request is waiting for your decision.","有 1 个 Agent 正在使用这个资源池。1 个申请在等你审批。"))
+assert(last("hagency.intent.new")<0 && writes.len()==0 && !A.pool_dels_has("resource_main"))
+A.pool_del_go()
+assert(d.phase=="running" && A.pool_dels_has("resource_main") && writes.len()==1 && writes[0].path=="pool-deletes-v1.json")
+assert(A.pool_row(main).status.key=="deleting")
+round([live],[running,asked],[tpl])
+assert(d.step=="agents")
+reply(last("hagency.intent.new"),{commandId:"cmd_1"})
+let stop=H.calls[last("hagency.pools.agents.stop")]
+assert(stop.args.requestId=="req_run" && stop.args.expectedRevision==3 && stop.args.commandId=="cmd_1")
+reply(last("hagency.pools.agents.stop"),{request:running})
+assert(H.calls[last("hagency.intent.acknowledge")].args.commandId=="cmd_1")
+round([live],[asked],[tpl])
+assert(d.step=="requests" && A.pool_del_steps(d)[0].state=="done" && A.pool_del_steps(d)[1].state=="active")
+reply(last("hagency.intent.new"),{commandId:"cmd_2"})
+let decline=H.calls[last("hagency.pools.agents.decide")]
+assert(decline.args.requestId=="req_ask" && decline.args.approve==false && decline.args.commandId=="cmd_2")
+reply(last("hagency.pools.agents.decide"),{request:asked})
+round([live],[],[tpl])
+assert(d.step=="templates")
+let drop=H.calls[last("hagency.templates.delete")]
+assert(drop.args.id=="tpl_1" && drop.args.expectedRevision=="tr1" && drop.args.resourceId=="resource_main")
+reply(last("hagency.templates.delete"),{commandId:"tcmd" resourceId:"resource_main" definitionId:"tpl_1" expectedRevision:"tr1" operation:"template_delete" change:{operation:"delete"}})
+reply(last("hagency.templates.command.apply"),{commandId:"tcmd" resourceId:"resource_main" definitionId:"tpl_1"})
+assert(H.calls[last("hagency.intent.acknowledge")].args.commandId=="tcmd")
+round([live],[],[])
+assert(d.step=="server")
+reply(last("hagency.intent.new"),{commandId:"cmd_3"})
+let revoke=H.calls[last("hagency.connections.revoke")]
+assert(revoke.args.contributionId=="con_main" && revoke.args.expectedRevision==4 && revoke.args.commandId=="cmd_3")
+reply(last("hagency.connections.revoke"),{admission:{}})
+// Disconnected: until this computer has finished up, the page says what it waits for.
+round([closed],[],[])
+assert(d.step=="finish")
+let t0=timers.len()
+reply(last("hagency.web_catalog.get"),{resourceId:"resource_main" revision:"r9" canRetire:false retireBlockedReason:"active_grant"})
+assert(d.phase=="waiting" && A.pool_del_summary(d)==A.pool_del_wait_text("active_grant") && A.pool_del_steps(d)[4].state=="wait")
+assert(timers.len()==t0+1)
+timers[timers.len()-1]()
+assert(d.phase=="running")
+round([closed],[],[])
+reply(last("hagency.web_catalog.get"),{resourceId:"resource_main" revision:"r10" canRetire:true retireBlockedReason:nil})
+assert(d.step=="delete")
+let prepare=H.calls[last("hagency.web_catalog.prepare")]
+assert(prepare.args.resourceId=="resource_main" && prepare.args.expectedRevision=="r10" && prepare.args.change.operation=="retire")
+reply(last("hagency.web_catalog.prepare"),{commandId:"wcmd" resourceId:"resource_main" expectedRevision:"r10" change:{operation:"retire"}})
+reply(last("hagency.web_catalog.command.apply"),{commandId:"wcmd" resourceId:"resource_main" operation:"retire" retired:true})
+assert(H.calls[last("hagency.intent.acknowledge")].args.commandId=="wcmd")
+// Deleted: off this device's list, and the pool list says so.
+assert(d.phase=="done" && !A.pool_dels_has("resource_main") && A.pool_del_run("resource_main")==nil && writes.len()==2)
+assert(H.page=="resources" && H.pool_list_result.text==A.t("Deleted “Research”. Its usage history is kept.","已删除「Research」，用量历史已保留。"))
+''',
+# A pool nothing uses, on no server: deleting it is the one step, and it is always offered.
+'pool_delete_of_an_unused_pool_only_deletes_it': DELETE_COMMON+'''
+A.pool_sub_open("pool_delete","resource_spare")
+reply(last("hagency.connections.list"),{items:[live] nextAfter:nil})
+assert(last("hagency.pools.agents.list")<0)
+reply(last("hagency.templates.list"),{resourceId:"resource_spare" revision:"t0" items:[] roles:[]})
+let d=H.pool_del
+let steps=A.pool_del_steps(d)
+// Every action is listed; the ones this pool doesn't need say so.
+assert(d.phase=="ready" && steps.len()==6 && steps[5].key=="delete" && steps[5].state=="todo")
+assert(steps[0].state=="skip" && steps[1].state=="skip" && steps[2].state=="skip" && steps[3].state=="skip" && steps[4].state=="skip")
+assert(steps[0].text==A.t("No Agent is using it.","没有 Agent 在使用它。") && steps[3].text==A.t("It isn’t connected.","它没有连接服务器。") && A.pool_del_state_text("skip")==A.t("Not needed","无需处理"))
+assert(A.pool_del_summary(d)==A.t("No Agent is using this pool. It isn’t connected to the server.","没有 Agent 在使用这个资源池。它也没有连接服务器。"))
+assert(A.pool_adv_delete_note("resource_spare")==A.t("You’ll first see what deleting it takes: its Agents, requests and server connection. Nothing changes until you confirm.","会先列出删除要做的事：它的 Agent、申请和服务器连接。确认后才会执行。"))
+A.pool_del_go()
+reply(last("hagency.connections.list"),{items:[] nextAfter:nil})
+reply(last("hagency.templates.list"),{resourceId:"resource_spare" revision:"t0" items:[] roles:[]})
+assert(last("hagency.intent.new")<0 && A.pool_del_steps(d)[5].state=="active" && A.pool_del_steps(d)[4].state=="skip")
+reply(last("hagency.web_catalog.get"),{resourceId:"resource_spare" revision:"s1" canRetire:true})
+reply(last("hagency.web_catalog.prepare"),{commandId:"w1" resourceId:"resource_spare" expectedRevision:"s1" change:{operation:"retire"}})
+reply(last("hagency.web_catalog.command.apply"),{commandId:"w1" resourceId:"resource_spare" operation:"retire" retired:true})
+assert(d.phase=="done" && H.page=="resources")
+''',
+# A deletion kept from before goes on by itself. A request that closed meanwhile is passed
+# over after one fresh try; a step refused for any other reason stops there and says why,
+# and Try Again starts over.
+'a_kept_deletion_goes_on_and_stops_on_a_refused_step': DELETE_COMMON+'''
+H.pool_dels={account:"@owner:test" rows:[{rid:"resource_main" name:"Research" total:{using:1 waiting:0 templates:0 server:true names:"littlewhite"}}]}
+H.pool_meta={conns:[] grants:[] requests:[] counts:[] now:now}
+assert(A.pool_row(main).status.key=="deleting" && A.pool_adv_delete_note("resource_main")==A.t("Deleting is under way. It finishes by itself, even after a restart.","正在删除，会自动完成，重启后也会继续。"))
+A.pool_dels_resume()
+let d=A.pool_del_run("resource_main")
+assert(d!=nil && d.phase=="running" && A.pool_del_steps(d).len()==6 && A.pool_del_steps(d)[0].title==A.t("Stop 1 Agent","停止 1 个 Agent") && A.pool_del_steps(d)[1].state=="skip")
+round([live],[running],[])
+reply(last("hagency.intent.new"),{commandId:"c1"})
+fail("hagency.pools.agents.stop","pool_agent_request_closed")
+round([live],[running],[])
+reply(last("hagency.intent.new"),{commandId:"c2"})
+fail("hagency.pools.agents.stop","pool_agent_request_closed")
+round([live],[running],[])
+assert(d.step=="server" && d.phase=="running")
+reply(last("hagency.intent.new"),{commandId:"c3"})
+fail("hagency.connections.revoke","management_permission_required")
+round([live],[running],[])
+reply(last("hagency.intent.new"),{commandId:"c4"})
+fail("hagency.connections.revoke","management_permission_required")
+assert(d.phase=="failed" && d.error==A.error_text("management_permission_required") && A.pool_del_title(d)==A.t("Not Deleted Yet","还没有删除"))
+let server={state:""} for s in A.pool_del_steps(d) {if s.key=="server" {server.state=s.state}}
+assert(server.state=="failed" && A.pool_del_steps(d)[0].state=="done" && A.pool_dels_has("resource_main"))
+// The pool list and Advanced Settings say it stopped, not that it is still going.
+assert(A.pool_row(main).status.text==A.t("Deletion stopped","删除已停止") && A.pool_row(main).status.tone=="attention")
+assert(A.pool_adv_delete_note("resource_main")==A.t("Deleting stopped at a step it couldn’t finish. Open it to see why and try again.","删除在某一步没能完成。打开可查看原因并重试。"))
+// Opening its page shows where it stopped; Try Again starts over.
+H.page="pool_advanced" A.pool_sub_open("pool_delete","resource_main")
+assert(H.pool_del==d && d.phase=="failed")
+A.pool_del_go()
+assert(d.phase=="running" && d.skip.len()==0)
+// Stop Deleting: only once it has stopped or waits. The pool stays as it is, off the list of
+// deletions, and its row no longer says it is being deleted.
+A.pool_del_cancel() assert(A.pool_del_run("resource_main")==d)
+fail("hagency.connections.list","management_unavailable")
+assert(d.phase=="failed" && A.pool_del_note(d)==A.t("If you stop deleting, the pool stays as it is now. Steps already done stay done.","如果停止删除，资源池会保持现在的样子，已完成的步骤不会撤回。"))
+A.pool_del_cancel()
+assert(H.pool_del==nil && A.pool_del_run("resource_main")==nil && !A.pool_dels_has("resource_main") && A.pool_row(main).status.key!="deleting")
+''',
+# Deletions kept on this device are read back once, for this account only; a malformed entry
+# or file gives nothing rather than a wrong step list.
+'kept_deletions_are_read_back_for_this_account_only': '''
+let stored={version:1 account:"@owner:test" rows:[{rid:"resource_main" name:"Research" total:{using:2 waiting:0 templates:1 server:true names:"a, b"}},{rid:"resource_spare" name:7 total:{using:"x"}},{rid:9 name:"bad"}]}
+fs.exists=fn(path){return path=="pool-deletes-v1.json"} fs.read=fn(path){return stored.to_json()}
+A.pool_dels_load()
+let rows=H.pool_dels.rows
+assert(rows.len()==2 && rows[0].total.using==2 && rows[0].total.templates==1 && rows[0].total.server==true && rows[0].total.names=="a, b")
+assert(rows[1].rid=="resource_spare" && rows[1].name=="" && rows[1].total==nil)
+let d=A.pool_del_kept("resource_main","Research")
+assert(d.planned && A.pool_del_steps(d)[0].title==A.t("Stop 2 Agents","停止 2 个 Agent") && A.pool_del_steps(d)[1].state=="skip" && A.pool_del_steps(d)[2].state=="todo")
+assert(!A.pool_del_kept("resource_spare","Spare").planned)
+stored.account="@other:test" A.pool_dels_load() assert(H.pool_dels.rows.len()==0)
+fs.read=fn(path){return "not json"} A.pool_dels_load() assert(H.pool_dels.rows.len()==0)
 ''',
 'aggregate_pool_hold_does_not_raise_per_agent_minimum': '''
 open(main)

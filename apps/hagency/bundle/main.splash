@@ -25,6 +25,9 @@ if pool_device==nil {pool_device={state:"idle" board:nil error:""}}
 H.pool_device=pool_device
 let {pool_adv_state="idle"}=H
 H.pool_adv_state=pool_adv_state
+// Deleting a pool: the delete page's record, the deletions under way, and the ones kept on this device.
+let {pool_del=nil,pool_del_runs=[],pool_dels=nil}=H
+H.pool_del=pool_del H.pool_del_runs=pool_del_runs H.pool_dels=pool_dels
 let {entry_role="",entry_choosing=false}=H
 H.entry_role=entry_role H.entry_choosing=entry_choosing
 let {dev=nil}=H
@@ -196,6 +199,10 @@ H.pool_list=pool_list
 let {my_agents=nil}=H
 if my_agents==nil {my_agents={filter:"all" order:"new" query:"" draft:""}}
 H.my_agents=my_agents
+// Ended Agents the applicant took off My Agents (kept on this device), the note saying so, and
+// the removal being confirmed ("clear": the ended Agents of the list shown).
+let {my_hidden=nil,my_note=nil,my_undo=nil}=H
+H.my_hidden=my_hidden H.my_note=my_note H.my_undo=my_undo
 // An applicant's Resource Pools: which pools, A–Z or Z–A by name, and the search.
 let {pool_cat=nil}=H
 if pool_cat==nil {pool_cat={filter:"all" order:"az" query:"" draft:""}}
@@ -1352,7 +1359,7 @@ A.nav_entry=fn(){
     if p=="action" {e.key="server/"+H.ux.connectionId e.a=H.ux.connectionId return e}
     if p=="pool_device" {e.key="device" e.a=H.pool_device_from return e}
     if A.dev_page() {e.key="device/"+p e.a=H.pool_device_from return e}
-    if p=="pool_who" || p=="pool_advanced" || p=="pool_glossary" {e.key=p+"/"+H.pool_sub_rid e.a=H.pool_sub_rid return e}
+    if p=="pool_who" || p=="pool_advanced" || p=="pool_glossary" || p=="pool_delete" {e.key=p+"/"+H.pool_sub_rid e.a=H.pool_sub_rid return e}
     return nil
 }
 // The title each page shows, whether or not it has scrolled under the bar.
@@ -1405,6 +1412,7 @@ A.nav_label=fn(fallback){let title=A.nav_back_title() return if title!="" {title
 A.nav_track=fn(){
     // A note left on the list describes that visit only; leaving the list clears it.
     if H.page!="resources" {H.pool_list_result=nil}
+    if H.page!="pool_agents" {H.my_note=nil H.my_undo=nil}
     let n=H.nav
     let e=A.nav_entry()
     let key=if e==nil {""} else {e.key}
@@ -1472,7 +1480,7 @@ A.nav_reopen=fn(e){
     if k=="default_policy" {A.dpol_open(e.a) return}
     if k=="action" {A.open_connection(e.a) return}
     if k=="pool_device" || k=="pool_device_setup" || k=="pool_device_move" || k=="pool_device_tasks" {A.dev_open(k,e.a) return}
-    if k=="pool_who" || k=="pool_advanced" || k=="pool_glossary" {A.pool_sub_open(k,e.a) return}
+    if k=="pool_who" || k=="pool_advanced" || k=="pool_glossary" || k=="pool_delete" {A.pool_sub_open(k,e.a) return}
     A.navigate("resources")
 }
 // A flow that ends on an earlier page (a discarded review, a finished change)
@@ -4316,6 +4324,7 @@ A.connect = fn(){
         H.session = data H.ready = true H.needs_signin=false
         if !H.restored {
             H.restored = true
+            A.pool_dels_load() A.my_hidden_load()
             if fs.exists("onboarding-v1.json") {
                 try {
                     let stored = fs.read("onboarding-v1.json").parse_json()
@@ -5293,6 +5302,8 @@ A.pool_count_agents=fn(r,rid){
 A.pool_mine=fn(c){return H.session!=nil && c.ownerMxid==H.session.account && c.executorDeviceId==H.session.device}
 // Pool list: connection, publication, requests and attention counts per pool.
 A.pool_meta_load=fn(){
+    // Deletions confirmed before go on while the owner is here.
+    A.pool_dels_resume()
     let epoch=A.pool_queue_reset()
     let old=H.pool_meta
     let m={epoch:epoch conns:nil connsError:false grants:nil grantsError:false requests:nil counts:[] now:nil board:nil boardState:"loading"}
@@ -5461,6 +5472,10 @@ A.pool_row=fn(row){
             s.capacity=A.tokens(available)+A.t(" left · "," 可申请 · ")+s.capacity
             if available==0 {s.status={key:"full" text:A.t("Fully allocated","已全部分配") tone:"attention"} s.low=true}
         }
+    }
+    // A pool being deleted says so, whatever else it was.
+    if A.pool_dels_has(row.id) {
+        if A.pool_del_stopped(row.id) {s.status={key:"deleting" text:A.t("Deletion stopped","删除已停止") tone:"attention"}} else {s.status={key:"deleting" text:A.t("Deleting…","正在删除…") tone:"waiting"}}
     }
     s.attention=A.pool_attention_text(s)
     return s
@@ -7298,12 +7313,13 @@ A.pool_who_text=fn(v){
     if v.connState=="loading" || v.grantState=="loading" {return ""}
     return A.t("Not published · you can pick people now","尚未发布 · 可以先选好人")
 }
-A.pool_sub_page=fn(){return A.has_page(["pool_device","pool_device_setup","pool_device_move","pool_device_tasks","pool_who","pool_advanced","pool_glossary"])}
+A.pool_sub_page=fn(){return A.has_page(["pool_device","pool_device_setup","pool_device_move","pool_device_tasks","pool_who","pool_advanced","pool_glossary","pool_delete"])}
 A.pool_sub_open=fn(page,rid){
     if H.busy {return}
     H.pool_sub_rid=rid H.page=page H.notice="" H.bar_past=false
     if page=="pool_who" {A.who_open(rid) A.who_people_load(rid) A.who_list_load() A.pool_who_load(nil) return}
     if page=="pool_advanced" {A.pool_adv_load(rid)}
+    if page=="pool_delete" {A.pool_del_open(rid)}
     A.redraw()
 }
 // Advanced Settings: whether this pool can be deleted, from the same record the listing uses.
@@ -7321,30 +7337,419 @@ A.pool_adv_load=fn(rid){
         A.redraw()
     })
 }
-A.pool_adv_can_delete=fn(){
-    let w=H.web
-    if H.pool_adv_state!="ready" || w.catalog==nil || w.resourceId!=H.pool_sub_rid {return false}
-    return A.recipient_optional(w.catalog,"canRetire")==true
+// Deleting a pool. Its page first lists what deleting it takes, read fresh: the Agents using
+// it, the requests waiting on it, its Agent templates and its server connection. Once the
+// owner confirms, each is done in turn (every round reads them again, so nothing is acted on
+// twice), then this computer is given time to end those Agents and close the pool's
+// authorization, and then the pool goes. A deletion under way is kept on this device and
+// goes on after a restart: a pool can always be deleted, however busy it was.
+A.pool_dels=fn(){
+    if H.session==nil {return {account:"" rows:[]}}
+    if H.pool_dels==nil || H.pool_dels.account!=H.session.account {H.pool_dels={account:H.session.account rows:[]}}
+    return H.pool_dels
 }
-A.pool_adv_delete_reason=fn(){return if H.web.catalog==nil {nil} else {A.recipient_optional(H.web.catalog,"retireBlockedReason")}}
-A.pool_adv_delete_note=fn(){
-    if H.pool_adv_state=="loading" {return A.t("Checking whether it can be deleted…","正在检查能不能删除…")}
-    if H.pool_adv_state=="error" {return A.t("Couldn’t check whether it can be deleted. Go back and open this page again.","暂时无法确认能不能删除，请返回后再打开这一页。")}
-    if A.pool_adv_can_delete() {return A.t("Delete it from your pools and stop new requests. History and unresolved usage records are kept.","从资源池列表移除并停止新申请。历史和未结清的用量记录都会保留。")}
-    let reason=A.pool_adv_delete_reason()
-    if reason=="active_grant" {return A.t("This pool still has an active or scheduled authorization. It must end or be revoked before deletion.","这个资源池仍有有效或已预约的授权。授权结束或撤销后才能删除。")}
-    if reason=="active_agents" {return A.t("Stop the Agents still authorized to use this pool before deleting it.","请先停止仍被授权使用这个资源池的 Agent，再删除资源池。")}
-    if reason=="runtime_not_stopped" {return A.t("An execution process has not confirmed it stopped. Check the Agents’ execution status before deleting this pool.","执行进程尚未确认停止。请先检查 Agent 的执行状态，再删除资源池。")}
-    if reason=="agent_templates_exist" {return A.t("This pool still has Agent templates. Remove those templates before deleting the pool.","这个资源池仍有 Agent 模板，请先移除模板再删除资源池。")}
-    if reason=="grant_state_unknown" {return A.t("The authorization state could not be verified. Refresh Server and publishing before trying again.","暂时无法确认授权状态，请在「服务器与发布」刷新后重试。")}
-    return A.t("This pool has retained authorizations or execution records. Deletion is blocked until their status can be checked.","这个资源池仍有保留的授权或执行记录，需要确认其状态后才能删除。")
+// Read once, with the rest of the session's saved state.
+A.pool_dels_load=fn(){
+    let d={account:H.session.account rows:[]}
+    H.pool_dels=d
+    if !fs.exists("pool-deletes-v1.json") {return}
+    try {
+        let stored=fs.read("pool-deletes-v1.json").parse_json()
+        if stored!=nil && stored.is_object() {
+            let {version=0,account="",rows=[]}=stored
+            if version==1 && account==H.session.account && rows.is_array() {for row in rows {
+                let {rid=nil,name="",total=nil}=row
+                if rid!=nil && rid.is_string() && d.rows.len()<32 {d.rows.push({rid:rid name:if name!=nil && name.is_string() {name} else {""} total:A.pool_dels_total_ok(total)})}
+            }}
+        }
+    } {d.rows=[]}
 }
-// Historical usage stays recorded; only an actual Agent/process blocker links to Agents.
-A.pool_adv_blocked=fn(){return H.pool_adv_state=="ready" && !A.pool_adv_can_delete()}
-A.pool_adv_agents_blocked=fn(){let reason=A.pool_adv_delete_reason() return reason=="active_agents" || reason=="runtime_not_stopped"}
-A.pool_adv_delete=fn(){
-    if H.busy || H.command!=nil || !A.pool_adv_can_delete() {return}
-    A.web_prepare({operation:"retire"})
+A.pool_dels_save=fn(){if H.session!=nil {fs.write("pool-deletes-v1.json",{version:1 account:H.session.account rows:A.pool_dels().rows}.to_json())}}
+A.pool_dels_has=fn(rid){for row in A.pool_dels().rows {if row.rid==rid {return true}} return false}
+A.pool_dels_keep=fn(rid,name,total){
+    let d=A.pool_dels() let rows=[]
+    for row in d.rows {if row.rid!=rid {rows.push(row)}}
+    rows.push({rid:rid name:name total:total})
+    d.rows=rows A.pool_dels_save()
+}
+// A kept deletion's first count of what it takes, so that after a restart its page still lists
+// every step, the ones already done included. Anything else read back is no count at all.
+A.pool_dels_total_ok=fn(t){
+    if t==nil || !t.is_object() {return nil}
+    let {using=nil,waiting=nil,templates=nil,server=false,names=""}=t
+    for n in [using,waiting,templates] {if n==nil || !n.is_number() || n<0 || n>100000 {return nil}}
+    return {using:using waiting:waiting templates:templates server:server==true names:if names!=nil && names.is_string() {names} else {""}}
+}
+A.pool_dels_total=fn(rid){for row in A.pool_dels().rows {if row.rid==rid {return A.recipient_optional(row,"total")}} return nil}
+// A kept deletion's record, its steps as first counted.
+A.pool_del_kept=fn(rid,name){
+    let d=A.pool_del_new(rid,name)
+    let t=A.pool_dels_total(rid)
+    if t!=nil {d.total=t d.planned=true}
+    return d
+}
+// A deletion that stopped at a step it couldn't finish, waiting for Try Again.
+A.pool_del_stopped=fn(rid){let run=A.pool_del_run(rid) return run!=nil && run.phase=="failed"}
+A.pool_dels_drop=fn(rid){
+    let d=A.pool_dels() let rows=[]
+    for row in d.rows {if row.rid!=rid {rows.push(row)}}
+    d.rows=rows A.pool_dels_save()
+}
+A.pool_del_run=fn(rid){for d in H.pool_del_runs {if d.rid==rid {return d}} return nil}
+A.pool_del_new=fn(rid,name){return {rid:rid name:name phase:"loading" epoch:0 planned:false conns:[] cids:[] using:[] waiting:[] tplNext:nil tplRevision:nil templates:0 step:"" reason:"" error:"" fails:0 last:"" skip:[] total:{using:0 waiting:0 templates:0 server:false names:""}}}
+// The delete page: a deletion under way shows how far it has got, one kept from before goes
+// on, and otherwise the page reads what deleting would take.
+A.pool_del_open=fn(rid){
+    let run=A.pool_del_run(rid)
+    if run!=nil {H.pool_del=run return}
+    if A.pool_dels_has(rid) {let kept=A.pool_del_kept(rid,A.sub_pool_name(rid)) H.pool_del=kept A.pool_del_start(kept) return}
+    let d=A.pool_del_new(rid,A.sub_pool_name(rid))
+    H.pool_del=d
+    A.pool_del_plan(d)
+}
+A.pool_del_plan=fn(d){
+    d.epoch=d.epoch+1 d.phase="loading" d.error=""
+    let epoch=d.epoch
+    A.pool_del_read(d,fn(){if epoch==d.epoch && d.phase=="loading" {d.phase="ready" A.redraw()}})
+    A.redraw()
+}
+// Every page of a list the deletion reads, or nil when a page fails.
+A.pool_del_pages=fn(service,make,done){
+    let rows=[] let seen=[]
+    let step=nil
+    step=fn(after){host.request(service,make(after),fn(r){
+        if !r.is_ok {done(nil) return}
+        let {items=nil,nextAfter=nil}=r.data
+        if items==nil {done(nil) return}
+        for item in items {rows.push(item)}
+        if nextAfter==nil {done(rows) return}
+        let repeated={y:false} for cursor in seen {if cursor==nextAfter {repeated.y=true}}
+        if repeated.y || seen.len()>=32 || rows.len()>512 {done(nil) return}
+        seen.push(nextAfter) step(nextAfter)
+    })}
+    step(nil)
+}
+// What deleting it takes now: the pool's server connections still open, the requests on any of
+// its connections the owner can still stop or decline, and its first Agent template.
+A.pool_del_read=fn(d,done){
+    let epoch=d.epoch
+    A.pool_del_pages("hagency.connections.list",fn(after){return {after:after}},fn(rows){
+        if epoch!=d.epoch {return}
+        if rows==nil {A.pool_del_failed(d,"read") return}
+        let conns=[] let cids=[]
+        for c in rows {if c.resourceId==d.rid && A.pool_mine(c) {
+            cids.push(c.id)
+            if c.state=="pending_admission" || c.state=="admitted" {conns.push(c)}
+        }}
+        d.conns=conns d.cids=cids
+        A.pool_del_requests(d,epoch,0,[],[],fn(){
+            host.request("hagency.templates.list",{resourceId:d.rid after:nil},fn(r){
+                if epoch!=d.epoch {return}
+                // Templates are rare; a list that can't be read leaves them to the last check.
+                d.tplNext=nil d.tplRevision=nil d.templates=0
+                if r.is_ok {let {items=nil,revision=nil}=r.data if items!=nil && items.len()>0 {d.templates=items.len() d.tplNext=items[0] d.tplRevision=revision}}
+                if !d.planned {
+                    d.planned=true
+                    d.total={using:d.using.len() waiting:d.waiting.len() templates:d.templates server:d.conns.len()>0 names:A.pool_del_names(d.using)}
+                }
+                done()
+            })
+        })
+    })
+}
+A.pool_del_requests=fn(d,epoch,at,using,waiting,done){
+    if at>=d.cids.len() || !A.pool_enabled() {d.using=using d.waiting=waiting done() return}
+    let cid=d.cids[at]
+    A.pool_del_pages("hagency.pools.agents.list",fn(after){return {after:after poolId:cid}},fn(rows){
+        if epoch!=d.epoch {return}
+        if rows==nil {A.pool_del_failed(d,"read") return}
+        // A request still waiting (or past its time, not yet closed) is declined; any other the
+        // owner can stop is an Agent using the pool.
+        for q in rows {let {poolId=nil,state=nil}=q if poolId==cid {
+            let asked=state=="pending_approval" || state=="expired"
+            if asked && (A.pool_del_decidable(q) || A.pool_del_stoppable(q)) {waiting.push(q)} else if !asked && A.pool_del_stoppable(q) {using.push(q)}
+        }}
+        A.pool_del_requests(d,epoch,at+1,using,waiting,done)
+    })
+}
+A.pool_del_stoppable=fn(q){let {canStopSupply=false,resourceOwnerMxid=nil}=q return canStopSupply==true && H.session!=nil && resourceOwnerMxid==H.session.account}
+A.pool_del_decidable=fn(q){let {canDecide=false,resourceOwnerMxid=nil}=q return canDecide==true && H.session!=nil && resourceOwnerMxid==H.session.account}
+// Up to three Agents by name, then how many more.
+A.pool_del_names=fn(rows){
+    let names={t:"" n:0}
+    for q in rows {if names.n<3 {
+        let {definition=nil}=q
+        let name=if definition==nil {nil} else {A.recipient_optional(definition,"name")}
+        if name!=nil && name!="" {names.t=names.t+(if names.n>0 {A.t(", ","、")} else {""})+name names.n=names.n+1}
+    }}
+    if names.n==0 || names.n>=rows.len() {return names.t}
+    return names.t+A.t(" and "+(rows.len()-names.n)+" more"," 等 "+rows.len()+" 个")
+}
+A.pool_del_go=fn(){
+    let d=H.pool_del
+    if d==nil || H.busy || (d.phase!="ready" && d.phase!="failed") {return}
+    A.pool_del_start(d)
+}
+A.pool_del_start=fn(d){
+    if A.pool_del_run(d.rid)==nil {H.pool_del_runs.push(d)}
+    if !A.pool_dels_has(d.rid) {A.pool_dels_keep(d.rid,d.name,if d.planned {d.total} else {nil})}
+    d.epoch=d.epoch+1 d.phase="running" d.error="" d.fails=0 d.last="" d.skip=[]
+    A.pool_del_round(d)
+    A.redraw()
+}
+// Deletions confirmed before, here or in an earlier session, and not under way go on.
+A.pool_dels_resume=fn(){
+    if H.session==nil || H.entry_role!="owner" {return}
+    let rows=[] for row in A.pool_dels().rows {rows.push(row)}
+    for row in rows {if A.pool_del_run(row.rid)==nil {A.pool_del_start(A.pool_del_kept(row.rid,row.name))}}
+}
+// One round: read what is left and do the first of it, then go again. With nothing left to do
+// here, see whether the pool can go yet.
+A.pool_del_round=fn(d){
+    let epoch=d.epoch
+    A.pool_del_read(d,fn(){
+        if epoch!=d.epoch {return}
+        let q=A.pool_del_first(d,d.using,"stop/")
+        if q!=nil {
+            d.step="agents" A.redraw()
+            A.pool_del_command(d,"hagency.pools.agents.stop",{requestId:q.id expectedRevision:q.revision},"stop/"+q.id)
+            return
+        }
+        let w=A.pool_del_first(d,d.waiting,"decline/")
+        if w!=nil {
+            d.step="requests" A.redraw()
+            if A.pool_del_decidable(w) {A.pool_del_command(d,"hagency.pools.agents.decide",{requestId:w.id expectedRevision:w.revision approve:false},"decline/"+w.id)} else {A.pool_del_command(d,"hagency.pools.agents.stop",{requestId:w.id expectedRevision:w.revision},"decline/"+w.id)}
+            return
+        }
+        if d.tplNext!=nil && !A.pool_del_skipped(d,"template/"+d.tplNext.id) {d.step="templates" A.redraw() A.pool_del_template(d) return}
+        let c=A.pool_del_first(d,d.conns,"server/")
+        if c!=nil {
+            d.step="server" A.redraw()
+            A.pool_del_command(d,"hagency.connections.revoke",{contributionId:c.id expectedRevision:c.revision},"server/"+c.id)
+            return
+        }
+        A.pool_del_finish(d)
+    })
+}
+// One server change: a new command ID, the change, then its saved record acknowledged, since
+// the next round reads what is left anyway.
+A.pool_del_command=fn(d,service,args,key){
+    let epoch=d.epoch
+    host.request("hagency.intent.new",{},fn(n){
+        if epoch!=d.epoch {return}
+        if !n.is_ok {A.pool_del_failed(d,n.error) return}
+        let a=args.to_json().parse_json()
+        a.commandId=n.data.commandId
+        host.request(service,a,fn(r){
+            A.pool_del_ack(a.commandId)
+            if epoch!=d.epoch {return}
+            if r.is_ok {d.last="" A.pool_del_round(d) return}
+            A.pool_del_retry(d,key,r.error)
+        })
+    })
+}
+// A step that failed is tried once more after a fresh read (a request may have closed or
+// changed meanwhile). Failing again because it is already closed, it is passed over; failing
+// for any other reason, the deletion stops there and says why.
+A.pool_del_retry=fn(d,key,code){
+    if d.last!=key {d.last=key A.pool_del_round(d) return}
+    if !A.pool_del_closed(code) {A.pool_del_failed(d,code) return}
+    d.skip.push(key) d.last="" A.pool_del_round(d)
+}
+A.pool_del_closed=fn(code){return code=="pool_agent_request_closed" || code=="management_action_closed" || code=="management_revision_changed" || code=="management_revision_conflict"}
+A.pool_del_skipped=fn(d,key){for k in d.skip {if k==key {return true}} return false}
+A.pool_del_first=fn(d,rows,prefix){for q in rows {if !A.pool_del_skipped(d,prefix+q.id) {return q}} return nil}
+A.pool_del_ack=fn(id){
+    host.request("hagency.intent.acknowledge",{commandId:id},fn(x){
+        let remaining=[] for row in H.saved_commands {if row.commandId!=id {remaining.push(row)}}
+        H.saved_commands=remaining
+    })
+}
+// An Agent template of the pool: prepared, applied and acknowledged, as its own page does.
+A.pool_del_template=fn(d){
+    let epoch=d.epoch let t=d.tplNext let key="template/"+t.id
+    host.request("hagency.templates.delete",{resourceId:d.rid id:t.id expectedRevision:d.tplRevision},fn(p){
+        if epoch!=d.epoch {return}
+        if !p.is_ok {A.pool_del_retry(d,key,p.error) return}
+        let {commandId=nil}=p.data
+        let refused=A.recipient_optional(p.data,"error")
+        if commandId==nil {A.pool_del_retry(d,key,"management_outcome_unknown") return}
+        if refused!=nil {A.pool_del_ack(commandId) A.pool_del_retry(d,key,refused) return}
+        host.request("hagency.templates.command.apply",{commandId:commandId},fn(r){
+            A.pool_del_ack(commandId)
+            if epoch!=d.epoch {return}
+            if r.is_ok {d.last="" A.pool_del_round(d) return}
+            A.pool_del_retry(d,key,r.error)
+        })
+    })
+}
+// Nothing left to do here: this computer ends the stopped Agents and closes the pool's
+// authorization by itself. Until the pool can go, look again every few seconds.
+A.pool_del_finish=fn(d){
+    let epoch=d.epoch
+    d.step="finish"
+    host.request("hagency.web_catalog.get",{resourceId:d.rid after:nil},fn(r){
+        if epoch!=d.epoch {return}
+        if !r.is_ok {A.pool_del_wait(d,"",r.error) return}
+        let {revision=nil,canRetire=false,retireBlockedReason=nil}=r.data
+        if canRetire!=true || revision==nil {A.pool_del_wait(d,if retireBlockedReason==nil {""} else {retireBlockedReason},"") return}
+        d.step="delete" A.redraw()
+        host.request("hagency.web_catalog.prepare",{resourceId:d.rid expectedRevision:revision change:{operation:"retire"}},fn(p){
+            if epoch!=d.epoch {return}
+            if !p.is_ok {A.pool_del_wait(d,"",p.error) return}
+            let {commandId=nil}=p.data
+            let refused=A.recipient_optional(p.data,"error")
+            if commandId==nil {A.pool_del_wait(d,"","management_outcome_unknown") return}
+            if refused!=nil {A.pool_del_ack(commandId) A.pool_del_wait(d,"",refused) return}
+            host.request("hagency.web_catalog.command.apply",{commandId:commandId},fn(a){
+                A.pool_del_ack(commandId)
+                if epoch!=d.epoch {return}
+                if a.is_ok && A.recipient_optional(a.data,"retired")==true {A.pool_del_done(d) return}
+                A.pool_del_wait(d,"",if a.is_ok {"management_outcome_unknown"} else {a.error})
+            })
+        })
+    })
+}
+// A pool already gone (an earlier try deleted it) is done.
+A.pool_del_gone=fn(code){return code=="management_not_found" || code=="management_resource_not_found" || code=="not_found"}
+A.pool_del_wait=fn(d,reason,code){
+    let epoch=d.epoch
+    if code!="" && A.pool_del_gone(code) {A.pool_del_done(d) return}
+    if code=="" {d.fails=0} else {d.fails=d.fails+1}
+    if d.fails>=5 {A.pool_del_failed(d,code) return}
+    d.phase="waiting" d.step="finish" d.reason=reason d.error=if code=="" {""} else {A.pool_del_error(code)}
+    A.redraw()
+    let here=H.page=="pool_delete" && H.pool_sub_rid==d.rid
+    let delay=if here {3.0} else {15.0}
+    start_timeout(delay,||{if epoch==d.epoch && d.phase=="waiting" && H.session!=nil {d.phase="running" A.pool_del_round(d)}})
+}
+// Stop a deletion that stopped at a step or still waits: what is done stays done, and the pool
+// stays as it now is. Back to where the owner came from.
+A.pool_del_cancel=fn(){
+    let d=H.pool_del
+    if d==nil || H.busy || (d.phase!="failed" && d.phase!="waiting") {return}
+    d.epoch=d.epoch+1 d.phase="ready"
+    A.pool_dels_drop(d.rid)
+    let runs=[] for x in H.pool_del_runs {if x.rid!=d.rid {runs.push(x)}}
+    H.pool_del_runs=runs H.pool_del=nil
+    A.pool_sub_back()
+}
+// The line under the delete page's steps.
+A.pool_del_note=fn(d){
+    if d.phase=="ready" && d.total.using>0 {return A.t("Stopped Agents can’t come back to this pool. Their applicants can request another.","已停止的 Agent 不能再回到这个资源池，申请者可以另行申请。")}
+    if d.phase=="running" {return A.t("Deleting goes on if you leave this page, and after a restart.","离开这一页或重启后，删除都会继续。")}
+    if d.phase=="waiting" {return A.t("Deleting goes on if you leave this page, and after a restart. If you stop it, the pool stays as it is now.","离开这一页或重启后，删除都会继续。如果停止删除，资源池会保持现在的样子。")}
+    if d.phase=="failed" {return A.t("If you stop deleting, the pool stays as it is now. Steps already done stay done.","如果停止删除，资源池会保持现在的样子，已完成的步骤不会撤回。")}
+    return ""
+}
+A.pool_del_failed=fn(d,code){
+    d.error=A.pool_del_error(code)
+    d.phase=if d.phase=="loading" {"error"} else {"failed"}
+    A.redraw()
+}
+A.pool_del_error=fn(code){
+    if code=="read" || code==nil || code=="" {return A.t("Couldn’t read this pool’s Agents and server connection. Check the connection, then try again.","暂时读不到这个资源池的 Agent 和服务器连接。请检查网络连接后重试。")}
+    if code=="management_permission_required" || code=="management_scope_changed" || code=="management_access_required" || code=="native_resume_missing" || code=="native_resume_revoked" {return A.error_text(code)}
+    return A.t("A step couldn’t finish. Check the connection, then try again.","有一步没能完成。请检查网络连接后重试。")
+}
+// Deleted: off this device's list of deletions. Where the owner is on this pool's pages or
+// on the list, the list shows it gone and says so.
+A.pool_del_done=fn(d){
+    d.phase="done" d.step="delete" d.epoch=d.epoch+1
+    A.pool_dels_drop(d.rid)
+    let runs=[] for x in H.pool_del_runs {if x.rid!=d.rid {runs.push(x)}}
+    H.pool_del_runs=runs
+    let here=H.page=="resources" || (H.page=="resource_detail" && H.resource_id==d.rid) || (A.pool_sub_page() && H.pool_sub_rid==d.rid)
+    if here && !H.busy {
+        A.navigate("resources")
+        H.pool_list_result={tone:"running" text:if d.name!="" {A.t("Deleted “"+d.name+"”. Its usage history is kept.","已删除「"+d.name+"」，用量历史已保留。")} else {A.t("Pool deleted. Its usage history is kept.","资源池已删除，用量历史已保留。")}}
+    }
+    A.redraw()
+}
+// What the page says: its title, the line under it, and each step with how far it has got.
+A.pool_del_title=fn(d){
+    let n=d.name
+    if d.phase=="done" {return if n!="" {A.t("“"+n+"” Deleted","已删除「"+n+"」")} else {A.t("Pool Deleted","资源池已删除")}}
+    if d.phase=="failed" {return A.t("Not Deleted Yet","还没有删除")}
+    if d.phase=="running" || d.phase=="waiting" {return if n!="" {A.t("Deleting “"+n+"”","正在删除「"+n+"」")} else {A.t("Deleting This Pool","正在删除资源池")}}
+    return if n!="" {A.t("Delete “"+n+"”?","删除「"+n+"」？")} else {A.t("Delete This Pool?","删除这个资源池？")}
+}
+A.pool_del_summary=fn(d){
+    let t=d.total
+    if d.phase=="loading" {return A.t("Checking what deleting it involves…","正在检查删除会涉及哪些内容…")}
+    if d.phase=="error" || d.phase=="failed" {return d.error}
+    if d.phase=="done" {return A.t("Its usage history is kept.","用量历史已保留。")}
+    if d.phase=="waiting" && d.error!="" {return d.error+A.t(" Trying again shortly.","稍后会自动重试。")}
+    if d.phase=="waiting" {return A.pool_del_wait_text(d.reason)}
+    if d.phase=="running" {return A.t("The steps below run one at a time.","下面的步骤正在依次执行。")}
+    let using=if t.using==1 {A.t("1 Agent is using this pool.","有 1 个 Agent 正在使用这个资源池。")} else if t.using>1 {A.t(""+t.using+" Agents are using this pool.","有 "+t.using+" 个 Agent 正在使用这个资源池。")} else {A.t("No Agent is using this pool.","没有 Agent 在使用这个资源池。")}
+    let waiting=if t.waiting==1 {A.t(" 1 request is waiting for your decision.","1 个申请在等你审批。")} else if t.waiting>1 {A.t(" "+t.waiting+" requests are waiting for your decision.",""+t.waiting+" 个申请在等你审批。")} else {""}
+    let server=if t.using==0 && t.waiting==0 && !t.server {A.t(" It isn’t connected to the server.","它也没有连接服务器。")} else {""}
+    return using+waiting+server
+}
+A.pool_del_wait_text=fn(reason){
+    if reason=="active_agents" || reason=="runtime_not_stopped" {return A.t("Waiting for its Agents to stop on this computer. This can take a minute.","正在等它的 Agent 在这台电脑上停下来，可能需要一分钟。")}
+    if reason=="active_grant" || reason=="grant_state_unknown" {return A.t("Waiting for the server to close the pool’s authorization. This can take a minute.","正在等服务器关闭资源池的授权，可能需要一分钟。")}
+    if reason=="agent_templates_exist" {return A.t("Waiting for its Agent templates to be removed.","正在等它的 Agent 模板移除。")}
+    return A.t("Finishing up on this computer.","正在这台电脑上收尾。")
+}
+A.pool_del_at=fn(key){for i k in ["agents","requests","templates","server","finish","delete"] {if k==key {return i}} return -1}
+A.pool_del_steps=fn(d){
+    let t=d.total
+    let out=[]
+    // Every action deleting can take, in order; one this pool doesn't need says so.
+    let step=fn(key,svg,need,title,text,idle){out.push({key:key svg:svg skip:!need state:"todo" title:title text:if need {text} else {idle}})}
+    step("agents",mod.rinx_icons.robot,t.using>0,if t.using==1 {A.t("Stop 1 Agent","停止 1 个 Agent")} else if t.using>1 {A.t("Stop "+t.using+" Agents","停止 "+t.using+" 个 Agent")} else {A.t("Stop the Agents using it","停止使用它的 Agent")},A.pool_del_agents_text(t),A.t("No Agent is using it.","没有 Agent 在使用它。"))
+    step("requests",mod.rinx_icons.inbox,t.waiting>0,if t.waiting==1 {A.t("Decline 1 waiting request","拒绝 1 个待审批的申请")} else if t.waiting>1 {A.t("Decline "+t.waiting+" waiting requests","拒绝 "+t.waiting+" 个待审批的申请")} else {A.t("Decline waiting requests","拒绝待审批的申请")},A.t("Whoever asked is told it was declined.","申请者会收到「已拒绝」的通知。"),A.t("No request is waiting.","没有待审批的申请。"))
+    step("templates",mod.rinx_icons.file,t.templates>0,if t.templates>1 {A.t("Remove its "+t.templates+" Agent templates","移除它的 "+t.templates+" 个 Agent 模板")} else {A.t("Remove its Agent template","移除它的 Agent 模板")},A.t("Set up for this pool alone.","只为这个资源池设置。"),A.t("It has no Agent template.","它没有 Agent 模板。"))
+    step("server",mod.rinx_icons.connection,t.server,A.t("Disconnect it from the server","断开服务器连接"),A.t("Agents can no longer find or request it.","Agent 将不能再找到或申请它。"),A.t("It isn’t connected.","它没有连接服务器。"))
+    step("finish",mod.rinx_icons.device,t.using>0 || t.server,A.t("Let this computer finish up","等这台电脑收尾"),if t.using>0 {A.t("Its Agents end on this computer and the pool’s authorization closes. This can take a minute.","它的 Agent 会在这台电脑上结束，资源池的授权随之关闭，可能需要一分钟。")} else {A.t("The pool’s authorization closes. This can take a minute.","资源池的授权随之关闭，可能需要一分钟。")},A.t("Nothing of it is running here.","这台电脑上没有它在运行的内容。"))
+    step("delete",mod.rinx_icons.trash,true,A.t("Delete the pool","删除资源池"),A.t("It leaves your pools. Its usage history is kept.","它会从资源池列表中移除，用量历史会保留。"),"")
+    // The step under way: the current one, or the next one needed when it isn't (an unused pool
+    // has no finish step, so its delete step is the one under way).
+    let cur=A.pool_del_at(d.step)
+    let at={i:-1} for x in out {let i=A.pool_del_at(x.key) if at.i<0 && cur>=0 && !x.skip && i>=cur {at.i=i}}
+    for x in out {
+        let i=A.pool_del_at(x.key)
+        x.state=if x.skip {"skip"} else if d.phase=="done" {"done"} else if d.phase!="running" && d.phase!="waiting" && d.phase!="failed" {"todo"} else if at.i<0 || i>at.i {"todo"} else if i<at.i {"done"} else if d.phase=="failed" {"failed"} else if d.phase=="waiting" {"wait"} else {"active"}
+    }
+    return out
+}
+// What deleting leaves as it is: the pool's records, and the coding agent on this computer.
+A.pool_del_frame=fn(d){
+    for row in H.resources {if row.id==d.rid {let f=A.pool_frame(row) if f!="" {return A.t(f+" on this computer","这台电脑上的 "+f)}}}
+    return A.t("The coding agent on this computer","这台电脑上的编码智能体")
+}
+A.pool_del_agents_text=fn(t){
+    let after=if t.using==1 {A.t("It stops at once and can’t use this pool again.","它会立即停止，不能再使用这个资源池。")} else {A.t("They stop at once and can’t use this pool again.","它们会立即停止，不能再使用这个资源池。")}
+    return if t.names=="" {after} else {t.names+A.t(". ","。")+after}
+}
+A.pool_del_state_text=fn(state){
+    if state=="skip" {return A.t("Not needed","无需处理")}
+    if state=="done" {return A.t("Done","完成")}
+    if state=="active" {return A.t("In progress","进行中")}
+    if state=="wait" {return A.t("Waiting","等待中")}
+    if state=="failed" {return A.t("Not done","未完成")}
+    return ""
+}
+A.pool_del_state_fg=fn(state){
+    if state=="done" {return mod.widgets.RINX_SUCCESS_FG}
+    if state=="failed" {return mod.widgets.RINX_DANGER_FG}
+    if state=="wait" {return mod.widgets.RINX_WARNING_FG}
+    if state=="active" {return mod.widgets.RINX_ACCENT}
+    return mod.widgets.RINX_MUTED
+}
+// Advanced Settings' delete row: its title, its tile's colour, and the line under it.
+A.pool_adv_delete_title=fn(rid){
+    if A.pool_del_stopped(rid) {return A.t("Deletion Stopped","删除已停止")}
+    if A.pool_dels_has(rid) {return A.t("Deleting This Pool","正在删除这个资源池")}
+    return A.t("Delete This Pool","删除这个资源池")
+}
+A.pool_adv_delete_fg=fn(rid){return if A.pool_dels_has(rid) && !A.pool_del_stopped(rid) {mod.widgets.RINX_WARNING_FG} else {mod.widgets.RINX_DANGER_FG}}
+A.pool_adv_delete_note=fn(rid){
+    if A.pool_del_stopped(rid) {return A.t("Deleting stopped at a step it couldn’t finish. Open it to see why and try again.","删除在某一步没能完成。打开可查看原因并重试。")}
+    if A.pool_dels_has(rid) {return A.t("Deleting is under way. It finishes by itself, even after a restart.","正在删除，会自动完成，重启后也会继续。")}
+    return A.t("You’ll first see what deleting it takes: its Agents, requests and server connection. Nothing changes until you confirm.","会先列出删除要做的事：它的 Agent、申请和服务器连接。确认后才会执行。")
 }
 // This month's list from this computer's own grant record: read-only, no window. It needs the
 // pool's server connection, which the pool page reads; until then it waits for it.
@@ -7394,6 +7799,7 @@ A.pool_sub_title=fn(){
     if p=="pool_who" {return A.t("Who Can Request","谁可以申请")}
     if p=="pool_advanced" {return A.t("Advanced Settings","高级设置")}
     if p=="pool_glossary" {return A.t("What These Words Mean","这些词是什么意思？")}
+    if p=="pool_delete" {return A.t("Delete Pool","删除资源池")}
     return ""
 }
 A.pool_sub_back_label=fn(){return A.nav_label(if A.dev_page() {A.pool_device_label()} else {A.t("Pool","资源池")})}
@@ -9521,7 +9927,7 @@ A.my_local_names=fn(){
 // Each list's count is of the Agents matching the search.
 A.my_agents_view=fn(){
     let m=H.my_agents
-    let all=A.pool_agent_rows()
+    let all=[] for q in A.pool_agent_rows() {if !A.my_hidden_skip(q) {all.push(q)}}
     let locals=if H.local_list==nil {[]} else {H.local_list}
     let query=A.list_fold(m.query.trim())
     let c={all:0 local:0 pending:0 using:0 removed:0 expired:0}
@@ -9544,13 +9950,87 @@ A.my_agents_view=fn(){
     let mine=[] for item in by_name {mine.push(item.row)}
     let newest=m.order!="old"
     let sorted=A.list_sorted(picked,fn(a,b){let x=A.reqs_time(a) let y=A.reqs_time(b) return if newest {x>y} else {x<y}})
-    return {locals:mine rows:sorted counts:c query:m.query.trim() total:locals.len()+all.len() shown:mine.len()+sorted.len()}
+    let ended=[] for q in sorted {if A.my_agent_ended(q) {ended.push(q.id)}}
+    return {locals:mine rows:sorted counts:c query:m.query.trim() total:locals.len()+all.len() shown:mine.len()+sorted.len() ended:ended}
 }
 A.my_agents_filter=fn(f){if H.busy {return} H.my_agents.filter=f A.redraw()}
 A.my_agents_search=fn(text){let m=H.my_agents m.draft=text m.query=text.trim() A.redraw()}
 A.my_agents_order_flip=fn(){let m=H.my_agents m.order=if m.order=="old" {"new"} else {"old"} A.redraw()}
 A.my_agents_order_text=fn(){return if H.my_agents.order=="old" {A.t("Oldest first","最早在前")} else {A.t("Newest first","最新在前")}}
 A.my_agents_reset=fn(){let m=H.my_agents if m.query!="" {m.query="" m.draft=""} else {m.filter="all"} A.redraw()}
+// Ended Agents the applicant took off My Agents, kept on this device by request ID. Only an
+// Agent that has ended (declined, removed, stopped or expired) comes off; one still open
+// never does, whatever was kept.
+A.my_hidden_ids=fn(){
+    if H.session==nil {return []}
+    if H.my_hidden==nil || H.my_hidden.account!=H.session.account {H.my_hidden={account:H.session.account ids:[] key:"|"}}
+    return H.my_hidden.ids
+}
+// Read once, with the rest of the session's saved state.
+A.my_hidden_load=fn(){
+    let h={account:H.session.account ids:[] key:"|"}
+    H.my_hidden=h
+    if !fs.exists("my-agents-hidden-v1.json") {return}
+    try {
+        let stored=fs.read("my-agents-hidden-v1.json").parse_json()
+        if stored!=nil && stored.is_object() {
+            let {version=0,account="",ids=[]}=stored
+            if version==1 && account==H.session.account && ids.is_array() {for id in ids {if id!=nil && id.is_string() && h.ids.len()<1000 {h.ids.push(id)}}}
+        }
+    } {h.ids=[]}
+    h.key=A.my_hidden_key(h.ids)
+}
+// Ids between bars, so a look-up is one search on every draw rather than a loop.
+A.my_hidden_key=fn(ids){let k={t:"|"} for x in ids {k.t=k.t+x+"|"} return k.t}
+A.my_hidden_has=fn(id){if A.my_hidden_ids().len()==0 {return false} return H.my_hidden.key.search("|"+id+"|")>=0}
+A.my_agent_ended=fn(q){let {canCancel=false}=q let kind=A.reqs_kind(q) return canCancel!=true && (kind=="removed" || kind=="expired" || kind=="rejected")}
+A.my_hidden_skip=fn(q){return A.my_agent_ended(q) && A.my_hidden_has(q.id)}
+A.my_hidden_add=fn(ids){
+    if H.session==nil || ids.len()==0 {return}
+    let kept=[]
+    for x in A.my_hidden_ids() {let again={y:false} for id in ids {if id==x {again.y=true}} if !again.y {kept.push(x)}}
+    for id in ids {kept.push(id)}
+    // The newest thousand are kept.
+    let first=if kept.len()>1000 {kept.len()-1000} else {0}
+    let trimmed=[] for i x in kept {if i>=first {trimmed.push(x)}}
+    A.my_hidden_set(trimmed)
+}
+A.my_hidden_set=fn(ids){
+    H.my_hidden.ids=ids H.my_hidden.key=A.my_hidden_key(ids)
+    fs.write("my-agents-hidden-v1.json",{version:1 account:H.session.account ids:ids}.to_json())
+}
+// Undo: the Agents just removed are back on My Agents.
+A.my_hidden_undo=fn(){
+    let back=H.my_undo
+    if back==nil || H.busy || H.session==nil {return}
+    let kept=[] for x in A.my_hidden_ids() {let again={y:false} for id in back {if id==x {again.y=true}} if !again.y {kept.push(x)}}
+    A.my_hidden_set(kept)
+    H.my_note=nil H.my_undo=nil
+    A.redraw()
+}
+// One ended Agent, from its page: off the list at once, back on My Agents, which says so and
+// can undo it.
+A.my_agent_hide=fn(){
+    let r=H.pool_detail
+    if r==nil || H.busy || !A.my_agent_ended(r) {return}
+    A.my_hidden_add([r.id])
+    let name=r.definition.name
+    A.navigate("pool_agents")
+    H.my_note=A.t("Removed “"+name+"” from My Agents.","已从「我的 Agent」中移除「"+name+"」。")
+    H.my_undo=[r.id]
+}
+// The ended Agents on the list shown, all at once.
+A.my_agents_clear=fn(){
+    if H.busy {return}
+    let ids=A.my_agents_view().ended
+    if ids.len()>0 {
+        A.my_hidden_add(ids)
+        H.my_undo=ids
+        H.my_note=if ids.len()==1 {A.t("Removed 1 ended Agent from My Agents.","已从「我的 Agent」中移除 1 个已结束的 Agent。")} else {A.t("Removed "+ids.len()+" ended Agents from My Agents.","已从「我的 Agent」中移除 "+ids.len()+" 个已结束的 Agent。")}
+    }
+    A.redraw()
+}
+A.my_agents_clear_text=fn(n){return if n==1 {A.t("Remove 1 Ended Agent","移除 1 个已结束的 Agent")} else {A.t("Remove "+n+" Ended Agents","移除 "+n+" 个已结束的 Agent")}}
 // None on this list, or none matching the search: say which, and the way back to all of them.
 A.my_agents_none=fn(view){
     let f=H.my_agents.filter
@@ -10398,6 +10878,15 @@ A.render_page = fn(){
             mod.widgets.HagencyLargeTitle{text:A.t("My Agents","我的 Agent")}
             if local_here {local_add := mod.widgets.HagencyBackLink{width:Fit{min:44} padding:Inset{left:6 right:8} spacing:4 align:Align{x:0.5 y:0.5} icon_walk:Walk{width:(14+4*mod.widgets.RINX_TEXT_SCALE) height:(14+4*mod.widgets.RINX_TEXT_SCALE)} draw_icon.svg:mod.rinx_icons.add text:A.t("Local Agent","本地 Agent") enabled:!H.busy on_click:||A.native_open("local_agents")}}
         }
+        if H.my_note!=nil {View{width:Fill height:Fit padding:Inset{top:2 bottom:2} mod.widgets.HagencyResult{draw_bg.color:A.local_tone_bg("running")
+            mod.widgets.HagencyResultLine{
+                my_agents_note := mod.widgets.HagencyCopy{text:H.my_note draw_text.color:A.local_tone_fg("running")}
+            }
+            mod.widgets.HagencyResultActions{
+                if H.my_undo!=nil {my_agents_note_undo := mod.widgets.HagencyBarText{text:A.t("Undo","撤销") enabled:!H.busy on_click: || A.my_hidden_undo()}}
+                my_agents_note_done := mod.widgets.HagencyBarDone{padding:Inset{left:12 right:12} text:A.t("OK","好") enabled:!H.busy on_click: || {H.my_note=nil H.my_undo=nil A.redraw()}}
+            }
+        }}}
         // Search my Agents, pick a list, then read it newest or oldest first (beside its label).
         if mv.total>0 {View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{top:4 bottom:0}
             View{width:Fill height:Fit flow:Right spacing:8 align:Align{y:0.5}
@@ -10513,6 +11002,17 @@ A.render_page = fn(){
                         mod.widgets.HagencyChevron{}
                     }
                     pool_agent_open := mod.widgets.HagencyListFitTap{enabled:!H.busy on_click: || A.open_pool_agent(r.id)}
+                }
+            }}
+            // The ended Agents on this list can come off it together.
+            if mv.ended.len()>0 {View{width:Fill height:Fit flow:Down
+                mod.widgets.HagencyListDivider{}
+                mod.widgets.HagencyListRow{
+                    my_agents_clear := mod.widgets.HagencyListTap{enabled:!H.busy on_click: || A.my_agents_clear()}
+                    mod.widgets.HagencyListBody{
+                        mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_DANGER_FG mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.trash}}
+                        mod.widgets.HagencyAccentText{text:A.my_agents_clear_text(mv.ended.len()) draw_text.color:mod.widgets.RINX_DANGER_FG}
+                    }
                 }
             }}
             if H.pool_draft!=nil {View{width:Fill height:Fit flow:Down
@@ -10814,6 +11314,7 @@ A.render_page = fn(){
             let owner=H.entry_role=="owner"
             let remove=H.entry_role=="manager" && r.canCancel
             let stop=owner && r.canStopSupply
+            let hide=H.entry_role=="manager" && H.session!=nil && r.managerMxid==H.session.account && A.my_agent_ended(r) && !A.my_hidden_has(r.id)
             let budget=r.assignmentId!=nil
             let control=r.assignmentId!=nil && r.managerMxid==H.session.account
             let decide=owner && r.canDecide
@@ -11003,6 +11504,17 @@ A.render_page = fn(){
                 }}
                 mod.widgets.HagencyListNote{text:if stop {A.t("It stops taking new work from your pool.","此 Agent 将不再从你的资源池接收新任务。")} else {A.t("It stops taking new work.","移除后，此 Agent 不再接收新任务。")}}
             }}
+            // An ended Agent comes off My Agents at once; the note there can undo it.
+            if hide {View{width:Fill height:Fit padding:Inset{top:12} mod.widgets.HagencyList{mod.widgets.HagencyFitRow{
+                mod.widgets.HagencyRowBody{
+                    mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_DANGER_FG mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.trash}}
+                    mod.widgets.HagencyListText{
+                        mod.widgets.HagencyWrapTitle{text:A.t("Remove from My Agents","从「我的 Agent」中移除") draw_text.color:mod.widgets.RINX_DANGER_FG}
+                        pool_agent_hide_note := mod.widgets.HagencyWrapSubtitle{text:A.t("It has already ended, so nothing else changes and its pool’s owner keeps their record. It only comes off your list on this computer, and you can undo it.","它已经结束，其他都不受影响，资源池所有者的记录会保留。只会从这台电脑上的列表中拿掉，之后也可以撤销。")}
+                    }
+                }
+                pool_agent_hide := mod.widgets.HagencyRowCover{enabled:!H.busy && !alert on_click: || A.my_agent_hide()}
+            }}}}
         }}
     }}}
 
@@ -11244,8 +11756,8 @@ A.render_page = fn(){
                     mod.widgets.HagencyAccentText{width:Fit text:A.t("Show All","显示全部")}
                 }
             }}}
-            if H.pool_list_result!=nil {View{width:Fill height:Fit padding:Inset{top:2 bottom:2} mod.widgets.HagencyResult{draw_bg.color:A.local_tone_bg(H.pool_list_result.tone)
-                mod.widgets.HagencyResultLine{
+            if H.pool_list_result!=nil {View{width:Fill height:Fit padding:Inset{top:8} mod.widgets.HagencyResult{padding:Inset{left:12 right:12 top:(if mod.widgets.RINX_TEXT_SCALE>1.2 {12} else {0}) bottom:(if mod.widgets.RINX_TEXT_SCALE>1.2 {12} else {0})} draw_bg.color:A.local_tone_bg(H.pool_list_result.tone)
+                mod.widgets.HagencyResultLine{padding:Inset{top:(if mod.widgets.RINX_TEXT_SCALE>1.2 {0} else {8}) bottom:(if mod.widgets.RINX_TEXT_SCALE>1.2 {0} else {8})}
                     pool_list_result_text := mod.widgets.HagencyCopy{text:H.pool_list_result.text draw_text.color:A.local_tone_fg(H.pool_list_result.tone)}
                 }
                 mod.widgets.HagencyResultActions{
@@ -11399,7 +11911,7 @@ A.render_page = fn(){
                                 if s.badge==0 && s.attention!="" {mod.widgets.HagencyWrapSubtitle{text:s.attention draw_text.color:mod.widgets.RINX_MUTED}}
                             }
                         }
-                        resource_detail := mod.widgets.HagencyRowCover{enabled:!H.busy on_click:||A.open_resource(row.id)}
+                        resource_detail := mod.widgets.HagencyRowCover{enabled:!H.busy on_click:||{if A.pool_dels_has(row.id) {A.pool_sub_open("pool_delete",row.id)} else {A.open_resource(row.id)}}}
                     }
                 }}
                 if H.resource_after!=nil {View{width:Fill height:Fit flow:Down
@@ -16159,28 +16671,85 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                             mod.widgets.HagencyChevron{}
                         }
                     }
+                    // Deleting is always offered: its page lists what it takes before anything changes.
+                    mod.widgets.HagencyListDivider{}
+                    mod.widgets.HagencyFitRow{
+                        mod.widgets.HagencyRowBody{
+                            mod.widgets.HagencyRowIcon{draw_bg.color:A.pool_adv_delete_fg(row.id) mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.trash}}
+                            mod.widgets.HagencyListText{
+                                pool_advanced_delete_title := mod.widgets.HagencyWrapTitle{text:A.pool_adv_delete_title(row.id) draw_text.color:if A.pool_dels_has(row.id) && !A.pool_del_stopped(row.id) {mod.widgets.RINX_INK} else {mod.widgets.RINX_DANGER_FG}}
+                                pool_advanced_delete_note := mod.widgets.HagencyWrapSubtitle{text:A.pool_adv_delete_note(row.id)}
+                            }
+                            mod.widgets.HagencyChevron{}
+                        }
+                        pool_advanced_delete := mod.widgets.HagencyRowCover{enabled:!H.busy && !locked on_click:||A.pool_sub_open("pool_delete",row.id)}
+                    }
                 }
-                View{width:Fill height:Fit padding:Inset{top:12} mod.widgets.HagencyList{mod.widgets.HagencyListRow{
-                    pool_advanced_delete := mod.widgets.HagencyListTap{enabled:!H.busy && H.command==nil && !locked && A.pool_adv_can_delete() on_click:||A.pool_adv_delete()}
-                    View{width:Fill height:Fill align:Align{x:0.5 y:0.5} mod.widgets.HagencyDangerText{text:A.t("Delete This Pool…","删除这个资源池…") draw_text.color:if A.pool_adv_can_delete() {mod.widgets.RINX_DANGER_FG} else {mod.widgets.RINX_MUTED}}}
-                }}}
-                if !A.pool_adv_blocked() {View{width:Fill height:Fit pool_advanced_delete_note := mod.widgets.HagencyListNote{text:A.pool_adv_delete_note()}}}
-                if A.pool_adv_blocked() {View{width:Fill height:Fit flow:Right spacing:8 padding:Inset{left:7 right:0} align:Align{y:0.5}
-                    pool_advanced_delete_note := mod.widgets.HagencyWrapSubtitle{text:A.pool_adv_delete_note()}
-                    pool_advanced_agents := mod.widgets.HagencyBarText{visible:A.pool_adv_agents_blocked() text:A.t("Check Agents","查看 Agent") enabled:!H.busy && !locked on_click:||A.pool_agents_open(row.id)}
+            }}
+        }}}
+        // Deleting a pool: what it takes, then each step as it goes.
+        if H.page=="pool_delete" {View{width:Fill height:Fit align:Align{x:0.5} padding:Inset{top:18 bottom:28} mod.widgets.HagencyColumn{
+            let d=if H.pool_del!=nil && H.pool_del.rid==H.pool_sub_rid {H.pool_del} else {nil}
+            if d==nil {mod.widgets.HagencyList{mod.widgets.HagencySwitchRow{
+                mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_DANGER_FG mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.alert}}
+                mod.widgets.HagencyWrapTitle{text:A.t("Open the pool again to delete it.","请重新打开资源池再删除。")}
+            }}}
+            if d!=nil {View{width:Fill height:Fit flow:Down spacing:6
+                let going=d.phase=="running" || d.phase=="waiting" || d.phase=="failed" || d.phase=="done"
+                pool_delete_title := mod.widgets.HagencyLargeTitle{text:A.pool_del_title(d)}
+                pool_delete_summary := mod.widgets.HagencyListNote{padding:Inset{left:7 right:7 top:0 bottom:6} text:A.pool_del_summary(d) draw_text.color:if d.phase=="failed" || d.phase=="error" {mod.widgets.RINX_DANGER_FG} else {mod.widgets.RINX_MUTED}}
+                if d.phase=="loading" {mod.widgets.HagencyList{mod.widgets.HagencyListRow{mod.widgets.HagencyListBody{mod.widgets.HagencyListValue{text:A.t("Reading its Agents and connection…","正在读取它的 Agent 和连接…")}}}}}
+                if d.phase!="loading" && d.phase!="error" {View{width:Fill height:Fit flow:Down spacing:6
+                    mod.widgets.HagencyListLabel{text:if going {A.t("STEPS","删除步骤")} else {A.t("WHAT DELETING TAKES","删除要做的事")}}
+                    mod.widgets.HagencyList{for index item in A.pool_del_steps(d) {let step=item View{width:Fill height:Fit flow:Down
+                        if index>0 {mod.widgets.HagencyListDivider{}}
+                        mod.widgets.HagencyRowBody{
+                            mod.widgets.HagencyRowIcon{draw_bg.color:A.pool_del_state_fg(step.state) mod.widgets.HagencyRowGlyph{draw_icon.svg:if step.state=="done" {mod.rinx_icons.check} else {step.svg}}}
+                            mod.widgets.HagencyListText{
+                                mod.widgets.HagencyWrapTitle{text:step.title}
+                                mod.widgets.HagencyWrapSubtitle{text:step.text}
+                            }
+                            if step.state!="todo" {mod.widgets.HagencyListValue{text:A.pool_del_state_text(step.state) draw_text.color:A.pool_del_state_fg(step.state)}}
+                        }
+                    }}}
                 }}
-                // The pool's ID, for an administrator: the page's last row, folded.
-                View{width:Fill height:Fit padding:Inset{top:12} mod.widgets.HagencyList{
-                    mod.widgets.HagencyListRow{
-                        resource_id_details := mod.widgets.HagencyListTap{enabled:!H.busy on_click: || A.sub_toggle("pool_ids/"+row.id)}
-                        mod.widgets.HagencyListBody{
-                            mod.widgets.HagencyListSubtitle{text:A.t("Technical details","技术详情")}
-                            mod.widgets.HagencyRowGlyph{draw_icon.svg:if H.details_open=="pool_ids/"+row.id {mod.rinx_icons.collapse} else {mod.rinx_icons.expand} draw_icon.color:mod.widgets.RINX_MUTED}
+                if A.pool_del_note(d)!="" {pool_delete_note := mod.widgets.HagencyListNote{text:A.pool_del_note(d)}}
+                if d.phase!="loading" && d.phase!="error" && d.phase!="done" {View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{top:8}
+                    mod.widgets.HagencyListLabel{text:A.t("WHAT STAYS","不受影响")}
+                    mod.widgets.HagencyList{
+                        mod.widgets.HagencyRowBody{
+                            mod.widgets.HagencyRowIcon{mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.usage}}
+                            mod.widgets.HagencyListText{
+                                mod.widgets.HagencyWrapTitle{text:A.t("Its history and usage records","它的历史和用量记录")}
+                                mod.widgets.HagencyWrapSubtitle{text:A.t("Kept, including usage not yet settled.","都会保留，包括尚未结清的用量。")}
+                            }
+                        }
+                        mod.widgets.HagencyListDivider{}
+                        mod.widgets.HagencyRowBody{
+                            mod.widgets.HagencyRowIcon{mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.device}}
+                            mod.widgets.HagencyListText{
+                                pool_delete_frame := mod.widgets.HagencyWrapTitle{text:A.pool_del_frame(d)}
+                                mod.widgets.HagencyWrapSubtitle{text:A.t("Its sign-in and settings stay as they are.","它的登录和设置保持不变。")}
+                            }
                         }
                     }
-                    if H.details_open=="pool_ids/"+row.id {View{width:Fill height:Fit flow:Down spacing:2 padding:Inset{left:14 right:14 top:2 bottom:12}
-                        mod.widgets.HagencyIdRow{mod.widgets.HagencyWrapSubtitle{text:A.t("Pool ID","资源池编号")} resource_id_text := mod.widgets.HagencyIdText{text:row.id}}
-                    }}
+                }}
+                if d.phase=="ready" {View{width:Fill height:Fit flow:Right spacing:12 padding:Inset{top:10}
+                    pool_delete_cancel := mod.widgets.HagencyWideTinted{text:A.t("Cancel","取消") enabled:!H.busy on_click: || A.pool_sub_back()}
+                    pool_delete_confirm := mod.widgets.HagencyWideDanger{text:A.t("Delete Pool","删除资源池") enabled:!H.busy on_click: || A.pool_del_go()}
+                }}
+                if d.phase=="error" {View{width:Fill height:Fit padding:Inset{top:10}
+                    pool_delete_reread := mod.widgets.HagencyWideButton{text:A.t("Try Again","重试") enabled:!H.busy on_click: || A.pool_del_plan(d)}
+                }}
+                if d.phase=="failed" {View{width:Fill height:Fit flow:Right spacing:12 padding:Inset{top:10}
+                    pool_delete_stop := mod.widgets.HagencyWideTinted{text:A.t("Stop Deleting","停止删除") enabled:!H.busy on_click: || A.pool_del_cancel()}
+                    pool_delete_retry := mod.widgets.HagencyWideDanger{text:A.t("Try Again","重试") enabled:!H.busy on_click: || A.pool_del_go()}
+                }}
+                if d.phase=="waiting" {View{width:Fill height:Fit padding:Inset{top:10}
+                    pool_delete_stop_waiting := mod.widgets.HagencyWideTinted{text:A.t("Stop Deleting","停止删除") enabled:!H.busy on_click: || A.pool_del_cancel()}
+                }}
+                if d.phase=="done" {View{width:Fill height:Fit padding:Inset{top:10}
+                    pool_delete_done := mod.widgets.HagencyWideButton{text:A.t("Done","完成") enabled:!H.busy on_click: || A.navigate("resources")}
                 }}
             }}
         }}}
