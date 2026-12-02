@@ -412,7 +412,7 @@ fn recovery_ux_continue_form_reduces_height_without_losing_multiline_inputs() {
 fn bundle_uses_the_owner_vocabulary() {
     let source = include_str!("../../apps/hagency/bundle/main.splash");
     for banned in [
-        "每月总上限", "本设备", "这台设备", "智能体", "令牌", "授权意向", "加密权限详情", "接着原来的启动",
+        "每月总上限", "本设备", "这台设备", "令牌", "授权意向", "加密权限详情", "接着原来的启动",
         // Other words for what Agents hold, and for the committed total.
         "已分到", "分到了额度", "已占用", "已计入", "承诺给 Agent", "保留已有额度", "已有额度",
         // Holds worded as reservations on pool, request and approval pages.
@@ -439,6 +439,10 @@ fn bundle_uses_the_owner_vocabulary() {
     ] {
         assert!(!source.contains(banned), "the bundle says {banned}");
     }
+    // An Agent stays "Agent". The one 智能体 is the owner's own name for a pool's tool:
+    // 编码智能体 (coding agent).
+    assert_eq!(source.matches("智能体").count(), source.matches("编码智能体").count(),
+        "the bundle says 智能体 outside 编码智能体");
     // The page and the native confirmation windows say one thing one way: every shared term and
     // verb is the windows' own translation, word for word ("改成 X" commits a new value in both).
     let catalog: std::collections::BTreeMap<String, String> =

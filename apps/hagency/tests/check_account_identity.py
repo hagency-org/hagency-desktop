@@ -33,20 +33,21 @@ let groups=A.account_groups()
 assert(groups.known.len()==0 && groups.unconfirmed.len()==2 && H.calls.len()==0)
 ''',
     'groups_across_pages_only_when_complete': '''
-A.open_accounts(nil) assert(H.busy && H.calls.len()==1)
+// Coding Agents reads its pools beside the accounts: the second call.
+A.open_accounts(nil) assert(H.busy && H.calls.len()==2 && H.calls[1].service=="hagency.resources.list")
 H.callbacks[0]({is_ok:true data:page([record("a","same",1)],"a")})
-assert(H.busy && H.account_inventory==nil && H.calls.len()==2 && H.calls[1].args.after=="a")
-H.callbacks[1]({is_ok:true data:page([record("b","same",2)],nil)})
+assert(H.busy && H.account_inventory==nil && H.calls.len()==3 && H.calls[2].args.after=="a")
+H.callbacks[2]({is_ok:true data:page([record("b","same",2)],nil)})
 assert(!H.busy && H.account_inventory.accounts.len()==2)
 let groups=A.account_groups() assert(groups.known.len()==1 && groups.known[0].resources==3)
 ''',
     'failed_or_repeating_page_never_shows_partial_account_count': '''
 A.open_accounts(nil)
 H.callbacks[0]({is_ok:true data:page([record("a","same",1)],"a")})
-H.callbacks[1]({is_ok:true data:page([record("a","same",1)],"a")})
-assert(!H.busy && H.account_inventory==nil && H.notice!="" && H.calls.len()==2)
+H.callbacks[2]({is_ok:true data:page([record("a","same",1)],"a")})
+assert(!H.busy && H.account_inventory==nil && H.notice!="" && H.calls.len()==3)
 A.open_accounts(nil)
-H.callbacks[2]({is_ok:false error:"native_resume_revoked"})
+H.callbacks[3]({is_ok:false error:"native_resume_revoked"})
 assert(H.needs_signin && H.account_inventory==nil)
 ''',
     'stale_reply_does_not_replace_newer_inventory': '''
@@ -55,7 +56,7 @@ H.page="resources"
 H.callbacks[0]({is_ok:true data:page([record("stale","old",1)],nil)})
 assert(H.account_inventory==nil)
 A.open_accounts(nil) assert(H.account_list_epoch>epoch)
-H.callbacks[1]({is_ok:true data:page([record("current","new",1)],nil)})
+H.callbacks[2]({is_ok:true data:page([record("current","new",1)],nil)})
 H.callbacks[0]({is_ok:true data:page([record("stale","old",1)],nil)})
 assert(H.account_inventory.accounts[0].id=="current")
 ''',
@@ -77,7 +78,7 @@ let plan=A.web_refresh_plan() assert(plan.service=="hagency.accounts.list")
 plan.done(page([record("a","same",1)],"a"))
 assert(H.account_inventory==nil && H.calls[0].service=="hagency.accounts.list")
 H.callbacks[0]({is_ok:true data:page([record("a","same",1)],"a")})
-H.callbacks[1]({is_ok:true data:page([record("b","same",1)],nil)})
+H.callbacks[2]({is_ok:true data:page([record("b","same",1)],nil)})
 assert(H.account_inventory.accounts.len()==2 && A.account_groups().known.len()==1)
 ''',
     'view_preserves_saved_operation_and_resource_journey': '''
@@ -88,7 +89,7 @@ A.open_accounts(nil)
 H.callbacks[0]({is_ok:true data:page([record("a","same",1)],nil)})
 let viewed=A.account_groups()
 assert(H.command.to_json()==original && H.ux.accountId=="login_b" && H.ux.resourceJourney)
-assert(H.calls.len()==1 && H.calls[0].service=="hagency.accounts.list")
+assert(H.calls.len()==2 && H.calls[0].service=="hagency.accounts.list" && H.calls[1].service=="hagency.resources.list")
 ''',
 }
 

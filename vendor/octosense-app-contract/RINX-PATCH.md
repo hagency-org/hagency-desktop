@@ -80,3 +80,10 @@ execution. The existing exact-service policy test covers both grants and still
 requires `hagency-management-v1`; server feature discovery and current role/
 revision checks remain independent. This is an embedded Desktop extension, not
 a published App Hub contract.
+
+Local resource avatars (2026-12-01): `hagency.resources.rename` may also carry
+the face a resource's coding agent wears on this device, a short key saved with
+its local display name; a rename without one keeps the saved face. Its consent
+text names the avatar. Like the name, the face is profile-local display
+metadata and changes no published label, limit, grant or execution authority.
+This is an embedded Desktop extension, not a published App Hub contract.
