@@ -18,6 +18,8 @@ impl NativeManagement {
     async fn enroll_account_resource_now(&self,input:NamespaceEnrollment,confirmed_until:Instant)->Result<OwnerResourceReceipt,NativeError>{
         // The owner's own Claude Code configuration has no sign-in folder.
         if input.account.account_id==super::claude_account::ACCOUNT {return self.enroll_claude_resource(input,confirmed_until).await;}
+        // Nor has the owner's own Codex sign-in: the CLI signs it in.
+        if input.account.account_id==super::codex_account::ACCOUNT {return self.enroll_codex_resource(input,confirmed_until).await;}
         if super::octos_account::is_octos_account(&input.account.account_id) {
             #[cfg(feature="resource-adoption")]
             {return self.enroll_octos_resource(input,confirmed_until).await;}
@@ -52,7 +54,7 @@ impl NativeManagement {
     }
 }
 #[cfg(any(feature="resource-adoption",test))]
-fn validate_model(input:&NamespaceEnrollment,catalog:&serde_json::Value)->Result<(),NativeError>{
+pub(super) fn validate_model(input:&NamespaceEnrollment,catalog:&serde_json::Value)->Result<(),NativeError>{
     let projected=super::resource_onboarding::projection("codex",catalog);
     let row=projected["models"].as_array().and_then(|rows|rows.iter().find(|r|r["model"].as_str()==Some(input.model.as_str()))).ok_or_else(||failure(409,"provider_model_changed"))?;
     if !row["sharedReasoning"].as_array().is_some_and(|efforts|efforts.contains(&serde_json::json!(input.reasoning))) {

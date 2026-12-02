@@ -208,7 +208,8 @@ async fn local_edit_keeps_quota_identity_and_recovers_original_after_offer_and_r
     assert_ne!(result.revision, original.expected_revision);
     assert_eq!(invariant_rows(&f).await, invariants);
     // A second command using the old enrollment selection does not silently
-    // reinterpret the edited definition or create independent capacity.
+    // reinterpret the edited definition: like any pool made from the owner's
+    // own sign-in, it is a pool of its own, named by that command.
     let reenroll = f
         .registry
         .prepare_enrollment(
@@ -222,8 +223,13 @@ async fn local_edit_keeps_quota_identity_and_recovers_original_after_offer_and_r
         )
         .unwrap()
         .approve()
-        .await;
-    assert!(matches!(reenroll, Err(Error::Conflict)));
+        .await
+        .unwrap();
+    assert_ne!(reenroll.resource_id, id);
+    let unchanged = definition(&f, &id).await;
+    assert_eq!(unchanged.reasoning.as_deref(), Some("high"));
+    assert_eq!(u64::from(unchanged.ceiling.unwrap().tokens.unwrap()), 450);
+    assert_eq!(definition(&f, &reenroll.resource_id).await.seat_id, before.seat_id);
     f.registry
         .record_contribution_attempt(
             f.profile.clone(),

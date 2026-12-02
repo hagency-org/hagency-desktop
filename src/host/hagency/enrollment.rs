@@ -57,6 +57,7 @@ impl ResourceConsent {
     }
 }
 const CLAUDE_ACCOUNT: &str = "account_claude_code";
+const CODEX_ACCOUNT: &str = "account_codex";
 const OCTOS_ACCOUNT_PREFIX: &str = "account_octos_";
 fn ensure_enrollment_available(input: &::hagency::native_owner::NamespaceEnrollment) -> Result<(),String> {
     if input.account.account_id.starts_with(OCTOS_ACCOUNT_PREFIX) {
@@ -104,6 +105,14 @@ fn claude_settings_text(language: crate::i18n::Language) -> &'static str {
         "this computer’s own sign-in"
     }
 }
+/// The owner's own Codex sign-in, which its CLI keeps: both languages here too.
+fn codex_settings_text(language: crate::i18n::Language) -> &'static str {
+    if language == crate::i18n::Language::Chinese {
+        "本机的 Codex 登录"
+    } else {
+        "this computer’s own sign-in"
+    }
+}
 fn enrollment_details(input: &::hagency::native_owner::NamespaceEnrollment) -> String {
     // The owner's own Claude Code on this computer, not a sign-in folder:
     // the pool runs on whichever sign-in that configuration has.
@@ -112,6 +121,8 @@ fn enrollment_details(input: &::hagency::native_owner::NamespaceEnrollment) -> S
         format!("Octos · {profile}")
     } else if input.account.account_id == CLAUDE_ACCOUNT {
         format!("Claude Code · {}", claude_settings_text(crate::i18n::language()))
+    } else if input.account.account_id == CODEX_ACCOUNT {
+        format!("Codex · {}", codex_settings_text(crate::i18n::language()))
     } else {
         format!("Codex · {}", input.account.account_id)
     };
@@ -158,6 +169,15 @@ mod tests {
             assert!(body.contains("Claude Code") && !body.contains("Codex"), "{body}");
         }
         assert!(claude_review_text(crate::i18n::Language::Chinese).contains("保管"));
+        let codex: ::hagency::native_owner::NamespaceEnrollment = parse(json!({
+            "commandId":"original", "account":{"accountId":"account_codex", "expectedRevision":"a".repeat(64)},
+            "model":"gpt-5.6-sol", "reasoning":"medium", "monthlyTokens":1000000
+        })).unwrap();
+        codex.validate().unwrap();
+        let details = enrollment_details(&codex);
+        // The owner's own Codex sign-in, not an account id.
+        assert!(details.starts_with("Codex · ") && !details.contains("account_codex"), "{details}");
+        assert!(codex_settings_text(crate::i18n::Language::Chinese).contains("本机的 Codex"));
         assert!(details.contains(claude_settings_text(crate::i18n::Language::English)), "{details}");
     }
     #[test]

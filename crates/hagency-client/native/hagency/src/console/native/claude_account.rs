@@ -5,7 +5,7 @@
 //! No path, endpoint, credential or model mapping is accepted from a caller.
 use super::{
     AccountInventory, AccountModelQuery, AccountSummary, NamespaceEnrollment, NativeError,
-    NativeManagement, ResourceQuery, failure, management::store_error,
+    NativeManagement, failure, management::store_error,
 };
 use crate::console::owner_provider::{self, ProviderPaths};
 use hagency_agent_local::runtime::ClaudeModelChoice;
@@ -245,23 +245,7 @@ impl NativeManagement {
             Ok(Ok(Some(false))) => "subscription",
             _ => "unknown",
         };
-        let mut count = 0u64;
-        let mut after = String::new();
-        for _ in 0..8 {
-            let query = ResourceQuery {
-                after: after.clone(),
-                framework: Some("claude".into()),
-                ..Default::default()
-            };
-            let Ok(page) = session.resources(context, query).await else {
-                break;
-            };
-            count += page.resources.len() as u64;
-            match page.next_after {
-                Some(next) => after = next,
-                None => break,
-            }
-        }
+        let count = self.framework_resource_count(context, session, "claude").await;
         Some(AccountSummary {
             id: ACCOUNT.into(),
             kind: KIND,
@@ -317,31 +301,8 @@ impl NativeManagement {
             .claude_account(context, session)
             .await
             .ok_or_else(|| failure(404, "management_not_found"))?;
-        let query = ResourceQuery {
-            after: after.unwrap_or_default(),
-            framework: Some("claude".into()),
-            ..Default::default()
-        };
-        // A package that may not read resources still sees the account.
-        let (resources, next_after) = session
-            .resources(context, query)
+        self.framework_account_detail(context, session, account, "claude", after)
             .await
-            .map(|page| (page.resources, page.next_after))
-            .unwrap_or_default();
-        let observed_at_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
-            .ok_or_else(|| failure(503, "management_unavailable"))?;
-        let page = AccountInventory {
-            protocol: hagency_store::management::PROTOCOL,
-            observed_at_ms,
-            accounts: Vec::new(),
-            account: Some(account),
-            resources,
-            next_after,
-        };
-        self.finish(context, Ok(page), false).await
     }
 
     pub(super) async fn claude_account_models(

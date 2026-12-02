@@ -14,6 +14,9 @@ mod account_preparation;
 #[cfg(all(unix,feature="resource-adoption"))]
 #[path = "../octos_account_http_tests.rs"]
 mod octos_account_http;
+#[cfg(all(unix,feature="resource-adoption"))]
+#[path = "../codex_account_tests.rs"]
+mod codex_account;
 #[cfg(unix)]
 #[path = "../account_login_tests.rs"]
 mod account_login;

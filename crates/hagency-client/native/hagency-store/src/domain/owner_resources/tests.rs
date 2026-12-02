@@ -756,18 +756,28 @@ async fn receipts_replay_after_restart_but_conflicting_budget_and_retired_consen
     let registry = OwnerResourceRegistry::open_root(&root).unwrap();
     let a = authority('a');
     let first = enroll(&registry, &a, "stable_enrollment").await;
-    let conflict = registry
-        .prepare_enrollment(
-            a.clone(),
-            "different_ceiling".into(),
-            provider(),
-            "gpt-5.6-sol".into(),
-            Some("medium".into()),
-            2000,
-            Instant::now() + Duration::from_secs(30),
-        )
-        .unwrap();
-    assert!(matches!(conflict.approve().await, Err(Error::Conflict)));
+    // A sign-in without a sign-in folder tells its pools apart by command: another
+    // maximum asked by another command is another pool, and that command asking
+    // again with a third maximum conflicts with the pool it made.
+    let ceiling = |command: &str, tokens| {
+        registry
+            .prepare_enrollment(
+                a.clone(),
+                command.into(),
+                provider(),
+                "gpt-5.6-sol".into(),
+                Some("medium".into()),
+                tokens,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap()
+    };
+    let another = ceiling("different_ceiling", 2000).approve().await.unwrap();
+    assert_ne!(another.resource_id, first.resource_id);
+    assert!(matches!(
+        ceiling("different_ceiling", 3000).approve().await,
+        Err(Error::Conflict)
+    ));
     let retired = authority('b');
     let pending = registry
         .prepare_link(

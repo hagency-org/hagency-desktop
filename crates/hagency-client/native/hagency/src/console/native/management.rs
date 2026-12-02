@@ -730,6 +730,9 @@ impl NativeManagement {
         if query.id.as_deref() == Some(super::claude_account::ACCOUNT) {
             return self.claude_account_detail(&context, &session, query.after).await;
         }
+        if query.id.as_deref() == Some(super::codex_account::ACCOUNT) {
+            return self.codex_account_detail(&context, &session, query.after).await;
+        }
         if let Some(id)=query.id.as_deref() {
             if super::octos_account::is_octos_account(id) {
                 return self.octos_account_detail(&context,&session,id,query.after).await;
@@ -759,6 +762,7 @@ impl NativeManagement {
         if cursor.is_some() {return Err(failure(503,"management_capacity"));}
         let mut page=service::AccountInventory {protocol:service::PROTOCOL,observed_at_ms:observed_at_ms.unwrap_or_default(),accounts:all,account:None,resources:Vec::new(),next_after:None};
         self.add_claude_account(&context,&session,&mut page,true).await;
+        self.add_codex_account(&context,&session,&mut page).await;
         page.accounts.extend(self.octos_accounts(&context,&session).await?);
         paginate_accounts(&mut page,after.as_deref())?;
         let (fresh, live) = self.authorized().await?;

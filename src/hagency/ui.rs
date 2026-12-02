@@ -311,16 +311,15 @@ fn provider_error_message(error: &str) -> Option<&'static str> {
         "codex_binary_unavailable" => "Codex is not installed or could not be started. Check the local Codex installation.",
         "codex_version_unsupported" => "Update Codex to version 0.167.0 or newer, then retry.",
         "local_codex_home_unavailable" | "provider_directory_unavailable" | "provider_directory_not_canonical" => "Codex's local account or workspace directory is unavailable. Check its local permissions and retry.",
-        "local_codex_configuration_unsupported" | "provider_file_credentials_or_config_rejected" => "This Codex configuration cannot be safely used by Hagency. Your existing account has not been changed. Check the configuration or use a separate Codex account.",
+        "local_codex_configuration_unsupported" | "provider_file_credentials_or_config_rejected" => "This Codex configuration cannot be safely used by Hagency. Your existing account has not been changed. Check the Codex configuration, then retry.",
         "provider_profile_mismatch" | "provider_choice_unavailable" => "The saved local account selection is unavailable or does not match this profile. Reconnect the intended account and retry.",
-        "local_codex_account_not_signed_in" => "Codex is not signed in. Sign in through your local Codex, then check the account again.",
+        "local_codex_account_not_signed_in" => "Codex is not signed in. Run “codex login” in a terminal, then check the account again.",
         "provider_keyring_unavailable" => "Codex cannot access the system credential store. Unlock it or check its permissions, then retry.",
         "codex_model_catalog_unavailable" => "Codex could not load its model list. Check the account and connection, then refresh the models.",
         "codex_provider_timeout" | "codex_provider_unavailable" => "Codex did not respond. Check that it can run locally, then retry.",
         "codex_protocol_mismatch" => "This Codex version returned an unsupported response. Check the installed Codex version and retry.",
         "codex_provider_request_rejected" => "Codex rejected this request. Check the local account and configuration before retrying.",
-        "provider_login_callback_unavailable" | "provider_authorization_url_rejected" | "provider_login_method_rejected" => "The separate Codex sign-in could not be started safely. Retry or connect your signed-in local Codex account.",
-        "shared_codex_login_is_managed_locally" | "shared_codex_logout_is_managed_locally" => "This account is managed by your local Codex. Use Disconnect here to keep your everyday Codex signed in.",
+        "provider_login_method_rejected" => "Codex on this computer is not signed in with a ChatGPT account. Run “codex login” in a terminal, sign in with ChatGPT, then check the account.",
         "profile_or_local_state_unavailable" => "The saved model or workspace is unavailable. Check this Agent's local resources and save them before starting.",
         _ => return None,
     })
@@ -793,14 +792,9 @@ script_mod! {
                         provider_status := Text {}
                         provider_controls := View {width: Fill height: Fit flow: Down spacing: 8
                             use_local_provider := Action {text: #(crate::i18n::tr("Connect my local account")) i18n_text: "Connect my local account"}
-                            provider_login_actions := View {width: Fill height: 40 spacing: 8
+                            View {width: Fill height: 40 spacing: 8
                                 provider_check := Action {text: #(crate::i18n::tr("Check local account")) i18n_text: "Check local account"}
-                                provider_login := Action {text: #(crate::i18n::tr("Sign in to Codex")) i18n_text: "Sign in to Codex"}
                             }
-                            provider_pending_actions := View {visible: false width: Fill height: 40 spacing: 8
-                                provider_cancel := Action {visible: false text: #(crate::i18n::tr("Cancel sign-in")) i18n_text: "Cancel sign-in"}
-                            }
-                            provider_open := Action {visible: false text: #(crate::i18n::tr("Open provider sign-in URL")) i18n_text: "Open provider sign-in URL"}
                         }
                         Text {text: #(crate::i18n::tr("Local model or Octos profile")) i18n_text: "Local model or Octos profile"}
                         model := Select {labels: [#(crate::i18n::tr("Load available models or profiles"))]}
@@ -819,7 +813,6 @@ script_mod! {
                         View {width: Fill height: 40 spacing: 8
                             provider_advanced_check := Action {text: #(crate::i18n::tr("Check local account")) i18n_text: "Check local account"}
                             disconnect_provider := Action {visible: false text: #(crate::i18n::tr("Disconnect local account")) i18n_text: "Disconnect local account"}
-                            provider_logout := Action {visible: false text: #(crate::i18n::tr("Sign out of separate Codex account")) i18n_text: "Sign out of separate Codex account"}
                         }
                         Text {text: #(crate::i18n::tr("Disconnecting here keeps your local runtime signed in.")) i18n_text: "Disconnecting here keeps your local runtime signed in." draw_text.color: mod.widgets.RINX_MUTED}
                         workspace_label := Text {text: #(crate::i18n::tr("Agent workspace on this device")) i18n_text: "Agent workspace on this device"}
@@ -982,8 +975,6 @@ pub struct HagencyPanel {
     wanted_project_section: Option<(String, ProjectDetailSection)>,
     #[rust]
     credential_ref: String,
-    #[rust]
-    provider_url: Option<String>,
     #[rust]
     provider_models: Vec<Value>,
     #[rust]
@@ -1153,7 +1144,7 @@ impl HagencyPanel {
         self.configuration_metadata_error.clear();
         cx.stop_timer(self.configuration_timer);
         self.provider_models.clear(); self.runtime_efforts.clear(); self.credential_ref.clear();
-        self.provider_authenticated = false; self.provider_url = None; self.policy = Value::Null;
+        self.provider_authenticated = false; self.policy = Value::Null;
         self.render_models(cx);
         self.view.text_input(cx,ids!(workspace)).set_text(cx, "");
         self.view.label(cx,ids!(provider_status)).set_text(cx, "");
@@ -1797,9 +1788,7 @@ impl HagencyPanel {
         self.view.button(cx,ids!(reset_policy)).set_visible(cx,!remote);
         self.view.button(cx,ids!(configuration_refresh)).set_enabled(cx,!self.busy);
         if remote {self.view.drop_down(cx,ids!(policy_layer)).set_selected_item(cx,0);}
-        for id in [ids!(provider_login),ids!(provider_logout),ids!(provider_cancel),ids!(provider_open),ids!(disconnect_provider)] {
-            if remote {self.view.button(cx,id).set_visible(cx,false);}
-        }
+        if remote {self.view.button(cx,ids!(disconnect_provider)).set_visible(cx,false);}
         for id in [ids!(use_local_provider),ids!(provider_check),ids!(provider_advanced_check),ids!(refresh_models),ids!(prepare_workspace)] {
             self.view.button(cx,id).set_enabled(cx,configurable && !self.busy);
         }
@@ -1808,7 +1797,7 @@ impl HagencyPanel {
         self.view.label(cx,ids!(runtime_provider_note)).set_text(cx,crate::i18n::tr(if remote {"Connect uses the owner's provider on the execution device and affects that owner's other Agents. Sign-in and credentials stay on that device."} else {match runtime {
             "claude"=>"Claude uses its local sign-in. Sign in through Claude Code before connecting.",
             "octos"=>"Octos runs the selected local profile. Provider credentials stay in Octos; reasoning uses the profile's settings.",
-            _=>"Codex uses its local sign-in or a separate account.",
+            _=>"Codex uses its local sign-in. Sign in with “codex login” in a terminal before connecting.",
         }}));
         let profile=&self.policy["modelProfile"];
         self.view.label(cx,ids!(shared_workspace_path)).set_text(cx,&format!("{}: {}",crate::i18n::tr("Workspace"),string(profile,"workspace_root")));
@@ -2829,33 +2818,26 @@ impl HagencyPanel {
             }
             Target::Provider => {
                 self.credential_ref = string(value, "credentialRef").into();
-                self.provider_url = value["authUrl"].as_str().map(str::to_owned);
                 self.provider_authenticated = value["authenticated"] == true;
                 self.view.label(cx, ids!(credential)).set_text(cx, "");
                 let signed_in = value["authenticated"] == true;
                 let external=matches!(string(value,"runtime"),"claude"|"octos");
                 let shared=value["shared"] == true && (value["credentialSource"] == "local_codex" || external);
-                let signing_in = !shared && !signed_in && self.provider_url.is_some();
+                // Every runtime is signed in with its own app or CLI; Hagency only connects it.
                 self.view.button(cx,ids!(use_local_provider)).set_visible(cx,!shared || (external && !signed_in));
                 self.view.button(cx,ids!(disconnect_provider)).set_visible(cx,shared);
-                self.view.button(cx,ids!(provider_login)).set_visible(cx,!external && !shared && !signed_in && !signing_in);
-                self.view.button(cx,ids!(provider_cancel)).set_visible(cx,signing_in);
-                self.view.button(cx,ids!(provider_logout)).set_visible(cx,signed_in && !shared);
-                self.view.button(cx,ids!(provider_open)).set_visible(cx,signing_in);
-                self.view.view(cx,ids!(provider_pending_actions)).set_visible(cx,signing_in);
                 self.view.label(cx, ids!(provider_status)).set_text(
                     cx,
-                    if external && signed_in {crate::i18n::tr("Local runtime connected. Credentials remain managed by its own app.")} else if external {crate::i18n::tr("Sign in or configure profiles in the local runtime, then connect it here.")} else if shared && signed_in {crate::i18n::tr("Using your signed-in local Codex account on this device.")} else if shared {crate::i18n::tr("Local Codex is signed out. Sign in through Codex, then check the account.")} else if signed_in {crate::i18n::tr("Separate Codex account connected on this device.")} else if signing_in {crate::i18n::tr("Finish Codex sign-in in your browser, then check the account.")} else {crate::i18n::tr("Connect your own local account to run this Agent here.")},
+                    if external && signed_in {crate::i18n::tr("Local runtime connected. Credentials remain managed by its own app.")} else if external {crate::i18n::tr("Sign in or configure profiles in the local runtime, then connect it here.")} else if shared && signed_in {crate::i18n::tr("Using your signed-in local Codex account on this device.")} else if shared {crate::i18n::tr("Local Codex is signed out. Run “codex login” in a terminal, then check the account.")} else if signed_in {crate::i18n::tr("A separate Codex sign-in from an earlier version is still in use. Connect your local Codex account to use your own sign-in.")} else {crate::i18n::tr("Sign in with “codex login” in a terminal, then connect your local account here.")},
                 );
                 if self.remote_agent(cx) {
-                    self.provider_url=None;
                     let installation=if value["installed"]==true {crate::i18n::tr("Installed")} else {crate::i18n::tr("Not installed")};
                     let version=value["version"].as_str().unwrap_or(crate::i18n::tr("Version unknown"));
                     let readiness=match string(value,"state") {"ready"=>crate::i18n::tr("Ready"),"unsupported"=>crate::i18n::tr("Unsupported"),"disconnected"=>crate::i18n::tr("Disconnected"),_=>crate::i18n::tr("Unavailable")};
                     let verified=if string(value,"runtime")=="octos" {crate::i18n::tr("Local Octos profile")} else if value["accountVerified"]==true {crate::i18n::tr("Account verified")} else {crate::i18n::tr("Account verification unavailable")};
                     self.view.label(cx,ids!(provider_status)).set_text(cx,&format!("{installation} · {version} · {readiness} · {verified}"));
                     self.view.label(cx,ids!(runtime_provider_note)).set_text(cx,crate::i18n::tr("Connect uses the owner's provider on the execution device and affects that owner's other Agents. Sign-in and credentials stay on that device."));
-                    for id in [ids!(provider_login),ids!(provider_logout),ids!(provider_cancel),ids!(provider_open),ids!(disconnect_provider)] {self.view.button(cx,id).set_visible(cx,false);}
+                    self.view.button(cx,ids!(disconnect_provider)).set_visible(cx,false);
                 }
                 self.render_model_advanced(cx);
             }
@@ -4062,20 +4044,11 @@ impl Widget for HagencyPanel {
             (ids!(provider_advanced_check), ProviderAction::Status),
             (ids!(use_local_provider), ProviderAction::UseLocal),
             (ids!(disconnect_provider), ProviderAction::Disconnect),
-            (ids!(provider_login), ProviderAction::Login),
-            (ids!(provider_cancel), ProviderAction::Cancel),
-            (ids!(provider_logout), ProviderAction::Logout),
         ] {
             if self.view.button(cx, id).clicked(actions) {
                 self.run(cx, Target::Provider, Command::Provider { action });
                 return;
             }
-        }
-        if self.view.button(cx, ids!(provider_open)).clicked(actions) {
-            if let Some(url) = &self.provider_url {
-                let _ = robius_open::Uri::new(url).open();
-            }
-            return;
         }
         if self.view.button(cx,ids!(refresh_models)).clicked(actions) {
             self.run(cx,Target::ProviderModels,Command::Provider {action:ProviderAction::Models});return;
@@ -4396,7 +4369,6 @@ impl HagencyPanelRef {
             panel.pending_input = None;
             panel.credential_ref.clear();
             panel.direct_agent.clear();panel.direct_state=Value::Null;panel.wanted_agent=None;
-            panel.provider_url = None;
             panel.provider_models.clear();panel.runtime_efforts.clear();panel.provider_authenticated=false;panel.runtime_resources_loading=false;panel.runtime_resources_checked=false;
             panel.agent_command = None;
             for id in [
@@ -4673,7 +4645,7 @@ mod tests {
         for id in [ids!(save_model),ids!(save_policy),ids!(prepare_workspace),ids!(use_local_provider),ids!(runtime_tab)] {
             assert!(!panel.view.button(&mut cx,id).borrow().unwrap().enabled());
         }
-        for id in [ids!(provider_login),ids!(provider_logout),ids!(disconnect_provider),ids!(reset_policy)] {assert!(!panel.view.button(&mut cx,id).visible());}
+        for id in [ids!(disconnect_provider),ids!(reset_policy)] {assert!(!panel.view.button(&mut cx,id).visible());}
         panel.configuration_status["online"]=true.into();panel.configuration_status["cached"]=false.into();panel.sync_navigation(&mut cx);
         assert!(panel.view.button(&mut cx,ids!(save_model)).borrow().unwrap().enabled());
         assert!(panel.view.button(&mut cx,ids!(save_policy)).borrow().unwrap().enabled());
@@ -4707,8 +4679,6 @@ mod tests {
             assert_eq!(panel.view.drop_down(&mut cx,ids!(model)).selected_item(),2);
             assert_eq!(panel.selected_credential(&mut cx),reference);
             assert_eq!(panel.runtime_efforts,vec!["none"]);
-            assert!(!panel.view.button(&mut cx,ids!(provider_login)).visible());
-            assert!(!panel.view.button(&mut cx,ids!(provider_logout)).visible());
         }
     }
     #[test]
@@ -5561,8 +5531,7 @@ mod tests {
         assert!(panel.provider_authenticated); assert_eq!(panel.policy["modelProfile"], saved, "read initialization never overwrites the saved profile");
         assert_eq!(panel.runtime_efforts, vec!["low","medium"]);
         assert_eq!(panel.view.drop_down(&mut cx, ids!(effort)).selected_item(), 0);
-        assert!(!panel.view.button(&mut cx, ids!(provider_login)).visible());
-        assert!(!panel.view.button(&mut cx, ids!(provider_logout)).visible());
+        assert!(panel.view.button(&mut cx, ids!(disconnect_provider)).visible());
         assert!(!panel.busy, "registration tests contain no SDK account or executable model request");
     }
     #[tokio::test]
@@ -5730,8 +5699,10 @@ mod tests {
         assert_eq!(panel.view.drop_down(&mut cx,ids!(model)).selected_item(),2,"saved exact model takes priority over provider default");
         assert_eq!(panel.runtime_efforts,vec!["medium","high"]);
         assert_eq!(panel.view.drop_down(&mut cx,ids!(effort)).selected_item(),0,"saved reasoning effort takes priority over the model default");
-        assert!(!panel.view.button(&mut cx,ids!(provider_login)).visible());
-        assert!(panel.view.button(&mut cx,ids!(provider_logout)).visible());
+        // A sign-in an earlier version kept apart from the owner's own Codex: connect the owner's own instead.
+        assert!(panel.view.button(&mut cx,ids!(use_local_provider)).visible());
+        assert!(!panel.view.button(&mut cx,ids!(disconnect_provider)).visible());
+        assert!(panel.view.label(&mut cx,ids!(provider_status)).text().contains("earlier version"));
         {
         cx.redraw_all();let pass=DrawPass::new(&mut cx);pass.set_size(&mut cx,dvec2(980.0,900.0));let mut list=DrawList2d::new(&mut cx);let overlay=Overlay {draw_list:DrawList::new(&mut cx)};let event=DrawEvent::default();let mut draw=CxDraw::new(&mut cx,&event);let mut cx2d=Cx2d::new(&mut draw);
         cx2d.begin_pass(&pass,None);list.begin_always(&mut cx2d);overlay.begin(&mut cx2d);cx2d.begin_root_turtle(dvec2(980.0,900.0),Layout::flow_overlay());
@@ -5747,13 +5718,16 @@ mod tests {
         assert!(panel.view.view(&mut cx,ids!(advanced_settings)).visible());
         panel.model_advanced=false;panel.render_model_advanced(&mut cx);
         panel.apply(&mut cx,Target::Provider,&json!({"authenticated":true,"state":"ready","shared":true,"credentialSource":"local_codex"}));
-        assert!(!panel.view.button(&mut cx,ids!(provider_logout)).visible());
-        assert!(!panel.view.button(&mut cx,ids!(provider_login)).visible());
         assert!(panel.view.button(&mut cx,ids!(disconnect_provider)).visible());
         assert!(!panel.view.button(&mut cx,ids!(use_local_provider)).visible());
+        // Hagency never signs in to Codex: the owner signs in with its CLI and connects that sign-in here.
         panel.apply(&mut cx,Target::Provider,&json!({"authenticated":false,"state":"signed_out"}));
-        assert!(panel.view.button(&mut cx,ids!(provider_login)).visible());
-        assert!(!panel.view.button(&mut cx,ids!(provider_logout)).visible());
+        assert!(panel.view.button(&mut cx,ids!(use_local_provider)).visible());
+        assert!(!panel.view.button(&mut cx,ids!(disconnect_provider)).visible());
+        assert!(panel.view.label(&mut cx,ids!(provider_status)).text().contains("codex login"));
+        panel.apply(&mut cx,Target::Provider,&json!({"authenticated":false,"state":"signed_out","shared":true,"credentialSource":"local_codex"}));
+        assert!(panel.view.label(&mut cx,ids!(provider_status)).text().contains("codex login"));
+        assert!(panel.view.button(&mut cx,ids!(disconnect_provider)).visible() && !panel.view.button(&mut cx,ids!(use_local_provider)).visible());
         assert!(runtime_summary(&json!({"agentId":"a","phase":"unknown"}),"a",None).contains("not confirmed"));
         assert!(runtime_summary(&json!({"agentId":"a","phase":"ledger_recovery_required","lastError":"ledger_recovery_required"}),"a",None).contains("complete ledger"));
         assert_eq!(runtime_summary(&Value::Null,"a",None),"Not running on this device.");
