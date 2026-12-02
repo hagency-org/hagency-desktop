@@ -115,11 +115,10 @@ H.page="resources" H.owner.accountId="login_a" H.ux.resourceCursor=nil
 A.owner_load_pools()
 assert(H.calls[0].service=="hagency.accounts.get" && H.calls[0].args.id=="login_a")
 reply(0,{protocol:"hagency-management-v1" account:{id:"login_a"} resources:[{id:"resource_a"}] nextAfter:"cursor_a"})
-assert(H.owner.poolsReady && H.resources[0].id=="resource_a" && H.resource_after=="cursor_a")
-A.more()
-assert(H.calls[1].args.id=="login_a" && H.calls[1].args.after=="cursor_a")
+// Every page is read before the list shows, so its search and lists cover every pool.
+assert(!H.owner.poolsReady && H.calls[1].args.id=="login_a" && H.calls[1].args.after=="cursor_a")
 reply(1,{protocol:"hagency-management-v1" account:{id:"login_a"} resources:[{id:"resource_b"}] nextAfter:nil})
-assert(H.resources[0].id=="resource_b" && H.resource_after==nil)
+assert(H.owner.poolsReady && H.resources.len()==2 && H.resources[0].id=="resource_a" && H.resources[1].id=="resource_b" && H.resource_after==nil)
 ''',
 'stale_or_mismatched_pool_reply': '''
 H.page="resources" H.owner.accountId="login_a" A.owner_load_pools()
@@ -136,17 +135,19 @@ assert(H.calls[0].service=="hagency.resources.list" && H.calls[0].args.after=="c
 reply(0,{resources:[{id:"native"}] nextAfter:nil})
 assert(H.owner.poolsReady && H.resources[0].id=="native")
 ''',
-'pool_request_filter_sent_to_server_and_retained': '''
+'pool_requests_read_every_page_and_lists_are_chosen_here': '''
 A.refresh=fn(){A.refresh_page()}
 A.owner_requests(connection)
-assert(H.page=="inbox" && H.owner.poolId=="pool_original")
-assert(H.calls[0].service=="hagency.pools.agents.list" && H.calls[0].args.poolId=="pool_original" && H.calls[0].args.needsMyAction)
+assert(H.page=="inbox" && H.owner.poolId=="pool_original" && H.reqs.filter=="pending")
+assert(H.calls[0].service=="hagency.pools.agents.list" && H.calls[0].args.poolId=="pool_original" && !H.calls[0].args.needsMyAction)
 reply(0,{items:[] nextAfter:"page_2"})
-A.reqs_load(H.reqs.next)
-assert(H.calls[1].args.poolId=="pool_original" && H.calls[1].args.after=="page_2")
+// The next page is read at once; the pool stays the same.
+assert(H.calls[1].args.poolId=="pool_original" && H.calls[1].args.after=="page_2" && H.reqs.items==nil)
 reply(1,{items:[] nextAfter:nil})
+assert(H.reqs.items.len()==0 && H.reqs.next==nil && H.reqs.state=="ready")
+// Choosing another list reads nothing again.
 A.inbox_filter(false)
-assert(H.calls[2].args.poolId=="pool_original" && !H.calls[2].args.needsMyAction)
+assert(H.calls.len()==2 && H.reqs.filter=="all")
 ''',
 'manager_requests_never_inherit_owner_filter': '''
 // The manager also loads personal agents, independent of this pool query.
