@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""The owner's Agent requests and Pools lists: their lists, search and order,
-read over every page, drawn as the pages draw them."""
+"""The owner's Agent requests and Pools lists, and an applicant's My Agents and
+Resource Pools: their lists, search and order, read over every page, drawn as the
+pages draw them."""
 import argparse
 import json
 import subprocess
@@ -36,6 +37,7 @@ let find=fn(value,id){
 // The two pages' own source is drawn here (main() puts it in place of the markers).
 let t_draw=fn(){texts.clear() let t_root=View{@@REQUESTS@@} collect(t_root) return t_root}
 let t_draw_pools=fn(){texts.clear() let t_root=View{@@POOLS@@} collect(t_root) return t_root}
+let t_draw_applicant=fn(){texts.clear() let t_root=View{@@APPLICANT@@} collect(t_root) return t_root}
 let t_req=fn(id,state,at_ms,name,who,label){return {id:id state:state createdAtMs:at_ms definition:{name:name} managerMxid:who poolId:"pool_1" poolLabel:label
     resourceOwnerMxid:"@owner:test" requestedTokens:1000000 canDecide:state=="pending_approval" canStopSupply:state=="approved"
     reservationState:nil blockingReason:nil runtimeState:nil membershipState:"matrix_verified" assignmentId:nil agentId:"agent_"+id}}
@@ -236,6 +238,138 @@ t_pp.done({resources:[t_res("res_1","m1")] nextAfter:"n1"})
 assert(H.resources.len()==2)
 t_pp.done({resources:[t_res("res_3","m3")] nextAfter:nil})
 assert(H.resources.len()==1 && H.resources[0].id=="res_3")
+// An applicant's My Agents: the lists of their owner's Requests (an Agent whose
+// authorization was revoked is on Removed), newest or oldest first, and a search.
+H.entry_role="manager" H.owner.poolId="" calls.clear() H.busy=false
+H.session={account:"@me:test" device:"device" canAdmitResources:false features:["resource-pool-agents-v1"]}
+let t_mine=fn(id,state,at_ms,name,label,pool,period){
+    let q=t_req(id,state,at_ms,name,"@me:test",label)
+    q.poolId=pool q.resourceOwnerMxid="@owner:test"
+    if period!=nil {q.currentPeriod={state:period}}
+    return q
+}
+let t_six=[
+    t_mine("m1","pending_approval",1000,"Alpha Bot","Pool Alpha","p1",nil),
+    t_mine("m2","approved",3000,"Beta Bot","Beta Pool","p3",nil),
+    t_mine("m3","approved",2000,"Gamma Bot","Pool Alpha","p1","revoked"),
+    t_mine("m4","revoked",5000,"Delta Bot","Beta Pool","p3",nil),
+    t_mine("m5","expired",4000,"Echo Bot","Pool Alpha","p1",nil),
+    t_mine("m6","rejected",6000,"Foxtrot Bot","Beta Pool","p3",nil)
+]
+let t_other=t_req("x1","approved",7000,"Other Bot","@other:test","Pool Alpha")
+H.pool_agents=[] for q in t_six {H.pool_agents.push(q)} H.pool_agents.push(t_other)
+H.pool_agent_after=nil H.ux.inboxReady=true H.pool_draft=nil H.local_list=[]
+let t_m=H.my_agents
+t_m.filter="all" t_m.order="new" t_m.query="" t_m.draft=""
+let t_mv=A.my_agents_view()
+assert(t_mv.total==6 && t_mv.counts.pending==1 && t_mv.counts.using==1 && t_mv.counts.removed==2 && t_mv.counts.expired==1)
+assert(t_mv.rows[0].id=="m6" && t_mv.rows[5].id=="m1")
+A.my_agents_filter("removed") t_mv=A.my_agents_view()
+assert(t_mv.rows.len()==2 && t_mv.rows[0].id=="m4" && t_mv.rows[1].id=="m3")
+A.my_agents_order_flip() t_mv=A.my_agents_view()
+assert(t_m.order=="old" && t_mv.rows[0].id=="m3" && t_mv.rows[1].id=="m4")
+A.my_agents_filter("using") t_mv=A.my_agents_view() assert(t_mv.rows.len()==1 && t_mv.rows[0].id=="m2")
+A.my_agents_filter("expired") t_mv=A.my_agents_view() assert(t_mv.rows.len()==1 && t_mv.rows[0].id=="m5")
+// Search: the Agent's name, its pool and the pool's owner, without regard to case.
+A.my_agents_filter("all") A.my_agents_search(" beta POOL ")
+t_mv=A.my_agents_view()
+assert(t_m.query=="beta POOL" && t_mv.counts.all==3 && t_mv.counts.using==1 && t_mv.counts.removed==1 && t_mv.counts.pending==0)
+A.my_agents_search("") t_m.order="new"
+
+// The page: its section says Agents, then the search, the five lists, and the order.
+H.page="pool_agents"
+let t_ap=t_draw_applicant()
+assert(has(A.t("PROJECT AGENTS","项目 Agent")) && !has("项目 Agent · 组织资源池"))
+assert(has(A.t("All 6","全部 6")) && has(A.t("Awaiting 1","待审批 1")) && has(A.t("In Use 1","使用中 1")) && has(A.t("Removed 2","已移除 2")) && has(A.t("Expired 1","已过期 1")))
+assert(has(A.t("ALL AGENTS · 6","全部 Agent · 6")) && has(A.t("Newest first","最新在前")))
+assert(at("Foxtrot Bot")>=0 && at("Foxtrot Bot")<at("Alpha Bot") && !has("Other Bot"))
+assert(has(A.t("WHAT EACH LIST SHOWS","各列表显示什么")))
+find(t_ap,"my_agents_removed").on_click() assert(t_m.filter=="removed")
+t_ap=t_draw_applicant()
+assert(has(A.t("REMOVED · 2","已移除 · 2")) && has("Delta Bot") && has("Gamma Bot") && !has("Beta Bot"))
+find(t_ap,"my_agents_order").on_click() assert(t_m.order=="old")
+t_ap=t_draw_applicant() assert(has(A.t("Oldest first","最早在前")) && at("Gamma Bot")<at("Delta Bot"))
+// Typing keeps the draft; Return applies it. Nothing matches: say so, and the way back.
+find(t_ap,"my_agents_search").on_change("zulu") assert(t_m.draft=="zulu" && t_m.query=="")
+find(t_ap,"my_agents_search").on_return("zulu")
+t_ap=t_draw_applicant()
+assert(has(A.t("No Agents match “zulu”","没有找到“zulu”")) && find(t_ap,"my_agents_search_clear")!=nil)
+find(t_ap,"my_agents_reset").on_click() assert(t_m.query=="" && t_m.draft=="" && t_m.filter=="removed")
+t_m.filter="pending" H.pool_agents=[t_six[1]]
+t_ap=t_draw_applicant()
+assert(has(A.t("Nothing awaiting approval","没有等待审批的 Agent")) && has(A.t("Show All Agents","显示全部 Agent")))
+find(t_ap,"my_agents_reset").on_click() assert(t_m.filter=="all")
+// No Agents at all: no search or lists.
+H.pool_agents=[]
+t_ap=t_draw_applicant()
+assert(find(t_ap,"my_agents_search")==nil && find(t_ap,"my_agents_all")==nil && has(A.t("No project Agents yet","还没有项目 Agent")))
+t_m.order="new"
+
+// An applicant's Resource Pools: Open, Requested and Not Open, by name, and a search.
+H.page="pools"
+H.pool_agents=[] for q in t_six {H.pool_agents.push(q)}
+H.pool_rows=[
+    {id:"p1" label:"Zeta Pool" ownerMxid:"@owner:test" canRequest:true capabilities:["coding"] publishedTokens:nil},
+    {id:"p2" label:"alpha pool" ownerMxid:"@ann:test" canRequest:false capabilities:[] blockingReason:"pool_not_shared_with_account" publishedTokens:nil},
+    {id:"p3" label:"Beta Pool" ownerMxid:"@owner:test" canRequest:true capabilities:["docs"] publishedTokens:2000000}
+]
+H.pool_after=nil
+let t_c=H.pool_cat
+t_c.filter="all" t_c.order="az" t_c.query="" t_c.draft=""
+// p1 holds Alpha Bot, awaiting approval; p3 holds Beta Bot, in use. p2's only Agent had its
+// authorization revoked: My Agents lists it as removed, so the pool is not Requested.
+H.pool_agents.push(t_mine("m7","approved",500,"Hotel Bot","alpha pool","p2","revoked"))
+let t_cv=A.pool_cat_view()
+assert(A.my_pool_agents("p1")=="Alpha Bot" && A.my_pool_agents("p2")=="" && A.my_pool_agents("p3")=="Beta Bot")
+assert(t_cv.counts.all==3 && t_cv.counts.open==2 && t_cv.counts.closed==1 && t_cv.counts.mine==2)
+assert(t_cv.rows[0].id=="p2" && t_cv.rows[1].id=="p3" && t_cv.rows[2].id=="p1")
+A.pool_cat_order_flip() t_cv=A.pool_cat_view() assert(t_c.order=="za" && t_cv.rows[0].id=="p1" && t_cv.rows[2].id=="p2")
+A.pool_cat_filter("closed") t_cv=A.pool_cat_view() assert(t_cv.rows.len()==1 && t_cv.rows[0].id=="p2")
+A.pool_cat_filter("mine") t_cv=A.pool_cat_view() assert(t_cv.rows.len()==2 && t_cv.rows[0].id=="p1" && t_cv.rows[1].id=="p3")
+// Search: the pool's name, its owner and its capabilities; counts follow it.
+A.pool_cat_filter("all") A.pool_cat_search("ANN") t_cv=A.pool_cat_view()
+assert(t_c.query=="ANN" && t_cv.rows.len()==1 && t_cv.rows[0].id=="p2" && t_cv.counts.closed==1 && t_cv.counts.open==0)
+A.pool_cat_search(A.capability_label("docs")) t_cv=A.pool_cat_view() assert(t_cv.rows.len()==1 && t_cv.rows[0].id=="p3")
+A.pool_cat_search("") t_c.order="az"
+let t_cp=t_draw_applicant()
+assert(has(A.t("All 3","全部 3")) && has(A.t("Open 2","可申请 2")) && has(A.t("Requested 2","已申请 2")) && has(A.t("Not Open 1","未开放 1")))
+assert(has(A.t("ALL POOLS · 3","全部资源池 · 3")) && has(A.t("Name A–Z","名称 A–Z")))
+assert(at("alpha pool")>=0 && at("alpha pool")<at("Beta Pool") && at("Beta Pool")<at("Zeta Pool"))
+find(t_cp,"pool_cat_closed").on_click() assert(t_c.filter=="closed")
+t_cp=t_draw_applicant() assert(has("alpha pool") && !has("Zeta Pool") && has(A.t("NOT OPEN · 1","未开放 · 1")))
+find(t_cp,"pool_cat_search").on_return("zzz")
+t_cp=t_draw_applicant() assert(has(A.t("No pools match “zzz”","没有找到“zzz”")) && find(t_cp,"pool_cat_search_clear")!=nil)
+find(t_cp,"pool_cat_reset").on_click() assert(t_c.query=="" && t_c.filter=="closed")
+t_cp=t_draw_applicant() assert(has("alpha pool") && find(t_cp,"pool_cat_reset")==nil)
+t_c.filter="all" t_cp=t_draw_applicant()
+find(t_cp,"pool_cat_order").on_click() assert(t_c.order=="za")
+t_cp=t_draw_applicant() assert(has(A.t("Name Z–A","名称 Z–A")) && at("Zeta Pool")<at("Beta Pool"))
+t_c.filter="all" t_c.order="az"
+
+// Every pool and every one of the applicant's Agents is read, a page at a time.
+calls.clear() H.busy=false
+A.load_pools(nil)
+assert(calls.len()==1 && calls[0].service=="hagency.pools.list" && calls[0].args.after==nil)
+calls[0].done({is_ok:true data:{items:[{id:"q1" label:"Q1" ownerMxid:"@o:test" canRequest:true capabilities:[] publishedTokens:nil}] nextAfter:"n1"}})
+assert(calls.len()==2 && calls[1].service=="hagency.pools.list" && calls[1].args.after=="n1")
+calls[1].done({is_ok:true data:{items:[{id:"q2" label:"Q2" ownerMxid:"@o:test" canRequest:false capabilities:[] publishedTokens:nil}] nextAfter:nil}})
+assert(H.pool_rows.len()==2 && H.pool_after==nil && calls.len()==3 && calls[2].service=="hagency.pools.agents.list" && calls[2].args.after==nil && calls[2].args.needsMyAction==false)
+calls[2].done({is_ok:true data:{items:[t_six[0]] nextAfter:"m1"}})
+assert(calls.len()==4 && calls[3].args.after=="m1" && !H.ux.inboxReady)
+calls[3].done({is_ok:true data:{items:[t_six[1],t_six[2]] nextAfter:nil}})
+assert(H.pool_agents.len()==3 && H.pool_agent_after==nil && H.ux.inboxReady)
+// The automatic read replaces a list that fits on one page, and reads a longer one again behind it.
+H.page="pool_agents" calls.clear()
+let t_mp=A.web_refresh_plan()
+assert(t_mp.service=="hagency.pools.agents.list" && t_mp.args.after==nil && t_mp.args.needsMyAction==false)
+t_mp.done({items:[t_six[0]] nextAfter:"more"})
+assert(H.pool_agents.len()==3 && calls.len()==1 && calls[0].args.after==nil)
+calls[0].done({is_ok:true data:{items:[t_six[3]] nextAfter:"x"}})
+assert(H.pool_agents.len()==3 && calls.len()==2 && calls[1].args.after=="x")
+calls[1].done({is_ok:true data:{items:[t_six[4]] nextAfter:nil}})
+assert(H.pool_agents.len()==2 && H.pool_agents[0].id=="m4")
+t_mp.done({items:[t_six[5]] nextAfter:nil})
+assert(H.pool_agents.len()==1 && H.pool_agents[0].id=="m6")
 '''
 
 def main():
@@ -250,7 +384,9 @@ def main():
         path = args.output / (language + ".splash")
         requests = source[source.index('    if H.ready && A.reqs_page() {View{'):source.index('    if H.ready && (H.page=="pools" || H.page=="pool_apply"')]
         pools = source[source.index('        if H.page == "resources" {View{'):source.index('        if H.page == "pool_create" && H.pool_create!=nil')]
-        checks = CHECKS.replace("@@REQUESTS@@", requests).replace("@@POOLS@@", pools)
+        start = source.index('    if H.ready && (H.page=="pools" || H.page=="pool_apply"')
+        applicant = source[start:source.index('    if H.needs_signin {mod.widgets.HagencyCard{', start)]
+        checks = CHECKS.replace("@@REQUESTS@@", requests).replace("@@POOLS@@", pools).replace("@@APPLICANT@@", applicant)
         path.write_text(fixture(source + checks, language))
         result = subprocess.run([str(args.vm.resolve()), "root", str(path)], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         path.with_suffix(".log").write_text(result.stdout)
