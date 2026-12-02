@@ -67,10 +67,8 @@ H.who_people=who_people
 let {local_list=nil,local_status=nil,local_pending="",local_confirm="",local_error="",local_discard="",local_models=nil,local_model_current=nil,local_model_epoch=0,local_after="",local_effort_note="",bar_past=false,local_epoch=0,local_failure="",local_failure_reason="",local_failure_code="",local_kept=nil,local_rechecked=false}=H
 H.local_list=local_list H.local_status=local_status H.local_pending=local_pending H.local_confirm=local_confirm H.local_error=local_error H.local_discard=local_discard H.local_models=local_models H.local_model_current=local_model_current H.local_model_epoch=local_model_epoch
 H.local_after=local_after H.local_effort_note=local_effort_note H.bar_past=bar_past H.local_epoch=local_epoch H.local_failure=local_failure H.local_failure_reason=local_failure_reason H.local_failure_code=local_failure_code H.local_kept=local_kept H.local_rechecked=local_rechecked
-let {account_detail=nil,account_id="",account_after=nil,account_resource_after=nil,agents_pools=nil}=H
-H.account_list_epoch=0
-H.account_detail=account_detail H.account_id=account_id H.account_after=account_after H.account_resource_after=account_resource_after
-H.agents_pools=agents_pools
+let {account_detail=nil,account_id="",account_resource_after=nil}=H
+H.account_detail=account_detail H.account_id=account_id H.account_resource_after=account_resource_after
 let {enrollment_draft=nil}=H
 H.enrollment_draft=enrollment_draft
 let {enrollment_models_open=false}=H
@@ -1328,7 +1326,7 @@ A.nav_entry=fn(){
     let p=H.page
     let e={key:"" kind:p title:A.nav_title() a:"" b:"" c:""}
     if p=="resources" || p=="inbox" {e.key=p let v=if p=="inbox" {H.reqs} else {H.pool_list} e.c=v.filter e.o=v.order e.q=v.query return e}
-    if p=="provider_accounts" {e.key="accounts" e.title=A.t("Coding Agents","编码智能体") return e}
+    if A.pool_create_tab() {e.kind="accounts" e.key="accounts" e.title=A.t("Coding Agents","编码智能体") return e}
     if p=="pool_requests" {let hint=if A.reqs_using_view() {"using"} else if A.reqs_stop_view() {"stop"} else {""} e.key=(if hint!="" {hint+"/"} else {"requests/"})+H.reqs.pool e.a=H.reqs.pool e.b=H.reqs.label e.c=if hint!="" {hint} else {"list:"+H.reqs.filter} e.o=H.reqs.order e.q=H.reqs.query return e}
     if p=="pool_agent" {e.key="request/"+H.reqs.agent e.a=H.reqs.agent return e}
     if p=="resource_detail" {e.key="pool/"+H.resource_id e.a=H.resource_id return e}
@@ -1450,7 +1448,7 @@ A.nav_reopen=fn(e){
     if k=="inbox" {A.reqs_view_restore(e) for f in A.reqs_lists {if e.c==f {H.reqs.filter=f}}}
     if k=="resources" {A.pool_list_restore(e)}
     if k=="resources" || k=="inbox" {A.return_list(k) return}
-    if k=="provider_accounts" {A.open_accounts(nil) return}
+    if k=="accounts" {A.open_accounts() return}
     if k=="pool_requests" {A.reqs_view_restore(e) A.reqs_reopen(e.a,e.b,e.c) return}
     if k=="pool_agent" {A.open_pool_agent(e.a) return}
     if k=="resource_detail" {A.open_resource(e.a) return}
@@ -3952,7 +3950,6 @@ A.web_refresh_plan=fn(){let w=H.web let c=H.webConnection
     if H.page=="action" && H.selected!=nil{return {service:"hagency.connections.get" args:{id:H.selected.contribution.id} done:fn(v){if v.admission.contribution.id==H.selected.contribution.id{H.selected=v.admission A.observe_verification(v.admission.contribution,v.observedAtMs) A.load_connection_capacity(v.admission.contribution)}}}}
     if H.page=="resource_alerts" && H.alert_draft==nil{return {service:"hagency.alerts.list" args:{resourceId:H.alert_resource after:H.alert_after status:H.alert_status} done:fn(v){if v.resourceId==H.alert_resource{H.alert_page=v}}}}
     if H.page=="resource_alert" && H.alert_draft==nil{return {service:"hagency.alerts.get" args:{resourceId:H.alert_resource id:H.alert_id afterNote:H.alert_note_after} done:fn(v){if v.alert.resourceId==H.alert_resource && v.alert.id==H.alert_id{H.alert_detail=v}}}}
-    if H.page=="provider_accounts"{return {service:"hagency.resources.list" args:{after:"" limit:16} done:fn(v){let {resources=nil,nextAfter=nil}=v if resources!=nil {H.agents_pools={state:"ready" rows:resources more:nextAfter!=nil}}}}}
     if H.page=="provider_account"{let q={id:H.account_id} if H.account_resource_after!=nil{q.after=H.account_resource_after} return {service:"hagency.accounts.get" args:q done:fn(v){if v.protocol=="hagency-management-v1" && v.account.id==H.account_id{H.account_detail=v}}}}
     return nil
 }
@@ -4234,7 +4231,6 @@ A.refresh_page = fn(){
     if H.page=="operator_graph_recipient"{A.recipient_current() return}
     if H.page=="connection_history" {A.open_connection_history(H.history_id,H.history_after,H.history_page) return}
     if H.page=="connection_reoffer" {A.begin_reoffer() return}
-    if H.page == "provider_accounts" {A.open_accounts(H.account_after) return}
     if H.page == "provider_account" {A.open_account(H.account_id,H.account_resource_after) return}
     if H.page=="health_hub" {A.health_open(H.health.resource,nil,nil) return}
     if H.page=="stopped_tasks" {A.open_stopped_tasks(H.stopped_resource,H.stopped_workspace,H.stopped_after) return}
@@ -4282,7 +4278,7 @@ A.refresh_page = fn(){
         A.open_project(H.project_selected.id)
     } else if H.page == "wizard" {
         if H.wizard.admission != nil { A.open_connection(H.wizard.admission.contribution.id) }
-        else if H.wizard.resource == nil { A.open_accounts(nil) }
+        else if H.wizard.resource == nil { A.open_accounts() }
     } else if H.page == "action" && H.ux.connectionId != "" { A.open_connection(H.ux.connectionId) }
 }
 A.connect = fn(){
@@ -4312,7 +4308,7 @@ A.connect = fn(){
         if H.owner_review_pending!=nil {A.owner_review_open()}
         // In any workspace, and on the chooser: an account that decides admission sees what waits.
         if H.entry_role!="admin" {A.adm_pending_load()}
-        if H.entry_role=="owner" && H.page=="overview" && H.command==nil{A.open_accounts(nil)}else{A.refresh()}
+        if H.entry_role=="owner" && H.page=="overview" && H.command==nil{A.open_accounts()}else{A.refresh()}
     })
 }
 A.navigate = fn(page){
@@ -5035,7 +5031,7 @@ A.begin_setup = fn(){
     if H.busy {return}
     H.ux.resourceJourney=true A.save()
     if H.ux.accountId!="" && H.wizard.resource==nil && H.command==nil {A.open_account(H.ux.accountId,nil) return}
-    if H.wizard.resource == nil && H.wizard.admission == nil { A.open_accounts(nil) return }
+    if H.wizard.resource == nil && H.wizard.admission == nil { A.open_accounts() return }
     H.page = "wizard" H.notice = "" A.redraw()
     if H.wizard.admission != nil { A.open_connection(H.wizard.admission.contribution.id) }
 }
@@ -5077,7 +5073,8 @@ A.owner_read_pools=fn(id,start,after,rows,pages){
         })
     }
 }
-A.owner_new_pool=fn(){A.pool_create_open()}
+// New on Pools goes to Coding Agents, where pools are made.
+A.owner_new_pool=fn(){A.open_accounts()}
 A.owner_continue_pool=fn(){
     if H.busy || H.command!=nil || H.enrollment_draft==nil{return}
     H.page="account_enrollment" H.notice="" A.redraw()
@@ -5564,7 +5561,7 @@ A.pool_todo_icon=fn(kind){
 A.pool_todo_open=fn(item){
     if H.busy {return}
     if item.kind=="device" {A.dev_fix("list",if H.pool_meta==nil {nil} else {H.pool_meta.board}) return}
-    if item.kind=="draft" {A.pool_create_open() return}
+    if item.kind=="draft" {A.open_accounts() return}
     if item.kind=="requests" {A.reqs_view_new() A.navigate("inbox") return}
     if item.kind=="publish" {A.pool_publish_row(item.row) return}
     if item.kind=="tools" || item.kind=="shared" {A.open_tools(item.rid,"","","requests") return}
@@ -6842,7 +6839,7 @@ A.pool_device_back=fn(){
     let from=H.pool_device_from
     if from=="pool" && H.resource_id!="" {A.open_resource(H.resource_id) return}
     if from=="create" {A.pool_create_open() return}
-    if from=="accounts" {A.open_accounts(nil) return}
+    if from=="accounts" {A.open_accounts() return}
     A.return_list("resources")
 }
 A.pool_device_label=fn(){
@@ -7659,18 +7656,28 @@ A.pool_create_glossary=fn(){
 }
 // "What is …?" on a secondary page: the glossary, opened at that word.
 A.glossary_term_open=fn(key,rid){if H.busy || rid==nil || rid=="" {return} H.glossary_open=key A.pool_sub_open("pool_glossary",rid)}
-// Create a pool in a sheet on this tab: tool, model, reasoning and monthly maximum.
-A.pool_create_open=fn(){
-    if H.busy || H.command!=nil {return}
+// New Pool: a coding agent, its model, reasoning, face and monthly maximum.
+// Opened from a pool or a coding agent's page it is a sheet that Cancel
+// closes; on Coding Agents it is the tab's own page. An unfinished one is kept.
+A.pool_create_open=fn(){if H.busy || H.command!=nil {return} A.pool_create_show(false)}
+A.pool_create_show=fn(tab){
     H.ux.resourceJourney=false
     let keep=H.pool_create!=nil && H.enrollment_draft!=nil
     if !keep {H.pool_create_seq+=1 H.pool_create={epoch:H.pool_create_seq accounts:nil error:"" runtime:nil account:nil models:nil modelsError:"" loadingModels:false}}
     // Where Cancel returns is the opener's to set again each time.
-    H.pool_create.from=nil H.pool_create.back=nil H.pool_create.backAccount=nil H.pool_create.pick=nil
+    H.pool_create.from=nil H.pool_create.back=nil H.pool_create.backAccount=nil H.pool_create.pick=nil H.pool_create.tab=tab
     A.pool_menu_close()
     H.page="pool_create" H.notice="" H.bar_past=false A.redraw()
     A.pool_create_accounts()
 }
+// Coding Agents is the New Pool form itself: the tabs stay above it and Create
+// is at its foot. The pools it makes are listed on Pools.
+A.open_accounts=fn(){if H.busy {return} A.pool_create_show(true) A.tab_counts_load()}
+A.pool_create_sign_ins=fn(){return [
+    {name:"Codex" how:A.t("Run “codex login” in a terminal.","在终端运行“codex login”。")},
+    {name:"Claude Code" how:A.t("Sign in to Claude Code, or set an API key or an endpoint token in its settings.","登录 Claude Code，或在它的配置里设置 API 密钥或端点凭据。")},
+    {name:"Octos" how:A.t("Add a profile in Octos.","在 Octos 中添加配置。")}]}
+A.pool_create_tab=fn(){return H.page=="pool_create" && H.pool_create!=nil && A.recipient_optional(H.pool_create,"tab")==true}
 A.pool_create_close=fn(){
     if H.busy {return}
     let from=if H.pool_create==nil {nil} else {A.recipient_optional(H.pool_create,"from")}
@@ -7678,7 +7685,6 @@ A.pool_create_close=fn(){
     let account=if H.pool_create==nil {nil} else {A.recipient_optional(H.pool_create,"backAccount")}
     H.pool_create=nil H.enrollment_draft=nil
     if from!=nil && from!="" {A.open_resource(from) return}
-    if back=="accounts" {A.open_accounts(nil) return}
     if back=="account" && account!=nil {A.open_account(account,nil) return}
     A.return_list("resources")
 }
@@ -7690,32 +7696,39 @@ A.pool_create_accounts=fn(){
     c.error=""
     A.pool_create_account_page(c,nil,[],0)
 }
+// The coding agents are read without the busy lock: on Coding Agents this is the
+// owner's first page, and the tabs stay usable while its card says it is reading.
 A.pool_create_account_page=fn(c,after,rows,pages){
-    if c==nil || H.busy || pages>=32 {return}
+    if c==nil || pages>=32 {return}
     let args={} if after!=nil {args.after=after}
-    A.pool_call("hagency.accounts.list",args,fn(r){
+    host.request("hagency.accounts.list",args,fn(r){
         if H.page!="pool_create" || H.pool_create==nil || H.pool_create.epoch!=c.epoch {return}
-        if !r.is_ok {c.error=A.error_text(r.error) return}
-        let {accounts=nil,nextAfter=nil}=r.data
-        if accounts==nil {c.error=A.t("The coding agents couldn’t be read. Try again.","暂时无法读取编码智能体，请重试。") return}
-        for row in accounts {
-            for previous in rows {if previous.id==row.id {c.error=A.t("The coding agents changed. Try again.","编码智能体列表已变化，请重试。") return}}
-            rows.push(row)
-        }
-        if rows.len()>256 {c.error=A.t("Too many coding agents to list safely.","编码智能体过多，暂无法完整列出。") return}
-        if nextAfter!=nil {
-            if accounts.len()==0 || nextAfter!=accounts[accounts.len()-1].id || nextAfter==after || pages>=31 {c.error=A.t("The complete coding agent list couldn’t be read. Try again.","无法读取完整编码智能体列表，请重试。") return}
-            A.pool_create_account_page(c,nextAfter,rows,pages+1) return
-        }
-        let usable=[] for row in rows {if row.kind=="local_configuration" && row.state=="active" {usable.push(row)}}
-        rows=usable c.accounts=rows
-        if c.account!=nil {for row in rows {if row.id==c.account.id {c.account=row}} return}
-        if H.enrollment_draft!=nil {for row in rows {if row.id==H.enrollment_draft.account.accountId {A.pool_create_account(row) return}}}
-        let pick=A.recipient_optional(c,"pick")
-        if pick!=nil {c.pick=nil for row in rows {if row.id==pick {A.pool_create_account(row) return}}}
-        let tools=A.pool_tools(rows)
-        if tools.len()==1 {A.pool_menu_tool(tools[0])}
+        if !r.is_ok && (r.error=="native_resume_missing" || r.error=="native_resume_revoked") {H.needs_signin=true}
+        A.pool_create_account_rows(c,after,rows,pages,r)
+        A.redraw()
     })
+}
+A.pool_create_account_rows=fn(c,after,rows,pages,r){
+    if !r.is_ok {c.error=A.error_text(r.error) return}
+    let {accounts=nil,nextAfter=nil}=r.data
+    if accounts==nil {c.error=A.t("The coding agents couldn’t be read. Try again.","暂时无法读取编码智能体，请重试。") return}
+    for row in accounts {
+        for previous in rows {if previous.id==row.id {c.error=A.t("The coding agents changed. Try again.","编码智能体列表已变化，请重试。") return}}
+        rows.push(row)
+    }
+    if rows.len()>256 {c.error=A.t("Too many coding agents to list safely.","编码智能体过多，暂无法完整列出。") return}
+    if nextAfter!=nil {
+        if accounts.len()==0 || nextAfter!=accounts[accounts.len()-1].id || nextAfter==after || pages>=31 {c.error=A.t("The complete coding agent list couldn’t be read. Try again.","无法读取完整编码智能体列表，请重试。") return}
+        A.pool_create_account_page(c,nextAfter,rows,pages+1) return
+    }
+    let usable=[] for row in rows {if row.kind=="local_configuration" && row.state=="active" {usable.push(row)}}
+    rows=usable c.accounts=rows
+    if c.account!=nil {for row in rows {if row.id==c.account.id {c.account=row}} return}
+    if H.enrollment_draft!=nil {for row in rows {if row.id==H.enrollment_draft.account.accountId {A.pool_create_account(row) return}}}
+    let pick=A.recipient_optional(c,"pick")
+    if pick!=nil {c.pick=nil for row in rows {if row.id==pick {A.pool_create_account(row) return}}}
+    let tools=A.pool_tools(rows)
+    if tools.len()==1 {A.pool_menu_tool(tools[0])}
 }
 A.pool_create_account=fn(row){
     let c=H.pool_create
@@ -8119,7 +8132,7 @@ A.pool_create_quota=fn(){
 A.new_resource = fn(){
     if H.busy || H.command != nil {return}
     H.ux.resourceJourney=true H.ux.accountId="" A.save()
-    A.open_accounts(nil)
+    A.open_accounts()
 }
 A.account_kind = fn(row){return if row.kind == "local_configuration" {A.t("This computer’s settings", "本机配置")} else {A.t("Resource association", "资源关联")}}
 A.account_models_error = fn(code){
@@ -8220,26 +8233,6 @@ A.enrollment_error_for=fn(args,code){
     if code=="provider_model_changed" {return A.t("Claude Code’s settings no longer name this model. Choose a model again.","Claude Code 的配置里已没有这个模型，请重新选择模型。")}
     return A.pool_models_error({runtime:"claude"},code)
 }
-// New Pool on Coding Agents: its menus choose the coding agent. Cancel comes back here.
-A.account_new_pool=fn(){
-    if H.busy || H.command!=nil {return}
-    A.pool_create_open()
-    if H.pool_create!=nil {H.pool_create.back="accounts"}
-}
-// This computer's pools on Coding Agents, each a coding agent with its face:
-// one page of them. A failed read says so in place.
-A.agents_pools_load=fn(epoch){
-    host.request("hagency.resources.list",{after:"" limit:16},fn(r){
-        if H.page!="provider_accounts" || H.account_list_epoch!=epoch {return}
-        let {resources=nil,nextAfter=nil}=if r.is_ok {r.data} else {{resources:nil}}
-        H.agents_pools=if resources==nil {{state:"error" rows:[] more:false}} else {{state:"ready" rows:resources more:nextAfter!=nil}}
-        A.redraw()
-    })
-}
-A.agents_pool_rows=fn(){let p=H.agents_pools return if p!=nil && p.state=="ready" {p.rows} else {[]}}
-A.agents_pools_state=fn(){let p=H.agents_pools return if p==nil {"loading"} else {p.state}}
-// More than one page of pools: the rest are on Pools.
-A.agents_pools_more=fn(){let p=H.agents_pools return p!=nil && p.state=="ready" && p.more}
 // Tab badges: what waits on each tab, from the pool list's counts or one light read of requests.
 A.tab_badge=fn(tab){
     if H.entry_role=="admin" && H.session!=nil {return if tab=="inbox" {H.adm.pending} else {0}}
@@ -8262,13 +8255,6 @@ A.tab_counts_load=fn(){
         H.tab_requests=n.c
         ui.navigation.render()
     })
-}
-A.open_accounts = fn(after){
-    if H.busy {return}
-    H.account_list_epoch+=1
-    H.page="provider_accounts" H.account_after=nil H.agents_pools=nil H.notice="" A.redraw()
-    A.agents_pools_load(H.account_list_epoch)
-    A.tab_counts_load()
 }
 A.open_account = fn(id,after){
     if H.busy {return}
@@ -8762,17 +8748,18 @@ A.entry_choose=fn(role){
     H.entry_role=role H.entry_choosing=false H.page="overview" H.notice=""
     A.save() A.redraw()
     A.adm_pending_load()
-    if role=="owner" && H.command==nil{A.open_accounts(nil)}
+    if role=="owner" && H.command==nil{A.open_accounts()}
 }
 A.entry_switch=fn(){if H.busy{return} H.entry_choosing=true H.page="overview" H.notice="" A.redraw()}
 A.entry_parent=fn(){
     if H.page=="overview"{return "overview"}
+    if A.pool_create_tab() {return "accounts"}
     // A pool opened from Coding Agents stays under that tab until Back leaves it.
     if H.entry_role=="owner" && H.nav.stack.len()>0 && H.nav.stack[0].key=="accounts" {return "accounts"}
     if H.entry_role=="owner" && (H.page=="pool_agent" || H.page=="pool_requests") && H.nav.stack.len()>0 && H.nav.stack[0].key=="resources" {return "resources"}
     if H.ux.origin=="inbox" || H.page=="inbox"{return "inbox"}
     if H.entry_role=="owner" && A.has_page(["pool_agents","pool_agent","agent_budget","agent_topup"]){return "inbox"}
-    if A.has_page(["provider_accounts","provider_account","account_enrollment"]){return "accounts"}
+    if A.has_page(["provider_account","account_enrollment"]){return "accounts"}
     if H.page=="device_execution" || H.page=="onboarding"{return if H.device_from=="pool_device" {"resources"} else {"accounts"}}
     if A.dev_page(){return if H.pool_device_from=="accounts" {"accounts"} else {"resources"}}
     if A.has_page(["connections","connection_history","connection_reoffer","web_connections","web_connection","web_connection_new"]){return if H.entry_role=="admin"{"servers"}else{"resources"}}
@@ -9038,7 +9025,7 @@ A.local_pool_state=fn(r){
     if r.membershipState=="matrix_verified" {return A.t("Approved","已批准")}
     return A.t("Approved · setting up","已批准 · 正在准备")
 }
-A.page_bar_visible=fn(){return (H.page=="wizard" && H.wizard.step==3) || H.page=="personal_agent" || H.page=="personal_model" || H.page=="pool_agent" || H.page=="resource_detail" || (H.page=="pool_create" && H.pool_create!=nil) || (H.page=="resource_edit" && H.resource_edit_draft!=nil && H.resource_detail!=nil) || (H.page=="resource_create" && H.resource_create_draft!=nil && H.resource_detail!=nil) || A.sub_page()}
+A.page_bar_visible=fn(){return (H.page=="wizard" && H.wizard.step==3) || H.page=="personal_agent" || H.page=="personal_model" || H.page=="pool_agent" || H.page=="resource_detail" || (H.page=="pool_create" && H.pool_create!=nil && !A.pool_create_tab()) || (H.page=="resource_edit" && H.resource_edit_draft!=nil && H.resource_detail!=nil) || (H.page=="resource_create" && H.resource_create_draft!=nil && H.resource_detail!=nil) || A.sub_page()}
 A.page_bar_mode=fn(){
     if H.page=="wizard" {return "connect"}
     if H.page=="pool_agent" {return "pool"}
@@ -10864,7 +10851,7 @@ A.render_page = fn(){
         if H.ux.origin!="" && H.page!=H.ux.origin {mod.widgets.HagencyActions{
             origin_back := mod.widgets.HagencyButton{enabled:!H.busy text:if H.ux.origin=="inbox"{if H.entry_role=="admin"{A.t("Back to requests","返回审批")}else{A.t("Back to Inbox","返回待办")}}else{A.t("Back to overview","返回概览")} icon_walk:Walk{width:16 height:16} draw_icon.svg:mod.rinx_icons.back on_click:||A.return_origin()}
         }}
-        if H.ux.resourceJourney && A.has_page(["provider_accounts","provider_account","account_enrollment","wizard","action"]) && !(H.page=="action" && H.entry_role=="owner") && !(H.page=="wizard" && H.wizard.step>=3) {mod.widgets.HagencySection{
+        if H.ux.resourceJourney && A.has_page(["provider_account","account_enrollment","wizard","action"]) && !(H.page=="action" && H.entry_role=="owner") && !(H.page=="wizard" && H.wizard.step>=3) {mod.widgets.HagencySection{
     mod.widgets.HagencyEyebrow{text:A.t("PUBLISH A RESOURCE POOL","发布资源池")}
     View{width:Fill height:Fit flow:Flow.Right{wrap:true} spacing:8
         for step in (if A.publication_first(){[{n:0 title:A.t("Coding agent","编码智能体")},{n:1 title:A.t("Pool","资源池")},{n:2 title:A.t("Publish","发布")},{n:3 title:A.t("Approval","审批")}]}else{[{n:0 title:A.t("Coding agent","编码智能体")},{n:1 title:A.t("Pool","资源池")},{n:2 title:A.t("Admission","加入服务器")},{n:3 title:A.t("Publish","发布")}]}) {
@@ -11069,7 +11056,7 @@ A.render_page = fn(){
                 // it wraps, the buttons sit beside its last line.
                 mod.widgets.HagencyLargeTitle{padding:Inset{left:12 top:4 bottom:2} text:A.t("Resource Pools","资源池")}
                 owner_device_shortcut := mod.widgets.HagencyBarText{padding:Inset{left:8 right:8} text:A.t("This Computer","这台电脑") enabled:!H.busy on_click:||A.pool_device_open("list")}
-                owner_pool_create := mod.widgets.HagencyBackLink{width:Fit{min:44} padding:Inset{left:6 right:8} spacing:4 align:Align{x:0.5 y:0.5} icon_walk:Walk{width:(14+4*mod.widgets.RINX_TEXT_SCALE) height:(14+4*mod.widgets.RINX_TEXT_SCALE)} draw_icon.svg:mod.rinx_icons.add text:A.t("New","新建") enabled:!H.busy && H.command==nil on_click:||A.pool_create_open()}
+                owner_pool_create := mod.widgets.HagencyBackLink{width:Fit{min:44} padding:Inset{left:6 right:8} spacing:4 align:Align{x:0.5 y:0.5} icon_walk:Walk{width:(14+4*mod.widgets.RINX_TEXT_SCALE) height:(14+4*mod.widgets.RINX_TEXT_SCALE)} draw_icon.svg:mod.rinx_icons.add text:A.t("New","新建") enabled:!H.busy && H.command==nil on_click:||A.owner_new_pool()}
             }
             mod.widgets.HagencyListNote{padding:Inset{left:7 right:7 top:0 bottom:6} text:A.t("Share your coding agent’s capacity. Agents can request a pool once you publish it.","共享编码智能体的额度。资源池发布后，Agent 就能申请使用。")}
             if H.notice!="" && !H.busy && H.owner.poolsReady {View{width:Fill height:Fit padding:Inset{bottom:4} mod.widgets.HagencyStatus{draw_bg.color:mod.widgets.RINX_WARNING_BG
@@ -11141,7 +11128,7 @@ A.render_page = fn(){
                     mod.widgets.HagencyAvatar{draw_bg.color:mod.widgets.RINX_INFO_BG mod.widgets.HagencyAvatarGlyph{draw_icon.svg:mod.rinx_icons.resources draw_icon.color:mod.widgets.RINX_INFO_FG}}
                     mod.widgets.HagencySectionTitle{width:Fit text:A.t("No resource pools yet","还没有资源池")}
                     mod.widgets.HagencyHintCenter{text:if H.owner.accountId!="" {A.t("This coding agent has no pools yet.","这个编码智能体还没有资源池。")} else {A.t("Pick a coding agent and model, then set how much it may use each month.","选择编码智能体和模型，再设置每月最多可用的额度。")}}
-                    View{width:Fit height:Fit padding:Inset{top:6} create := mod.widgets.HagencyCapsule{text:A.t("Create Resource Pool","创建资源池") draw_icon.svg:mod.rinx_icons.add enabled:!H.busy && H.command==nil on_click:||A.pool_create_open()}}
+                    View{width:Fit height:Fit padding:Inset{top:6} create := mod.widgets.HagencyCapsule{text:A.t("Create Resource Pool","创建资源池") draw_icon.svg:mod.rinx_icons.add enabled:!H.busy && H.command==nil on_click:||A.open_accounts()}}
                 }
             }}
             let pview=A.pool_list_view()
@@ -11318,12 +11305,16 @@ A.render_page = fn(){
                 }}
             }}
         }}}
-        if H.page == "pool_create" && H.pool_create!=nil {View{width:Fill height:Fit align:Align{x:0.5} padding:Inset{top:14 bottom:28} mod.widgets.HagencyColumn{
+        // New Pool. On Coding Agents it is that tab's page, under its title; opened
+        // from a pool or a coding agent's page it is a sheet under the bar.
+        if H.page == "pool_create" && H.pool_create!=nil {View{width:Fill height:Fit align:Align{x:0.5} padding:Inset{top:(if A.pool_create_tab() {0} else {14}) bottom:28} mod.widgets.HagencyColumn{
             let c=H.pool_create
             let d=H.enrollment_draft
             let ready=A.pool_create_ready()
             let quota=A.pool_create_quota()
-            mod.widgets.HagencyListNote{padding:Inset{left:7 right:7 top:0 bottom:4} text:A.t("A pool shares one coding agent and model with Agents, up to a monthly maximum.","资源池把一个编码智能体和模型分享给 Agent，每月不超过你设定的上限。")}
+            let tab=A.pool_create_tab()
+            if tab {mod.widgets.HagencyLargeTitle{text:A.t("Coding Agents","编码智能体")}}
+            mod.widgets.HagencyListNote{padding:Inset{left:7 right:7 top:0 bottom:4} text:if tab {A.t("Share Codex, Claude Code or Octos on this computer as a pool, with its own model, reasoning and face.","把这台电脑上的 Codex、Claude Code 或 Octos 共享成资源池，并给它选好模型、推理强度和头像。")} else {A.t("A pool shares one coding agent and model with Agents, up to a monthly maximum.","资源池把一个编码智能体和模型分享给 Agent，每月不超过你设定的上限。")}}
             mod.widgets.HagencyListNote{padding:Inset{left:7 right:7 top:0 bottom:4} text:A.pool_binding_text()}
             if H.notice!="" && !H.busy {View{width:Fill height:Fit padding:Inset{bottom:4} mod.widgets.HagencyStatus{draw_bg.color:mod.widgets.RINX_WARNING_BG
                 mod.widgets.HagencyCopy{text:A.notice_text() draw_text.color:mod.widgets.RINX_WARNING_FG}
@@ -11334,7 +11325,8 @@ A.render_page = fn(){
             // taller mark, so its menu starts a little lower inside.
             let chosen=if d!=nil && c.account!=nil && d.account.accountId==c.account.id {d.model} else {nil}
             let tool=A.pool_create_tool(c)
-            mod.widgets.HagencyList{
+            let none=c.accounts!=nil && c.accounts.len()==0
+            if !none {mod.widgets.HagencyList{
                 if c.accounts==nil && c.error=="" {mod.widgets.HagencyListRow{mod.widgets.HagencyListBody{mod.widgets.HagencySpinner{} mod.widgets.HagencyListValue{text:A.t("Reading your coding agents…","正在读取编码智能体…")}}}}
                 if c.error!="" {View{width:Fill height:Fit flow:Down
                     View{width:Fill height:Fit padding:Inset{left:14 right:14 top:12 bottom:12} mod.widgets.HagencyListSubtitle{text:c.error draw_text.color:mod.widgets.RINX_DANGER_FG}}
@@ -11342,14 +11334,6 @@ A.render_page = fn(){
                     mod.widgets.HagencyListRow{
                         pool_create_retry := mod.widgets.HagencyListTap{enabled:!H.busy on_click:||A.pool_create_accounts()}
                         mod.widgets.HagencyListBody{mod.widgets.HagencyAccentText{text:A.t("Try Again","重试")}}
-                    }
-                }}
-                if c.accounts!=nil && c.accounts.len()==0 {View{width:Fill height:Fit flow:Down
-                    View{width:Fill height:Fit padding:Inset{left:14 right:14 top:12 bottom:12} mod.widgets.HagencyListSubtitle{text:A.t("No coding agent is connected yet. Connect Codex under Coding Agents (you’ll sign in on the provider’s page), or connect Claude Code under My Agents.","还没有接入编码智能体。请在「编码智能体」中接入 Codex（会在服务商页面登录），或在「我的 Agent」中接入 Claude Code。")}}
-                    mod.widgets.HagencyListDivider{margin:Inset{left:14}}
-                    mod.widgets.HagencyListRow{
-                        pool_create_tools := mod.widgets.HagencyListTap{enabled:!H.busy on_click:||{H.pool_create=nil A.open_accounts(nil)}}
-                        mod.widgets.HagencyListBody{mod.widgets.HagencyAccentText{text:A.t("Open Coding Agents","前往编码智能体")} mod.widgets.HagencyChevron{}}
                     }
                 }}
                 // Each tool once. A tool with several sign-ins or profiles gets a
@@ -11515,7 +11499,51 @@ A.render_page = fn(){
                         }
                     }
                 }}
-            }
+            }}
+            // No coding agent on this computer yet: how to bring one. Each signs in
+            // with its own app; Hagency keeps no sign-in of its own.
+            if none {View{width:Fill height:Fit flow:Down spacing:6
+                mod.widgets.HagencyListLabel{text:A.t("GETTING STARTED","上手步骤")}
+                mod.widgets.HagencyList{
+                    mod.widgets.HagencyFitRow{mod.widgets.HagencyRowBody{
+                        mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_ACCENT mod.widgets.HagencyListValue{text:"1" draw_text.color:mod.widgets.RINX_SURFACE}}
+                        mod.widgets.HagencyListText{
+                            mod.widgets.HagencyWrapTitle{text:A.t("Sign in with its own app","用它自己的应用登录")}
+                            mod.widgets.HagencyWrapSubtitle{text:A.t("Hagency keeps no sign-in of its own.","Hagency 不另存登录。")}
+                        }
+                    }}
+                    mod.widgets.HagencyListDivider{}
+                    mod.widgets.HagencyFitRow{mod.widgets.HagencyRowBody{
+                        mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_ACCENT mod.widgets.HagencyListValue{text:"2" draw_text.color:mod.widgets.RINX_SURFACE}}
+                        mod.widgets.HagencyListText{
+                            mod.widgets.HagencyWrapTitle{text:A.t("Connect it under My Agents","在「我的 Agent」中接入")}
+                            mod.widgets.HagencyWrapSubtitle{text:A.t("Codex and Claude Code only; Octos uses this computer’s own profiles.","只有 Codex 和 Claude Code 需要；Octos 直接使用这台电脑上的配置。")}
+                        }
+                    }}
+                    mod.widgets.HagencyListDivider{}
+                    mod.widgets.HagencyFitRow{
+                        mod.widgets.HagencyRowBody{
+                            mod.widgets.HagencyRowIcon{mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.refresh}}
+                            mod.widgets.HagencyListText{
+                                mod.widgets.HagencyAccentText{text:A.t("Check Again","重新检查")}
+                                mod.widgets.HagencyWrapSubtitle{text:A.t("Then pick its model, reasoning and face here.","然后在这里选模型、推理强度和头像。")}
+                            }
+                        }
+                        pool_create_recheck := mod.widgets.HagencyRowCover{enabled:!H.busy on_click:||A.pool_create_accounts()}
+                    }
+                }
+                mod.widgets.HagencyListLabel{padding:Inset{left:7 right:7 top:9 bottom:0} text:A.t("CODING AGENTS YOU CAN SHARE","可以共享的编码智能体")}
+                mod.widgets.HagencyList{for index entry in A.pool_create_sign_ins() {let item=entry View{width:Fill height:Fit flow:Down
+                    if index>0 {mod.widgets.HagencyListDivider{}}
+                    mod.widgets.HagencyFitRow{mod.widgets.HagencyRowBody{
+                        mod.widgets.HagencyRowIcon{mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.robot}}
+                        mod.widgets.HagencyListText{
+                            mod.widgets.HagencyWrapTitle{text:item.name}
+                            mod.widgets.HagencyWrapSubtitle{text:item.how}
+                        }
+                    }}
+                }}}
+            }}
             if c.account!=nil && c.account.runtime=="octos" {mod.widgets.HagencyListNote{text:if A.pool_create_duplicate() {A.t("All configured models already have pools. Add another model in Octos to share it.","已为所有已配置模型创建资源池。请先在 Octos 中添加模型，再共享它。")} else {A.t("Models in one Octos profile share its monthly limit and its reasoning settings. Local models and custom endpoints are supported.","同一 Octos 配置中的模型共用每月上限和推理设置，支持本地模型和自定义端点。")}}}
             if chosen!=nil && c.account.runtime!="octos" {mod.widgets.HagencyListNote{text:A.t("Higher reasoning thinks longer and uses more of the pool.","推理强度越高，思考越久，也更耗额度。")}}
             if c.account!=nil && c.models!=nil && !ready && !A.pool_create_duplicate() {View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{top:4}
@@ -11529,7 +11557,7 @@ A.render_page = fn(){
                     }
                     mod.widgets.HagencyListDivider{margin:Inset{left:14}}
                     mod.widgets.HagencyListRow{
-                        pool_create_setup := mod.widgets.HagencyListTap{enabled:!H.busy on_click:||A.pool_device_open("create")}
+                        pool_create_setup := mod.widgets.HagencyListTap{enabled:!H.busy on_click:||A.pool_device_open(if A.pool_create_tab() {"accounts"} else {"create"})}
                         mod.widgets.HagencyListBody{mod.widgets.HagencyAccentText{text:A.t("Open This Computer","打开「这台电脑」")} mod.widgets.HagencyChevron{}}
                     }
                 }
@@ -11606,6 +11634,11 @@ A.render_page = fn(){
                     }
                 }}
                 mod.widgets.HagencyListNote{text:(if !active {""} else if quota>0 {A.t("Pools on this account share its limit of "+A.tokens(quota)+". ","此账号的资源池共用账号上限 "+A.tokens(quota)+"；")} else if c.account.runtime=="octos" {A.t("This first pool also sets the total limit shared by this Octos profile. ","第一个资源池的上限也将作为此 Octos 配置的共享总上限；")} else {""})+A.t("Next, connect it to a server and publish it from its page.","创建后在资源池页面连接服务器并发布。")}
+            }}
+            // On the tab there is no bar above, so Create follows the settings once
+            // a coding agent is chosen, as wide as the cards it completes.
+            if tab && active {View{width:Fill height:Fit padding:Inset{top:10 bottom:4}
+                pool_create_tab_submit := mod.widgets.HagencyCapsule{width:Fill text:A.t("Create Resource Pool","创建资源池") draw_icon.svg:mod.rinx_icons.add enabled:A.pool_create_valid() on_click:||A.pool_create_submit()}
             }}
             // The pool words this sheet uses, as on the glossary page: a tap shows
             // what one means.
@@ -12237,7 +12270,7 @@ A.render_page = fn(){
         }}
         if H.page == "onboarding" {mod.widgets.HagencyDetailCard{
             mod.widgets.HagencyActions{
-                onboarding_back := mod.widgets.HagencyButton{enabled:!H.busy text:if H.device_from=="pool_device" {A.t("This Computer","这台电脑")} else {A.t("Coding agents", "编码智能体")} icon_walk:Walk{width:16 height:16} draw_icon.svg:mod.rinx_icons.back on_click: || {if H.device_from=="pool_device" {A.pool_device_open(H.pool_device_from)} else {A.open_accounts(nil)}}}
+                onboarding_back := mod.widgets.HagencyButton{enabled:!H.busy text:if H.device_from=="pool_device" {A.t("This Computer","这台电脑")} else {A.t("Coding agents", "编码智能体")} icon_walk:Walk{width:16 height:16} draw_icon.svg:mod.rinx_icons.back on_click: || {if H.device_from=="pool_device" {A.pool_device_open(H.pool_device_from)} else {A.open_accounts()}}}
                 onboarding_refresh := mod.widgets.HagencyButton{enabled:!H.busy text:A.t("Refresh requirements", "刷新条件") icon_walk:Walk{width:16 height:16} draw_icon.svg:mod.rinx_icons.refresh on_click: || A.open_onboarding()}
             }
             mod.widgets.HagencyTitle{text:A.t("Set up this device", "设置此设备")}
@@ -12262,7 +12295,7 @@ A.render_page = fn(){
                 if p.state=="active" {mod.widgets.HagencySection{
                     mod.widgets.HagencySectionTitle{text:A.t("Add an account and register a resource", "添加账号并登记资源")}
                     mod.widgets.HagencyCopy{text:A.t("Create an account space, authorize the provider, then choose a model.", "创建账号空间、授权模型服务，再选择模型。")}
-                    mod.widgets.HagencyActions{onboarding_accounts := mod.widgets.RinxKeyPrimaryButton{enabled:!H.busy text:A.t("Continue to provider accounts", "继续前往模型服务账号") icon_walk:Walk{width:16 height:16} draw_icon.svg:mod.rinx_icons.connection on_click: || A.open_accounts(nil)}}
+                    mod.widgets.HagencyActions{onboarding_accounts := mod.widgets.RinxKeyPrimaryButton{enabled:!H.busy text:A.t("Continue to provider accounts", "继续前往模型服务账号") icon_walk:Walk{width:16 height:16} draw_icon.svg:mod.rinx_icons.connection on_click: || A.open_accounts()}}
                 }}
                 mod.widgets.HagencyDivider{}
                 mod.widgets.HagencySection{
@@ -12283,109 +12316,9 @@ A.render_page = fn(){
                 }}
             }}
         }}
-        if H.page == "provider_accounts" {View{width:Fill height:Fit align:Align{x:0.5} padding:Inset{bottom:28} mod.widgets.HagencyColumn{
-            mod.widgets.HagencyLargeTitle{text:A.t("Coding Agents","编码智能体")}
-            mod.widgets.HagencyListNote{padding:Inset{left:7 right:7 top:0 bottom:6} text:A.t("Share Codex, Claude Code or Octos on this computer as a pool, with its own model, reasoning and face.","把这台电脑上的 Codex、Claude Code 或 Octos 共享成资源池，并给它选好模型、推理强度和头像。")}
-            // This computer's pools, each a coding agent wearing its face, then New Pool.
-            View{width:Fill height:Fit flow:Down spacing:6
-                let state=A.agents_pools_state()
-                mod.widgets.HagencyListLabel{text:A.t("MY CODING AGENTS","我的编码智能体")}
-                mod.widgets.HagencyList{
-                    if state!="ready" {View{width:Fill height:Fit flow:Down
-                        mod.widgets.HagencyListRow{mod.widgets.HagencyListBody{
-                            mod.widgets.HagencyListValue{text:if state=="error" {A.t("Coding agents unavailable. Refresh to try again.","编码智能体暂不可用，请刷新重试。")} else {A.t("Reading coding agents…","正在读取编码智能体…")}}
-                        }}
-                        mod.widgets.HagencyListDivider{margin:Inset{left:14}}
-                    }}
-                    for item in A.agents_pool_rows() {let row=item View{width:Fill height:Fit flow:Down
-                        mod.widgets.HagencyFitRow{
-                            mod.widgets.HagencyRowBody{
-                                mod.widgets.HagencyFaceLarge{draw_icon.svg:mod.rinx_avatars[A.resource_face(row)]}
-                                mod.widgets.HagencyListText{
-                                    mod.widgets.HagencyWrapTitle{text:A.resource_title(row)}
-                                    mod.widgets.HagencyWrapSubtitle{text:A.pool_tool_text(row)}
-                                }
-                                mod.widgets.HagencyChevron{}
-                            }
-                            agents_pool_open := mod.widgets.HagencyRowCover{enabled:!H.busy on_click:||A.open_resource(row.id)}
-                        }
-                        mod.widgets.HagencyListDivider{margin:Inset{left:(54+8*mod.widgets.RINX_TEXT_SCALE)}}
-                    }}
-                    if state=="ready" && A.agents_pool_rows().len()==0 {View{width:Fill height:Fit flow:Down
-                        // No pool yet: the robot stands in for the coding agents to come.
-                        mod.widgets.HagencyFitRow{mod.widgets.HagencyRowBody{
-                            mod.widgets.HagencyFaceHeroRing{mod.widgets.HagencyFaceHero{draw_icon.svg:mod.rinx_avatars[A.pool_avatar_index("robot")]}}
-                            mod.widgets.HagencyListText{
-                                mod.widgets.HagencyWrapTitle{text:A.t("No coding agents yet","还没有编码智能体")}
-                                mod.widgets.HagencyWrapSubtitle{text:A.t("Create a pool, then publish it so Agents can request it.","新建资源池并发布后，Agent 就能申请使用。")}
-                            }
-                        }}
-                        mod.widgets.HagencyListDivider{margin:Inset{left:14}}
-                    }}
-                    if A.agents_pools_more() {View{width:Fill height:Fit flow:Down
-                        mod.widgets.HagencyListRow{
-                            agents_all_pools := mod.widgets.HagencyListTap{enabled:!H.busy on_click:||A.return_list("resources")}
-                            mod.widgets.HagencyListBody{mod.widgets.HagencyListTitle{text:A.t("All Pools","全部资源池")} mod.widgets.HagencyChevron{}}
-                        }
-                        mod.widgets.HagencyListDivider{margin:Inset{left:14}}
-                    }}
-                    mod.widgets.HagencyListRow{
-                        agents_new_pool := mod.widgets.HagencyListTap{enabled:!H.busy && H.command==nil on_click:||A.account_new_pool()}
-                        mod.widgets.HagencyListBody{mod.widgets.HagencyRowIcon{mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.add}} mod.widgets.HagencyAccentText{text:A.t("New Pool","新建资源池")}}
-                    }
-                }
-                // Before the first pool, the steps below say how one is made.
-                if !(state=="ready" && A.agents_pool_rows().len()==0) {mod.widgets.HagencyListNote{text:A.t("Each pool is a coding agent on this computer; its name and face show only on this device. Codex and Claude Code use their own sign-in: sign in with their CLI, then connect them under My Agents. Octos uses this computer’s own profiles.","每个资源池就是这台电脑上的一个编码智能体，名称和头像只在本机显示。Codex 和 Claude Code 用它们自己的登录：先在 CLI 中登录，再到「我的 Agent」中接入。Octos 直接使用这台电脑上的配置。")}}
-            }
-            // Before the first pool, how one is made. Each coding agent signs in with its
-            // own app; Hagency connects that sign-in and keeps none of its own.
-            if A.agents_pools_state()=="ready" && A.agents_pool_rows().len()==0 {View{width:Fill height:Fit flow:Down spacing:6
-                mod.widgets.HagencyListLabel{text:A.t("GETTING STARTED","上手步骤")}
-                mod.widgets.HagencyList{
-                    mod.widgets.HagencyFitRow{mod.widgets.HagencyRowBody{
-                        mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_ACCENT mod.widgets.HagencyListValue{text:"1" draw_text.color:mod.widgets.RINX_SURFACE}}
-                        mod.widgets.HagencyListText{
-                            mod.widgets.HagencyWrapTitle{text:A.t("Sign in with its own app","用它自己的应用登录")}
-                            mod.widgets.HagencyWrapSubtitle{text:A.t("Codex: run “codex login” in a terminal.","Codex：在终端运行“codex login”。")}
-                        }
-                    }}
-                    mod.widgets.HagencyListDivider{}
-                    mod.widgets.HagencyFitRow{mod.widgets.HagencyRowBody{
-                        mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_ACCENT mod.widgets.HagencyListValue{text:"2" draw_text.color:mod.widgets.RINX_SURFACE}}
-                        mod.widgets.HagencyListText{
-                            mod.widgets.HagencyWrapTitle{text:A.t("Connect it under My Agents","在「我的 Agent」中接入")}
-                            mod.widgets.HagencyWrapSubtitle{text:A.t("Hagency keeps no sign-in of its own.","Hagency 不另存登录。")}
-                        }
-                    }}
-                    mod.widgets.HagencyListDivider{}
-                    mod.widgets.HagencyFitRow{mod.widgets.HagencyRowBody{
-                        mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_ACCENT mod.widgets.HagencyListValue{text:"3" draw_text.color:mod.widgets.RINX_SURFACE}}
-                        mod.widgets.HagencyListText{
-                            mod.widgets.HagencyWrapTitle{text:A.t("Create a pool and publish it","新建资源池并发布")}
-                            mod.widgets.HagencyWrapSubtitle{text:A.t("Pick its model, reasoning and face.","选择模型、推理强度和头像。")}
-                        }
-                    }}
-                }
-            }}
-            // This computer's setup lives under Resource Pools; the same row as there leads to it.
-            View{width:Fill height:Fit flow:Down spacing:6
-                mod.widgets.HagencyListLabel{text:A.t("DEVICE","设备")}
-                mod.widgets.HagencyList{mod.widgets.HagencyFitRow{
-                    mod.widgets.HagencyRowBody{
-                        mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_INFO_FG mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.device}}
-                        mod.widgets.HagencyListText{
-                            mod.widgets.HagencyWrapTitle{text:A.t("This Computer","这台电脑")}
-                            mod.widgets.HagencyWrapSubtitle{text:A.t("Set up, move to a new computer, pick up interrupted tasks","设置、迁移到新电脑、接回中断的任务")}
-                        }
-                        mod.widgets.HagencyChevron{}
-                    }
-                    owner_setup := mod.widgets.HagencyRowCover{enabled:!H.busy on_click:||A.pool_device_open("accounts")}
-                }}
-            }
-        }}}
         if H.page == "provider_account" {mod.widgets.HagencyDetailCard{
             mod.widgets.HagencyActions{
-                accounts_back := mod.widgets.HagencyButton{enabled:!H.busy text:A.t("Coding agents","编码智能体") icon_walk:Walk{width:16 height:16} draw_icon.svg:mod.rinx_icons.back on_click: || {if H.page=="provider_account"{A.open_accounts(H.account_after)}else{A.navigate("resources")}}}
+                accounts_back := mod.widgets.HagencyButton{enabled:!H.busy text:A.t("Coding agents","编码智能体") icon_walk:Walk{width:16 height:16} draw_icon.svg:mod.rinx_icons.back on_click: || {if H.page=="provider_account"{A.open_accounts()}else{A.navigate("resources")}}}
                 accounts_refresh := mod.widgets.HagencyButton{enabled:!H.busy && !A.must_reopen() text:if H.busy{A.t("Updating…","正在更新…")}else{A.t("Refresh","刷新")} icon_walk:Walk{width:16 height:16} draw_icon.svg:mod.rinx_icons.refresh on_click: || A.refresh()}
             }
             mod.widgets.HagencySection{
@@ -15418,7 +15351,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                         }
                         mod.widgets.HagencyChevron{}
                     }
-                    pool_device_step_tool := mod.widgets.HagencyRowCover{enabled:!H.busy on_click:||A.open_accounts(nil)}
+                    pool_device_step_tool := mod.widgets.HagencyRowCover{enabled:!H.busy on_click:||A.open_accounts()}
                 }
                 mod.widgets.HagencyListDivider{}
                 mod.widgets.HagencyFitRow{
@@ -18573,7 +18506,7 @@ shell := View{width:Fill height:Fill flow:Down spacing:6
                     draw_text +: {text_style:theme.font_regular{font_size:mod.widgets.RINX_META_SIZE} color:if active{mod.widgets.RINX_ON_ACCENT}else{mod.widgets.RINX_INK} color_hover:if active{mod.widgets.RINX_ON_ACCENT}else{mod.widgets.RINX_INK} color_down:if active{mod.widgets.RINX_ON_ACCENT}else{mod.widgets.RINX_INK} color_focus:if active{mod.widgets.RINX_ON_ACCENT}else{mod.widgets.RINX_INK}}
                     icon_walk:Walk{width:16 height:16} draw_icon +: {svg:(if mod.widgets.RINX_TEXT_SCALE>1.2 {mod.rinx_icons.connection} else {nil}) color:if active{mod.widgets.RINX_ON_ACCENT}else{mod.widgets.RINX_MUTED}}
                     icon_end_walk:Walk{width:0 height:44} draw_icon_end.svg:(if mod.widgets.RINX_TEXT_SCALE>1.2 {nil} else {mod.rinx_icons.connection})
-                    on_click:||{A.read_cancel() A.open_accounts(nil)}
+                    on_click:||{A.read_cancel() A.open_accounts()}
                 }
             }
             nav_resources := View{visible:H.entry_role=="owner" width:Fill height:Fit flow:Overlay

@@ -18,9 +18,10 @@ H.page="resources" A.owner_load_pools()
 assert(H.calls[0].service=="hagency.resources.list")
 H.callbacks[0]({is_ok:false error:"device_setup_required"})
 assert(H.notice==expected && H.ux.errorCode=="device_setup_required" && !H.owner.poolsReady)
-A.pool_call=fn(service,args,done){done({is_ok:false error:"device_setup_required"})}
 H.page="pool_create" H.pool_create={epoch:1 accounts:nil error:""}
 A.pool_create_accounts()
+assert(H.calls.len()==2 && H.calls[1].service=="hagency.accounts.list" && !H.busy)
+H.callbacks[1]({is_ok:false error:"device_setup_required"})
 assert(H.pool_create.error==expected && H.pool_create.accounts==nil)
 """,
 'current_device_setup_requires_uninitialized_state': '''

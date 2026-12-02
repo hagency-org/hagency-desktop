@@ -19,7 +19,7 @@ assert(A.amount(100000)=="100,000") assert(A.amount(1000)=="1,000") assert(A.amo
 assert(A.amount(1.5)=="1.5")
 ''',
 'all_navigation_parents': '''
-for page in ["account_prepare","account_enrollment","web_connection","provider_accounts","workspace","templates","tool_request"] {H.page=page assert(A.nav_parent()=="resources")}
+for page in ["account_prepare","account_enrollment","web_connection","workspace","templates","tool_request"] {H.page=page assert(A.nav_parent()=="resources")}
 for page in ["agent_home","personal_agent","agent_budget","agent_topup"] {H.page=page assert(A.nav_parent()=="agents")}
 H.page="project_action" assert(A.nav_parent()=="projects") H.ux.origin="inbox" assert(A.nav_parent()=="inbox")
 H.page="account_prepare" assert(A.nav_parent()=="resources")
