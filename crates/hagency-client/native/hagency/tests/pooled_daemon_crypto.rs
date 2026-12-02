@@ -1398,7 +1398,7 @@ mod fixture {
             .unwrap();
         initialize_resource_activation_fixture(&root).unwrap();
         let home = PathBuf::from(std::env::var_os("HAGENCY_DAEMON_CRYPTO_HOME").unwrap());
-        let cancel = hagency_matrix::CancellationToken::new();
+        let cancel = tokio_util::sync::CancellationToken::new();
         let signal = cancel.clone();
         tokio::spawn(async move {
             let mut term =

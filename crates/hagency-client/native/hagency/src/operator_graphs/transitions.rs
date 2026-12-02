@@ -17,6 +17,7 @@ pub(crate) struct GraphTransition {
     pub(crate) graph: Graph,
     /// Whether the legacy state machine requires a graph write. This deliberately
     /// preserves its repeated-terminal-patch behavior, not just value equality.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) changed: bool,
 }
 

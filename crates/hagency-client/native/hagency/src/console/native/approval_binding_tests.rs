@@ -3,7 +3,8 @@ use super::*;
 use hagency_store::management::{
     Intent, IntentOperation, ResourceApprovalBindingQuery, RetireResourceApprovalBinding,
 };
-use crate::file_service::test_common::domain as legacy;
+#[path = "../../../../hagency-store/tests/common/mod.rs"]
+mod legacy;
 
 fn package() -> ManagementPackage {
     ManagementPackage {

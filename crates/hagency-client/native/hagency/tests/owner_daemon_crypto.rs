@@ -984,7 +984,7 @@ async fn isolated_owner_daemon_process() {
     hagency_platform::legacy_writer::test_support::initialize_process_root().unwrap();
     let home =
         PathBuf::from(std::env::var_os("HAGENCY_DAEMON_CRYPTO_HOME").expect("test-owned home"));
-    let cancel = hagency_matrix::CancellationToken::new();
+    let cancel = tokio_util::sync::CancellationToken::new();
     let signal = cancel.clone();
     tokio::spawn(async move {
         let mut termination =

@@ -314,7 +314,7 @@ impl NativeManagement {
             .web_connection_access(&context, true)
             .map_err(store_error)?;
         let (registration, appservice, machine, endpoint, generation) =
-            crate::bootstrap::palpo_import::parse(raw)
+            super::palpo_import::parse(raw)
                 .map_err(|_| failure(400, "invalid_connection_configuration"))?;
         let credential = serde_json::json!({"kind":"appservice","asToken":appservice["as_token"],"hsToken":appservice["hs_token"],"namespace":appservice["namespace"],"senderLocalpart":appservice["sender_localpart"],"url":appservice["url"]});
         self.review_connection_command(WebConnectionCommand{command_id,id:registration.server_name,expected_revision,change:WebConnectionChange::ImportConfiguration{label,api_base_url:origin(&homeserver)?,credential,transport:serde_json::json!({"mode":"outbound","url":endpoint,"token":machine,"generation":generation})}}).await
@@ -496,7 +496,7 @@ async fn whoami(
         updated_at: 0,
     };
     let observed =
-        crate::console::side_lifecycle::whoami(&connection.api_base_url, &side, credential).await;
+        super::whoami::whoami(&connection.api_base_url, &side, credential).await;
     if observed.state == "accepted" {
         let Some(mxid) = observed.mxid else {
             return Ok("rejected".into());

@@ -1,7 +1,7 @@
 use super::*;
 use hagency_runtime::codex::session::{Observation, ObservationKind, ToolResult};
 use std::path::Path;
-#[path = "../../../hagency-execution/examples/codex_qualify/witness.rs"]
+#[path = "witness.rs"]
 mod probe;
 
 fn command_event(command: Value, directory: Value, complete: bool) -> Value {

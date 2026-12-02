@@ -140,6 +140,9 @@ impl OwnerHost {
     pub fn access_ticket(&self) -> Result<String, Error> {
         self.console.owner_access_ticket().map_err(|_| Error::Management)
     }
+    pub fn console(&self) -> &Console {
+        &self.console
+    }
     /// In-process native management. No web assets are loaded or presented.
     pub(crate) fn open_native(state: &Path, address: SocketAddr) -> Result<Self, Error> {
         if !address.ip().is_loopback() || address.port() == 0 {
@@ -199,7 +202,7 @@ impl OwnerHost {
     pub async fn serve(
         self,
         address: SocketAddr,
-        shutdown: &hagency_matrix::CancellationToken,
+        shutdown: &tokio_util::sync::CancellationToken,
     ) -> Result<(), Error> {
         if self.authority != address.to_string() {
             return Err(Error::Address);
