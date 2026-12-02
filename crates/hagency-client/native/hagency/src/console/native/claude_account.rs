@@ -235,15 +235,34 @@ impl NativeManagement {
         // Not connected for local Agents: there is no such account to show.
         let paths = self.claude_paths(context).await.ok()?;
         let revision = revision(&paths).ok()?;
-        let sign_in = tokio::time::timeout(
-            Duration::from_secs(8),
-            owner_provider::claude_identity::sign_in(&paths),
-        )
-        .await;
-        let readiness = match sign_in {
-            Ok(Ok(Some(true))) => "api_key",
-            Ok(Ok(Some(false))) => "subscription",
-            _ => "unknown",
+        let cache_key = super::probe_cache::claude_readiness_key(&paths, &revision);
+        let cached = self
+            .owner
+            .0
+            .provider_probe_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_claude_readiness(&cache_key, Instant::now());
+        let readiness = if let Some(readiness) = cached {
+            readiness
+        } else {
+            let sign_in = tokio::time::timeout(
+                Duration::from_secs(8),
+                owner_provider::claude_identity::sign_in(&paths),
+            )
+            .await;
+            let readiness = match sign_in {
+                Ok(Ok(Some(true))) => "api_key",
+                Ok(Ok(Some(false))) => "subscription",
+                _ => "unknown",
+            };
+            self.owner
+                .0
+                .provider_probe_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .put_claude_readiness(cache_key, readiness, Instant::now());
+            readiness
         };
         let count = self.framework_resource_count(context, session, "claude").await;
         Some(AccountSummary {
@@ -315,6 +334,31 @@ impl NativeManagement {
         session
             .authorize(&context, Permission::ReadAccountModels)
             .map_err(store_error)?;
+        let paths = self.claude_paths(&context).await?;
+        if revision(&paths)? != input.expected_revision {
+            return Err(failure(409, "provider_account_changed"));
+        }
+        let executable = owner_provider::external::executable(
+            hagency_agent_local::runtime::Kind::Claude,
+        )
+        .ok();
+        let cache_key = super::probe_cache::claude_models_key(
+            &paths,
+            &input.expected_revision,
+            executable.as_deref(),
+        );
+        let cached = self
+            .owner
+            .0
+            .provider_probe_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_claude_models(&cache_key, Instant::now());
+        if let Some(provider) = cached {
+            return Ok(json!({"protocol":hagency_store::management::PROTOCOL,"accountId":input.account_id,
+                "revision":input.expected_revision,"enrollmentReady":self.account_enrollment_ready(),
+                "provider":provider}));
+        }
         let deadline = session
             .valid_until()
             .min(Instant::now() + Duration::from_secs(30));
@@ -329,6 +373,12 @@ impl NativeManagement {
         live.authorize(&context, Permission::ReadAccountModels)
             .map_err(store_error)?;
         let provider = projected(&observed?, &offered);
+        self.owner
+            .0
+            .provider_probe_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .put_claude_models(cache_key, provider.clone(), Instant::now());
         Ok(json!({"protocol":hagency_store::management::PROTOCOL,"accountId":input.account_id,
             "revision":input.expected_revision,"enrollmentReady":self.account_enrollment_ready(),
             "provider":provider}))

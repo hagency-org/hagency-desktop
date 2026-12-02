@@ -323,6 +323,49 @@ assert(A.sub_connection_status(closed)!=A.t("Published · ready for Agents","已
 assert(A.server_status(closed).text==A.t("Connection closed","连接已关闭"))
 assert(!A.pool_published(closed,grant))
 ''',
+'pool_meta_load_deduplicates_shared_approvals_and_coalesces_redraws': '''
+H.page="resources" H.entry_role="owner" H.busy=false H.command=nil H.calls=[]
+let p1=pool("resource_1","Alpha",10000000,0,10000000,0,10000000)
+let p2=pool("resource_2","Beta",10000000,0,10000000,0,10000000)
+let p3=pool("resource_3","Gamma",10000000,0,10000000,0,10000000)
+H.resources=[p1,p2,p3] H.pool_meta=nil
+let redraws={n:0}
+A.redraw=fn(){H.redraw_seq=H.redraw_seq+1 redraws.n=redraws.n+1}
+A.pool_meta_load()
+// Initial wave fans out concurrently without blocking on a single job at a time.
+assert(H.calls.len()>=4)
+let answered={}
+let reply_all=fn(){
+    let more=true
+    while more {
+        more=false
+        for i c in H.calls {
+            if answered[""+i]!=true {
+                answered[""+i]=true more=true
+                let s=c.service
+                if s=="hagency.onboarding.status" {reply(i,{grantReviewAvailable:true})}
+                else if s=="hagency.shared_approvals.list" {reply(i,{approvals:[]})}
+                else if s=="hagency.tool_approvals.list" {reply(i,{resourceId:c.args.resourceId approvals:[] observedAtMs:now})}
+                else if s=="hagency.alerts.list" {reply(i,{resourceId:c.args.resourceId alerts:[]})}
+                else if s=="hagency.stopped.list" {reply(i,{resourceId:c.args.resourceId dispatches:[]})}
+                else if s=="hagency.workspaces.list" {reply(i,{resourceId:c.args.resourceId workspaces:[]})}
+                else {reply(i,{items:[] nextAfter:nil observedAtMs:now})}
+            }
+        }
+    }
+}
+reply_all()
+let shared_calls={n:0}
+for c in H.calls {if c.service=="hagency.shared_approvals.list" {shared_calls.n=shared_calls.n+1}}
+assert(shared_calls.n==1)
+assert(H.pool_meta.counts.len()==3)
+// Shared approvals + pools 1 and 2 stay quiet; only the final count batch redraws (+ 4 top-level reads = 5 total).
+assert(redraws.n==5)
+// Navigating to a page whose refresh starts A.request redraws once, not twice.
+let before=redraws.n
+A.navigate("resources")
+assert(redraws.n==before+1)
+''',
 }
 def main():
  p=argparse.ArgumentParser();p.add_argument('vm',type=Path);p.add_argument('--output',type=Path,required=True);a=p.parse_args();a.output.mkdir(parents=True,exist_ok=True)

@@ -19,6 +19,9 @@ fn fixture_with_open(source: &str, open: &str) -> (Cx, SplashRef) {
     makepad_widgets::widget_async::register_splash_isolate_mod(crate::theme::script_mod);
     makepad_widgets::widget_async::register_splash_isolate_mod(crate::i18n::script_mod);
     makepad_widgets::widget_async::register_splash_isolate_mod(|vm| {
+        crate::shared::paced_spinner::script_mod(vm);
+    });
+    makepad_widgets::widget_async::register_splash_isolate_mod(|vm| {
         crate::miniapps::design::script_mod(vm);
     });
     let mut cx = Cx::new(Box::new(|_, _| {}));
