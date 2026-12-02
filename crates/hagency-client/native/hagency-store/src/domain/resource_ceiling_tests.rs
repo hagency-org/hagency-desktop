@@ -90,11 +90,6 @@ const RAW_READS: &[(&str, usize, &str)] = &[
         "an Agent budget head's own allocation ceiling, not the resource maximum",
     ),
     (
-        "hagency/src/console/authority.rs",
-        1,
-        "console configure command's CeilingChange input",
-    ),
-    (
         "hagency/src/console/native/owner_grant.rs",
         1,
         "budget.pool.ceiling of a budget computed from effective_ceiling",
