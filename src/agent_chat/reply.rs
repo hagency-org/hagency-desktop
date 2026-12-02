@@ -237,19 +237,22 @@ impl AgentReply {
             }
         }
         let status = self.view.label(cx, ids!(stream_status));
-        status.set_visible(cx, active || self.reveal.stalled);
-        status.set_text(
-            cx,
-            &if self.reveal.stalled {
-                crate::i18n::tr("Response paused; waiting for an update").to_owned()
-            } else {
-                format!(
-                    "{}{}",
-                    crate::i18n::tr("Receiving response"),
-                    ".".repeat(self.phase % 3 + 1)
-                )
-            },
-        );
+        let show_status = active || self.reveal.stalled;
+        status.set_visible(cx, show_status);
+        if show_status {
+            status.set_text(
+                cx,
+                &if self.reveal.stalled {
+                    crate::i18n::tr("Response paused; waiting for an update").to_owned()
+                } else {
+                    format!(
+                        "{}{}",
+                        crate::i18n::tr("Receiving response"),
+                        ".".repeat(self.phase % 3 + 1)
+                    )
+                },
+            );
+        }
     }
 }
 impl Widget for AgentReply {
@@ -343,6 +346,13 @@ impl AgentReplyRef {
     }
     pub fn hide(&self, cx: &mut Cx) {
         if let Some(mut inner) = self.borrow_mut() {
+            if !inner.view.visible()
+                && inner.identity.is_empty()
+                && inner.timer.0 == 0
+                && inner.rendered.is_none()
+            {
+                return;
+            }
             inner.view.html_or_plaintext(cx, ids!(agent_reply_body)).clear_selection(cx);
             cx.stop_timer(inner.timer);
             inner.timer = Timer::empty();
@@ -468,5 +478,29 @@ mod tests {
         assert!(!content_is_live(
             &serde_json::json!({"org.matrix.msc4357.live": "invalid"})
         ));
+    }
+    #[test]
+    fn hiding_an_already_hidden_reply_schedules_no_redraw() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let reply = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, {mod.widgets.AgentReply {}});
+            let widget = WidgetRef::script_from_value(vm, value);
+            widget.register_as_ui_root(vm);
+            widget.as_agent_reply()
+        });
+        reply.populate(&mut cx, "account|room|ev1".into(), "hello", None, false, false);
+        reply.hide(&mut cx);
+        cx.new_draw_event = DrawEvent::default();
+        // Repeating hide() on an already-hidden reply (as RoomScreen does for non-agent rows)
+        // must not schedule a follow-up frame.
+        reply.hide(&mut cx);
+        assert!(!cx.new_draw_event.will_redraw());
+        // Clearing selection on an unselected HtmlOrPlaintext must also schedule no redraw.
+        if let Some(inner) = reply.borrow() {
+            inner.view.html_or_plaintext(&mut cx, ids!(agent_reply_body)).clear_selection(&mut cx);
+        }
+        assert!(!cx.new_draw_event.will_redraw());
     }
 }

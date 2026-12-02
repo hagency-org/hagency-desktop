@@ -256,6 +256,11 @@ let t_six=[
     t_mine("m5","expired",4000,"Echo Bot","Pool Alpha","p1",nil),
     t_mine("m6","rejected",6000,"Foxtrot Bot","Beta Pool","p3",nil)
 ]
+// Two local Agents, one running here and one on another device. They have no request time.
+let t_local=[
+    {id:"l2" displayName:"kilo bot" state:"active" generation:1 executionDeviceId:"device" local:{here:true service:{state:"running"}}},
+    {id:"l1" displayName:"Juliet Bot" state:"active" generation:1 executionDeviceId:"other" local:{here:false service:{state:"stopped"}}}
+]
 let t_other=t_req("x1","approved",7000,"Other Bot","@other:test","Pool Alpha")
 H.pool_agents=[] for q in t_six {H.pool_agents.push(q)} H.pool_agents.push(t_other)
 H.pool_agent_after=nil H.ux.inboxReady=true H.pool_draft=nil H.local_list=[]
@@ -276,11 +281,32 @@ t_mv=A.my_agents_view()
 assert(t_m.query=="beta POOL" && t_mv.counts.all==3 && t_mv.counts.using==1 && t_mv.counts.removed==1 && t_mv.counts.pending==0)
 A.my_agents_search("") t_m.order="new"
 
-// The page: its section says Agents, then the search, the five lists, and the order.
+// Local Agents join the list: first on All, by name, and alone on Local. They are on no
+// other list. A search finds one by name, and "Local" finds them all.
+H.local_list=t_local
+t_mv=A.my_agents_view()
+assert(t_mv.total==8 && t_mv.counts.all==8 && t_mv.counts.local==2 && t_mv.counts.pending==1 && t_mv.shown==8)
+assert(t_mv.locals.len()==2 && t_mv.locals[0].id=="l1" && t_mv.locals[1].id=="l2" && t_mv.rows.len()==6)
+A.my_agents_filter("local") t_mv=A.my_agents_view() assert(t_mv.locals.len()==2 && t_mv.rows.len()==0 && t_mv.shown==2)
+A.my_agents_filter("using") t_mv=A.my_agents_view() assert(t_mv.locals.len()==0 && t_mv.rows.len()==1)
+A.my_agents_filter("all") A.my_agents_search("KILO") t_mv=A.my_agents_view()
+assert(t_mv.counts.all==1 && t_mv.counts.local==1 && t_mv.locals[0].id=="l2" && t_mv.rows.len()==0)
+A.my_agents_search(A.t("local","本地")) t_mv=A.my_agents_view() assert(t_mv.counts.all==2 && t_mv.counts.local==2)
+A.my_agents_search("")
+
+// The page: one list under its title, whose button adds a local Agent, then the search, the
+// six lists and the order.
 H.page="pool_agents"
 let t_ap=t_draw_applicant()
-assert(has(A.t("PROJECT AGENTS","项目 Agent")) && !has("项目 Agent · 组织资源池"))
-assert(has(A.t("All 6","全部 6")) && has(A.t("Awaiting 1","待审批 1")) && has(A.t("In Use 1","使用中 1")) && has(A.t("Removed 2","已移除 2")) && has(A.t("Expired 1","已过期 1")))
+assert(!has(A.t("PROJECT AGENTS","项目 Agent")) && !has(A.t("Run a local Agent","运行本地 Agent")) && find(t_ap,"local_add")!=nil)
+assert(has(A.t("All 8","全部 8")) && has(A.t("Local 2","本地 2")) && has(A.t("Awaiting 1","待审批 1")) && has(A.t("In Use 1","使用中 1")) && has(A.t("Removed 2","已移除 2")) && has(A.t("Expired 1","已过期 1")))
+assert(has(A.t("ALL AGENTS · 8","全部 Agent · 8")) && at("Juliet Bot")>=0 && at("Juliet Bot")<at("kilo bot") && at("kilo bot")<at("Foxtrot Bot"))
+assert(has(A.t("Running · This device","运行中 · 本机")) && has(A.t("On another device","在其他设备上")) && has(A.t("Local · your own model account","本地 · 你自己的模型账号")))
+find(t_ap,"my_agents_local").on_click() assert(t_m.filter=="local")
+t_ap=t_draw_applicant()
+assert(has(A.t("LOCAL · 2","本地 · 2")) && has("kilo bot") && !has("Beta Bot") && find(t_ap,"my_agents_order")==nil)
+t_m.filter="all" H.local_list=[]
+t_ap=t_draw_applicant()
 assert(has(A.t("ALL AGENTS · 6","全部 Agent · 6")) && has(A.t("Newest first","最新在前")))
 assert(at("Foxtrot Bot")>=0 && at("Foxtrot Bot")<at("Alpha Bot") && !has("Other Bot"))
 assert(has(A.t("WHAT EACH LIST SHOWS","各列表显示什么")))
@@ -299,10 +325,24 @@ t_m.filter="pending" H.pool_agents=[t_six[1]]
 t_ap=t_draw_applicant()
 assert(has(A.t("Nothing awaiting approval","没有等待审批的 Agent")) && has(A.t("Show All Agents","显示全部 Agent")))
 find(t_ap,"my_agents_reset").on_click() assert(t_m.filter=="all")
-// No Agents at all: no search or lists.
+// Local, with no local Agent: the way to add one here; where this computer can't run one, why.
+t_m.filter="local"
+t_ap=t_draw_applicant()
+assert(has(A.t("No local Agents yet","还没有本地 Agent")) && find(t_ap,"my_agents_local_first")!=nil && find(t_ap,"my_agents_reset")==nil)
+H.session.localAgentsHere=false H.session.localAgentsNeed="other_account"
+t_ap=t_draw_applicant()
+assert(has(A.t("No local Agents on this computer","这台电脑不能运行本地 Agent")) && has(A.local_need_text()) && find(t_ap,"my_agents_local_first")==nil && find(t_ap,"local_add")==nil && find(t_ap,"my_agents_reset")!=nil)
+H.session.localAgentsHere=true H.session.localAgentsNeed="" t_m.filter="all"
+// No Agents at all: no search or lists, but the two ways to one.
 H.pool_agents=[]
 t_ap=t_draw_applicant()
-assert(find(t_ap,"my_agents_search")==nil && find(t_ap,"my_agents_all")==nil && has(A.t("No project Agents yet","还没有项目 Agent")))
+assert(find(t_ap,"my_agents_search")==nil && find(t_ap,"my_agents_all")==nil && !has(A.t("No project Agents yet","还没有项目 Agent")))
+assert(has(A.t("Add Local Agent","添加本地 Agent")) && has(A.t("Request an Agent from a Pool","向资源池申请 Agent")) && find(t_ap,"my_agents_local_first")!=nil && find(t_ap,"my_agents_to_pools")!=nil)
+assert(has(A.t("HOW TO GET AN AGENT","怎么获得 Agent")) && has(A.t("Add a local Agent","添加本地 Agent")) && has(A.t("WHAT EACH LIST SHOWS","各列表显示什么")))
+H.session.localAgentsHere=false
+t_ap=t_draw_applicant()
+assert(has(A.t("No local Agents on this computer","这台电脑不能运行本地 Agent")) && find(t_ap,"my_agents_local_first")==nil && find(t_ap,"local_add")==nil && find(t_ap,"my_agents_to_pools")!=nil)
+H.session.localAgentsHere=true
 t_m.order="new"
 
 // An applicant's Resource Pools: Open, Requested and Not Open, by name, and a search.
@@ -335,6 +375,19 @@ let t_cp=t_draw_applicant()
 assert(has(A.t("All 3","全部 3")) && has(A.t("Open 2","可申请 2")) && has(A.t("Requested 2","已申请 2")) && has(A.t("Not Open 1","未开放 1")))
 assert(has(A.t("ALL POOLS · 3","全部资源池 · 3")) && has(A.t("Name A–Z","名称 A–Z")))
 assert(at("alpha pool")>=0 && at("alpha pool")<at("Beta Pool") && at("Beta Pool")<at("Zeta Pool"))
+// Above the pools, this computer: a local Agent needs no request. Where this computer can't run
+// one, the row says why and offers nothing.
+assert(has(A.t("THIS COMPUTER","这台电脑")) && has(A.t("Local Agents","本地 Agent")) && find(t_cp,"pool_local_add")!=nil && !has(A.t("Not here","不可用")))
+assert(at(A.t("THIS COMPUTER","这台电脑"))<at(A.t("All 3","全部 3")))
+H.local_list=t_local t_cp=t_draw_applicant()
+// Only the ones on this computer: Juliet runs on another device.
+assert(has(A.t("My Agents: ","我的 Agent：")+"kilo bot") && A.my_local_names()=="kilo bot")
+H.local_list=[{id:"l3" displayName:"Mike Bot" state:"active" generation:1 executionDeviceId:"device" local:nil}] t_cp=t_draw_applicant()
+assert(A.my_local_names()=="" && !has(A.t("My Agents: ","我的 Agent：")))
+H.local_list=t_local
+H.session.localAgentsHere=false H.session.localAgentsNeed="other_account" t_cp=t_draw_applicant()
+assert(has(A.local_need_short()) && has(A.t("Not here","不可用")) && find(t_cp,"pool_local_add")==nil)
+H.session.localAgentsHere=true H.session.localAgentsNeed="" H.local_list=[] t_cp=t_draw_applicant()
 find(t_cp,"pool_cat_closed").on_click() assert(t_c.filter=="closed")
 t_cp=t_draw_applicant() assert(has("alpha pool") && !has("Zeta Pool") && has(A.t("NOT OPEN · 1","未开放 · 1")))
 find(t_cp,"pool_cat_search").on_return("zzz")
@@ -353,11 +406,20 @@ assert(calls.len()==1 && calls[0].service=="hagency.pools.list" && calls[0].args
 calls[0].done({is_ok:true data:{items:[{id:"q1" label:"Q1" ownerMxid:"@o:test" canRequest:true capabilities:[] publishedTokens:nil}] nextAfter:"n1"}})
 assert(calls.len()==2 && calls[1].service=="hagency.pools.list" && calls[1].args.after=="n1")
 calls[1].done({is_ok:true data:{items:[{id:"q2" label:"Q2" ownerMxid:"@o:test" canRequest:false capabilities:[] publishedTokens:nil}] nextAfter:nil}})
-assert(H.pool_rows.len()==2 && H.pool_after==nil && calls.len()==3 && calls[2].service=="hagency.pools.agents.list" && calls[2].args.after==nil && calls[2].args.needsMyAction==false)
-calls[2].done({is_ok:true data:{items:[t_six[0]] nextAfter:"m1"}})
-assert(calls.len()==4 && calls[3].args.after=="m1" && !H.ux.inboxReady)
-calls[3].done({is_ok:true data:{items:[t_six[1],t_six[2]] nextAfter:nil}})
+// The pools page reads the local Agents too, for the row above the pools.
+assert(H.pool_rows.len()==2 && H.pool_after==nil && calls.len()==4 && calls[2].service=="hagency.personal_agents.list" && calls[2].args.after==nil)
+assert(calls[3].service=="hagency.pools.agents.list" && calls[3].args.after==nil && calls[3].args.needsMyAction==false)
+calls[3].done({is_ok:true data:{items:[t_six[0]] nextAfter:"m1"}})
+assert(calls.len()==5 && calls[4].args.after=="m1" && !H.ux.inboxReady)
+calls[4].done({is_ok:true data:{items:[t_six[1],t_six[2]] nextAfter:nil}})
 assert(H.pool_agents.len()==3 && H.pool_agent_after==nil && H.ux.inboxReady)
+// Local Agents are read a page at a time as well, then each one's status.
+calls[2].done({is_ok:true data:{protocol:"hagency-personal-settings-v1" items:[t_local[0]] nextAfter:"l2"}})
+assert(H.local_list.len()==0 && calls.len()==6 && calls[5].service=="hagency.personal_agents.list" && calls[5].args.after=="l2")
+calls[5].done({is_ok:true data:{protocol:"hagency-personal-settings-v1" items:[t_local[1]] nextAfter:nil}})
+assert(H.local_list.len()==2 && calls.len()==8 && calls[6].service=="hagency.personal_agents.status" && calls[6].args.id=="l2" && calls[7].args.id=="l1")
+calls[6].done({is_ok:true data:{here:true service:{state:"running"}}})
+assert(H.local_list[0].local.service.state=="running" && H.local_list[1].local==nil)
 // The automatic read replaces a list that fits on one page, and reads a longer one again behind it.
 H.page="pool_agents" calls.clear()
 let t_mp=A.web_refresh_plan()

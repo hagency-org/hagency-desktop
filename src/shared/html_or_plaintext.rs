@@ -1023,8 +1023,16 @@ impl HtmlOrPlaintext {
     }
 
     pub fn clear_selection(&mut self, cx: &mut Cx) {
-        self.mouse_selection = None;
-        self.with_flow(cx, |flow, cx| { flow.clear_selection(); flow.redraw(cx); });
+        let had_mouse = self.mouse_selection.take().is_some();
+        self.with_flow(cx, |flow, cx| {
+            let had_selection = flow.has_selection();
+            flow.clear_selection();
+            // Avoid scheduling a follow-up frame when called on an already-unselected
+            // widget during draw_walk (e.g. hiding/repopulating cached timeline rows).
+            if had_mouse || had_selection {
+                flow.redraw(cx);
+            }
+        });
     }
 }
 

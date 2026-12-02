@@ -68,6 +68,9 @@ pub fn script_mod(vm: &mut makepad_widgets::ScriptVm) {
         makepad_widgets::widget_async::register_splash_isolate_mod(crate::theme::script_mod);
         makepad_widgets::widget_async::register_splash_isolate_mod(crate::i18n::script_mod);
         makepad_widgets::widget_async::register_splash_isolate_mod(|vm| {
+            crate::shared::paced_spinner::script_mod(vm);
+        });
+        makepad_widgets::widget_async::register_splash_isolate_mod(|vm| {
             design::install_system_cjk_fallback(vm);
             design::script_mod(vm);
         });

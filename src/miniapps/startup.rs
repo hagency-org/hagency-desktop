@@ -213,6 +213,9 @@ host.request("fixture.pending", {}, fn(result){ ui.content.reply.set_text("origi
         makepad_widgets::widget_async::register_splash_isolate_mod(crate::theme::script_mod);
         makepad_widgets::widget_async::register_splash_isolate_mod(crate::i18n::script_mod);
         makepad_widgets::widget_async::register_splash_isolate_mod(|vm| {
+            crate::shared::paced_spinner::script_mod(vm);
+        });
+        makepad_widgets::widget_async::register_splash_isolate_mod(|vm| {
             crate::miniapps::design::script_mod(vm);
         });
         let (mut cx, mut panel, _directory) = fixture();
@@ -563,5 +566,222 @@ host.request("fixture.pending",{},fn(result){ui.content.reply.set_text("original
             .unwrap();
         assert!(!hagency_root_installed(&panel.view.splash(&cx, ids!(card))));
         panel.stop(&mut cx);
+    }
+
+    #[test]
+    fn shipped_hagency_bundle_uses_paced_spinners_and_deduplicates_pool_meta() {
+        makepad_widgets::widget_async::set_splash_bail_on_uncaught_error(true);
+        makepad_widgets::widget_async::register_splash_isolate_mod(crate::theme::script_mod);
+        makepad_widgets::widget_async::register_splash_isolate_mod(crate::i18n::script_mod);
+        makepad_widgets::widget_async::register_splash_isolate_mod(|vm| {
+            crate::shared::paced_spinner::script_mod(vm);
+        });
+        makepad_widgets::widget_async::register_splash_isolate_mod(|vm| {
+            crate::miniapps::design::script_mod(vm);
+        });
+        let source = include_str!("../../apps/hagency/bundle/main.splash");
+        assert!(
+            !source.contains("mod.widgets.LoadingSpinner"),
+            "shipped bundle must use PacedLoadingSpinner rather than raw 120Hz LoadingSpinner"
+        );
+        assert!(source.contains("mod.widgets.PacedLoadingSpinner"));
+        let manifest = octosense_app_contract::parse(include_str!(
+            "../../apps/hagency/bundle/manifest.json"
+        ))
+        .unwrap();
+        let (mut cx, mut panel, directory) = fixture();
+        panel.lease = Some(lease());
+        let card = panel.view.splash(&cx, ids!(card));
+        card.set_sandbox_dir(&mut cx, Some(directory.path().join("sandbox")));
+        card.set_storage_quota(&mut cx, Some(1024 * 1024));
+        card.set_host_caps(&mut cx, manifest.capabilities.clone());
+        card.set_policy(&mut cx, Some(vec![]), Some(50_000_000));
+        card.set_time_budget(&mut cx, Some(SYSTEM_APP_TIME_BUDGET));
+        let started = std::time::Instant::now();
+        panel
+            .install_script_source(&mut cx, source)
+            .expect("shipped Hagency bundle must install cleanly with PacedLoadingSpinner");
+        let eval_ms = started.elapsed().as_millis();
+        eprintln!("shipped hagency bundle Splash install: {eval_ms} ms");
+        assert!(hagency_root_installed(&card));
+        panel.stop(&mut cx);
+
+        // Now drive a real 6-pool owner boot + Resources navigation inside a rooted Splash VM
+        // (matching agent_capabilities_tests so ui.heading / ui.content resolve in cx.widget_tree()).
+        let card = cx.with_vm(|vm| {
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = vm.eval(script! {use mod.prelude.widgets.* use mod.widgets.* Splash{width:Fill height:Fill}});
+            let widget = WidgetRef::script_from_value(vm, value);
+            widget.register_as_ui_root(vm);
+            assert!(vm.take_errors().is_empty());
+            widget.as_splash()
+        });
+        card.set_sandbox_dir(&mut cx, Some(directory.path().join("sandbox")));
+        card.set_storage_quota(&mut cx, Some(1024 * 1024));
+        card.set_host_caps(&mut cx, manifest.capabilities);
+        card.set_policy(&mut cx, Some(vec![]), Some(50_000_000));
+        card.set_time_budget(&mut cx, Some(SYSTEM_APP_TIME_BUDGET));
+        let harness = format!(
+            "{source}\nlet perf_probe_connect = fn(){{ A.connect() }}\nlet perf_probe_resources = fn(){{ A.navigate(\"resources\") }}\n"
+        );
+        card.set_text(&mut cx, &harness);
+        assert!(hagency_root_installed(&card));
+        assert!(
+            !cx.widget_tree()
+                .find_within(card.widget_uid(), ids!(heading))
+                .is_empty(),
+            "widget tree must materialize heading before calling script helpers"
+        );
+        let heap = card.isolate_heap_key(&mut cx).unwrap();
+
+        let mut resources = Vec::new();
+        let mut connections = Vec::new();
+        let mut pools = Vec::new();
+        for i in 1..=6 {
+            let rid = format!("resource_{i}");
+            let cid = format!("pool_{i}");
+            resources.push(serde_json::json!({
+                "id": rid,
+                "revision": format!("rev-{i}"),
+                "model": "gpt-5.3-codex",
+                "framework": "codex",
+                "reasoning": "medium",
+                "published": true,
+                "capabilities": ["coding"],
+                "localName": {"name": format!("Pool {i}"), "revision": 1},
+                "budget": {
+                    "remainingTokens": 8_000_000,
+                    "reserved": 2_000_000,
+                    "pool": {"ceiling": 10_000_000, "committed": 2_000_000, "period": "monthly"},
+                    "seat": {"quota": 50_000_000}
+                },
+                "usage": {"spent": 100_000, "spend_period_key": "2026-12"}
+            }));
+            connections.push(serde_json::json!({
+                "id": cid,
+                "label": format!("Pool {i}"),
+                "resourceId": format!("resource_{i}"),
+                "ownerMxid": "@owner:example.org",
+                "coordinatorMxid": "@owner:example.org",
+                "executorDeviceId": "device-1",
+                "executorGeneration": 1,
+                "state": "admitted",
+                "runtime": "codex",
+                "capabilities": ["coding"],
+                "verification": null
+            }));
+            pools.push(serde_json::json!({
+                "id": format!("pool_{i}"),
+                "label": format!("Pool {i}"),
+                "ownerMxid": "@owner:example.org",
+                "revision": 1,
+                "grantRevision": 1,
+                "publishedTokens": 10_000_000,
+                "perRequestTokens": 2_500_000,
+                "currentPeriodEndMs": 1_800_000_000_000i64,
+                "canRequest": true,
+                "blockingReason": null,
+                "capabilities": ["coding"]
+            }));
+        }
+
+        let mut service_counts = std::collections::HashMap::<String, usize>::new();
+        let mut peak_batch = 0usize;
+        let drain = |cx: &mut Cx,
+                     service_counts: &mut std::collections::HashMap<String, usize>,
+                     peak_batch: &mut usize| {
+            for _ in 0..40 {
+                let batch = take_splash_host_requests_for(&[heap]);
+                if batch.is_empty() {
+                    break;
+                }
+                *peak_batch = (*peak_batch).max(batch.len());
+                for req in batch {
+                    *service_counts.entry(req.service.clone()).or_default() += 1;
+                    let reply = match req.service.as_str() {
+                        "hagency.session" => serde_json::json!({
+                            "protocol": "hagency-management-v1",
+                            "account": "@owner:example.org",
+                            "administrator": "@owner:example.org",
+                            "device": "device-1",
+                            "deviceGeneration": 1,
+                            "canAdmitResources": true,
+                            "features": ["resource-pool-agents-v1", "pool-grant-succession-v1"]
+                        }),
+                        "hagency.intent.pending" => serde_json::json!({"commands": []}),
+                        "hagency.accounts.list" => serde_json::json!({
+                            "protocol": "hagency-management-v1",
+                            "accounts": [{
+                                "id": "acct_1",
+                                "resourceCount": 6,
+                                "readiness": "subscription",
+                                "kind": "local_configuration",
+                                "runtime": "codex",
+                                "state": "active",
+                                "revision": "rev-1"
+                            }],
+                            "account": null,
+                            "resources": [],
+                            "nextAfter": null
+                        }),
+                        "hagency.resources.list" => serde_json::json!({"resources": resources, "nextAfter": null}),
+                        "hagency.connections.list" => serde_json::json!({"items": connections, "nextAfter": null, "observedAtMs": 1_796_230_000_000i64}),
+                        "hagency.pools.list" => serde_json::json!({"items": pools, "nextAfter": null}),
+                        "hagency.pools.agents.list" => serde_json::json!({"items": [], "nextAfter": null}),
+                        "hagency.shared_approvals.list" => serde_json::json!({"approvals": []}),
+                        "hagency.tool_approvals.list" => serde_json::json!({"approvals": [], "observedAtMs": 1_796_230_000_000i64, "nextAfter": null}),
+                        "hagency.alerts.list" => serde_json::json!({"alerts": [], "nextAfter": null}),
+                        "hagency.stopped.list" => serde_json::json!({"dispatches": [], "nextAfter": null}),
+                        "hagency.workspaces.list" => serde_json::json!({"workspaces": [], "nextAfter": null}),
+                        _ => serde_json::json!({}),
+                    };
+                    splash_host_respond(cx, heap, req.req_id, Ok(&reply.to_string()));
+                }
+                cx.handle_script_tasks();
+            }
+        };
+
+        assert!(card.call_script_fn(&mut cx, id!(perf_probe_connect), &[]));
+        cx.handle_script_tasks();
+        drain(&mut cx, &mut service_counts, &mut peak_batch);
+
+        if service_counts.get("hagency.resources.list").copied().unwrap_or(0) == 0 {
+            assert!(card.call_script_fn(&mut cx, id!(perf_probe_resources), &[]));
+            cx.handle_script_tasks();
+            drain(&mut cx, &mut service_counts, &mut peak_batch);
+        }
+        eprintln!("shipped hagency Splash 6-pool RPC counts={service_counts:?} peak_batch={peak_batch}");
+        assert_eq!(
+            service_counts.get("hagency.resources.list").copied().unwrap_or(0),
+            1,
+            "resources list should load once"
+        );
+        assert_eq!(
+            service_counts.get("hagency.shared_approvals.list").copied().unwrap_or(0),
+            1,
+            "shared_approvals.list must be deduplicated to 1 call across 6 pools"
+        );
+        assert_eq!(
+            service_counts.get("hagency.tool_approvals.list").copied().unwrap_or(0),
+            6,
+            "each pool checks its own tool approvals once"
+        );
+        assert_eq!(
+            service_counts.get("hagency.alerts.list").copied().unwrap_or(0),
+            6
+        );
+        assert_eq!(
+            service_counts.get("hagency.stopped.list").copied().unwrap_or(0),
+            6
+        );
+        assert_eq!(
+            service_counts.get("hagency.workspaces.list").copied().unwrap_or(0),
+            6
+        );
+        assert!(
+            peak_batch >= 4,
+            "pool_meta_load must issue concurrent RPCs (peak_batch={peak_batch})"
+        );
+        card.set_text(&mut cx, "");
     }
 }

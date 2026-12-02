@@ -130,6 +130,7 @@ mod account_enrollment;
 mod claude_account;
 mod codex_account;
 mod octos_account;
+mod probe_cache;
 pub use hagency_store::owner_resources::NamespaceEnrollment;
 mod resource_onboarding;
 use super::*;
@@ -1358,6 +1359,7 @@ struct Inner {
     /// A test's stand-in for the Codex executable the provider probes run.
     #[cfg(test)]
     codex_executable: StdMutex<Option<std::path::PathBuf>>,
+    provider_probe_cache: StdMutex<probe_cache::ProviderProbeCache>,
     managed_runtime: managed_runtime::Manager,
     shared_execution: shared_execution::Manager,
 }
@@ -1525,6 +1527,7 @@ impl NativeOwner {
             configuration_custody: Default::default(),
             #[cfg(test)]
             codex_executable: StdMutex::new(None),
+            provider_probe_cache: StdMutex::new(probe_cache::ProviderProbeCache::default()),
             callback_task: StdMutex::new(None),
             matrix_source: StdMutex::new(None),
             management: management::Registry::default(),

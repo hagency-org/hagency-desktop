@@ -222,6 +222,22 @@ impl NativeManagement {
         session
             .authorize(&context, Permission::ReadAccountModels)
             .map_err(store_error)?;
+        let paths = self.codex_current(&context, &input.expected_revision).await?;
+        let executable = self.codex_executable()?;
+        let cache_key =
+            super::probe_cache::codex_models_key(&paths, &input.expected_revision, &executable);
+        let cached = self
+            .owner
+            .0
+            .provider_probe_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_codex_models(&cache_key, Instant::now());
+        if let Some(provider) = cached {
+            return Ok(json!({"protocol":hagency_store::management::PROTOCOL,"accountId":input.account_id,
+                "revision":input.expected_revision,"enrollmentReady":self.account_enrollment_ready(),
+                "provider":provider}));
+        }
         let observed = self.codex_catalog(&context, &input.expected_revision).await;
         let (fresh, live) = self.authorized().await?;
         if fresh != context {
@@ -231,6 +247,12 @@ impl NativeManagement {
             .map_err(store_error)?;
         let projected = super::resource_onboarding::projection("codex", &json!(observed?));
         let provider = json!({"runtime":"codex","connected":true,"models":projected["models"]});
+        self.owner
+            .0
+            .provider_probe_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .put_codex_models(cache_key, provider.clone(), Instant::now());
         Ok(json!({"protocol":hagency_store::management::PROTOCOL,"accountId":input.account_id,
             "revision":input.expected_revision,"enrollmentReady":self.account_enrollment_ready(),
             "provider":provider}))
