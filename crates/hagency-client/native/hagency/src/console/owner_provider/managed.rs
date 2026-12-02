@@ -144,6 +144,50 @@ pub(in crate::console) async fn inspect_resource(
     result
 }
 
+/// The owner's own Codex home from `paths`, which only the owner's choice to
+/// connect it selects: its model catalog, read as `inspect_models` reads a
+/// namespace's. No login, logout, thread or turn RPCs.
+pub(in crate::console) async fn inspect_original_models(
+    paths: &ProviderPaths,
+    provider: &OwnerProvider,
+    executable: &Path,
+) -> Result<ProviderStatus, ProviderError> {
+    let tasks = &provider.tasks;
+    let _activity = tasks.enter().map_err(|_| failure(409, "provider_closing"))?;
+    selected_reference(&paths.codex_home, paths.shared)?;
+    let mut process = Process::spawn_inner(paths, executable, true, tasks).await?;
+    let result = tokio::time::timeout(
+        Duration::from_secs(25),
+        identity::inspect_models(&mut process, paths),
+    )
+    .await
+    .map_err(|_| failure(504, "provider_catalog_timeout"))
+    .and_then(|v| v);
+    // Do not return a successful snapshot without observing child cleanup.
+    stop_probe(&mut process).await?;
+    selected_reference(&paths.codex_home, paths.shared)?;
+    result
+}
+/// The account and catalog of the owner's own Codex home, as
+/// `inspect_resource` reads a namespace's, for a pool made from it.
+#[cfg(feature = "resource-adoption")]
+pub(in crate::console) async fn inspect_original_resource(
+    paths: &ProviderPaths,
+    provider: &OwnerProvider,
+    executable: &Path,
+    deadline: std::time::Instant,
+) -> Result<(hagency_store::owner_resources::VerifiedProviderAccount, ProviderStatus), ProviderError> {
+    let tasks = &provider.tasks;
+    let _activity = tasks.enter().map_err(|_| failure(409, "provider_closing"))?;
+    if deadline <= std::time::Instant::now() { return Err(failure(409, "provider_identity_unavailable")); }
+    let mut process = Process::spawn_inner(paths, executable, true, tasks).await?;
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now()).min(Duration::from_secs(25));
+    let result = tokio::time::timeout(remaining, identity::inspect_resource(&mut process, paths, deadline))
+        .await.map_err(|_| failure(504, "provider_identity_timeout")).and_then(|v| v);
+    stop_probe(&mut process).await?;
+    if deadline <= std::time::Instant::now() { return Err(failure(409, "provider_identity_unavailable")); }
+    result
+}
 /// Read current plan/quota in the attested resource namespace, without login
 /// or a model turn. Keep child custody until termination is observed.
 #[cfg(any(unix, test))]

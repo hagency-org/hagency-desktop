@@ -8,7 +8,6 @@
     "hagency.session",
     "hagency.accounts.list",
     "hagency.accounts.get",
-    "hagency.accounts.prepare",
     "hagency.resources.list",
     "hagency.resources.get",
     "hagency.connections.list",
@@ -84,10 +83,8 @@
     "hagency.personal_agents.rules.edit",
     "hagency.agents.control.readiness",
     "hagency.agents.control.set",
-    "hagency.accounts.login",
     "hagency.accounts.models",
     "hagency.accounts.enroll",
-    "hagency.accounts.retire",
     "hagency.alerts.list",
     "hagency.alerts.get",
     "hagency.alerts.triage",
@@ -163,7 +160,7 @@
   ],
   "id": "im.palpo.operations",
   "integrity": {
-    "bundle_blake3": "afea24b6e4b24d8646e7e533e4970df6be27aa7e942362d69665c050b1fc75c6"
+    "bundle_blake3": "6a48c90f9d6dca523722ddc11374464f1dcff3ed296ece5b7c728f7bf4e5fe4a"
   },
   "name": "Hagency",
   "requires": [

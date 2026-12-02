@@ -805,12 +805,13 @@ impl DomainRepository {
                 };
                 let mut r = configured(preset_id)?;
                 let mut same = taken(&tx, &r)?;
-                // The owner's Claude Code configuration has no sign-in folder
-                // to tell its pools apart: the account, model and reasoning
-                // name the first pool only. One that differs from it (another
-                // maximum, or the first was published, changed or deleted) is
-                // a pool of its own, named by the command that asks for it.
-                if same == Some(false) && namespace.is_none() && proof.claude.is_some() {
+                // The owner's own Claude Code configuration and Codex sign-in
+                // have no sign-in folder to tell their pools apart: the
+                // account, model and reasoning name the first pool only. One
+                // that differs from it (another maximum, or the first was
+                // published, changed or deleted) is a pool of its own, named
+                // by the command that asks for it.
+                if same == Some(false) && namespace.is_none() {
                     definition["command"] = json!(consent.command);
                     r = configured(format!("owner_{}", canonical::digest(&definition)?))?;
                     same = taken(&tx, &r)?;

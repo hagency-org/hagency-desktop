@@ -87,8 +87,8 @@ H.enrollment_draft={account:{accountId:"login_a" expectedRevision:"original"} mo
 let saved=H.enrollment_draft.to_json()
 H.page="resources" A.owner_continue_pool()
 assert(H.page=="account_enrollment" && H.enrollment_draft.to_json()==saved && H.calls.len()==0)
-H.owner.creatingPool=true A.open_account("login_a",nil)
-assert(H.owner.accountTab=="pools" && !H.owner.creatingPool && H.enrollment_draft.to_json()==saved)
+A.open_account("login_a",nil)
+assert(H.page=="provider_account" && H.enrollment_draft.to_json()==saved)
 ''',
 
 'automatic_reads_keep_task_context': '''
@@ -250,40 +250,18 @@ assert(A.connection_status(connection)==A.t("Resource pool published","资源池
 assert(H.calls.len()==0)
 ''',
 
-'existing_account_creates_pool_without_redeclaring_shared_limit': '''
-let model={model:"gpt-6-astra" label:"Astra" sharedReasoning:["medium","high"] sharedDefaultReasoning:"medium"}
-let row={id:"account_original" revision:"account_revision" resourceCount:1}
-H.account_detail={account:row resources:[{id:"source_resource" revision:"source_revision"}]}
-H.account_models={accountId:row.id revision:row.revision enrollmentReady:true provider:{models:[model]}}
-A.choose_account_model(row,model)
-assert(H.calls[0].service=="hagency.resources.get" && H.calls[0].args.id=="source_resource")
-reply(0,{protocol:"hagency-management-v1" resource:{id:"source_resource" revision:"fresh_source_revision"} choices:[{model:model.model reasoning:"medium"}] editing:{reason:nil}})
-H.enrollment_draft.tokens="20000000"
-A.submit=fn(service,args){H.submitted={service:service args:args}}
-A.enroll_account()
-assert(H.submitted.service=="hagency.resources.create")
-assert(H.submitted.args.sourceResourceId=="source_resource" && H.submitted.args.expectedRevision=="fresh_source_revision")
-assert(H.submitted.args.ceiling.tokens==20000000 && H.submitted.args.profile.model==model.model)
-assert(H.calls.len()==1)
-''',
-'model_selection_is_independent_and_keeps_pool_amount_and_source': '''
+'model_selection_is_independent_and_keeps_pool_amount': '''
 let astra={model:"gpt-6-astra" label:"Astra" sharedReasoning:["medium","high"] sharedDefaultReasoning:"medium"}
 let terra={model:"gpt-6.1-terra" label:"Terra" sharedReasoning:["low","high"] sharedDefaultReasoning:"low"}
 let luna={model:"gpt-6-luna" label:"Luna" sharedReasoning:["medium","high"] sharedDefaultReasoning:"medium"}
-H.enrollment_draft={account:{accountId:"original" expectedRevision:"revision"} model:astra models:[astra,terra,luna] reasoning:"medium" tokens:"20000000" sourceRequired:true source:{id:"source" revision:"source_revision"}}
-let original=H.enrollment_draft.account.to_json() let source=H.enrollment_draft.source.to_json()
+H.enrollment_draft={account:{accountId:"original" expectedRevision:"revision"} model:astra models:[astra,terra,luna] reasoning:"medium" tokens:"20000000"}
+let original=H.enrollment_draft.account.to_json()
 A.enrollment_model_pick("gpt-6.1-terra")
 assert(H.enrollment_draft.model.model=="gpt-6.1-terra" && H.enrollment_draft.reasoning=="low")
 A.enrollment_model_pick("gpt-6-luna")
 assert(H.enrollment_draft.model.model=="gpt-6-luna" && H.enrollment_draft.reasoning=="medium")
-assert(H.enrollment_draft.account.to_json()==original && H.enrollment_draft.source.to_json()==source && H.enrollment_draft.tokens=="20000000")
+assert(H.enrollment_draft.account.to_json()==original && H.enrollment_draft.tokens=="20000000")
 A.enrollment_model_pick("forged") assert(H.enrollment_draft.model.model=="gpt-6-luna" && H.calls.len()==0)
-''',
-'failed_source_read_cannot_fall_back_to_first_enrollment': '''
-H.enrollment_draft={account:{accountId:"original" expectedRevision:"revision"} model:{model:"chosen" sharedReasoning:["medium"]} reasoning:"medium" tokens:"20000000" sourceRequired:true source:nil}
-A.submit=fn(service,args){H.submitted={service:service args:args}}
-H.submitted=nil A.enroll_account()
-assert(H.submitted==nil && H.notice!="")
 ''',
 'approval_exact_revision_and_owner_only': '''
 H.pool_detail={id:"request_original" revision:17 resourceOwnerMxid:"@owner:test" managerMxid:"@manager:test" canDecide:true canCancel:false canStopSupply:false}
@@ -296,7 +274,7 @@ H.entry_role="owner" H.pool_detail.canDecide=false A.pool_decide() assert(H.subm
 H.pool_detail.canDecide=true H.pool_detail.resourceOwnerMxid="@other:test" A.pool_decide() assert(H.submitted==nil)
 ''',
 'role_and_navigation_preserve_pending_work': '''
-H.pool_draft={name:"Draft" tokens:"123456"} H.command={service:"hagency.accounts.login" args:{commandId:"original"}}
+H.pool_draft={name:"Draft" tokens:"123456"} H.command={service:"hagency.accounts.enroll" args:{commandId:"original"}}
 let draft=H.pool_draft.to_json() let command=H.command.to_json()
 A.entry_choose("owner") A.entry_switch() A.entry_choose("manager")
 assert(H.pool_draft.to_json()==draft && H.command.to_json()==command && H.calls.len()==0)

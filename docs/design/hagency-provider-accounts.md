@@ -1,5 +1,30 @@
 # Provider account management
 
+## Codex sign-in belongs to the Codex CLI
+
+Codex onboarding now works as Claude Code's does. The owner signs in with the
+Codex CLI (`codex login`), then connects that local sign-in for local Agents
+("Connect my local account" in the native panel, which records
+`provider-choice.json`). Hagency neither starts, cancels nor ends a Codex sign-in.
+
+- The account list names the connected sign-in as one `local_configuration`
+  account, `account_codex`, with every Codex pool counted under it. It is not
+  listed until the owner connects it, and its revision is the connected home, not
+  what is in it.
+- Listing its models, and creating a pool from it, observe that home again at the
+  time. A pool is bound to the provider account observed when it is created.
+  Pools created again by the same saved command are new pools, as for Claude Code.
+- The Hagency bundle no longer requests `hagency.accounts.prepare`, `login` or
+  `retire`, and it no longer offers separate sign-in folders when a pool is
+  created. Those services remain in the shared app contract and the native host.
+  Pools already bound to such a folder keep running on it.
+- A coding agent's page is a single page, without tabs. It shows how the agent
+  signs in, then the pools made from it: each pool's model, whether it is
+  published, and how much of its month is left. New Pool on that page chooses
+  this agent. Last comes server access, which each pool's own page manages.
+
+The rest of this document records the earlier managed-namespace design.
+
 ## macOS credential storage repair
 
 Real Codex authorization exposed `persist_failed`: the OAuth callback completed,
