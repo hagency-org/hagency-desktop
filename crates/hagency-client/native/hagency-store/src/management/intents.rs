@@ -39,6 +39,8 @@ pub enum IntentOperation {
     ReviewStopped,
     ResolveStopped,
     ReconcileInterruptedCall,
+    // Retired with separate Codex sign-in folders: nothing saves these now. They
+    // still decode, so an old saved request can be read and discarded.
     PrepareAccount,
     RetireAccount,
     LoginAccount,
@@ -106,9 +108,7 @@ impl IntentOperation {
             Self::ReviewStopped => Permission::InspectStoppedTasks,
             Self::ResolveStopped => Permission::ResolveStoppedTasks,
             Self::ReconcileInterruptedCall => Permission::ReconcileAgentCalls,
-            Self::PrepareAccount => Permission::PrepareAccounts,
-            Self::RetireAccount => Permission::RetireAccounts,
-            Self::LoginAccount => Permission::LoginAccounts,
+            Self::PrepareAccount | Self::RetireAccount | Self::LoginAccount => Permission::ReadAccounts,
             Self::TaskCreate => Permission::CreateTasks,
             Self::TaskEdit => Permission::EditTasks,
             Self::TaskDelete => Permission::DeleteTasks,

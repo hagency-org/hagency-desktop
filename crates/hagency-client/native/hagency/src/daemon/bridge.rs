@@ -23,9 +23,7 @@ pub use grants::{
     OwnerGrantReview, OwnerGrantReviewResult, OwnerOperation, PreparedSharedSuccessor,
     SuccessorAssessment,
 };
-pub use reviews::{
-    AccountLoginAuthorization, PersonalModelReview, PersonalRulesReview, WebConnectionReview,
-};
+pub use reviews::{PersonalModelReview, PersonalRulesReview, WebConnectionReview};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(any(unix, test))]
@@ -38,8 +36,8 @@ macro_rules! operations {
         pub enum Operation { $($(#[$meta])* $name,)*
             project_setup, review_personal_model, save_personal_model, review_personal_rules, save_personal_rules,
             review_web_connection, review_web_connection_import, review_web_connection_credential,
-            apply_web_connection, download_web_connection_registration, account_login_authorization,
-            retire_account, create_resource_configuration, connect_provider, prepare_personal_workspace,
+            apply_web_connection, download_web_connection_registration,
+            create_resource_configuration, connect_provider, prepare_personal_workspace,
             edit_local_resource, enroll_account_resource,
         }
         impl Operation {
@@ -47,7 +45,7 @@ macro_rules! operations {
                 $($(#[$meta])* Self::$name => $mutation,)*
                 Self::review_personal_model | Self::review_personal_rules | Self::review_web_connection
                 | Self::review_web_connection_import | Self::review_web_connection_credential
-                | Self::download_web_connection_registration | Self::account_login_authorization => false,
+                | Self::download_web_connection_registration => false,
                 _ => true,
             }}
         }

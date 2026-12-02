@@ -55,6 +55,14 @@ assert(H.calls.len()==1 && H.calls[0].service=="hagency.inbox.list")
 assert(!H.calls[0].args.includeProjects && !H.calls[0].args.includeAllocations)
 H.callback({items:[] nextAfter:nil}) assert(H.ux.inboxReady && H.calls.len()==1)
 ''',
+    # The owner starts on Coding Agents: the New Pool form as a tab of its own,
+    # read without holding the app busy, with no Cancel or Create bar above it.
+    "owner_lands_on_coding_agents": '''
+A.entry_choose("owner")
+assert(H.page=="pool_create" && A.pool_create_tab() && !H.busy && A.entry_parent()=="accounts" && !A.page_bar_visible())
+A.pool_create_open()
+assert(H.page=="pool_create" && !A.pool_create_tab() && A.page_bar_visible())
+''',
     "navigation_matches_task": '''
 H.entry_role="owner" H.page="pool_agent" assert(A.entry_parent()=="inbox")
 H.entry_role="manager" assert(A.entry_parent()=="agents")

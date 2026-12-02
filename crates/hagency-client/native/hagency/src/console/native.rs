@@ -125,23 +125,18 @@ pub use hagency_store::management::{ToolApprovalQuery, ToolApprovalLookup, ToolA
 pub use hagency_store::management::{ResourceApprovalBinding, ResourceApprovalBindingPage, ResourceApprovalBindingQuery, RetireResourceApprovalBinding, RetiredResourceApprovalBinding};
 mod alert_observer;
 pub use hagency_store::management::{ResourceAlert, ResourceAlertPage, ResourceAlertQuery, ResourceAlertDetail, ResourceAlertDetailQuery, ResourceAlertNote, TriageResourceAlert};
-mod account_preparation;
-mod account_retirement;
-mod account_login;
 mod account_models;
 mod account_enrollment;
 mod claude_account;
 mod codex_account;
 mod octos_account;
 pub use hagency_store::owner_resources::NamespaceEnrollment;
-pub use account_login::AccountLoginAuthorization;
 mod resource_onboarding;
 use super::*;
 use crate::owner_host::OwnerHost;
 pub use hagency_store::management::{
     Permission as ManagementPermission, PublishResource,
-    AccountInventory, AccountInventoryQuery, AccountSummary, PrepareAccount, AccountPreparation, RetireAccount, AccountRetirement,
-    AccountLoginRequest, AccountLoginStatus, AccountModelQuery,
+    AccountInventory, AccountInventoryQuery, AccountSummary, AccountModelQuery,
     RenameResource, EditLocalResource, CreateResourceConfiguration, ResourceDetail, ResourceDetailQuery, ResourceNameResult, ResourcePage,
     CeilingAmendment, CeilingAmendmentBlocker,
     ResourceQuery,
@@ -752,7 +747,7 @@ mod said_tests {
         "shared_execution_enrollment_changed", "shared_execution_event_unknown",
         "shared_execution_expired", "shared_execution_identity_failed",
         "shared_execution_initialize_failed", "shared_execution_launch_unavailable",
-        "shared_execution_matrix_unavailable", "shared_execution_namespace_unavailable",
+        "shared_execution_matrix_unavailable",
         "shared_execution_outcome_unknown", "shared_execution_resource_changed",
         "shared_execution_thread_unknown", "shared_execution_ticket_expired",
         "shared_file_response_failed", "shared_file_tool_unavailable",
@@ -1360,13 +1355,14 @@ struct Inner {
     callback_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     matrix_source: StdMutex<Option<Arc<dyn MatrixTokenSource>>>,
     management: management::Registry,
-    account_logins: account_login::Manager,
+    /// A test's stand-in for the Codex executable the provider probes run.
+    #[cfg(test)]
+    codex_executable: StdMutex<Option<std::path::PathBuf>>,
     managed_runtime: managed_runtime::Manager,
     shared_execution: shared_execution::Manager,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
-        self.account_logins.close();
         self.shared_execution.close();
         self.managed_runtime.close();
         self.management.retire();
@@ -1527,7 +1523,8 @@ impl NativeOwner {
             configuration_stopped: std::sync::atomic::AtomicBool::new(false),
             configuration_tasks: StdMutex::new(Vec::new()),
             configuration_custody: Default::default(),
-            account_logins: Default::default(),
+            #[cfg(test)]
+            codex_executable: StdMutex::new(None),
             callback_task: StdMutex::new(None),
             matrix_source: StdMutex::new(None),
             management: management::Registry::default(),
@@ -1797,7 +1794,6 @@ impl NativeOwner {
             .load(std::sync::atomic::Ordering::Acquire)
     }
     pub fn retire(&self) {
-        self.0.account_logins.close();
         self.0.shared_execution.close();
         self.0.managed_runtime.close();
         self.0.management.retire();

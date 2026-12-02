@@ -39,7 +39,6 @@ pub(crate) const TURN_CEILING_MS: u64 = hagency_runtime::codex::MAX_REQUEST_MS;
 pub enum AuthoritySite {
     LeaseRenew,
     DispatchCheck,
-    AccountCheck,
     LocalCodexCheck,
     TaskMcpBind,
     WarmRoot,
@@ -59,14 +58,12 @@ pub enum AuthoritySite {
     ApprovalCheck,
     ApprovalApplication,
     FactoryAccount,
-    HostClaim,
 }
 impl AuthoritySite {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::LeaseRenew => "lease_renew",
             Self::DispatchCheck => "dispatch_check",
-            Self::AccountCheck => "account_check",
             Self::LocalCodexCheck => "local_codex_check",
             Self::TaskMcpBind => "task_mcp_bind",
             Self::WarmRoot => "warm_root",
@@ -86,7 +83,6 @@ impl AuthoritySite {
             Self::ApprovalCheck => "approval_check",
             Self::ApprovalApplication => "approval_application",
             Self::FactoryAccount => "factory_account",
-            Self::HostClaim => "host_claim",
         }
     }
 }
@@ -487,7 +483,6 @@ pub struct Report {
     workspace: Option<Arc<Binding>>,
     stopped_scope: Option<hagency_store::OwnedDispatchScope>,
     stop_inspection: crate::inspection::Inspection,
-    pub(crate) account: Option<hagency_store::ManagedLaunch>,
     local_codex: Option<Arc<crate::LocalCodex>>,
     handoff: Handoff,
     registration: Option<Gate>,
@@ -521,7 +516,6 @@ impl Report {
             workspace: None,
             stopped_scope: None,
             stop_inspection: crate::inspection::Inspection::unavailable(),
-            account: None,
             local_codex: None,
             handoff,
             registration: None,
@@ -1405,12 +1399,11 @@ async fn execute(
         .await?
         .map_err(|_| Failure::Admission)?;
     let expected = scope.fingerprint().to_owned();
-    // MA-S2 (ADR-053 amendment): the Host admission re-check. Re-read the
-    // bound account's readiness with the store's own predicate before any
-    // workspace or process work — a fact that settled between selection and
-    // admission parks the row with the named reason (committed, it is the
-    // audit record) and refuses here. Neither the selector nor this admission
-    // trusts the other's cache.
+    // The Host admission re-check: the store's own rule that the pool runs on
+    // its owner's sign-in, before any workspace or process work. A pool found
+    // bound to a retired sign-in folder parks the row with the named reason
+    // (committed, it is the audit record) and refuses here. Neither the
+    // selector nor this admission trusts the other's cache.
     bounded(domain.admit_owned_dispatch(cap.clone()), cancel, until)
         .await?
         .map_err(|_| Failure::Admission)?;
@@ -1423,14 +1416,12 @@ async fn execute(
         io_limits,
         input,
         root,
-        account,
         late_helper,
     } = if report.factory.is_some() {
         host.prepare_followup(&scope, cap, limits)?
     } else {
         host.prepare(&scope, cap, limits)?
     };
-    report.account = account;
     report.local_codex = host.local_codex.clone();
     checkpoint(cancel, until)?;
     let start_reply = bounded(
@@ -1510,11 +1501,6 @@ async fn execute(
         checkpoint(cancel, until)?;
     }
     workspace.check_root().map_err(|_| Failure::Admission)?;
-    if let Some(account) = &report.account {
-        account
-            .check()
-            .map_err(|error| Failure::lost(AuthoritySite::AccountCheck, &error))?;
-    }
     if let Some(local) = &report.local_codex {
         local.check()?;
     }

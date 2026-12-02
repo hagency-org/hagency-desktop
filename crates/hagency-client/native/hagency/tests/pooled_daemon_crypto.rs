@@ -221,10 +221,10 @@ mod fixture {
 
     use hagency::native_owner::Command;
     use hagency::native_owner::{
-        NamespaceEnrollment, ManagementCommand, ManagementPackage, NativeManagement, OwnerGrantChoices,
+        ManagementCommand, ManagementPackage, NativeManagement, OwnerGrantChoices,
         OwnerGrantPublicationResult, initialize_resource_activation_fixture,
     };
-    use hagency_store::management::{Permission, ResourceQuery, PrepareAccount, AccountInventoryQuery, AccountModelQuery};
+    use hagency_store::management::{Permission, ResourceQuery};
     fn package(instance: u64) -> ManagementPackage {
         use Permission::*;
         ManagementPackage {
@@ -234,7 +234,6 @@ mod fixture {
             permissions: vec![
                 ReadResources,
                 ReadAccounts,
-                PrepareAccounts,
                 ReadAccountModels,
                 EnrollResources,
                 PrepareSourceQuiescence,
@@ -373,15 +372,10 @@ mod fixture {
         );
         stage("current canonical profile active");
         let manager = native.management(package(3)).await.unwrap();
-        let account=manager.prepare_account(PrepareAccount{command_id:unique_id("fixture_account")}).await.unwrap();
-        let managed_account_root = root.join("canonical").join(&account.account_id);
-        let inventory=manager.account_inventory(AccountInventoryQuery{id:Some(account.account_id.clone()),after:None}).await.unwrap();
-        let selected=inventory.account.unwrap();
-        let receipt=manager.enroll_account_resource(NamespaceEnrollment{
-            command_id:unique_id("fixture_enroll"),
-            account:AccountModelQuery{account_id:account.account_id,expected_revision:selected.revision.unwrap()},
-            model:"gpt-5.6-sol".into(),reasoning:Some("medium".into()),monthly_tokens:10000,
-        },std::time::Instant::now()+Duration::from_secs(30)).await.unwrap();
+        // A pool bound to the account the fixture provider reports. It runs
+        // on the owner's own Codex home, inside the owner's own state.
+        let receipt=manager.enroll_fixture_resource(unique_id("fixture_enroll"),"fixture_account",
+            "gpt-5.6-sol".into(),Some("medium".into()),10000).await.unwrap();
         let resource_id=receipt.resource_id;
 
         let resources = manager.resources(ResourceQuery::default()).await.unwrap();
@@ -1160,8 +1154,8 @@ mod fixture {
         );
         for item in &recorded {
             assert!(
-                Path::new(item["cwd"].as_str().unwrap()).starts_with(&managed_account_root),
-                "pooled workspaces must remain inside the selected canonical account"
+                Path::new(item["cwd"].as_str().unwrap()).starts_with(&native_root),
+                "pooled workspaces must remain inside the owner's own state"
             );
         }
 

@@ -136,19 +136,17 @@ impl Launch {
                 #[cfg(test)] fixture_guardian: None,
             }));
         }
-        if resource.framework != "claude"
-            || registry
-                .resource_namespace(
-                    profile.clone(),
-                    resource.id.clone(),
-                    resource.revision.clone(),
-                )
-                .await
-                .map_err(store)?
-                .is_some()
-        {
+        if resource.framework != "claude" {
             return Err(failure(409, "shared_execution_resource_changed"));
         }
+        registry
+            .check_sign_in(
+                profile.clone(),
+                resource.id.clone(),
+                resource.revision.clone(),
+            )
+            .await
+            .map_err(store)?;
         let paths = owner_provider::external::connected_paths(
             root,
             device.origin(),
@@ -258,7 +256,7 @@ impl Launch {
     }
     pub fn io(&self, io: &Io) -> Io {
         match self {
-            Self::Codex(v) => io.with_namespace(v.namespace()),
+            Self::Codex(_) => io.clone(),
             Self::Claude(v) => {
                 let selection = v.selection.clone();
                 io.with_provider_gate(Arc::new(move || selection.check()))

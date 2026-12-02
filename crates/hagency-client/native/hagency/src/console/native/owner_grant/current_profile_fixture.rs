@@ -10,58 +10,30 @@ fn current_owner_package(instance: u64) -> ManagementPackage {
         Permission::ResumeConnections,
         Permission::VerifyConnections,
         Permission::ReadAgentBudget,
-        Permission::PrepareAccounts,
         Permission::ReadAccounts,
     ]);
     p
 }
 
 async fn current_connection_resource(
-    manager: &NativeManagement,
     registry: &OwnerResourceRegistry,
     profile: &ProfileAuthority,
     second: bool,
 ) -> hagency_core::project::Resource {
-    use hagency_store::management::{AccountInventoryQuery, AccountModelQuery, PrepareAccount};
-    use hagency_store::owner_resources::NamespaceEnrollment;
-    let account = manager
-        .prepare_account(PrepareAccount {
-            command_id: "current_connection_account".into(),
-        })
-        .await
-        .unwrap();
-    let detail = manager
-        .account_inventory(AccountInventoryQuery {
-            id: Some(account.account_id.clone()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let account = AccountModelQuery {
-        account_id: account.account_id,
-        expected_revision: detail.account.unwrap().revision.unwrap(),
-    };
-    let selected = registry
-        .select_resource_account(profile.clone(), account.clone())
-        .await
-        .unwrap();
     let receipt = registry
-        .prepare_namespace_enrollment(
+        .prepare_enrollment(
             profile.clone(),
-            NamespaceEnrollment {
-                command_id: if second {
-                    "current_connection_secondary"
-                } else {
-                    "current_connection_primary"
-                }
-                .into(),
-                account,
-                model: "gpt-5.6-sol".into(),
-                reasoning: Some(if second { "high" } else { "medium" }.into()),
-                monthly_tokens: 1000,
-            },
-            selected,
+            if second {
+                "current_connection_secondary"
+            } else {
+                "current_connection_primary"
+            }
+            .into(),
             provider_fixture("synthetic-account"),
+            "gpt-5.6-sol".into(),
+            Some(if second { "high" } else { "medium" }.into()),
+            1000,
+            Instant::now() + Duration::from_secs(20),
         )
         .unwrap()
         .approve()
@@ -138,37 +110,6 @@ async fn run_current_owner_contract(case: &str) {
             .exists()
     );
 
-    #[cfg(unix)]
-    if matches!(case, "namespace" | "quota") {
-        let probe_owner = owner.clone();
-        let probe_registry = registry.clone();
-        let quota_only = case == "quota";
-        tokio::spawn(async move {
-            verify_namespace_execution_contract(
-                &probe_owner,
-                &probe_registry,
-                &profile,
-                &state,
-                quota_only,
-            )
-            .await;
-        })
-        .await
-        .unwrap();
-    } else {
-        run_current_connection_contract(
-            case,
-            &owner,
-            &registry,
-            &selection,
-            &profile,
-            root.path(),
-            &admission,
-            &publications,
-        )
-        .await;
-    }
-    #[cfg(not(unix))]
     run_current_connection_contract(
         case,
         &owner,
@@ -219,9 +160,9 @@ async fn run_current_connection_contract(
         Instant::now() + Duration::from_secs(120),
     )
     .unwrap();
-    let resource = current_connection_resource(&manager, registry, &authority, false).await;
+    let resource = current_connection_resource(registry, &authority, false).await;
     if case == "connection" {
-        let second = current_connection_resource(&manager, registry, &authority, true).await;
+        let second = current_connection_resource(registry, &authority, true).await;
         assert_ne!(second.id(), resource.id());
         assert_eq!(second.seat_id, resource.seat_id);
         // A separate explicit account declaration, never inferred from a pool.

@@ -1,20 +1,16 @@
-//! Operator account/fleet CLI verbs that drive the RUNNING service's own
-//! store owner over loopback (task #28), instead of opening the state
-//! directory a second time — which is what forced the service to be stopped.
-//! Mirrors `inspect.rs`'s client: loopback-only address, the local operator
-//! token read privately, one bounded hyper exchange, every refusal named the
-//! same way the route names it. When `--listen` is absent, `main` still calls
-//! the offline `bootstrap::accounts` / `bootstrap::registration` writers.
+//! The operator fleet CLI verb that drives the RUNNING service's own store
+//! owner over loopback (task #28), instead of opening the state directory a
+//! second time — which is what forced the service to be stopped. Mirrors
+//! `inspect.rs`'s client: loopback-only address, the local operator token
+//! read privately, one bounded hyper exchange, every refusal named the same
+//! way the route names it. When `--listen` is absent, `main` still calls the
+//! offline `bootstrap::registration` writer.
 
-use crate::bootstrap::accounts::Command;
-use hagency_store::{AccountChoice, AccountReadinessMode, LoginOutcome, LoginVerdict, private};
+use hagency_store::private;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
-use std::{
-    collections::BTreeMap, net::SocketAddr, path::Path, process::Command as StdCommand,
-    time::Duration,
-};
+use std::{net::SocketAddr, path::Path, time::Duration};
 use tokio::net::TcpStream;
 
 /// Refusal classes with DISTINCT exit codes — the same shape as `inspect`:
@@ -147,145 +143,6 @@ fn decode_status(status: u16) -> Result<(), Error> {
         404 => Err(Error::Missing),
         401 | 403 => Err(Error::Refused),
         _ => Err(Error::Unavailable),
-    }
-}
-
-fn choices_from(body: &[u8]) -> Result<Vec<AccountChoice>, Error> {
-    serde_json::from_slice(body).map_err(|_| Error::Invalid)
-}
-
-/// The account verbs, driven through the running service's operator routes.
-/// The return shape matches the offline writer exactly — a vector of choices.
-pub async fn accounts(
-    state: &Path,
-    address: SocketAddr,
-    command: Command,
-) -> Result<Vec<AccountChoice>, Error> {
-    let token = token(state)?;
-    match command {
-        Command::Prepare { profile } => {
-            let (status, body) = exchange(
-                Method::POST,
-                "/api/native/v1/accounts",
-                address,
-                &token,
-                Some(
-                    serde_json::json!({"profile": profile})
-                        .to_string()
-                        .into_bytes(),
-                ),
-            )
-            .await?;
-            decode_status(status)?;
-            Ok(vec![
-                serde_json::from_slice(&body).map_err(|_| Error::Invalid)?,
-            ])
-        }
-        Command::Inspect => {
-            let (status, body) = exchange(
-                Method::GET,
-                "/api/native/v1/accounts",
-                address,
-                &token,
-                None,
-            )
-            .await?;
-            decode_status(status)?;
-            choices_from(&body)
-        }
-        Command::Retire { id } => {
-            let (status, body) = exchange(
-                Method::POST,
-                &format!("/api/native/v1/accounts/{id}/retire"),
-                address,
-                &token,
-                None,
-            )
-            .await?;
-            decode_status(status)?;
-            Ok(vec![
-                serde_json::from_slice(&body).map_err(|_| Error::Invalid)?,
-            ])
-        }
-        Command::Login {
-            id,
-            login_binary,
-            device_auth,
-        } => {
-            // Begin through the service: it allocates the attempt and hands
-            // back the retained HOME/CODEX_HOME the provider child runs under.
-            let (status, body) = exchange(
-                Method::POST,
-                &format!("/api/native/v1/accounts/{id}/login-begin"),
-                address,
-                &token,
-                None,
-            )
-            .await?;
-            decode_status(status)?;
-            let begin: serde_json::Value =
-                serde_json::from_slice(&body).map_err(|_| Error::Invalid)?;
-            let attempt = begin.get("attempt").cloned().ok_or(Error::Invalid)?;
-            let home = begin.get("home").and_then(|v| v.as_str());
-            let codex_home = begin.get("codexHome").and_then(|v| v.as_str());
-            // Spawn the provider child with HOME/CODEX_HOME set exactly as the
-            // service resolved them — nothing else reaches the child, the same
-            // environment discipline as the offline writer.
-            let mut environment: BTreeMap<std::ffi::OsString, std::ffi::OsString> = BTreeMap::new();
-            if let Some(home) = home {
-                environment.insert("HOME".into(), home.into());
-            }
-            if let Some(codex_home) = codex_home {
-                environment.insert("CODEX_HOME".into(), codex_home.into());
-            }
-            let mut child = StdCommand::new(&login_binary);
-            child.arg("login");
-            if device_auth {
-                child.arg("--device-auth");
-            }
-            let exit = child.env_clear().envs(&environment).status();
-            let verdict = match exit {
-                Ok(status) if status.success() => LoginVerdict {
-                    mode: AccountReadinessMode::Subscription,
-                    provider_state: "logged-in-subscription".into(),
-                    outcome: LoginOutcome::Observed,
-                    expires_at_ms: None,
-                },
-                Ok(status) if status.code() == Some(1) => LoginVerdict {
-                    mode: AccountReadinessMode::Unknown,
-                    provider_state: "login-refused".into(),
-                    outcome: LoginOutcome::Refused,
-                    expires_at_ms: None,
-                },
-                _ => LoginVerdict {
-                    mode: AccountReadinessMode::Unknown,
-                    provider_state: "login-unknown".into(),
-                    outcome: LoginOutcome::Uncertain,
-                    expires_at_ms: None,
-                },
-            };
-            let settle = serde_json::json!({"attempt": attempt, "verdict": verdict}).to_string();
-            let (status, _) = exchange(
-                Method::POST,
-                &format!("/api/native/v1/accounts/{id}/login-settle"),
-                address,
-                &token,
-                Some(settle.into_bytes()),
-            )
-            .await?;
-            decode_status(status)?;
-            // The offline writer returns the post-settle choices; mirror that.
-            let (status, body) = exchange(
-                Method::GET,
-                "/api/native/v1/accounts",
-                address,
-                &token,
-                None,
-            )
-            .await?;
-            decode_status(status)?;
-            choices_from(&body)
-        }
     }
 }
 

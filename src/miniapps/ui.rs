@@ -44,8 +44,6 @@ mod personal_configuration_ui;
 mod web_connections_ui;
 #[path = "personal_folder_picker.rs"]
 mod personal_folder_picker;
-#[path = "account_login_ui.rs"]
-mod account_login_ui;
 #[path = "startup.rs"]
 mod startup;
 #[path = "owner_approvals.rs"]
@@ -476,19 +474,6 @@ script_mod! {
                 confirm := RinxPrimaryButton {text: #(crate::i18n::tr("Sign in again")) i18n_text: "Sign in again"}
             }
         }
-        account_login_panel := View {visible: false width: Fill height: Fill flow: Down spacing: 16
-            sheet_scroll := ScrollYView {width: Fill height: Fill flow: Down spacing: 12
-                RinxPageTitle {text: #(crate::i18n::tr("Sign in to Codex")) i18n_text: "Sign in to Codex"}
-                account := RinxLabel {width: Fill text: ""}
-                status := RinxLabel {width: Fill text: "" draw_text.text_style: theme.font_bold{font_size: (13 * mod.widgets.RINX_TEXT_SCALE)}}
-                explanation := RinxHint {width: Fill text: ""}
-                namespace := RinxHint {width: Fill text: ""}
-            }
-            buttons := View {width: Fill height: Fit flow: Right spacing: 12
-                cancel := RinxButton {width: Fill text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"}
-                primary := RinxPrimaryButton {width: Fill text: #(crate::i18n::tr("Start sign-in")) i18n_text: "Start sign-in"}
-            }
-        }
         provider_confirmation := View {visible: false width: Fill height: Fill flow: Down spacing: 16
             sheet_scroll := ScrollYView {width: Fill height: Fill flow: Down spacing: 20
                 heading := View {width: Fill height: Fit flow: Right spacing: 12 align: Align{y: 0.5}
@@ -660,8 +645,6 @@ pub struct MiniAppsPanel {
     #[rust]
     provider_confirmation: Option<ProviderConfirmation>,
     #[rust]
-    account_login: Option<account_login_ui::AccountLoginPrompt>,
-    #[rust]
     reauthentication: Option<reauthentication_ui::ReauthenticationPrompt>,
     #[rust]
     grant_confirmation: Option<grant_ui::GrantPrompt>,
@@ -743,7 +726,6 @@ impl ScriptHook for MiniAppsPanel {
             self.present_grant_confirmation(cx);
             self.present_adoption_confirmation(cx);
             self.present_reauthentication(cx);
-            self.present_account_login(cx);
             self.show_assistant_status(cx);
         }
     }
@@ -800,7 +782,6 @@ impl MiniAppsPanel {
     }
     // Back closes an outer entry; a native confirmation above it cancels first.
     fn navigate_back(&mut self, cx: &mut Cx) -> bool {
-        if self.account_login.is_some(){self.close_account_login(cx);return false;}
         if self.reauthentication.is_some(){self.finish_reauthentication(cx,false);return false;}
         if self.execution_confirmation.is_some() {self.close_execution_confirmation(cx);return false;}
         if self.adoption_confirmation.is_some() {self.close_adoption_confirmation(cx);return false;}
@@ -894,8 +875,6 @@ impl MiniAppsPanel {
     }
     fn stop(&mut self, cx: &mut Cx) {
         self.finish_pending_owner_approvals(cx, false);
-        self.account_login=None;
-        self.view.view(cx,ids!(account_login_panel)).set_visible(cx,false);
         self.view.view(cx, ids!(hagency_review)).set_visible(cx, false);
         self.reauthentication=None;
         self.view.view(cx,ids!(account_confirmation)).set_visible(cx,false);
@@ -949,7 +928,7 @@ impl MiniAppsPanel {
         }
         self.view
             .view(cx, ids!(approval))
-            .set_visible(cx, !self.approvals.is_empty() && self.provider_confirmation.is_none() && self.account_login.is_none() && self.grant_confirmation.is_none() && self.adoption_confirmation.is_none() && self.reauthentication.is_none() && self.execution_confirmation.is_none());
+            .set_visible(cx, !self.approvals.is_empty() && self.provider_confirmation.is_none() && self.grant_confirmation.is_none() && self.adoption_confirmation.is_none() && self.reauthentication.is_none() && self.execution_confirmation.is_none());
     }
     fn present_provider_confirmation(&mut self, cx: &mut Cx) {
         let visible = self.provider_confirmation.is_some();
@@ -1000,7 +979,7 @@ impl MiniAppsPanel {
         self.open = true;
         for path in [
             ids!(header), ids!(library), ids!(catalog), ids!(import_form), ids!(hagency_review), ids!(notice),
-            ids!(approval), ids!(account_confirmation), ids!(account_login_panel), ids!(provider_confirmation),
+            ids!(approval), ids!(account_confirmation), ids!(provider_confirmation),
             ids!(adoption_confirmation), ids!(execution_confirmation), ids!(grant_confirmation),
             ids!(ceiling_confirmation), ids!(project_room_picker), ids!(app_content),
         ] {
@@ -1023,7 +1002,7 @@ impl MiniAppsPanel {
         Ok(())
     }
     fn begin_provider_confirmation(&mut self, cx: &mut Cx, service: &str, args: Value, reply: (usize, u64)) -> Result<(), String> {
-        if self.account_login.is_some() || self.execution_confirmation.is_some() || self.reauthentication.is_some() || self.provider_confirmation.is_some() || self.grant_confirmation.is_some() || self.adoption_confirmation.is_some() || self.project_room_reply.is_some() || self.pending.len() >= 16 {
+        if self.execution_confirmation.is_some() || self.reauthentication.is_some() || self.provider_confirmation.is_some() || self.grant_confirmation.is_some() || self.adoption_confirmation.is_some() || self.project_room_reply.is_some() || self.pending.len() >= 16 {
             return Err("provider_confirmation_busy".into());
         }
         let host = self.hagency.as_ref().ok_or("management_session_required")?;
@@ -1032,8 +1011,6 @@ impl MiniAppsPanel {
             resource_enrollment_ui::ProviderReview::Connection(Box::new(web_connections_ui::ConnectionPrompt::begin(host.web_connection_consent(lease,service,args)?)))
         } else if [crate::host::hagency::personal_configuration::MODEL,crate::host::hagency::personal_configuration::WORKSPACE,crate::host::hagency::personal_configuration::RULES].contains(&service) {
             resource_enrollment_ui::ProviderReview::Personal(Box::new(personal_configuration_ui::PersonalPrompt::begin(host.personal_configuration_consent(lease,service,args)?)))
-        } else if service==crate::host::hagency::retirement::RETIRE {
-            resource_enrollment_ui::ProviderReview::Retire(host.retirement_consent(lease,args)?)
         } else if service==crate::host::hagency::enrollment::ENROLL {
             resource_enrollment_ui::ProviderReview::Enroll(host.resource_consent(lease,args)?)
         } else if service==crate::host::hagency::resource_create::CREATE {
@@ -1455,7 +1432,7 @@ impl MiniAppsPanel {
         Ok(())
     }
     fn begin_room_picker(&mut self, cx: &mut Cx, args: Value, reply: (usize, u64)) -> Result<(), String> {
-        if args != json!({}) || self.account_login.is_some() || self.execution_confirmation.is_some() || self.reauthentication.is_some() || self.project_room_reply.is_some() || self.provider_confirmation.is_some() || self.grant_confirmation.is_some() || self.adoption_confirmation.is_some() {
+        if args != json!({}) || self.execution_confirmation.is_some() || self.reauthentication.is_some() || self.project_room_reply.is_some() || self.provider_confirmation.is_some() || self.grant_confirmation.is_some() || self.adoption_confirmation.is_some() {
             return Err("A room selection is already open or the request is invalid".into());
         }
         let account = crate::sliding_sync::current_user_id().ok_or("Not logged in")?;
@@ -1696,7 +1673,6 @@ impl MiniAppsPanel {
         if self.provider_confirmation.as_ref().is_some_and(|p| p.consent.expired()) {
             self.finish_provider_confirmation(cx, false);
         }
-        self.poll_account_login(cx);
         self.poll_execution_confirmation(cx);
         self.poll_grant_confirmation(cx);
         self.poll_adoption_confirmation(cx);
@@ -1708,8 +1684,6 @@ impl MiniAppsPanel {
                 }
                 if req.service == "hagency.navigation.open" {
                     self.open_hagency_navigation(cx, args)
-                } else if req.service == crate::host::hagency::accounts::LOGIN {
-                    self.begin_account_login(cx,args,(req.heap_key,req.req_id))
                 } else if reauthentication_ui::is_service(&req.service) {
                     self.begin_reauthentication(cx,args,(req.heap_key,req.req_id))
                 } else if req.service == crate::host::hagency::execution::REVIEW || req.service == crate::host::hagency::execution::RESUME {
@@ -1718,7 +1692,7 @@ impl MiniAppsPanel {
                     self.begin_adoption_confirmation(cx, args, (req.heap_key, req.req_id))
                 } else if req.service == crate::host::hagency::grants::REVIEW_GRANT {
                     self.begin_grant_confirmation(cx, args, (req.heap_key, req.req_id))
-                } else if crate::host::hagency::web_connections::is_consent(&req.service) || req.service == crate::host::hagency::enrollment::ENROLL || req.service == crate::host::hagency::retirement::RETIRE || req.service == crate::host::hagency::resource_edit::EDIT || req.service == crate::host::hagency::resource_create::CREATE || [crate::host::hagency::personal_configuration::MODEL,crate::host::hagency::personal_configuration::WORKSPACE,crate::host::hagency::personal_configuration::RULES].contains(&req.service.as_str()) {
+                } else if crate::host::hagency::web_connections::is_consent(&req.service) || req.service == crate::host::hagency::enrollment::ENROLL || req.service == crate::host::hagency::resource_edit::EDIT || req.service == crate::host::hagency::resource_create::CREATE || [crate::host::hagency::personal_configuration::MODEL,crate::host::hagency::personal_configuration::WORKSPACE,crate::host::hagency::personal_configuration::RULES].contains(&req.service.as_str()) {
                     self.begin_provider_confirmation(cx, &req.service, args, (req.heap_key, req.req_id))
                 } else if req.service == "palpo.projects.select_room" {
                     self.begin_room_picker(cx, args, (req.heap_key, req.req_id))
@@ -1906,7 +1880,7 @@ impl Widget for MiniAppsPanel {
         self.poll_execution_confirmation(cx);
         self.poll_grant_confirmation(cx);
         self.poll_adoption_confirmation(cx);
-        if self.account_login_key(cx,event) || self.execution_key(cx,event) || self.reauthentication_key(cx,event) || self.adoption_key(cx,event) || self.grant_key(cx,event) || self.ceiling_key(cx,event) {return;}
+        if self.execution_key(cx,event) || self.reauthentication_key(cx,event) || self.adoption_key(cx,event) || self.grant_key(cx,event) || self.ceiling_key(cx,event) {return;}
         self.view.handle_event(cx, event, scope);
         if self.confirmation_redraw.is_event(event).is_some() {
             self.confirmation_redraw = NextFrame::default();
@@ -1971,7 +1945,6 @@ impl Widget for MiniAppsPanel {
                 }
                 return;
             }
-            self.handle_account_login_actions(cx,actions);
             if self.provider_confirmation.is_some() {
                 self.handle_personal_controls(cx,actions);
                 self.capture_ceiling_choice(cx);

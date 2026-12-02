@@ -1,5 +1,6 @@
-//! Native-confirmed enrollment from an original managed account. The journal
-//! fixes the input before observation; canonical receipt recovery precedes RPCs.
+//! Native-confirmed enrollment of a pool from the owner's own coding-agent
+//! account: Claude Code's configuration, the Codex CLI's sign-in or an Octos
+//! profile. The journal fixes the input before observation.
 use super::{NativeManagement,NativeError,NamespaceEnrollment,failure,management::store_error};
 use hagency_store::{management::{Intent,IntentOperation,Permission},owner_resources::OwnerResourceReceipt};
 use std::time::Instant;
@@ -26,31 +27,24 @@ impl NativeManagement {
             #[cfg(not(feature="resource-adoption"))]
             {return Err(failure(409,"device_setup_required"));}
         }
-        #[cfg(not(feature="resource-adoption"))]
-        {let _=(input,confirmed_until);Err(failure(409,"device_setup_required"))}
-        #[cfg(feature="resource-adoption")]
-        {
-            let _guard=self.owner.0.calls.lock().await;
-            let (context,session)=self.authorized().await?;
-            let (registry,profile)=session.namespace_enrollment_registry(&context).map_err(store_error)?;
-            if let Some(original)=registry.recover_namespace_enrollment(profile.clone(),input.clone()).await.map_err(store_error)? {
-                return self.finish(&context,Ok(original),false).await;
-            }
-            if Instant::now()>=confirmed_until {return Err(failure(403,"provider_confirmation_expired"));}
-            let selection=registry.select_resource_account(profile.clone(),input.account.clone()).await.map_err(store_error)?;
-            let deadline=session.valid_until().min(confirmed_until).min(Instant::now()+std::time::Duration::from_secs(30));
-            let observation=self.observe_account_namespace(selection.launch(),deadline).await;
-            let (fresh,live)=self.authorized().await?;
-            if fresh!=context {return Err(failure(401,"management_scope_changed"));}
-            live.authorize(&context,Permission::EnrollResources).map_err(store_error)?;
-            selection.check_current().await.map_err(store_error)?;
-            let (proof,catalog)=observation?;
-            validate_model(&input,&serde_json::json!(catalog))?;
-            if Instant::now()>=confirmed_until {return Err(failure(403,"provider_confirmation_expired"));}
-            let consent=registry.prepare_namespace_enrollment(profile,input,selection,proof).map_err(store_error)?;
-            let result=consent.approve().await;
-            self.finish(&context,result,true).await
-        }
+        // Separate Codex sign-in folders are no longer accounts a pool is made from.
+        Err(failure(404,"management_not_found"))
+    }
+}
+/// Integration fixtures only, which cannot reach the store: a Codex pool bound
+/// to the quota account the fixture provider reports, recorded as enrollment
+/// records it, without observing a provider. It runs on the owner's own home.
+#[cfg(all(feature="resource-adoption",feature="test-support"))]
+impl NativeManagement {
+    #[doc(hidden)]
+    pub async fn enroll_fixture_resource(&self,command_id:String,quota_account:&str,model:String,reasoning:Option<String>,monthly_tokens:u64)->Result<OwnerResourceReceipt,NativeError>{
+        let (context,session)=self.authorized().await?;
+        session.authorize(&context,Permission::EnrollResources).map_err(store_error)?;
+        let (registry,profile)=session.namespace_enrollment_registry(&context).map_err(store_error)?;
+        let deadline=Instant::now()+std::time::Duration::from_secs(30);
+        let proof=hagency_store::owner_resources::VerifiedProviderAccount::new("codex","openai.chatgpt",quota_account,deadline).map_err(store_error)?;
+        let result=registry.prepare_enrollment(profile,command_id,proof,model,reasoning,monthly_tokens,deadline).map_err(store_error)?.approve().await;
+        self.finish(&context,result,true).await
     }
 }
 #[cfg(any(feature="resource-adoption",test))]

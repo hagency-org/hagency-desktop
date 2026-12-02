@@ -1,6 +1,5 @@
 //! Native management API shared by Desktop and its owner daemon.
 //! The historical module name and API routes are retained; no web UI is served.
-mod accounts;
 mod agent_detail;
 mod agent_extras;
 mod agents;
@@ -54,8 +53,6 @@ pub enum Error {
     Forbidden,
     #[error("resource configuration management scope is required")]
     ConfigurationForbidden,
-    #[error("account enrollment management scope is required")]
-    AccountForbidden,
     #[error("agent lifecycle management scope is required")]
     LifecycleForbidden,
     #[error("native console capacity is exhausted")]
@@ -186,7 +183,6 @@ pub(crate) fn router() -> Router {
                 .push(approvals::router())
                 .push(approval_bindings::router())
                 .push(resources::router())
-                .push(accounts::router())
                 .push(matrix_diag::router())
                 .push(resource_configuration::router())
                 // Task #46: the operator-facing capability and framework reads
@@ -245,7 +241,6 @@ fn failed(res: &mut Response, error: Error) {
             StatusCode::FORBIDDEN,
             "resource_configuration_scope_required",
         ),
-        Error::AccountForbidden => (StatusCode::FORBIDDEN, "account_scope_required"),
         Error::LifecycleForbidden => (StatusCode::FORBIDDEN, "agent_lifecycle_scope_required"),
         Error::Busy => (StatusCode::TOO_MANY_REQUESTS, "console_busy"),
         Error::ClockAhead => (StatusCode::CONFLICT, CLOCK_AHEAD_FAILURE.1),

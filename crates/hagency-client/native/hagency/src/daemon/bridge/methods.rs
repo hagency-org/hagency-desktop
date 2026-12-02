@@ -67,7 +67,6 @@ macro_rules! management_methods {
         prepare_operator_task(change: OperatorTaskChange) -> PreparedOperatorTask; true;
         review_saved_operator_task(command_id: String) -> PreparedOperatorTask; false;
         apply_saved_operator_task(command_id: String) -> OperatorTaskResult; true;
-        prepare_account(input: PrepareAccount) -> AccountPreparation; true;
         personal_agents(query: PersonalAgentQuery) -> Value; false;
         personal_agent_settings(id: String) -> Value; false;
         tool_approvals(query: ToolApprovalQuery) -> ToolApprovalPage; false;
@@ -99,9 +98,6 @@ macro_rules! management_methods {
         web_connection(id: String) -> WebConnection; false;
         web_connection_result(command_id: String) -> Option<WebConnectionResult>; false;
         verify_web_connection(command_id: String, id: String, expected_revision: u64) -> WebConnectionResult; true;
-        login_account(input: AccountLoginRequest) -> AccountLoginStatus; true;
-        account_login_status(input: AccountLoginRequest) -> AccountLoginStatus; false;
-        cancel_account_login(input: AccountLoginRequest) -> AccountLoginStatus; true;
     }};
 }
 pub(crate) use management_methods;

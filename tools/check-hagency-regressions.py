@@ -475,8 +475,6 @@ def main():
         ("native-current-graph-json", "current_graph_json_"),
         ("native-current-connection", "current_connection_requires_explicit_reconnect_and_keeps_approval_and_custody"),
         ("native-current-contribution", "current_contribution_provenance_is_durable_before_http_and_survives_rejection_and_lost_reply"),
-        ("native-current-namespace", "native_namespace_launch_after_current_setup_uses_selected_home_and_stops"),
-        ("native-current-provider-quota", "native_idle_quota_after_current_setup_is_account_bound_and_revocable"),
     ]:
         run(name, ["cargo", "test", "--locked", "-p", "hagency", "--features", "shared-budget-execution,resource-adoption", "--lib", pattern, "--", "--test-threads=1"], cwd=CLIENT, rust_tests=True)
     for name, pattern in [

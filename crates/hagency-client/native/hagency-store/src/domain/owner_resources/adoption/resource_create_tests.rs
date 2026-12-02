@@ -345,113 +345,34 @@ async fn additional_configuration_original_receipt_survives_concurrency_source_c
     f.registry.shutdown().await.unwrap();
 }
 
-async fn namespace_resource(f: &Fixture) -> (String, String) {
-    let profile = f.profile.digest.clone();
-    let account = f
-        .registry
-        .0
-        .store
-        .call(1024, move |db| {
-            let account = db.reserve_account(crate::ACCOUNT_PROFILE)?;
-            db.db.execute(
-                "INSERT INTO management_account_profiles VALUES(?1,?2)",
-                params![account.id, profile],
-            )?;
-            let account = db.materialize_account(&account.id)?;
-            Ok(crate::management::AccountModelQuery {
-                account_id: account.id,
-                expected_revision: account.revision,
-            })
-        })
-        .await
-        .unwrap();
-    let selected = f
-        .registry
-        .select_resource_account(f.profile.clone(), account.clone())
-        .await
-        .unwrap();
-    let request = NamespaceEnrollment {
-        command_id: "namespace_source".into(),
-        account: account.clone(),
-        model: "gpt-5.6-sol".into(),
-        reasoning: Some("medium".into()),
-        monthly_tokens: 700,
-    };
-    let receipt = f
-        .registry
-        .prepare_namespace_enrollment(f.profile.clone(), request, selected, provider())
-        .unwrap()
-        .approve()
-        .await
-        .unwrap();
-    (receipt.resource_id, account.account_id)
-}
-
 #[tokio::test]
-async fn additional_configuration_keeps_original_namespace_and_rejects_retired_account() {
+async fn additional_configuration_refuses_a_source_on_a_retired_sign_in_folder() {
     let f = fixture().await;
     let backing = resource_name_tests::active(&f).await;
     let ctx = context(&f);
     let s = session(backing.clone(), ctx.clone());
-    let (source, account) = namespace_resource(&f).await;
-    let before = rows(&f, QUOTA).await;
-    let original = input(&f, &source, "namespace_copy").await;
-    let created = s
-        .create_resource_configuration(&ctx, copy(&original), deadline())
-        .await
-        .unwrap();
-    let old = f
-        .registry
-        .resource_namespace(
-            f.profile.clone(),
-            source.clone(),
-            original.expected_revision.clone(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    let new = f
-        .registry
-        .resource_namespace(
-            f.profile.clone(),
-            created.resource_id.clone(),
-            created.revision.clone(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    let mut a = std::collections::BTreeMap::new();
-    let mut b = std::collections::BTreeMap::new();
-    old.launch().apply_codex_environment(&mut a).unwrap();
-    new.launch().apply_codex_environment(&mut b).unwrap();
-    assert_eq!(a, b);
-    assert_eq!(rows(&f, QUOTA).await, before);
+    let pending = input(&f, &f.resource.id(), "folder_copy").await;
+    let preset = f.resource.preset_id.clone();
     f.registry
         .0
         .store
         .call(1024, move |db| {
             db.db.execute(
-                "UPDATE managed_accounts SET state='retired' WHERE id=?1",
-                [account],
+                "INSERT INTO managed_accounts(id,ordinal,generation,state) VALUES('account_folder',1,1,'uncertain')",
+                [],
             )?;
+            db.db.execute("INSERT INTO resource_accounts VALUES(?1,'account_folder',1)", [preset])?;
             Ok(())
         })
         .await
         .unwrap();
     let effects = rows(&f, EFFECTS).await;
-    let pending = input(&f, &source, "account_retired").await;
     assert!(matches!(
         s.create_resource_configuration(&ctx, pending, deadline())
             .await,
-        Err(Error::LocalAuthority)
+        Err(Error::Unqualified)
     ));
     assert_eq!(rows(&f, EFFECTS).await, effects);
-    assert!(
-        s.recover_resource_configuration(&ctx, &original)
-            .await
-            .unwrap()
-            .is_some()
-    );
     backing.shutdown().await.unwrap();
     f.registry.shutdown().await.unwrap();
 }
@@ -462,14 +383,9 @@ async fn additional_configuration_failed_receipt_rolls_back_all_new_associations
     let backing = resource_name_tests::active(&f).await;
     let ctx = context(&f);
     let s = session(backing.clone(), ctx.clone());
-    let (source, _) = namespace_resource(&f).await;
-    let request = input(&f, &source, "atomic_failure").await;
+    let request = input(&f, &f.resource.id(), "atomic_failure").await;
     let before = rows(&f, EFFECTS).await;
     let quota = rows(&f, QUOTA).await;
-    let mut collision = copy(&request);
-    collision.command_id = "namespace_source".into();
-    assert!(matches!(s.create_resource_configuration(&ctx, collision, deadline()).await, Err(Error::Conflict)));
-    assert_eq!(rows(&f, EFFECTS).await, before);
     f.registry.0.store.call(1024,|db|{db.db.execute_batch("CREATE TRIGGER fail_configuration_receipt BEFORE INSERT ON management_commands WHEN NEW.operation='resource.create_configuration' BEGIN SELECT RAISE(ABORT,'fixture interrupted receipt'); END;")?;Ok(())}).await.unwrap();
     assert!(
         s.create_resource_configuration(&ctx, copy(&request), deadline())

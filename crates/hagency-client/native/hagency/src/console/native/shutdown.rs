@@ -74,19 +74,17 @@ impl NativeOwner {
         if revoke {
             login.revoke_native_all().await;
         }
-        let (runtime, provider, shared, managed, accounts) = tokio::join!(
+        let (runtime, provider, shared, managed) = tokio::join!(
             console.0.owned_runtime.drain_for_migration(),
             console.0.owner_provider.drain_for_migration(),
             self.0.shared_execution.drain(),
             self.0.managed_runtime.drain(),
-            self.0.account_logins.drain(),
         );
         for (result, code) in [
             (runtime, "native_runtime_drain_unknown"),
             (provider, "native_provider_drain_unknown"),
             (shared, "native_shared_execution_drain_unknown"),
             (managed, "native_managed_runtime_drain_unknown"),
-            (accounts, "native_account_login_drain_unknown"),
         ] {
             if result.is_err() {
                 error.get_or_insert_with(|| failure(409, code));

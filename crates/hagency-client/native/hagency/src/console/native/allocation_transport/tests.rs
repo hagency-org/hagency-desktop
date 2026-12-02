@@ -7,19 +7,12 @@ mod approval_bindings;
 mod tool_approvals;
 #[path = "../execution_policy_tests.rs"]
 mod execution_policy;
-#[path = "../account_retirement_tests.rs"]
-mod account_retirement;
-#[path = "../account_preparation_tests.rs"]
-mod account_preparation;
 #[cfg(all(unix,feature="resource-adoption"))]
 #[path = "../octos_account_http_tests.rs"]
 mod octos_account_http;
 #[cfg(all(unix,feature="resource-adoption"))]
 #[path = "../codex_account_tests.rs"]
 mod codex_account;
-#[cfg(unix)]
-#[path = "../account_login_tests.rs"]
-mod account_login;
 #[path = "../management_server/agents_http_tests.rs"]
 mod admission;
 #[path = "../management_server/agent_settlement_http_tests.rs"]

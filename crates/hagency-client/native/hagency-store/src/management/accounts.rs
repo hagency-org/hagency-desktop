@@ -48,6 +48,23 @@ pub struct AccountInventory {
     pub next_after: Option<String>,
 }
 
+/// The kind under which an owner daemon started before the separate Codex
+/// sign-in folders were retired still lists them.
+pub(crate) const RETIRED_SIGN_IN_FOLDER: &str = "managed_namespace";
+
+impl AccountInventory {
+    /// Leaves out the retired sign-in folders that an owner daemon started
+    /// before their retirement still lists. They never run again, and a read
+    /// of one finds nothing.
+    pub fn without_retired_folders(mut self) -> Option<Self> {
+        if self.account.as_ref().is_some_and(|account| account.kind == RETIRED_SIGN_IN_FOLDER) {
+            return None;
+        }
+        self.accounts.retain(|account| account.kind != RETIRED_SIGN_IN_FOLDER);
+        Some(self)
+    }
+}
+
 impl Session {
     /// Native-only read projection; the profile witness is not deserializable
     /// by a miniapp and the lookup has no enrollment side effect.
@@ -101,40 +118,6 @@ impl Session {
             }
         };
         self.check(context, Permission::ReadAccounts)?;
-        Ok(result)
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PrepareAccount {
-    pub command_id: String,
-}
-impl PrepareAccount {
-    pub fn validate(&self) -> Result<(), Error> { identifier(&self.command_id, 128)?; Ok(()) }
-}
-/// The preparation observation never claims provider authentication or capacity.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AccountPreparation {
-    pub account_id: String,
-    pub state: String,
-}
-impl Session {
-    pub async fn prepare_account(&self, context: &HostContext, input: PrepareAccount) -> Result<AccountPreparation, Error> {
-        let _pending = self.scope.pending.try_acquire().map_err(|_| Error::Busy)?;
-        let _command = self.scope.commands.lock().await;
-        self.check(context, Permission::PrepareAccounts)?;
-        input.validate()?;
-        let authority = self.authority();
-        let original = context.clone();
-        let result = match self.local_store()? {
-            SessionStore::Current(store) => {
-                let receipt = CommandReceipt::new(context, "account.prepare", &input.command_id, &serde_json::json!({"profile":store.identity().0,"input":input}))?;
-                store.prepare_account(&self.current_profile(store)?, receipt, authority, original).await?
-            }
-        };
-        self.check(context, Permission::PrepareAccounts).map_err(|_| Error::OutcomeUnknown)?;
         Ok(result)
     }
 }

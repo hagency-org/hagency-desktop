@@ -1336,6 +1336,3 @@ async fn native_owner_grant_host_lease_revocation_fences_real_writer_without_ret
     drop(access);
     f.stop().await;
 }
-
-#[cfg(all(unix,feature="resource-adoption"))]
-include!("namespace_execution_tests.rs");

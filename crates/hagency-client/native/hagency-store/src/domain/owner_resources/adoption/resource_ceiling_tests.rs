@@ -500,7 +500,7 @@ async fn ceiling_amendment_refuses_clear_unchanged_stale_and_lowering_below_comm
         .verify_provider_resource(f.profile.clone(), id.clone(), provider())
         .await
         .unwrap();
-    let binding = ResourceEditBinding::new(verified, None).unwrap();
+    let binding = ResourceEditBinding::new(verified).unwrap();
     assert!(matches!(
         s.edit_local_resource(&c, copy(&zero), binding).await,
         Err(Error::Invalid(_))
@@ -513,7 +513,7 @@ async fn ceiling_amendment_refuses_clear_unchanged_stale_and_lowering_below_comm
         .await
         .unwrap();
     assert!(matches!(
-        s.edit_local_resource(&c, edit, ResourceEditBinding::new(verified, None).unwrap())
+        s.edit_local_resource(&c, edit, ResourceEditBinding::new(verified).unwrap())
             .await,
         Err(Error::ResourceEditNotAvailable)
     ));

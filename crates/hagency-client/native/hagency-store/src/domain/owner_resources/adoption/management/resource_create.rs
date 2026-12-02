@@ -1,54 +1,9 @@
-//! Additional configurations share their source's actual account and seat.
+//! Additional configurations share their source's actual account and seat. A
+//! source bound to a retired sign-in folder is refused, as everywhere.
 //! Published/offered sources remain valid: no source amendment is performed.
 use super::*;
 use crate::{CeilingChange, ProfileChange, ResourceConfigurationResult, resource_publication_revision};
 use crate::management::{CommandReceipt, CreateResourceConfiguration};
-use crate::domain::accounts as private_accounts;
-
-/// The original account namespace is an execution association, not extra quota
-/// or evidence of current provider sign-in. Check both its canonical generation
-/// and retained filesystem custody without invoking or logging into a provider.
-struct NamespaceCopy {
-    account: String,
-    generation: u64,
-    owner: String,
-    launch: crate::ManagedLaunch,
-}
-
-fn namespace_source(
-    db: &Connection,
-    accounts: &private_accounts::Registry,
-    source: &Resource,
-) -> Result<Option<NamespaceCopy>, Error> {
-    let row: Option<(String, u64, String)> = db.query_row(
-        "SELECT account_id,generation,profile FROM owner_resource_namespaces WHERE resource_id=?1",
-        [source.id()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    ).optional()?;
-    let Some((account, generation, owner)) = row else {
-        if source.preset_id.starts_with("owner_ns_") {
-            return Err(Error::Quarantined);
-        }
-        return Ok(None);
-    };
-    if source.framework != "codex" || !source.preset_id.starts_with("owner_ns_") {
-        return Err(Error::Quarantined);
-    }
-    let current: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM managed_accounts a JOIN management_account_profiles p ON p.account_id=a.id WHERE a.id=?1 AND a.generation=?2 AND a.state='active' AND p.profile=?3) AND NOT EXISTS(SELECT 1 FROM account_login_attempts WHERE account_id=?1 AND state='attempting')",
-        params![account, generation, owner], |r| r.get(0),
-    )?;
-    if !current {
-        return Err(Error::LocalAuthority);
-    }
-    let launch = accounts.managed_account(db, &account)?.prepare_login()?;
-    launch.check()?;
-    Ok(Some(NamespaceCopy {
-        account,
-        generation,
-        owner,
-        launch,
-    }))
-}
 
 impl CurrentManagementStore {
     pub(crate) async fn recover_resource_configuration(
@@ -106,8 +61,7 @@ impl CurrentManagementStore {
             if Instant::now() >= confirmed_until { return Err(Error::LocalAuthority); }
             let source = read_resource(&tx, &input.source_resource_id)?;
             if resource_publication_revision(&source)? != input.expected_revision { return Err(Error::ResourceConfigurationSourceChanged); }
-            db.accounts.check_resource(&tx, &source)?;
-            let namespace = namespace_source(&tx, &db.accounts, &source)?;
+            crate::domain::accounts::check_resource(&tx, &source)?;
             let mut resource = source.clone();
             if let Some(policy) = input.execution_policy {
                 policy.validate_for(&resource.framework)?;
@@ -132,18 +86,12 @@ impl CurrentManagementStore {
             }
             let mut bytes = [0u8; 16];
             getrandom::fill(&mut bytes).map_err(|_| Error::Unavailable)?;
-            let prefix = if namespace.is_some() { "owner_ns_" } else { "preset_" };
-            resource.preset_id = format!("{prefix}{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
-            private_accounts::copy_association(&tx, &source, &resource)?;
+            resource.preset_id = format!("preset_{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
             // Original POST /api/resources publishes the local configuration;
             // this flag is not server admission, delegation or remote capacity.
             let resource = prepare_resource_write(&tx, &resource, Some(true), true)?;
-            db.accounts.check_resource(&tx, &resource)?;
+            crate::domain::accounts::check_resource(&tx, &resource)?;
             write_resource_configuration(&tx, &resource, true)?;
-            if let Some(namespace) = &namespace {
-                tx.execute("INSERT INTO owner_resource_namespaces(resource_id,account_id,generation,profile) VALUES(?1,?2,?3,?4)",
-                    params![resource.id(), namespace.account, namespace.generation, namespace.owner])?;
-            }
             // Only the current profile gains the new resource. Source access,
             // provider identity, account quota and existing grants stay intact.
             tx.execute("INSERT INTO owner_resource_grants(profile,resource_id,revision,active) VALUES(?1,?2,1,1)",
@@ -164,9 +112,8 @@ impl CurrentManagementStore {
                 ceiling_amendment: None,
             };
             receipt.record(&tx, &result)?;
-            if let Some(namespace) = &namespace { namespace.launch.check()?; }
-            db.accounts.check_resource(&tx, &source)?;
-            db.accounts.check_resource(&tx, &resource)?;
+            crate::domain::accounts::check_resource(&tx, &source)?;
+            crate::domain::accounts::check_resource(&tx, &resource)?;
             backing.check(&authority)?;
             if Instant::now() >= confirmed_until { return Err(Error::LocalAuthority); }
             tx.commit()?;

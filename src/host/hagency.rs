@@ -26,7 +26,6 @@ pub(crate) mod enrollment;
 pub(crate) mod resource_edit;
 pub(crate) mod resource_create;
 mod containers;
-pub(crate) mod retirement;
 mod tasks;
 pub(crate) mod web_connections;
 mod web_catalog;
@@ -239,9 +238,6 @@ fn permissions(lease: &Lease) -> Vec<ManagementPermission> {
             "hagency.projects.decide" => vec![DecideProjects],
             "hagency.projects.revoke" => vec![RevokeProjects],
             accounts::LIST | accounts::GET => vec![ReadAccounts],
-            accounts::PREPARE => vec![PrepareAccounts],
-            retirement::RETIRE => vec![RetireAccounts],
-            accounts::LOGIN => vec![LoginAccounts],
             accounts::MODELS => vec![ReadAccountModels],
             enrollment::ENROLL => vec![EnrollResources],
             "hagency.resources.publish" => vec![PublishResources],
@@ -420,12 +416,6 @@ impl Host {
         if service == "hagency.onboarding.review" {
             return Err("native_adoption_confirmation_required".into());
         }
-        if service == accounts::LOGIN {let _=accounts::login_args(args)?;return Err("native_account_login_confirmation_required".into());}
-        if service == retirement::RETIRE {
-            let input: ::hagency::native_owner::RetireAccount=parse(args)?;
-            input.validate().map_err(|_|"invalid_management_arguments".to_owned())?;
-            return Err("native_account_retirement_confirmation_required".into());
-        }
         if [personal_configuration::MODEL, personal_configuration::WORKSPACE, personal_configuration::RULES].contains(&service) {
             let _ = personal_configuration::parse_input(service, args)?;
             return Err("native_personal_configuration_confirmation_required".into());
@@ -520,20 +510,6 @@ impl Host {
             lease.authorize(&account, service, None)?;
             return rinx_miniapp_core::bounded_reply(result?);
         }
-        if let Some(input) = accounts::preparation(service, args.clone())? {
-            #[cfg(feature = "resource-adoption")]
-            if crate::hagency::backend::Service::for_current()?.activation_state().await? != "active" {
-                return Err("device_setup_required".into());
-            }
-            if !cfg!(feature = "resource-adoption") {
-                return Err("onboarding_unavailable".into());
-            }
-            let manager = self.manager(&lease).await?;
-            let result = manager.prepare_account(input).await.map_err(|error| error.code);
-            self.check(&lease).map_err(|_| "management_outcome_unknown".to_owned())?;
-            lease.authorize(&account, service, None).map_err(|_| "management_outcome_unknown".to_owned())?;
-            return rinx_miniapp_core::bounded_reply(value(result?)?);
-        }
         if let Some(query) = accounts::models(service, args.clone())? {
             let manager = self.manager(&lease).await?;
             let result = manager.account_models(query).await.map_err(|error| error.code);
@@ -543,7 +519,7 @@ impl Host {
         }
         if let Some(query) = accounts::query(service, args.clone())? {
             let manager = self.manager(&lease).await?;
-            let result = manager.account_inventory(query).await.map_err(|error| error.code);
+            let result = manager.account_inventory(query).await.map_err(|error| error.code).and_then(accounts::current);
             self.check(&lease)?;
             lease.authorize(&account, service, None)?;
             return rinx_miniapp_core::bounded_reply(value(result?)?);
@@ -1024,7 +1000,10 @@ mod tests {
     }
     #[test]
     fn removed_resource_services_are_not_dispatchable_or_capabilities() {
-        for service in ["hagency.providers.list", "hagency.providers.connect", "hagency.resources.enroll", "hagency.resources.configure"] {
+        for service in [
+            "hagency.providers.list", "hagency.providers.connect", "hagency.resources.enroll", "hagency.resources.configure",
+            "hagency.accounts.prepare", "hagency.accounts.login", "hagency.accounts.retire",
+        ] {
             assert!(central_command(service, json!({})).is_err());
             assert!(!octosense_app_contract::hagency::SERVICES.contains(&service));
             assert!(!octosense_app_contract::KNOWN_CAPABILITIES.contains(&service));

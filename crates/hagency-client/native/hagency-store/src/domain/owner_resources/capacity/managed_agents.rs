@@ -106,8 +106,11 @@ impl DomainRepository {
         let Some((id, raw, original)) = row else { return Ok(None); };
         let command: ManagedAgentReserveCommand = serde_json::from_str(&raw)?;
         let resource = self.resource_configuration(&command.resource_id)?;
-        let account: Option<String> = self.db.query_row("SELECT n.account_id FROM owner_resource_namespaces n JOIN management_account_profiles p ON p.account_id=n.account_id WHERE n.resource_id=?1 AND p.profile=?2",params![command.resource_id,profile],|r|r.get(0)).optional()?;
-        let account_id = if let Some(account) = account { Some(account) } else {
+        // A pool bound to a retired sign-in folder links to no account: none lists it.
+        let retired = match crate::domain::accounts::check_resource(&self.db, &resource) {
+            Ok(()) => false, Err(Error::Unqualified) => true, Err(error) => return Err(error),
+        };
+        let account_id = if retired { None } else {
             let bound: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM owner_resource_accounts WHERE seat_id=?1)",[&resource.seat_id],|r|r.get(0))?;
             if bound { Some(format!("binding_{}", canonical::digest(&json!({"version":1,"profile":profile,"seat":resource.seat_id}))?)) } else { None }
         };

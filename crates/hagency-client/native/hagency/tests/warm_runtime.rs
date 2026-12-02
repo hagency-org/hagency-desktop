@@ -10,7 +10,7 @@ use hagency_execution::{
     ApprovalHost, Failure, Host, Limits, Protocol, WarmIdleStatus, WarmLimits, WarmRuntime,
 };
 use hagency_store::{
-    DomainRepository, DomainStore, Effect, EffectOutcome, ManagedAccount, OwnedProvisionScope,
+    DomainRepository, DomainStore, Effect, EffectOutcome, OwnedProvisionScope,
     agent_home::{HomeProject, ManagedAgentHome, ManagedHomePlan, ProjectMode},
 };
 use salvo::Listener;
@@ -55,7 +55,6 @@ struct Fixture {
     effect: Effect,
     scope: OwnedProvisionScope,
     home: Arc<ManagedAgentHome>,
-    account: Option<ManagedAccount>,
     context: Arc<hagency_store::task_context::RetainedTaskContext>,
     custody: hagency_store::Store,
     handle: salvo::server::ServerHandle,
@@ -63,7 +62,7 @@ struct Fixture {
     address: std::net::SocketAddr,
 }
 impl Fixture {
-    async fn new(managed: bool) -> Self {
+    async fn new() -> Self {
         let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
         let state = root.path().join("state");
         let custody =
@@ -71,45 +70,7 @@ impl Fixture {
                 .unwrap();
         let mut db = DomainRepository::open(&state).unwrap();
         db.register(&registration()).unwrap();
-        let (account, pool) = if managed {
-            let choice = db.reserve_account(hagency_store::ACCOUNT_PROFILE).unwrap();
-            let choice = db.materialize_account(&choice.id).unwrap();
-            let account = db.managed_account(&choice.id).unwrap();
-            let access = hagency_store::AccountEnrollmentAccess::new(
-                std::time::Instant::now() + Duration::from_secs(30),
-                Default::default(),
-            );
-            let command = access
-                .prepare(
-                    &account,
-                    choice.revision,
-                    "gpt-5.6-sol".into(),
-                    Some("medium".into()),
-                    Some(
-                        serde_json::from_value(json!({"tokens":1000,"period":"monthly"})).unwrap(),
-                    ),
-                    std::time::Instant::now() + Duration::from_secs(5),
-                )
-                .unwrap();
-            let result = db.enroll_account_resource(command).unwrap();
-            let pool = db.resource_configuration(&result.resource_id).unwrap();
-            let clock = now();
-            let attempt = db.begin_account_login(account.id(), clock).unwrap();
-            db.settle_account_login(
-                attempt,
-                hagency_store::LoginVerdict {
-                    mode: hagency_store::AccountReadinessMode::Subscription,
-                    provider_state: "logged-in-subscription".into(),
-                    outcome: hagency_store::LoginOutcome::Observed,
-                    expires_at_ms: Some(clock + 60_000),
-                },
-                clock,
-            )
-            .unwrap();
-            (Some(account), pool)
-        } else {
-            (None, resource("pool", "seat", 1000))
-        };
+        let pool = resource("pool", "seat", 1000);
         db.put_resource(&pool).unwrap();
         let approved = proof(&request("warm", "Worker", &pool, 100));
         db.admit(&approved, 1000).unwrap();
@@ -179,7 +140,6 @@ impl Fixture {
             effect,
             scope,
             home,
-            account,
             context,
             custody,
             handle,
@@ -217,9 +177,6 @@ impl Fixture {
         .unwrap()
         .with_retained_task_context(self.context.clone())
         .unwrap();
-        if let Some(account) = self.account.take() {
-            host = host.with_managed_account(account).unwrap();
-        }
         if let Some(policy) = policy {
             host = host.with_approvals(policy).unwrap();
         }
@@ -417,7 +374,7 @@ impl Fixture {
 
 #[tokio::test]
 async fn native_warm_owned_runtime_current_owner() {
-    let mut f = Fixture::new(false).await;
+    let mut f = Fixture::new().await;
     fs::write(
         f.work.join("owned-mcp.warm-idle-gate"),
         b"controlled original peer exit",
@@ -465,7 +422,7 @@ async fn native_warm_owned_runtime_current_owner() {
 #[tokio::test]
 async fn native_warm_owned_runtime_observation_custody() {
     for expired in [false, true] {
-        let mut f = Fixture::new(false).await;
+        let mut f = Fixture::new().await;
         let mut warm = f.start(None);
         warm.ready().await.unwrap();
         f.initialized().await;
@@ -502,9 +459,9 @@ async fn native_warm_owned_runtime_observation_custody() {
 }
 #[tokio::test]
 async fn native_warm_owned_runtime_unknown_capacity() {
-    let mut failed = Fixture::new(false).await;
-    let mut other = Fixture::new(false).await;
-    let mut third = Fixture::new(false).await;
+    let mut failed = Fixture::new().await;
+    let mut other = Fixture::new().await;
+    let mut third = Fixture::new().await;
     let policy = ApprovalHost::new(2, 1, 1000, 2000).unwrap();
     let stalled = failed
         .build_host(Some(policy.clone()))
@@ -552,7 +509,7 @@ async fn native_warm_owned_runtime_unknown_capacity() {
 #[tokio::test]
 async fn native_warm_execution_policy_uses_dispatch_snapshot() {
     for yolo in [false, true] {
-        let mut f = Fixture::new(false).await;
+        let mut f = Fixture::new().await;
         let engagement = f.effect.engagement_id.clone();
         f.domain.set_execution_policy(engagement.clone(), Some(json!({"yolo":!yolo})), now()).await.unwrap();
         let mut warm = f.start(Some(ApprovalHost::new(2, 1, 1000, 2000).unwrap()));
@@ -607,8 +564,8 @@ async fn native_warm_execution_policy_uses_dispatch_snapshot() {
 
 #[tokio::test]
 async fn native_pre_activation_warm_owned_runtime() {
-    let mut f = Fixture::new(true).await;
-    let mut other = Fixture::new(false).await;
+    let mut f = Fixture::new().await;
+    let mut other = Fixture::new().await;
     let policy = ApprovalHost::new(2, 1, 1000, 2000).unwrap();
     let mut warm = f.start(Some(policy.clone()));
     let mut second = other.start(Some(policy));
@@ -689,7 +646,7 @@ async fn native_pre_activation_warm_owned_runtime() {
 }
 #[tokio::test]
 async fn native_warm_owned_runtime_custody() {
-    let mut f = Fixture::new(false).await;
+    let mut f = Fixture::new().await;
     fs::write(
         f.work.join("owned-mcp.warm-hold"),
         b"offline held initialize",
@@ -743,9 +700,9 @@ async fn native_warm_owned_runtime_refusals() {
         "scope_mismatch",
         "lost_workspace_ack",
     ] {
-        let mut f = Fixture::new(false).await;
+        let mut f = Fixture::new().await;
         if case == "scope_mismatch" {
-            let foreign = Fixture::new(false).await;
+            let foreign = Fixture::new().await;
             assert!(
                 WarmRuntime::start(
                     f.domain.clone(),
@@ -829,7 +786,7 @@ async fn native_warm_owned_runtime_refusals() {
             assert_eq!(warm.dispatch(cap, limits()).err(), Some(Failure::Cancelled));
         } else {
             let foreign = if case == "foreign_dispatch" {
-                Some(Fixture::new(false).await)
+                Some(Fixture::new().await)
             } else {
                 None
             };
@@ -891,18 +848,13 @@ fn local_profile(f: &Fixture, seat: &str) -> hagency_execution::LocalCodex {
 #[tokio::test]
 async fn native_warm_local_codex_custody() {
     use std::os::unix::fs::PermissionsExt;
-    for case in ["seat", "managed", "initialize", "idle", "writable"] {
-        let mut f = Fixture::new(case == "managed").await;
+    for case in ["seat", "initialize", "idle", "writable"] {
+        let mut f = Fixture::new().await;
         let local = local_profile(&f, if case == "seat" { "other_seat" } else { "seat" });
         let codex = f.root.path().canonicalize().unwrap().join("provider-codex");
         fs::write(codex.join("auth.json"), b"opaque offline sentinel").unwrap();
         fs::set_permissions(codex.join("auth.json"), fs::Permissions::from_mode(0o000)).unwrap();
         let host = f.build_host(None).with_local_codex(local);
-        if case == "managed" {
-            assert!(matches!(host, Err(Failure::Admission)));
-            f.close().await;
-            continue;
-        }
         if case == "initialize" {
             fs::write(f.work.join("owned-mcp.warm-hold"), b"held initialize").unwrap();
         }
@@ -1001,7 +953,7 @@ async fn idle_status(
 #[tokio::test]
 async fn native_idle_qualification_failure_is_recorded_not_fatal() {
     use std::os::unix::fs::PermissionsExt;
-    let mut f = Fixture::new(false).await;
+    let mut f = Fixture::new().await;
     let local = local_profile(&f, "seat");
     let codex = f.root.path().canonicalize().unwrap().join("provider-codex");
     fs::write(codex.join("auth.json"), b"opaque offline sentinel").unwrap();
@@ -1077,7 +1029,7 @@ async fn native_idle_qualification_failure_is_recorded_not_fatal() {
 #[tokio::test]
 async fn native_warm_local_codex_budgets() {
     for case in ["success", "short_dispatch", "initialize_deadline"] {
-        let mut f = Fixture::new(false).await;
+        let mut f = Fixture::new().await;
         let local = local_profile(&f, "seat");
         let policy = ApprovalHost::new(2, 1, 40_000, 2000).unwrap();
         let host = f
@@ -1158,7 +1110,7 @@ async fn native_warm_local_codex_budgets() {
 #[tokio::test]
 async fn native_warm_readonly_dispatch_overrides_saved_policy() {
     for yolo in [false, true] {
-        let mut f = Fixture::new(false).await;
+        let mut f = Fixture::new().await;
         let engagement = f.effect.engagement_id.clone();
         f.domain.set_execution_policy(engagement.clone(), Some(json!({"yolo":!yolo})), now()).await.unwrap();
         let mut warm = f.start(Some(ApprovalHost::new(2, 1, 1000, 2000).unwrap()));

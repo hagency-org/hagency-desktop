@@ -94,10 +94,7 @@ async fn current_setup_process_child() {
             .await
             .is_err()
     );
-    let mut p = package();
-    p.permissions
-        .extend([Permission::PrepareAccounts, Permission::ReadAccounts]);
-    let manager = f.owner.management(p).await.unwrap();
+    let manager = f.owner.management(package()).await.unwrap();
     assert!(manager.account_enrollment_ready());
     assert!(
         manager
@@ -107,12 +104,6 @@ async fn current_setup_process_child() {
             .resources
             .is_empty()
     );
-    let account = manager
-        .prepare_account(hagency_store::management::PrepareAccount {
-            command_id: "current_account".into(),
-        })
-        .await
-        .unwrap();
     manager.retire();
     drop(manager);
     let f = f.restart_onboarding(selected.clone()).await;
@@ -122,20 +113,8 @@ async fn current_setup_process_child() {
         .await
         .unwrap();
     assert_eq!(again.initialization_id, id);
-    let mut p = package();
-    p.permissions
-        .extend([Permission::PrepareAccounts, Permission::ReadAccounts]);
-    let manager = f.owner.management(p).await.unwrap();
-    assert_eq!(
-        manager
-            .prepare_account(hagency_store::management::PrepareAccount {
-                command_id: "current_account".into()
-            })
-            .await
-            .unwrap()
-            .account_id,
-        account.account_id
-    );
+    let manager = f.owner.management(package()).await.unwrap();
+    assert!(manager.account_enrollment_ready());
     assert!(
         manager
             .resources(Default::default())

@@ -1,10 +1,8 @@
 //! Finite in-memory browser authority, distinct from the operator credential.
 use super::Error;
-use hagency_core::allocation::Ceiling;
 use hagency_store::{
-    AccountEnrollmentAccess, AccountEnrollmentCommand, ManagedAccount, ResourceConfigurationAccess,
-    ResourceConfigurationCommand, ResourcePublicationAccess, ResourcePublicationCommand,
-    ResourcePublicationRetirement,
+    ResourceConfigurationAccess, ResourceConfigurationCommand, ResourcePublicationAccess,
+    ResourcePublicationCommand, ResourcePublicationRetirement,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -34,13 +32,11 @@ pub(super) const COOKIE: &str = "hagency_console";
 struct Access {
     publication: ResourcePublicationAccess,
     configuration: ResourceConfigurationAccess,
-    account: AccountEnrollmentAccess,
 }
 impl Access {
     fn revoke(&self) -> Result<(), hagency_store::Error> {
         self.publication.revoke()?;
-        self.configuration.revoke()?;
-        self.account.revoke()
+        self.configuration.revoke()
     }
 }
 struct Grant {
@@ -61,17 +57,6 @@ pub(super) struct Authority(
     Option<std::path::PathBuf>,
 );
 pub(super) struct Session([u8; 32]);
-/// The bounded enrolment inputs, grouped so the authority's constructor
-/// stays reviewable — the request's five scalars travel as one value
-/// (the hosted lanes' `too_many_arguments` limit is a shape signal, not
-/// a lint to allow).
-pub(super) struct AccountEnrollmentInput {
-    pub(super) revision: String,
-    pub(super) model: String,
-    pub(super) reasoning: Option<String>,
-    pub(super) ceiling: Option<Ceiling>,
-    pub(super) deadline: Instant,
-}
 
 fn secret() -> Result<String, Error> {
     let mut bytes = [0; 32];
@@ -156,7 +141,6 @@ impl Authority {
                 access: Some(Access {
                     publication: ResourcePublicationAccess::new(until, retirement.clone()),
                     configuration: ResourceConfigurationAccess::new(until, retirement.clone()),
-                    account: AccountEnrollmentAccess::new(until, retirement.clone()),
                 }),
             })
             .collect();
@@ -284,7 +268,6 @@ impl Authority {
             access: Some(Access {
                 publication: ResourcePublicationAccess::new(until, self.1.clone()),
                 configuration: ResourceConfigurationAccess::new(until, self.1.clone()),
-                account: AccountEnrollmentAccess::new(until, self.1.clone()),
             }),
         });
         if finite {
@@ -314,7 +297,6 @@ impl Authority {
             access: Some(Access {
                 publication: ResourcePublicationAccess::new(until, self.1.clone()),
                 configuration: ResourceConfigurationAccess::new(until, self.1.clone()),
-                account: AccountEnrollmentAccess::new(until, self.1.clone()),
             }),
         });
         self.save(&state)?;
@@ -408,45 +390,8 @@ impl Authority {
     pub(super) fn can_configure(&self, session: &Session) -> Result<bool, Error> {
         self.logged_in(session)
     }
-    pub(super) fn can_manage_accounts(&self, session: &Session) -> Result<bool, Error> {
-        self.logged_in(session)
-    }
     pub(super) fn can_lifecycle(&self, session: &Session) -> Result<bool, Error> {
         self.logged_in(session)
-    }
-    pub(super) fn account(
-        &self,
-        session: &Session,
-        managed: &ManagedAccount,
-        input: AccountEnrollmentInput,
-    ) -> Result<AccountEnrollmentCommand, Error> {
-        let state = self.0.lock().map_err(|_| Error::Unavailable)?;
-        if state.retired {
-            return Err(Error::Unavailable);
-        }
-        let now = Instant::now();
-        let access = state
-            .sessions
-            .iter()
-            .find(|s| matches(s, &session.0, now))
-            .and_then(|s| s.access.as_ref())
-            .ok_or(Error::Unauthorized)?;
-        access
-            .account
-            .prepare(
-                managed,
-                input.revision,
-                input.model,
-                input.reasoning,
-                input.ceiling,
-                input.deadline,
-            )
-            .map_err(|e| match e {
-                hagency_store::Error::Busy => Error::Busy,
-                hagency_store::Error::LocalAuthority => Error::Unauthorized,
-                hagency_store::Error::Invalid(_) => Error::Invalid,
-                _ => Error::Unavailable,
-            })
     }
     pub(super) fn configuration(
         &self,
@@ -650,7 +595,6 @@ mod tests {
             .unwrap();
         assert!(authority.can_publish(&session).unwrap());
         assert!(authority.can_configure(&session).unwrap());
-        assert!(authority.can_manage_accounts(&session).unwrap());
         assert!(authority.can_lifecycle(&session).unwrap());
         // Logout ends it — the bound TS parity keeps.
         authority.revoke(&session).unwrap();

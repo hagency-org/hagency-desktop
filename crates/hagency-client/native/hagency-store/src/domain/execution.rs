@@ -331,47 +331,31 @@ fn expire(tx: &Transaction<'_>, now: u64, writer: &'static str) -> Result<(), Er
     }
     Ok(())
 }
-/// MA-S2 (ADR-053 amendment): the bound account's readiness, evaluated at
-/// read time through MA-S1's own predicate — the LATEST observation of ANY
-/// outcome decides, and only `observed` AND unexpired is usable. A dispatch
-/// whose engagement's provision binds no account is not gated: there is no
-/// account whose readiness could be unknown. Never writes, never caches.
-pub(super) fn dispatch_account_ready(
+/// Whether a dispatch's provisioned pool runs on its owner's own sign-in. One
+/// bound to a retired sign-in folder (the rule of `accounts::check_resource`,
+/// read from the provision) never does: it parks with the named reason rather
+/// than being consumed. Never writes, never caches.
+pub(super) fn dispatch_runs_on_own_sign_in(
     tx: &Transaction<'_>,
     dispatch_id: &str,
-    now: u64,
 ) -> Result<bool, Error> {
-    let account: Option<String> = tx
-        .query_row(
-            "SELECT ma.id FROM runner_dispatches d \
-             JOIN runner_sessions s ON s.id=d.session_id \
-             JOIN engagements e ON e.id=s.engagement_id \
-             JOIN effects ae ON ae.engagement_id=e.id AND ae.kind='provision' AND ae.state='complete' \
-             JOIN resource_accounts ra ON ra.preset_id=json_extract(ae.payload,'$.resource.presetId') \
-             JOIN managed_accounts ma ON ma.id=ra.account_id \
-             WHERE d.id=?1 AND ma.state='active' LIMIT 1",
-            [dispatch_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(account) = account else {
-        return Ok(true);
-    };
-    let usable: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM account_login_observations f \
-          WHERE f.account_id=?1 AND f.account_generation=1 \
-          AND f.outcome='observed' AND f.expires_at_ms>?2 \
-          AND NOT EXISTS(SELECT 1 FROM account_login_observations l \
-           WHERE l.account_id=?1 AND l.account_generation=1 \
-           AND (l.observed_at_ms>f.observed_at_ms \
-            OR (l.observed_at_ms=f.observed_at_ms AND l.attempt>f.attempt))))",
-        params![account, now],
+    let bound: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runner_dispatches d \
+         JOIN runner_sessions s ON s.id=d.session_id \
+         JOIN engagements e ON e.id=s.engagement_id \
+         JOIN effects ae ON ae.engagement_id=e.id AND ae.kind='provision' AND ae.state='complete' \
+         WHERE d.id=?1 AND (\
+          EXISTS(SELECT 1 FROM resource_accounts ra WHERE ra.preset_id=json_extract(ae.payload,'$.resource.presetId')) \
+          OR EXISTS(SELECT 1 FROM managed_accounts ma WHERE ma.seat_id=json_extract(ae.payload,'$.resource.seatId')) \
+          OR json_extract(ae.payload,'$.resource.seatId') LIKE 'seat\\_native\\_%' ESCAPE '\\' \
+          OR json_extract(ae.payload,'$.resource.presetId') LIKE 'owner\\_ns\\_%' ESCAPE '\\'))",
+        [dispatch_id],
         |r| r.get(0),
     )?;
-    Ok(usable)
+    Ok(!bound)
 }
-/// The idempotent park write (ADR-053 amendment): a row whose readiness is
-/// unknown PARKS with the named reason instead of being consumed. The park
+/// The idempotent park write (ADR-053 amendment): a row whose pool cannot run
+/// on its owner's sign-in PARKS with the named reason instead of being consumed. The park
 /// is not a failure — the dispatch row is not dropped, errored or rewritten
 /// (fence unchanged, inputs and custody untouched); an attempt currently
 /// leased is marked `parked` with `park_reason`, and a never-claimed row
@@ -912,7 +896,7 @@ impl DomainRepository {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        self.accounts.check_profile(&tx, profile)?;
+        super::accounts::check_profile(profile)?;
         let now = time()?;
         clock(now)?;
         if now > JSON_SAFE_MAX - capability_ms.max(300_000) {
@@ -982,7 +966,7 @@ impl DomainRepository {
                     continue;
                 }
             }
-            if !dispatch_account_ready(&tx, &candidate, now)? {
+            if !dispatch_runs_on_own_sign_in(&tx, &candidate)? {
                 park_on_unknown(&tx, &candidate, runner, now)?;
                 continue;
             }
@@ -1027,7 +1011,7 @@ impl DomainRepository {
         // record) and the start refuses, rather than starting on an account
         // whose readiness is unknown (the retained-handle rule re-validates
         // rather than trusting the selector's cache).
-        if !dispatch_account_ready(&tx, &cap.dispatch_id, now)? {
+        if !dispatch_runs_on_own_sign_in(&tx, &cap.dispatch_id)? {
             park_on_unknown(&tx, &cap.dispatch_id, &cap.runner_id, now)?;
             tx.commit()?;
             return Err(Error::State);

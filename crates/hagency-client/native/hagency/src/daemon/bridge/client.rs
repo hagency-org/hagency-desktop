@@ -350,7 +350,6 @@ pub(crate) fn fingerprint(owner: &str, scope: &str, call: &Call) -> Result<Strin
                 Operation::save_personal_model
                     | Operation::save_personal_rules
                     | Operation::apply_web_connection
-                    | Operation::retire_account
                     | Operation::create_resource_configuration
                     | Operation::prepare_personal_workspace
                     | Operation::edit_local_resource

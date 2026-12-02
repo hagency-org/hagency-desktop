@@ -25,26 +25,14 @@ pub(super) fn blocker(db: &Connection, registry: &str, resource: &Resource) -> R
     Ok(None)
 }
 
-/// UI eligibility additionally requires the managed Codex namespace supported
-/// by the native adapter. This read does not claim current provider sign-in or
-/// model availability; those are observed afresh after native confirmation.
+/// UI eligibility. A pool's model settings changed in place only on the pool's
+/// own sign-in folder, and those folders are retired: they change now by
+/// creating a pool with the settings wanted. This read never claims current
+/// provider sign-in or model availability.
 pub(super) fn editing(db: &Connection, registry: &str, id: &str) -> Result<ResourceEditing, Error> {
     let resource = read_resource(db, id)?;
-    let mut reason = blocker(db, registry, &resource)?;
-    if reason.is_none() {
-        let namespace: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM owner_resource_namespaces WHERE resource_id=?1)",
-            [id], |row| row.get(0))?;
-        if resource.framework != "codex" || !resource.preset_id.starts_with("owner_ns_") || !namespace {
-            reason = Some(ResourceEditBlocker::ManagedNamespaceRequired);
-        } else {
-            let current: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM owner_resource_namespaces n JOIN managed_accounts a ON a.id=n.account_id JOIN management_account_profiles p ON p.account_id=a.id AND p.profile=n.profile WHERE n.resource_id=?1 AND a.generation=n.generation AND a.state='active' AND NOT EXISTS(SELECT 1 FROM account_login_attempts l WHERE l.account_id=a.id AND l.state='attempting'))",
-                [id], |row| row.get(0))?;
-            if !current { reason = Some(ResourceEditBlocker::AccountUnavailable); }
-        }
-    }
-    Ok(ResourceEditing { allowed: reason.is_none(), reason })
+    let reason = blocker(db, registry, &resource)?.unwrap_or(ResourceEditBlocker::NewPoolRequired);
+    Ok(ResourceEditing { allowed: false, reason: Some(reason) })
 }
 
 fn require_editable(db: &Connection, registry: &str, resource: &Resource) -> Result<(), Error> {
@@ -150,7 +138,7 @@ impl CurrentManagementStore {
                     }
                 }
                 let resource = prepare_resource_write(&tx, &resource, Some(false), false)?;
-                db.accounts.check_resource(&tx, &resource)?;
+                crate::domain::accounts::check_resource(&tx, &resource)?;
                 let result = ResourceConfigurationResult {
                     resource_id: resource.id(),
                     revision: resource_publication_revision(&resource)?,

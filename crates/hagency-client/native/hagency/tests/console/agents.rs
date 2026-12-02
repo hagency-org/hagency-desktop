@@ -1,6 +1,6 @@
 use super::*;
 use hagency_core::tasks::SessionBinding;
-use hagency_store::{ACCOUNT_PROFILE, resource_publication_revision};
+use hagency_store::resource_publication_revision;
 
 /// The agent roster observation (ADR-126, widened by board #22): the read
 /// is one row per AGENT — the TS roster's shape (`backend-v2.js:11696`) —
@@ -1747,15 +1747,6 @@ async fn native_console_agent_lifecycle_is_one_login() {
         response.status_code,
         Some(StatusCode::OK),
         "publication is not scope-refused"
-    );
-    let response = post("/console/api/accounts", &cookie)
-        .json(&json!({"profile":ACCOUNT_PROFILE}))
-        .send(&service)
-        .await;
-    assert_eq!(
-        response.status_code,
-        Some(StatusCode::OK),
-        "account prepare is not scope-refused"
     );
     f.close().await;
 }

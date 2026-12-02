@@ -1290,7 +1290,6 @@ pub(super) mod tests {
                 BTreeMap::from([(name("work"), root.canonicalize().unwrap())]),
             )
             .unwrap(),
-            managed_account: None,
             approval: None,
             provisioning: None,
             warm: None,

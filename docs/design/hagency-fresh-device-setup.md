@@ -44,18 +44,18 @@ namespace and its credentials must never be silently replaced.
 3. Confirming initializes native resource management. The result survives window
    closure and restart under the same original setup request. Cancellation before
    confirmation changes nothing. A lost result offers recovery of that request.
-4. After native initialization, the mini app creates an account space, opens the
-   provider authorization page, checks available models and enrolls the selected
-   resource. The existing account-enrollment review supplies its shared account
-   limit. Initialization itself does not supply a default account or capacity.
+4. After native initialization, the owner signs in with the coding agent's own
+   tool (for Codex, `codex login`). The mini app checks the models that sign-in
+   offers and enrolls the selected resource from it. The existing
+   account-enrollment review supplies its shared account limit. Initialization
+   itself does not supply a default account or capacity.
 5. Resource association, server admission, coordinator allocation and project
    management continue through the existing authenticated mini-app flow.
 
-The setup status must prevent starting legacy account preparation during this
-first-use path. Existing account spaces remain visible and retained; if they
-require transfer, the UI must explain that state and preserve their IDs instead
-of presenting a second empty account as recovery. English/Chinese copy and Rinx
-theme components remain the design baseline.
+Hagency no longer prepares separate account spaces (see
+[provider accounts](hagency-provider-accounts.md)). A pool still bound to one is
+neither listed nor run; the owner can only delete it. English/Chinese copy and
+Rinx theme components remain the design baseline.
 
 ## Native and storage implementation
 

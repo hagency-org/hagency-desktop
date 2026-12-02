@@ -282,13 +282,12 @@ impl CurrentManagementStore {
     }
 }
 impl CurrentManagementStore {
-    pub(crate) async fn resource_namespace(
+    pub(crate) async fn check_sign_in(
         &self, profile: &ProfileAuthority, id: String, revision: String,
-    ) -> Result<Option<ResourceNamespace>, Error> {
+    ) -> Result<(), Error> {
         self.check(profile)?;
-        let result=self.registry.resource_namespace(profile.clone(),id,revision).await?;
-        self.check(profile)?;
-        Ok(result)
+        self.registry.check_sign_in(profile.clone(),id,revision).await?;
+        self.check(profile)
     }
 }
 

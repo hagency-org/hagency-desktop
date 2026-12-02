@@ -22,7 +22,7 @@ for line in sys.stdin:
  print(json.dumps({'id':i,'result':v}),flush=True)
 "#).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    *f.owner.0.account_logins.executable.lock().unwrap() = Some(path.clone());
+    *f.owner.0.codex_executable.lock().unwrap() = Some(path.clone());
     path
 }
 

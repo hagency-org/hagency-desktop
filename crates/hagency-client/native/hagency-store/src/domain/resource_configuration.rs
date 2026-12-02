@@ -217,7 +217,7 @@ impl DomainRepository {
             return Ok(result);
         }
         let mut resource = read_resource(&tx, &gate.resource)?;
-        self.accounts.check_resource(&tx, &resource)?;
+        super::accounts::check_resource(&tx, &resource)?;
         let source = resource.clone();
         if resource_publication_revision(&resource)? != gate.revision {
             return Err(Error::Conflict);
@@ -264,7 +264,8 @@ impl DomainRepository {
             resource.preset_id = preset;
         }
         if create {
-            super::accounts::copy_association(&tx, &source, &resource)?;
+            // A copy of a pool bound to a retired sign-in folder is refused.
+            super::accounts::check_resource(&tx, &source)?;
         }
         let grant = if let Some(change) = command.engagement {
             let existing = super::coordinator::resource_grants(&tx, &resource.id())?;
@@ -331,25 +332,23 @@ impl DomainRepository {
             ceiling_amendment: None,
         };
         check(clock())?;
-        self.accounts.check_resource(&tx, &resource)?;
+        super::accounts::check_resource(&tx, &resource)?;
         write_resource_configuration(&tx, &resource, create)?;
         if let Some(grant) = &grant {
             super::coordinator::put_resource_transaction(
                 &tx,
-                &self.accounts,
                 grant,
                 super::graphs::now_ms()?,
             )?;
         }
         check(clock())?;
-        self.accounts.check_resource(&tx, &resource)?;
+        super::accounts::check_resource(&tx, &resource)?;
         if let Some(receipt) = &command.receipt {
             receipt.record(&tx, &result)?;
             check(clock())?;
         }
         tx.commit()?;
-        self.accounts
-            .check_resource(&self.db, &resource)
+        super::accounts::check_resource(&self.db, &resource)
             .map_err(|_| Error::OutcomeUnknown)?;
         check(clock()).map_err(|_| Error::OutcomeUnknown)?;
         Ok(result)
