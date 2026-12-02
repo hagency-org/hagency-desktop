@@ -6231,7 +6231,7 @@ fn populate_message_view(
         }
     }
     #[cfg(feature = "agent_chat")]
-    {
+    if !used_cached_item {
         use crate::agent_chat::reply::AgentReplyWidgetRefExt;
         let reply = item.agent_reply(cx, ids!(content.agent_reply));
         if let (Some((body, formatted)), Some(mut presentation), Some(event_id)) =
