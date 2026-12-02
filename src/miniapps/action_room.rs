@@ -1,7 +1,5 @@
 //! A verified room projection of the installed Palpo app, with a chat fallback.
 use super::{palpo::{ActionsRoomTarget, PalpoHost, APP_ID}, ui::MiniAppsPanelWidgetExt, InstanceId, Lease};
-#[cfg(feature = "palpo-instrument")]
-use super::package::Package;
 use crate::system_apps::PackedApp;
 use makepad_widgets::*;
 use std::{sync::mpsc::{self, Receiver}, time::{Duration, Instant}};
@@ -235,8 +233,8 @@ pub async fn install_instrument_account(endpoint: &str, account: &str) -> Result
         "user_id":account, "device_id":"ACTION_BOARD_INSTRUMENT", "access_token":token
     })).map_err(|e| e.to_string())?, Default::default()).await.map_err(|e| e.to_string())?;
     crate::sliding_sync::replace_client(Some(client));
-    let package = Package::load_builtin(APP_ID, &crate::app_data_dir().join("miniapps/imports"))?;
-    super::consent::remember(account, &package.manifest.integrity.bundle_blake3)
+    let app = crate::system_apps::get(APP_ID).ok_or("Unknown built-in app")?;
+    super::consent::remember(account, &app.manifest.integrity.bundle_blake3)
 }
 
 /// Restores only an isolated loopback acceptance server's ephemeral account.
@@ -289,8 +287,8 @@ pub async fn install_local_acceptance_session(endpoint: &str, path: &std::path::
     client.sync_once(matrix_sdk::config::SyncSettings::default().timeout(std::time::Duration::from_secs(0)))
         .await.map_err(|e| e.to_string())?;
     crate::sliding_sync::replace_client(Some(client));
-    let package = Package::load_builtin(APP_ID, &crate::app_data_dir().join("miniapps/imports"))?;
-    super::consent::remember(&account, &package.manifest.integrity.bundle_blake3)?;
+    let app = crate::system_apps::get(APP_ID).ok_or("Unknown built-in app")?;
+    super::consent::remember(&account, &app.manifest.integrity.bundle_blake3)?;
     Ok(account)
 }
 

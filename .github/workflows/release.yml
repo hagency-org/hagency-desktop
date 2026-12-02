@@ -119,7 +119,6 @@ jobs:
           cache-on-failure: true
           workspaces: |
             . -> target
-            tools/hagency-script-review -> target
             crates/owner-dashboard -> target
             crates/hagency-client -> target
       - run: brew install cmake

@@ -271,18 +271,13 @@ def main():
     run("owner-source-pins", ["python3", "tools/check-owner-source-pins.py"])
     run("owner-source-boundary", ["python3", "tools/test-owner-source-pins.py"])
     run("package", ["bash", "tools/package-system-apps/check.sh"])
-    run("script-vm", ["cargo", "build", "--locked", "--manifest-path", "tools/hagency-script-review/Cargo.toml"])
-    vm = ROOT / "tools/hagency-script-review/target/debug/hagency-script-review"
-    for name in ["check_full_bundle", "check_agent_budget", "check_agent_control", "check_agent_work", "check_pool_application", "check_entry_workspaces", "check_accounts", "check_owner_tasks", "check_list_filters", "check_encrypted_approvals", "check_pool_fixes", "check_shared_web", "check_settings_stability", "check_background_observations", "check_publication_first", "check_owner_dashboard_approvals", "check_interrupted_calls", "check_admin_admission"]:
-        run(name, ["python3", f"apps/hagency/tests/{name}.py", str(vm), "--output", str(output / name)], needs="script-vm")
     # Keep these together: a budget fix must not erase rendering, activity or answer actions.
     for name, pattern in [
-        ("budget-host", "host::hagency::budget"),
-        ("host-stack", "host::hagency::cache_tests::host_request_"),
+        ("native-hagency-workspace", "hagency::workspace::"),
+        ("native-hagency-surface", "open_agent_mounts_native_workspace_without_starting_splash_panel"),
         ("token-units", "token_unit_tests"),
         ("native-resource-units", "host::hagency::enrollment"),
         ("publication-host", "host::hagency::grants"),
-        ("recurring-period-display", "host::hagency::pools::recurring_display_tests"),
         ("whitelist-accounts", "host::hagency::grant_people"),
         ("friend-search", "home::mobile::new_chat_tests"),
         ("space-management", "home::space_management::tests"),
@@ -342,7 +337,6 @@ def main():
         ("trace-backpressure", "trace_backpressure_tests"),
         ("chat-layout", "home::main_desktop_ui::chat_layout_tests"),
         ("miniapp-dock", "mini_apps_side_tests"),
-        ("owner-approval-navigation", "owner_approvals::tests"),
         ("owner-dashboard-host", "hagency::owner_dashboard::tests"),
         ("owner-hosting", "hagency::hosting::tests"),
         ("current-device-setup-ui", "adoption_ui::"),

@@ -142,7 +142,6 @@ impl Host {
 
 pub(crate) use ::hagency::daemon::bridge::DeviceSetupReview;
 
-pub(crate) const STATUS: &str = "hagency.onboarding.status";
 pub(crate) const REVIEW: &str = "hagency.onboarding.review";
 pub(crate) use ::hagency::native_owner::DeviceSetupContext;
 
@@ -260,36 +259,6 @@ impl Host {
         };
         flow.check()?;
         Ok(flow)
-    }
-    pub(crate) async fn onboarding_status(&self, lease: &Lease) -> Result<Value, String> {
-        let account = self.check(lease)?;
-        lease.authorize(&account, STATUS, None)?;
-        self.evict_retired_setup_caches()?;
-        let service = crate::hagency::backend::Service::for_current()?;
-        let state = service.activation_state().await?;
-        self.check(lease)?;
-        let can_review = state != "active";
-        let mut available = false;
-        let mut intents = Vec::new();
-        if state == "active" {
-            self.manager(lease).await?;
-            let access = self
-                .0
-                .grant_access
-                .lock()
-                .map_err(|_| "management_unavailable")?
-                .clone();
-            if let Some(access) = access {
-                for item in access.list_existing().await.map_err(|e| e.code)? {
-                    intents.push(json!({"intentId":item.intent_id,"contributionId":item.contribution_id,"resourceId":item.resource_id,"state":"saved"}));
-                }
-                available = !access.retired();
-            }
-        }
-        self.check(lease)?;
-        rinx_miniapp_core::bounded_reply(
-            json!({"state":state,"canReview":can_review,"grantReviewAvailable":available,"grantIntents":intents}),
-        )
     }
 }
 #[cfg(test)]

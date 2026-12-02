@@ -210,9 +210,6 @@ impl Widget for MiniAppsSurface {
 }
 
 impl MiniAppsSurface {
-    fn use_native_hagency() -> bool {
-        std::env::var_os("RINX_SPLASH_HAGENCY").is_none()
-    }
     fn workspace(&self, cx: &mut Cx) -> HagencyWorkspaceRef {
         self.view.hagency_workspace(cx, ids!(hagency_workspace))
     }
@@ -316,13 +313,12 @@ impl MiniAppsSurface {
             }
             return;
         }
-        let native_route = Self::use_native_hagency()
-            && matches!(
-                action,
-                MiniAppsAction::OpenAgent
-                    | MiniAppsAction::ReviewOwnerApprovals { .. }
-                    | MiniAppsAction::ReviewPoolRequest { .. }
-            );
+        let native_route = matches!(
+            action,
+            MiniAppsAction::OpenAgent
+                | MiniAppsAction::ReviewOwnerApprovals { .. }
+                | MiniAppsAction::ReviewPoolRequest { .. }
+        );
         match action {
             MiniAppsAction::ReviewOwnerApprovals { .. } | MiniAppsAction::ReviewPoolRequest { .. } => {
                 self.agent_surface = true;

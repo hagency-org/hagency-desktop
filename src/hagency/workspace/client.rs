@@ -539,14 +539,18 @@ impl WorkspaceClient {
                 WorkspaceData::ActionApplied("Top-up cancelled.")
             }
             WorkspaceRequest::LoadApprovals => {
-                let shared_raw = m
-                    .central(ManagementCommand::SharedApprovals {
-                        room_id: None,
-                        execution_thread: None,
-                        room_allowance_after: None,
-                    })
-                    .await
-                    .unwrap_or(Value::Null);
+                let shared_raw = Box::pin(
+                    crate::hagency::backend::Service::for_current()?.shared_permissions_with(
+                        m.clone(),
+                        ManagementCommand::SharedApprovals {
+                            room_id: None,
+                            execution_thread: None,
+                            room_allowance_after: None,
+                        },
+                    ),
+                )
+                .await
+                .unwrap_or(Value::Null);
                 let shared = shared_raw
                     .get("approvals")
                     .and_then(Value::as_array)
@@ -563,14 +567,17 @@ impl WorkspaceClient {
                 digest,
                 decision,
             } => {
-                let _ = m
-                    .central(ManagementCommand::SharedApprovalDecide {
-                        id,
-                        digest,
-                        decision,
-                    })
-                    .await
-                    .map_err(|e| e.code)?;
+                let _ = Box::pin(
+                    crate::hagency::backend::Service::for_current()?.shared_permissions_with(
+                        m.clone(),
+                        ManagementCommand::SharedApprovalDecide {
+                            id,
+                            digest,
+                            decision,
+                        },
+                    ),
+                )
+                .await?;
                 WorkspaceData::ActionApplied("Approval decision recorded.")
             }
             WorkspaceRequest::LoadAccounts => {

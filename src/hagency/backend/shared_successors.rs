@@ -56,20 +56,6 @@ impl Service {
             instance:1, account_epoch:self.0.epoch+1, permissions:vec![],
         }
     }
-    pub(crate) async fn list_shared_successors(
-        &self,
-        after: Option<String>,
-    ) -> Result<::hagency::native_owner::SharedSuccessorPage, String> {
-        self.check()?;
-        if let Some(remote)=self.remote_client().await? {
-            let result=remote.list_shared_successors(self.successor_package(),after).await.map_err(|e|e.code);
-            self.check()?;return result;
-        }
-        let executor = self.shared_successor_executor().await?;
-        let result = executor.list_successors(after).await.map_err(|e| e.code);
-        self.check()?;
-        result
-    }
     pub(crate) async fn assess_shared_successor(
         &self,
         request: SharedSuccessorRequest,

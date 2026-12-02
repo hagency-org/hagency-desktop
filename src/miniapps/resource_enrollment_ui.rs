@@ -4,20 +4,16 @@ pub(super) enum ProviderReview {
     Enroll(crate::host::hagency::enrollment::ResourceConsent),
     Edit(Box<resource_edit_ui::ResourceEditPrompt>),
     Create(Box<resource_create_ui::ResourceCreatePrompt>),
-    Personal(Box<personal_configuration_ui::PersonalPrompt>),
-    Connection(Box<web_connections_ui::ConnectionPrompt>),
 }
 impl ProviderReview {
-    pub(super) fn account(&self)->&str {match self {Self::Enroll(v)=>v.account(),Self::Create(v)=>v.account(),Self::Edit(v)=>v.account(),Self::Personal(v)=>v.account(),Self::Connection(v)=>v.account()}}
-    pub(super) fn details(&self)->String {match self {Self::Enroll(v)=>v.details(),Self::Create(v)=>v.details(),Self::Edit(v)=>v.details(),Self::Personal(v)=>v.details(),Self::Connection(v)=>v.details()}}
-    pub(super) fn expired(&self)->bool {match self {Self::Enroll(v)=>v.expired(),Self::Create(v)=>v.expired(),Self::Edit(v)=>v.expired(),Self::Personal(v)=>v.expired(),Self::Connection(v)=>v.expired()}}
-    pub(super) fn cancelled(&self)->&'static str {match self {Self::Enroll(_)=>"resource_enrollment_cancelled",Self::Create(_)=>"resource_create_cancelled",Self::Edit(_)=>"resource_edit_cancelled",Self::Personal(_)=>"personal_configuration_cancelled",Self::Connection(_)=>"web_connection_cancelled"}}
-    pub(super) fn ready(&self)->bool {match self {Self::Create(v)=>v.ready(),Self::Edit(v)=>v.ready(),Self::Personal(v)=>v.ready(),Self::Connection(v)=>v.ready(),_=>!self.expired()}}
-    pub(super) fn poll(&mut self)->bool {match self {Self::Create(v)=>v.poll(),Self::Edit(v)=>v.poll(),Self::Personal(v)=>v.poll(),Self::Connection(v)=>v.poll(),_=>false}}
+    pub(super) fn account(&self)->&str {match self {Self::Enroll(v)=>v.account(),Self::Create(v)=>v.account(),Self::Edit(v)=>v.account()}}
+    pub(super) fn details(&self)->String {match self {Self::Enroll(v)=>v.details(),Self::Create(v)=>v.details(),Self::Edit(v)=>v.details()}}
+    pub(super) fn expired(&self)->bool {match self {Self::Enroll(v)=>v.expired(),Self::Create(v)=>v.expired(),Self::Edit(v)=>v.expired()}}
+    pub(super) fn cancelled(&self)->&'static str {match self {Self::Enroll(_)=>"resource_enrollment_cancelled",Self::Create(_)=>"resource_create_cancelled",Self::Edit(_)=>"resource_edit_cancelled"}}
+    pub(super) fn ready(&self)->bool {match self {Self::Create(v)=>v.ready(),Self::Edit(v)=>v.ready(),_=>!self.expired()}}
+    pub(super) fn poll(&mut self)->bool {match self {Self::Create(v)=>v.poll(),Self::Edit(v)=>v.poll(),_=>false}}
     pub(super) fn words(&self)->(&'static str,&'static str,&'static str,&'static str){
         match self {
-            Self::Personal(v)=>v.words(),
-            Self::Connection(v)=>v.words(),
             Self::Enroll(v) if v.octos()=>("Enroll this Octos profile",crate::host::hagency::enrollment::octos_review_text(crate::i18n::language()),crate::host::hagency::enrollment::octos_limit_text(crate::i18n::language()),"Enroll resource"),
             // Claude Code keeps this sign-in, not Codex; the line has both languages in source like the review's first line.
             Self::Enroll(v) if v.claude()=>("Enroll this account’s resource",crate::host::hagency::enrollment::claude_review_text(crate::i18n::language()),"The monthly limit is your declaration, not a provider balance. Resources using the same provider account share one limit. A pool is bound to this computer and your account: a pool of the same provider account can’t also be offered from another computer. Enrollment does not publish capacity or start an agent.","Enroll resource"),
@@ -33,7 +29,7 @@ impl ProviderReview {
     /// family, which stays open while the change saves.
     pub(super) fn ceiling(&self)->Option<&resource_edit_ui::ResourceEditPrompt>{match self {Self::Edit(v) if v.amendment_requested()=>Some(v),_=>None}}
     pub(super) fn ceiling_mut(&mut self)->Option<&mut resource_edit_ui::ResourceEditPrompt>{match self {Self::Edit(v) if v.amendment_requested()=>Some(v),_=>None}}
-    pub(super) async fn accept(self)->Result<Value,String>{match self {Self::Enroll(v)=>v.accept().await,Self::Create(v)=>v.accept().await,Self::Edit(v)=>v.accept().await,Self::Personal(v)=>v.accept().await,Self::Connection(v)=>v.accept().await}}
+    pub(super) async fn accept(self)->Result<Value,String>{match self {Self::Enroll(v)=>v.accept().await,Self::Create(v)=>v.accept().await,Self::Edit(v)=>v.accept().await}}
 }
 #[cfg(test)]
 mod tests {

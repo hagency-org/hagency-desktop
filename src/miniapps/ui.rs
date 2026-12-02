@@ -38,26 +38,9 @@ mod resource_enrollment_ui;
 mod resource_edit_ui;
 #[path = "resource_create_ui.rs"]
 mod resource_create_ui;
-#[path = "personal_configuration_ui.rs"]
-mod personal_configuration_ui;
-#[path = "web_connections_ui.rs"]
-mod web_connections_ui;
-#[path = "personal_folder_picker.rs"]
-mod personal_folder_picker;
-#[path = "startup.rs"]
-mod startup;
-#[path = "owner_approvals.rs"]
-mod owner_approvals;
 pub use super::sandbox::SYSTEM_APP_TIME_BUDGET;
-pub use startup::hagency_root_installed;
 #[path = "locale.rs"]
 mod locale;
-#[cfg(test)]
-#[path = "agent_capabilities_tests.rs"]
-mod agent_capabilities_tests;
-#[cfg(test)]
-#[path = "operator_tasks_tests.rs"]
-mod operator_tasks_tests;
 
 // Mirror the server's existing-room eligibility for useful choices; Palpo
 // re-fetches the authoritative state under the caller's identity on submission.
@@ -507,19 +490,6 @@ script_mod! {
                 }
                 explanation := RinxLabel {width: Fill flow: Flow.Right{wrap: true}}
                 warning := RinxHint {width: Fill flow: Flow.Right{wrap: true}}
-                personal := View {visible: false width: Fill height: Fit flow: Down spacing: 12
-                    rules := View {width: Fill height: Fit flow: Down spacing: 8
-                        RinxLabel {width: Fill text: #(crate::i18n::tr("Allowed tools · one exact tool name per line")) i18n_text: "Allowed tools · one exact tool name per line"}
-                        tools := RinxInput {width: Fill height: 140 is_multiline: true}
-                        RinxLabel {width: Fill text: #(crate::i18n::tr("Allowed directories")) i18n_text: "Allowed directories"}
-                        directories := DropDown {width: Fill labels: [""]}
-                        remove_directory := RinxButton {text: #(crate::i18n::tr("Remove selected directory")) i18n_text: "Remove selected directory"}
-                    }
-                    workspace := View {width: Fill height: Fit flow: Down spacing: 8
-                        restore := RinxButton {text: #(crate::i18n::tr("Restore workspace choice from the mini app")) i18n_text: "Restore workspace choice from the mini app"}
-                    }
-                    choose_directory := RinxButton {text: #(crate::i18n::tr("Choose a directory…")) i18n_text: "Choose a directory…"}
-                }
             }
             buttons := View {width: Fill height: Fit spacing: 12
                 cancel := RinxButton {text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"}
@@ -646,8 +616,6 @@ pub struct MiniAppsPanel {
     hagency: Option<crate::host::hagency::Host>,
     #[rust]
     palpo_action: Option<String>,
-    #[rust]
-    owner_approvals: Option<owner_approvals::Pending>,
     #[rust]
     board: Option<super::palpo::ActionsRoomTarget>,
     #[rust]
@@ -894,7 +862,6 @@ impl MiniAppsPanel {
         self.view.widget(cx, ids!(notice)).set_visible(cx, !recovering && ((self.board.is_none() && self.hagency.is_none()) || !message.is_empty()));
     }
     fn stop(&mut self, cx: &mut Cx) {
-        self.finish_pending_owner_approvals(cx, false);
         self.view.view(cx, ids!(hagency_review)).set_visible(cx, false);
         self.reauthentication=None;
         self.view.view(cx,ids!(account_confirmation)).set_visible(cx,false);
@@ -972,7 +939,6 @@ impl MiniAppsPanel {
             self.view.view(cx, ids!(app_content)).set_visible(cx, false);
             self.view.view(cx, ids!(approval)).set_visible(cx, false);
         }
-        self.present_personal_controls(cx);
     }
     /// Write one native consent's words into its window. Empty purpose or
     /// consequence lines are hidden rather than left as blank gaps.
@@ -1027,15 +993,11 @@ impl MiniAppsPanel {
         }
         let host = self.hagency.as_ref().ok_or("management_session_required")?;
         let lease = self.lease.clone().ok_or("management_session_required")?;
-        let consent = if crate::host::hagency::web_connections::is_consent(service) {
-            resource_enrollment_ui::ProviderReview::Connection(Box::new(web_connections_ui::ConnectionPrompt::begin(host.web_connection_consent(lease,service,args)?)))
-        } else if [crate::host::hagency::personal_configuration::MODEL,crate::host::hagency::personal_configuration::WORKSPACE,crate::host::hagency::personal_configuration::RULES].contains(&service) {
-            resource_enrollment_ui::ProviderReview::Personal(Box::new(personal_configuration_ui::PersonalPrompt::begin(host.personal_configuration_consent(lease,service,args)?)))
-        } else if service==crate::host::hagency::enrollment::ENROLL {
+        let consent = if service == crate::host::hagency::enrollment::ENROLL {
             resource_enrollment_ui::ProviderReview::Enroll(host.resource_consent(lease,args)?)
-        } else if service==crate::host::hagency::resource_create::CREATE {
+        } else if service == crate::host::hagency::resource_create::CREATE {
             resource_enrollment_ui::ProviderReview::Create(Box::new(resource_create_ui::ResourceCreatePrompt::begin(host.resource_create_consent(lease,args)?)))
-        } else if service==crate::host::hagency::resource_edit::EDIT {
+        } else if service == crate::host::hagency::resource_edit::EDIT {
             resource_enrollment_ui::ProviderReview::Edit(Box::new(resource_edit_ui::ResourceEditPrompt::begin(host.resource_edit_consent(lease,args)?)))
         } else {
             return Err("unknown_management_service".into())
@@ -1298,9 +1260,7 @@ impl MiniAppsPanel {
         Ok(())
     }
     fn run(&mut self, cx: &mut Cx) -> Result<(), String> {
-        let owner_approvals = self.owner_approvals.take();
         self.stop(cx);
-        self.owner_approvals = owner_approvals;
         let package = self.package.as_ref().ok_or("Review a bundle first")?;
         package.unchanged()?;
         let account = crate::sliding_sync::current_user_id()
@@ -1421,7 +1381,8 @@ impl MiniAppsPanel {
                     .origin(),
             )
             .ok_or("Missing main.splash")??;
-            return self.install_script_source(cx, &source);
+            self.view.splash(cx, ids!(card)).set_text(cx, &source);
+            return Ok(());
         }
         let report = octoscript_ui_l0::realize_with_state(
             &package.source,
@@ -1540,16 +1501,7 @@ impl MiniAppsPanel {
                 SignalToUI::set_ui_signal();
             });
         } else if octosense_app_contract::hagency::SERVICES.contains(&service) {
-            let host = self.hagency.clone().ok_or("Hagency session is unavailable")?;
-            let service = service.to_owned();
-            crate::sliding_sync::spawn_async_task(async move {
-                let result = host.request(lease, &service, args).await;
-                if let Err(code) = &result {
-                    log!("Hagency mini app request failed: service={} code={}", service, code);
-                }
-                let _ = tx.try_send(ServiceEvent::Complete(result));
-                SignalToUI::set_ui_signal();
-            });
+            return Err("native_hagency_workspace_required".into());
         } else if octosense_app_contract::palpo::SERVICES.contains(&service) {
             let host = self.palpo.clone().ok_or("Palpo session is unavailable")?;
             let service = service.to_owned();
@@ -1634,9 +1586,6 @@ impl MiniAppsPanel {
             return Err("management_navigation_unavailable".into());
         }
         let args = args.as_object().ok_or("invalid_management_navigation")?;
-        if matches!(args.get("destination").and_then(Value::as_str), Some("owner_approvals_ready" | "owner_approvals_rejected")) {
-            return self.finish_owner_approvals(cx, args, account.as_str());
-        }
         let action = match (args.get("destination").and_then(Value::as_str), args.len()) {
             (Some("matrix_workspaces"), 1) => crate::hagency::ui::HagencyAction::OpenProjects,
             (Some("local_agents"), 1) => crate::hagency::ui::HagencyAction::OpenAgents,
@@ -1653,7 +1602,6 @@ impl MiniAppsPanel {
         Ok(())
     }
     fn pump(&mut self, cx: &mut Cx) {
-        self.pump_owner_approvals(cx);
         let Some(lease) = self.lease.clone() else {
             return;
         };
@@ -1712,7 +1660,7 @@ impl MiniAppsPanel {
                     self.begin_adoption_confirmation(cx, args, (req.heap_key, req.req_id))
                 } else if req.service == crate::host::hagency::grants::REVIEW_GRANT {
                     self.begin_grant_confirmation(cx, args, (req.heap_key, req.req_id))
-                } else if crate::host::hagency::web_connections::is_consent(&req.service) || req.service == crate::host::hagency::enrollment::ENROLL || req.service == crate::host::hagency::resource_edit::EDIT || req.service == crate::host::hagency::resource_create::CREATE || [crate::host::hagency::personal_configuration::MODEL,crate::host::hagency::personal_configuration::WORKSPACE,crate::host::hagency::personal_configuration::RULES].contains(&req.service.as_str()) {
+                } else if req.service == crate::host::hagency::enrollment::ENROLL || req.service == crate::host::hagency::resource_edit::EDIT || req.service == crate::host::hagency::resource_create::CREATE {
                     self.begin_provider_confirmation(cx, &req.service, args, (req.heap_key, req.req_id))
                 } else if req.service == "palpo.projects.select_room" {
                     self.begin_room_picker(cx, args, (req.heap_key, req.req_id))
@@ -1966,7 +1914,6 @@ impl Widget for MiniAppsPanel {
                 return;
             }
             if self.provider_confirmation.is_some() {
-                self.handle_personal_controls(cx,actions);
                 self.capture_ceiling_choice(cx);
                 if self.view.button(cx, ids!(ceiling_confirmation.buttons.primary)).clicked(actions) {
                     self.finish_provider_confirmation(cx, true);
@@ -2442,14 +2389,7 @@ impl MiniAppsPanelRef {
                     }
                     modal.open(cx);
                 }
-                MiniAppsAction::ReviewOwnerApprovals { owner } => {
-                    inner.open_owner_approvals(cx, owner, None);
-                    modal.open(cx);
-                }
-                MiniAppsAction::ReviewPoolRequest { owner, request_id, role } => {
-                    inner.open_owner_approvals(cx, owner, Some((request_id.clone(), role.clone())));
-                    modal.open(cx);
-                }
+                MiniAppsAction::ReviewOwnerApprovals { .. } | MiniAppsAction::ReviewPoolRequest { .. } => {}
                 MiniAppsAction::OpenPalpo(id) => {
                     inner.open = true;
                     inner.palpo_action = Some(id.clone());
@@ -2531,9 +2471,11 @@ mod tests {
         assert_eq!(panel.reviewed_room, room);
         assert!(panel.review_notice.contains(&format!("Allowed room: {room}")));
         panel.view.text_input(&cx, ids!(import_form.room)).set_text(&mut cx, "");
-        let management = Package::load_builtin(super::super::palpo::APP_ID, &snapshots).expect("versioned built-in Hagency");
+        let management = crate::system_apps::get(super::super::palpo::APP_ID).expect("native built-in Hagency");
+        assert_eq!(management.native, Some(crate::system_apps::NativeApp::Hagency));
         assert!(management.manifest.requires.iter().any(|v| v == octosense_app_contract::hagency::FEATURE));
         assert!(management.manifest.capabilities.iter().all(|v| !v.starts_with("palpo.")));
+        assert!(Package::load_builtin(super::super::palpo::APP_ID, &snapshots).is_err());
         let _ = std::fs::remove_dir_all(snapshots);
         panel.show_catalog(&mut cx);
         assert!(panel.navigate_back(&mut cx), "Only the outer catalog closes");

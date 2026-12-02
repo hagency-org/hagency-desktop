@@ -1,4 +1,4 @@
-use rinx_system_apps::{pack, ARTICLE_ID};
+use rinx_system_apps::{pack, ARTICLE_ID, HAGENCY_ID, NativeApp};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -141,25 +141,31 @@ fn materialize_never_overwrites_an_existing_directory() {
 fn shipped_catalog_preserves_native_editor_and_admits_only_versioned_hagency() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let catalog = pack(&root).unwrap();
-    assert!(catalog.apps.iter().any(|app| app.manifest.id == ARTICLE_ID));
-    let management = catalog.apps.iter().find(|app| app.manifest.id == "im.palpo.operations").unwrap();
+    let editor = catalog.apps.iter().find(|app| app.manifest.id == ARTICLE_ID).unwrap();
+    assert_eq!(editor.native, Some(NativeApp::ArticleEditor));
+    let management = catalog.apps.iter().find(|app| app.manifest.id == HAGENCY_ID).unwrap();
+    assert_eq!(management.native, Some(NativeApp::Hagency));
     assert!(management.manifest.requires.iter().any(|v| v == octosense_app_contract::hagency::FEATURE));
     assert!(catalog.apps.iter().all(|app| {
         app
-                .manifest
-                .capabilities
-                .iter()
-                .all(|cap| !cap.starts_with("palpo."))
+            .manifest
+            .capabilities
+            .iter()
+            .all(|cap| !cap.starts_with("palpo."))
     }));
     let f = Fixture::new();
-    f.manifest("im.palpo.operations");
+    f.manifest(HAGENCY_ID);
     assert!(pack(&f.0).unwrap_err().contains("Palpo"));
     let path = f.0.join("apps/test/bundle/manifest.json");
     let mut m: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     m["requires"] = json!([octosense_app_contract::hagency::FEATURE]);
-    m["capabilities"] = json!(["hagency.session"]);
+    m["capabilities"] = json!(["storage"]);
     fs::write(&path, m.to_string()).unwrap();
-    assert!(pack(&f.0).is_ok());
+    assert!(pack(&f.0).unwrap_err().contains("Reserved"));
+    f.catalog(json!([{"directory":"test","native":"hagency"}]));
+    assert!(pack(&f.0).unwrap_err().contains("executable script"));
+    fs::remove_file(f.0.join("apps/test/bundle/main.splash")).unwrap();
+    assert_eq!(pack(&f.0).unwrap().apps[0].native, Some(NativeApp::Hagency));
     m["id"] = json!("not.management");
     fs::write(&path, m.to_string()).unwrap();
     assert!(pack(&f.0).is_err());

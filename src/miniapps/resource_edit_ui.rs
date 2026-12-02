@@ -470,7 +470,7 @@ impl CeilingPreview {
         }
     }
 }
-#[cfg(any(test, feature = "onboarding-test-support"))]
+#[cfg(test)]
 pub(super) fn preview(fixture: &Value) -> Result<SheetView, String> {
     Ok(ceiling_view(&CeilingPreview::from_fixture(fixture)?.state()))
 }
