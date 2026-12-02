@@ -276,7 +276,6 @@ pub(super) struct Io {
     permission: Permission,
     manager: Weak<NativeManagement>,
     host_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-    namespace: Option<Arc<hagency_store::owner_resources::ResourceNamespace>>,
     provider_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     claude_discovery: Arc<tokio::sync::Mutex<Option<(Instant, PollVersion)>>>,
     pub(super) project_folders: crate::console::space_folder::KnownFolders,
@@ -290,7 +289,6 @@ pub(super) struct Bound {
     permission: Permission,
     pub transport: AllocationTransport,
     pub scope: Scope,
-    namespace: Option<Arc<hagency_store::owner_resources::ResourceNamespace>>,
     provider_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     claude_discovery: Arc<tokio::sync::Mutex<Option<(Instant, PollVersion)>>>,
 }
@@ -328,7 +326,6 @@ impl Io {
             manager: Arc::downgrade(manager),
             permission: Permission::ExecuteManagedAgents,
             host_gate: None,
-            namespace: None,
             provider_gate: None,
             claude_discovery: Arc::default(),
             project_folders: Default::default(),
@@ -348,15 +345,6 @@ impl Io {
     pub fn with_provider_gate(&self, gate: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
         Self {
             provider_gate: Some(gate),
-            ..self.clone()
-        }
-    }
-    pub fn with_namespace(
-        &self,
-        namespace: Option<Arc<hagency_store::owner_resources::ResourceNamespace>>,
-    ) -> Self {
-        Self {
-            namespace,
             ..self.clone()
         }
     }
@@ -383,7 +371,6 @@ impl Io {
             transport,
             scope,
             permission: self.permission,
-            namespace: self.namespace.clone(),
             provider_gate: self.provider_gate.clone(),
             claude_discovery: self.claude_discovery.clone(),
         })
@@ -391,8 +378,7 @@ impl Io {
     pub async fn check(&self, c: &SharedRuntimeCommand) -> Result<(), NativeError> {
         let b = self.bound().await?;
         binding(&b.scope, c, true)?;
-        b.check_namespace(c).await?;
-        Ok(())
+        b.check_provider()
     }
     /// The same check from inside a running process. Around each of the
     /// daemon's SDK credential refreshes (every few minutes) the owner's
@@ -997,7 +983,6 @@ impl Bound {
         launch: &Io,
         command: SharedRuntimeCommand,
     ) -> super::super::managed_runtime::LiveCheck {
-        self.namespace = launch.namespace.clone();
         self.provider_gate = launch.provider_gate.clone();
         let bound = Arc::new(self);
         let command = Arc::new(command);
@@ -1007,25 +992,13 @@ impl Bound {
             Box::pin(async move {
                 b.transport.check_scope(&b.scope, false).await?;
                 binding(&b.scope, &command, true)?;
-                b.check_namespace(&command).await
+                b.check_provider()
             })
         })
     }
-    async fn check_namespace(&self, c: &SharedRuntimeCommand) -> Result<(), NativeError> {
+    fn check_provider(&self) -> Result<(), NativeError> {
         if self.provider_gate.as_ref().is_some_and(|gate| !gate()) {
             return Err(failure(409, "provider_account_changed"));
-        }
-        if let Some(namespace) = &self.namespace {
-            if !namespace.matches_resource(
-                &c.reserve_command.resource_id,
-                &c.reserve_command.resource_revision,
-            ) {
-                return Err(invalid());
-            }
-            namespace
-                .check_with(self.scope.profile.clone())
-                .await
-                .map_err(|_| failure(409, "shared_execution_namespace_unavailable"))?;
         }
         Ok(())
     }
@@ -1151,7 +1124,7 @@ impl Bound {
     ) -> Result<VerifiedManagementEnrollment, NativeError> {
         binding(&self.scope, c, fresh)?;
         if fresh {
-            self.check_namespace(c).await?;
+            self.check_provider()?;
         }
         let grant = if let Some(grant) = &c.reserve_command.pool_grant {
             grant.clone()
@@ -1175,7 +1148,7 @@ impl Bound {
             .await?;
         self.transport.check_scope(&self.scope, false).await?;
         if fresh {
-            self.check_namespace(c).await?;
+            self.check_provider()?;
         }
         Ok(e)
     }
@@ -1658,7 +1631,6 @@ mod settle_tests {
             permission: Permission::ExecuteManagedAgents,
             manager: std::sync::Weak::new(),
             host_gate: None,
-            namespace: None,
             provider_gate: None,
             claude_discovery: Arc::default(),
             project_folders: Default::default(),

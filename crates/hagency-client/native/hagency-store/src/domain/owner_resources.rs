@@ -4,7 +4,7 @@ pub mod adoption;
 mod capacity;
 pub use capacity::{budget, shared_execution};
 mod namespace;
-pub use namespace::{NamespaceEnrollment, ResourceAccountSelection, ResourceNamespace};
+pub use namespace::NamespaceEnrollment;
 mod provenance;
 pub mod graph_journal;
 mod edit_binding;
@@ -269,7 +269,6 @@ enum Action {
         model: String,
         reasoning: Option<String>,
         monthly_tokens: u64,
-        namespace: Option<Box<ResourceAccountSelection>>,
     },
     EnrollOctos {
         proof: OwnerOctosProfile,
@@ -319,7 +318,6 @@ impl OwnerResourceConsent {
         if self.registry.0.closed.load(Ordering::Acquire) || Instant::now() >= self.expires {
             return Err(Error::LocalAuthority);
         }
-        if let Action::Enroll { namespace: Some(selection), .. }=&self.action { selection.check()?; }
         if let Action::Enroll { proof, .. } = &self.action
             && Instant::now() >= proof.expires
         {
@@ -513,7 +511,6 @@ impl OwnerResourceRegistry {
                 model,
                 reasoning,
                 monthly_tokens,
-                namespace: None,
             },
             expires,
         )
@@ -692,12 +689,7 @@ impl DomainRepository {
                 model,
                 reasoning,
                 monthly_tokens,
-                namespace,
-            } => {
-                let mut action=json!({"kind":"enroll","provider":proof.digest,"runtime":proof.runtime,"model":model,"reasoning":reasoning,"tokens":monthly_tokens});
-                if let Some(selection)=namespace { selection.check_on(&self.db)?; action["namespace"]=selection.key(); }
-                action
-            }
+            } => json!({"kind":"enroll","provider":proof.digest,"runtime":proof.runtime,"model":model,"reasoning":reasoning,"tokens":monthly_tokens}),
             Action::EnrollOctos { proof, monthly_tokens, input } => {
                 let mut action=json!({"kind":"enroll_octos", "configuration":proof.digest(),
                     "version":proof.version(), "profile":proof.profile_id(),
@@ -736,9 +728,7 @@ impl DomainRepository {
                 model,
                 reasoning,
                 monthly_tokens,
-                namespace,
             } => {
-                if let Some(selection)=namespace { selection.check_on(&tx)?; }
                 let mapping: Option<String> = tx
                     .query_row(
                         "SELECT seat_id FROM owner_resource_accounts WHERE provider_digest=?1",
@@ -775,9 +765,7 @@ impl DomainRepository {
                     )?;
                 }
                 let mut definition=json!({"provider":proof.digest,"runtime":proof.runtime,"model":model,"reasoning":reasoning});
-                if let Some(selection)=namespace { definition["namespace"]=selection.key(); }
-                let preset = canonical::digest(&definition)?;
-                let preset_id=if namespace.is_some() {format!("owner_ns_{preset}")} else {format!("owner_{preset}")};
+                let preset_id=format!("owner_{}",canonical::digest(&definition)?);
                 let configured = |preset_id: String| -> Result<Resource, Error> {
                     let mut configuration = json!({"presetId":preset_id,"seatId":seat_id,"framework":proof.runtime,"model":model,"reasoning":reasoning,"published":false,"ceiling":{"tokens":monthly_tokens,"period":"monthly"}});
                     // What the owner's own endpoint serves under this name is the
@@ -811,7 +799,7 @@ impl DomainRepository {
                 // that differs from it (another maximum, or the first was
                 // published, changed or deleted) is a pool of its own, named
                 // by the command that asks for it.
-                if same == Some(false) && namespace.is_none() {
+                if same == Some(false) {
                     definition["command"] = json!(consent.command);
                     r = configured(format!("owner_{}", canonical::digest(&definition)?))?;
                     same = taken(&tx, &r)?;
@@ -824,9 +812,6 @@ impl DomainRepository {
                     }
                     Some(true) => {}
                     Some(false) => return Err(Error::Conflict),
-                }
-                if let Some(selection)=namespace {
-                    namespace::bind(&tx, &r.id(), selection)?;
                 }
                 (r.id(), true)
             }
@@ -886,11 +871,6 @@ impl DomainRepository {
         )?;
         if created_resource {
             provenance::created(&tx, &receipt, &digest, &consent.profile.digest)?;
-        }
-        if let Action::Enroll { namespace: Some(selection), model, reasoning, monthly_tokens, .. }=&consent.action {
-            let input=NamespaceEnrollment {command_id:consent.command.clone(), account:selection.query.clone(), model:model.clone(), reasoning:reasoning.clone(), monthly_tokens:*monthly_tokens};
-            tx.execute("INSERT INTO owner_namespace_enrollments VALUES(?1,?2,?3,?4)",params![consent.command,consent.profile.digest,canonical::digest(&serde_json::to_value(input)?)?,receipt.resource_id])?;
-            selection.check_on(&tx)?;
         }
         if let Action::EnrollOctos { input: Some(input), .. }=&consent.action {
             tx.execute("INSERT INTO owner_octos_enrollments VALUES(?1,?2,?3,?4)",

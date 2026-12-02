@@ -510,33 +510,6 @@ fn main() -> io::Result<()> {
                 )?,
             )?;
             let mode = std::env::var("HAGENCY_OFFLINE_MODE").map_err(io::Error::other)?;
-            if matches!(mode.as_str(), "account" | "account-unrestricted" | "account-readonly") {
-                let home = std::env::var_os("HOME").ok_or(io::ErrorKind::InvalidInput)?;
-                let codex = std::env::var_os("CODEX_HOME").ok_or(io::ErrorKind::InvalidInput)?;
-                #[cfg(target_os = "macos")]
-                if Path::new(&home) != hagency_platform::owner_home()? {
-                    return Err(io::ErrorKind::InvalidInput.into());
-                }
-                #[cfg(not(target_os = "macos"))]
-                if home != codex {
-                    return Err(io::ErrorKind::InvalidInput.into());
-                }
-                if std::env::var_os("OPENAI_API_KEY").is_some()
-                    || std::env::var_os("CODEX_API_KEY").is_some()
-                {
-                    return Err(io::ErrorKind::InvalidInput.into());
-                }
-                let marker = fs::read_to_string(Path::new(&codex).join("fixture-account-marker"))?;
-                if marker != "selected-A" {
-                    return Err(io::ErrorKind::InvalidInput.into());
-                }
-                fs::write(
-                    "account-observed.json",
-                    serde_json::to_vec(
-                        &json!({"marker":marker,"same_home":home==codex,"ambient_key":false}),
-                    )?,
-                )?;
-            }
             if mode == "local-account" {
                 let home = std::env::var_os("HOME").ok_or(io::ErrorKind::InvalidInput)?;
                 let codex = std::env::var_os("CODEX_HOME").ok_or(io::ErrorKind::InvalidInput)?;
@@ -556,15 +529,7 @@ fn main() -> io::Result<()> {
                 )?;
             }
             fake(
-                if mode == "account-unrestricted" {
-                    "policy-unrestricted"
-                } else if mode == "account-readonly" {
-                    "policy-readonly"
-                } else if matches!(mode.as_str(), "account" | "local-account") {
-                    "normal"
-                } else {
-                    &mode
-                },
+                if mode == "local-account" { "normal" } else { &mode },
                 &marker,
             )
         }

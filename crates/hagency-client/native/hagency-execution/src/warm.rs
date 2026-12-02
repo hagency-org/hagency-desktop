@@ -150,8 +150,9 @@ fn wall_ms() -> u64 {
 /// provider directory that fails its mode or identity check
 /// (`LocalCodexCheck` — its paths are the provider's own, so a missing one
 /// is caught at the next handoff's admission, not here), a root or home
-/// refusal on a present path, an account binding refusal, a busy, timed-out
-/// or unavailable writer, and a check slower than its own response bound.
+/// refusal on a present path, a pool found on a retired sign-in folder, a
+/// busy, timed-out or unavailable writer, and a check slower than its own
+/// response bound.
 fn fatal_idle(failure: &Failure, binding: &Binding, idle_until: Instant) -> bool {
     use crate::{AuthorityCause, AuthoritySite};
     fn gone(path: &std::path::Path) -> bool {
@@ -380,7 +381,6 @@ impl WarmRuntime {
                     failure: None,
                     local_codex: fixed.0.local_codex.clone(),
                 });
-                report.account = prepared.account;
                 report.live = live;
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     runtime.block_on(retain(
@@ -642,7 +642,6 @@ async fn initialized<F: Future<Output = Result<(), session::Error>>>(
     future: F,
     binding: &Binding,
     domain: &DomainStore,
-    account: Option<&hagency_store::ManagedLaunch>,
     cancel: &AtomicBool,
     until: Instant,
 ) -> Result<(), Failure> {
@@ -653,7 +652,7 @@ async fn initialized<F: Future<Output = Result<(), session::Error>>>(
         tokio::select! {
             biased;
             _=tokio::time::sleep_until(until)=>return Err(Failure::Deadline),
-            _=tick.tick()=>{binding.current(domain,cancel,until).await?;if let Some(account)=account {account.check().map_err(|error|Failure::lost(crate::AuthoritySite::AccountCheck,&error))?;}},
+            _=tick.tick()=>binding.current(domain,cancel,until).await?,
             result=&mut future=>return result.map_err(|_|Failure::Protocol),
         }
     }
@@ -662,23 +661,6 @@ struct Controls<'owner> {
     cancel: &'owner Arc<AtomicBool>,
     ready: &'owner Ready,
     receive: &'owner mut mpsc::Receiver<Command>,
-}
-/// The scope half of a qualification: the binding's current checks and the
-/// account binding. Its refusal is the transient class while idle.
-async fn scope_current(
-    domain: &DomainStore,
-    binding: &Binding,
-    account: Option<&hagency_store::ManagedLaunch>,
-    cancel: &AtomicBool,
-    until: Instant,
-) -> Result<(), Failure> {
-    binding.current(domain, cancel, until).await?;
-    if let Some(account) = account {
-        account
-            .check()
-            .map_err(|error| Failure::lost(crate::AuthoritySite::AccountCheck, &error))?;
-    }
-    Ok(())
 }
 /// The full qualification, strict: every refusal is returned. Used at
 /// activation and at the handoff (the dispatch's own admission, ADR-182
@@ -689,7 +671,6 @@ async fn qualify(
     domain: &DomainStore,
     binding: &Binding,
     owner: &mut OwnedSession,
-    account: Option<&hagency_store::ManagedLaunch>,
     cancel: &AtomicBool,
     until: Instant,
 ) -> Result<(), Failure> {
@@ -698,12 +679,14 @@ async fn qualify(
         .filter(|duration| !duration.is_zero())
         .ok_or(Failure::Deadline)?
         .min(Duration::from_secs(5));
-    let before = scope_current(domain, binding, account, cancel, until).await;
+    // The scope half: the binding's current checks. Its refusal is the
+    // transient class while idle.
+    let before = binding.current(domain, cancel, until).await;
     owner
         .qualify_ready_owner(owner_bound)
         .map_err(|_| Failure::lost_io(crate::AuthoritySite::WarmQualify))?;
     // Actual physical IO precedes the final original writer observation.
-    let after = scope_current(domain, binding, account, cancel, until).await;
+    let after = binding.current(domain, cancel, until).await;
     if cancel.load(Ordering::Acquire) {
         return Err(Failure::Cancelled);
     }
@@ -730,11 +713,10 @@ async fn requalify(
     domain: &DomainStore,
     binding: &Binding,
     owner: &mut OwnedSession,
-    account: Option<&hagency_store::ManagedLaunch>,
     cancel: &AtomicBool,
     tick: IdleTick<'_>,
 ) -> Result<(), Failure> {
-    match qualify(domain, binding, owner, account, cancel, tick.until).await {
+    match qualify(domain, binding, owner, cancel, tick.until).await {
         Ok(()) => {
             tick.ready.idle_passed();
             Ok(())
@@ -786,7 +768,6 @@ async fn retain(
             owner.initialize(),
             binding,
             domain,
-            report.account.as_ref(),
             cancel,
             until,
         ),
@@ -795,11 +776,6 @@ async fn retain(
     )
     .await??;
     binding.current(domain, cancel, until).await?;
-    if let Some(account) = &report.account {
-        account
-            .check()
-            .map_err(|error| Failure::lost(crate::AuthoritySite::AccountCheck, &error))?;
-    }
     let idle_until = Instant::now() + Duration::from_millis(limits.idle_ms);
     owner
         .enter_warm_idle(idle_until)
@@ -818,7 +794,7 @@ async fn retain(
         loop {
             tokio::select! {
                 biased;
-                _=tick.tick()=>requalify(domain,binding,owner,report.account.as_ref(),cancel,IdleTick {
+                _=tick.tick()=>requalify(domain,binding,owner,cancel,IdleTick {
                     until: idle_until.min(Instant::now()+Duration::from_millis(limits.initialize.response_ms)),idle_until,ready}).await?,
                 command=receive.recv()=>match command.ok_or(Failure::Cancelled)? {
                     Command::Dispatch {work,until}=>{
@@ -827,17 +803,17 @@ async fn retain(
                         return Ok((work,until));
                     },
                     Command::Observe {until,reply}=>{
-                        let result=requalify(domain,binding,owner,report.account.as_ref(),cancel,IdleTick {until: until.min(idle_until),idle_until,ready}).await;
+                        let result=requalify(domain,binding,owner,cancel,IdleTick {until: until.min(idle_until),idle_until,ready}).await;
                         let failure=result.clone().err();let _=reply.send(result);
                         if let Some(failure)=failure {return Err(failure);}
                     },
                     Command::Activate {until,reply}=>{
                         let until=until.min(idle_until);
                         let result=async {
-                            qualify(domain,binding,owner,report.account.as_ref(),cancel,until).await?;
+                            qualify(domain,binding,owner,cancel,until).await?;
                             let acknowledgment=bounded(domain.complete_original_provision(binding.scope.clone()),cancel,until).await?
                                 .map_err(|error|Failure::lost(crate::AuthoritySite::WarmProvision,&error))?;
-                            qualify(domain,binding,owner,report.account.as_ref(),cancel,until).await?;
+                            qualify(domain,binding,owner,cancel,until).await?;
                             Ok(acknowledgment)
                         }.await;
                         let failure=result.clone().err();let _=reply.send(result);
@@ -854,7 +830,6 @@ async fn retain(
         domain,
         report.warm.as_ref().ok_or(Failure::Worker)?,
         report.owner.as_mut().ok_or(Failure::Worker)?,
-        report.account.as_ref(),
         cancel,
         dispatch_until
             .min(idle_until)

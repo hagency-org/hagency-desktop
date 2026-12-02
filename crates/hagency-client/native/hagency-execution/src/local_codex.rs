@@ -98,8 +98,7 @@ impl LocalCodex {
     /// served (a console copy differs in preset, model or ceiling only).
     pub(crate) fn admit(&self, scope: &OwnedDispatchScope) -> Result<(), Failure> {
         self.check()?;
-        if scope.requires_managed_account()
-            || scope.resource().seat_id != self.seat
+        if scope.resource().seat_id != self.seat
             || scope.resource().framework != "codex"
             || scope
                 .resource()
@@ -116,8 +115,7 @@ impl LocalCodex {
         scope: &hagency_store::OwnedProvisionScope,
     ) -> Result<(), Failure> {
         self.check()?;
-        if scope.requires_managed_account()
-            || scope.resource().seat_id != self.seat
+        if scope.resource().seat_id != self.seat
             || scope.resource().framework != "codex"
             || scope
                 .resource()

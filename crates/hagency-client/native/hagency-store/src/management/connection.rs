@@ -38,17 +38,16 @@ impl Session {
 }
 
 impl Session {
-    /// Host-only original namespace for the explicit connection operation.
-    /// A resource ID never selects a filesystem path or a default profile.
-    pub async fn connection_namespace(
+    /// Before the explicit connection operation: refuses a pool bound to a
+    /// retired sign-in folder. A resource ID never selects a filesystem path.
+    pub async fn check_connection_sign_in(
         &self, context: &HostContext, resource: &ResourceSummary, resume: bool,
-    ) -> Result<Option<crate::owner_resources::ResourceNamespace>, Error> {
+    ) -> Result<(), Error> {
         let permission=if resume {Permission::ResumeConnections} else {Permission::VerifyConnections};
         self.check(context, Permission::ReadResources)?;
         self.check(context, permission)?;
         let SessionStore::Current(store) = self.local_store()?;
-        let result=store.resource_namespace(&self.current_profile(store)?,resource.id.clone(),resource.revision.clone()).await?;
-        self.check(context, permission)?;
-        Ok(result)
+        store.check_sign_in(&self.current_profile(store)?,resource.id.clone(),resource.revision.clone()).await?;
+        self.check(context, permission)
     }
 }

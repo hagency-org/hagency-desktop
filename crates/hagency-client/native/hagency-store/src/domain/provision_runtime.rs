@@ -21,7 +21,6 @@ pub struct OwnedProvisionScope {
     effect: Effect,
     registration: Registration,
     resource: Resource,
-    pub(super) account: Option<accounts::Association>,
     owner: Arc<()>,
     claimed: Arc<AtomicBool>,
     runtime_live: Arc<AtomicBool>,
@@ -42,9 +41,6 @@ impl OwnedProvisionScope {
     pub fn engagement_id(&self) -> &str {
         &self.effect.engagement_id
     }
-    pub fn requires_managed_account(&self) -> bool {
-        self.account.is_some()
-    }
     pub fn claim_warm(&self) -> Result<(), Error> {
         if self.claimed.swap(true, Ordering::AcqRel) {
             return Err(Error::Busy);
@@ -62,7 +58,6 @@ impl OwnedProvisionScope {
             &self.effect,
             &self.registration,
             &self.resource,
-            &self.account,
         )
     }
     pub(crate) fn provision_digest(&self) -> Result<String, Error> {
@@ -72,7 +67,6 @@ impl OwnedProvisionScope {
 fn current(
     db: &Connection,
     scope: &OwnedProvisionScope,
-    registry: &accounts::Registry,
     owner: &Arc<()>,
     active: bool,
 ) -> Result<(), Error> {
@@ -114,15 +108,10 @@ fn current(
     let resource = read_resource(db, &scope.resource.id())?;
     if canonical::transport_digest(&runtime_identity(&resource))?
         != canonical::transport_digest(&runtime_identity(&scope.resource))?
-        || accounts::association(db, &scope.resource)? != scope.account
     {
         return Err(Error::Unqualified);
     }
-    registry.check_resource(db, &scope.resource)?;
-    if !accounts::warm_ready(db, scope.account.as_ref(), super::graphs::now_ms()?)? {
-        return Err(Error::LocalAuthority);
-    }
-    Ok(())
+    accounts::check_resource(db, &scope.resource)
 }
 /// The original claimed snapshot of a provision the inline factory completed,
 /// or None when this engagement is not one (absent, not Active, not Complete, or
@@ -178,23 +167,15 @@ fn inline_factory_snapshot(
     Ok(Some((effect, registration, resource)))
 }
 impl DomainRepository {
-    /// Original registry owner only; never reopen a writer or select an account
-    /// from caller metadata. The scope's producing owner and current facts gate
-    /// this read before the fixed Host can prepare a launch.
-    pub fn provision_runtime_account(
-        &mut self,
-        scope: &OwnedProvisionScope,
-    ) -> Result<Option<crate::ManagedAccount>, Error> {
+    /// Original writer only. The scope's producing owner and current facts gate
+    /// the fixed Host before it prepares a launch on the owner's own sign-in.
+    pub fn check_provision_runtime(&mut self, scope: &OwnedProvisionScope) -> Result<(), Error> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        current(&tx, scope, &self.accounts, &self.approval_owner, false)?;
+        current(&tx, scope, &self.approval_owner, false)?;
         tx.commit()?;
-        scope
-            .account
-            .as_ref()
-            .map(|association| self.managed_account(accounts::provision_account_id(association)))
-            .transpose()
+        Ok(())
     }
     /// Trusted Host admission after physical checks, not caller-supplied proof.
     /// The original acknowledged scope must still be Started/Reserved and warm
@@ -210,7 +191,7 @@ impl DomainRepository {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        current(&tx, scope, &self.accounts, &self.approval_owner, false)?;
+        current(&tx, scope, &self.approval_owner, false)?;
         let value = super::observe_effect_transaction(
             &tx,
             &scope.effect.id,
@@ -255,7 +236,7 @@ impl DomainRepository {
         if changed != 1 {
             return Err(Error::State);
         }
-        current(&tx, scope, &self.accounts, &self.approval_owner, false)?;
+        current(&tx, scope, &self.approval_owner, false)?;
         let result = json!({"effectId":scope.effect.id,"fence":scope.effect.fence,"checkpoint":"enrolled_before_owner_invite"});
         let digest = canonical::transport_digest(&result)?;
         tx.execute("INSERT OR IGNORE INTO decisions(id,digest,result,kind,at) VALUES(?1,?2,?3,'resume_enrolled_provision',?4)",
@@ -304,7 +285,6 @@ impl DomainRepository {
         let scope = OwnedProvisionScope {
             effect: effect.clone(),
             registration: registration.clone(),
-            account: accounts::association(&tx, &resource)?,
             resource,
             owner: self.approval_owner.clone(),
             claimed: Arc::new(AtomicBool::new(false)),
@@ -317,11 +297,11 @@ impl DomainRepository {
             {
                 return Err(Error::Unqualified);
             }
-            self.accounts.check_resource(&tx, &scope.resource)?;
+            accounts::check_resource(&tx, &scope.resource)?;
             tx.commit()?;
             return Ok(scope);
         }
-        current(&tx, &scope, &self.accounts, &self.approval_owner, false)?;
+        current(&tx, &scope, &self.approval_owner, false)?;
         tx.commit()?;
         if let Some(known) = self.warm_scopes.get(&effect.id) {
             if canonical::transport_digest(&json!(known.queue_value()))?
@@ -357,13 +337,12 @@ impl DomainRepository {
         let scope = OwnedProvisionScope {
             effect: effect.clone(),
             registration: registration.clone(),
-            account: accounts::association(&tx, &resource)?,
             resource,
             owner: self.approval_owner.clone(),
             claimed: Arc::new(AtomicBool::new(false)),
             runtime_live: Arc::new(AtomicBool::new(false)),
         };
-        current(&tx, &scope, &self.accounts, &self.approval_owner, true)?;
+        current(&tx, &scope, &self.approval_owner, true)?;
         tx.commit()?;
         if let Some(known) = self.warm_scopes.get(&effect.id) {
             if canonical::transport_digest(&json!(known.queue_value()))?
@@ -419,29 +398,19 @@ impl DomainRepository {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        current(&tx, scope, &self.accounts, &self.approval_owner, true)?;
+        current(&tx, scope, &self.approval_owner, true)?;
         tx.commit()?;
         Ok(())
     }
-    /// The provider-managed account of a scope a restart rebuilt: the same
-    /// current-facts gate as `provision_runtime_account`, on the completed
-    /// provision, and the binding the reopened registry loaded from its own
-    /// durable rows, never caller metadata. None for a scope on the
-    /// operator's own login; a lapsed login observation refuses.
-    pub fn reattach_runtime_account(
-        &mut self,
-        scope: &OwnedProvisionScope,
-    ) -> Result<Option<crate::ManagedAccount>, Error> {
+    /// A scope a restart rebuilt: the same current-facts gate as
+    /// `check_provision_runtime`, on the completed provision.
+    pub fn check_reattached_runtime(&mut self, scope: &OwnedProvisionScope) -> Result<(), Error> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        current(&tx, scope, &self.accounts, &self.approval_owner, true)?;
+        current(&tx, scope, &self.approval_owner, true)?;
         tx.commit()?;
-        scope
-            .account
-            .as_ref()
-            .map(|association| self.managed_account(accounts::provision_account_id(association)))
-            .transpose()
+        Ok(())
     }
 }
 

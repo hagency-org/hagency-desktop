@@ -72,102 +72,25 @@ struct Fixture {
     domain: DomainStore,
     cap: RunnerCapability,
     engagement: String,
-    /// The account `resource_accounts` binds to the provision's preset — the
-    /// id the readiness gate evaluates. Populated only for managed fixtures.
-    bound_account: Option<String>,
 }
 impl Fixture {
     fn new() -> Self {
         Self::configured(false)
     }
     fn configured(approvals: bool) -> Self {
-        Self::configured_account(approvals, false)
+        Self::configured_resource(approvals, resource("pool", "seat", 1000))
     }
-    fn configured_account(approvals: bool, managed: bool) -> Self {
-        Self::configured_resource(approvals, managed, resource("pool", "seat", 1000))
+    fn configured_resource(approvals: bool, pool: Resource) -> Self {
+        Self::configured_workspace(approvals, pool, true)
     }
-    fn configured_resource(approvals: bool, managed: bool, unmanaged_pool: Resource) -> Self {
-        Self::configured_workspace(approvals, managed, unmanaged_pool, true)
-    }
-    fn configured_workspace(approvals: bool, managed: bool, unmanaged_pool: Resource, exclusive: bool) -> Self {
+    fn configured_workspace(approvals: bool, pool: Resource, exclusive: bool) -> Self {
         let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
         let work = root.path().join("固定 工作目录");
         hagency_store::private::directory(&work).unwrap();
         let work = work.canonicalize().unwrap();
         let mut db = DomainRepository::open(&root.path().join("state")).unwrap();
         db.register(&registration()).unwrap();
-        let mut accounts = Vec::new();
-        let mut bound_account = None;
-        let pool = if managed {
-            for marker in ["selected-A", "other-B"] {
-                let prepared = db.reserve_account(hagency_store::ACCOUNT_PROFILE).unwrap();
-                let choice = db.materialize_account(&prepared.id).unwrap();
-                fs::write(
-                    root.path()
-                        .join("state")
-                        .join(&choice.id)
-                        .join("fixture-account-marker"),
-                    marker,
-                )
-                .unwrap();
-                accounts.push(choice.id);
-            }
-            let account = db.managed_account(&accounts[0]).unwrap();
-            let choice = db.account_choices().unwrap().remove(0);
-            let access = hagency_store::AccountEnrollmentAccess::new(
-                std::time::Instant::now() + Duration::from_secs(30),
-                Default::default(),
-            );
-            let command = access
-                .prepare(
-                    &account,
-                    choice.revision,
-                    "gpt-5.6-sol".into(),
-                    Some("medium".into()),
-                    Some(
-                        serde_json::from_value(json!({"tokens":1000,"period":"monthly"})).unwrap(),
-                    ),
-                    std::time::Instant::now() + Duration::from_secs(5),
-                )
-                .unwrap();
-            let result = db.enroll_account_resource(command).unwrap();
-            let pool = db.resource_configuration(&result.resource_id).unwrap();
-            // MA-S2 (ADR-053 amendment): the readiness gate evaluates the account
-            // `resource_accounts` binds to the provision's preset. Seed an
-            // observed, unexpired fact so the managed fixture is consumable —
-            // the selector parks an unobserved account, and the Host admission
-            // re-checks the same predicate. Read the bound id back the same way
-            // the predicate does (enrollment may bind a different id than the
-            // reserved choice).
-            bound_account = Some(
-                rusqlite::Connection::open(root.path().join("state/domain.sqlite3"))
-                    .unwrap()
-                    .query_row(
-                        "SELECT account_id FROM resource_accounts WHERE preset_id=?1",
-                        [&pool.preset_id],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .unwrap(),
-            );
-            let attempt = db
-                .begin_account_login(bound_account.as_ref().unwrap(), now())
-                .unwrap();
-            db.settle_account_login(
-                attempt,
-                hagency_store::LoginVerdict {
-                    mode: hagency_store::AccountReadinessMode::Subscription,
-                    provider_state: "logged-in-subscription".into(),
-                    outcome: hagency_store::LoginOutcome::Observed,
-                    expires_at_ms: Some(now() + 3_600_000),
-                },
-                now(),
-            )
-            .unwrap();
-            pool
-        } else {
-            db.put_resource(&unmanaged_pool).unwrap();
-            unmanaged_pool
-        };
+        db.put_resource(&pool).unwrap();
         let proof = proof(&request("allocation", "Worker", &pool, 100));
         let e = db.admit(&proof, 1000).unwrap();
         db.approve("approved", &proof, 1000).unwrap();
@@ -203,14 +126,11 @@ impl Fixture {
         } else {
             use hagency_core::replies::{MatrixTransportObservation, RoomPrivacy};
             use hagency_store::{OwnedClaimProfile, OwnedClaimRoom};
-            let mut profile=OwnedClaimProfile::new(
+            let profile=OwnedClaimProfile::new(
                 MatrixTransportObservation {engagement_id:e.id.clone(),registration_generation:1,generation:1,sender_mxid:"@worker:example.test".into(),device_id:"WORKER".into()},
                 vec![OwnedClaimRoom::new("!project:example.test".into(),1,RoomPrivacy::Group {}).unwrap().with_plaintext_project().unwrap()],
                 vec!["work".into()],
             ).unwrap();
-            if let Some(account)=&bound_account {
-                profile=db.managed_account(account).unwrap().bind_claim_profile(profile).unwrap();
-            }
             db.claim_owned_dispatch_for_host(&profile,"owned_host",now(),60_000,60_000,1).unwrap().expect("read-only work must be selected by the production profile")
         };
         let domain = DomainStore::start(db, 16).unwrap();
@@ -220,7 +140,6 @@ impl Fixture {
             domain,
             cap,
             engagement: e.id,
-            bound_account,
         }
     }
     fn host(&self, mode: &str, workspace: &str, missing: bool) -> Host {
@@ -283,15 +202,6 @@ impl Fixture {
             BTreeMap::from([("work".into(), self.work.clone())]),
         )
         .unwrap()
-    }
-    fn account_ids(&self) -> Vec<String> {
-        self.sql()
-            .prepare("SELECT id FROM managed_accounts ORDER BY ordinal")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
     }
     fn sql(&self) -> rusqlite::Connection {
         rusqlite::Connection::open(self.root.path().join("state/domain.sqlite3")).unwrap()
@@ -366,18 +276,14 @@ impl Fixture {
 
 #[tokio::test]
 async fn native_owned_read_only_dispatch_overrides_unrestricted_policy() {
-    for (managed,yolo) in [(false,false),(false,true),(true,false),(true,true)] {
-        let f=Fixture::configured_workspace(true,managed,resource("pool","seat",1000),false);
+    for yolo in [false,true] {
+        let f=Fixture::configured_workspace(true,resource("pool","seat",1000),false);
         f.domain.set_execution_policy(f.engagement.clone(),Some(json!({"yolo":yolo})),now()).await.unwrap();
-        let mode=if managed {"account-readonly"}else{"policy-readonly"};
-        let mut host=f.host(mode,"work",false).with_approvals(approval_fixture::policy()).unwrap();
-        if let Some(account)=&f.bound_account {
-            host=host.with_managed_account(f.domain.managed_account(account.clone()).await.unwrap()).unwrap();
-        }
+        let host=f.host("policy-readonly","work",false).with_approvals(approval_fixture::policy()).unwrap();
         let mut operation=Operation::start(f.domain.clone(),f.cap.clone(),host,limits()).unwrap();
         let report=operation.wait().await.unwrap();
-        assert_eq!(report.protocol,Protocol::Completed,"managed={managed} yolo={yolo} failure={:?}",report.failure);
-        assert_eq!(report.failure,None,"managed={managed} yolo={yolo} cleanup={:?} observation={:?}",report.cleanup,report.runtime_observation());
+        assert_eq!(report.protocol,Protocol::Completed,"yolo={yolo} failure={:?}",report.failure);
+        assert_eq!(report.failure,None,"yolo={yolo} cleanup={:?} observation={:?}",report.cleanup,report.runtime_observation());
         assert_eq!(report.settlement,Settlement::Completed);
         let requests:Vec<serde_json::Value>=fs::read_to_string(f.work.join("owned-dispatch.requests")).unwrap()
             .lines().map(|line|serde_json::from_str(line).unwrap()).collect();
@@ -394,30 +300,23 @@ async fn native_owned_read_only_dispatch_overrides_unrestricted_policy() {
         assert_eq!(f.count("SELECT COUNT(*) FROM resource_leases"),0);
         assert_eq!(f.count("SELECT COUNT(*) FROM owner_approvals"),0);
         assert_eq!(f.count("SELECT COUNT(*) FROM approval_grants"),0);
-        if managed {
-            let observed:serde_json::Value=serde_json::from_slice(&fs::read(f.work.join("account-observed.json")).unwrap()).unwrap();
-            assert_eq!(observed,json!({"marker":"selected-A","same_home":!cfg!(target_os="macos"),"ambient_key":false}));
-        }
         drop(report);drop(operation);f.domain.shutdown().await.unwrap();
     }
 }
 
 #[tokio::test]
 async fn native_owned_execution_policy_real_pipes() {
-    for (managed,yolo) in [(false,false),(false,true),(true,false),(true,true)] {
-        let f = Fixture::configured_account(true,managed);
+    for yolo in [false,true] {
+        let f = Fixture::configured(true);
         f.domain.set_execution_policy(f.engagement.clone(), Some(json!({"yolo":yolo})), now()).await.unwrap();
-        let mode = match (managed,yolo) {(false,false)=>"normal",(false,true)=>"policy-unrestricted",(true,false)=>"account",(true,true)=>"account-unrestricted"};
-        let mut host = f.host(mode, "work", false)
+        let mode = if yolo {"policy-unrestricted"} else {"normal"};
+        let host = f.host(mode, "work", false)
             .with_approvals(approval_fixture::policy())
             .unwrap();
-        if let Some(account) = &f.bound_account {
-            host = host.with_managed_account(f.domain.managed_account(account.clone()).await.unwrap()).unwrap();
-        }
         let mut operation = Operation::start(f.domain.clone(), f.cap.clone(), host, limits()).unwrap();
         let report = operation.wait().await.unwrap();
         assert_eq!(report.protocol, Protocol::Completed, "{:?} {:?}", report.failure, report.runtime_observation());
-        assert_eq!(report.failure, None, "managed={managed} yolo={yolo} cleanup={:?} observation={:?}", report.cleanup, report.runtime_observation());
+        assert_eq!(report.failure, None, "yolo={yolo} cleanup={:?} observation={:?}", report.cleanup, report.runtime_observation());
         assert_eq!(report.settlement, Settlement::Completed);
         let requests: Vec<serde_json::Value> = fs::read_to_string(f.work.join("owned-dispatch.requests")).unwrap()
             .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
@@ -430,10 +329,6 @@ async fn native_owned_execution_policy_real_pipes() {
         assert_eq!(turn["params"]["sandboxPolicy"]["type"], if yolo {"dangerFullAccess"} else {"workspaceWrite"});
         let captured: bool = f.sql().query_row("SELECT yolo FROM owned_dispatch_execution_policies WHERE dispatch_id='dispatch'", [], |r|r.get(0)).unwrap();
         assert_eq!(captured,yolo);
-        if managed {
-            let observed:serde_json::Value=serde_json::from_slice(&fs::read(f.work.join("account-observed.json")).unwrap()).unwrap();
-            assert_eq!(observed,json!({"marker":"selected-A","same_home":!cfg!(target_os="macos"),"ambient_key":false}));
-        }
         if yolo { assert_eq!(f.count("SELECT COUNT(*) FROM approval_contexts"),0); }
         assert_eq!(f.count("SELECT COUNT(*) FROM owner_approvals"),0);
         assert_eq!(f.count("SELECT COUNT(*) FROM approval_grants"),0);
@@ -469,7 +364,7 @@ async fn native_owned_current_model_max_reasoning_real_pipes() {
         pool.reasoning = Some("max".into());
         // The nonexclusive case uses the real host claim query, so both
         // dispatch selection and launch admission must retain the new effort.
-        let f = Fixture::configured_workspace(true, false, pool, exclusive);
+        let f = Fixture::configured_workspace(true, pool, exclusive);
         let mut operation = f.operation(if exclusive { "normal" } else { "policy-readonly" });
         let report = operation.wait().await.unwrap();
         assert_eq!(report.protocol, Protocol::Completed, "{:?}", report.failure);
@@ -754,7 +649,7 @@ async fn native_claude_dispatch_refuses_without_runner() {
         "ceiling":{"tokens":1000,"period":"monthly"}
     }))
     .unwrap();
-    let f = Fixture::configured_resource(false, false, claude_pool);
+    let f = Fixture::configured_resource(false, claude_pool);
     let mut operation = Operation::start(
         f.domain.clone(),
         f.cap.clone(),

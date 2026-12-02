@@ -1,5 +1,6 @@
-//! Native-confirmed local edits, with fresh original-namespace metadata and
-//! immutable command recovery. No inference or legacy configuration dispatch.
+//! Native-confirmed amendments of a pool's monthly maximum, with immutable
+//! command recovery. A pool's model settings are not changed in place: the
+//! owner makes a new pool with the settings wanted (`new_pool_required`).
 use super::{NativeManagement, NativeError, failure, management::store_error};
 use hagency_store::{
     ResourceConfigurationResult,
@@ -11,7 +12,6 @@ use std::time::Instant;
 /// definition and must be presented as recovery, never another configuration.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum LocalResourceEditReview {
-    Editable(Box<hagency_store::management::ResourceDetail>),
     Recorded(ResourceConfigurationResult),
     /// A ceiling-only request (`expectedCeilingSequence`) on a resource that
     /// was offered, published or retains commitments: an append-only
@@ -114,10 +114,7 @@ pub(super) fn known_failure(error: &NativeError) -> bool {
                 error.code.as_str(),
                 "management_resource_edit_changed"
                     | "management_resource_edit_not_available"
-                    | "management_model_unqualified"
-                    | "provider_model_changed"
-                    | "resource_namespace_required"
-                    | "provider_connection_required"
+                    | "new_pool_required"
                     | "management_ceiling_amendment_not_available"
                     | "management_ceiling_clear_refused"
                     | "management_ceiling_unchanged"
@@ -179,27 +176,8 @@ impl NativeManagement {
                     )
                     .await;
             }
-            if let Some(policy) = input.execution_policy {
-                policy.validate_for(&detail.resource.framework)
-                    .map_err(|_| failure(400, "invalid_management_arguments"))?;
-            }
-            if !detail.editing.allowed {
-                return Err(failure(409, "management_resource_edit_not_available"));
-            }
-            if let hagency_store::ProfileChange::Select { model, reasoning } = &input.profile
-                && !detail
-                    .choices
-                    .iter()
-                    .any(|choice| &choice.model == model && &choice.reasoning == reasoning)
-            {
-                return Err(failure(409, "management_model_unqualified"));
-            }
-            self.finish(
-                &context,
-                Ok(LocalResourceEditReview::Editable(Box::new(detail))),
-                false,
-            )
-            .await
+            // A pool's model settings are not changed in place.
+            Err(failure(409, "new_pool_required"))
         }
     }
 
@@ -252,104 +230,26 @@ impl NativeManagement {
             {
                 return self.finish(&context, Ok(result), false).await;
             }
-            // A monthly-maximum amendment needs no provider: the definition,
-            // its model and its account namespace are all left unchanged.
-            if input.is_ceiling_amendment() {
-                if Instant::now() >= confirmed_until {
-                    return Err(failure(403, "provider_confirmation_expired"));
-                }
-                let deadline = session
-                    .valid_until()
-                    .min(confirmed_until)
-                    .min(Instant::now() + std::time::Duration::from_secs(30));
-                let result = session
-                    .amend_resource_ceiling(&context, input, deadline)
-                    .await;
-                return self.finish(&context, result, true).await;
+            // A pool's model settings are not changed in place: a new pool is
+            // made with the settings wanted instead. Nothing is observed first.
+            if !input.is_ceiling_amendment() {
+                return Err(failure(409, "new_pool_required"));
             }
-            let (registry, profile) = session
-                .local_resource_editor_registry(&context)
-                .map_err(store_error)?;
-            let current = session
-                .resource(&context, input.resource_id.clone())
-                .await
-                .map_err(store_error)?;
-            if current.revision != input.expected_revision {
-                return Err(failure(409, "management_resource_edit_changed"));
+            // A monthly-maximum amendment needs no provider: the definition
+            // and its model are left unchanged.
+            if Instant::now() >= confirmed_until {
+                return Err(failure(403, "provider_confirmation_expired"));
             }
-            let namespace = registry
-                .resource_namespace(
-                    profile.clone(),
-                    input.resource_id.clone(),
-                    input.expected_revision.clone(),
-                )
-                .await
-                .map_err(store_error)?
-                .ok_or_else(|| failure(409, "resource_namespace_required"))?;
-            namespace.check().await.map_err(store_error)?;
             let deadline = session
                 .valid_until()
                 .min(confirmed_until)
                 .min(Instant::now() + std::time::Duration::from_secs(30));
-            if Instant::now() >= deadline {
-                return Err(failure(403, "provider_confirmation_expired"));
-            }
-            let observed = self
-                .observe_account_namespace(namespace.launch(), deadline)
+            let result = session
+                .amend_resource_ceiling(&context, input, deadline)
                 .await;
-            let (fresh, live) = self.authorized().await?;
-            if fresh != context {
-                return Err(failure(401, "management_scope_changed"));
-            }
-            live.authorize(&context, Permission::ConfigureResources)
-                .map_err(store_error)?;
-            namespace.check().await.map_err(store_error)?;
-            let (provider, catalog) = observed?;
-            let (model, reasoning) = match &input.profile {
-                hagency_store::ProfileChange::Preserve {} => (&current.model, &current.reasoning),
-                hagency_store::ProfileChange::Select { model, reasoning } => (model, reasoning),
-            };
-            validate_model(
-                &current.framework,
-                model,
-                reasoning,
-                &serde_json::json!(catalog),
-            )?;
-            let verified = registry
-                .verify_provider_resource(profile, input.resource_id.clone(), provider)
-                .await
-                .map_err(store_error)?;
-            let binding =
-                hagency_store::owner_resources::ResourceEditBinding::new(verified, Some(namespace))
-                    .map_err(store_error)?;
-            if Instant::now() >= deadline {
-                return Err(failure(403, "provider_confirmation_expired"));
-            }
-            let result = live.edit_local_resource(&context, input, binding).await;
             self.finish(&context, result, true).await
         }
     }
-}
-
-#[cfg(any(feature = "resource-adoption", test))]
-fn validate_model(
-    runtime: &str,
-    model: &str,
-    reasoning: &Option<String>,
-    catalog: &serde_json::Value,
-) -> Result<(), NativeError> {
-    let projected = super::resource_onboarding::projection(runtime, catalog);
-    let row = projected["models"]
-        .as_array()
-        .and_then(|rows| rows.iter().find(|r| r["model"].as_str() == Some(model)))
-        .ok_or_else(|| failure(409, "provider_model_changed"))?;
-    if !row["sharedReasoning"]
-        .as_array()
-        .is_some_and(|values| values.contains(&serde_json::json!(reasoning)))
-    {
-        return Err(failure(409, "management_model_unqualified"));
-    }
-    Ok(())
 }
 
 #[cfg(all(test, unix, feature="resource-adoption", feature="test-support"))]
@@ -359,38 +259,6 @@ mod process_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn local_editor_model_validation_uses_fresh_names_and_reasoning() {
-        let catalog = serde_json::json!({"models":[{"id":"coding-alias","model":"gpt-5.6-sol","supportedReasoningEfforts":[{"reasoningEffort":"medium"},{"reasoningEffort":"unsupported"}]}]});
-        validate_model("codex", "gpt-5.6-sol", &Some("medium".into()), &catalog).unwrap();
-        assert_eq!(
-            validate_model("codex", "coding-alias", &Some("medium".into()), &catalog)
-                .unwrap_err()
-                .code,
-            "provider_model_changed"
-        );
-        assert_eq!(
-            validate_model(
-                "codex",
-                "gpt-5.6-sol",
-                &Some("unsupported".into()),
-                &catalog
-            )
-            .unwrap_err()
-            .code,
-            "management_model_unqualified"
-        );
-        assert!(validate_model("codex", "gpt-5.6-sol", &None, &catalog).is_err());
-        assert!(
-            validate_model(
-                "codex",
-                "gpt-5.6-sol",
-                &Some("medium".into()),
-                &serde_json::json!({"models":[]})
-            )
-            .is_err()
-        );
-    }
     #[test]
     fn ceiling_amendment_review_refuses_before_native_confirmation() {
         use hagency_store::management::{CeilingAmendment, CeilingAmendmentBlocker};
@@ -441,12 +309,12 @@ mod tests {
         for (status, code, terminal) in [
             (409, "management_resource_edit_changed", true),
             (409, "management_resource_edit_not_available", true),
-            (409, "provider_model_changed", true),
+            (409, "new_pool_required", true),
             (400, "invalid_management_arguments", true),
             (409, "management_revision_conflict", false),
             (409, "management_outcome_unknown", false),
             (401, "management_scope_changed", false),
-            (503, "provider_model_changed", false),
+            (503, "new_pool_required", false),
         ] {
             assert_eq!(
                 known_failure(&failure(status, code)),

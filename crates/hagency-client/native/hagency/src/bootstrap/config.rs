@@ -20,8 +20,6 @@ const EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
 struct Config {
     profile: String,
     #[serde(default)]
-    managed_account: Option<String>,
-    #[serde(default)]
     local_codex: Option<LocalCodex>,
     #[serde(default)]
     send_file: bool,
@@ -291,7 +289,6 @@ struct Room {
 }
 pub(super) struct Prepared {
     pub host: Host,
-    pub managed_account: Option<String>,
     pub matrix: Option<HostConfig>,
     pub approval: Option<Approval>,
     pub provisioning: Option<hagency_matrix::TokenProvisioningHost>,
@@ -511,11 +508,11 @@ impl Prepared {
         })?;
         let enrollment = config.matrix.crypto_enrollment.is_some();
         if let Some(local) = &config.local_codex
-            && (local.profile != "provider_owned_codex_v1" || config.managed_account.is_some())
+            && local.profile != "provider_owned_codex_v1"
         {
             return Err(Failure::Config {
                 field: "agent-driver.json: local_codex",
-                fix: "local_codex requires profile provider_owned_codex_v1 and excludes managed_account",
+                fix: "local_codex requires profile provider_owned_codex_v1",
             });
         }
         if let Some(factory) = &config.factory_service
@@ -1162,7 +1159,6 @@ impl Prepared {
         let max_live = if warm.is_some() { 8 } else { 1 };
         Ok(Self {
             host,
-            managed_account: config.managed_account,
             matrix: Some(matrix),
             approval,
             provisioning,

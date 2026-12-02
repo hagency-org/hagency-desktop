@@ -5,7 +5,7 @@ use hagency_store::management::{
     HostContext, Permission, ResourceSummary, Session,
 };
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ManagementRuntime {
@@ -87,19 +87,13 @@ impl NativeManagement {
             if resource.framework != "codex" {
                 return Err(failure(409, "provider_identity_unavailable"));
             }
-            let namespace=session.connection_namespace(context,resource,resume).await.map_err(super::management::store_error)?;
-            let proof=if let Some(namespace)=namespace {
-                let deadline=session.valid_until().min(Instant::now()+Duration::from_secs(30));
-                self.namespace_provider(&namespace,deadline).await?
-            } else {
-                // Only historical resources without a namespace binding use the
-                // original profile adapter. Missing recorded bindings fail above.
-                let cookie=self.owner.0.cookie.lock().await.clone();
-                let raw=cookie.strip_prefix("hagency_console=").ok_or_else(||failure(401,"owner_authorization_required"))?;
-                let (proof,deadline)=crate::console::owner_provider::identity::verify(&self.owner.0.host.console,raw).await.map_err(|e|failure(e.status,e.code))?;
-                if Instant::now()>=deadline {return Err(failure(409,"provider_identity_unavailable"));}
-                proof
-            };
+            // A pool bound to a retired separate Codex sign-in folder is refused;
+            // every other Codex pool is the owner's own Codex sign-in.
+            session.check_connection_sign_in(context,resource,resume).await.map_err(super::management::store_error)?;
+            let cookie=self.owner.0.cookie.lock().await.clone();
+            let raw=cookie.strip_prefix("hagency_console=").ok_or_else(||failure(401,"owner_authorization_required"))?;
+            let (proof,deadline)=crate::console::owner_provider::identity::verify(&self.owner.0.host.console,raw).await.map_err(|e|failure(e.status,e.code))?;
+            if Instant::now()>=deadline {return Err(failure(409,"provider_identity_unavailable"));}
             return self
                 .verify_canonical_connection(context, resource, resume, proof)
                 .await;

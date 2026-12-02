@@ -1,5 +1,4 @@
 //! Explicit one-attempt development startup; no production scheduler or file tool.
-pub mod accounts;
 mod approval;
 mod config;
 mod driver;
@@ -1468,31 +1467,6 @@ impl Bootstrap {
                     .map_err(|_| Failure::Registration)?;
             }
         }
-        prepared = prepared
-            .map(|mut prepared| {
-                if let Some(id) = prepared.managed_account.take() {
-                    let account = repository
-                        .managed_account(&id)
-                        .map_err(|_| Failure::Config {
-                            field: "agent-driver.json: managed_account",
-                            fix: "the named managed account must exist in the store",
-                        })?;
-                    prepared.claim = account.bind_claim_profile(prepared.claim).map_err(|_| {
-                        Failure::Config {
-                            field: "agent-driver.json: managed_account",
-                            fix: "the claim profile must bind to the managed account",
-                        }
-                    })?;
-                    prepared.host = prepared.host.with_managed_account(account).map_err(|_| {
-                        Failure::Config {
-                            field: "agent-driver.json: managed_account",
-                            fix: "the host must accept the managed account credential",
-                        }
-                    })?;
-                }
-                Ok::<_, Failure>(prepared)
-            })
-            .transpose()?;
         let domain =
             DomainStore::start(repository, queue_capacity).map_err(|_| Failure::Startup)?;
         tracing::trace!(target: "hagency_startup_observation", "native startup boundary: shared_entered");

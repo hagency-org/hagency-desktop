@@ -481,8 +481,7 @@ A.resource_edit_reason = fn(reason){
     if reason=="previously_offered" {return A.t("This resource has already been offered. Its server agreement must be amended before configuration changes.","此资源已贡献过。修改配置前须先变更服务器上的协议。")}
     if reason=="published" {return A.t("This resource is published locally. It cannot be changed in place here.","这个资源池正在公开介绍，这里不能直接修改配置。")}
     if reason=="retained_commitments" {return A.t("This resource has retained allocations or usage commitments.","这个资源池还有已用或已分出的额度。")}
-    if reason=="managed_namespace_required" {return A.t("This pool’s model settings can’t be changed here. Create a pool with the settings you want instead.","此资源池的模型设置暂不能在这里修改。请用想要的设置新建一个资源池。")}
-    if reason=="account_unavailable" {return A.t("The original account space is unavailable or sign-in is in progress. Check Accounts, then refresh.","原账号空间不可用或正在登录。请检查账号后刷新。")}
+    if reason=="new_pool_required" {return A.t("This pool’s model settings can’t be changed here. Create a pool with the settings you want instead.","此资源池的模型设置暂不能在这里修改。请用想要的设置新建一个资源池。")}
     if reason=="read_only" {return A.t("This mini-app session has read access only. Review its permissions to enable editing.","此小程序现在只能查看，不能修改。")}
     return A.t("This device cannot prove that the resource was never contributed. Changing it could invalidate an existing server connection.","此设备无法证明资源从未贡献过。修改配置可能使现有服务器连接失效。")
 }
@@ -539,13 +538,13 @@ A.resource_edit_error = fn(code){
     if code=="management_resource_edit_changed" {return A.t("The resource changed. Refresh its details before reviewing another edit.","资源池已变化，请刷新后再改。")}
     if code=="management_resource_edit_not_available" {return A.t("This resource can no longer be edited locally. Refresh to see its current status.","此资源目前已不能在本地编辑，请刷新查看当前状态。")}
     if code=="provider_model_changed" || code=="management_model_unqualified" {return A.t("The account no longer supports this model and reasoning choice. Refresh and choose again.","账号目前不支持此模型与推理强度组合，请刷新后重新选择。")}
-    if code=="resource_namespace_required" {return A.resource_edit_reason("managed_namespace_required")}
+    if code=="new_pool_required" {return A.resource_edit_reason("new_pool_required")}
     if code=="invalid_management_arguments" {return A.t("Choose a supported model and enter a whole monthly token limit, including zero, or explicitly clear the limit.","请选择支持的模型，输入每月 token 整数上限（可为零），或明确清除上限。")}
     if code=="management_ceiling_amendment_not_available" {return A.t("The monthly maximum can’t change here right now.","每月上限现在不能在这里调整。")}
     if code=="management_ceiling_clear_refused" || code=="management_ceiling_unchanged" || code=="management_ceiling_below_commitments" || code=="management_ceiling_usage_unsettled" {return A.ceiling_refusal(code,nil)}
     return A.error_text(code)
 }
-A.resource_edit_not_applied = fn(code){return code=="management_resource_edit_changed" || code=="management_resource_edit_not_available" || code=="management_model_unqualified" || code=="provider_model_changed" || code=="resource_namespace_required" || code=="provider_connection_required" || code=="invalid_management_arguments" || code=="management_ceiling_amendment_not_available" || code=="management_ceiling_clear_refused" || code=="management_ceiling_unchanged" || code=="management_ceiling_below_commitments" || code=="management_ceiling_usage_unsettled"}
+A.resource_edit_not_applied = fn(code){return code=="management_resource_edit_changed" || code=="management_resource_edit_not_available" || code=="management_model_unqualified" || code=="provider_model_changed" || code=="new_pool_required" || code=="provider_connection_required" || code=="invalid_management_arguments" || code=="management_ceiling_amendment_not_available" || code=="management_ceiling_clear_refused" || code=="management_ceiling_unchanged" || code=="management_ceiling_below_commitments" || code=="management_ceiling_usage_unsettled"}
 A.submit_resource_configuration = fn(){
     if H.busy || H.command!=nil || H.resource_edit_draft==nil || H.resource_detail==nil {return}
     let d=H.resource_edit_draft let detail=H.resource_detail let row=detail.resource
@@ -5952,7 +5951,6 @@ A.pool_whole=fn(text){
 // configuration's editing reason; amend the detail's ceilingAmendment (nil on older versions).
 A.pool_max_reason=fn(reason,amend){
     if reason=="read_only" {return A.t("You can only view this pool here.","这里只能查看，不能修改。")}
-    if reason=="account_unavailable" {return A.t("Sign in to the coding agent again to change it.","请先在「编码智能体」里重新登录。")}
     // An offered pool changes its maximum through the native amendment; given-out capacity never
     // blocks it (only lowering below it). Without the amendment (an older Hagency), only the catalogue
     // listing is a reason the owner can act on; anything else needs the update.
@@ -8774,7 +8772,7 @@ A.entry_parent=fn(){
     if H.entry_role=="owner" && (H.page=="pool_agent" || H.page=="pool_requests") && H.nav.stack.len()>0 && H.nav.stack[0].key=="resources" {return "resources"}
     if H.ux.origin=="inbox" || H.page=="inbox"{return "inbox"}
     if H.entry_role=="owner" && A.has_page(["pool_agents","pool_agent","agent_budget","agent_topup"]){return "inbox"}
-    if A.has_page(["provider_accounts","provider_account","account_prepare","account_enrollment"]){return "accounts"}
+    if A.has_page(["provider_accounts","provider_account","account_enrollment"]){return "accounts"}
     if H.page=="device_execution" || H.page=="onboarding"{return if H.device_from=="pool_device" {"resources"} else {"accounts"}}
     if A.dev_page(){return if H.pool_device_from=="accounts" {"accounts"} else {"resources"}}
     if A.has_page(["connections","connection_history","connection_reoffer","web_connections","web_connection","web_connection_new"]){return if H.entry_role=="admin"{"servers"}else{"resources"}}
@@ -10866,7 +10864,7 @@ A.render_page = fn(){
         if H.ux.origin!="" && H.page!=H.ux.origin {mod.widgets.HagencyActions{
             origin_back := mod.widgets.HagencyButton{enabled:!H.busy text:if H.ux.origin=="inbox"{if H.entry_role=="admin"{A.t("Back to requests","返回审批")}else{A.t("Back to Inbox","返回待办")}}else{A.t("Back to overview","返回概览")} icon_walk:Walk{width:16 height:16} draw_icon.svg:mod.rinx_icons.back on_click:||A.return_origin()}
         }}
-        if H.ux.resourceJourney && A.has_page(["provider_accounts","provider_account","account_prepare","account_enrollment","wizard","action"]) && !(H.page=="action" && H.entry_role=="owner") && !(H.page=="wizard" && H.wizard.step>=3) {mod.widgets.HagencySection{
+        if H.ux.resourceJourney && A.has_page(["provider_accounts","provider_account","account_enrollment","wizard","action"]) && !(H.page=="action" && H.entry_role=="owner") && !(H.page=="wizard" && H.wizard.step>=3) {mod.widgets.HagencySection{
     mod.widgets.HagencyEyebrow{text:A.t("PUBLISH A RESOURCE POOL","发布资源池")}
     View{width:Fill height:Fit flow:Flow.Right{wrap:true} spacing:8
         for step in (if A.publication_first(){[{n:0 title:A.t("Coding agent","编码智能体")},{n:1 title:A.t("Pool","资源池")},{n:2 title:A.t("Publish","发布")},{n:3 title:A.t("Approval","审批")}]}else{[{n:0 title:A.t("Coding agent","编码智能体")},{n:1 title:A.t("Pool","资源池")},{n:2 title:A.t("Admission","加入服务器")},{n:3 title:A.t("Publish","发布")}]}) {

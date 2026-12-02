@@ -205,7 +205,7 @@ impl DomainRepository {
             return Ok(result);
         }
         let resource = read_resource(&tx, &command.resource)?;
-        self.accounts.check_resource(&tx, &resource)?;
+        super::accounts::check_resource(&tx, &resource)?;
         let (resource, result) = publication_change(&resource, &command.revision, command.published)?;
         command.check_at(*revoked, clock())?;
         tx.execute(
@@ -213,14 +213,13 @@ impl DomainRepository {
             params![serialize(&resource)?, command.resource],
         )?;
         command.check_at(*revoked, clock())?;
-        self.accounts.check_resource(&tx, &resource)?;
+        super::accounts::check_resource(&tx, &resource)?;
         if let Some(receipt) = &command.receipt {
             receipt.record(&tx, &result)?;
             command.check_at(*revoked, clock())?;
         }
         tx.commit()?;
-        self.accounts
-            .check_resource(&self.db, &resource)
+        super::accounts::check_resource(&self.db, &resource)
             .map_err(|_| Error::OutcomeUnknown)?;
         // An already committed write is never described as rolled back.
         command

@@ -866,7 +866,6 @@ fn drain_detail(code: &str) -> &'static str {
         "native_provider_drain_unknown" => "native_provider_drain_unknown",
         "native_shared_execution_drain_unknown" => "native_shared_execution_drain_unknown",
         "native_managed_runtime_drain_unknown" => "native_managed_runtime_drain_unknown",
-        "native_account_login_drain_unknown" => "native_account_login_drain_unknown",
         other => static_code(other),
     }
 }

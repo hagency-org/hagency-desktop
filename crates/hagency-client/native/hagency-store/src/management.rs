@@ -5,7 +5,7 @@
 //! its current context on every call, and retires the session on account/package
 //! changes. Mutations retain the existing writer's finite, revocable authority.
 use crate::{
-    CeilingChange, CeilingReport, DomainRepository, DomainStore, Error, ProfileChange,
+    CeilingChange, CeilingReport, DomainRepository, Error, ProfileChange,
     ResourceConfigurationResult,
     ResourcePublicationResult, ResourcePublicationRetirement,
     resource_publication_revision,
@@ -113,9 +113,6 @@ pub enum Permission {
     RenameResources,
     ReadProviders,
     ReadAccounts,
-    PrepareAccounts,
-    RetireAccounts,
-    LoginAccounts,
     ReadAccountModels,
     ConnectProviders,
     ReadConnections,
@@ -584,13 +581,9 @@ pub use resource_edit::{CeilingAmendmentRefusal, EditLocalResource};
 mod resource_create;
 pub use resource_create::CreateResourceConfiguration;
 pub(crate) mod accounts;
-mod account_retirement;
-pub use account_retirement::{RetireAccount, AccountRetirement};
-mod account_login;
 mod account_models;
-pub use account_models::{AccountModelQuery, AccountInspection};
-pub use account_login::{AccountLoginRequest, AccountLoginStatus, AccountLoginHandle, AccountLoginReservation};
-pub use accounts::{AccountInventory, AccountInventoryQuery, AccountSummary, PrepareAccount, AccountPreparation};
+pub use account_models::AccountModelQuery;
+pub use accounts::{AccountInventory, AccountInventoryQuery, AccountSummary};
 mod resource_detail;
 mod operator_graphs;
 pub use operator_graphs::OPERATOR_GRAPH_SCOPE;

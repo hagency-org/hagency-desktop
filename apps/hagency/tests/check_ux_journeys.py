@@ -64,7 +64,7 @@ H.ux.dashboard.complete=false assert(A.queue_count()=="3+")
 H.ux.accountId="account_original" H.wizard.resource=nil H.ux.resourceJourney=true
 A.open_account=fn(id,after){calls.push(id)}
 A.begin_setup() assert(calls.len()==1 && calls[0]=="account_original")
-H.command={commandId:"original" service:"hagency.accounts.prepare"} A.begin_setup() assert(calls.len()==1)
+H.command={commandId:"original" service:"hagency.accounts.enroll"} A.begin_setup() assert(calls.len()==1)
 ''',
 'identity_reset_for_second_record': '''
 H.page="project_action" H.project_selected=project let first=A.route_identity()

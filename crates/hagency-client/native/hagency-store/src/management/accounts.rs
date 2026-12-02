@@ -104,37 +104,3 @@ impl Session {
         Ok(result)
     }
 }
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PrepareAccount {
-    pub command_id: String,
-}
-impl PrepareAccount {
-    pub fn validate(&self) -> Result<(), Error> { identifier(&self.command_id, 128)?; Ok(()) }
-}
-/// The preparation observation never claims provider authentication or capacity.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AccountPreparation {
-    pub account_id: String,
-    pub state: String,
-}
-impl Session {
-    pub async fn prepare_account(&self, context: &HostContext, input: PrepareAccount) -> Result<AccountPreparation, Error> {
-        let _pending = self.scope.pending.try_acquire().map_err(|_| Error::Busy)?;
-        let _command = self.scope.commands.lock().await;
-        self.check(context, Permission::PrepareAccounts)?;
-        input.validate()?;
-        let authority = self.authority();
-        let original = context.clone();
-        let result = match self.local_store()? {
-            SessionStore::Current(store) => {
-                let receipt = CommandReceipt::new(context, "account.prepare", &input.command_id, &serde_json::json!({"profile":store.identity().0,"input":input}))?;
-                store.prepare_account(&self.current_profile(store)?, receipt, authority, original).await?
-            }
-        };
-        self.check(context, Permission::PrepareAccounts).map_err(|_| Error::OutcomeUnknown)?;
-        Ok(result)
-    }
-}

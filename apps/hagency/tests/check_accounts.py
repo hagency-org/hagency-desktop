@@ -53,11 +53,11 @@ A.reasoning_label=fn(effort){return effort}
 A.reasoning_note=fn(effort){return ""}
 A.refresh=fn(){if H.page=="provider_accounts"{A.open_accounts(H.account_after)}else{A.open_account(H.account_id,H.account_resource_after)}}
 A.open_resource=fn(id){H.page="resource_detail" H.resource_id=id}
-let row={id:"account_original" identityKey:"identity_one" kind:"managed_namespace" runtime:"codex" state:"active" ordinal:1 revision:"revision" profile:"codex-default-namespace-v1" readiness:"unknown" resourceCount:1}
+let row={id:"account_original" kind:"resource_binding" runtime:"codex" state:"linked" revision:"revision" readiness:"unknown" resourceCount:1}
 let inventory={protocol:"hagency-management-v1" observedAtMs:1000 accounts:[row] account:nil resources:[] nextAfter:nil}
 let detail={protocol:"hagency-management-v1" observedAtMs:1000 accounts:[] account:row resources:[{id:"resource_original" model:"Coding model"}] nextAfter:nil}
 let claude={id:"account_claude_code" kind:"local_configuration" runtime:"claude" state:"active" revision:"revision_claude" readiness:"subscription" resourceCount:1}
-// The owner's own Codex sign-in, from its CLI; `row` is a sign-in folder Hagency kept, never offered again.
+// The owner's own Codex sign-in, from its CLI; `row` is a pool's recorded binding, never offered for a new pool.
 let codex={id:"account_codex" kind:"local_configuration" runtime:"codex" state:"active" revision:"revision_codex" readiness:"unknown" resourceCount:1}
 let octos={id:"account_octos_coding" kind:"local_configuration" runtime:"octos" state:"active" revision:"revision_octos" profile:"coding" readiness:"unknown" resourceCount:0}
 let octos_eval={id:"account_octos_eval" kind:"local_configuration" runtime:"octos" state:"active" revision:"revision_octos_eval" profile:"eval-kimi" readiness:"unknown" resourceCount:1}

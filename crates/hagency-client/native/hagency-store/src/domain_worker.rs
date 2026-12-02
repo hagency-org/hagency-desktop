@@ -4070,94 +4070,6 @@ impl DomainStore {
         self.call(64, move |db| db.operator_project_board(now, activity_limit))
             .await
     }
-    pub async fn account_choices(&self) -> Result<Vec<crate::AccountChoice>, Error> {
-        self.call(256, |db| db.account_choices()).await
-    }
-    /// MA-S3b serve-time read wrapper: the account surface holds this
-    /// worker handle, and the console's DTO needs the same read the store
-    /// exposes (`DomainRepository::account_readiness`). Plumbing only —
-    /// no fact change; the read-time rule (latest observed, unexpired
-    /// shadowing) stays the repository's.
-    pub async fn account_readiness(
-        &self,
-        id: String,
-        now: u64,
-    ) -> Result<crate::AccountReadiness, Error> {
-        self.call(256, move |db| db.account_readiness(&id, now))
-            .await
-    }
-    pub async fn managed_account(&self, id: String) -> Result<crate::ManagedAccount, Error> {
-        if id.len() > 128 {
-            return Err(Error::Capacity);
-        }
-        self.call(256, move |db| db.managed_account(&id)).await
-    }
-    /// Allocate a login attempt through the running service (task #28): the
-    /// CLI asks the service to begin, runs the provider child locally, then
-    /// settles through the same owner — the store is never opened twice.
-    pub async fn begin_account_login(
-        &self,
-        id: String,
-        now: u64,
-    ) -> Result<crate::LoginAttempt, Error> {
-        if id.len() > 128 {
-            return Err(Error::Capacity);
-        }
-        self.call(256, move |db| db.begin_account_login(&id, now))
-            .await
-    }
-    /// Settle the attempt with the parent's classification of the child's
-    /// exit; the receipt row and the settle commit together (§5.3).
-    pub async fn settle_account_login(
-        &self,
-        attempt: crate::LoginAttempt,
-        verdict: crate::LoginVerdict,
-        now: u64,
-    ) -> Result<crate::AccountReadiness, Error> {
-        self.call(256, move |db| {
-            db.settle_account_login(attempt, verdict, now)
-        })
-        .await
-    }
-    pub async fn enroll_account_resource(
-        &self,
-        command: crate::AccountEnrollmentCommand,
-    ) -> Result<crate::ResourceConfigurationResult, Error> {
-        self.call(command.weight(), move |db| {
-            db.enroll_account_resource(command)
-        })
-        .await
-    }
-    /// Reserve the original public identity through the writer queue. Mirrors
-    /// `DomainRepository::reserve_account`; no second repository is opened.
-    pub async fn reserve_account(&self, profile: String) -> Result<crate::AccountChoice, Error> {
-        if profile.len() > 128 {
-            return Err(Error::Capacity);
-        }
-        self.call(256, move |db| db.reserve_account(&profile)).await
-    }
-    /// Exactly one materialization attempt through the writer queue; the row's
-    /// `'uncertain'`-before-`mkdir` ordering is the store's, unchanged.
-    pub async fn materialize_account(&self, id: String) -> Result<crate::AccountChoice, Error> {
-        if id.len() > 128 {
-            return Err(Error::Capacity);
-        }
-        self.call(256, move |db| db.materialize_account(&id)).await
-    }
-    /// Retire one account and unpublish its resources through the writer queue;
-    /// 512 because the store also walks and unpublishes every bound resource.
-    /// MA-S4: the worker has no logout observation to hand the store — the
-    /// operator's host act reports through the offline CLI, so the worker
-    /// records `unknown` (never a clean-retirement claim it did not observe).
-    pub async fn retire_account(&self, id: String) -> Result<crate::AccountChoice, Error> {
-        if id.len() > 128 {
-            return Err(Error::Capacity);
-        }
-        self.call(512, move |db| {
-            db.retire_account(&id, crate::LogoutObservation::unobserved())
-        })
-        .await
-    }
     pub async fn resource_engagements(
         &self,
         id: String,
@@ -4907,12 +4819,12 @@ impl DomainStore {
         })
         .await
     }
-    pub async fn provision_runtime_account(
+    pub async fn check_provision_runtime(
         &self,
         scope: crate::OwnedProvisionScope,
-    ) -> Result<Option<crate::ManagedAccount>, Error> {
+    ) -> Result<(), Error> {
         let size = weight(&scope.queue_value())?;
-        self.call(size, move |db| db.provision_runtime_account(&scope))
+        self.call(size, move |db| db.check_provision_runtime(&scope))
             .await
     }
     pub async fn complete_original_provision(
@@ -4941,12 +4853,12 @@ impl DomainStore {
         self.call(size, move |db| db.validate_warm_runtime_scope(&scope))
             .await
     }
-    pub async fn reattach_runtime_account(
+    pub async fn check_reattached_runtime(
         &self,
         scope: crate::OwnedProvisionScope,
-    ) -> Result<Option<crate::ManagedAccount>, Error> {
+    ) -> Result<(), Error> {
         let size = weight(&scope.queue_value())?;
-        self.call(size, move |db| db.reattach_runtime_account(&scope))
+        self.call(size, move |db| db.check_reattached_runtime(&scope))
             .await
     }
     pub async fn retry_cleanup(&self, command: String, id: String) -> Result<Engagement, Error> {

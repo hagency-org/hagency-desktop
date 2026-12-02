@@ -81,10 +81,8 @@ async fn claude_api_credential_enrolls_without_a_folder_and_marks_the_owners_own
     let summary = registry.resource(&profile, own.resource_id.clone()).await.unwrap();
     assert_eq!((summary.framework.as_str(), summary.model.as_str()), ("claude", "open-model-a"));
     assert_eq!(summary.capabilities, ["coding", "testing", "integration", "documentation"]);
-    assert!(
-        registry.resource_namespace(profile.clone(), own.resource_id.clone(), summary.revision.clone()).await.unwrap().is_none(),
-        "the shared launch takes a Claude resource only without a sign-in folder"
-    );
+    // The shared launch takes a Claude resource on its owner's own sign-in.
+    registry.check_sign_in(profile.clone(), own.resource_id.clone(), summary.revision.clone()).await.unwrap();
     // The same command again is the same receipt; a second model is a second
     // pool on the same seat.
     let again = enroll("own_endpoint", gateway(), "open-model-a").await.unwrap();

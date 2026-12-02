@@ -787,7 +787,7 @@ impl DomainRepository {
             Ok::<_, Error>(())
         };
         check()?;
-        put_resource_transaction(&tx, &self.accounts, grant, now)?;
+        put_resource_transaction(&tx, grant, now)?;
         check()?;
         tx.commit()?;
         check().map_err(|_| Error::OutcomeUnknown)
@@ -1050,7 +1050,6 @@ impl DomainRepository {
 /// Shared by the legacy contribution command and atomic resource configuration.
 pub(super) fn put_resource_transaction(
     tx: &Transaction<'_>,
-    accounts: &accounts::Registry,
     grant: &ResourceGrant,
     now: u64,
 ) -> Result<(), Error> {
@@ -1065,7 +1064,7 @@ pub(super) fn put_resource_transaction(
         return Err(Error::LocalAuthority);
     }
     let resource = read_resource(tx, &grant.resource_id)?;
-    accounts.check_resource(tx, &resource)?;
+    accounts::check_resource(tx, &resource)?;
     let (granularity, key) = period(tx, &resource, now)?;
     let old: Option<StoredResourceGrant> = tx.query_row("SELECT engagement_id,resource_id,preset_id,seat_id,revision,allocated_tokens,period,period_key,managers FROM coordinator_resources WHERE id=?1", [grant.id.as_str()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).optional()?;
     let amount = u64::from(grant.allocated_tokens);

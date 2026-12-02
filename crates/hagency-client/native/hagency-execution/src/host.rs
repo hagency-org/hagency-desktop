@@ -79,7 +79,6 @@ pub struct Host {
     executable: PathBuf,
     environment: BTreeMap<OsString, OsString>,
     workspaces: Workspaces,
-    managed_account: Option<hagency_store::ManagedAccount>,
     pub(crate) local_codex: Option<Arc<crate::LocalCodex>>,
     task_helper: Option<(PathBuf, SocketAddr)>,
     pub(crate) task_context: Option<Arc<hagency_store::task_context::RetainedTaskContext>>,
@@ -116,13 +115,8 @@ impl Host {
         &self,
         profile: hagency_store::OwnedClaimProfile,
     ) -> Result<hagency_store::OwnedClaimProfile, super::Failure> {
-        if let Some(local) = &self.local_codex {
-            return local.bind_claim(profile);
-        }
-        match &self.managed_account {
-            Some(account) => account
-                .bind_claim_profile(profile)
-                .map_err(|error| super::Failure::lost(super::AuthoritySite::HostClaim, &error)),
+        match &self.local_codex {
+            Some(local) => local.bind_claim(profile),
             None => Ok(profile),
         }
     }
@@ -163,7 +157,6 @@ impl Host {
             executable,
             environment,
             workspaces,
-            managed_account: None,
             local_codex: None,
             task_helper: None,
             task_context: None,
@@ -183,19 +176,7 @@ impl Host {
             guardian_prepare_stall: false,
         })
     }
-    /// Consume the original registry binding. Managed scope cannot fall through
-    /// to the fixed development HOME, and another account cannot replace it.
-    pub fn with_managed_account(
-        mut self,
-        account: hagency_store::ManagedAccount,
-    ) -> Result<Self, super::Failure> {
-        if self.managed_account.is_some() || self.local_codex.is_some() {
-            return Err(super::Failure::Admission);
-        }
-        self.managed_account = Some(account);
-        Ok(self)
-    }
-    /// Explicit provider-owned local login, separate from managed readiness.
+    /// Explicit provider-owned local login.
     pub fn with_local_codex(self, local: crate::LocalCodex) -> Result<Self, super::Failure> {
         self.with_retained_local_codex(Arc::new(local))
     }
@@ -203,7 +184,7 @@ impl Host {
         mut self,
         local: Arc<crate::LocalCodex>,
     ) -> Result<Self, super::Failure> {
-        if self.managed_account.is_some() || self.local_codex.is_some() {
+        if self.local_codex.is_some() {
             return Err(super::Failure::Admission);
         }
         local.apply(&mut self.environment)?;
@@ -456,19 +437,6 @@ impl Host {
         }
         let mut environment = self.environment.clone();
         let mut late_helper = None;
-        let account = match &self.managed_account {
-            Some(account) => {
-                let launch = account
-                    .prepare_launch(scope)
-                    .map_err(|_| super::Failure::Admission)?;
-                launch
-                    .apply_codex_environment(&mut environment)
-                    .map_err(|_| super::Failure::Admission)?;
-                Some(launch)
-            }
-            None if scope.requires_managed_account() => return Err(super::Failure::Admission),
-            None => None,
-        };
         if let Some(local) = &self.local_codex {
             local.apply(&mut environment)?;
         }
@@ -533,7 +501,6 @@ impl Host {
             },
             input,
             root,
-            account,
             late_helper,
         })
     }
@@ -639,19 +606,6 @@ impl Host {
             local.separate_from(root.path())?;
             local.apply(&mut environment)?;
         }
-        let account = match &self.managed_account {
-            Some(account) => {
-                let launch = account
-                    .prepare_provision_launch(scope)
-                    .map_err(|_| super::Failure::Admission)?;
-                launch
-                    .apply_codex_environment(&mut environment)
-                    .map_err(|_| super::Failure::Admission)?;
-                Some(launch)
-            }
-            None if scope.requires_managed_account() => return Err(super::Failure::Admission),
-            None => None,
-        };
         let (_, address) = self.task_helper.as_ref().ok_or(super::Failure::Admission)?;
         environment.insert(TASK_MCP_ENV[0].into(), address.to_string().into());
         let context = self
@@ -680,7 +634,6 @@ impl Host {
             },
             input: String::new(),
             root,
-            account,
             late_helper: None,
         })
     }
@@ -692,7 +645,6 @@ pub(crate) struct Prepared {
     pub(crate) io_limits: transport::Limits,
     pub(crate) input: String,
     pub(crate) root: Arc<Root>,
-    pub(crate) account: Option<hagency_store::ManagedLaunch>,
     pub(crate) late_helper: Option<TaskMcp>,
 }
 

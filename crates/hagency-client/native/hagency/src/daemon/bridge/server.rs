@@ -807,10 +807,6 @@ impl Bridge {
                 let (command_id,): (String,) = decode(arguments)?;
                 encode(manager.apply_saved_operator_task(command_id).await?)
             },
-            Operation::prepare_account => deferred! {
-                let (input,): (PrepareAccount,) = decode(arguments)?;
-                encode(manager.prepare_account(input).await?)
-            },
             Operation::personal_agents => deferred! {
                 let (query,): (PersonalAgentQuery,) = decode(arguments)?;
                 encode(manager.personal_agents(query).await?)
@@ -926,18 +922,6 @@ impl Bridge {
                         .verify_web_connection(command_id, id, expected_revision)
                         .await?,
                 )
-            },
-            Operation::login_account => deferred! {
-                let (input,): (AccountLoginRequest,) = decode(arguments)?;
-                encode(manager.login_account(input).await?)
-            },
-            Operation::account_login_status => deferred! {
-                let (input,): (AccountLoginRequest,) = decode(arguments)?;
-                encode(manager.account_login_status(input).await?)
-            },
-            Operation::cancel_account_login => deferred! {
-                let (input,): (AccountLoginRequest,) = decode(arguments)?;
-                encode(manager.cancel_account_login(input).await?)
             },
             _ => deferred! {
                 self.special(management, manager, operation, arguments)

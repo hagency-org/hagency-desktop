@@ -18,43 +18,12 @@ fn provision(db: &mut DomainRepository, pool: &Resource) -> Effect {
     db.approve("approve", &approved, 1000).unwrap();
     db.claim_effect().unwrap().unwrap()
 }
-fn managed(db: &mut DomainRepository) -> (ManagedAccount, Resource) {
-    let choice = db.reserve_account(ACCOUNT_PROFILE).unwrap();
-    let choice = db.materialize_account(&choice.id).unwrap();
-    let account = db.managed_account(&choice.id).unwrap();
-    let access =
-        AccountEnrollmentAccess::new(Instant::now() + Duration::from_secs(30), Default::default());
-    let command = access
-        .prepare(
-            &account,
-            choice.revision,
-            "gpt-5.6-sol".into(),
-            Some("medium".into()),
-            Some(
-                serde_json::from_value(serde_json::json!({"tokens":1000,"period":"monthly"}))
-                    .unwrap(),
-            ),
-            Instant::now() + Duration::from_secs(5),
-        )
-        .unwrap();
-    let result = db.enroll_account_resource(command).unwrap();
-    let pool = db.resource_configuration(&result.resource_id).unwrap();
-    (account, pool)
-}
-fn login(db: &mut DomainRepository, account: &ManagedAccount, outcome: LoginOutcome, expires: u64) {
-    let clock = now();
-    let attempt = db.begin_account_login(account.id(), clock).unwrap();
-    db.settle_account_login(
-        attempt,
-        LoginVerdict {
-            mode: AccountReadinessMode::Subscription,
-            provider_state: "logged-in-subscription".into(),
-            outcome,
-            expires_at_ms: Some(expires),
-        },
-        clock,
-    )
-    .unwrap();
+/// Binds a pool to a sign-in folder, as one prepared before the folders were
+/// retired was bound.
+fn bind_to_retired_folder(state: &std::path::Path, preset: &str) {
+    let sql = rusqlite::Connection::open(state.join("domain.sqlite3")).unwrap();
+    sql.execute("INSERT INTO managed_accounts(id,ordinal,generation,state) VALUES('account_folder',1,1,'uncertain')", []).unwrap();
+    sql.execute("INSERT INTO resource_accounts VALUES(?1,'account_folder',1)", [preset]).unwrap();
 }
 #[test]
 fn native_provisioning_original_activation_scope() {
@@ -68,27 +37,17 @@ fn native_provisioning_original_activation_scope() {
         "registration",
         "resource",
         "foreign",
-        "managed-refused",
+        "retired-folder",
     ] {
         let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
         let state = root.path().join("state");
         let mut db = DomainRepository::open(&state).unwrap();
-        let (account, pool) = if case == "managed-refused" {
-            let (account, pool) = managed(&mut db);
-            login(&mut db, &account, LoginOutcome::Observed, now() + 60_000);
-            (Some(account), pool)
-        } else {
-            (None, resource("pool", "seat", 1000))
-        };
+        let pool = resource("pool", "seat", 1000);
         let effect = provision(&mut db, &pool);
         let scope = db
             .provision_runtime_scope(&effect, &registration())
             .unwrap();
-        let original = db.provision_runtime_account(&scope).unwrap();
-        assert_eq!(
-            original.as_ref().map(ManagedAccount::id),
-            account.as_ref().map(ManagedAccount::id)
-        );
+        db.check_provision_runtime(&scope).unwrap();
         if case != "unclaimed" {
             scope.claim_warm().unwrap();
         }
@@ -110,15 +69,7 @@ fn native_provisioning_original_activation_scope() {
             "resource" => {
                 rusqlite::Connection::open(state.join("domain.sqlite3")).unwrap().execute("UPDATE resources SET config=json_set(config,'$.model','gpt-5.6-terra') WHERE id=?1",[pool.id()]).unwrap();
             }
-            "managed-refused" => {
-                std::thread::sleep(Duration::from_millis(2));
-                login(
-                    &mut db,
-                    account.as_ref().unwrap(),
-                    LoginOutcome::Refused,
-                    now() + 60_000,
-                );
-            }
+            "retired-folder" => bind_to_retired_folder(&state, &pool.preset_id),
             "foreign" => {
                 let other =
                     hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
@@ -128,7 +79,7 @@ fn native_provisioning_original_activation_scope() {
                     foreign.complete_original_provision(&scope),
                     Err(Error::RunnerAuthority)
                 ));
-                assert!(foreign.provision_runtime_account(&scope).is_err());
+                assert!(foreign.check_provision_runtime(&scope).is_err());
                 continue;
             }
             _ => {}
@@ -265,63 +216,32 @@ fn native_reattach_scope_rebuilds_only_what_the_factory_completed() {
         );
     }
 }
-/// A scope on a provider-managed account comes back with that account after
-/// a restart: the reopened registry's own binding, gated on the same current
-/// facts as the original launch, so a refused login refuses the re-attach the
-/// way it refuses a launch. A scope on the operator's own login carries none.
+/// A scope a restart rebuilt is gated on the same current facts as the original
+/// launch, from the reopened registry's own rows: a pool bound to a retired
+/// sign-in folder refuses the re-attach the way it refuses a launch.
 #[test]
-fn native_reattach_scope_carries_its_managed_account() {
-    for case in ["managed", "seat"] {
-        let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
-        let state = root.path().join("state");
-        let mut db = DomainRepository::open(&state).unwrap();
-        db.register(&registration()).unwrap();
-        let (account, pool) = if case == "managed" {
-            let (account, pool) = managed(&mut db);
-            login(&mut db, &account, LoginOutcome::Observed, now() + 60_000);
-            (Some(account), pool)
-        } else {
-            (None, resource("pool", "seat", 1000))
-        };
-        db.put_resource(&pool).unwrap();
-        let approved = proof(&request("warm", "Worker", &pool, 100));
-        db.admit(&approved, 1000).unwrap();
-        db.approve("approve", &approved, 1000).unwrap();
-        let effect = db.claim_effect().unwrap().unwrap();
-        let scope = db
-            .provision_runtime_scope(&effect, &registration())
-            .unwrap();
-        assert_eq!(
-            db.provision_runtime_account(&scope)
-                .unwrap()
-                .map(|a| a.id().to_owned()),
-            account.as_ref().map(|a| a.id().to_owned()),
-            "{case}"
-        );
-        scope.claim_warm().unwrap();
-        db.complete_original_provision(&scope).unwrap();
-        // A restart: the registry reopens from its durable rows alone.
-        drop(db);
-        let mut db = DomainRepository::open(&state).unwrap();
-        let (_, _, scope) = db.reattach_provision_scope(&effect.engagement_id).unwrap();
-        assert_eq!(scope.requires_managed_account(), case == "managed");
-        let reattached = db.reattach_runtime_account(&scope).unwrap();
-        assert_eq!(
-            reattached.as_ref().map(|a| a.id().to_owned()),
-            account.as_ref().map(|a| a.id().to_owned()),
-            "{case}"
-        );
-        if let Some(reattached) = &reattached {
-            // The binding is live and bound to this provision's seat.
-            reattached.prepare_provision_launch(&scope).unwrap();
-            // A refused login observation refuses the re-attach like a launch.
-            login(&mut db, reattached, LoginOutcome::Refused, now() + 60_000);
-            assert!(matches!(
-                db.reattach_runtime_account(&scope),
-                Err(Error::LocalAuthority)
-            ));
-        }
-    }
+fn native_reattach_scope_rechecks_the_sign_in_rule() {
+    let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+    let state = root.path().join("state");
+    let mut db = DomainRepository::open(&state).unwrap();
+    let pool = resource("pool", "seat", 1000);
+    let effect = provision(&mut db, &pool);
+    let scope = db
+        .provision_runtime_scope(&effect, &registration())
+        .unwrap();
+    db.check_provision_runtime(&scope).unwrap();
+    scope.claim_warm().unwrap();
+    db.complete_original_provision(&scope).unwrap();
+    // A restart: the registry reopens from its durable rows alone.
+    drop(db);
+    let mut db = DomainRepository::open(&state).unwrap();
+    let (_, _, scope) = db.reattach_provision_scope(&effect.engagement_id).unwrap();
+    db.check_reattached_runtime(&scope).unwrap();
+    bind_to_retired_folder(&state, &pool.preset_id);
+    assert!(matches!(
+        db.check_reattached_runtime(&scope),
+        Err(Error::Unqualified)
+    ));
 }
 
 /// Live 2026-10-01: a request into a project the operator created in the
@@ -529,7 +449,6 @@ fn native_warm_runtime_writer_scope() {
         value(scope.resource()),
         value(db.resource_configuration(&pool.id()).unwrap())
     );
-    assert!(!scope.requires_managed_account());
     db.validate_warm_runtime_scope(&scope).unwrap();
     scope.claim_warm().unwrap();
     assert!(matches!(scope.clone().claim_warm(), Err(Error::Busy)));
@@ -673,50 +592,38 @@ fn native_warm_runtime_scope_refusals() {
         }
     }
 }
+/// A pool bound to a retired sign-in folder gets no warm runtime: neither a new
+/// scope nor one made before the binding was seen.
 #[test]
-fn native_warm_runtime_managed_readiness() {
-    let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
-    let mut db = DomainRepository::open(&root.path().join("state")).unwrap();
-    let (account, pool) = managed(&mut db);
-    let effect = provision(&mut db, &pool);
-    assert!(
-        db.provision_runtime_scope(&effect, &registration())
-            .is_err()
-    );
-    login(&mut db, &account, LoginOutcome::Observed, now() + 60_000);
-    let scope = db
-        .provision_runtime_scope(&effect, &registration())
-        .unwrap();
-    assert!(scope.requires_managed_account());
-    account.prepare_provision_launch(&scope).unwrap();
-    db.validate_warm_runtime_scope(&scope).unwrap();
-    let (other, _) = managed(&mut db);
-    assert!(other.prepare_provision_launch(&scope).is_err());
-    // Actual newer refused receipt shadows the usable older observation.
-    std::thread::sleep(Duration::from_millis(2));
-    login(&mut db, &account, LoginOutcome::Refused, now() + 60_000);
-    assert!(db.validate_warm_runtime_scope(&scope).is_err());
-    std::thread::sleep(Duration::from_millis(2));
-    // A usable observation: assert the *validity* half with the file's ordinary
-    // 60 s observation, never a 30 ms window a loaded host can cross between the
-    // login and this assertion.
-    login(&mut db, &account, LoginOutcome::Observed, now() + 60_000);
-    db.validate_warm_runtime_scope(&scope).unwrap();
-    // The *expiry* half: poll the real state until the observation lapses,
-    // instead of one `sleep(40ms)` plus one shot that a loaded host can miss
-    // (and that a fast host can satisfy before the expiry is even reached).
-    login(&mut db, &account, LoginOutcome::Observed, now() + 20);
-    let lapsed = Instant::now() + Duration::from_secs(10);
-    while db.validate_warm_runtime_scope(&scope).is_ok() {
-        assert!(
-            Instant::now() < lapsed,
-            "a lapsed warm observation stayed usable"
-        );
-        std::thread::sleep(Duration::from_millis(5));
+fn native_warm_runtime_refuses_a_retired_sign_in_folder() {
+    for bound_first in [true, false] {
+        let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let state = root.path().join("state");
+        let mut db = DomainRepository::open(&state).unwrap();
+        let pool = resource("pool", "seat", 1000);
+        let effect = provision(&mut db, &pool);
+        if bound_first {
+            bind_to_retired_folder(&state, &pool.preset_id);
+            assert!(matches!(
+                db.provision_runtime_scope(&effect, &registration()),
+                Err(Error::Unqualified)
+            ));
+            continue;
+        }
+        let scope = db
+            .provision_runtime_scope(&effect, &registration())
+            .unwrap();
+        db.validate_warm_runtime_scope(&scope).unwrap();
+        bind_to_retired_folder(&state, &pool.preset_id);
+        assert!(matches!(
+            db.validate_warm_runtime_scope(&scope),
+            Err(Error::Unqualified)
+        ));
+        assert!(matches!(
+            db.check_provision_runtime(&scope),
+            Err(Error::Unqualified)
+        ));
     }
-    login(&mut db, &account, LoginOutcome::Observed, now() + 60_000);
-    account.retire();
-    assert!(db.validate_warm_runtime_scope(&scope).is_err());
 }
 
 #[test]
@@ -803,7 +710,7 @@ fn native_provision_recovery_scope_is_inspection_only() {
         let inspection = db
             .inspect_provision_scope(&effect, &registration())
             .unwrap();
-        assert!(db.provision_runtime_account(&inspection).is_err());
+        assert!(db.check_provision_runtime(&inspection).is_err());
         assert!(db.complete_original_provision(&inspection).is_err());
         match changed {
             "revoke" => {

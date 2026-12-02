@@ -75,7 +75,7 @@ impl NativeManagement {
 
     fn codex_executable(&self) -> Result<std::path::PathBuf, NativeError> {
         #[cfg(test)]
-        if let Some(path) = self.owner.0.account_logins.executable.lock().unwrap().clone() {
+        if let Some(path) = self.owner.0.codex_executable.lock().unwrap().clone() {
             return Ok(path);
         }
         owner_provider::executable().map_err(|error| failure(error.status, error.code))

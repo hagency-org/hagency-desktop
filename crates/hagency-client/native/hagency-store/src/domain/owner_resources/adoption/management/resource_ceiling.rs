@@ -154,7 +154,7 @@ impl CurrentManagementStore {
                 if resource_publication_revision(&resource)? != input.expected_revision {
                     return Err(Error::ResourceEditRevisionChanged);
                 }
-                db.accounts.check_resource(&tx, &resource)?;
+                crate::domain::accounts::check_resource(&tx, &resource)?;
                 let now = graphs::now_ms()?;
                 let state = amendment_state(&tx, backing.registry.id(), &resource, now)?;
                 if state.sequence != expected {

@@ -22,8 +22,6 @@ use serde_json::{Value, json};
 use std::{fs::File, path::Path};
 pub(crate) mod accounts;
 mod management_accounts;
-mod management_account_login;
-mod management_account_models;
 mod activity;
 pub use activity::{ActivityEvent, ActivityUpdate};
 mod agent_fences;
@@ -136,7 +134,6 @@ pub use verified_ingress::StaleMatrixSessionReceipt;
 
 pub struct DomainRepository {
     db: Connection,
-    accounts: accounts::Registry,
     _ownership: File,
     approval_owner: std::sync::Arc<()>,
     warm_scopes: std::collections::BTreeMap<String, OwnedProvisionScope>,
@@ -351,11 +348,9 @@ impl DomainRepository {
         let Self {
             db,
             _ownership,
-            accounts,
             _legacy_writer,
             ..
         } = self;
-        drop(accounts);
         let close_scope = SqliteCloseScope::install(&db, probe);
         probe.observe_domain_writer();
         probe.mark(Phase::ConnectionDropStarted);
@@ -1496,16 +1491,9 @@ impl DomainRepository {
             approvals::recover(&tx)?;
             tx.execute("UPDATE approval_responses SET state='outcome_unknown' WHERE state IN ('authorized','response_may_send')", [])?;
             tx.execute("UPDATE received_files SET state='outcome_unknown',failure='outcome_unknown' WHERE state IN ('reserved','write_possible')", [])?;
-            tx.execute(
-                "UPDATE managed_accounts SET state='uncertain' WHERE state='preparing'",
-                [],
-            )?;
-            accounts::reconcile_login_attempts(&tx, graphs::now_ms()?)?;
             tx.commit()?;
         }
-        let accounts = accounts::Registry::open(&database.connection, directory)?;
         Ok(Self {
-            accounts,
             db: database.connection,
             _ownership: database.ownership,
             approval_owner: std::sync::Arc::new(()),
@@ -1614,7 +1602,7 @@ impl DomainRepository {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let resource = prepare_resource_write(&tx, resource, Some(false), true)?;
-        self.accounts.check_resource(&tx, &resource)?;
+        accounts::check_resource(&tx, &resource)?;
         write_resource_configuration(&tx, &resource, true)?;
         let catalog = resource_ceiling::catalog_entry(&tx, &resource)?;
         tx.commit()?;
@@ -1629,7 +1617,7 @@ impl DomainRepository {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let resource = prepare_resource_write(&tx, resource, publication, false)?;
-        self.accounts.check_resource(&tx, &resource)?;
+        accounts::check_resource(&tx, &resource)?;
         write_resource_configuration(&tx, &resource, false)?;
         let catalog = resource_ceiling::catalog_entry(&tx, &resource)?;
         tx.commit()?;
@@ -1674,7 +1662,7 @@ impl DomainRepository {
         let mut output = Vec::new();
         for row in rows {
             let resource: Resource = serde_json::from_str(&row?)?;
-            match self.accounts.check_resource(&self.db, &resource) {
+            match accounts::check_resource(&self.db, &resource) {
                 Ok(()) => {}
                 Err(Error::LocalAuthority | Error::Unqualified) => continue,
                 Err(error) => return Err(error),
@@ -2407,7 +2395,7 @@ impl DomainRepository {
         }
         bounded_row(&tx, "engagements", "id", &id, 10_000)?;
         let resource = read_resource(&tx, &request.agent_definition.resource_id)?;
-        self.accounts.check_resource(&tx, &resource)?;
+        accounts::check_resource(&tx, &resource)?;
         if !resource.qualifies(&request.role)
             || !role_available(&tx, &request.role, Some(&request.fleet_id))?
         {
@@ -2601,7 +2589,7 @@ impl DomainRepository {
             return Err(Error::State);
         }
         let resource = read_resource(&tx, &value.resource_id)?;
-        self.accounts.check_resource(&tx, &resource)?;
+        accounts::check_resource(&tx, &resource)?;
         if !resource.qualifies(&value.role)
             || !role_available(&tx, &value.role, Some(&request.fleet_id))?
         {
@@ -3170,7 +3158,7 @@ fn prepare_resource_write(
     create_only: bool,
 ) -> Result<Resource, Error> {
     resource.validate()?;
-    accounts::association(tx, resource)?;
+    accounts::check_resource(tx, resource)?;
     let mut resource = resource.clone();
     bounded_row(tx, "resources", "id", &resource.id(), 2048)?;
     let previous = match read_resource(tx, &resource.id()) {

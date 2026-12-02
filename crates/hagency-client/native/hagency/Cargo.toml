@@ -110,10 +110,6 @@ name = "hagency-approval-mcp-probe"
 path = "tests/fixtures/approval_mcp_peer.rs"
 
 [[bin]]
-name = "hagency-login-probe"
-path = "tests/fixtures/login_probe.rs"
-
-[[bin]]
 name = "hagency-sdk-mcp-test-peer"
 path = "tests/fixtures/sdk_mcp_test_peer.rs"
 

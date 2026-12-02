@@ -1,17 +1,18 @@
 //! Closed native review; the package supplies a proposal, never the old values,
 //! eligibility, provider identity, filesystem paths or confirmation authority.
 //!
-//! The same service amends the monthly maximum of a resource that was offered,
+//! The service amends the monthly maximum of a resource that was offered,
 //! published or retains commitments, when `ceilingAmendment.allowed` in its
-//! detail. The request then changes nothing else and names the reviewed
+//! detail. The request changes nothing else and names the reviewed
 //! sequence: `{resourceId, expectedRevision, expectedCeilingSequence,
 //! profile:{kind:"preserve"}, ceiling:{kind:"monthly", tokens}}`. The native
 //! review shows old → new; the definition, its revision, server admission,
-//! running Agents and the per-request limit stay unchanged.
+//! running Agents and the per-request limit stay unchanged. A pool's model
+//! settings are not changed in place: the review refuses that request with
+//! `new_pool_required`, and the owner makes a new pool instead.
 use super::*;
 use ::hagency::native_owner::{
     CeilingAmendmentReview, CeilingChange, EditLocalResource, LocalResourceEditReview,
-    ProfileChange,
 };
 use crate::i18n::Language;
 
@@ -19,22 +20,6 @@ pub(crate) const EDIT: &str = "hagency.resources.edit";
 
 pub(super) fn policy_text(yolo: bool) -> String {
     crate::i18n::tr(if yolo { "Full trust (unrestricted)" } else { "Standard permissions" }).into()
-}
-
-fn reasoning_text(value: Option<&str>) -> String {
-    let key = match value {
-        None => "Default",
-        Some("none") => "None",
-        Some("minimal") => "Minimal",
-        Some("low") => "Low",
-        Some("medium") => "Medium",
-        Some("high") => "High",
-        Some("xhigh") => "Extra high",
-        Some("max") => "Maximum",
-        Some("ultra") => "Ultra",
-        Some(other) => return other.to_owned(),
-    };
-    crate::i18n::tr(key).into()
 }
 
 /// The native confirmation for a monthly-maximum amendment, in the mini
@@ -309,54 +294,6 @@ impl ResourceEditConsent {
             Some(LocalResourceEditReview::CeilingAmendment(review)) => {
                 amendment_details(crate::i18n::language(), review)
             }
-            Some(LocalResourceEditReview::Editable(detail)) => {
-                let old = &detail.resource;
-                let (model, reasoning) = match &self.input.profile {
-                    ProfileChange::Preserve {} => (&old.model, &old.reasoning),
-                    ProfileChange::Select { model, reasoning } => (model, reasoning),
-                };
-                let ceiling = |value: Option<u64>| {
-                    value
-                        .map(crate::utils::format_token_count)
-                        .unwrap_or_else(|| tr("Unknown").into())
-                };
-                let previous = detail
-                    .ceiling
-                    .as_ref()
-                    .and_then(|v| v.tokens)
-                    .map(u64::from);
-                let next = match &self.input.ceiling {
-                    CeilingChange::Preserve {} => previous,
-                    CeilingChange::Clear {} => None,
-                    CeilingChange::Monthly { tokens } => Some(u64::from(*tokens)),
-                };
-                let name = old
-                    .local_name
-                    .as_ref()
-                    .map(|local| local.name.trim())
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or(old.model.as_str())
-                    .to_owned();
-                format!(
-                    "{}\n\n{}\n{} · {}\n{}: {}\n{}: {}\n\n{}\n{} · {}\n{}: {}\n{}: {}\n\n{}",
-                    name,
-                    tr("Current configuration"),
-                    old.model,
-                    reasoning_text(old.reasoning.as_deref()),
-                    tr("Monthly maximum"),
-                    ceiling(previous),
-                    tr("Default permissions for new Agents"),
-                    policy_text(detail.execution_policy.yolo),
-                    tr("Proposed configuration"),
-                    model,
-                    reasoning_text(reasoning.as_deref()),
-                    tr("Monthly maximum"),
-                    ceiling(next),
-                    tr("Default permissions for new Agents"),
-                    policy_text(self.input.execution_policy.unwrap_or(detail.execution_policy).yolo),
-                    tr("Existing Agents keep their current permissions.")
-                )
-            }
             None => tr("Reading current resource configuration…").into(),
         }
     }
@@ -450,7 +387,7 @@ mod tests {
     }
     #[test]
     fn resource_edit_service_has_closed_input_and_only_its_required_permissions() {
-        let valid = json!({"commandId":"original","resourceId":"resource_1","expectedRevision":"a".repeat(64),"profile":ProfileChange::Preserve {},"ceiling":CeilingChange::Monthly { tokens:450.try_into().unwrap() }});
+        let valid = json!({"commandId":"original","resourceId":"resource_1","expectedRevision":"a".repeat(64),"profile":{"kind":"preserve"},"ceiling":CeilingChange::Monthly { tokens:450.try_into().unwrap() }});
         assert_eq!(serde_json::to_value(parse_edit(valid.clone()).unwrap()).unwrap(), valid);
         for yolo in [false, true] {
             let mut configured = valid.clone();
