@@ -1990,7 +1990,10 @@ A.reqs_reread=fn(){
 }
 A.reqs_filter=fn(filter){
     let r=H.reqs
-    if H.busy || r.filter==filter {return}
+    if H.busy {return}
+    let was_open=A.list_tip_is("requests")
+    if was_open {H.list_tip=""}
+    if r.filter==filter {if was_open {A.redraw()} return}
     r.filter=filter r.result=nil
     A.redraw()
 }
@@ -2061,12 +2064,14 @@ A.reqs_view_restore=fn(e){
     if o=="new" || o=="old" {r.order=o}
     if q!=nil {r.query=q r.draft=q}
 }
-// A page of lists says what each one holds in a tip from the (i) after its
-// tabs; `H.list_tip` names the page whose tip is open. The tip floats over the
-// lists, and a press outside it, Escape or the (i) again closes it.
+// A page of lists picks its active filter from a compact pull-down menu;
+// `H.list_tip` names the page whose filter menu is open. The menu floats over
+// the list, shows each option's count and meaning, and closes on selection,
+// a press outside it, Escape or pressing the filter row again.
 A.list_tip_is=fn(name){let {list_tip=""}=H return list_tip==name}
 A.list_tip=fn(name){H.list_tip=if A.list_tip_is(name) {""} else {name} A.redraw()}
 A.list_tip_shown=fn(name,open){if !open && A.list_tip_is(name) {H.list_tip="" A.redraw()}}
+A.list_about_cur=fn(items,f){for item in items {if item.f==f {return item}} return items[0]}
 // What each list holds, for the tip from the (i) after the tabs, in their order.
 A.reqs_lists_about=fn(){return [
     {f:"all" text:A.t("Every request, declined ones too.","全部申请，包括被拒绝的。") svg:mod.rinx_icons.projects color:mod.widgets.RINX_ACCENT},
@@ -5570,7 +5575,7 @@ A.pool_list_view=fn(){
     let known=m!=nil && (m.conns!=nil || m.connsError) && (!A.pool_enabled() || m.grants!=nil || m.grantsError)
     return {rows:A.pool_list_sorted(picked) counts:c query:v.query.trim() known:known}
 }
-A.pool_list_filter=fn(f){if H.busy {return} H.pool_list.filter=f A.redraw()}
+A.pool_list_filter=fn(f){if H.busy {return} H.pool_list.filter=f if A.list_tip_is("pools") {H.list_tip=""} A.redraw()}
 A.pool_list_search=fn(text){let v=H.pool_list v.draft=text v.query=text.trim() A.redraw()}
 A.pool_list_order_flip=fn(){let v=H.pool_list v.order=if v.order=="za" {"az"} else {"za"} A.redraw()}
 A.pool_list_order_text=fn(){return if H.pool_list.order=="za" {A.t("Name Z–A","名称 Z–A")} else {A.t("Name A–Z","名称 A–Z")}}
@@ -6922,14 +6927,20 @@ A.pool_device_state=fn(board,load){
     if load!="ready" || board==nil {return s}
     let {state=nil,grantReviewAvailable=false,grantIntents=[],canReview=false}=board
     s.open=grantIntents.len()
-    if state=="active" && grantReviewAvailable==true {s.key="ready" s.text=A.t("Ready","已就绪") s.tone="running" s.detail=A.t("This computer can publish pools.","这台电脑可以发布资源池。") return s}
+    if state=="active" && grantReviewAvailable==true {s.key="ready" s.text=A.t("Ready to publish","可发布") s.tone="running" s.detail=A.t("This computer can publish pools and run their Agents’ tasks.","这台电脑可以发布资源池额度，并运行它们的 Agent 任务。") return s}
     s.key="attention" s.tone="waiting"
     s.fix=canReview==true && state=="uninitialized"
-    s.text=if s.fix {A.t("Not set up","还没设置完")} else {A.t("Can’t publish","不能发布")}
-    s.detail=A.t("This computer can’t publish pools right now. Quit and reopen Hagency, then check again; if it still can’t, publish from the computer that published before.","这台电脑现在不能发布资源池。退出并重新打开 Hagency 后再看一次；还不行，就在原来发布的电脑上操作。")
+    s.text=if s.fix {A.t("Setup needed","待初始化")} else {A.t("View only","仅查看 · 不可发布")}
+    s.detail=A.t("You can view pools and manage settings here, but publishing new capacity requires the original device session that initialized this account’s pools. Reopen Hagency to check again, or publish from the original computer.","当前设备可以查看资源池和管理设置，但发布新额度需要使用当初初始化资源池的原设备登录会话。可重开 Hagency 再检查，或在原发布电脑上操作。")
     if state=="uninitialized" {s.detail=A.t("Set up resource management for this account before connecting a coding agent and creating a pool.","先为当前账号完成资源管理初始化，再接入编码智能体、创建资源池。")}
     if state=="unavailable" {s.detail=A.t("This version can’t set up pools on this computer.","此版本还不能在这台电脑上设置资源池。")}
     return s
+}
+A.pool_device_card_hint=fn(device){
+    if device.key=="ready" {return A.t("Publishes your pools and runs their Agents · check status or recover stopped tasks","负责发布资源池并运行 Agent 任务 · 查看状态或接回中断任务")}
+    if device.key=="attention" && device.fix {return A.t("Finish one-time setup here before publishing pools and running Agents","需先在此完成本机初始化，才能发布资源池并运行 Agent 任务")}
+    if device.key=="attention" {return A.t("You can view pools here; publishing capacity must be done on the original computer · tap for details","当前设备可查看资源池，但发布额度需在原发布电脑上操作 · 点此查看原因")}
+    return A.t("Publishes your pools and runs their Agents’ tasks","负责发布你的资源池，并运行 Agent 的任务")
 }
 A.pool_device_open=fn(from){A.dev_open("pool_device",from)}
 A.pool_device_load=fn(){
@@ -9937,7 +9948,7 @@ A.my_agents_view=fn(){
     let ended=[] for q in sorted {if A.my_agent_ended(q) {ended.push(q.id)}}
     return {locals:mine rows:sorted counts:c query:m.query.trim() total:locals.len()+all.len() shown:mine.len()+sorted.len() ended:ended}
 }
-A.my_agents_filter=fn(f){if H.busy {return} H.my_agents.filter=f A.redraw()}
+A.my_agents_filter=fn(f){if H.busy {return} H.my_agents.filter=f if A.list_tip_is("my_agents") {H.list_tip=""} A.redraw()}
 A.my_agents_search=fn(text){let m=H.my_agents m.draft=text m.query=text.trim() A.redraw()}
 A.my_agents_order_flip=fn(){let m=H.my_agents m.order=if m.order=="old" {"new"} else {"old"} A.redraw()}
 A.my_agents_order_text=fn(){return if H.my_agents.order=="old" {A.t("Oldest first","最早在前")} else {A.t("Newest first","最新在前")}}
@@ -10088,7 +10099,7 @@ A.pool_cat_view=fn(){
     let out=[] for item in sorted {out.push(item.row)}
     return {rows:out counts:c query:v.query.trim()}
 }
-A.pool_cat_filter=fn(f){if H.busy {return} H.pool_cat.filter=f A.redraw()}
+A.pool_cat_filter=fn(f){if H.busy {return} H.pool_cat.filter=f if A.list_tip_is("pool_catalog") {H.list_tip=""} A.redraw()}
 A.pool_cat_search=fn(text){let v=H.pool_cat v.draft=text v.query=text.trim() A.redraw()}
 A.pool_cat_order_flip=fn(){let v=H.pool_cat v.order=if v.order=="za" {"az"} else {"za"} A.redraw()}
 A.pool_cat_order_text=fn(){return if H.pool_cat.order=="za" {A.t("Name Z–A","名称 Z–A")} else {A.t("Name A–Z","名称 A–Z")}}
@@ -10560,41 +10571,48 @@ A.render_page = fn(){
                     mod.widgets.HagencyAccentText{width:Fit text:A.t("Show All","显示全部")}
                 }
             }}}}
-            // Search the requests, pick a list, then read it newest or oldest first (beside the first label).
-            if !stop_view && r.items!=nil && rows.len()>0 {View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{top:10 bottom:0}
+            // Search the requests, pick a list from the compact filter menu, then read newest or oldest first.
+            if !stop_view && r.items!=nil && rows.len()>0 {View{width:Fill height:Fit flow:Down spacing:8 padding:Inset{top:10 bottom:2}
                 View{width:Fill height:Fit flow:Right spacing:8 align:Align{y:0.5}
                     reqs_search := mod.widgets.HagencySearchInput{width:Fill text:r.draft empty_text:if H.page=="pool_requests" {A.t("Search Agents or people","搜索 Agent 或申请人")} else {A.t("Search Agents, people or pools","搜索 Agent、申请人或资源池")} on_change:|t|{H.reqs.draft=t} on_return:|t|{A.reqs_search(t)}}
                     reqs_search_go := mod.widgets.HagencyButton{text:A.t("Search","搜索") enabled:can on_click: || A.reqs_search(H.reqs.draft)}
                     if r.query!="" {reqs_search_clear := mod.widgets.HagencyButton{text:A.t("Clear","清除") enabled:can on_click: || A.reqs_search("")}}
                 }
-                // What each list holds, from the (i) after the tabs; it opens under the whole bar.
+                // Compact floating filter menu with counts and a short description for each list.
                 let tip_open=A.list_tip_is("requests")
+                let abouts=A.reqs_lists_about()
+                let cur=A.list_about_cur(abouts,r.filter)
+                let hi=tip_open || r.filter!="all"
                 reqs_tip := mod.widgets.HagencyPullDown{open:tip_open on_toggle:|open|A.list_tip_shown("requests",open)
-                    View{width:Fill height:Fit flow:Right spacing:8 align:Align{y:0.0}
-                        mod.widgets.HagencyWrapSegments{
-                            if r.filter=="all" {owner_history := mod.widgets.HagencyListTabOn{width:mod.widgets.HAGENCY_FIVE_TABS text:A.reqs_list_text("all",view.counts) enabled:can on_click: || A.reqs_filter("all")}}
-                            if r.filter!="all" {owner_history := mod.widgets.HagencyTab{width:mod.widgets.HAGENCY_FIVE_TABS text:A.reqs_list_text("all",view.counts) enabled:can on_click: || A.reqs_filter("all")}}
-                            if r.filter=="pending" {owner_pending := mod.widgets.HagencyListTabOn{width:mod.widgets.HAGENCY_FIVE_TABS text:A.reqs_list_text("pending",view.counts) enabled:can on_click: || A.reqs_filter("pending")}}
-                            if r.filter!="pending" {owner_pending := mod.widgets.HagencyTab{width:mod.widgets.HAGENCY_FIVE_TABS text:A.reqs_list_text("pending",view.counts) enabled:can on_click: || A.reqs_filter("pending")}}
-                            if r.filter=="using" {owner_using := mod.widgets.HagencyListTabOn{width:mod.widgets.HAGENCY_FIVE_TABS text:A.reqs_list_text("using",view.counts) enabled:can on_click: || A.reqs_filter("using")}}
-                            if r.filter!="using" {owner_using := mod.widgets.HagencyTab{width:mod.widgets.HAGENCY_FIVE_TABS text:A.reqs_list_text("using",view.counts) enabled:can on_click: || A.reqs_filter("using")}}
-                            if r.filter=="removed" {owner_removed := mod.widgets.HagencyListTabOn{width:mod.widgets.HAGENCY_FIVE_TABS text:A.reqs_list_text("removed",view.counts) enabled:can on_click: || A.reqs_filter("removed")}}
-                            if r.filter!="removed" {owner_removed := mod.widgets.HagencyTab{width:mod.widgets.HAGENCY_FIVE_TABS text:A.reqs_list_text("removed",view.counts) enabled:can on_click: || A.reqs_filter("removed")}}
-                            if r.filter=="expired" {owner_expired := mod.widgets.HagencyListTabOn{width:mod.widgets.HAGENCY_FIVE_TABS text:A.reqs_list_text("expired",view.counts) enabled:can on_click: || A.reqs_filter("expired")}}
-                            if r.filter!="expired" {owner_expired := mod.widgets.HagencyTab{width:mod.widgets.HAGENCY_FIVE_TABS text:A.reqs_list_text("expired",view.counts) enabled:can on_click: || A.reqs_filter("expired")}}
+                    mod.widgets.HagencyList{mod.widgets.HagencyListRow{
+                        reqs_tip_open := mod.widgets.HagencyListTap{enabled:can on_click: || A.list_tip("requests")}
+                        mod.widgets.HagencyListBody{
+                            mod.widgets.HagencyListTitle{text:A.t("Filter","筛选")}
+                            mod.widgets.HagencyPullValue{draw_bg.color:if hi {mod.widgets.RINX_SELECTED} else {mod.widgets.RINX_FIELD}
+                                mod.widgets.HagencyPillDot{draw_bg.color:cur.color}
+                                mod.widgets.HagencyPullText{text:A.reqs_list_text(r.filter,view.counts) draw_text.color:if hi {mod.widgets.RINX_ACCENT} else {mod.widgets.RINX_INK}}
+                                mod.widgets.HagencyPullArrow{draw_icon.svg:if tip_open {mod.rinx_icons.collapse} else {mod.rinx_icons.expand} draw_icon.color:if hi {mod.widgets.RINX_ACCENT} else {mod.widgets.RINX_MUTED}}
+                            }
                         }
-                        reqs_tip_open := mod.widgets.HagencyTipButton{draw_bg.color:if tip_open {mod.widgets.RINX_SELECTED} else {mod.widgets.RINX_FIELD} draw_icon.color:if tip_open {mod.widgets.RINX_ACCENT} else {mod.widgets.RINX_MUTED} on_click: || A.list_tip("requests")}
-                    }
-                    if tip_open {content := mod.widgets.HagencyTipPanel{
-                        mod.widgets.HagencyListLabel{padding:Inset{left:7 right:7 top:8 bottom:4} text:A.t("WHAT EACH LIST SHOWS","各列表显示什么")}
-                        for index item in A.reqs_lists_about() {let about=item View{width:Fill height:Fit flow:Down
+                    }}
+                    if tip_open {content := mod.widgets.HagencyMenuPanel{
+                        mod.widgets.HagencyListLabel{padding:Inset{left:14 right:14 top:6 bottom:4} text:A.t("FILTER LIST","筛选列表")}
+                        for index item in abouts {let about=item View{width:Fill height:Fit flow:Down
                             if index>0 {mod.widgets.HagencyListDivider{}}
-                            mod.widgets.HagencyRowBody{padding:Inset{left:14 right:14 top:11 bottom:11}
-                                mod.widgets.HagencyRowIcon{draw_bg.color:about.color mod.widgets.HagencyRowGlyph{draw_icon.svg:about.svg}}
-                                mod.widgets.HagencyListText{
-                                    mod.widgets.HagencyWrapTitle{text:A.reqs_list_name(about.f)}
-                                    mod.widgets.HagencyWrapSubtitle{text:about.text}
+                            mod.widgets.HagencyFitRow{
+                                mod.widgets.HagencyMenuBody{padding:Inset{left:14 right:14 top:10 bottom:10}
+                                    mod.widgets.HagencyRowIcon{draw_bg.color:about.color mod.widgets.HagencyRowGlyph{draw_icon.svg:about.svg}}
+                                    mod.widgets.HagencyListText{
+                                        mod.widgets.HagencyWrapTitle{text:A.reqs_list_text(about.f,view.counts) draw_text.color:if r.filter==about.f {mod.widgets.RINX_ACCENT} else {mod.widgets.RINX_INK}}
+                                        mod.widgets.HagencyWrapSubtitle{text:about.text}
+                                    }
+                                    if r.filter==about.f {mod.widgets.HagencyCheck{}}
                                 }
+                                if about.f=="all" {owner_history := mod.widgets.HagencyRowCover{enabled:can on_click: || A.reqs_filter("all")}}
+                                if about.f=="pending" {owner_pending := mod.widgets.HagencyRowCover{enabled:can on_click: || A.reqs_filter("pending")}}
+                                if about.f=="using" {owner_using := mod.widgets.HagencyRowCover{enabled:can on_click: || A.reqs_filter("using")}}
+                                if about.f=="removed" {owner_removed := mod.widgets.HagencyRowCover{enabled:can on_click: || A.reqs_filter("removed")}}
+                                if about.f=="expired" {owner_expired := mod.widgets.HagencyRowCover{enabled:can on_click: || A.reqs_filter("expired")}}
                             }
                         }}
                     }}
@@ -10880,43 +10898,49 @@ A.render_page = fn(){
                 my_agents_note_done := mod.widgets.HagencyBarDone{padding:Inset{left:12 right:12} text:A.t("OK","好") enabled:!H.busy on_click: || {H.my_note=nil H.my_undo=nil A.redraw()}}
             }
         }}}
-        // Search my Agents, pick a list, then read it newest or oldest first (beside its label).
-        if mv.total>0 {View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{top:4 bottom:0}
+        // Search my Agents, pick a list from the compact filter menu, then read newest or oldest first.
+        if mv.total>0 {View{width:Fill height:Fit flow:Down spacing:8 padding:Inset{top:4 bottom:2}
             View{width:Fill height:Fit flow:Right spacing:8 align:Align{y:0.5}
                 my_agents_search := mod.widgets.HagencySearchInput{width:Fill text:ml.draft empty_text:A.t("Search Agents or pools","搜索 Agent 或资源池") on_change:|t|{H.my_agents.draft=t} on_return:|t|{A.my_agents_search(t)}}
                 my_agents_search_go := mod.widgets.HagencyButton{text:A.t("Search","搜索") enabled:!H.busy on_click: || A.my_agents_search(H.my_agents.draft)}
                 if ml.query!="" {my_agents_search_clear := mod.widgets.HagencyButton{text:A.t("Clear","清除") enabled:!H.busy on_click: || A.my_agents_search("")}}
             }
-            // What each list holds, from the (i) after the tabs; it opens under the whole bar.
+            // Compact floating filter menu with counts and a short description for each list.
             let tip_open=A.list_tip_is("my_agents")
+            let abouts=A.my_agents_about()
+            let cur=A.list_about_cur(abouts,ml.filter)
+            let hi=tip_open || ml.filter!="all"
             my_agents_tip := mod.widgets.HagencyPullDown{open:tip_open on_toggle:|open|A.list_tip_shown("my_agents",open)
-                View{width:Fill height:Fit flow:Right spacing:8 align:Align{y:0.0}
-                    mod.widgets.HagencyWrapSegments{
-                        if ml.filter=="all" {my_agents_all := mod.widgets.HagencyListTabOn{width:mod.widgets.HAGENCY_SIX_TABS text:A.my_agents_text("all",mv.counts) enabled:!H.busy on_click: || A.my_agents_filter("all")}}
-                        if ml.filter!="all" {my_agents_all := mod.widgets.HagencyTab{width:mod.widgets.HAGENCY_SIX_TABS text:A.my_agents_text("all",mv.counts) enabled:!H.busy on_click: || A.my_agents_filter("all")}}
-                        if ml.filter=="local" {my_agents_local := mod.widgets.HagencyListTabOn{width:mod.widgets.HAGENCY_SIX_TABS text:A.my_agents_text("local",mv.counts) enabled:!H.busy on_click: || A.my_agents_filter("local")}}
-                        if ml.filter!="local" {my_agents_local := mod.widgets.HagencyTab{width:mod.widgets.HAGENCY_SIX_TABS text:A.my_agents_text("local",mv.counts) enabled:!H.busy on_click: || A.my_agents_filter("local")}}
-                        if ml.filter=="pending" {my_agents_pending := mod.widgets.HagencyListTabOn{width:mod.widgets.HAGENCY_SIX_TABS text:A.my_agents_text("pending",mv.counts) enabled:!H.busy on_click: || A.my_agents_filter("pending")}}
-                        if ml.filter!="pending" {my_agents_pending := mod.widgets.HagencyTab{width:mod.widgets.HAGENCY_SIX_TABS text:A.my_agents_text("pending",mv.counts) enabled:!H.busy on_click: || A.my_agents_filter("pending")}}
-                        if ml.filter=="using" {my_agents_using := mod.widgets.HagencyListTabOn{width:mod.widgets.HAGENCY_SIX_TABS text:A.my_agents_text("using",mv.counts) enabled:!H.busy on_click: || A.my_agents_filter("using")}}
-                        if ml.filter!="using" {my_agents_using := mod.widgets.HagencyTab{width:mod.widgets.HAGENCY_SIX_TABS text:A.my_agents_text("using",mv.counts) enabled:!H.busy on_click: || A.my_agents_filter("using")}}
-                        if ml.filter=="removed" {my_agents_removed := mod.widgets.HagencyListTabOn{width:mod.widgets.HAGENCY_SIX_TABS text:A.my_agents_text("removed",mv.counts) enabled:!H.busy on_click: || A.my_agents_filter("removed")}}
-                        if ml.filter!="removed" {my_agents_removed := mod.widgets.HagencyTab{width:mod.widgets.HAGENCY_SIX_TABS text:A.my_agents_text("removed",mv.counts) enabled:!H.busy on_click: || A.my_agents_filter("removed")}}
-                        if ml.filter=="expired" {my_agents_expired := mod.widgets.HagencyListTabOn{width:mod.widgets.HAGENCY_SIX_TABS text:A.my_agents_text("expired",mv.counts) enabled:!H.busy on_click: || A.my_agents_filter("expired")}}
-                        if ml.filter!="expired" {my_agents_expired := mod.widgets.HagencyTab{width:mod.widgets.HAGENCY_SIX_TABS text:A.my_agents_text("expired",mv.counts) enabled:!H.busy on_click: || A.my_agents_filter("expired")}}
+                mod.widgets.HagencyList{mod.widgets.HagencyListRow{
+                    my_agents_tip_open := mod.widgets.HagencyListTap{enabled:!H.busy on_click: || A.list_tip("my_agents")}
+                    mod.widgets.HagencyListBody{
+                        mod.widgets.HagencyListTitle{text:A.t("Filter","筛选")}
+                        mod.widgets.HagencyPullValue{draw_bg.color:if hi {mod.widgets.RINX_SELECTED} else {mod.widgets.RINX_FIELD}
+                            mod.widgets.HagencyPillDot{draw_bg.color:cur.color}
+                            mod.widgets.HagencyPullText{text:A.my_agents_text(ml.filter,mv.counts) draw_text.color:if hi {mod.widgets.RINX_ACCENT} else {mod.widgets.RINX_INK}}
+                            mod.widgets.HagencyPullArrow{draw_icon.svg:if tip_open {mod.rinx_icons.collapse} else {mod.rinx_icons.expand} draw_icon.color:if hi {mod.widgets.RINX_ACCENT} else {mod.widgets.RINX_MUTED}}
+                        }
                     }
-                    my_agents_tip_open := mod.widgets.HagencyTipButton{draw_bg.color:if tip_open {mod.widgets.RINX_SELECTED} else {mod.widgets.RINX_FIELD} draw_icon.color:if tip_open {mod.widgets.RINX_ACCENT} else {mod.widgets.RINX_MUTED} on_click: || A.list_tip("my_agents")}
-                }
-                if tip_open {content := mod.widgets.HagencyTipPanel{
-                    mod.widgets.HagencyListLabel{padding:Inset{left:7 right:7 top:8 bottom:4} text:A.t("WHAT EACH LIST SHOWS","各列表显示什么")}
-                    for index item in A.my_agents_about() {let about=item View{width:Fill height:Fit flow:Down
+                }}
+                if tip_open {content := mod.widgets.HagencyMenuPanel{
+                    mod.widgets.HagencyListLabel{padding:Inset{left:14 right:14 top:6 bottom:4} text:A.t("FILTER LIST","筛选列表")}
+                    for index item in abouts {let about=item View{width:Fill height:Fit flow:Down
                         if index>0 {mod.widgets.HagencyListDivider{}}
-                        mod.widgets.HagencyRowBody{padding:Inset{left:14 right:14 top:11 bottom:11}
-                            mod.widgets.HagencyRowIcon{draw_bg.color:about.color mod.widgets.HagencyRowGlyph{draw_icon.svg:about.svg}}
-                            mod.widgets.HagencyListText{
-                                mod.widgets.HagencyWrapTitle{text:A.my_agents_name(about.f)}
-                                mod.widgets.HagencyWrapSubtitle{text:about.text}
+                        mod.widgets.HagencyFitRow{
+                            mod.widgets.HagencyMenuBody{padding:Inset{left:14 right:14 top:10 bottom:10}
+                                mod.widgets.HagencyRowIcon{draw_bg.color:about.color mod.widgets.HagencyRowGlyph{draw_icon.svg:about.svg}}
+                                mod.widgets.HagencyListText{
+                                    mod.widgets.HagencyWrapTitle{text:A.my_agents_text(about.f,mv.counts) draw_text.color:if ml.filter==about.f {mod.widgets.RINX_ACCENT} else {mod.widgets.RINX_INK}}
+                                    mod.widgets.HagencyWrapSubtitle{text:about.text}
+                                }
+                                if ml.filter==about.f {mod.widgets.HagencyCheck{}}
                             }
+                            if about.f=="all" {my_agents_all := mod.widgets.HagencyRowCover{enabled:!H.busy on_click: || A.my_agents_filter("all")}}
+                            if about.f=="local" {my_agents_local := mod.widgets.HagencyRowCover{enabled:!H.busy on_click: || A.my_agents_filter("local")}}
+                            if about.f=="pending" {my_agents_pending := mod.widgets.HagencyRowCover{enabled:!H.busy on_click: || A.my_agents_filter("pending")}}
+                            if about.f=="using" {my_agents_using := mod.widgets.HagencyRowCover{enabled:!H.busy on_click: || A.my_agents_filter("using")}}
+                            if about.f=="removed" {my_agents_removed := mod.widgets.HagencyRowCover{enabled:!H.busy on_click: || A.my_agents_filter("removed")}}
+                            if about.f=="expired" {my_agents_expired := mod.widgets.HagencyRowCover{enabled:!H.busy on_click: || A.my_agents_filter("expired")}}
                         }
                     }}
                 }}
@@ -11099,39 +11123,47 @@ A.render_page = fn(){
             }}
         }}
         if H.pool_rows.len()==0 {mod.widgets.HagencyList{mod.widgets.HagencyListRow{mod.widgets.HagencyListBody{mod.widgets.HagencyListValue{text:if H.busy {A.t("Loading…","正在读取…")} else {A.t("No pools are open yet.","暂时没有可用的资源池。")}}}}}}
-        // Search the pools, pick a list, then read it A–Z or Z–A by name (beside its label).
-        if H.pool_rows.len()>0 {View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{top:4 bottom:0}
+        // Search the pools, pick a list from the compact filter menu, then read A–Z or Z–A by name.
+        if H.pool_rows.len()>0 {View{width:Fill height:Fit flow:Down spacing:8 padding:Inset{top:4 bottom:2}
             View{width:Fill height:Fit flow:Right spacing:8 align:Align{y:0.5}
                 pool_cat_search := mod.widgets.HagencySearchInput{width:Fill text:cl.draft empty_text:A.t("Search pools or owners","搜索资源池或所有者") on_change:|t|{H.pool_cat.draft=t} on_return:|t|{A.pool_cat_search(t)}}
                 pool_cat_search_go := mod.widgets.HagencyButton{text:A.t("Search","搜索") enabled:!H.busy on_click: || A.pool_cat_search(H.pool_cat.draft)}
                 if cl.query!="" {pool_cat_search_clear := mod.widgets.HagencyButton{text:A.t("Clear","清除") enabled:!H.busy on_click: || A.pool_cat_search("")}}
             }
-            // What each list holds, from the (i) after the tabs; it opens under the whole bar.
+            // Compact floating filter menu with counts and a short description for each list.
             let tip_open=A.list_tip_is("pool_catalog")
+            let abouts=A.pool_cat_about()
+            let cur=A.list_about_cur(abouts,cl.filter)
+            let hi=tip_open || cl.filter!="all"
             pool_cat_tip := mod.widgets.HagencyPullDown{open:tip_open on_toggle:|open|A.list_tip_shown("pool_catalog",open)
-                View{width:Fill height:Fit flow:Right spacing:8 align:Align{y:0.5}
-                    mod.widgets.HagencySegments{
-                        if cl.filter=="all" {pool_cat_all := mod.widgets.HagencyListTabOn{text:A.pool_cat_text("all",cv.counts) enabled:!H.busy on_click: || A.pool_cat_filter("all")}}
-                        if cl.filter!="all" {pool_cat_all := mod.widgets.HagencyTab{text:A.pool_cat_text("all",cv.counts) enabled:!H.busy on_click: || A.pool_cat_filter("all")}}
-                        if cl.filter=="open" {pool_cat_open := mod.widgets.HagencyListTabOn{text:A.pool_cat_text("open",cv.counts) enabled:!H.busy on_click: || A.pool_cat_filter("open")}}
-                        if cl.filter!="open" {pool_cat_open := mod.widgets.HagencyTab{text:A.pool_cat_text("open",cv.counts) enabled:!H.busy on_click: || A.pool_cat_filter("open")}}
-                        if cl.filter=="mine" {pool_cat_mine := mod.widgets.HagencyListTabOn{text:A.pool_cat_text("mine",cv.counts) enabled:!H.busy on_click: || A.pool_cat_filter("mine")}}
-                        if cl.filter!="mine" {pool_cat_mine := mod.widgets.HagencyTab{text:A.pool_cat_text("mine",cv.counts) enabled:!H.busy on_click: || A.pool_cat_filter("mine")}}
-                        if cl.filter=="closed" {pool_cat_closed := mod.widgets.HagencyListTabOn{text:A.pool_cat_text("closed",cv.counts) enabled:!H.busy on_click: || A.pool_cat_filter("closed")}}
-                        if cl.filter!="closed" {pool_cat_closed := mod.widgets.HagencyTab{text:A.pool_cat_text("closed",cv.counts) enabled:!H.busy on_click: || A.pool_cat_filter("closed")}}
+                mod.widgets.HagencyList{mod.widgets.HagencyListRow{
+                    pool_cat_tip_open := mod.widgets.HagencyListTap{enabled:!H.busy on_click: || A.list_tip("pool_catalog")}
+                    mod.widgets.HagencyListBody{
+                        mod.widgets.HagencyListTitle{text:A.t("Filter","筛选")}
+                        mod.widgets.HagencyPullValue{draw_bg.color:if hi {mod.widgets.RINX_SELECTED} else {mod.widgets.RINX_FIELD}
+                            mod.widgets.HagencyPillDot{draw_bg.color:cur.color}
+                            mod.widgets.HagencyPullText{text:A.pool_cat_text(cl.filter,cv.counts) draw_text.color:if hi {mod.widgets.RINX_ACCENT} else {mod.widgets.RINX_INK}}
+                            mod.widgets.HagencyPullArrow{draw_icon.svg:if tip_open {mod.rinx_icons.collapse} else {mod.rinx_icons.expand} draw_icon.color:if hi {mod.widgets.RINX_ACCENT} else {mod.widgets.RINX_MUTED}}
+                        }
                     }
-                    pool_cat_tip_open := mod.widgets.HagencyTipButton{draw_bg.color:if tip_open {mod.widgets.RINX_SELECTED} else {mod.widgets.RINX_FIELD} draw_icon.color:if tip_open {mod.widgets.RINX_ACCENT} else {mod.widgets.RINX_MUTED} on_click: || A.list_tip("pool_catalog")}
-                }
-                if tip_open {content := mod.widgets.HagencyTipPanel{
-                    mod.widgets.HagencyListLabel{padding:Inset{left:7 right:7 top:8 bottom:4} text:A.t("WHAT EACH LIST SHOWS","各列表显示什么")}
-                    for index item in A.pool_cat_about() {let about=item View{width:Fill height:Fit flow:Down
+                }}
+                if tip_open {content := mod.widgets.HagencyMenuPanel{
+                    mod.widgets.HagencyListLabel{padding:Inset{left:14 right:14 top:6 bottom:4} text:A.t("FILTER LIST","筛选列表")}
+                    for index item in abouts {let about=item View{width:Fill height:Fit flow:Down
                         if index>0 {mod.widgets.HagencyListDivider{}}
-                        mod.widgets.HagencyRowBody{padding:Inset{left:14 right:14 top:11 bottom:11}
-                            mod.widgets.HagencyRowIcon{draw_bg.color:about.color mod.widgets.HagencyRowGlyph{draw_icon.svg:about.svg}}
-                            mod.widgets.HagencyListText{
-                                mod.widgets.HagencyWrapTitle{text:A.pool_cat_name(about.f)}
-                                mod.widgets.HagencyWrapSubtitle{text:about.text}
+                        mod.widgets.HagencyFitRow{
+                            mod.widgets.HagencyMenuBody{padding:Inset{left:14 right:14 top:10 bottom:10}
+                                mod.widgets.HagencyRowIcon{draw_bg.color:about.color mod.widgets.HagencyRowGlyph{draw_icon.svg:about.svg}}
+                                mod.widgets.HagencyListText{
+                                    mod.widgets.HagencyWrapTitle{text:A.pool_cat_text(about.f,cv.counts) draw_text.color:if cl.filter==about.f {mod.widgets.RINX_ACCENT} else {mod.widgets.RINX_INK}}
+                                    mod.widgets.HagencyWrapSubtitle{text:about.text}
+                                }
+                                if cl.filter==about.f {mod.widgets.HagencyCheck{}}
                             }
+                            if about.f=="all" {pool_cat_all := mod.widgets.HagencyRowCover{enabled:!H.busy on_click: || A.pool_cat_filter("all")}}
+                            if about.f=="open" {pool_cat_open := mod.widgets.HagencyRowCover{enabled:!H.busy on_click: || A.pool_cat_filter("open")}}
+                            if about.f=="mine" {pool_cat_mine := mod.widgets.HagencyRowCover{enabled:!H.busy on_click: || A.pool_cat_filter("mine")}}
+                            if about.f=="closed" {pool_cat_closed := mod.widgets.HagencyRowCover{enabled:!H.busy on_click: || A.pool_cat_filter("closed")}}
                         }
                     }}
                 }}
@@ -11837,39 +11869,47 @@ A.render_page = fn(){
             }}
             let pview=A.pool_list_view()
             let pl=H.pool_list
-            // Search the pools, pick a list, then read it A–Z or Z–A by name (beside its label).
-            if H.owner.poolsReady && H.resources.len()>0 {View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{top:10 bottom:0}
+            // Search the pools, pick a list from the compact filter menu, then read A–Z or Z–A by name.
+            if H.owner.poolsReady && H.resources.len()>0 {View{width:Fill height:Fit flow:Down spacing:8 padding:Inset{top:10 bottom:2}
                 View{width:Fill height:Fit flow:Right spacing:8 align:Align{y:0.5}
                     pool_search := mod.widgets.HagencySearchInput{width:Fill text:pl.draft empty_text:A.t("Search pools or models","搜索资源池或模型") on_change:|t|{H.pool_list.draft=t} on_return:|t|{A.pool_list_search(t)}}
                     pool_search_go := mod.widgets.HagencyButton{text:A.t("Search","搜索") enabled:!H.busy on_click: || A.pool_list_search(H.pool_list.draft)}
                     if pl.query!="" {pool_search_clear := mod.widgets.HagencyButton{text:A.t("Clear","清除") enabled:!H.busy on_click: || A.pool_list_search("")}}
                 }
-                // What each list holds, from the (i) after the tabs; it opens under the whole bar.
+                // Compact floating filter menu with counts and a short description for each list.
                 let tip_open=A.list_tip_is("pools")
+                let abouts=A.pool_lists_about()
+                let cur=A.list_about_cur(abouts,pl.filter)
+                let hi=tip_open || pl.filter!="all"
                 pool_list_tip := mod.widgets.HagencyPullDown{open:tip_open on_toggle:|open|A.list_tip_shown("pools",open)
-                    View{width:Fill height:Fit flow:Right spacing:8 align:Align{y:0.5}
-                        mod.widgets.HagencySegments{
-                            if pl.filter=="all" {pool_list_all := mod.widgets.HagencyListTabOn{text:A.pool_list_text("all",pview) enabled:!H.busy on_click: || A.pool_list_filter("all")}}
-                            if pl.filter!="all" {pool_list_all := mod.widgets.HagencyTab{text:A.pool_list_text("all",pview) enabled:!H.busy on_click: || A.pool_list_filter("all")}}
-                            if pl.filter=="new" {pool_list_new := mod.widgets.HagencyListTabOn{text:A.pool_list_text("new",pview) enabled:!H.busy on_click: || A.pool_list_filter("new")}}
-                            if pl.filter!="new" {pool_list_new := mod.widgets.HagencyTab{text:A.pool_list_text("new",pview) enabled:!H.busy on_click: || A.pool_list_filter("new")}}
-                            if pl.filter=="published" {pool_list_published := mod.widgets.HagencyListTabOn{text:A.pool_list_text("published",pview) enabled:!H.busy on_click: || A.pool_list_filter("published")}}
-                            if pl.filter!="published" {pool_list_published := mod.widgets.HagencyTab{text:A.pool_list_text("published",pview) enabled:!H.busy on_click: || A.pool_list_filter("published")}}
-                            if pl.filter=="expired" {pool_list_expired := mod.widgets.HagencyListTabOn{text:A.pool_list_text("expired",pview) enabled:!H.busy on_click: || A.pool_list_filter("expired")}}
-                            if pl.filter!="expired" {pool_list_expired := mod.widgets.HagencyTab{text:A.pool_list_text("expired",pview) enabled:!H.busy on_click: || A.pool_list_filter("expired")}}
+                    mod.widgets.HagencyList{mod.widgets.HagencyListRow{
+                        pool_list_tip_open := mod.widgets.HagencyListTap{enabled:!H.busy on_click: || A.list_tip("pools")}
+                        mod.widgets.HagencyListBody{
+                            mod.widgets.HagencyListTitle{text:A.t("Filter","筛选")}
+                            mod.widgets.HagencyPullValue{draw_bg.color:if hi {mod.widgets.RINX_SELECTED} else {mod.widgets.RINX_FIELD}
+                                mod.widgets.HagencyPillDot{draw_bg.color:cur.color}
+                                mod.widgets.HagencyPullText{text:A.pool_list_text(pl.filter,pview) draw_text.color:if hi {mod.widgets.RINX_ACCENT} else {mod.widgets.RINX_INK}}
+                                mod.widgets.HagencyPullArrow{draw_icon.svg:if tip_open {mod.rinx_icons.collapse} else {mod.rinx_icons.expand} draw_icon.color:if hi {mod.widgets.RINX_ACCENT} else {mod.widgets.RINX_MUTED}}
+                            }
                         }
-                        pool_list_tip_open := mod.widgets.HagencyTipButton{draw_bg.color:if tip_open {mod.widgets.RINX_SELECTED} else {mod.widgets.RINX_FIELD} draw_icon.color:if tip_open {mod.widgets.RINX_ACCENT} else {mod.widgets.RINX_MUTED} on_click: || A.list_tip("pools")}
-                    }
-                    if tip_open {content := mod.widgets.HagencyTipPanel{
-                        mod.widgets.HagencyListLabel{padding:Inset{left:7 right:7 top:8 bottom:4} text:A.t("WHAT EACH LIST SHOWS","各列表显示什么")}
-                        for index item in A.pool_lists_about() {let about=item View{width:Fill height:Fit flow:Down
+                    }}
+                    if tip_open {content := mod.widgets.HagencyMenuPanel{
+                        mod.widgets.HagencyListLabel{padding:Inset{left:14 right:14 top:6 bottom:4} text:A.t("FILTER LIST","筛选列表")}
+                        for index item in abouts {let about=item View{width:Fill height:Fit flow:Down
                             if index>0 {mod.widgets.HagencyListDivider{}}
-                            mod.widgets.HagencyRowBody{padding:Inset{left:14 right:14 top:11 bottom:11}
-                                mod.widgets.HagencyRowIcon{draw_bg.color:about.color mod.widgets.HagencyRowGlyph{draw_icon.svg:about.svg}}
-                                mod.widgets.HagencyListText{
-                                    mod.widgets.HagencyWrapTitle{text:A.pool_list_name(about.f)}
-                                    mod.widgets.HagencyWrapSubtitle{text:about.text}
+                            mod.widgets.HagencyFitRow{
+                                mod.widgets.HagencyMenuBody{padding:Inset{left:14 right:14 top:10 bottom:10}
+                                    mod.widgets.HagencyRowIcon{draw_bg.color:about.color mod.widgets.HagencyRowGlyph{draw_icon.svg:about.svg}}
+                                    mod.widgets.HagencyListText{
+                                        mod.widgets.HagencyWrapTitle{text:A.pool_list_text(about.f,pview) draw_text.color:if pl.filter==about.f {mod.widgets.RINX_ACCENT} else {mod.widgets.RINX_INK}}
+                                        mod.widgets.HagencyWrapSubtitle{text:about.text}
+                                    }
+                                    if pl.filter==about.f {mod.widgets.HagencyCheck{}}
                                 }
+                                if about.f=="all" {pool_list_all := mod.widgets.HagencyRowCover{enabled:!H.busy on_click: || A.pool_list_filter("all")}}
+                                if about.f=="new" {pool_list_new := mod.widgets.HagencyRowCover{enabled:!H.busy on_click: || A.pool_list_filter("new")}}
+                                if about.f=="published" {pool_list_published := mod.widgets.HagencyRowCover{enabled:!H.busy on_click: || A.pool_list_filter("published")}}
+                                if about.f=="expired" {pool_list_expired := mod.widgets.HagencyRowCover{enabled:!H.busy on_click: || A.pool_list_filter("expired")}}
                             }
                         }}
                     }}
@@ -11996,13 +12036,13 @@ A.render_page = fn(){
                 mod.widgets.HagencyListNote{text:A.t("Each pool uses the limits set by its owner. 1 M is one million tokens.","每个资源池使用 owner 设置的上限；1 M 即 100 万 token。")}
             }}
             if !(!H.owner.poolsReady && H.busy) {View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{top:8}
-                mod.widgets.HagencyListLabel{text:A.t("DEVICE","设备")}
+                mod.widgets.HagencyListLabel{text:A.t("HOSTING COMPUTER","运行与发布设备")}
                 mod.widgets.HagencyList{mod.widgets.HagencyFitRow{
                     mod.widgets.HagencyRowBody{
                         mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_INFO_FG mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.device}}
                         mod.widgets.HagencyListText{
                             mod.widgets.HagencyWrapTitle{text:A.t("This Computer","这台电脑")}
-                            mod.widgets.HagencyWrapSubtitle{text:A.t("Setup, moving to a new computer, interrupted tasks","设置、迁移到新电脑、接回中断的任务")}
+                            mod.widgets.HagencyWrapSubtitle{text:A.pool_device_card_hint(device)}
                             if device.key!="loading" && mod.widgets.RINX_TEXT_SCALE>1.2 {mod.widgets.HagencyPill{padding:Inset{left:8 right:8 top:2 bottom:2} draw_bg.color:A.local_tone_bg(device.tone) mod.widgets.HagencyPillText{text:device.text draw_text.color:A.local_tone_fg(device.tone)}}}
                         }
                         if device.key=="loading" {mod.widgets.HagencySpinner{}}
@@ -12013,6 +12053,7 @@ A.render_page = fn(){
                     }
                     pool_device_open := mod.widgets.HagencyRowCover{enabled:!H.busy on_click:||A.pool_device_open("list")}
                 }}
+                mod.widgets.HagencyListNote{text:A.t("Each resource pool runs on the computer where it was created. Open This Computer to check publishing readiness, restart stopped Agents, or view how to switch computers.","每个资源池都绑定在创建它的电脑上运行。打开「这台电脑」可检查发布资格、重启中断的 Agent，或查看换机指引。")}
             }}
         }}}
         // New Pool. On Coding Agents it is that tab's page, under its title; opened
@@ -15875,7 +15916,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
             let steps=A.dev_setup_summary()
             let waiting=A.dev_task_hint()
             mod.widgets.HagencyLargeTitle{text:A.t("This Computer","这台电脑")}
-            mod.widgets.HagencyListNote{padding:Inset{left:7 right:7 top:0 bottom:6} text:A.t("It publishes your pools and runs their Agents’ tasks.","它负责发布你的资源池，并运行 Agent 的任务。")}
+            mod.widgets.HagencyListNote{padding:Inset{left:7 right:7 top:0 bottom:6} text:A.t("Each resource pool runs on one computer. Use this page to check publishing eligibility, restart stopped Agents, or see how to move to another computer.","每个资源池都绑定在一台电脑上运行。此页面用于检查本机是否具备发布资格、恢复中断的 Agent 任务，或查看更换电脑的步骤。")}
             mod.widgets.HagencyList{
                 View{width:Fill height:Fit flow:Right spacing:12 padding:Inset{left:14 right:14 top:14 bottom:14} align:Align{y:0.5}
                     if device.key=="loading" {View{width:(22+7*mod.widgets.RINX_TEXT_SCALE) height:(22+7*mod.widgets.RINX_TEXT_SCALE) align:Align{x:0.5 y:0.5} mod.widgets.HagencySpinner{width:18 height:18}}}
@@ -15930,7 +15971,9 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                     }
                 }}}
             }}
-            View{width:Fill height:Fit padding:Inset{top:12} mod.widgets.HagencyList{
+            View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{top:12}
+                mod.widgets.HagencyListLabel{text:A.t("WHAT YOU CAN DO HERE","可在这里做的事")}
+                mod.widgets.HagencyList{
                 mod.widgets.HagencyFitRow{
                     mod.widgets.HagencyRowBody{
                         mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_INFO_FG mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.adjust}}
@@ -15950,7 +15993,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                         mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_INFO_FG mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.device}}
                         mod.widgets.HagencyListText{
                             mod.widgets.HagencyWrapTitle{text:A.t("Move to a New Computer","迁移到新电脑")}
-                            mod.widgets.HagencyWrapSubtitle{text:A.t("What to do on each computer","两台电脑上各要做什么")}
+                            mod.widgets.HagencyWrapSubtitle{text:A.t("Guide for closing pools here and recreating them on another computer","换电脑时如何在旧电脑关闭资源池、并在新电脑重新创建")}
                         }
                         mod.widgets.HagencyChevron{}
                     }
@@ -15962,7 +16005,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                         mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_INFO_FG mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.sync}}
                         mod.widgets.HagencyListText{
                             mod.widgets.HagencyWrapTitle{text:A.t("Pick Up Interrupted Tasks","接回中断的任务")}
-                            mod.widgets.HagencyWrapSubtitle{text:A.t("Tasks that stopped after a restart or a dropped connection","重启或断线后停下来的任务")}
+                            mod.widgets.HagencyWrapSubtitle{text:A.t("Restart shared Agents or handle tasks stopped by a restart or disconnect","重启因关机/断线停掉的共享 Agent，或处理中断的任务")}
                         }
                         if waiting>0 {mod.widgets.HagencyCountBadge{mod.widgets.HagencyCountText{text:""+waiting}}}
                         mod.widgets.HagencyChevron{}

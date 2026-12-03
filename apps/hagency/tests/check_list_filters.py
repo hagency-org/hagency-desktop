@@ -78,24 +78,25 @@ A.reqs_search("POOL BETA") t_v=A.reqs_view() assert(t_v.counts.all==3 && t_v.cou
 A.reqs_search("Alice") t_v=A.reqs_view() assert(t_v.counts.all==2 && t_v.rows[0].id=="r4" && t_v.rows[1].id=="r1")
 A.reqs_search("")
 
-// The page: search, the five lists with their counts, and the order beside the first label.
+// The page: search, a compact filter dropdown showing the active list & count, and the order beside the first label.
 t_r.filter="pending" t_r.order="new"
 let t_page=t_draw()
-assert(has(A.t("All 7","全部 7")) && has(A.t("New 2","新申请 2")) && has(A.t("In Use 1","使用中 1")) && has(A.t("Removed 2","已移除 2")) && has(A.t("Expired 1","已过期 1")))
+assert(has(A.t("Filter","筛选")) && has(A.t("New 2","新申请 2")) && !has(A.t("FILTER LIST","筛选列表")) && find(t_page,"reqs_tip_open")!=nil)
 assert(has(A.t("NEEDS YOUR DECISION · 2","需要你决定 · 2")) && has(A.t("Newest first","最新在前")))
 assert(has("Golf Bot") && has("Alpha Bot") && !has("Beta Bot") && at("Golf Bot")<at("Alpha Bot"))
 assert(find(t_page,"reqs_search")!=nil && find(t_page,"reqs_search_clear")==nil)
-// What each list holds is a tip from the (i) after the tabs, not a list under them. The (i)
-// again closes it, and so does a press outside it (the tip reports that itself).
-assert(!has(A.t("WHAT EACH LIST SHOWS","各列表显示什么")) && find(t_page,"reqs_tip_open")!=nil)
+// Opening the filter dropdown lists every filter with its count and description; pressing it
+// again, pressing outside it, or picking a filter closes it.
 find(t_page,"reqs_tip_open").on_click() assert(A.list_tip_is("requests"))
-t_page=t_draw() assert(has(A.t("WHAT EACH LIST SHOWS","各列表显示什么")) && has(A.t("Waiting for you to approve or decline.","等你批准或拒绝。")))
+t_page=t_draw()
+assert(has(A.t("FILTER LIST","筛选列表")) && has(A.t("All 7","全部 7")) && has(A.t("New 2","新申请 2")) && has(A.t("In Use 1","使用中 1")) && has(A.t("Removed 2","已移除 2")) && has(A.t("Expired 1","已过期 1")) && has(A.t("Waiting for you to approve or decline.","等你批准或拒绝。")))
 find(t_page,"reqs_tip_open").on_click() assert(A.list_tip_is(""))
 A.list_tip("requests") find(t_page,"reqs_tip").on_toggle(false) assert(A.list_tip_is(""))
-t_page=t_draw() assert(!has(A.t("WHAT EACH LIST SHOWS","各列表显示什么")))
+t_page=t_draw() assert(!has(A.t("FILTER LIST","筛选列表")))
 find(t_page,"reqs_order").on_click() assert(t_r.order=="old")
 t_page=t_draw() assert(has(A.t("Oldest first","最早在前")) && at("Alpha Bot")<at("Golf Bot"))
-find(t_page,"owner_removed").on_click() assert(t_r.filter=="removed")
+find(t_page,"reqs_tip_open").on_click() t_page=t_draw()
+find(t_page,"owner_removed").on_click() assert(t_r.filter=="removed" && A.list_tip_is(""))
 t_page=t_draw()
 assert(has(A.t("REMOVED · 2","已移除 · 2")) && has("Gamma Bot") && has("Delta Bot") && !has("Golf Bot") && find(t_page,"reqs_order")!=nil)
 // Typing keeps the draft without drawing; Return or Search applies it.
@@ -106,9 +107,10 @@ assert(t_r.query=="delta")
 t_page=t_draw()
 assert(has("Delta Bot") && !has("Gamma Bot") && find(t_page,"reqs_search_clear")!=nil && find(t_page,"reqs_order")==nil)
 // Nothing on a list matches: say so, and clear the search, then show All.
+find(t_page,"reqs_tip_open").on_click() t_page=t_draw()
 find(t_page,"owner_expired").on_click()
 t_page=t_draw()
-assert(has(A.t("No requests match “delta”","没有找到“delta”")) && find(t_page,"owner_history")!=nil)
+assert(has(A.t("No requests match “delta”","没有找到“delta”")) && find(t_page,"reqs_tip_open")!=nil)
 find(t_page,"requests_none_reset").on_click()
 assert(t_r.query=="" && t_r.draft=="" && t_r.filter=="expired")
 t_r.items=[t_seven[0],t_seven[1]]
@@ -116,14 +118,14 @@ t_page=t_draw()
 assert(has(A.t("Nothing expired","没有已过期的申请")) && has(A.t("Show All Requests","显示全部申请")))
 find(t_page,"requests_none_reset").on_click()
 assert(t_r.filter=="all")
-// No requests at all: no search or lists, the same empty page as before.
+// No requests at all: no search or filter menu, the same empty page as before.
 t_r.items=[] t_r.filter="pending"
 t_page=t_draw()
-assert(find(t_page,"reqs_search")==nil && find(t_page,"owner_pending")==nil && has(A.t("Nothing to review","没有等你审批的申请")))
-// "Stop Some Agents" keeps its own view, without the lists.
+assert(find(t_page,"reqs_search")==nil && find(t_page,"reqs_tip_open")==nil && has(A.t("Nothing to review","没有等你审批的申请")))
+// "Stop Some Agents" keeps its own view, without the filter menu.
 H.page="pool_requests" t_r.hint="stop" t_r.pool="pool_1" t_r.label="Pool Alpha" t_r.items=t_seven
 t_page=t_draw()
-assert(find(t_page,"reqs_search")==nil && find(t_page,"owner_pending")==nil)
+assert(find(t_page,"reqs_search")==nil && find(t_page,"reqs_tip_open")==nil)
 H.page="inbox" t_r.hint="" t_r.pool="" t_r.label=""
 
 // Every page is read, sixteen at a time, without the server's filter; Show More continues.
@@ -202,23 +204,24 @@ H.pool_meta.grants=nil t_pv=A.pool_list_view()
 assert(!t_pv.known && A.pool_list_text("new",t_pv)==A.t("New","新建") && A.pool_list_text("all",t_pv)==A.t("All 4","全部 4"))
 A.pool_kind=t_kind
 
-// The Pools page: search, the four lists, and the order beside the list's label.
+// The Pools page: search, compact filter dropdown, and the order beside the list's label.
 H.page="resources" H.owner.poolsReady=true H.owner.accountId="" H.owner.accountLabel="" H.resource_after=nil H.notice="" H.pool_list_result=nil
 H.pool_meta={epoch:0 conns:[] connsError:false grants:[] grantsError:false requests:nil counts:[] now:nil board:nil boardState:"ready"}
 H.resources=[t_res("res_bbbbbbbb","beta-model"),t_res("res_aaaaaaaa","alpha-model")]
 t_pl.filter="all" t_pl.order="az" t_pl.query="" t_pl.draft=""
 let t_pools=t_draw_pools()
-assert(has(A.t("All 2","全部 2")) && has(A.t("New 2","新建 2")) && has(A.t("Published 0","已发布 0")) && has(A.t("Expired 0","已过期 0")))
+assert(has(A.t("Filter","筛选")) && has(A.t("All 2","全部 2")) && !has(A.t("FILTER LIST","筛选列表")) && find(t_pools,"pool_list_tip_open")!=nil)
 assert(has(A.t("ALL POOLS · 2","全部资源池 · 2")) && has(A.t("Name A–Z","名称 A–Z")))
 assert(at("alpha-model")>=0 && at("alpha-model")<at("beta-model"))
-assert(!has(A.t("WHAT EACH LIST SHOWS","各列表显示什么")) && find(t_pools,"pool_list_tip_open")!=nil)
 find(t_pools,"pool_list_tip_open").on_click() assert(A.list_tip_is("pools"))
-t_pools=t_draw_pools() assert(has(A.t("WHAT EACH LIST SHOWS","各列表显示什么")))
+t_pools=t_draw_pools()
+assert(has(A.t("FILTER LIST","筛选列表")) && has(A.t("All 2","全部 2")) && has(A.t("New 2","新建 2")) && has(A.t("Published 0","已发布 0")) && has(A.t("Expired 0","已过期 0")))
 find(t_pools,"pool_list_tip_open").on_click() assert(A.list_tip_is(""))
 t_pools=t_draw_pools()
 find(t_pools,"pool_list_order").on_click()
 t_pools=t_draw_pools() assert(has(A.t("Name Z–A","名称 Z–A")) && at("beta-model")<at("alpha-model"))
-find(t_pools,"pool_list_published").on_click() assert(t_pl.filter=="published")
+find(t_pools,"pool_list_tip_open").on_click() t_pools=t_draw_pools()
+find(t_pools,"pool_list_published").on_click() assert(t_pl.filter=="published" && A.list_tip_is(""))
 t_pools=t_draw_pools()
 assert(has(A.t("No published pools","没有已发布的资源池")) && !has("alpha-model"))
 find(t_pools,"pool_list_reset").on_click() assert(t_pl.filter=="all")
@@ -308,26 +311,30 @@ A.my_agents_search(A.t("local","本地")) t_mv=A.my_agents_view() assert(t_mv.co
 A.my_agents_search("")
 
 // The page: one list under its title, whose button adds a local Agent, then the search, the
-// six lists and the order.
+// compact filter dropdown and the order.
 H.page="pool_agents"
 let t_ap=t_draw_applicant()
 assert(!has(A.t("PROJECT AGENTS","项目 Agent")) && !has(A.t("Run a local Agent","运行本地 Agent")) && find(t_ap,"local_add")!=nil)
-assert(has(A.t("All 8","全部 8")) && has(A.t("Local 2","本地 2")) && has(A.t("Awaiting 1","待审批 1")) && has(A.t("In Use 1","使用中 1")) && has(A.t("Removed 2","已移除 2")) && has(A.t("Expired 1","已过期 1")))
+assert(has(A.t("Filter","筛选")) && has(A.t("All 8","全部 8")) && !has(A.t("FILTER LIST","筛选列表")) && find(t_ap,"my_agents_tip_open")!=nil)
 assert(has(A.t("ALL AGENTS · 8","全部 Agent · 8")) && at("Juliet Bot")>=0 && at("Juliet Bot")<at("kilo bot") && at("kilo bot")<at("Foxtrot Bot"))
 assert(has(A.t("Running · This device","运行中 · 本机")) && has(A.t("On another device","在其他设备上")) && has(A.t("Local · your own model account","本地 · 你自己的模型账号")))
-find(t_ap,"my_agents_local").on_click() assert(t_m.filter=="local")
+find(t_ap,"my_agents_tip_open").on_click() assert(A.list_tip_is("my_agents"))
+t_ap=t_draw_applicant()
+assert(has(A.t("FILTER LIST","筛选列表")) && has(A.t("All 8","全部 8")) && has(A.t("Local 2","本地 2")) && has(A.t("Awaiting 1","待审批 1")) && has(A.t("In Use 1","使用中 1")) && has(A.t("Removed 2","已移除 2")) && has(A.t("Expired 1","已过期 1")))
+find(t_ap,"my_agents_local").on_click() assert(t_m.filter=="local" && A.list_tip_is(""))
 t_ap=t_draw_applicant()
 assert(has(A.t("LOCAL · 2","本地 · 2")) && has("kilo bot") && !has("Beta Bot") && find(t_ap,"my_agents_order")==nil)
 t_m.filter="all" H.local_list=[]
 t_ap=t_draw_applicant()
 assert(has(A.t("ALL AGENTS · 6","全部 Agent · 6")) && has(A.t("Newest first","最新在前")))
 assert(at("Foxtrot Bot")>=0 && at("Foxtrot Bot")<at("Alpha Bot") && !has("Other Bot"))
-assert(!has(A.t("WHAT EACH LIST SHOWS","各列表显示什么")) && find(t_ap,"my_agents_tip_open")!=nil)
+assert(!has(A.t("FILTER LIST","筛选列表")) && find(t_ap,"my_agents_tip_open")!=nil)
 find(t_ap,"my_agents_tip_open").on_click() assert(A.list_tip_is("my_agents"))
-t_ap=t_draw_applicant() assert(has(A.t("WHAT EACH LIST SHOWS","各列表显示什么")) && has(A.my_agents_name("local")))
+t_ap=t_draw_applicant() assert(has(A.t("FILTER LIST","筛选列表")) && has(A.t("Local 0","本地 0")))
 find(t_ap,"my_agents_tip").on_toggle(false) assert(A.list_tip_is(""))
 t_ap=t_draw_applicant()
-find(t_ap,"my_agents_removed").on_click() assert(t_m.filter=="removed")
+find(t_ap,"my_agents_tip_open").on_click() t_ap=t_draw_applicant()
+find(t_ap,"my_agents_removed").on_click() assert(t_m.filter=="removed" && A.list_tip_is(""))
 t_ap=t_draw_applicant()
 assert(has(A.t("REMOVED · 2","已移除 · 2")) && has("Delta Bot") && has("Gamma Bot") && !has("Beta Bot"))
 find(t_ap,"my_agents_order").on_click() assert(t_m.order=="old")
@@ -353,7 +360,7 @@ H.session.localAgentsHere=true H.session.localAgentsNeed="" t_m.filter="all"
 // No Agents at all: no search or lists, but the two ways to one.
 H.pool_agents=[]
 t_ap=t_draw_applicant()
-assert(find(t_ap,"my_agents_search")==nil && find(t_ap,"my_agents_all")==nil && !has(A.t("No project Agents yet","还没有项目 Agent")))
+assert(find(t_ap,"my_agents_search")==nil && find(t_ap,"my_agents_tip_open")==nil && !has(A.t("No project Agents yet","还没有项目 Agent")))
 assert(has(A.t("Add Local Agent","添加本地 Agent")) && has(A.t("Request an Agent from a Pool","向资源池申请 Agent")) && find(t_ap,"my_agents_local_first")!=nil && find(t_ap,"my_agents_to_pools")!=nil)
 assert(has(A.t("HOW TO GET AN AGENT","怎么获得 Agent")) && has(A.t("Add a local Agent","添加本地 Agent")) && has(A.t("WHAT EACH LIST SHOWS","各列表显示什么")))
 H.session.localAgentsHere=false
@@ -389,11 +396,11 @@ assert(t_c.query=="ANN" && t_cv.rows.len()==1 && t_cv.rows[0].id=="p2" && t_cv.c
 A.pool_cat_search(A.capability_label("docs")) t_cv=A.pool_cat_view() assert(t_cv.rows.len()==1 && t_cv.rows[0].id=="p3")
 A.pool_cat_search("") t_c.order="az"
 let t_cp=t_draw_applicant()
-assert(has(A.t("All 3","全部 3")) && has(A.t("Open 2","可申请 2")) && has(A.t("Requested 2","已申请 2")) && has(A.t("Not Open 1","未开放 1")))
+assert(has(A.t("Filter","筛选")) && has(A.t("All 3","全部 3")) && !has(A.t("FILTER LIST","筛选列表")) && find(t_cp,"pool_cat_tip_open")!=nil)
 assert(has(A.t("ALL POOLS · 3","全部资源池 · 3")) && has(A.t("Name A–Z","名称 A–Z")))
-assert(!has(A.t("WHAT EACH LIST SHOWS","各列表显示什么")) && find(t_cp,"pool_cat_tip_open")!=nil)
 find(t_cp,"pool_cat_tip_open").on_click() assert(A.list_tip_is("pool_catalog"))
-t_cp=t_draw_applicant() assert(has(A.t("WHAT EACH LIST SHOWS","各列表显示什么")))
+t_cp=t_draw_applicant()
+assert(has(A.t("FILTER LIST","筛选列表")) && has(A.t("All 3","全部 3")) && has(A.t("Open 2","可申请 2")) && has(A.t("Requested 2","已申请 2")) && has(A.t("Not Open 1","未开放 1")))
 find(t_cp,"pool_cat_tip").on_toggle(false) assert(A.list_tip_is(""))
 t_cp=t_draw_applicant()
 assert(at("alpha pool")>=0 && at("alpha pool")<at("Beta Pool") && at("Beta Pool")<at("Zeta Pool"))
@@ -410,7 +417,8 @@ H.local_list=t_local
 H.session.localAgentsHere=false H.session.localAgentsNeed="other_account" t_cp=t_draw_applicant()
 assert(has(A.local_need_short()) && has(A.t("Not here","不可用")) && find(t_cp,"pool_local_add")==nil)
 H.session.localAgentsHere=true H.session.localAgentsNeed="" H.local_list=[] t_cp=t_draw_applicant()
-find(t_cp,"pool_cat_closed").on_click() assert(t_c.filter=="closed")
+find(t_cp,"pool_cat_tip_open").on_click() t_cp=t_draw_applicant()
+find(t_cp,"pool_cat_closed").on_click() assert(t_c.filter=="closed" && A.list_tip_is(""))
 t_cp=t_draw_applicant() assert(has("alpha pool") && !has("Zeta Pool") && has(A.t("NOT OPEN · 1","未开放 · 1")))
 find(t_cp,"pool_cat_search").on_return("zzz")
 t_cp=t_draw_applicant() assert(has(A.t("No pools match “zzz”","没有找到“zzz”")) && find(t_cp,"pool_cat_search_clear")!=nil)
