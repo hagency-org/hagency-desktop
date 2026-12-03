@@ -464,7 +464,7 @@ A.edit_resource_name = fn(){
     if H.busy || H.command != nil || H.resource_detail == nil {return}
     let row=H.resource_detail.resource let name=A.local_name(row)
     if name == nil {return}
-    H.resource_name_draft={resourceId:row.id expectedNameRevision:name.revision originalName:name.name name:name.name avatar:A.resource_face(row)}
+    H.resource_name_draft={resourceId:row.id expectedNameRevision:name.revision originalName:name.name name:name.name}
     H.resource_name_mode="edit" H.notice="" A.redraw()
 }
 A.review_resource_name = fn(){
@@ -476,12 +476,8 @@ A.submit_resource_name = fn(){
     if H.busy || H.command != nil || H.resource_name_mode != "review" || H.resource_name_draft == nil || H.resource_detail == nil {return}
     let d=H.resource_name_draft let name=A.local_name(H.resource_detail.resource)
     if name == nil || d.resourceId != H.resource_detail.resource.id || d.expectedNameRevision != name.revision {H.notice=A.name_error("management_resource_name_changed") H.resource_name_mode="" H.resource_name_draft=nil A.redraw() return}
-    A.submit("hagency.resources.rename",{resourceId:d.resourceId expectedNameRevision:d.expectedNameRevision name:d.name avatar:A.pool_avatar_keys()[d.avatar]})
+    A.submit("hagency.resources.rename",{resourceId:d.resourceId expectedNameRevision:d.expectedNameRevision name:d.name})
 }
-// A face chosen while renaming; it is saved with the name.
-A.resource_name_face=fn(pick){let d=H.resource_name_draft if d==nil || H.busy || H.command!=nil {return} d.avatar=pick A.redraw()}
-// The name the pool goes by as it is typed: the model's when it is empty.
-A.resource_name_shown=fn(d,row){let name=d.name.trim() return if name=="" {row.model} else {name}}
 A.resource_edit_reason = fn(reason){
     if reason=="previously_offered" {return A.t("This resource has already been offered. Its server agreement must be amended before configuration changes.","此资源已贡献过。修改配置前须先变更服务器上的协议。")}
     if reason=="published" {return A.t("This resource is published locally. It cannot be changed in place here.","这个资源池正在公开介绍，这里不能直接修改配置。")}
@@ -8145,7 +8141,7 @@ A.pool_create_glossary=fn(){
 }
 // "What is …?" on a secondary page: the glossary, opened at that word.
 A.glossary_term_open=fn(key,rid){if H.busy || rid==nil || rid=="" {return} H.glossary_open=key A.pool_sub_open("pool_glossary",rid)}
-// New Pool: a coding agent, its model, reasoning, face and monthly maximum.
+// New Pool: a coding agent, its model, reasoning, name and monthly maximum.
 // Opened from a pool or a coding agent's page it is a sheet that Cancel
 // closes; on Coding Agents it is the tab's own page. An unfinished one is kept.
 A.pool_create_open=fn(){if H.busy || H.command!=nil {return} A.pool_create_show(false)}
@@ -8385,37 +8381,6 @@ A.pool_menu=fn(name){
     A.redraw()
 }
 A.pool_menu_provider=fn(family){if H.busy || H.command!=nil {return} H.pool_menu_family=family A.redraw()}
-// The twenty faces a coding agent can wear, in mod.rinx_avatars' order and
-// in groups of five: a grid wraps whole groups, so its rows stay even at any
-// width.
-A.pool_avatar_groups=fn(){return [[0,1,2,3,4],[5,6,7,8,9],[10,11,12,13,14],[15,16,17,18,19]]}
-// The names the faces go by, in mod.rinx_avatars' order.
-A.pool_avatar_names=fn(){return [A.t("Cat","猫"),A.t("Dog","狗"),A.t("Fox","狐狸"),A.t("Panda","熊猫"),A.t("Bear","熊"),A.t("Rabbit","兔子"),A.t("Koala","考拉"),A.t("Tiger","老虎"),A.t("Lion","狮子"),A.t("Frog","青蛙"),A.t("Pig","猪"),A.t("Chick","小鸡"),A.t("Penguin","企鹅"),A.t("Owl","猫头鹰"),A.t("Monkey","猴子"),A.t("Mouse","老鼠"),A.t("Octopus","章鱼"),A.t("Whale","鲸鱼"),A.t("Robot","机器人"),A.t("Dino","恐龙")]}
-// The key each face is saved under on this computer, in the same order.
-A.pool_avatar_keys=fn(){return ["cat","dog","fox","panda","bear","rabbit","koala","tiger","lion","frog","pig","chick","penguin","owl","monkey","mouse","octopus","whale","robot","dino"]}
-// Where a saved key's face sits in mod.rinx_avatars; nil for a key it lacks.
-A.pool_avatar_index=fn(key){for i, known in A.pool_avatar_keys() {if known==key {return i}} return nil}
-// A pool's face: the one saved with its name on this computer, or, until one
-// is saved, the one its ID always picks.
-A.resource_face=fn(row){
-    let {localName=nil}=row
-    if localName!=nil {let {avatar=nil}=localName if avatar!=nil {let i=A.pool_avatar_index(avatar) if i!=nil {return i}}}
-    let sum=0 for b in row.id.to_bytes() {sum+=b}
-    return sum%20
-}
-// Until one is chosen, a new pool wears the face after its computer's last
-// pool: as many along as there are pools, around the twenty.
-A.pool_avatar=fn(c){
-    if c==nil {return 0}
-    let {avatar=nil,accounts=nil}=c
-    if avatar!=nil {return avatar}
-    let pools=0 if accounts!=nil {for row in accounts {let {resourceCount=0}=row pools+=resourceCount}}
-    return pools%20
-}
-A.pool_menu_avatar=fn(pick){
-    if H.busy || H.command!=nil || H.pool_create==nil {return}
-    H.pool_create.avatar=pick A.pool_menu_close() A.redraw()
-}
 // The coding agents a pool can run on, each once: Codex, Claude Code, Octos,
 // with its sign-ins or profiles on this computer.
 A.pool_tools=fn(accounts){
@@ -8598,19 +8563,15 @@ A.pool_family_note=fn(group){
 }
 A.pool_create_name=fn(text){let d=H.enrollment_draft if d==nil || H.busy || H.command!=nil {return} d.name=text d.named=true}
 A.pool_create_name_text=fn(d){let {name=nil}=d return if name==nil {A.pool_model_label(d.model)} else {name}}
-// The name and face chosen in the form become the new pool's once it exists.
+// The name chosen in the form becomes the new pool's once it exists.
 A.pool_name_apply=fn(data){
     let p=H.pool_name_after
     if p==nil || p.rid!=data.resource.id || H.command!=nil || H.busy {return}
     H.pool_name_after=nil
     let name=A.local_name(data.resource)
-    if name==nil {return}
-    let face=A.recipient_optional(p,"avatar")
-    if name.name==p.name && (face==nil || A.recipient_optional(name,"avatar")==face) {return}
+    if name==nil || name.name==p.name {return}
     H.pool_name_note=H.pool_result
-    let args={resourceId:data.resource.id expectedNameRevision:name.revision name:p.name}
-    if face!=nil {args.avatar=face}
-    A.submit("hagency.resources.rename",args)
+    A.submit("hagency.resources.rename",{resourceId:data.resource.id expectedNameRevision:name.revision name:p.name})
 }
 A.pool_created_name=fn(model){let p=H.pool_name_after return if p!=nil && p.name!="" {p.name} else {model}}
 A.pool_create_quota=fn(){
@@ -8695,8 +8656,8 @@ A.enroll_account = fn(){
     let tokens=d.tokens.trim().to_f64()
     if !(tokens>=1 && tokens<=9007199254740991) || floor(tokens)!=tokens {H.notice=A.t("Enter a whole number of tokens greater than zero.","请输入大于零的整数 token 数量。") A.redraw() return}
     let chosen=A.pool_create_name_text(d).trim()
-    // Its name (none when it is the model's) and its face, saved once it exists.
-    H.pool_name_after={rid:"" name:if chosen!=d.model.model {chosen} else {""} avatar:if H.pool_create==nil {nil} else {A.pool_avatar_keys()[A.pool_avatar(H.pool_create)]}}
+    // Its name (none when it is the model's), saved once it exists.
+    H.pool_name_after={rid:"" name:if chosen!=d.model.model {chosen} else {""}}
     let args={account:d.account model:d.model.model reasoning:d.reasoning monthlyTokens:tokens}
     if A.pool_containers_chosen(d) {args.containers=true}
     A.submit("hagency.accounts.enroll",args)
@@ -9551,9 +9512,9 @@ A.page_bar_mode=fn(){
 A.page_bar_side=fn(mode){
     let base=56+30*mod.widgets.RINX_TEXT_SCALE
     let label=if mode=="connect" {A.wizard_back_label()} else if mode=="sub" {A.sub_back_label()} else if mode=="resource" {A.nav_label(A.t("Pools","资源池"))} else if mode=="pool" && H.entry_role=="owner" {A.nav_label(A.t("Requests","申请"))} else {""}
-    // A pool's page keeps its title clear of refresh and Name and Avatar too.
+    // A pool's page keeps its title clear of refresh and Rename too.
     let named=mode=="resource" && H.resource_detail!=nil && A.local_name(H.resource_detail.resource)!=nil
-    let right=if named {56+A.nav_units(A.t("Name and Avatar","名称和头像"))*7.6*mod.widgets.RINX_TEXT_SCALE} else {0}
+    let right=if named {56+A.nav_units(A.t("Rename","重命名"))*7.6*mod.widgets.RINX_TEXT_SCALE} else {0}
     return max(max(base,24+A.nav_units(label)*8.8*mod.widgets.RINX_TEXT_SCALE),right)
 }
 // Connecting a pool to a server: back (or Cancel at the bottom) returns to the pool it came from.
@@ -9564,7 +9525,7 @@ A.page_bar_title=fn(){
     if mode=="offer_edit" {return A.t("Edit Role","编辑角色")}
     if mode=="sub" || mode=="template_edit" {return A.sub_title()}
     if mode=="model" {return A.t("Model and Workspace","模型与工作区")}
-    if mode=="resource_name" {return A.t("Name and Avatar","名称和头像")}
+    if mode=="resource_name" {return A.t("Name","名称")}
     if mode=="pool_create" {return A.t("New Resource Pool","新建资源池")}
     if mode=="resource_edit" {return A.t("Model","模型")}
     if mode=="resource_create" {return A.t("Another Pool","再建一个资源池")}
@@ -10853,11 +10814,13 @@ A.render_page = fn(){
             let none=!A.pool_enabled() || rows.len()==0
             if H.owner.poolsReady && H.resources.len()>0 {View{width:Fill height:Fit flow:Down spacing:6
                     mod.widgets.HagencyListLabel{text:A.t("YOUR POOLS","你的资源池")}
+                    // A little tighter than other lists, so the space around each pool's two lines
+                    // matches the space inside the requests above.
                     mod.widgets.HagencyList{for index item in H.resources {let row=item let reach=A.pool_reach_line(A.pool_row(row)) View{width:Fill height:Fit flow:Down
-                        if index>0 {mod.widgets.HagencyListDivider{margin:Inset{left:(54+8*mod.widgets.RINX_TEXT_SCALE)}}}
+                        if index>0 {mod.widgets.HagencyListDivider{}}
                         mod.widgets.HagencyFitRow{
-                            mod.widgets.HagencyRowBody{
-                                mod.widgets.HagencyFaceLarge{draw_icon.svg:mod.rinx_avatars[A.resource_face(row)]}
+                            mod.widgets.HagencyRowBody{padding:Inset{left:14 right:14 top:10 bottom:10}
+                                mod.widgets.HagencyRowIcon{mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.folder}}
                                 mod.widgets.HagencyListText{
                                     mod.widgets.HagencyWrapTitle{text:A.resource_title(row)}
                                     mod.widgets.HagencyWrapSubtitle{text:if reach!="" {reach} else {A.pool_tool_text(row)}}
@@ -11939,10 +11902,10 @@ A.render_page = fn(){
                     if index>0 {mod.widgets.HagencyListDivider{margin:Inset{left:14}}}
                     mod.widgets.HagencyFitRow{
                         View{width:Fill height:Fit flow:Down spacing:5 padding:Inset{left:14 right:12 top:12 bottom:12}
-                            // Each pool wears its face, as in My Coding Agents, beside its name and coding
-                            // agent; its capacity runs under both, clear of the badge and chevron.
+                            // Each pool's icon sits beside its name and coding agent; its capacity
+                            // runs under both, clear of the badge and chevron.
                             View{width:Fill height:Fit flow:Right spacing:12 align:Align{y:0.5}
-                                mod.widgets.HagencyFaceLarge{draw_icon.svg:mod.rinx_avatars[A.resource_face(row)]}
+                                mod.widgets.HagencyRowIcon{mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.folder}}
                                 View{width:Fill height:Fit flow:Down spacing:5
                                     View{width:Fill height:Fit flow:(if mod.widgets.RINX_TEXT_SCALE>1.2 {Flow.Down} else {Flow.Right}) spacing:(if mod.widgets.RINX_TEXT_SCALE>1.2 {4} else {8}) align:Align{y:0.5}
                                         mod.widgets.HagencyListTitle{max_lines:(if mod.widgets.RINX_TEXT_SCALE>1.2 {2} else {1}) text_overflow:TextOverflow.Ellipsis draw_text +: {text_style:theme.font_bold{font_size:mod.widgets.RINX_BODY_SIZE}} text:A.resource_title(row)}
@@ -12048,7 +12011,7 @@ A.render_page = fn(){
             let quota=A.pool_create_quota()
             let tab=A.pool_create_tab()
             if tab {mod.widgets.HagencyLargeTitle{text:A.t("Coding Agents","编码智能体")}}
-            mod.widgets.HagencyListNote{padding:Inset{left:7 right:7 top:0 bottom:4} text:if tab {A.t("Share Codex, Claude Code or Octos on this computer as a pool, with its own model, reasoning and face.","把这台电脑上的 Codex、Claude Code 或 Octos 共享成资源池，并给它选好模型、推理强度和头像。")} else {A.t("A pool shares one coding agent and model with Agents, up to a monthly maximum.","资源池把一个编码智能体和模型分享给 Agent，每月不超过你设定的上限。")}}
+            mod.widgets.HagencyListNote{padding:Inset{left:7 right:7 top:0 bottom:4} text:if tab {A.t("Share Codex, Claude Code or Octos on this computer as a pool, with its own model and reasoning.","把这台电脑上的 Codex、Claude Code 或 Octos 共享成资源池，并给它选好模型和推理强度。")} else {A.t("A pool shares one coding agent and model with Agents, up to a monthly maximum.","资源池把一个编码智能体和模型分享给 Agent，每月不超过你设定的上限。")}}
             mod.widgets.HagencyListNote{padding:Inset{left:7 right:7 top:0 bottom:4} text:A.pool_binding_text()}
             if H.notice!="" && !H.busy {View{width:Fill height:Fit padding:Inset{bottom:4} mod.widgets.HagencyStatus{draw_bg.color:mod.widgets.RINX_WARNING_BG
                 mod.widgets.HagencyCopy{text:A.notice_text() draw_text.color:mod.widgets.RINX_WARNING_FG}
@@ -12263,7 +12226,7 @@ A.render_page = fn(){
                             mod.widgets.HagencyRowIcon{mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.refresh}}
                             mod.widgets.HagencyListText{
                                 mod.widgets.HagencyAccentText{text:A.t("Check Again","重新检查")}
-                                mod.widgets.HagencyWrapSubtitle{text:A.t("Then pick its model, reasoning and face here.","然后在这里选模型、推理强度和头像。")}
+                                mod.widgets.HagencyWrapSubtitle{text:A.t("Then pick its model and reasoning here.","然后在这里选模型和推理强度。")}
                             }
                         }
                         pool_create_recheck := mod.widgets.HagencyRowCover{enabled:!H.busy on_click:||A.pool_create_accounts()}
@@ -12308,43 +12271,10 @@ A.render_page = fn(){
             let card_note=c.account!=nil && (c.account.runtime=="octos" || chosen!=nil)
             let waiting=!active && c.accounts!=nil && c.accounts.len()>0 && !A.pool_create_duplicate()
             if active || waiting {View{width:Fill height:Fit flow:Down spacing:6
-                mod.widgets.HagencyListLabel{padding:Inset{left:7 right:7 top:(if card_note {9} else {5}) bottom:0} text:A.t("NAME AND AVATAR","名称和头像")}
-                // The name, then the face this pool's coding agent wears. The face
-                // opens all twenty in the card, under a divider.
-                mod.widgets.HagencyList{View{width:Fill height:Fit flow:Down
-                    let face=A.pool_avatar(c)
-                    let avatar_open=A.pool_menu_is("avatar")
-                    View{width:Fill height:Fit flow:Right spacing:8 padding:Inset{left:12 right:12 top:6 bottom:6} align:Align{y:0.5}
-                        if active {pool_create_name := mod.widgets.HagencyInput{width:Fill text:A.pool_create_name_text(d) empty_text:A.pool_model_label(d.model) on_change:|text| A.pool_create_name(text)}}
-                        if !active {mod.widgets.HagencyInputWaiting{width:Fill empty_text:A.t("Filled in with the model’s name","将填入模型的名称")}}
-                        mod.widgets.HagencyFacePull{
-                            mod.widgets.HagencyPullValue{width:Fill height:Fill align:Align{x:0.5 y:0.5} padding:Inset{left:4 right:9} draw_bg.color:if avatar_open {mod.widgets.RINX_SELECTED} else {mod.widgets.RINX_FIELD}
-                                mod.widgets.HagencyFace{draw_icon.svg:mod.rinx_avatars[face]}
-                                mod.widgets.HagencyPullArrow{draw_icon.svg:if avatar_open {mod.rinx_icons.collapse} else {mod.rinx_icons.expand}}
-                            }
-                            pool_menu_avatar := mod.widgets.HagencyListTap{draw_bg.border_radius:(13+3*mod.widgets.RINX_TEXT_SCALE) enabled:!H.busy && H.command==nil on_click:||A.pool_menu("avatar")}
-                        }
-                    }
-                    if avatar_open {View{width:Fill height:Fit flow:Down
-                        mod.widgets.HagencyListDivider{margin:Inset{left:14}}
-                        mod.widgets.HagencyFaceSheet{
-                            for group in A.pool_avatar_groups() {let five=group mod.widgets.HagencyFaceSheetRow{
-                                for i, item in five {let pick=item
-                                    if i>0 {mod.widgets.HagencyFaceSheetGap{}}
-                                    mod.widgets.HagencyFaceChoice{
-                                        mod.widgets.HagencyFaceChoiceBody{
-                                            mod.widgets.HagencyFacePick{
-                                                mod.widgets.HagencyFaceMedium{draw_icon.svg:mod.rinx_avatars[pick]}
-                                                mod.widgets.HagencyFacePickRing{draw_bg.border_color:if pick==face {mod.widgets.RINX_ACCENT} else {#0000}}
-                                            }
-                                            mod.widgets.HagencyFaceName{text:A.pool_avatar_names()[pick]}
-                                        }
-                                        pool_create_avatar := mod.widgets.HagencyFaceChoiceTap{enabled:!H.busy && H.command==nil on_click:||A.pool_menu_avatar(pick)}
-                                    }
-                                }
-                            }}
-                        }
-                    }}
+                mod.widgets.HagencyListLabel{padding:Inset{left:7 right:7 top:(if card_note {9} else {5}) bottom:0} text:A.t("NAME","名称")}
+                mod.widgets.HagencyList{View{width:Fill height:Fit padding:Inset{left:12 right:12 top:6 bottom:6}
+                    if active {pool_create_name := mod.widgets.HagencyInput{width:Fill text:A.pool_create_name_text(d) empty_text:A.pool_model_label(d.model) on_change:|text| A.pool_create_name(text)}}
+                    if !active {mod.widgets.HagencyInputWaiting{width:Fill empty_text:A.t("Filled in with the model’s name","将填入模型的名称")}}
                 }}
                 mod.widgets.HagencyListNote{text:A.t("Shown only on this computer. The name starts as the model’s name.","只在这台电脑上显示。名称默认是模型的名称。")}
                 if active && A.pool_containers_offered(c.account) {View{width:Fill height:Fit flow:Down spacing:6
@@ -13078,7 +13008,7 @@ A.render_page = fn(){
                             }
                         }}
                     }
-                    // The pools made from it, each wearing its face, with what is left of its month.
+                    // The pools made from it, each with what is left of its month.
                     mod.widgets.HagencySection{
                         mod.widgets.HagencySectionTitle{text:A.t("Resource pools","资源池")+" · "+row.resourceCount}
                         if H.enrollment_draft!=nil && H.enrollment_draft.account.accountId==row.id{mod.widgets.HagencyStatus{flow:Down
@@ -13088,7 +13018,7 @@ A.render_page = fn(){
                         }}
                         for resource in H.account_detail.resources{mod.widgets.HagencyFitRow{
                             mod.widgets.HagencyRowBody{padding:Inset{left:0 right:0 top:6 bottom:6}
-                                mod.widgets.HagencyFaceTile{draw_icon.svg:mod.rinx_avatars[A.resource_face(resource)]}
+                                mod.widgets.HagencyRowIcon{mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.folder}}
                                 mod.widgets.HagencyListText{
                                     mod.widgets.HagencyWrapTitle{text:A.resource_title(resource)}
                                     mod.widgets.HagencyWrapSubtitle{text:A.account_pool_line(resource)}
@@ -15575,39 +15505,11 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                 }
                 if H.resource_name_mode!="" && H.resource_name_draft!=nil {View{width:Fill height:Fit flow:Down spacing:6
                     let draft=H.resource_name_draft
-                    // The coding agent being named, as My Coding Agents will show it.
-                    mod.widgets.HagencyList{mod.widgets.HagencyRowBody{
-                        mod.widgets.HagencyFaceHeroRing{mod.widgets.HagencyFaceHero{draw_icon.svg:mod.rinx_avatars[draft.avatar]}}
-                        mod.widgets.HagencyListText{
-                            resource_name_preview := mod.widgets.HagencyWrapTitle{text:A.resource_name_shown(draft,row)}
-                            mod.widgets.HagencyWrapSubtitle{text:A.pool_tool_text(row)}
-                        }
-                    }}
                     mod.widgets.HagencyListLabel{text:A.t("NAME","名称")}
                     mod.widgets.HagencyList{View{width:Fill height:Fit padding:Inset{left:12 right:12 top:6 bottom:6}
-                        resource_name_input := mod.widgets.HagencyInput{width:Fill text:draft.name empty_text:row.model on_change:|text| {draft.name=text ui.resource_name_preview.set_text(A.resource_name_shown(draft,row))}}
+                        resource_name_input := mod.widgets.HagencyInput{width:Fill text:draft.name empty_text:row.model on_change:|text| {draft.name=text}}
                     }}
-                    mod.widgets.HagencyListNote{text:A.t("Leave it empty to show the model name.","留空则显示模型名称。")}
-                    // Every face with its name; the chosen one is ringed.
-                    mod.widgets.HagencyListLabel{text:A.t("AVATAR","头像")}
-                    mod.widgets.HagencyList{mod.widgets.HagencyFaceSheet{
-                        for group in A.pool_avatar_groups() {let five=group mod.widgets.HagencyFaceSheetRow{
-                            for i, item in five {let pick=item
-                                if i>0 {mod.widgets.HagencyFaceSheetGap{}}
-                                mod.widgets.HagencyFaceChoice{
-                                    mod.widgets.HagencyFaceChoiceBody{
-                                        mod.widgets.HagencyFacePick{
-                                            mod.widgets.HagencyFaceMedium{draw_icon.svg:mod.rinx_avatars[pick]}
-                                            mod.widgets.HagencyFacePickRing{draw_bg.border_color:if pick==draft.avatar {mod.widgets.RINX_ACCENT} else {#0000}}
-                                        }
-                                        mod.widgets.HagencyFaceName{text:A.pool_avatar_names()[pick]}
-                                    }
-                                    resource_name_face := mod.widgets.HagencyFaceChoiceTap{enabled:!H.busy && H.command==nil on_click:||A.resource_name_face(pick)}
-                                }
-                            }
-                        }}
-                    }}
-                    mod.widgets.HagencyListNote{text:A.t("The name and avatar are only shown on this device.","名称和头像只在本机显示。")}
+                    mod.widgets.HagencyListNote{text:A.t("Only shown on this device. Leave it empty to show the model name.","名称只在本机显示。留空则显示模型名称。")}
                 }}
                 if H.resource_name_mode=="" {View{width:Fill height:Fit flow:Down spacing:6
                     // Save feedback is shown in the fixed overlay.
@@ -16000,10 +15902,10 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
             if H.owner.poolsReady && H.resources.len()>0 {View{width:Fill height:Fit flow:Down spacing:6
                 mod.widgets.HagencyListLabel{text:A.t("POOLS ON THIS COMPUTER","这台电脑上的资源池")}
                 mod.widgets.HagencyList{for index item in H.resources {let row=item let reach=A.pool_reach_line(A.pool_row(row)) View{width:Fill height:Fit flow:Down
-                    if index>0 {mod.widgets.HagencyListDivider{margin:Inset{left:(54+8*mod.widgets.RINX_TEXT_SCALE)}}}
+                    if index>0 {mod.widgets.HagencyListDivider{}}
                     mod.widgets.HagencyFitRow{
                         mod.widgets.HagencyRowBody{
-                            mod.widgets.HagencyFaceLarge{draw_icon.svg:mod.rinx_avatars[A.resource_face(row)]}
+                            mod.widgets.HagencyRowIcon{mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.folder}}
                             mod.widgets.HagencyListText{
                                 mod.widgets.HagencyWrapTitle{text:A.resource_title(row)}
                                 mod.widgets.HagencyWrapSubtitle{text:A.pool_tool_text(row)}
@@ -19189,33 +19091,6 @@ mod.widgets.HagencyPullArrow = Icon{width:(9+3*mod.widgets.RINX_TEXT_SCALE) heig
 mod.widgets.HagencyMark = RoundedView{width:(16+6*mod.widgets.RINX_TEXT_SCALE) height:(16+6*mod.widgets.RINX_TEXT_SCALE) align:Align{x:0.5 y:0.5} show_bg:true draw_bg +: {color:mod.widgets.RINX_INK border_radius:6.0}}
 mod.widgets.HagencyMarkText = mod.widgets.RinxLabel{width:Fit padding:0 draw_text +: {color:mod.widgets.RINX_SURFACE text_style:theme.font_bold{font_size:(9*mod.widgets.RINX_TEXT_SCALE)}}}
 mod.widgets.HagencyMarkTile = mod.widgets.HagencyMark{draw_bg +: {color:mod.widgets.RINX_SELECTED}}
-// A coding agent's face: one of mod.rinx_avatars, in its own colours. The
-// small one sits in a menu's value like a model's mark; the large one, ringed
-// when chosen, in the menu that picks it.
-mod.widgets.HagencyFace = Icon{width:(16+6*mod.widgets.RINX_TEXT_SCALE) height:(16+6*mod.widgets.RINX_TEXT_SCALE) icon_walk:Walk{width:(16+6*mod.widgets.RINX_TEXT_SCALE) height:(16+6*mod.widgets.RINX_TEXT_SCALE)}}
-mod.widgets.HagencyFaceTile = Icon{width:(22+7*mod.widgets.RINX_TEXT_SCALE) height:(22+7*mod.widgets.RINX_TEXT_SCALE) icon_walk:Walk{width:(22+7*mod.widgets.RINX_TEXT_SCALE) height:(22+7*mod.widgets.RINX_TEXT_SCALE)}}
-mod.widgets.HagencyFaceLarge = Icon{width:(28+8*mod.widgets.RINX_TEXT_SCALE) height:(28+8*mod.widgets.RINX_TEXT_SCALE) icon_walk:Walk{width:(28+8*mod.widgets.RINX_TEXT_SCALE) height:(28+8*mod.widgets.RINX_TEXT_SCALE)}}
-// Renaming a pool: its face, large, heading the page (and, while there is no
-// pool, the robot heading My Coding Agents). There and in a new
-// pool's form, every face over its name, five to a row at any width: the
-// first sits where the card's rows start, the last where they end, and the
-// space between them is shared.
-mod.widgets.HagencyFaceHero = Icon{width:(64+8*mod.widgets.RINX_TEXT_SCALE) height:(64+8*mod.widgets.RINX_TEXT_SCALE) icon_walk:Walk{width:(64+8*mod.widgets.RINX_TEXT_SCALE) height:(64+8*mod.widgets.RINX_TEXT_SCALE)}}
-mod.widgets.HagencyFaceMedium = Icon{width:(36+4*mod.widgets.RINX_TEXT_SCALE) height:(36+4*mod.widgets.RINX_TEXT_SCALE) icon_walk:Walk{width:(36+4*mod.widgets.RINX_TEXT_SCALE) height:(36+4*mod.widgets.RINX_TEXT_SCALE)}}
-// A heading face wears the ring a chosen face does.
-mod.widgets.HagencyFaceHeroRing = RoundedView{width:Fit height:Fit padding:3 show_bg:true draw_bg +: {color:#0000 border_size:2.0 border_color:mod.widgets.RINX_ACCENT border_radius:(35+4*mod.widgets.RINX_TEXT_SCALE)}}
-// The chosen face's ring is drawn on its edge, so choosing one moves nothing.
-mod.widgets.HagencyFacePick = View{width:Fit height:Fit flow:Overlay}
-mod.widgets.HagencyFacePickRing = RoundedView{width:(36+4*mod.widgets.RINX_TEXT_SCALE) height:(36+4*mod.widgets.RINX_TEXT_SCALE) show_bg:true draw_bg +: {color:#0000 border_size:2.5 border_color:#0000 border_radius:(18+2*mod.widgets.RINX_TEXT_SCALE)}}
-mod.widgets.HagencyFaceSheet = View{width:Fill height:Fit flow:Down spacing:12 padding:Inset{left:2 right:2 top:8 bottom:8}}
-mod.widgets.HagencyFaceSheetRow = View{width:Fill height:Fit flow:Right}
-mod.widgets.HagencyFaceSheetGap = View{width:Fill height:1}
-mod.widgets.HagencyFaceChoice = View{width:(56+8*mod.widgets.RINX_TEXT_SCALE) height:Fit flow:Overlay}
-mod.widgets.HagencyFaceChoiceBody = View{width:Fill height:Fit flow:Down spacing:2 padding:Inset{top:2 bottom:4} align:Align{x:0.5}}
-mod.widgets.HagencyFaceName = mod.widgets.RinxLabel{width:Fill padding:0 align:Align{x:0.5} draw_text +: {text_style.font_size:mod.widgets.HAGENCY_HINT_SIZE}}
-mod.widgets.HagencyFaceChoiceTap = mod.widgets.HagencyListTap{draw_bg +: {border_radius:12.0}}
-// The chosen face beside the name: a menu value that taps as a whole.
-mod.widgets.HagencyFacePull = View{width:(45+9*mod.widgets.RINX_TEXT_SCALE) height:(26+6*mod.widgets.RINX_TEXT_SCALE) flow:Overlay}
 mod.widgets.HagencyMarkGlyph = Icon{width:(10+4*mod.widgets.RINX_TEXT_SCALE) height:(10+4*mod.widgets.RINX_TEXT_SCALE) icon_walk:Walk{width:(10+4*mod.widgets.RINX_TEXT_SCALE) height:(10+4*mod.widgets.RINX_TEXT_SCALE)} draw_icon.color:mod.widgets.RINX_ACCENT}
 // A setting's menu, or a list's tip: a panel floating over the page under the
 // row or the tab bar that opens it, as wide as that row or bar, which moves
@@ -19420,7 +19295,7 @@ shell := View{width:Fill height:Fill flow:Down spacing:6
                     if mode=="edit" {View{width:Fit height:Fit personal_review := mod.widgets.HagencyBarDone{text:A.t("Next","下一步") enabled:!H.busy && H.local_discard=="" && H.local_confirm=="" && H.command == nil && A.local_policy_changed() && A.personal_valid() on_click: || A.review_personal_policy()}}}
                     if mode=="review" {View{width:Fit height:Fit personal_submit := mod.widgets.HagencyBarDone{text:A.t("Save","保存") enabled:!H.busy && H.local_discard=="" && H.local_confirm=="" && H.command == nil && A.local_policy_changed() on_click: || A.submit_personal_policy()}}}
                     if mode=="resource" || mode=="pool" || mode=="detail" {refresh := mod.widgets.HagencyIconButton{enabled:A.nav_free() && !A.must_reopen() draw_icon.svg:mod.rinx_icons.refresh on_click:||{A.read_cancel() A.refresh()}}}
-                    if mode=="resource" && H.resource_detail!=nil && A.local_name(H.resource_detail.resource)!=nil {View{width:Fit height:Fit resource_name_edit := mod.widgets.HagencyBarText{text:A.t("Name and Avatar","名称和头像") enabled:!H.busy && H.command==nil && A.alert_kind()=="" on_click: || A.edit_resource_name()}}}
+                    if mode=="resource" && H.resource_detail!=nil && A.local_name(H.resource_detail.resource)!=nil {View{width:Fit height:Fit resource_name_edit := mod.widgets.HagencyBarText{text:A.t("Rename","重命名") enabled:!H.busy && H.command==nil && A.alert_kind()=="" on_click: || A.edit_resource_name()}}}
                     if mode=="resource_name" {View{width:Fit height:Fit resource_name_save := mod.widgets.HagencyBarDone{text:A.t("Done","完成") enabled:!H.busy && H.command==nil on_click: || {A.review_resource_name() if H.resource_name_mode=="review"{A.submit_resource_name()}}}}}
                     if mode=="pool_create" {View{width:Fit height:Fit pool_create_submit := mod.widgets.HagencyBarDone{text:A.t("Create","创建") enabled:A.pool_create_valid() on_click: || A.pool_create_submit()}}}
                     if mode=="resource_edit" {View{width:Fit height:Fit resource_config_review := mod.widgets.HagencyBarDone{text:A.t("Save","保存") enabled:!H.busy && H.command==nil on_click: || A.submit_resource_configuration()}}}
