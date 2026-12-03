@@ -34,7 +34,7 @@ mod.widgets.HagencyListTall=base mod.widgets.HagencyListSubtitle=base mod.widget
 mod.widgets.HagencyPreset=base mod.widgets.HagencyPresetOn=base mod.widgets.HagencyInputWaiting=base mod.widgets.HagencyNumberInputWaiting=base mod.widgets.HagencyPresetWaiting=base mod.widgets.HagencyTermTitle=base
 mod.widgets.HagencyPullValue=base mod.widgets.HagencyPullText=base mod.widgets.HagencyPullHint=base mod.widgets.HagencyPullArrow=base
 mod.widgets.HagencyMark=base mod.widgets.HagencyMarkText=base mod.widgets.HagencyMarkTile=base mod.widgets.HagencyMarkGlyph=base
-mod.widgets.HagencyMenu=base mod.widgets.HagencyMenuBody=base mod.widgets.HagencyMenuDivider=base mod.widgets.HagencySpinner=base
+mod.widgets.HagencyPullDown=base mod.widgets.HagencyMenuPanel=base mod.widgets.HagencyMenuBody=base mod.widgets.HagencyMenuDivider=base mod.widgets.HagencySpinner=base
 mod.widgets.RINX_SPACING=1 mod.widgets.RINX_TEXT_SCALE=1 mod.widgets.RINX_DANGER_FG=1 mod.rinx_icons.connection=1 mod.rinx_icons.close=1 mod.rinx_icons.cpu=1 mod.rinx_icons.chevron_back=1
 H.ux.accountId="" H.ux.resourceJourney=false
 H.owner={accountId:"" accountLabel:"" setupOpen:false}
@@ -73,7 +73,7 @@ H.pool_create=nil H.pool_create_seq=0 H.glossary_open=""
       'enrollment_back':('H.page="account_enrollment" H.enrollment_draft={account:{accountId:row.id expectedRevision:row.revision} model:{label:"Coding" model:"gpt-5.6-sol" sharedReasoning:["medium"]} reasoning:"medium" tokens:"1000"}', 'button("enrollment_back").on_click()\nassert(H.page=="provider_account" && H.calls.len()==1 && H.calls[0].service=="hagency.accounts.get")'),
       'enrollment_pending':('H.page="account_enrollment" H.command={service:"original"} H.enrollment_draft={account:{accountId:row.id expectedRevision:row.revision} model:{label:"Coding" model:"gpt-5.6-sol" sharedReasoning:["medium"]} reasoning:"medium" tokens:"1000"}', 'assert(!button("enrollment_review").enabled)\nbutton("enrollment_review").on_click()\nassert(H.calls.len()==0)'),
       # New Pool once: its menus choose Codex, Claude Code or Octos, so the page lists none of them.
-      'tools_in_menus':('A.open_accounts()\nH.host_callback({is_ok:true data:{accounts:[codex,claude,octos]}})','assert(!has("CODEX") && !has("CLAUDE CODE") && !has("OCTOS") && !has(A.t("SIGN-INS","登录")) && !has(A.t("OTHER RECORDS","其他记录")) && !has(A.t("DEVICE","设备")))\nassert(!has(A.t("Connect a Codex Account","接入 Codex 账号")) && !has(A.t("Unconfirmed records","待确认记录")) && !has(A.t("MY CODING AGENTS","我的编码智能体")) && has(A.t("Coding Agents","编码智能体")))\nassert(button("account_prepare_review")==nil && button("account_open")==nil && button("account_pending_toggle")==nil && button("account_local_pool")==nil && button("account_codex_pool")==nil && button("octos_new_pool")==nil && button("octos_view_pool")==nil)\nassert(button("agents_new_pool")==nil && button("agents_pool_open")==nil && button("owner_setup")==nil && button("pool_menu_tool")!=nil && button("pool_create_tool")!=nil)\nassert(button("pool_create_tab_submit")==nil)'),
+      'tools_in_menus':('A.open_accounts()\nH.host_callback({is_ok:true data:{accounts:[codex,claude,octos]}})','assert(!has("CODEX") && !has("CLAUDE CODE") && !has("OCTOS") && !has(A.t("SIGN-INS","登录")) && !has(A.t("OTHER RECORDS","其他记录")) && !has(A.t("DEVICE","设备")))\nassert(!has(A.t("Connect a Codex Account","接入 Codex 账号")) && !has(A.t("Unconfirmed records","待确认记录")) && !has(A.t("MY CODING AGENTS","我的编码智能体")) && has(A.t("Coding Agents","编码智能体")))\nassert(button("account_prepare_review")==nil && button("account_open")==nil && button("account_pending_toggle")==nil && button("account_local_pool")==nil && button("account_codex_pool")==nil && button("octos_new_pool")==nil && button("octos_view_pool")==nil)\nassert(button("agents_new_pool")==nil && button("agents_pool_open")==nil && button("owner_setup")==nil && button("pool_menu_tool")!=nil && button("pool_create_tool")==nil)\nbutton("pool_menu_tool").on_click()\nassert(A.pool_menu_is("tool"))\nassert(button("pool_create_tab_submit")==nil)'),
       # Claude Code as this computer has it set up is a coding agent of its own, not a record to confirm; New Pool's menu offers it.
       'claude_code_in_menu':('','A.open_accounts()\nassert(H.page=="pool_create" && H.pool_create.account==nil && H.calls.len()==1 && H.calls[0].service=="hagency.accounts.list")\nH.host_callback({is_ok:true data:{accounts:[row,codex,claude]}})\nlet tools=A.pool_tools(H.pool_create.accounts)\nassert(H.pool_create.account==nil && tools.len()==2 && tools[0].runtime=="codex" && tools[0].accounts.len()==1 && tools[0].accounts[0].id==codex.id && tools[1].runtime=="claude" && H.calls.len()==1 && A.pool_create_tab())'),
       # Coding Agents is the New Pool form under the tabs: its own title, no Cancel, and Create at its foot.
@@ -148,8 +148,14 @@ let root=View{'''+pool_page+'''}
 collect(root)
 assert(A.pool_create_duplicate() && !A.pool_create_ready() && !A.pool_create_valid())
 assert(has(A.t("All configured models already have pools. Add another model in Octos to share it.","已为所有已配置模型创建资源池。请先在 Octos 中添加模型，再共享它。")))
-assert(has(A.t("None available","没有可用的模型")) && has(A.t("Already has a pool","已有资源池")))
-assert(!button("pool_menu_model").enabled && !button("pool_create_model").enabled && button("pool_create_setup")==nil)
+assert(has(A.t("None available","没有可用的模型")) && !has(A.t("Already has a pool","已有资源池")))
+// The model's menu still opens, to say which pool has each model; none can be chosen.
+assert(button("pool_menu_model").enabled && button("pool_create_model")==nil && button("pool_create_setup")==nil)
+button("pool_menu_model").on_click()
+assert(A.pool_menu_is("model"))
+let menu_root=View{'''+pool_page+'''}
+collect(menu_root)
+assert(has(A.t("Already has a pool","已有资源池")) && !button("pool_create_model").enabled)
 ''')
         run('octos_add_second_model_shared_limit-'+lang,base+'''
 octos.resourceCount=1 H.account_inventory=inventory inventory.accounts=[octos]
@@ -210,8 +216,8 @@ let root=View{'''+pool_page+'''}
 collect(root)
 assert(has(A.t("Each Agent of this pool runs in its own container and sees only its own folders. Until containers are ready on this computer its Agents do not start; they never fall back to the sandbox. You can change this later on the Hosting dashboard.","此资源池的每个 Agent 都在自己的容器中运行，只能看到自己的文件夹。这台电脑的容器就绪之前，Agent 不会启动，也不会改用沙盒。之后可在托管控制台更改。")))
 ''')
-        # The tool, model and reasoning are rows whose values open menus under
-        # them: one at a time, closed by a second tap or a choice.
+        # The tool, model and reasoning are rows whose values open menus that
+        # float under them: one at a time, closed by a second tap or a choice.
         run('pool_menus_open_one_at_a_time-'+lang,claude_pool+'''
 let root=View{'''+pool_page+'''}
 collect(root)
@@ -265,19 +271,27 @@ assert(A.pool_menu_is(""))
 A.pool_menu_avatar(3)
 assert(H.pool_create.avatar==19)
 ''')
-        run('pool_tool_menu_open_until_a_tool_is_chosen-'+lang,claude_pool+'''
+        # With no tool chosen the tool's value says Choose, and its menu
+        # opens on a tap like any other.
+        run('pool_tool_menu_opens_from_choose-'+lang,claude_pool+'''
 H.pool_create.account=nil H.pool_create.accounts=[claude,octos] H.pool_create.models=nil H.enrollment_draft=nil
 let root=View{'''+pool_page+'''}
 collect(root)
-assert(has(A.t("Choose","请选择")) && has("Claude Code") && has("Octos") && !has("Octos · coding"))
-assert(!button("pool_menu_tool").enabled && button("pool_menu_model")==nil && button("pool_create_tool")!=nil && button("pool_create_account")==nil)
+assert(has(A.t("Choose","请选择")) && A.pool_menu_is(""))
+assert(button("pool_menu_tool").enabled && button("pool_menu_model")==nil && button("pool_create_tool")==nil && button("pool_create_account")==nil)
 // The rest of the sheet shows from the start and waits for a tool.
 assert(has(A.t("Choose a coding agent first","先选编码智能体")) && has(A.t("NAME AND AVATAR","名称和头像")) && has(A.t("MONTHLY MAXIMUM","每月上限")))
 assert(button("pool_create_name")==nil && button("pool_create_tokens")==nil && !button("pool_create_preset").enabled && button("pool_menu_avatar").enabled)
 assert(has(A.t("WHAT THESE WORDS MEAN","这些词是什么意思")) && has(A.t("Monthly maximum","每月上限")) && has("1 M") && has(A.t("Publish","发布")))
+button("pool_menu_tool").on_click()
+assert(A.pool_menu_is("tool"))
+let tools=View{'''+pool_page+'''}
+collect(tools)
+assert(has("Claude Code") && has("Octos") && !has("Octos · coding") && button("pool_create_tool")!=nil)
 // button() finds the last word's row: Publish.
 button("pool_create_glossary_row").on_click()
 assert(H.glossary_open=="publish")
+// button() finds the last tool: Octos.
 button("pool_create_tool").on_click()
 assert(H.pool_create.account.id==octos.id && A.pool_menu_is("") && H.calls.len()==1 && H.calls[0].service=="hagency.accounts.get")
 ''')
@@ -287,16 +301,27 @@ assert(H.pool_create.account.id==octos.id && A.pool_menu_is("") && H.calls.len()
 H.pool_create.account=nil H.pool_create.runtime=nil H.pool_create.accounts=[claude,octos,octos_eval] H.pool_create.models=nil H.enrollment_draft=nil
 let root=View{'''+pool_page+'''}
 collect(root)
+assert(button("pool_menu_profile")==nil && button("pool_create_account")==nil && button("pool_create_tool")==nil)
+button("pool_menu_tool").on_click()
+let tools=View{'''+pool_page+'''}
+collect(tools)
 assert(has("Claude Code") && has("Octos") && !has("Octos · coding") && !has("eval-kimi"))
 assert(has("2"+A.t(" profiles"," 个配置")+A.t(" · pools: "," · 已有 ")+1+A.t(""," 个资源池")))
-assert(button("pool_menu_profile")==nil && button("pool_create_account")==nil)
+// button() finds the last tool: Octos.
 button("pool_create_tool").on_click()
-assert(H.pool_create.runtime=="octos" && H.pool_create.account==nil && H.calls.len()==0)
+assert(H.pool_create.runtime=="octos" && H.pool_create.account==nil && H.calls.len()==0 && A.pool_menu_is(""))
 let profiles=View{'''+pool_page+'''}
 collect(profiles)
-assert(has(A.t("Profile","配置")) && has("coding") && has("eval-kimi") && has(A.t("Choose a profile first","先选配置")))
+assert(has(A.t("Profile","配置")) && has(A.t("Choose a profile first","先选配置")))
+assert(button("pool_menu_profile").enabled && button("pool_create_account")==nil)
+button("pool_menu_profile").on_click()
+assert(A.pool_menu_is("profile"))
+let menu=View{'''+pool_page+'''}
+collect(menu)
+assert(has("coding") && has("eval-kimi"))
 assert(has(A.t("Pools: ","已有 ")+1+A.t(""," 个资源池")) && has(A.t("No pools yet","还没有资源池")))
-assert(!button("pool_menu_profile").enabled && button("pool_create_account")!=nil)
+assert(button("pool_create_account")!=nil)
+// button() finds the last profile: eval-kimi.
 button("pool_create_account").on_click()
 assert(H.pool_create.account.id==octos_eval.id && A.pool_menu_is("") && H.calls.len()==1 && H.calls[0].service=="hagency.accounts.get" && H.calls[0].args.id==octos_eval.id)
 H.host_callback({is_ok:false error:"management_not_found"})
