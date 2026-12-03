@@ -28,7 +28,7 @@ pub(super) fn metadata(content: &Value) -> Option<Value> {
 
 fn source(
     content: &Value,
-) -> Result<(hagency_matrix::MediaId, Option<hagency_media::Descriptor>), &'static str> {
+) -> Result<(hagency_media::MediaId, Option<hagency_media::Descriptor>), &'static str> {
     if content["info"]["size"]
         .as_u64()
         .is_some_and(|size| size > MAX_FILE_BYTES as u64)
@@ -51,7 +51,7 @@ fn source(
             None,
         )
     };
-    let id = hagency_matrix::MediaId::new(&url).map_err(|_| "invalid_attachment")?;
+    let id = hagency_media::MediaId::new(&url).map_err(|_| "invalid_attachment")?;
     Ok((id, descriptor))
 }
 
@@ -137,7 +137,7 @@ impl AgentDevice {
 async fn download(
     mut homeserver: reqwest::Url,
     token: &str,
-    id: &hagency_matrix::MediaId,
+    id: &hagency_media::MediaId,
 ) -> Result<Vec<u8>, &'static str> {
     let mxc = id.to_mxc();
     let (server, media) = mxc
@@ -247,7 +247,7 @@ mod tests {
                 assert!(request.starts_with("GET /_matrix/client/v1/media/download/example.test/media "));
                 stream.write_all(headers.as_bytes()).await.unwrap();
             });
-            assert!(download(url, "fixture-token", &hagency_matrix::MediaId::new("mxc://example.test/media").unwrap()).await.is_err());
+            assert!(download(url, "fixture-token", &hagency_media::MediaId::new("mxc://example.test/media").unwrap()).await.is_err());
             server.await.unwrap();
         }
     }

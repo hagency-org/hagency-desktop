@@ -7,8 +7,7 @@
 //! `describeMatrixReach`:310, `verifyCallbackFromHomeserver`:470). Read-only:
 //! no credential is read, no project side is mutated, nothing is cached across
 //! requests (TS probes on every visit — a remembered "reachable" misleads).
-use super::{Error, body, failed, recheck, usage::query};
-use crate::resources::domain;
+use super::{Error, body, failed};
 use salvo::prelude::*;
 use serde::Deserialize;
 use std::time::Duration;
@@ -19,10 +18,7 @@ const PROBE_TIMEOUT_MS: u64 = 4000;
 const PROBE_BODY_MAX: usize = 64 * 1024;
 
 pub(super) fn router() -> Router {
-    Router::with_path("matrix")
-        .push(Router::with_path("probe").post(probe))
-        .push(Router::with_path("reach").get(reach))
-        .push(Router::with_path("callback-check").post(callback_check))
+    Router::with_path("matrix").push(Router::with_path("probe").post(probe))
 }
 
 // --- Pure helpers (the TS `lib/matrix-candidates.js` surface) --------------
@@ -237,7 +233,7 @@ impl ProbeClient {
 /// TS `POST /api/matrix/probe` (backend-v2.js:9666).
 #[handler]
 async fn probe(req: &mut Request, _depot: &mut Depot, res: &mut Response) {
-    if query(req, &[], 0).is_err() {
+    if req.uri().query().is_some() {
         failed(res, Error::Invalid);
         return;
     }
@@ -297,98 +293,8 @@ async fn probe(req: &mut Request, _depot: &mut Depot, res: &mut Response) {
     })));
 }
 
-/// TS `GET /api/matrix/reach` (backend-v2.js:9698).
-#[handler]
-async fn reach(_req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    let Some(store) = domain(depot, res) else {
-        return;
-    };
-    let sides = match store.project_sides().await {
-        Ok(sides) => sides,
-        Err(_) => {
-            failed(res, Error::Unavailable);
-            return;
-        }
-    };
-    if let Err(error) = recheck(depot) {
-        failed(res, error);
-        return;
-    }
-    let client = ProbeClient::new();
-    let mut homeservers = Vec::with_capacity(sides.len());
-    for side in sides {
-        // `ProjectSide.id` IS the server name (ADR-016). TS probes
-        // `originFor(side.apiBaseUrl)`; native's ProjectSide carries no
-        // apiBaseUrl, so the address is null and the probe is TS's
-        // "no probeable URL" arm — honest, and no outbound DNS to a stored
-        // name (which would also violate the sandbox's localhost-only rule).
-        let has_credential = match store.side_credential_for_transport(side.id.clone()).await {
-            Ok(credential) => credential.is_some(),
-            Err(_) => false,
-        };
-        let probe_result = probe_homeserver("", &client).await;
-        homeservers.push(serde_json::json!({
-            "serverName": side.id,
-            "url": null,
-            "source": "already recorded as a project side",
-            "alreadyASide": true,
-            "hasCredential": has_credential,
-            "sideId": side.id,
-            "probe": probe_result,
-        }));
-    }
-    // Native configures no appservice port / edge / sync intake, so report
-    // TS's honest no-config arm verbatim rather than guess an inbound path.
-    res.render(Json(serde_json::json!({
-        "homeservers": homeservers,
-        "appservice": {
-            "listening": false,
-            "port": null,
-            "inboundVia": null,
-            "reason": "HAGENCY_APPSERVICE_PORT is not set, no co-located edge is configured and no sync intake is configured, so nothing will receive your homeserver's events. Set the port, run bin/hagency-appservice-edge beside the homeserver and set HAGENCY_EDGE_URL, or set HAGENCY_APPSERVICE_SYNC_SIDE and HAGENCY_APPSERVICE_SYNC_URL.",
-            "callbackCandidates": [],
-        },
-    })));
-}
-
-/// TS `POST /api/matrix/callback-check` (backend-v2.js:9643).
-///
-/// TS asks, from inside the homeserver's own container, which of our addresses
-/// it can reach. Native configures no appservice port / co-located edge, so the
-/// honest TS answer is its "nothing to reach" arm — `verifyCallbackFromHomeserver`
-/// returns `{applicable:false, reason:'neither an appservice port nor a
-/// co-located edge is configured, so there is nothing for your homeserver to
-/// reach'}` before it even looks at the homeserver address.
-#[handler]
-async fn callback_check(req: &mut Request, _depot: &mut Depot, res: &mut Response) {
-    if query(req, &[], 0).is_err() {
-        failed(res, Error::Invalid);
-        return;
-    }
-    // The body is accepted (TS accepts an optional homeserver_url) but native
-    // never reaches the docker arm: there is no port/edge to verify against.
-    let _raw = match body(req, 4 * 1024).await {
-        Ok(raw) => raw,
-        Err(_) => {
-            failed(res, Error::Invalid);
-            return;
-        }
-    };
-    let _: Option<CallbackCheckBody> = serde_json::from_slice(&_raw).ok();
-    res.render(Json(serde_json::json!({
-        "applicable": false,
-        "reason": "neither an appservice port nor a co-located edge is configured, so there is nothing for your homeserver to reach",
-    })));
-}
-
 #[derive(Deserialize)]
 struct ProbeBody {
     server_name: Option<String>,
     url: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct CallbackCheckBody {
-    #[allow(dead_code)]
-    homeserver_url: Option<String>,
 }

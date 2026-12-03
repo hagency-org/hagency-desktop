@@ -20,9 +20,6 @@ impl UsageSource {
     pub fn id(&self) -> &str {
         &self.id
     }
-    pub(crate) fn queue_value(&self) -> (&str, &str) {
-        (&self.id, &self.identity_digest)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]

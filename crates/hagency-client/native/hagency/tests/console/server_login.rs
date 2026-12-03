@@ -725,7 +725,7 @@ async fn native_server_login_pkce_device_authorization_and_revocation() {
     });
     let f = Fixture::new("127.0.0.1:13300".parse().unwrap());
     let state = f.root.path().join("state");
-    let service = Service::new(f.app.clone().with_palpo_import(state.clone()).router());
+    let service = f.service();
     let mut denied = post("/console/server-login/start", "")
         .json(&json!({"server":fake.origin,"name":"Workstation"}))
         .send(&service)
@@ -734,7 +734,7 @@ async fn native_server_login_pkce_device_authorization_and_revocation() {
         denied.take_json::<Value>().await.unwrap()["code"],
         "local_access_required"
     );
-    let local = session(&service).await;
+    let local = f.session(&service).await;
     let (oauth_state, nonce) = start(&service, &fake, &local).await;
     let bad = callback(&service, &oauth_state, "hagency_server_login=wrong").await;
     assert!(
@@ -763,7 +763,7 @@ async fn native_server_login_pkce_device_authorization_and_revocation() {
     assert!(cookie.contains("Max-Age=900"));
     let cookie = cookie.split(';').next().unwrap().to_owned();
     assert_eq!(
-        get("/console/api/project-sides", &cookie)
+        get("/console/api/owned-agents", &cookie)
             .send(&service)
             .await
             .status_code,
@@ -815,7 +815,7 @@ async fn native_server_login_pkce_device_authorization_and_revocation() {
     let (long, nonce) = start(&service, &fake, "").await;
     let _ = callback(&service, &long, &nonce).await;
     assert_eq!(
-        get("/console/api/project-sides", &short_cookie)
+        get("/console/api/owned-agents", &short_cookie)
             .send(&service)
             .await
             .status_code,
@@ -826,18 +826,22 @@ async fn native_server_login_pkce_device_authorization_and_revocation() {
     // Background renewal validates without browser activity.
     tokio::time::sleep(std::time::Duration::from_secs(31)).await;
     assert_eq!(
-        get("/console/api/project-sides", &cookie)
+        get("/console/api/owned-agents", &cookie)
             .send(&service)
             .await
             .status_code,
         Some(StatusCode::UNAUTHORIZED)
     );
-    let hashes: Value =
-        serde_json::from_slice(&std::fs::read(state.join("console-logins.json")).unwrap()).unwrap();
+    assert!(
+        !state.join("console-logins.json").exists(),
+        "OwnerHost never persists remote or local sessions to console-logins.json"
+    );
     assert_eq!(
-        hashes["sessions"].as_array().unwrap().len(),
-        0,
-        "verified re-login revokes bootstrap authority; remote sessions never persist"
+        get("/console/api/owned-agents", &local)
+            .send(&service)
+            .await
+            .status_code,
+        Some(StatusCode::UNAUTHORIZED)
     );
     f.close().await;
     server.abort();
@@ -890,7 +894,7 @@ async fn native_server_login_background_refresh_logout_and_issuer_pin() {
     });
     let f = Fixture::new("127.0.0.1:13300".parse().unwrap());
     let service = f.service();
-    let local = session(&service).await;
+    let local = f.session(&service).await;
     let (state, nonce) = start(&service, &fake, &local).await;
     let reply = callback(&service, &state, &nonce).await;
     let cookie = reply
@@ -936,7 +940,7 @@ async fn native_server_login_background_refresh_logout_and_issuer_pin() {
     .unwrap();
     assert_eq!(pending, json!([]));
     assert_eq!(
-        get("/console/api/project-sides", &cookie)
+        get("/console/api/owned-agents", &cookie)
             .send(&service)
             .await
             .status_code,
@@ -1020,7 +1024,7 @@ async fn native_server_login_offline_logout_retries_after_restart_without_restor
     });
     let f = Fixture::new("127.0.0.1:13300".parse().unwrap());
     let service = f.service();
-    let local = session(&service).await;
+    let local = f.session(&service).await;
     let (state, nonce) = start(&service, &fake, &local).await;
     let reply = callback(&service, &state, &nonce).await;
     let cookie = reply
@@ -1056,11 +1060,18 @@ async fn native_server_login_offline_logout_retries_after_restart_without_restor
     assert_eq!(status["status"]["remoteRevocationPending"], true);
     assert!(!status.to_string().contains("secret"));
     f.console.retire();
+    drop(service);
+    let root = f.root;
+    drop(f.host);
+    drop(f.console);
     fake.state.lock().unwrap().revoke_unavailable = false;
-    let restarted = hagency::console::Console::with_state(Some(&f.root.path().join("state")))
+    let restarted = hagency::owner_host::OwnerHost::open(
+        &root.path().join("state"),
+        "127.0.0.1:13300".parse().unwrap(),
+    )
     .unwrap();
     assert!(
-        restarted.authorized_device().await.is_err(),
+        restarted.console().authorized_device().await.is_err(),
         "a persisted revoke record must never become login authority"
     );
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -1077,8 +1088,9 @@ async fn native_server_login_offline_logout_retries_after_restart_without_restor
     .await
     .expect("persisted revocations should finish after connectivity returns");
     assert_eq!(fake.state.lock().unwrap().revocations, 2);
-    restarted.retire();
-    f.close().await;
+    restarted.console().retire();
+    drop(restarted);
+    drop(root);
     server.abort();
 }
 
@@ -1129,7 +1141,7 @@ async fn native_owned_agents_user_scope_local_policy_privacy_and_lifecycle() {
     });
     let f = Fixture::new("127.0.0.1:13300".parse().unwrap());
     let service = f.service();
-    let local = session(&service).await;
+    let local = f.session(&service).await;
     assert_eq!(
         get("/console/api/owned-agents", &local)
             .send(&service)
@@ -1902,7 +1914,7 @@ async fn native_real_pasion_dcr_pkce_consent_and_user_device_grants() {
     let mut browser_cookie = String::new(); // Browser starts unauthenticated; prompt=login performs one Pasion sign-in.
     let f = Fixture::new("127.0.0.1:13300".parse().unwrap());
     let service = f.service();
-    let local = session(&service).await;
+    let local = f.session(&service).await;
     let mut start = post("/console/server-login/start", &local)
         .json(&json!({"server":base,"name":"Real native PKCE test"}))
         .send(&service)
@@ -2412,8 +2424,8 @@ async fn native_account_profiles_switch_revoke_old_tabs_and_pin_pasion_identity(
     let (other, other_server) = fixture().await;
     let f = Fixture::new("127.0.0.1:13300".parse().unwrap());
     let state = f.root.path().join("state");
-    let service = Service::new(f.app.clone().with_palpo_import(state.clone()).router());
-    let local = session(&service).await;
+    let service = f.service();
+    let local = f.session(&service).await;
     let mut stale = get("/console/server-login", "stale-browser-cookie")
         .send(&service)
         .await;
@@ -2546,7 +2558,14 @@ async fn native_account_profiles_switch_revoke_old_tabs_and_pin_pasion_identity(
             .status_code,
         Some(StatusCode::UNAUTHORIZED)
     );
-    let restarted = Service::new(f.app.clone().with_palpo_import(state).router());
+    f.console.retire();
+    drop(service);
+    let _root = f.root;
+    drop(f.host);
+    drop(f.console);
+    let restarted_host =
+        hagency::owner_host::OwnerHost::open(&state, "127.0.0.1:13300".parse().unwrap()).unwrap();
+    let restarted = Service::new(restarted_host.clone().router());
     assert_eq!(
         get("/console/api/owned-agents", &bridge)
             .send(&restarted)

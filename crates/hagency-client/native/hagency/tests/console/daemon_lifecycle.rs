@@ -130,10 +130,10 @@ async fn wait_running(home: &Path, owner: &str) {
 fn launch(
     home: &Path,
 ) -> (
-    hagency_matrix::CancellationToken,
+    tokio_util::sync::CancellationToken,
     tokio::task::JoinHandle<Result<(), host::HostError>>,
 ) {
-    let stop = hagency_matrix::CancellationToken::new();
+    let stop = tokio_util::sync::CancellationToken::new();
     let token = stop.clone();
     let path = home.to_path_buf();
     (
@@ -151,8 +151,8 @@ async fn tls_revocation_proxy(upstream: std::net::SocketAddr) -> (String, impl s
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions().unwrap()
         .with_no_client_auth().with_single_cert(
-            vec![CertificateDer::from(include_bytes!("../../../hagency-matrix/tests/fixtures/server.der").to_vec())],
-            PrivatePkcs8KeyDer::from(include_bytes!("../../../hagency-matrix/tests/fixtures/public-test-key.der").to_vec()).into(),
+            vec![CertificateDer::from(include_bytes!("../fixtures/tls/server.der").to_vec())],
+            PrivatePkcs8KeyDer::from(include_bytes!("../fixtures/tls/public-test-key.der").to_vec()).into(),
         ).unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -361,7 +361,7 @@ async fn two_authenticated_accounts_share_a_daemon_and_sign_out_independently() 
     // fixture. No system trust settings are changed.
     let tls = cfg!(target_os = "linux");
     if tls && std::env::var_os("HAGENCY_TEST_REVOCATION_TLS").is_none() {
-        let ca = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hagency-matrix/tests/fixtures/ca.pem");
+        let ca = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls/ca.pem");
         let thread = std::thread::current();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", thread.name().unwrap(), "--nocapture"])

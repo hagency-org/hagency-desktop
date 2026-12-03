@@ -394,7 +394,7 @@ impl<S: FileIo> Files<S> {
                     Ok(media) => media,
                     Err(_) => return Ok(saved.receipt()),
                 };
-                hagency_matrix::MediaId::new(&media).map_err(|_| "file_upload_outcome_unknown")?;
+                hagency_media::MediaId::new(&media).map_err(|_| "file_upload_outcome_unknown")?;
                 let mut descriptor: Value =
                     serde_json::from_slice(encrypted.descriptor().private_event_json())
                         .map_err(|_| "file_encryption_failed")?;

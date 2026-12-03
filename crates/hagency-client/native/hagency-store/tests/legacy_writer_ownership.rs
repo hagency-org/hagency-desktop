@@ -141,14 +141,6 @@ fn legacy_writer_child() {
                     legacy_writer::Error::Locked
                 ))
             ));
-            let out = root.join("forbidden-snapshot");
-            for result in [
-                hagency_store::backup::snapshot(&source, &out, 1),
-                hagency_store::backup::restore(&out, &source),
-            ] {
-                assert!(matches!(result, Err(Error::Locked)));
-            }
-            assert!(!out.exists());
         }
         #[cfg(feature = "test-support")]
         "canonical" => {

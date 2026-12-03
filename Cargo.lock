@@ -4743,20 +4743,13 @@ dependencies = [
  "getrandom 0.3.4",
  "hagency-agent-local",
  "hagency-core",
- "hagency-execution",
  "hagency-files",
- "hagency-matrix",
  "hagency-media",
- "hagency-media-store",
  "hagency-metering",
- "hagency-palpo",
  "hagency-platform",
  "hagency-runtime",
  "hagency-store",
- "http-body-util",
  "httpdate",
- "hyper",
- "hyper-util",
  "lopdf",
  "matrix-sdk",
  "matrix-sdk-crypto",
@@ -4772,6 +4765,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-util",
  "toml 1.1.5+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
@@ -4816,28 +4810,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hagency-execution"
-version = "0.1.0"
-dependencies = [
- "cap-fs-ext",
- "cap-std",
- "hagency-core",
- "hagency-files",
- "hagency-metering",
- "hagency-platform",
- "hagency-runtime",
- "hagency-store",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.20",
- "tokio",
- "tracing",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "hagency-files"
 version = "0.1.0"
 dependencies = [
@@ -4848,71 +4820,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "hagency-matrix"
-version = "0.1.0"
-dependencies = [
- "getrandom 0.3.4",
- "hagency-core",
- "hagency-execution",
- "hagency-matrix-format",
- "hagency-media",
- "hagency-media-store",
- "hagency-store",
- "http",
- "matrix-sdk-base",
- "matrix-sdk-common",
- "matrix-sdk-crypto",
- "matrix-sdk-sqlite",
- "matrix-sdk-store-encryption",
- "reqwest 0.12.28",
- "ruma",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.20",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "hagency-matrix-format"
-version = "0.1.0"
-dependencies = [
- "idna 1.1.0",
- "linkify",
- "markdown",
- "mdurl",
- "serde",
- "serde_json",
- "thiserror 2.0.20",
- "unicode-general-category",
-]
-
-[[package]]
 name = "hagency-media"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "hagency-files",
  "matrix-sdk-crypto",
+ "ruma-common",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.20",
-]
-
-[[package]]
-name = "hagency-media-store"
-version = "0.1.0"
-dependencies = [
- "cap-fs-ext",
- "cap-std",
- "hagency-files",
- "hagency-media",
- "hagency-store",
- "sha2 0.10.9",
- "thiserror 2.0.20",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4936,21 +4854,6 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode-segmentation 1.13.3",
-]
-
-[[package]]
-name = "hagency-palpo"
-version = "0.1.0"
-dependencies = [
- "hagency-core",
- "hagency-store",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "thiserror 2.0.20",
- "time",
- "tokio",
- "tokio-util",
 ]
 
 [[package]]
@@ -5655,16 +5558,6 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 
 [[package]]
 name = "idna"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e14ddfc70884202db2244c223200c204c2bda1bc6e0998d11b5e024d657209e6"
-dependencies = [
- "unicode-bidi 0.3.18 (registry+https://github.com/rust-lang/crates.io-index)",
- "unicode-normalization",
-]
-
-[[package]]
-name = "idna"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
@@ -6276,7 +6169,7 @@ dependencies = [
  "futures-io",
  "futures-util",
  "httpdate",
- "idna 1.1.0",
+ "idna",
  "mime",
  "nom 8.0.0",
  "percent-encoding",
@@ -7363,15 +7256,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e2e65a1a2e43cfcb47a895c4c8b10d1f4a61097f9f254f183aee60cad9c651d"
 
 [[package]]
-name = "markdown"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5cab8f2cadc416a82d2e783a1946388b31654d391d1c7d92cc1f03e295b1deb"
-dependencies = [
- "unicode-id",
-]
-
-[[package]]
 name = "markup5ever"
 version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7829,17 +7713,6 @@ checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
 dependencies = [
  "cfg-if",
  "digest 0.10.7",
-]
-
-[[package]]
-name = "mdurl"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5736ba45bbac8f7ccc99a897f88ce85e508a18baec973a040f2514e6cdbff0d2"
-dependencies = [
- "idna 0.3.0",
- "once_cell",
- "regex",
 ]
 
 [[package]]
@@ -13292,7 +13165,6 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
- "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
@@ -13851,18 +13723,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce61d488bcdc9bc8b5d1772c404828b17fc481c0a582b5581e95fb233aef503e"
 
 [[package]]
-name = "unicode-general-category"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2281c8c1d221438e373249e065ca4989c4c36952c211ff21a0ee91c44a3869e7"
-
-[[package]]
-name = "unicode-id"
-version = "0.3.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70ba288e709927c043cbe476718d37be306be53fb1fafecd0dbe36d072be2580"
-
-[[package]]
 name = "unicode-ident"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13999,7 +13859,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
 dependencies = [
  "form_urlencoded",
- "idna 1.1.0",
+ "idna",
  "percent-encoding",
  "serde",
  "serde_derive",

@@ -389,9 +389,6 @@ def main():
     run("native-current-profile", ["cargo", "test", "--locked", "-p", "hagency-store", "--features", "shared-budget-execution,resource-adoption", "--lib", "current_profile", "--", "--test-threads=1"], cwd=CLIENT, rust_tests=True)
     run("native-current-management-contracts", ["cargo", "test", "--locked", "-p", "hagency-store", "--features", "shared-budget-execution,resource-adoption", "--lib", "current_management_", "--", "--test-threads=1"], cwd=CLIENT, rust_tests=True)
     run("native-current-approval-cards", ["cargo", "test", "--locked", "-p", "hagency-store", "--features", "shared-budget-execution,resource-adoption", "--test", "approvals", "card::", "--", "--test-threads=1"], cwd=CLIENT, rust_tests=True)
-    run("native-current-approval-delivery", ["cargo", "test", "--locked", "-p", "hagency-matrix", "--lib", "approval_", "--", "--test-threads=1"], cwd=CLIENT, rust_tests=True)
-    run("native-current-room-custody", ["cargo", "test", "--locked", "-p", "hagency-matrix", "--lib", "native_provisioning_inline_rooms", "--", "--test-threads=1"], cwd=CLIENT, rust_tests=True)
-    run("native-token-reattach", ["cargo", "test", "--locked", "-p", "hagency-matrix", "--test", "token_provision", "native_token_account_reattach_only_reads", "--", "--test-threads=1"], cwd=CLIENT, rust_tests=True)
     run("native-profile-edit-contract", ["cargo", "test", "--locked", "-p", "hagency", "--features", "shared-budget-execution,resource-adoption", "--lib", "personal_model_digest_protocol", "--", "--test-threads=1"], cwd=CLIENT, rust_tests=True)
     run("native-current-device-setup", ["cargo", "test", "--locked", "-p", "hagency", "--features", "shared-budget-execution,resource-adoption", "--lib", "device_setup::tests", "--", "--test-threads=1"], cwd=CLIENT, rust_tests=True)
     run("native-current-management-intents", ["cargo", "test", "--locked", "-p", "hagency-store", "--features", "shared-budget-execution,resource-adoption", "--test", "management_intents", "--", "--test-threads=1"], cwd=CLIENT, rust_tests=True)
@@ -467,7 +464,6 @@ def main():
         ("native-control-cancel-requeue", "canceled_action_membership_lookup_requeues_the_entire_taken_batch"),
         ("native-current-runtime-intents", "obsolete_runtime_intents_do_not_restore_or_block_a_fresh_start_or_stop"),
         ("native-current-service-options", "obsolete_service_preferences_reset_before_current_options_are_saved"),
-        ("native-fleet-atomic-identity", "native_fleet_identity"),
         ("native-current-tool-receipts", "native_tool_grant"),
         ("native-current-binding-receipts", "native_approval_binding"),
         ("native-current-policy-receipts", "native_execution_policy"),

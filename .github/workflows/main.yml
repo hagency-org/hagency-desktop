@@ -79,17 +79,16 @@ jobs:
       # tools/parallel-tests.py builds each selection as cargo test does and
       # then starts every test program once, as cargo test does, several
       # programs at a time. The tests of one program still share one process
-      # and run one after another (RUST_TEST_THREADS above). Only the unit
-      # tests of hagency-matrix, the longest program, run as several
-      # processes: none of them chooses the process's writer root, so none
-      # depends on which of them ran first.
+      # and run one after another (RUST_TEST_THREADS above). The unit tests of
+      # hagency run as several processes, each starting with the writer-root
+      # initializer test.
       #
       # The workspace selection builds each package with its default
       # features, so the tests of shared work that hagency and hagency-store
       # keep behind features run only in the last two selections.
       - name: Library tests, several test programs at a time
         run: >-
-          python3 ../../tools/parallel-tests.py --split hagency_matrix,hagency
+          python3 ../../tools/parallel-tests.py --split hagency
           --first _process_writer_root::is_selected_before_any_other_test --
           --locked --workspace --all-targets --
           --skip native_codex_real_app_server --skip native_two_agent_qualification_records_its_evidence

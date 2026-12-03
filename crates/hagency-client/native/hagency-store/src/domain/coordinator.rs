@@ -47,11 +47,6 @@ pub struct ResourceContributionCommand {
     pub(super) grant: ResourceGrant,
     pub(super) gate: crate::ResourcePublicationCommand,
 }
-impl ResourceContributionCommand {
-    pub(crate) fn weight(&self) -> Result<u32, Error> {
-        u32::try_from(serialize(&self.grant)?.len() + 256).map_err(|_| Error::Capacity)
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -623,56 +618,6 @@ impl DomainRepository {
         Ok(agent)
     }
 
-    pub fn coordinator_updates(
-        &self,
-        identity: &crate::outbound::RegistrationIdentity,
-    ) -> Result<Vec<Value>, Error> {
-        self.check_publication_registration(identity)?;
-        let mut rows = self.db.prepare("SELECT id,digest,payload FROM coordinator_publications WHERE engagement_id=?1 ORDER BY CASE WHEN id='engagement_authority' THEN 0 WHEN id LIKE 'resource_%' THEN 1 WHEN id LIKE 'project_%' THEN 2 ELSE 3 END,id LIMIT 100")?;
-        let mut result = Vec::new();
-        let mut bytes = 0usize;
-        for row in rows.query_map([&identity.fleet_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })? {
-            let (id, digest, raw) = row?;
-            bytes += raw.len();
-            if bytes > 256 * 1024 {
-                break;
-            }
-            let payload: Value = serde_json::from_str(&raw)?;
-            result.push(json!({"id":id,"digest":digest,"payload":payload}));
-        }
-        Ok(result)
-    }
-
-    pub fn acknowledge_coordinator_updates(
-        &mut self,
-        identity: &crate::outbound::RegistrationIdentity,
-        updates: &[Value],
-    ) -> Result<(), Error> {
-        self.check_publication_registration(identity)?;
-        if updates.len() > 100 {
-            return Err(Error::Capacity);
-        }
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for update in updates {
-            let id = update["id"]
-                .as_str()
-                .ok_or(InvalidInput("missing publication id"))?;
-            let digest = update["digest"]
-                .as_str()
-                .ok_or(InvalidInput("missing publication digest"))?;
-            tx.execute("DELETE FROM coordinator_publications WHERE engagement_id=?1 AND id=?2 AND digest=?3",params![identity.fleet_id,id,digest])?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
     /// Called only by authenticated local resource-owner setup, never by a
     /// command received from Palpo. The owner explicitly delegates this role.
     pub fn configure_coordinator(&mut self, value: &ServerEngagement) -> Result<(), Error> {

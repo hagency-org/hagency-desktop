@@ -52,7 +52,7 @@ pub fn default_home() -> Result<PathBuf, HostError> {
 /// hosting intent is preserved and the owner is suspended, not signed out.
 pub async fn run(
     home: &Path,
-    shutdown: hagency_matrix::CancellationToken,
+    shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), HostError> {
     use std::collections::HashMap;
     use std::sync::RwLock;
@@ -539,7 +539,7 @@ mod tests {
         let temp = short_home();
         let base = temp.path().join("daemon");
         let start = || {
-            let shutdown = hagency_matrix::CancellationToken::new();
+            let shutdown = tokio_util::sync::CancellationToken::new();
             let (path, token) = (base.clone(), shutdown.clone());
             (shutdown, tokio::spawn(async move { run(&path, token).await }))
         };
@@ -608,7 +608,7 @@ mod tests {
             "@owner:unavailable.invalid",
         )
         .unwrap();
-        let shutdown = hagency_matrix::CancellationToken::new();
+        let shutdown = tokio_util::sync::CancellationToken::new();
         let task = {
             let home = home.clone();
             let shutdown = shutdown.clone();
@@ -637,7 +637,7 @@ mod tests {
     async fn run_serves_an_unenrolled_daemon_and_detaching_controllers_change_nothing() {
         let temp = short_home();
         let home = temp.path().join("d");
-        let shutdown = hagency_matrix::CancellationToken::new();
+        let shutdown = tokio_util::sync::CancellationToken::new();
         let task = {
             let (home, shutdown) = (home.clone(), shutdown.clone());
             tokio::spawn(async move { run(&home, shutdown).await })
@@ -658,7 +658,7 @@ mod tests {
         );
         // A second daemon on the same home is refused while the first runs.
         assert!(matches!(
-            run(&home, hagency_matrix::CancellationToken::new()).await,
+            run(&home, tokio_util::sync::CancellationToken::new()).await,
             Err(HostError::Home(HomeError::AlreadyRunning))
         ));
         // Local enrollment and sign-out also require the home lock.

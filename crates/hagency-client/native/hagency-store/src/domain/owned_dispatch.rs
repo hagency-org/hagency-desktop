@@ -579,60 +579,6 @@ impl DomainRepository {
         Ok(value.task)
     }
 
-    pub(crate) fn complete_owned_clock(
-        &mut self,
-        cap: &RunnerCapability,
-        expected: &str,
-        output: &serde_json::Value,
-        clock: impl FnOnce() -> Result<u64, Error>,
-    ) -> Result<Task, Error> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = clock()?;
-        let value = scope(&tx, cap, now, &["started"])?;
-        super::accounts::check_resource(&tx, value.resource())?;
-        if value.fingerprint != expected {
-            return Err(Error::RunnerAuthority);
-        }
-        execution::complete_in_transaction(&tx, cap, output, now)?;
-        tx.commit()?;
-        Ok(value.task)
-    }
-
-    pub(crate) fn renew_owned_clock(
-        &mut self,
-        cap: &RunnerCapability,
-        expected: &str,
-        lease_ms: u64,
-        clock: impl FnOnce() -> Result<u64, Error>,
-    ) -> Result<Task, Error> {
-        if !(1..=300_000).contains(&lease_ms) {
-            return Err(Error::Capacity);
-        }
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = clock()?;
-        let value = scope(&tx, cap, now, &["started"])?;
-        super::accounts::check_resource(&tx, value.resource())?;
-        if value.fingerprint != expected || now > hagency_core::JSON_SAFE_MAX - lease_ms {
-            return Err(Error::RunnerAuthority);
-        }
-        tx.execute(
-            "UPDATE runner_dispatches SET lease_until=MIN(?2,capability_until) WHERE id=?1",
-            params![cap.dispatch_id, now + lease_ms],
-        )?;
-        // The renewal's own mark (ADR-181 point 6): what a later loss says
-        // it was judged from.
-        tx.execute(
-            "UPDATE runner_attempts SET last_renew_at=?3 WHERE dispatch_id=?1 AND fence=?2",
-            params![cap.dispatch_id, cap.fence, now],
-        )?;
-        tx.commit()?;
-        Ok(value.task)
-    }
-
     /// Host-only backend selection metadata. Authenticate the full original
     /// attempt, including historical expired/fenced attempts, without granting
     /// current execution, file IO or inspection of any other attempt's rows.
