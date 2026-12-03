@@ -1,20 +1,16 @@
 //! Native execution handoff. The script selects only an original assignment;
 //! the trusted panel alone holds and consumes a native prepared start.
 use super::*;
-pub(crate) const LIST: &str = "hagency.execution.assignments";
 pub(crate) const REVIEW: &str = "hagency.execution.review";
 pub(crate) const RESUME: &str = "hagency.execution.resume";
 
+#[cfg(any(feature = "shared-successors", test))]
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Selection {
     assignment_id: String,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Query {
-    after: Option<String>,
-}
+#[cfg(any(feature = "shared-successors", test))]
 fn key(id: &str) -> Result<(), String> {
     if id.is_empty()
         || id.len() > 128
@@ -26,6 +22,7 @@ fn key(id: &str) -> Result<(), String> {
     }
     Ok(())
 }
+#[cfg(any(feature = "shared-successors", test))]
 impl Selection {
     pub(super) fn parse(args: Value) -> Result<Self, String> {
         let input: Self = parse(args)?;
@@ -179,51 +176,6 @@ mod enabled {
         }
     }
 }
-impl Host {
-    pub(super) async fn execution_assignments(
-        &self,
-        lease: &Lease,
-        args: Value,
-    ) -> Result<Value, String> {
-        let query: Query = parse(args)?;
-        if let Some(after) = &query.after {
-            key(after)?
-        }
-        let account = self.check(lease)?;
-        lease.authorize(&account, LIST, None)?;
-        #[cfg(not(feature = "shared-successors"))]
-        return Ok(
-            json!({"supported":false,"reason":"shared_successors_disabled","items":[],"nextAfter":null}),
-        );
-        #[cfg(feature = "shared-successors")]
-        {
-            let service = crate::hagency::backend::Service::for_current()?;
-            let page = service.list_shared_successors(query.after).await;
-            self.check(lease)?;
-            lease.authorize(&account, LIST, None)?;
-            match page {
-                Ok(page) => {
-                    let mut v =
-                        serde_json::to_value(page).map_err(|_| "invalid_management_response")?;
-                    v["supported"] = json!(true);
-                    v["observedAtUtc"] = json!(chrono::Utc::now().to_rfc3339());
-                    rinx_miniapp_core::bounded_reply(v)
-                }
-                Err(code)
-                    if matches!(
-                        code.as_str(),
-                        "shared_successors_disabled"
-                            | "current_profile_required"
-                            | "adopted_executor_device_reauthorization_required"
-                    ) =>
-                {
-                    Ok(json!({"supported":false,"reason":code,"items":[],"nextAfter":null}))
-                }
-                Err(code) => Err(code),
-            }
-        }
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,7 +238,6 @@ mod tests {
         for id in ["", "../foreign", "with space"] {
             assert!(Selection::parse(json!({"assignmentId":id})).is_err())
         }
-        assert!(parse::<Query>(json!({"limit":1000})).is_err());
         let authority = rinx_miniapp_core::SessionAuthority::default();
         let lease = authority.issue(
             InstanceId {
@@ -295,12 +246,12 @@ mod tests {
                 room: None,
                 generation: 1,
             },
-            [LIST.into(), REVIEW.into(), RESUME.into()].into(),
+            [REVIEW.into(), RESUME.into()].into(),
             Default::default(),
             Instant::now() + Duration::from_secs(30),
         );
         assert!(super::super::permissions(&lease).is_empty());
-        for cap in [LIST, REVIEW, RESUME] {
+        for cap in [REVIEW, RESUME] {
             assert!(octosense_app_contract::hagency::SERVICES.contains(&cap));
             assert!(lease.authorize("@other:test", cap, None).is_err());
         }

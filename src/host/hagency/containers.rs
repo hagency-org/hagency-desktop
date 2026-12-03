@@ -93,54 +93,6 @@ pub(super) fn created_first(owner: &str, command_id: &str, chosen: bool, reply: 
     }
 }
 
-/// The saved-request operations that create a pool.
-fn creates_a_pool(operation: &Value) -> bool {
-    matches!(operation.as_str(), Some("enroll_account_resource" | "create_resource_configuration"))
-}
-
-/// A saved request applied again: `{operation, data}`. A pool it created
-/// keeps the container choice made with it.
-pub(super) fn recovered(owner: &str, command_id: &str, reply: &mut Value) {
-    if reply.get("operation").is_some_and(creates_a_pool)
-        && let Some(data) = reply.get_mut("data")
-    {
-        created(owner, command_id, data);
-    }
-}
-
-/// A saved request as the pending list reads it, with the reply recorded for
-/// it. If the app stopped between creating a pool and listing it, this is
-/// where the choice is picked up again: the list is read whenever the
-/// package opens, before its owner can publish the pool.
-pub(super) fn recorded(owner: &str, command_id: &str, operation: &Value, reply: &Value) {
-    if creates_a_pool(operation)
-        && reply.get("kind").and_then(Value::as_str) == Some("success")
-        && let Some(data) = reply.get("data")
-    {
-        created(owner, command_id, &mut data.clone());
-    }
-}
-
-/// `hagency.session` says whether a pool can be created with containers
-/// chosen, so the page offers the choice only where the Hosting screen
-/// offers each pool's switch. Display only: it authorizes nothing.
-pub(super) fn display(service: &str, mut value: Value) -> Value {
-    if service != "hagency.session" {
-        return value;
-    }
-    let offered = OFFERED
-        && crate::hagency::backend::Service::for_current()
-            .and_then(|service| service.account())
-            .is_ok_and(|account| hosting::containers_offered(&account));
-    session_fields(&mut value, offered);
-    value
-}
-fn session_fields(value: &mut Value, offered: bool) {
-    if offered && let Some(object) = value.as_object_mut() {
-        object.insert("poolContainers".into(), json!(true));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,40 +111,13 @@ mod tests {
     }
 
     #[test]
-    fn the_session_says_where_the_choice_is_offered_and_other_replies_are_left() {
-        let mut session = json!({"protocol":"p"});
-        session_fields(&mut session, false);
-        assert_eq!(session, json!({"protocol":"p"}));
-        session_fields(&mut session, true);
-        assert_eq!(session, json!({"protocol":"p","poolContainers":true}));
-        // No account is signed in here: nothing is offered.
-        assert_eq!(display("hagency.session", json!({"protocol":"p"})), json!({"protocol":"p"}));
-        assert_eq!(display("hagency.resources.list", json!({"resources":[]})), json!({"resources":[]}));
+    fn review_line_is_single_line_and_localized() {
         for language in [crate::i18n::Language::Chinese, crate::i18n::Language::English] {
             let line = review_line(language);
             assert!(!line.contains('\n') && line.chars().count() < 100, "{line}");
         }
         assert!(review_line(crate::i18n::Language::Chinese).contains("容器"));
         assert!(review_line(crate::i18n::Language::English).contains("container"));
-    }
-
-    #[test]
-    fn only_a_creation_carries_a_pool_to_list() {
-        for operation in ["enroll_account_resource", "create_resource_configuration"] {
-            assert!(creates_a_pool(&json!(operation)), "{operation}");
-        }
-        for operation in [json!("rename_resource"), json!("edit_local_resource"), json!("publish_resource"), json!(null), json!(7)] {
-            assert!(!creates_a_pool(&operation), "{operation}");
-        }
-        // Nothing here is signed in, so nothing is listed and replies stay as
-        // they are, whatever they carry.
-        let mut reply = json!({"operation":"enroll_account_resource","data":{"resourceId":"resource_1"}});
-        let before = reply.clone();
-        recovered("@owner:test", "command-1", &mut reply);
-        assert_eq!(reply, before);
-        recorded("@owner:test", "command-1", &json!("enroll_account_resource"), &json!({"kind":"success","data":{"resourceId":"resource_1"}}));
-        recorded("@owner:test", "command-1", &json!("enroll_account_resource"), &json!({"kind":"failure","data":{"status":409,"code":"c"}}));
-        recorded("@owner:test", "command-1", &json!("enroll_account_resource"), &Value::Null);
     }
 
     #[test]

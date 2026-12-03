@@ -141,10 +141,6 @@ def order_faults(ran, output, listed):
             faults.append("a check listed after the probe build was not handed the kept probes")
         elif not before and probes and r["start"] < probes[0]["end"]:
             faults.append("a check listed after the probe build started before it ended")
-    vm = [r for r in ran if "tools/hagency-script-review/Cargo.toml" in r["args"]]
-    for r in ran:
-        if r["program"] == "python3" and r["args"][0].startswith("apps/hagency/tests/") and vm and r["start"] < vm[0]["end"]:
-            faults.append("a script check started before the script VM was built")
     return faults
 
 
@@ -170,8 +166,8 @@ def main():
         expect("one after another: order rules hold", not order_faults(ran, output, listed), order_faults(ran, output, listed)[:3])
         times = {row["check"]: row for row in report}
         expect("each row carries its seconds, and Cargo's build time where Cargo ran",
-               all(row["seconds"] >= 0 for row in report) and times["budget-host"]["build_seconds"] == 62.0
-               and times["owner-source-pins"]["build_seconds"] == 0, times["budget-host"])
+               all(row["seconds"] >= 0 for row in report) and times["native-hagency-workspace"]["build_seconds"] == 62.0
+               and times["owner-source-pins"]["build_seconds"] == 0, times["native-hagency-workspace"])
         serial = commands(ran)
 
         done, ran, report = fixture.run("--jobs", "6")
@@ -221,12 +217,6 @@ def main():
         done, ran, report = fixture.run("--jobs", "4", "--start-at", "native-claude-runtime-protocol", fresh=False)
         expect("resuming after the probe build still hands on the kept probe",
                done.returncode == 0 and ran and all(r["probe"] == str(output / "programs/hagency-managed-runtime-probe") for r in ran),
-               done.stderr[-300:])
-
-        done, ran, report = fixture.run("--jobs", "6", fail="tools/hagency-script-review/Cargo.toml")
-        expect("no script check runs when the script VM does not build",
-               "script-vm.log; no release" in done.stderr
-               and not any(r["program"] == "python3" and r["args"][0].startswith("apps/hagency/tests/") for r in ran),
                done.stderr[-300:])
 
         done, ran, report = fixture.run("--jobs", "6", fail="--message-format=json")

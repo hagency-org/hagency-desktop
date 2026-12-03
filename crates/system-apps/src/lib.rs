@@ -8,10 +8,12 @@ use std::{
 };
 
 pub const ARTICLE_ID: &str = "org.octosense.article-editor";
+pub const HAGENCY_ID: &str = octosense_app_contract::hagency::APP_ID;
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum NativeApp {
     ArticleEditor,
+    Hagency,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -182,6 +184,9 @@ pub fn pack(root: &Path) -> Result<PackedCatalog, String> {
             Some(NativeApp::ArticleEditor) if manifest.id != ARTICLE_ID => {
                 return Err("Native entry and stable app id disagree".into());
             }
+            Some(NativeApp::Hagency) if manifest.id != HAGENCY_ID => {
+                return Err("Native entry and stable app id disagree".into());
+            }
             Some(_)
                 if files
                     .iter()
@@ -189,7 +194,9 @@ pub fn pack(root: &Path) -> Result<PackedCatalog, String> {
             {
                 return Err("Native bundle cannot supply executable script".into());
             }
-            None if manifest.id == ARTICLE_ID => return Err("Reserved native app id".into()),
+            None if manifest.id == ARTICLE_ID || manifest.id == HAGENCY_ID => {
+                return Err("Reserved native app id".into());
+            }
             None if !files
                 .iter()
                 .any(|f| matches!(f.path.as_str(), "main.splash" | "page.card")) =>

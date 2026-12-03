@@ -11,6 +11,8 @@ pub fn invalidate_sessions() {
     crate::octos_service::revoke_account();
     // And the assistant's waiting and running calls.
     crate::assistant::invalidate();
+    // And the native Hagency workspace clients.
+    crate::hagency::workspace::invalidate_sessions();
 }
 
 /// A lease for one assistant request: the app `assistant`, this account,

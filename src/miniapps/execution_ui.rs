@@ -482,10 +482,9 @@ mod enabled {
                 p.flow.active(),
                 p.flow.assignment(),
             );
-            splash_host_respond(
+            respond_sheet_host(
                 cx,
-                p.reply.0,
-                p.reply.1,
+                p.reply,
                 result.as_ref().map(String::as_str).map_err(String::as_str),
             );
             self.present_execution_confirmation(cx);

@@ -1,7 +1,5 @@
-//! This device's time zone, named one way for the mini app's pages and the
-//! native confirmation windows, so a time on the pool's page and the same time
-//! in a window read alike: 「11 月 1 日 08:00（北京时间）」.
-use serde_json::{Value, json};
+//! This device's time zone, named one way across native confirmation windows,
+//! so a time reads alike everywhere: 「11 月 1 日 08:00（北京时间）」.
 
 /// IANA names of China's one time zone, said 「北京时间」 while at UTC+8.
 const BEIJING: [&str; 5] = ["Asia/Shanghai", "Asia/Chongqing", "Asia/Chungking", "Asia/Harbin", "PRC"];
@@ -46,21 +44,6 @@ pub(crate) fn label(ms: Option<u64>) -> String {
     let (en, zh) = label_for(zone_name().as_deref(), offset_minutes(ms));
     if crate::i18n::language() == crate::i18n::Language::Chinese { zh } else { en }
 }
-/// `hagency.session` gains the device's offset and the zone's label in both
-/// languages, so the page can show its times as the windows do. Display
-/// only: nothing here is sent anywhere or authorizes anything.
-pub(super) fn display(service: &str, mut value: Value) -> Value {
-    if service != "hagency.session" {
-        return value;
-    }
-    let offset = offset_minutes(None);
-    let (en, zh) = label_for(zone_name().as_deref(), offset);
-    if let Some(object) = value.as_object_mut() {
-        object.insert("localUtcOffsetMinutes".into(), json!(offset));
-        object.insert("localZoneLabel".into(), json!({"en": en, "zh": zh}));
-    }
-    value
-}
 
 #[cfg(test)]
 mod tests {
@@ -79,20 +62,5 @@ mod tests {
         assert_eq!(label_for(Some("Asia/Kolkata"), 330).0, "UTC+5:30");
         assert_eq!(label_for(Some("America/St_Johns"), -150).0, "UTC-2:30");
         assert_eq!(label_for(Some("Asia/Kathmandu"), 345).1, "UTC+5:45");
-    }
-    #[test]
-    fn only_the_session_reply_gains_the_local_zone() {
-        let session = display("hagency.session", json!({"protocol": "hagency-management-v1", "account": "@owner:test"}));
-        assert_eq!(session["protocol"], "hagency-management-v1");
-        let offset = session["localUtcOffsetMinutes"].as_i64().expect("offset");
-        assert!((-14 * 60..=14 * 60).contains(&offset));
-        assert_eq!(offset, i64::from(offset_minutes(None)));
-        let label = &session["localZoneLabel"];
-        assert!(label["en"].as_str().is_some_and(|en| !en.is_empty()));
-        assert!(label["zh"].as_str().is_some_and(|zh| !zh.is_empty()));
-        for service in ["hagency.alerts.list", "hagency.resources.get", "hagency.grants.applicants"] {
-            let other = display(service, json!({"a": 1}));
-            assert_eq!(other, json!({"a": 1}), "{service}");
-        }
     }
 }

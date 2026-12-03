@@ -15,6 +15,9 @@ use makepad_widgets::{*, next_frame_gate::NextFrameGates};
 use super::ui::{MiniAppsAction, MiniAppsPanelRef, MiniAppsPanelWidgetExt};
 use crate::hagency::ui::{HagencyAction, HagencyPanelWidgetExt};
 use crate::hagency::owner_dashboard::OwnerDashboardHostWidgetExt;
+use crate::hagency::workspace::{
+    HagencyWorkspaceAction, HagencyWorkspaceRef, HagencyWorkspaceWidgetExt, RoleWorkspace,
+};
 use crate::shared::web_browser::{WebBrowserAction, WebBrowserRef, WebBrowserWidgetRefExt};
 use crate::article_app::{ArticleAction, ArticlePanelWidgetRefExt};
 use crate::shared::navigation_bar_button::NavigationBarButtonWidgetExt;
@@ -47,6 +50,7 @@ script_mod! {
             hosting := ManagementTab {label.text: #(crate::i18n::tr("Hosting")) label.i18n_text: "Hosting"}
         }
         owner_host := OwnerDashboardHost {visible: false}
+        hagency_workspace := HagencyWorkspace {visible: false}
         mini_apps_panel := MiniAppsPanel {
             // A window's caption bar sits above the panel.
             padding: Inset{top: 12 right: 20 bottom: 20 left: 20}
@@ -110,6 +114,12 @@ pub struct MiniAppsSurface {
     /// A tab host supplies the hosting switch in its existing header.
     #[rust]
     header_navigation: bool,
+    /// Native first-party Hagency workspace active instead of Splash mini-app.
+    #[rust]
+    native_hagency: bool,
+    /// Trusted native confirmation sheet currently overlaid via `mini_apps_panel`.
+    #[rust]
+    native_sheet_active: bool,
 }
 
 impl ScriptHook for MiniAppsSurface {
@@ -144,6 +154,42 @@ impl Widget for MiniAppsSurface {
         }
         let emitted = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
         for action in emitted {
+            if let Some(ws_action) = action.downcast_ref::<HagencyWorkspaceAction>().cloned() {
+                match ws_action {
+                    HagencyWorkspaceAction::OpenHosting => {
+                        self.owner_page = true;
+                        self.update_page(cx);
+                    }
+                    HagencyWorkspaceAction::OpenLocalAgents(Some(agent_id)) => {
+                        self.hagency_action(cx, &HagencyAction::OpenAgent { agent_id });
+                    }
+                    HagencyWorkspaceAction::OpenLocalAgents(None) => {
+                        self.hagency_action(cx, &HagencyAction::OpenAgents);
+                    }
+                    HagencyWorkspaceAction::OpenLocalSpaces => {
+                        self.hagency_action(cx, &HagencyAction::OpenProjects);
+                    }
+                    HagencyWorkspaceAction::OpenNativeSheet(req) => {
+                        match self.panel(cx).open_native_hagency_sheet(cx, &req) {
+                            Ok(()) => {
+                                self.native_sheet_active = true;
+                                self.update_page(cx);
+                            }
+                            Err(err) => {
+                                self.workspace(cx).on_native_sheet_completed(cx, false, &err);
+                            }
+                        }
+                    }
+                    HagencyWorkspaceAction::Close => cx.action(MiniAppsAction::Close),
+                }
+                continue;
+            }
+            if let Some(MiniAppsAction::NativeSheetCompleted { ok, message }) = action.downcast_ref() {
+                self.native_sheet_active = self.panel(cx).has_active_native_sheet();
+                self.workspace(cx).on_native_sheet_completed(cx, *ok, message);
+                self.update_page(cx);
+                continue;
+            }
             let close = match self.native.as_ref().map(|(kind, _)| kind) {
                 Some(SurfaceKey::Reader) => matches!(action.downcast_ref(), Some(WebBrowserAction::Close)),
                 Some(SurfaceKey::Articles) => matches!(action.downcast_ref(), Some(ArticleAction::Close)),
@@ -164,6 +210,9 @@ impl Widget for MiniAppsSurface {
 }
 
 impl MiniAppsSurface {
+    fn workspace(&self, cx: &mut Cx) -> HagencyWorkspaceRef {
+        self.view.hagency_workspace(cx, ids!(hagency_workspace))
+    }
     fn is_agent(&self, cx: &mut Cx) -> bool {
         self.agent_surface || self.panel(cx).current_app().is_some_and(|(id, _)| id == super::palpo::APP_ID)
     }
@@ -174,11 +223,21 @@ impl MiniAppsSurface {
     fn update_page(&mut self, cx: &mut Cx) {
         let owner_available = self.is_agent(cx) && self.management_page.is_none() && self.native.is_none();
         let owner_visible = owner_available && self.owner_page;
+        let show_native_workspace = self.native_hagency
+            && self.management_page.is_none()
+            && self.native.is_none()
+            && !owner_visible
+            && !self.native_sheet_active;
+        let show_mini_apps_panel = self.management_page.is_none()
+            && self.native.is_none()
+            && !owner_visible
+            && (!self.native_hagency || self.native_sheet_active);
         self.view.navigation_bar_button(cx, ids!(owner_navigation.manage)).set_selected(cx, !owner_visible);
         self.view.navigation_bar_button(cx, ids!(owner_navigation.hosting)).set_selected(cx, owner_visible);
         self.view.widget(cx, ids!(owner_navigation)).set_visible(cx, owner_available && !self.header_navigation);
         self.view.widget(cx, ids!(owner_host)).set_visible(cx, owner_visible);
-        self.view.widget(cx, ids!(mini_apps_panel)).set_visible(cx, self.management_page.is_none() && self.native.is_none() && !owner_visible);
+        self.view.widget(cx, ids!(hagency_workspace)).set_visible(cx, show_native_workspace);
+        self.view.widget(cx, ids!(mini_apps_panel)).set_visible(cx, show_mini_apps_panel);
         self.view.widget(cx, ids!(management_panel)).set_visible(cx, self.management_page.is_some());
         self.view.view(cx, ids!(management_navigation)).set_visible(cx, self.management_page.is_some());
         self.view.label(cx, ids!(management_navigation.context)).set_text(cx, crate::i18n::tr(
@@ -242,22 +301,85 @@ impl MiniAppsSurface {
             self.close(cx);
             return;
         }
-        // Re-selecting Agent preserves both its script page and any native
-        // management page opened over it, including unsaved form values.
+        // Re-selecting Agent preserves both its workspace/script page and any
+        // native management page opened over it, including unsaved form values.
         if matches!(action, MiniAppsAction::OpenAgent)
             && self.is_agent(cx)
         {
-            self.panel(cx).action(cx, ModalRef::default(), action);
+            if self.native_hagency {
+                self.workspace(cx).open(cx);
+            } else {
+                self.panel(cx).action(cx, ModalRef::default(), action);
+            }
             return;
         }
+        let native_route = matches!(
+            action,
+            MiniAppsAction::OpenAgent
+                | MiniAppsAction::ReviewOwnerApprovals { .. }
+                | MiniAppsAction::ReviewPoolRequest { .. }
+        );
         match action {
-            MiniAppsAction::ReviewOwnerApprovals { .. } | MiniAppsAction::ReviewPoolRequest { .. } => { self.agent_surface = true; self.owner_page = false; },
-            MiniAppsAction::OpenAgent | MiniAppsAction::OpenPalpo(_) => self.agent_surface = true,
-            MiniAppsAction::Open | MiniAppsAction::OpenReviewed => { self.agent_surface = false; self.owner_page = false; },
-            _ => {},
+            MiniAppsAction::ReviewOwnerApprovals { .. } | MiniAppsAction::ReviewPoolRequest { .. } => {
+                self.agent_surface = true;
+                self.owner_page = false;
+                self.native_hagency = native_route;
+                self.native_sheet_active = false;
+            }
+            MiniAppsAction::OpenAgent => {
+                self.agent_surface = true;
+                self.native_hagency = native_route;
+                self.native_sheet_active = false;
+            }
+            MiniAppsAction::OpenPalpo(_) => {
+                self.agent_surface = true;
+                self.native_hagency = false;
+                self.native_sheet_active = false;
+            }
+            MiniAppsAction::Open | MiniAppsAction::OpenReviewed => {
+                self.agent_surface = false;
+                self.owner_page = false;
+                self.native_hagency = false;
+                self.native_sheet_active = false;
+            }
+            _ => {}
         }
         self.show_apps(cx);
-        self.panel(cx).action(cx, ModalRef::default(), action);
+        if self.native_hagency {
+            match action {
+                MiniAppsAction::ReviewOwnerApprovals { owner } => {
+                    if crate::sliding_sync::current_user_id()
+                        .is_some_and(|u| u.as_str() == owner.as_str())
+                    {
+                        self.workspace(cx).open_owner_approvals(cx);
+                    } else {
+                        self.workspace(cx).open(cx);
+                    }
+                }
+                MiniAppsAction::ReviewPoolRequest {
+                    owner,
+                    request_id,
+                    role,
+                } => {
+                    if crate::sliding_sync::current_user_id()
+                        .is_some_and(|u| u.as_str() == owner.as_str())
+                    {
+                        let ws_role = match role.as_str() {
+                            "owner" => RoleWorkspace::Owner,
+                            "admin" => RoleWorkspace::Admin,
+                            _ => RoleWorkspace::Applicant,
+                        };
+                        self.workspace(cx)
+                            .open_pool_request(cx, request_id.clone(), ws_role);
+                    } else {
+                        self.workspace(cx).open(cx);
+                    }
+                }
+                _ => self.workspace(cx).open(cx),
+            }
+        } else {
+            self.panel(cx).action(cx, ModalRef::default(), action);
+        }
         self.update_page(cx);
         self.view.redraw(cx);
     }
@@ -268,8 +390,8 @@ impl MiniAppsSurface {
             return;
         }
         // As in the window: management opens over the apps, so its Back
-        // returns to the apps.
-        if !self.panel(cx).is_open() {
+        // returns to the apps (or native HagencyWorkspace when active).
+        if !self.native_hagency && !self.panel(cx).is_open() {
             self.panel(cx).action(cx, ModalRef::default(), &MiniAppsAction::Open);
         }
         self.management_page = Some(matches!(action,
@@ -326,6 +448,8 @@ impl MiniAppsSurface {
             }
         }
         self.view.hagency_panel(cx, ids!(management_panel)).action(cx, &HagencyAction::Close);
+        self.workspace(cx).close(cx);
+        self.native_sheet_active = false;
         self.panel(cx).action(cx, ModalRef::default(), &MiniAppsAction::Close);
         self.notified = Some(false);
     }
@@ -670,5 +794,64 @@ impl MiniAppsSurfaceDeckRef {
     /// Whether a surface sent the person to a chat since the last call.
     pub fn take_navigated(&self) -> bool {
         self.borrow_mut().is_some_and(|mut inner| std::mem::take(&mut inner.navigated))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_agent_mounts_native_workspace_without_starting_splash_panel() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let surface_widget = cx.with_vm(|vm| {
+            crate::theme::tests::install(vm, crate::theme::Selection::default());
+            crate::i18n::install(vm);
+            makepad_code_editor::script_mod(vm);
+            crate::shared::script_mod(vm);
+            crate::miniapps::script_mod(vm);
+            crate::hagency::work_review::script_mod(vm);
+            crate::hagency::ui::script_mod(vm);
+            crate::hagency::owner_dashboard::register(vm);
+            crate::hagency::workspace::script_mod(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            script_mod(vm);
+            let value = script_eval!(vm, { mod.widgets.MiniAppsSurface {} });
+            let w = WidgetRef::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "MiniAppsSurface script errors: {errors:?}");
+            w
+        });
+        let surface = surface_widget.as_mini_apps_surface();
+        surface.action(&mut cx, &MiniAppsAction::OpenAgent);
+
+        assert_eq!(
+            surface.key(&mut cx),
+            Some(SurfaceKey::App(super::super::palpo::APP_ID.to_owned()))
+        );
+        assert!(surface_widget.widget(&cx, ids!(hagency_workspace)).visible());
+        assert!(!surface_widget.widget(&cx, ids!(mini_apps_panel)).visible());
+        assert!(!surface.panel(&mut cx).is_open(), "Splash MiniAppsPanel must not be opened for native Hagency");
+
+        // Hosting switch toggles cleanly between HagencyWorkspace and OwnerDashboardHost.
+        assert_eq!(surface.hosting_state(&mut cx), Some(false));
+        surface.toggle_hosting(&mut cx);
+        assert_eq!(surface.hosting_state(&mut cx), Some(true));
+        assert!(surface_widget.widget(&cx, ids!(owner_host)).visible());
+        assert!(!surface_widget.widget(&cx, ids!(hagency_workspace)).visible());
+        surface.toggle_hosting(&mut cx);
+        assert_eq!(surface.hosting_state(&mut cx), Some(false));
+        assert!(surface_widget.widget(&cx, ids!(hagency_workspace)).visible());
+
+        // Local Agents overlay returns cleanly to native HagencyWorkspace without opening catalog.
+        surface.hagency_action(&mut cx, &HagencyAction::OpenAgents);
+        assert!(surface_widget.widget(&cx, ids!(management_panel)).visible());
+        assert!(!surface_widget.widget(&cx, ids!(hagency_workspace)).visible());
+        surface.hagency_action(&mut cx, &HagencyAction::Close);
+        assert!(!surface_widget.widget(&cx, ids!(management_panel)).visible());
+        assert!(surface_widget.widget(&cx, ids!(hagency_workspace)).visible());
+        assert!(!surface.panel(&mut cx).is_open());
+
+        surface.close(&mut cx);
     }
 }

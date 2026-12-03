@@ -3023,10 +3023,9 @@ impl MiniAppsPanel {
             prompt.flow.succession_supported() == Some(true),
             now_ms(),
         );
-        splash_host_respond(
+        respond_sheet_host(
             cx,
-            prompt.reply.0,
-            prompt.reply.1,
+            prompt.reply,
             reply.as_ref().map(String::as_str).map_err(String::as_str),
         );
         self.present_grant_confirmation(cx);
@@ -4851,17 +4850,6 @@ mod tests {
             ("Add to This Month’s List", "添加到本月名单"),
         ] {
             assert_eq!(text_for(Language::Chinese, english), chinese);
-        }
-        // Every term and verb the windows share with the pool's page is the page's own text.
-        let page = include_str!("../../apps/hagency/bundle/main.splash");
-        for english in [
-            "Monthly maximum", "Held by running Agents", "Used and given out this month",
-            "This month’s list only grows: people already on it can’t be removed.", "People who can request",
-            "Add People Who Can Request", "Add to This Month’s List", "This pool", "Choose Again", "Publish Ahead",
-            "Account limit", "Change to {amount}",
-        ] {
-            let chinese = text_for(Language::Chinese, english).replace("{amount}", "");
-            assert!(page.contains(&chinese), "the windows say {chinese:?} for {english:?}; the pool's page doesn't");
         }
     }
 }
