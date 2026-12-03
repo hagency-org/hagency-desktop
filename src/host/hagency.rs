@@ -6,11 +6,110 @@ use ::hagency::daemon::bridge::ManagementClient as NativeManagement;
 use crate::miniapps::{InstanceId, Lease};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
+
+const READ_CACHE_TTL: Duration = Duration::from_secs(4);
+const READ_CACHE_MAX_ENTRIES: usize = 128;
+
+#[derive(Default)]
+struct ReadCache {
+    generation: u64,
+    entries: HashMap<(String, String), (Instant, Value)>,
+    inflight: HashMap<(String, String), (u64, tokio::sync::watch::Receiver<Option<Result<Value, String>>>)>,
+}
+
+impl ReadCache {
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.clear();
+        self.inflight.clear();
+    }
+    fn get_fresh(&mut self, key: &(String, String), now: Instant) -> Option<Value> {
+        if let Some((at, value)) = self.entries.get(key) {
+            if now.saturating_duration_since(*at) <= READ_CACHE_TTL {
+                return Some(value.clone());
+            }
+            self.entries.remove(key);
+        }
+        None
+    }
+    fn insert(&mut self, key: (String, String), started_gen: u64, value: Value) {
+        if self.generation != started_gen {
+            return;
+        }
+        let now = Instant::now();
+        if self.entries.len() >= READ_CACHE_MAX_ENTRIES {
+            self.entries.retain(|_, (at, _)| now.saturating_duration_since(*at) <= READ_CACHE_TTL);
+            if self.entries.len() >= READ_CACHE_MAX_ENTRIES
+                && let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(key, (now, value));
+    }
+}
+
+fn is_cacheable_read(service: &str) -> bool {
+    matches!(
+        service,
+        "hagency.resources.list"
+            | "hagency.resources.get"
+            | "hagency.accounts.list"
+            | "hagency.accounts.get"
+            | "hagency.accounts.models"
+            | "hagency.connections.list"
+            | "hagency.connections.get"
+            | "hagency.connections.history"
+            | "hagency.pools.list"
+            | "hagency.pools.agents.list"
+            | "hagency.pools.agents.get"
+            | "hagency.shared_approvals.list"
+            | "hagency.tool_approvals.list"
+            | "hagency.alerts.list"
+            | "hagency.stopped.list"
+            | "hagency.workspaces.list"
+            | "hagency.execution_policy.list"
+            | "hagency.web_catalog.get"
+            | "hagency.web_connections.list"
+            | "hagency.onboarding.status"
+            | "hagency.personal_agents.list"
+            | "hagency.personal_agents.status"
+            | "hagency.inbox.list"
+            | "hagency.templates.list"
+    )
+}
+
+fn is_non_mutating_service(service: &str) -> bool {
+    is_cacheable_read(service)
+        || matches!(
+            service,
+            "hagency.session"
+                | "hagency.intent.pending"
+                | "hagency.intent.new"
+                | "hagency.people.search"
+                | "hagency.grants.applicants"
+                | "hagency.grants.floor"
+                | "hagency.personal_agents.model.choices"
+                | "hagency.agents.status"
+                | "hagency.agents.budget"
+                | "hagency.agents.topups.list"
+                | "hagency.agents.work.list"
+                | "hagency.execution.list"
+                | "hagency.projects.list"
+                | "hagency.catalog.list"
+                | "hagency.allocations.list"
+        )
+}
 
 mod setup;
 mod resources;
@@ -60,6 +159,7 @@ struct Inner {
     initialising: tokio::sync::Mutex<()>,
     manager: Mutex<Option<Arc<NativeManagement>>>,
     grant_access: Mutex<Option<::hagency::daemon::bridge::OwnerGrantAccess>>,
+    read_cache: Mutex<ReadCache>,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -283,6 +383,7 @@ impl Host {
             initialising: Default::default(),
             manager: Default::default(),
             grant_access: Default::default(),
+            read_cache: Default::default(),
         }));
         host.check(lease)?;
         Ok(host)
@@ -304,8 +405,14 @@ impl Host {
         lease.check(&account)?;
         Ok(account)
     }
+    pub fn invalidate_read_cache(&self) {
+        if let Ok(mut cache) = self.0.read_cache.lock() {
+            cache.invalidate();
+        }
+    }
     pub fn retire(&self) {
         self.0.retired.store(true, Ordering::Release);
+        self.invalidate_read_cache();
         if let Ok(mut access) = self.0.grant_access.lock()
             && let Some(access) = access.take() { access.retire(); }
         if let Ok(mut manager) = self.0.manager.lock()
@@ -330,6 +437,9 @@ impl Host {
     }
     async fn manager(&self, lease: &Lease) -> Result<Arc<NativeManagement>, String> {
         self.check(lease)?;
+        if let Some(manager) = self.cached_manager()? {
+            return Ok(manager);
+        }
         let _initialising = self.0.initialising.lock().await;
         self.check(lease)?;
         if let Some(manager) = self.cached_manager()? {
@@ -387,6 +497,128 @@ impl Host {
         Ok(manager)
     }
     pub async fn request(&self, lease: Lease, service: &str, args: Value) -> Result<Value, String> {
+        let account = self.check(&lease)?;
+        lease.authorize(&account, service, None)?;
+        if !octosense_app_contract::hagency::SERVICES.contains(&service) {
+            return Err("unknown_management_service".into());
+        }
+        if !is_non_mutating_service(service) {
+            self.invalidate_read_cache();
+            let result = Box::pin(self.request_uncached(lease, service, args)).await;
+            self.invalidate_read_cache();
+            return result;
+        }
+        if !is_cacheable_read(service) {
+            let outcome = Box::pin(self.request_uncached(lease.clone(), service, args)).await;
+            if outcome.is_ok() && service == "hagency.session" {
+                self.prefetch_read(lease, "hagency.accounts.list", json!({}));
+            }
+            return outcome;
+        }
+        let key = (
+            service.to_owned(),
+            serde_json::to_string(&args).unwrap_or_default(),
+        );
+        let (waiter, leader_tx, started_gen) = {
+            let mut cache = self
+                .0
+                .read_cache
+                .lock()
+                .map_err(|_| "management_unavailable".to_owned())?;
+            if let Some(hit) = cache.get_fresh(&key, Instant::now()) {
+                return Ok(hit);
+            }
+            if let Some((_, rx)) = cache.inflight.get(&key) {
+                (Some(rx.clone()), None, cache.generation)
+            } else {
+                let generation = cache.generation;
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                cache.inflight.insert(key.clone(), (generation, rx));
+                (None, Some(tx), generation)
+            }
+        };
+        if let Some(mut rx) = waiter {
+            loop {
+                if let Some(outcome) = rx.borrow().clone() {
+                    self.check(&lease)?;
+                    lease.authorize(&account, service, None)?;
+                    return outcome;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            // Leader dropped before sending: execute directly.
+            return Box::pin(self.request_uncached(lease, service, args)).await;
+        }
+        struct InflightGuard<'a> {
+            host: &'a Host,
+            key: (String, String),
+            started_gen: u64,
+            done: bool,
+        }
+        impl Drop for InflightGuard<'_> {
+            fn drop(&mut self) {
+                if !self.done && let Ok(mut cache) = self.host.0.read_cache.lock() {
+                    if cache
+                        .inflight
+                        .get(&self.key)
+                        .is_some_and(|(g, _)| *g == self.started_gen)
+                    {
+                        cache.inflight.remove(&self.key);
+                    }
+                }
+            }
+        }
+        let mut guard = InflightGuard {
+            host: self,
+            key: key.clone(),
+            started_gen,
+            done: false,
+        };
+        let outcome = Box::pin(self.request_uncached(lease.clone(), service, args)).await;
+        guard.done = true;
+        if let Ok(mut cache) = self.0.read_cache.lock() {
+            if cache
+                .inflight
+                .get(&key)
+                .is_some_and(|(g, _)| *g == started_gen)
+            {
+                cache.inflight.remove(&key);
+            }
+            if let Ok(ref value) = outcome && !self.0.retired.load(Ordering::Acquire) {
+                cache.insert(key, started_gen, value.clone());
+            }
+        }
+        if let Some(tx) = leader_tx {
+            let _ = tx.send(Some(outcome.clone()));
+        }
+        if outcome.is_ok() && service == "hagency.resources.list" {
+            self.prefetch_read(lease.clone(), "hagency.onboarding.status", json!({}));
+            self.prefetch_read(lease.clone(), "hagency.connections.list", json!({"after": null}));
+            self.prefetch_read(lease.clone(), "hagency.pools.list", json!({"after": null}));
+            self.prefetch_read(
+                lease.clone(),
+                "hagency.pools.agents.list",
+                json!({"after": null, "needsMyAction": true}),
+            );
+            self.prefetch_read(lease, "hagency.shared_approvals.list", json!({}));
+        }
+        outcome
+    }
+    fn prefetch_read(&self, lease: Lease, service: &'static str, args: Value) {
+        let Ok(account) = self.check(&lease) else {
+            return;
+        };
+        if lease.authorize(&account, service, None).is_err() {
+            return;
+        }
+        let host = self.clone();
+        crate::sliding_sync::spawn_async_task(async move {
+            let _ = host.request(lease, service, args).await;
+        });
+    }
+    async fn request_uncached(&self, lease: Lease, service: &str, args: Value) -> Result<Value, String> {
         let account = self.check(&lease)?;
         lease.authorize(&account, service, None)?;
         if !octosense_app_contract::hagency::SERVICES.contains(&service) {

@@ -24,6 +24,7 @@ fn host_and_lease() -> (Host, Lease) {
         initialising: Default::default(),
         manager: Default::default(),
         grant_access: Default::default(),
+        read_cache: Default::default(),
     }));
     (host, lease)
 }
@@ -187,4 +188,29 @@ async fn failed_adoption_cache_eviction_releases_original_profile_before_recover
     fresh.shutdown().await;
     drop(fresh);
     fixture.stop().await;
+}
+
+#[test]
+fn read_cache_generation_fences_stale_writes_and_invalidates_on_retire() {
+    let (host, _lease) = host_and_lease();
+    let key = ("hagency.resources.list".to_owned(), "{}".to_owned());
+    {
+        let mut cache = host.0.read_cache.lock().unwrap();
+        let gen0 = cache.generation;
+        cache.insert(key.clone(), gen0, json!({"resources": ["a"]}));
+        assert_eq!(cache.get_fresh(&key, Instant::now()), Some(json!({"resources": ["a"]})));
+        cache.invalidate();
+        assert_eq!(cache.get_fresh(&key, Instant::now()), None);
+        // A late reply from before invalidation cannot repopulate the cache.
+        cache.insert(key.clone(), gen0, json!({"resources": ["stale"]}));
+        assert_eq!(cache.get_fresh(&key, Instant::now()), None);
+        let gen1 = cache.generation;
+        cache.insert(key.clone(), gen1, json!({"resources": ["fresh"]}));
+        assert_eq!(cache.get_fresh(&key, Instant::now()), Some(json!({"resources": ["fresh"]})));
+    }
+    host.retire();
+    assert_eq!(
+        host.0.read_cache.lock().unwrap().get_fresh(&key, Instant::now()),
+        None
+    );
 }

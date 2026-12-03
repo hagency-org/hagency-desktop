@@ -301,6 +301,7 @@ mod enabled {
             };
             let active = prompt.flow.active();
             let result = close_reply(prompt.phase, prompt.receiver.is_some(), active);
+            if let Some(h) = &self.hagency { h.invalidate_read_cache(); }
             splash_host_respond(
                 cx,
                 prompt.reply.0,

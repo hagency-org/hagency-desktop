@@ -251,6 +251,7 @@ mod tests {
             initialising: Default::default(),
             manager: Default::default(),
             grant_access: Default::default(),
+            read_cache: Default::default(),
         }));
         assert!(package_live(&host, &lease, REVIEW));
         assert!(!package_live(&host, &lease, RESUME));

@@ -14,9 +14,9 @@ let {owner={accountId:"" accountLabel:"" setupOpen:false poolId:"" poolLabel:"" 
 H.owner=owner
 let {connection_capacity={id:"" epoch:0 state:"idle" pool:nil}}=H
 H.connection_capacity=connection_capacity
-let {pool_meta=nil,pool_info=nil,pool_edit=nil,pool_result=nil,pool_list_result=nil,pool_grants=[],pool_epoch=0,pool_jobs=[],pool_job_at=0,pool_job_running=false,pool_job_inflight=0,pool_create=nil,pool_create_seq=0,pool_saved=nil,redraw_seq=0,save_seq=0}=H
+let {pool_meta=nil,pool_info=nil,pool_edit=nil,pool_result=nil,pool_list_result=nil,pool_grants=[],pool_epoch=0,pool_jobs=[],pool_job_at=0,pool_job_running=false,pool_job_inflight=0,pool_create=nil,pool_create_seq=0,pool_saved=nil,redraw_seq=0,save_seq=0,vis_head=true,vis_nav=true,vis_bar=true,vis_alert=true}=H
 H.pool_meta=pool_meta H.pool_info=pool_info H.pool_edit=pool_edit H.pool_result=pool_result H.pool_list_result=pool_list_result H.pool_grants=pool_grants
-H.pool_epoch=pool_epoch H.pool_jobs=pool_jobs H.pool_job_at=pool_job_at H.pool_job_running=pool_job_running H.pool_job_inflight=pool_job_inflight H.pool_create=pool_create H.pool_create_seq=pool_create_seq H.pool_saved=pool_saved H.redraw_seq=redraw_seq H.save_seq=save_seq
+H.pool_epoch=pool_epoch H.pool_jobs=pool_jobs H.pool_job_at=pool_job_at H.pool_job_running=pool_job_running H.pool_job_inflight=pool_job_inflight H.pool_create=pool_create H.pool_create_seq=pool_create_seq H.pool_saved=pool_saved H.redraw_seq=redraw_seq H.save_seq=save_seq H.vis_head=vis_head H.vis_nav=vis_nav H.vis_bar=vis_bar H.vis_alert=vis_alert
 let {pool_before=nil}=H
 H.pool_before=pool_before
 let {pool_drafts=nil,pool_draft_seq=0,pool_tip="",pool_device=nil,pool_device_from="list",device_from="",pool_sub_rid=""}=H
@@ -3324,11 +3324,20 @@ A.scroll_route = fn(){
 }
 A.redraw = fn(){
     H.redraw_seq=H.redraw_seq+1
+    let {vis_head=true,vis_nav=true,vis_bar=true,vis_alert=true}=H
     let workspace=H.ready && H.entry_role!="" && !H.entry_choosing
-    ui.heading.set_visible(!workspace || (mod.widgets.RINX_TEXT_SCALE>1.2 && !A.page_bar_visible()))
-    ui.navigation.set_visible(workspace && !A.page_bar_visible())
+    let bar_vis=A.page_bar_visible()
+    let show_head=!workspace || (mod.widgets.RINX_TEXT_SCALE>1.2 && !bar_vis)
+    let show_nav=workspace && !bar_vis
+    ui.heading.set_visible(show_head)
+    ui.navigation.set_visible(show_nav)
     A.nav_track()
-    ui.heading.render() ui.navigation.render() ui.page_bar.render() ui.alert_layer.render() ui.notice.set_text(H.notice) ui.notice.set_visible(H.notice != "" && !H.busy && !A.notice_inline() && !A.sub_page())
+    if show_head || vis_head {H.vis_head=show_head ui.heading.render()}
+    if show_nav || vis_nav {H.vis_nav=show_nav ui.navigation.render()}
+    if bar_vis || vis_bar {H.vis_bar=bar_vis ui.page_bar.render()}
+    let has_alert=A.alert_kind()!="" || A.pool_footer_state().show || A.settings_feedback()!=nil
+    if has_alert || vis_alert {H.vis_alert=has_alert ui.alert_layer.render()}
+    ui.notice.set_text(H.notice) ui.notice.set_visible(H.notice != "" && !H.busy && !A.notice_inline() && !A.sub_page())
     let key=A.scroll_route()
     // A list's tip belongs to the page that opened it.
     if key != H.rendered_route {ui.content.remember_scroll(H.rendered_route) ui.content.reset_scroll() H.rendered_route=key H.list_tip=""}
@@ -5190,7 +5199,7 @@ A.pool_pump=fn(epoch){
     // Reads belong to the page that asked; opening that page again starts over. This
     // computer's pages count pools from the same reads.
     if H.page!="resources" && H.page!="resource_detail" && !A.dev_page() {return}
-    let max_inflight=8
+    let max_inflight=14
     while epoch==H.pool_epoch && H.pool_job_at<H.pool_jobs.len() {
         let job=H.pool_jobs[H.pool_job_at]
         let cost=job.cost

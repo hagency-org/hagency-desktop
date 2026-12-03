@@ -61,10 +61,85 @@ impl Package {
         let app = crate::system_apps::get(id).ok_or("Unknown built-in app")?;
         if app.native.is_some() { return Err("Native apps use the host registry".into()); }
         std::fs::create_dir_all(snapshots).map_err(|e| e.to_string())?;
-        let source = snapshots.join(format!("builtin-{}", uuid::Uuid::new_v4()));
-        app.materialize(&source)?;
-        let _cleanup = Snapshot(source.clone());
-        Self::load_inner(&source, snapshots, Some(app), None)
+        // Materialize directly into the single frozen snapshot directory and
+        // verify once (instead of writing twice and hashing three times).
+        let path = snapshots.join(format!("rinx-miniapp-{}", uuid::Uuid::new_v4()));
+        app.materialize(&path)?;
+        let snapshot = Snapshot(path);
+        let root = &snapshot.0;
+        let find_file = |name: &str| {
+            app.files
+                .iter()
+                .find(|f| f.path == name)
+                .map(|f| f.bytes.as_slice())
+        };
+        let manifest_bytes = find_file("manifest.json").ok_or("Missing embedded manifest")?;
+        let manifest_str = std::str::from_utf8(manifest_bytes).map_err(|e| e.to_string())?;
+        let manifest = AppManifest::parse(manifest_str)?;
+        if manifest.id == octosense_app_contract::hagency::APP_ID {
+            rinx_miniapp_catalog::admit_builtin_management(&manifest, &app.manifest.integrity.bundle_blake3)?;
+        } else {
+            rinx_miniapp_catalog::admit_application(&manifest)?;
+        }
+        if manifest.agent.is_some() {
+            return Err("Bundle agent profiles are not supported here; declare explicit octos.* services instead".into());
+        }
+        let policy = octosense_app_contract::policy::resolve(
+            &manifest,
+            &octosense_app_contract::HostLimits::default().with_require_signature(false),
+        )?;
+        let script = find_file(octosense_app_contract::SCRIPT_ENTRY).is_some();
+        let entry = if script {
+            octosense_app_contract::SCRIPT_ENTRY
+        } else {
+            "page.card"
+        };
+        let source_bytes = find_file(entry).ok_or_else(|| format!("{entry}: missing embedded entry"))?;
+        let source = std::str::from_utf8(source_bytes)
+            .map_err(|e| format!("{entry}: {e}"))?
+            .to_owned();
+        let data = match find_file("page.data.json") {
+            Some(bytes) => serde_json::from_slice(bytes).map_err(|e| format!("page.data.json: {e}"))?,
+            None => object(),
+        };
+        if !data.is_object() {
+            return Err("page.data.json must be an object".into());
+        }
+        let bindings: Bindings = match find_file("bindings.json") {
+            Some(bytes) => serde_json::from_slice(bytes).map_err(|e| e.to_string())?,
+            None => Default::default(),
+        };
+        if script && (!bindings.on_open.is_empty() || !bindings.events.is_empty()) {
+            return Err(
+                "main.splash apps call host.request directly; bindings.json is for L0 cards".into(),
+            );
+        }
+        Ok(Self {
+            root: root.to_owned(),
+            manifest,
+            policy,
+            source,
+            script,
+            data,
+            bindings,
+            original: root.to_owned(),
+            verified: None,
+            _snapshot: snapshot,
+            builtin: Some(app),
+        })
+    }
+    /// Whether this bundle ships any files besides manifest/script/data/bindings
+    /// that require the loopback asset server.
+    pub fn has_bundle_assets(&self) -> bool {
+        if let Some(app) = self.builtin {
+            return app.files.iter().any(|f| {
+                !matches!(
+                    f.path.as_str(),
+                    "manifest.json" | "main.splash" | "page.card" | "page.data.json" | "bindings.json"
+                )
+            });
+        }
+        true
     }
     fn load_inner(root: &Path, snapshots: &Path, builtin: Option<&'static crate::system_apps::PackedApp>, verified: Option<rinx_miniapp_catalog::VerifiedBundle>) -> Result<Self, String> {
         std::fs::create_dir_all(snapshots).map_err(|e| e.to_string())?;

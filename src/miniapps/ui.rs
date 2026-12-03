@@ -672,6 +672,8 @@ pub struct MiniAppsPanel {
     reply_redraw: NextFrame,
     #[rust]
     confirmation_redraw: NextFrame,
+    #[rust]
+    header_cache: Option<(bool, Language)>,
 }
 impl ScriptHook for MiniAppsPanel {
     fn on_before_apply(&mut self, vm: &mut ScriptVm, apply: &Apply, _scope: &mut Scope, _value: ScriptValue) {
@@ -1056,6 +1058,7 @@ impl MiniAppsPanel {
                 self.pending.push(Pending {reply: Some(pending.reply), target: None, receiver, started: Instant::now(), turn: false, navigation: None});
             }
             resource_edit_ui::CeilingClose::Reply(result) => {
+                if let Some(h) = &self.hagency { h.invalidate_read_cache(); }
                 let text = result.map(|value| value.to_string());
                 splash_host_respond(cx, pending.reply.0, pending.reply.1, text.as_deref().map_err(String::as_str));
                 self.reply_redraw = cx.new_next_frame();
@@ -1141,6 +1144,7 @@ impl MiniAppsPanel {
         let Some(pending) = &mut self.provider_confirmation else { return; };
         let reply = pending.reply;
         let Some(result) = pending.consent.ceiling_mut().and_then(|prompt| prompt.take_reply()) else { return; };
+        if let Some(h) = &self.hagency { h.invalidate_read_cache(); }
         let text = result.map(|value| value.to_string());
         splash_host_respond(cx, reply.0, reply.1, text.as_deref().map_err(String::as_str));
         self.reply_redraw = cx.new_next_frame();
@@ -1149,6 +1153,7 @@ impl MiniAppsPanel {
         if self.finish_ceiling(cx, approved) { return; }
         if approved && self.provider_confirmation.as_ref().is_some_and(|pending|!pending.consent.ready()) { return; }
         let Some(pending) = self.provider_confirmation.take() else { return; };
+        if let Some(h) = &self.hagency { h.invalidate_read_cache(); }
         self.present_provider_confirmation(cx);
         self.show_approval(cx);
         self.view.view(cx, ids!(app_content)).set_visible(cx, true);
@@ -1335,8 +1340,13 @@ impl MiniAppsPanel {
                     .set_cell(octoscript_ui_l0::CARD_STATE_KEY, &field, value);
             }
         }
-        let server = octosense_app_contract::AssetServer::start(&package.root)?;
-        octosense_app_contract::rewrite_assets(&mut self.data, server.origin());
+        let server = if package.has_bundle_assets() || !package.script {
+            let server = octosense_app_contract::AssetServer::start(&package.root)?;
+            octosense_app_contract::rewrite_assets(&mut self.data, server.origin());
+            Some(server)
+        } else {
+            None
+        };
         let account_dir: String = account.bytes().map(|b| format!("{b:02x}")).collect();
         // The local core's default read boundary is its data root. Allocate
         // an account/app child there and then narrow the session to that child.
@@ -1362,11 +1372,13 @@ impl MiniAppsPanel {
                 Err(reason) => self.octos_unavailable = Some(reason),
             }
         }
-        settings.serve_bundle(server.allowlist_entry(), !package.script);
+        if let Some(server) = &server {
+            settings.serve_bundle(server.allowlist_entry(), !package.script);
+        }
         let splash = self.view.splash(cx, ids!(card));
         super::sandbox::apply(&splash, cx, &settings);
         splash.set_host_tag(cx, Some(self.tag.clone()));
-        self.assets = Some(server);
+        self.assets = server;
         self.lease = Some(lease);
         self.publish_to_assistant();
         self.render(cx)?;
@@ -1393,14 +1405,12 @@ impl MiniAppsPanel {
     fn render(&mut self, cx: &mut Cx) -> Result<(), String> {
         let package = self.package.as_ref().ok_or("No package")?;
         if package.script {
-            let source = octosense_app_contract::script_source(
-                &package.root,
-                self.assets
-                    .as_ref()
-                    .ok_or("Missing bundle assets")?
-                    .origin(),
-            )
-            .ok_or("Missing main.splash")??;
+            let source = if let Some(server) = self.assets.as_ref() {
+                octosense_app_contract::script_source(&package.root, server.origin())
+                    .ok_or("Missing main.splash")??
+            } else {
+                package.source.clone()
+            };
             return self.install_script_source(cx, &source);
         }
         let report = octoscript_ui_l0::realize_with_state(
@@ -1504,8 +1514,9 @@ impl MiniAppsPanel {
         if service == crate::host::hagency::tool_approvals::OPEN && !cfg!(feature = "agent_chat") {
             return Err("tool_approval_navigation_unavailable".into());
         }
-        if self.pending.len() >= 16 {
-            return Err("Mini app already has 16 pending requests".into());
+        let limit = if self.hagency.is_some() { 32 } else { 16 };
+        if self.pending.len() >= limit {
+            return Err(format!("Mini app already has {limit} pending requests"));
         }
         let lease = self.lease.clone().ok_or("Mini app is closed")?;
         let account = crate::sliding_sync::current_user_id().ok_or("Not logged in")?;
@@ -1677,46 +1688,7 @@ impl MiniAppsPanel {
         self.poll_grant_confirmation(cx);
         self.poll_adoption_confirmation(cx);
         let owned_heaps: Vec<_> = heap.into_iter().collect();
-        for req in take_splash_host_requests_for(&owned_heaps) {
-            let result = rinx_miniapp_core::parse_arguments(&req.args_json).and_then(|args| {
-                if pool_needs_a_computer(&req.service, PHONE) {
-                    return Err("pool_needs_computer".into());
-                }
-                if req.service == "hagency.navigation.open" {
-                    self.open_hagency_navigation(cx, args)
-                } else if reauthentication_ui::is_service(&req.service) {
-                    self.begin_reauthentication(cx,args,(req.heap_key,req.req_id))
-                } else if req.service == crate::host::hagency::execution::REVIEW || req.service == crate::host::hagency::execution::RESUME {
-                    self.begin_execution_confirmation(cx,&req.service,args,(req.heap_key,req.req_id))
-                } else if req.service == "hagency.onboarding.review" {
-                    self.begin_adoption_confirmation(cx, args, (req.heap_key, req.req_id))
-                } else if req.service == crate::host::hagency::grants::REVIEW_GRANT {
-                    self.begin_grant_confirmation(cx, args, (req.heap_key, req.req_id))
-                } else if crate::host::hagency::web_connections::is_consent(&req.service) || req.service == crate::host::hagency::enrollment::ENROLL || req.service == crate::host::hagency::resource_edit::EDIT || req.service == crate::host::hagency::resource_create::CREATE || [crate::host::hagency::personal_configuration::MODEL,crate::host::hagency::personal_configuration::WORKSPACE,crate::host::hagency::personal_configuration::RULES].contains(&req.service.as_str()) {
-                    self.begin_provider_confirmation(cx, &req.service, args, (req.heap_key, req.req_id))
-                } else if req.service == "palpo.projects.select_room" {
-                    self.begin_room_picker(cx, args, (req.heap_key, req.req_id))
-                } else if req.service == "rinx.event" {
-                    self.event(cx, args)
-                } else {
-                    self.dispatch(&req.service, args, Some((req.heap_key, req.req_id)), None)
-                }
-            });
-            if req.service == "hagency.navigation.open" {
-                log!("Hagency navigation {}: {:?}", req.args_json, result);
-            }
-            if req.service == "rinx.event" || req.service == "hagency.navigation.open" || result.is_err() {
-                splash_host_respond(
-                    cx,
-                    req.heap_key,
-                    req.req_id,
-                    result.as_ref().map(|_| "{}").map_err(String::as_str),
-                );
-                if let Err(e) = result && self.hagency.is_none() {
-                    self.notice(cx, &e);
-                }
-            }
-        }
+        self.drain_splash_requests(cx, &owned_heaps);
         let mut updates = Vec::new();
         self.pending.retain_mut(|pending| {
             let mut done = false;
@@ -1759,6 +1731,7 @@ impl MiniAppsPanel {
             !done
         });
         let mut redraw = false;
+        let mut responded = false;
         for (reply, target, turn, navigation, event) in updates {
             let (complete, mut result) = match event {
                 ServiceEvent::Data(v) => (false, Ok(v)),
@@ -1830,20 +1803,85 @@ impl MiniAppsPanel {
                 if let Some((heap, req)) = reply {
                     let text = result.as_ref().map(|v| v.to_string());
                     splash_host_respond(cx, heap, req, text.as_deref().map_err(|e| e.as_str()));
-                    // Host callbacks run after this event and can replace dynamic
-                    // children. Invalidate this panel once after they have run.
-                    self.reply_redraw = cx.new_next_frame();
+                    responded = true;
                 }
                 if let Err(error) = result && (reply.is_none() || self.hagency.is_none()) {
                     self.notice(cx, &error);
                 }
             }
         }
+        if responded {
+            // Run Splash host-response callbacks and immediately dispatch any
+            // follow-up host.request calls in the same tick rather than waiting
+            // two extra display frames between waterfall rounds.
+            for _ in 0..2 {
+                cx.handle_script_tasks();
+                if !self.drain_splash_requests(cx, &owned_heaps) {
+                    break;
+                }
+            }
+            cx.handle_script_tasks();
+            self.view.redraw(cx);
+        }
         if redraw {
             if let Err(e) = self.render(cx) {
                 self.notice(cx, &e);
             }
         }
+    }
+    fn drain_splash_requests(&mut self, cx: &mut Cx, owned_heaps: &[usize]) -> bool {
+        let requests = take_splash_host_requests_for(owned_heaps);
+        if requests.is_empty() {
+            return false;
+        }
+        let mut replied_inline = false;
+        for req in requests {
+            let result = rinx_miniapp_core::parse_arguments(&req.args_json).and_then(|args| {
+                if pool_needs_a_computer(&req.service, PHONE) {
+                    return Err("pool_needs_computer".into());
+                }
+                if req.service == "hagency.navigation.open" {
+                    self.open_hagency_navigation(cx, args)
+                } else if reauthentication_ui::is_service(&req.service) {
+                    if let Some(h) = &self.hagency { h.invalidate_read_cache(); }
+                    self.begin_reauthentication(cx,args,(req.heap_key,req.req_id))
+                } else if req.service == crate::host::hagency::execution::REVIEW || req.service == crate::host::hagency::execution::RESUME {
+                    if let Some(h) = &self.hagency { h.invalidate_read_cache(); }
+                    self.begin_execution_confirmation(cx,&req.service,args,(req.heap_key,req.req_id))
+                } else if req.service == "hagency.onboarding.review" {
+                    if let Some(h) = &self.hagency { h.invalidate_read_cache(); }
+                    self.begin_adoption_confirmation(cx, args, (req.heap_key, req.req_id))
+                } else if req.service == crate::host::hagency::grants::REVIEW_GRANT {
+                    if let Some(h) = &self.hagency { h.invalidate_read_cache(); }
+                    self.begin_grant_confirmation(cx, args, (req.heap_key, req.req_id))
+                } else if crate::host::hagency::web_connections::is_consent(&req.service) || req.service == crate::host::hagency::enrollment::ENROLL || req.service == crate::host::hagency::resource_edit::EDIT || req.service == crate::host::hagency::resource_create::CREATE || [crate::host::hagency::personal_configuration::MODEL,crate::host::hagency::personal_configuration::WORKSPACE,crate::host::hagency::personal_configuration::RULES].contains(&req.service.as_str()) {
+                    if let Some(h) = &self.hagency { h.invalidate_read_cache(); }
+                    self.begin_provider_confirmation(cx, &req.service, args, (req.heap_key, req.req_id))
+                } else if req.service == "palpo.projects.select_room" {
+                    self.begin_room_picker(cx, args, (req.heap_key, req.req_id))
+                } else if req.service == "rinx.event" {
+                    self.event(cx, args)
+                } else {
+                    self.dispatch(&req.service, args, Some((req.heap_key, req.req_id)), None)
+                }
+            });
+            if req.service == "hagency.navigation.open" {
+                log!("Hagency navigation {}: {:?}", req.args_json, result);
+            }
+            if req.service == "rinx.event" || req.service == "hagency.navigation.open" || result.is_err() {
+                splash_host_respond(
+                    cx,
+                    req.heap_key,
+                    req.req_id,
+                    result.as_ref().map(|_| "{}").map_err(String::as_str),
+                );
+                replied_inline = true;
+                if let Err(e) = result && self.hagency.is_none() {
+                    self.notice(cx, &e);
+                }
+            }
+        }
+        replied_inline
     }
 }
 impl MiniAppsPanel {
@@ -1873,14 +1911,25 @@ impl Widget for MiniAppsPanel {
             Event::Foreground => self.notify_script_visibility(cx, true),
             _ => {}
         }
-        self.refresh_script_language(cx, crate::i18n::language());
-        if std::mem::take(&mut self.restyle_card) {
-            if let Err(error) = self.render(cx) { self.notice(cx, &error); }
+        let has_modal = self.provider_confirmation.is_some()
+            || self.execution_confirmation.is_some()
+            || self.grant_confirmation.is_some()
+            || self.adoption_confirmation.is_some()
+            || self.reauthentication.is_some()
+            || self.owner_approvals.is_some();
+        let is_hover_move = matches!(event, Event::MouseMove(_));
+        if !is_hover_move || has_modal || !self.pending.is_empty() {
+            self.refresh_script_language(cx, crate::i18n::language());
+            if std::mem::take(&mut self.restyle_card) {
+                if let Err(error) = self.render(cx) { self.notice(cx, &error); }
+            }
+            if has_modal {
+                self.poll_execution_confirmation(cx);
+                self.poll_grant_confirmation(cx);
+                self.poll_adoption_confirmation(cx);
+            }
         }
-        self.poll_execution_confirmation(cx);
-        self.poll_grant_confirmation(cx);
-        self.poll_adoption_confirmation(cx);
-        if self.execution_key(cx,event) || self.reauthentication_key(cx,event) || self.adoption_key(cx,event) || self.grant_key(cx,event) || self.ceiling_key(cx,event) {return;}
+        if has_modal && (self.execution_key(cx,event) || self.reauthentication_key(cx,event) || self.adoption_key(cx,event) || self.grant_key(cx,event) || self.ceiling_key(cx,event)) {return;}
         self.view.handle_event(cx, event, scope);
         if self.confirmation_redraw.is_event(event).is_some() {
             self.confirmation_redraw = NextFrame::default();
@@ -2085,16 +2134,24 @@ impl Widget for MiniAppsPanel {
             handled.set(true);
             if self.navigate_back(cx) { cx.action(MiniAppsAction::Close); }
         }
-        self.pump(cx);
+        if !is_hover_move || has_modal || !self.pending.is_empty() {
+            self.pump(cx);
+        }
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         // The direct Agent surface already supplies its navigation. The generic
         // mini-app Back row is only needed when entering through the catalog.
-        if self.direct_agent {
-            self.view.view(cx, ids!(header)).set_visible(cx, false);
+        let lang = crate::i18n::language();
+        if self.header_cache != Some((self.direct_agent, lang)) {
+            self.header_cache = Some((self.direct_agent, lang));
+            if self.direct_agent {
+                self.view.view(cx, ids!(header)).set_visible(cx, false);
+            }
+            self.view.label(cx, ids!(header.title)).set_text(
+                cx,
+                crate::i18n::tr(if self.direct_agent {"Agent"} else {"Mini apps"}),
+            );
         }
-        self.view.label(cx, ids!(header.title)).set_text(cx,
-            crate::i18n::tr(if self.direct_agent {"Agent"} else {"Mini apps"}));
         while let Some(item) = self.view.draw_walk(cx, scope, walk).step() {
             if let Some(mut list) = item.borrow_mut::<PortalList>() {
                 let apps = crate::system_apps::apps();

@@ -3023,6 +3023,7 @@ impl MiniAppsPanel {
             prompt.flow.succession_supported() == Some(true),
             now_ms(),
         );
+        if let Some(h) = &self.hagency { h.invalidate_read_cache(); }
         splash_host_respond(
             cx,
             prompt.reply.0,

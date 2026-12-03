@@ -61,6 +61,7 @@ impl Host {
         Ok(())
     }
     fn clear_setup_caches(&self) -> Result<(), String> {
+        self.invalidate_read_cache();
         if let Some(access) = self
             .0
             .grant_access

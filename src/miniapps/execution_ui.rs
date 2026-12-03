@@ -482,6 +482,7 @@ mod enabled {
                 p.flow.active(),
                 p.flow.assignment(),
             );
+            if let Some(h) = &self.hagency { h.invalidate_read_cache(); }
             splash_host_respond(
                 cx,
                 p.reply.0,
