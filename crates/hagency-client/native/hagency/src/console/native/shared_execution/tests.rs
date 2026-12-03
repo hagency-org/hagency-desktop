@@ -188,7 +188,7 @@ pub(crate) fn management(path: &str, body: &Value, s: &mut super::State) -> Opti
     let at = now();
     let c = s.shared.command.clone().unwrap();
     let h = digest(&c).unwrap();
-    if path.ends_with("/runtime/poll") || path.ends_with("/runtime/poll-v4") || path.ends_with("/runtime/poll-v5") || path.contains("/runtime/") && path.ends_with("/recover") {
+    if path.ends_with("/runtime/poll") || path.ends_with("/runtime/poll-v4") || path.ends_with("/runtime/poll-v5") || path.ends_with("/runtime/poll-v6") || path.contains("/runtime/") && path.ends_with("/recover") {
         let history = path.ends_with("/recover");
         if history {
             assert_eq!(body["commandDigest"], h);
