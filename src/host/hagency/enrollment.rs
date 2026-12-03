@@ -32,6 +32,8 @@ impl ResourceConsent {
     pub fn account(&self)->&str {&self.lease.identity().account}
     /// The owner's own Claude Code on this computer, not a Codex account folder.
     pub fn claude(&self)->bool {self.input.account.account_id == CLAUDE_ACCOUNT}
+    /// The owner's own Google Gemini Antigravity CLI on this computer.
+    pub fn antigravity(&self)->bool {self.input.account.account_id == ANTIGRAVITY_ACCOUNT}
     /// The profile name is display-only; the native enrollment must still
     /// resolve and validate the owner's connected Octos configuration.
     pub fn octos(&self)->bool {octos_profile(&self.input).is_some()}
@@ -58,6 +60,7 @@ impl ResourceConsent {
 }
 const CLAUDE_ACCOUNT: &str = "account_claude_code";
 const CODEX_ACCOUNT: &str = "account_codex";
+const ANTIGRAVITY_ACCOUNT: &str = "account_antigravity";
 const OCTOS_ACCOUNT_PREFIX: &str = "account_octos_";
 fn ensure_enrollment_available(input: &::hagency::native_owner::NamespaceEnrollment) -> Result<(),String> {
     if input.account.account_id.starts_with(OCTOS_ACCOUNT_PREFIX) {
@@ -113,6 +116,21 @@ fn codex_settings_text(language: crate::i18n::Language) -> &'static str {
         "this computer’s own sign-in"
     }
 }
+/// What the review says it will do for an Antigravity resource.
+pub(crate) fn antigravity_review_text(language: crate::i18n::Language) -> &'static str {
+    if language == crate::i18n::Language::Chinese {
+        "Hagency 将再次验证本机的 Antigravity 登录与模型，然后在此设备保存未发布的资源。登录凭据由 Antigravity (agy) 保管。"
+    } else {
+        "Hagency will check this computer’s Antigravity sign-in and the model again, then save an unpublished resource on this device. The sign-in stays with Antigravity (agy)."
+    }
+}
+fn antigravity_settings_text(language: crate::i18n::Language) -> &'static str {
+    if language == crate::i18n::Language::Chinese {
+        "本机的 Antigravity 登录"
+    } else {
+        "this computer’s own sign-in"
+    }
+}
 fn enrollment_details(input: &::hagency::native_owner::NamespaceEnrollment) -> String {
     // The owner's own Claude Code on this computer, not a sign-in folder:
     // the pool runs on whichever sign-in that configuration has.
@@ -121,6 +139,8 @@ fn enrollment_details(input: &::hagency::native_owner::NamespaceEnrollment) -> S
         format!("Octos · {profile}")
     } else if input.account.account_id == CLAUDE_ACCOUNT {
         format!("Claude Code · {}", claude_settings_text(crate::i18n::language()))
+    } else if input.account.account_id == ANTIGRAVITY_ACCOUNT {
+        format!("Antigravity · {}", antigravity_settings_text(crate::i18n::language()))
     } else if input.account.account_id == CODEX_ACCOUNT {
         format!("Codex · {}", codex_settings_text(crate::i18n::language()))
     } else {

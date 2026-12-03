@@ -20,6 +20,7 @@ fn framework(value: &str) -> Result<Framework, Error> {
         "claude" => Ok(Framework::Claude),
         "codex" => Ok(Framework::Codex),
         "octos" => Ok(Framework::Octos),
+        "antigravity" => Ok(Framework::Antigravity),
         _ => Err(Error::Schema),
     }
 }

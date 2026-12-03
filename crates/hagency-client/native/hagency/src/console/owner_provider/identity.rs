@@ -195,7 +195,9 @@ pub(in crate::console) async fn verify_runtime(
     runtime: hagency_agent_local::runtime::Kind,
 ) -> Result<(VerifiedProviderAccount, Instant), ProviderError> {
     use hagency_agent_local::runtime::Kind;
-    if !matches!(runtime, Kind::Codex | Kind::Claude) { return Err(unavailable()); }
+    if !matches!(runtime, Kind::Codex | Kind::Claude | Kind::Antigravity) {
+        return Err(unavailable());
+    }
     let tasks = &console.0.owner_provider.tasks;
     let _activity = tasks.enter().map_err(|_| failure(409, "provider_closing"))?;
     let reply = console
@@ -223,7 +225,14 @@ pub(in crate::console) async fn verify_runtime(
         .ok_or(failure(503, "provider_directory_unavailable"))?;
     let select = || match runtime {
         Kind::Codex => paths(&root, &reply.origin, &reply.issuer, &reply.subject, &reply.owner),
-        Kind::Claude => super::external::connected_paths(&root, &reply.origin, &reply.issuer, &reply.subject, &reply.owner, runtime),
+        Kind::Claude | Kind::Antigravity => super::external::connected_paths(
+            &root,
+            &reply.origin,
+            &reply.issuer,
+            &reply.subject,
+            &reply.owner,
+            runtime,
+        ),
         _ => Err(unavailable()),
     };
     let paths = select()?;
@@ -241,6 +250,18 @@ pub(in crate::console) async fn verify_runtime(
             if current.home != paths.home || current.codex_home != paths.codex_home
                 || current.credential_ref != paths.credential_ref || current.shared != paths.shared
             { return Err(failure(409, "provider_account_changed")); }
+            return Ok(proof);
+        }
+        if runtime == Kind::Antigravity {
+            let (proof, _, _) = super::antigravity_identity::observe(&paths, deadline).await?;
+            let current = select()?;
+            if current.home != paths.home
+                || current.codex_home != paths.codex_home
+                || current.credential_ref != paths.credential_ref
+                || current.shared != paths.shared
+            {
+                return Err(failure(409, "provider_account_changed"));
+            }
             return Ok(proof);
         }
         let mut process = Process::spawn_inner(&paths, &executable()?, true, tasks).await?;

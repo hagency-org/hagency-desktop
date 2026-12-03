@@ -303,6 +303,9 @@ fn provider_error_message(error: &str) -> Option<&'static str> {
         "claude_binary_unavailable" => "Claude Code is not installed or could not be started. Check the local installation.",
         "shared_claude_version_unsupported" | "claude_version_unsupported" => "Update Claude Code to version 2.1.322 or newer, then retry.",
         "octos_binary_unavailable" => "Octos is not installed or could not be started. Check the local installation.",
+        "antigravity_binary_unavailable" => "Antigravity is not installed or could not be started. Check the local agy installation.",
+        "antigravity_version_unsupported" => "Update Antigravity CLI to version 1.5.16 or newer, then retry.",
+        "antigravity_account_unavailable" => "Check your local Antigravity sign-in, then connect the account again.",
         "claude_account_unavailable" | "local_provider_not_signed_in" => "Check your local Claude sign-in, then connect the account again.",
         "local_provider_home_unavailable" => "The local runtime's account directory is unavailable. Check its local setup.",
         "octos_profiles_unavailable" => "No usable Octos profiles were found. Configure a local Octos profile, then refresh.",
@@ -787,7 +790,7 @@ script_mod! {
                         Text {text: #(crate::i18n::tr("Model & resources")) i18n_text: "Model & resources" draw_text.text_style: theme.font_bold{font_size: (16 * mod.widgets.RINX_TEXT_SCALE)}}
                         Text {text: #(crate::i18n::tr("Model settings apply to this Agent across its Rooms.")) i18n_text: "Model settings apply to this Agent across its Rooms." draw_text.color: mod.widgets.RINX_MUTED}
                         Text {text: #(crate::i18n::tr("Local agent runtime")) i18n_text: "Local agent runtime"}
-                        runtime_kind := Select {labels: ["Codex" "Claude Code" "Octos"]}
+                        runtime_kind := Select {labels: ["Codex" "Claude Code" "Octos" "Antigravity"]}
                         runtime_provider_note := Text {draw_text.color: mod.widgets.RINX_MUTED}
                         provider_status := Text {}
                         provider_controls := View {width: Fill height: Fit flow: Down spacing: 8
@@ -1280,8 +1283,8 @@ impl HagencyPanel {
         self.direct_timer=cx.start_timeout(2.0_f64.powi(i32::from(attempts.min(3))));
     }
     fn render_models(&mut self, cx:&mut Cx) {
-        // Codex and Claude Code each have web tools this switch turns off.
-        let web = matches!(self.provider_runtime(cx), "codex" | "claude");
+        // Codex, Claude Code, and Antigravity each have web tools this switch turns off.
+        let web = matches!(self.provider_runtime(cx), "codex" | "claude" | "antigravity");
         self.view.view(cx,ids!(web_search_holder)).set_visible(cx,web);
         let configured = string(&self.policy["modelProfile"],"model");
         let previous = self.selected(cx,ids!(model),&self.provider_models).map(|m|string(&m,"model").to_owned());
@@ -1797,6 +1800,7 @@ impl HagencyPanel {
         self.view.label(cx,ids!(runtime_provider_note)).set_text(cx,crate::i18n::tr(if remote {"Connect uses the owner's provider on the execution device and affects that owner's other Agents. Sign-in and credentials stay on that device."} else {match runtime {
             "claude"=>"Claude uses its local sign-in. Sign in through Claude Code before connecting.",
             "octos"=>"Octos runs the selected local profile. Provider credentials stay in Octos; reasoning uses the profile's settings.",
+            "antigravity"=>"Antigravity uses its local sign-in. Sign in through the Antigravity CLI (agy) before connecting.",
             _=>"Codex uses its local sign-in. Sign in with “codex login” in a terminal before connecting.",
         }}));
         let profile=&self.policy["modelProfile"];
@@ -2135,7 +2139,7 @@ impl HagencyPanel {
         self.view.redraw(cx);
     }
     fn provider_runtime(&self, cx:&mut Cx)->&'static str {
-        match self.view.drop_down(cx,ids!(runtime_kind)).selected_item(){1=>"claude",2=>"octos",_=>"codex"}
+        match self.view.drop_down(cx,ids!(runtime_kind)).selected_item(){1=>"claude",2=>"octos",3=>"antigravity",_=>"codex"}
     }
     fn selected_credential(&self, cx:&mut Cx)->String {
         self.selected(cx,ids!(model),&self.provider_models).and_then(|m|m["credentialRef"].as_str().map(str::to_owned)).unwrap_or_else(||self.credential_ref.clone())
@@ -2232,7 +2236,7 @@ impl HagencyPanel {
         if self.policy["modelLoaded"] == true {
             let profile = &self.policy["modelProfile"];
             let selected=self.provider_models.iter().position(|m|string(m,"model") == string(profile,"model") && (string(m,"credentialRef").is_empty() || string(m,"credentialRef") == string(profile,"credential_ref")));
-            let runtime=if string(profile,"credential_ref").starts_with("claude-managed:"){1}else if string(profile,"credential_ref").starts_with("octos-managed:"){2}else{0};
+            let runtime=if string(profile,"credential_ref").starts_with("claude-managed:"){1}else if string(profile,"credential_ref").starts_with("octos-managed:"){2}else if string(profile,"credential_ref").starts_with("antigravity-managed:"){3}else{0};
             self.view.drop_down(cx,ids!(runtime_kind)).set_selected_item(cx,runtime);
             self.view.drop_down(cx,ids!(model)).set_selected_item(cx,selected.map_or(0,|i|i+1));
             self.view
@@ -2821,7 +2825,7 @@ impl HagencyPanel {
                 self.provider_authenticated = value["authenticated"] == true;
                 self.view.label(cx, ids!(credential)).set_text(cx, "");
                 let signed_in = value["authenticated"] == true;
-                let external=matches!(string(value,"runtime"),"claude"|"octos");
+                let external=matches!(string(value,"runtime"),"claude"|"octos"|"antigravity");
                 let shared=value["shared"] == true && (value["credentialSource"] == "local_codex" || external);
                 // Every runtime is signed in with its own app or CLI; Hagency only connects it.
                 self.view.button(cx,ids!(use_local_provider)).set_visible(cx,!shared || (external && !signed_in));
@@ -4668,7 +4672,7 @@ mod tests {
             let value = script_eval!(vm, {mod.widgets.HagencyPanel {}});
             HagencyPanel::script_from_value(vm, value)
         });
-        for (kind, index, reference) in [("claude",1,"claude-managed:shared-home:saved"), ("octos",2,"octos-managed:shared-home:saved:review")] {
+        for (kind, index, reference) in [("claude",1,"claude-managed:shared-home:saved"), ("octos",2,"octos-managed:shared-home:saved:review"), ("antigravity",3,"antigravity-managed:shared-home:saved")] {
             panel.policy=json!({"modelLoaded":true,"modelProfile":{"model":"same","credential_ref":reference,"reasoning_effort":"none"}});
             panel.render_policy(&mut cx);
             assert_eq!(panel.view.drop_down(&mut cx,ids!(runtime_kind)).selected_item(),index);

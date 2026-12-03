@@ -417,7 +417,7 @@ impl ResourceQuery {
             || self
                 .framework
                 .as_deref()
-                .is_some_and(|f| !matches!(f, "codex" | "claude" | "octos"))
+                .is_some_and(|f| !matches!(f, "codex" | "claude" | "octos" | "antigravity"))
             || self
                 .capability
                 .as_deref()

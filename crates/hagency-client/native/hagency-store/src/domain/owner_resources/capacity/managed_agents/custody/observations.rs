@@ -164,6 +164,46 @@ impl ManagedUsageObservation {
         Self { id, terminal, complete_capture, unrepresentable:usage.is_err(), usage:usage.ok() }
     }
 
+    pub(super) fn shared_antigravity_capture(
+        id: String,
+        evidence: &hagency_runtime::owned::AntigravityUsageEvidence,
+        terminal: bool,
+        complete_capture: bool,
+    ) -> Self {
+        use hagency_metering::{
+            TokenCounts,
+            antigravity_usage::{AntigravityUsage, Coverage},
+            runtime_usage::ProjectionDiagnostics,
+        };
+        let usage = UsageObservation::antigravity_runtime(AntigravityUsage {
+            counts: TokenCounts {
+                input: evidence.input,
+                output: evidence.output,
+                cache_read: evidence.cache_read,
+                cache_write: evidence.cache_write,
+            },
+            reasoning: evidence.reasoning,
+            coverage: if evidence.is_terminal {
+                Coverage::PromptResult
+            } else {
+                Coverage::Progress
+            },
+            turns: evidence.turns,
+            diagnostics: ProjectionDiagnostics {
+                missing: false,
+                invalid: false,
+                unsupported: false,
+            },
+        });
+        Self {
+            id,
+            terminal,
+            complete_capture,
+            unrepresentable: usage.is_err(),
+            usage: usage.ok(),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture(
         id: &str,
@@ -308,7 +348,10 @@ fn amounts(o: &ManagedUsageObservation) -> Result<(u64, bool, bool, bool), Error
     let mut complete = false;
     let mut clean = false;
     if let Some(u) = &o.usage {
-        if !matches!(u.framework(), Framework::Codex | Framework::Claude | Framework::Octos) {
+        if !matches!(
+            u.framework(),
+            Framework::Codex | Framework::Claude | Framework::Octos | Framework::Antigravity
+        ) {
             return Err(Error::LocalAuthority);
         }
         overflow |= matches!(
@@ -345,6 +388,15 @@ fn amounts(o: &ManagedUsageObservation) -> Result<(u64, bool, bool, bool), Error
                     let d = e.usage().diagnostics;
                     !d.missing && !d.invalid && !d.unsupported && e.usage().turns > 0
                         && e.usage().coverage == hagency_metering::octos_usage::Coverage::Session
+                }),
+                Framework::Antigravity => u.antigravity_runtime_evidence().is_some_and(|e| {
+                    let d = e.usage().diagnostics;
+                    !d.missing
+                        && !d.invalid
+                        && !d.unsupported
+                        && e.usage().turns > 0
+                        && e.usage().coverage
+                            == hagency_metering::antigravity_usage::Coverage::PromptResult
                 }),
             };
             clean = valid && u.failure().is_none();
@@ -419,7 +471,10 @@ pub(super) fn usage(
             .unwrap_or("codex");
         if !matches!(
             (framework, usage.framework()),
-            ("codex", Framework::Codex) | ("claude", Framework::Claude) | ("octos", Framework::Octos)
+            ("codex", Framework::Codex)
+                | ("claude", Framework::Claude)
+                | ("octos", Framework::Octos)
+                | ("antigravity", Framework::Antigravity)
         ) {
             return Err(Error::LocalAuthority);
         }

@@ -323,6 +323,19 @@ pub(super) async fn run(
         Launch::Octos(launch) => {
             return super::octos_run::run(r, super::claude_run::Claimed::Budget(Box::new((custody, d))), launch, io, until, cancel, sender).await;
         }
+        Launch::Antigravity(launch) => {
+            return super::antigravity_run::run(
+                r,
+                super::claude_run::Claimed::Budget(Box::new((custody, d))),
+                launch,
+                io,
+                until,
+                cancel,
+                sender,
+                telemetry,
+            )
+            .await;
+        }
         Launch::Claude(launch) => {
             return super::claude_run::run(
                 r,

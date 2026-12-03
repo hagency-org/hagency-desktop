@@ -3,6 +3,7 @@ use hagency_runtime::{
     codex::session::{ObservationKind, ObservationSource, TurnResult, UsageEvidence},
     owned::{OwnedSession, SharedTextEvent},
 };
+mod antigravity;
 mod claude;
 mod octos;
 mod octos_native_session;
@@ -16,6 +17,7 @@ enum Source {
     Codex(ObservationSource),
     Claude(hagency_runtime::claude::session::ObservationSource),
     Octos(hagency_runtime::octos::session::ObservationSource),
+    Antigravity(hagency_runtime::owned::AntigravityObservationSource),
 }
 impl Source {
     fn is_retired(&self) -> bool {
@@ -23,6 +25,7 @@ impl Source {
             Self::Codex(s) => s.is_retired(),
             Self::Claude(s) => s.is_retired(),
             Self::Octos(s) => s.is_retired(),
+            Self::Antigravity(s) => s.is_retired(),
         }
     }
 }
@@ -30,6 +33,7 @@ enum Usage {
     Codex(UsageEvidence),
     Claude(hagency_runtime::claude::session::UsageEvidence),
     Octos(hagency_runtime::octos::session::UsageEvidence),
+    Antigravity(hagency_runtime::owned::AntigravityUsageEvidence),
 }
 
 /// Bounded, original-process capture. Numerical usage is never accepted without
@@ -237,6 +241,14 @@ impl SharedCallSink {
             Some(Usage::Octos(evidence)) => ManagedUsageObservation::shared_octos_capture(
                 format!("{id}_usage"), evidence, terminal, complete,
             ),
+            Some(Usage::Antigravity(evidence)) => {
+                ManagedUsageObservation::shared_antigravity_capture(
+                    format!("{id}_usage"),
+                    evidence,
+                    terminal,
+                    complete,
+                )
+            }
             evidence => ManagedUsageObservation::shared_capture(
                 format!("{id}_usage"),
                 evidence.and_then(|e| match e {

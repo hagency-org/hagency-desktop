@@ -74,6 +74,7 @@ pub enum Runtime {
     Codex,
     Claude,
     Octos,
+    Antigravity,
 }
 
 impl From<Framework> for Runtime {
@@ -82,6 +83,7 @@ impl From<Framework> for Runtime {
             Framework::Codex => Self::Codex,
             Framework::Claude => Self::Claude,
             Framework::Octos => Self::Octos,
+            Framework::Antigravity => Self::Antigravity,
         }
     }
 }
@@ -92,6 +94,7 @@ impl Runtime {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Octos => "octos",
+            Self::Antigravity => "antigravity",
         }
     }
 }
@@ -187,6 +190,8 @@ pub enum UsageSource {
     ClaudeRuntime,
     /// Octos runtime normalized usage (via runtime evidence).
     OctosRuntime,
+    /// Antigravity ACP v1 `session/prompt` usage (via runtime evidence).
+    AntigravityRuntime,
     /// Bounded transcript normalization (`UsageObservation::parse`).
     Transcript,
     /// Claude Code OpenTelemetry token metrics forwarded by the host.
@@ -261,6 +266,13 @@ impl UsageEvent {
                 scope = CountScope::IncludesSubagents;
             }
             UsageSource::OctosRuntime
+        } else if let Some(evidence) = observation.antigravity_runtime_evidence() {
+            let usage = evidence.usage();
+            reasoning_output = usage.reasoning;
+            if usage.coverage == crate::antigravity_usage::Coverage::PromptResult {
+                scope = CountScope::IncludesSubagents;
+            }
+            UsageSource::AntigravityRuntime
         } else {
             UsageSource::Transcript
         };

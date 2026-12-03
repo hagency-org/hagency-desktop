@@ -2,12 +2,13 @@
 //! calls. Accounts remain provider-owned; each call has its own ledger and approvals.
 use crate::codex::{self, ApprovalQueue, BudgetMode, Completed, Error, Profile, Result, TurnStatus};
 use crate::{Ledger, RequestPolicy, Reservation, Scope, ToolPolicy, ToolProposal, Usage};
-use hagency_runtime::{claude, octos};
+use hagency_runtime::{acp, antigravity, claude, octos};
 use serde_json::Value;
 use std::{
     path::Path,
     time::{Duration, Instant},
 };
+pub mod antigravity_turn;
 mod claude_controls;
 pub mod claude_turn;
 use claude_turn::OctosCounters;
@@ -17,6 +18,7 @@ mod octos_files;
 #[cfg(target_os = "macos")]
 mod octos_shell;
 
+type Antigravity = hagency_runtime::owned::OwnedAntigravitySession;
 type Claude = hagency_runtime::owned::OwnedClaudeSession;
 type Octos = hagency_runtime::owned::OwnedOctosSession;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +26,7 @@ pub enum Kind {
     Codex,
     Claude,
     Octos,
+    Antigravity,
 }
 impl Kind {
     pub fn name(self) -> &'static str {
@@ -31,6 +34,7 @@ impl Kind {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Octos => "octos",
+            Self::Antigravity => "antigravity",
         }
     }
     pub fn parse(value: &str) -> Option<Self> {
@@ -38,6 +42,7 @@ impl Kind {
             "codex" => Some(Self::Codex),
             "claude" => Some(Self::Claude),
             "octos" => Some(Self::Octos),
+            "antigravity" => Some(Self::Antigravity),
             _ => None,
         }
     }
@@ -47,6 +52,7 @@ pub fn managed_reference(reference: &str) -> Option<(Kind, Option<&str>)> {
     for (prefix, kind) in [
         ("claude-managed:shared-home:", Kind::Claude),
         ("octos-managed:shared-home:", Kind::Octos),
+        ("antigravity-managed:shared-home:", Kind::Antigravity),
     ] {
         if let Some(rest) = reference.strip_prefix(prefix) {
             let (hash, profile) = rest
@@ -61,7 +67,7 @@ pub fn managed_reference(reference: &str) -> Option<(Kind, Option<&str>)> {
                 return None;
             }
             return match (kind, profile) {
-                (Kind::Claude, None) => Some((kind, None)),
+                (Kind::Claude | Kind::Antigravity, None) => Some((kind, None)),
                 (Kind::Octos, Some(p)) if octos::profile_id(p) => Some((kind, Some(p))),
                 _ => None,
             };
@@ -133,6 +139,15 @@ pub fn validate(profile: &Profile, reference: &str) -> Result<()> {
         Kind::Octos if profile.effort != "none" => {
             return Err(Error::Profile("Octos requires profile reasoning settings"));
         }
+        Kind::Antigravity
+            if local_reference(Kind::Antigravity, &profile.codex_home, None) != reference
+                || !matches!(
+                    profile.effort.as_str(),
+                    "none" | "low" | "medium" | "high" | "xhigh" | "max"
+                ) =>
+        {
+            return Err(Error::Profile("Antigravity account or effort mismatch"));
+        }
         _ => {}
     }
     if kind(reference) == Kind::Octos {
@@ -181,6 +196,7 @@ impl Process {
             Session::Codex(wire) => require_stopped(wire.stop())?,
             Session::Claude { wire, .. } => require_stopped(wire.stop())?,
             Session::Octos { wire, .. } => require_stopped(wire.stop())?,
+            Session::Antigravity { wire, .. } => require_stopped(wire.stop())?,
         }
         Ok(())
     }
@@ -211,6 +227,16 @@ pub enum Session {
         room: Option<hagency_runtime::room_tools::RoomTools>,
         files: Option<OctosHostFiles>,
         shell: OctosShellHost,
+    },
+    Antigravity {
+        wire: Box<Antigravity>,
+        profile: Profile,
+        scope: Option<Scope>,
+        context: String,
+        resume: Option<String>,
+        session_replaced: bool,
+        room_bridge: Option<antigravity_turn::RoomMcpBridge>,
+        reusable: bool,
     },
 }
 
@@ -489,6 +515,27 @@ async fn spawn_inner(
                 .map_err(|_| Error::Profile("Octos settings"))?,
             );
         }
+        Kind::Antigravity => {
+            for name in [
+                "GEMINI_API_KEY",
+                "AGY_ADC_AUTH",
+                "GOOGLE_CLOUD_PROJECT",
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "AGY_MODEL",
+                "AGY_EFFORT",
+                "ANTIGRAVITY_HOME",
+            ] {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+            command.args(["acp", "--stdio", "--sandbox", "--disable-telemetry"]);
+            if !antigravity_uses_default_config(&profile.home, &profile.codex_home) {
+                command
+                    .arg("--gemini-dir")
+                    .arg(&profile.codex_home);
+            }
+        }
         Kind::Codex => unreachable!(),
     }
     let guardian = match guardian {
@@ -546,6 +593,38 @@ async fn spawn_inner(
             files: None,
             shell: OctosShellHost::new(&guardian),
         },
+        Kind::Antigravity => {
+            let handlers = acp::session::ClientHostHandlers {
+                fs: Some(acp::fs::WorkspaceFs::new(
+                    profile.cwd.clone(),
+                    Vec::new(),
+                    true,
+                    true,
+                )),
+                terminal_workspace: Some(profile.cwd.clone()),
+                terminal_enabled: true,
+                elicitation_form: true,
+                elicitation_url: false,
+            };
+            Session::Antigravity {
+                wire: Box::new(
+                    Antigravity::spawn(
+                        &guardian,
+                        &launch,
+                        acp::session::Limits::default(),
+                        handlers,
+                    )
+                    .map_err(|_| Error::Profile("Antigravity process custody unavailable"))?,
+                ),
+                profile: profile.clone(),
+                scope: None,
+                context: context_profile(profile, reference)?,
+                resume: resume.map(str::to_owned),
+                session_replaced: false,
+                room_bridge: None,
+                reusable: false,
+            }
+        }
         Kind::Codex => unreachable!(),
     };
     Ok(Process {
@@ -632,6 +711,17 @@ impl Session {
                     return Err(Error::Protocol("Octos scoped profile unsupported"));
                 }
             }
+            Self::Antigravity { wire, .. } => {
+                if matches!(
+                    wire.phase(),
+                    acp::session::Phase::Ready | acp::session::Phase::Open
+                ) {
+                    return Ok(());
+                }
+                wire.initialize()
+                    .await
+                    .map_err(antigravity_initialize_error)?;
+            }
         }
         Ok(())
     }
@@ -650,6 +740,13 @@ impl Session {
                 }
             }
             Self::Octos { .. } => {}
+            Self::Antigravity { profile, .. } => {
+                if !antigravity_account(&profile.executable, &profile.home, &profile.codex_home)
+                    .await?
+                {
+                    return Err(Error::Profile("dedicated owner provider login required"));
+                }
+            }
         }
         Ok(())
     }
@@ -670,6 +767,11 @@ impl Session {
                 Ok(())
             }
             Self::Octos { .. } => Err(Error::Profile("room tools already bound")),
+            Self::Antigravity { room_bridge, .. } if room_bridge.is_none() => {
+                *room_bridge = Some(antigravity_turn::RoomMcpBridge::new(tools).await?);
+                Ok(())
+            }
+            Self::Antigravity { .. } => Err(Error::Profile("room tools already bound")),
         }
     }
     #[cfg(unix)]
@@ -710,6 +812,9 @@ impl Session {
             Self::Codex(session) => session.can_continue(),
             Self::Claude { wire, reusable, .. } => *reusable && wire.can_followup(),
             Self::Octos { .. } => false,
+            Self::Antigravity { wire, reusable, .. } => {
+                *reusable && wire.phase() == acp::session::Phase::Open
+            }
         }
     }
     /// Look, without waiting, at what a retained idle Claude process wrote
@@ -780,6 +885,34 @@ impl Session {
                     .map_err(|_| Error::Protocol("retained Claude process unavailable"))
             }
             Self::Octos { .. } => Err(Error::Protocol("native session cannot continue")),
+            Self::Antigravity {
+                wire,
+                profile: prior,
+                scope: bound,
+                context,
+                reusable,
+                ..
+            } => {
+                crate::verify(&ledger.db, scope)?;
+                if bound.as_ref() != Some(scope) || prior != profile {
+                    return Err(Error::Protocol("retained context scope or profile differs"));
+                }
+                let saved: String = ledger
+                    .db
+                    .query_row(
+                        "SELECT session FROM external_sessions WHERE scope=? AND profile=?",
+                        (scope.context_key(&ledger.owner)?, context.as_str()),
+                        |row| row.get(0),
+                    )
+                    .map_err(crate::Error::from)?;
+                if wire.session_id() != Some(saved.as_str())
+                    || wire.phase() != acp::session::Phase::Open
+                {
+                    return Err(Error::Protocol("retained Antigravity session differs"));
+                }
+                *reusable = false;
+                Ok(())
+            }
         }
     }
     pub async fn open_context(
@@ -804,6 +937,88 @@ impl Session {
                 if bound.is_some() || original != profile {
                     return Err(Error::Protocol("context already open or profile differs"));
                 }
+                *bound = Some(scope.clone());
+                Ok(())
+            }
+            Self::Antigravity {
+                wire,
+                scope: bound,
+                profile: original,
+                resume,
+                session_replaced,
+                room_bridge,
+                ..
+            } => {
+                crate::verify(&ledger.db, scope)?;
+                if bound.is_some() || original != profile {
+                    return Err(Error::Protocol("context already open or profile differs"));
+                }
+                let cwd = profile
+                    .cwd
+                    .to_str()
+                    .ok_or(Error::Profile("workspace encoding"))?
+                    .to_owned();
+                let mcp_servers = room_bridge
+                    .as_ref()
+                    .filter(|_| wire.agent_capabilities().mcp_capabilities.http)
+                    .map(|bridge| vec![bridge.mcp_server()])
+                    .unwrap_or_default();
+                let meta = wire
+                    .agent_capabilities()
+                    .supports_antigravity_system_prompt_append()
+                    .then(|| antigravity::system_prompt_meta(ANTIGRAVITY_ROOM_NOTE))
+                    .flatten();
+                let mut opened = false;
+                if let Some(saved) = resume.clone() {
+                    if wire.agent_capabilities().load_session {
+                        if wire
+                            .session_load(acp::schema::LoadSessionRequest {
+                                session_id: saved.clone(),
+                                cwd: cwd.clone(),
+                                mcp_servers: mcp_servers.clone(),
+                                additional_directories: Vec::new(),
+                                system_prompt: None,
+                                meta: meta.clone(),
+                            })
+                            .await
+                            .is_ok()
+                        {
+                            // Drain historical replay events emitted during session/load.
+                            while wire.take_queued_event().is_some() {}
+                            opened = true;
+                        }
+                    } else if wire.agent_capabilities().session_capabilities.resume.is_some() {
+                        if wire
+                            .session_resume(acp::schema::ResumeSessionRequest {
+                                session_id: saved,
+                                cwd: cwd.clone(),
+                                mcp_servers: mcp_servers.clone(),
+                                additional_directories: Vec::new(),
+                                system_prompt: None,
+                                meta: meta.clone(),
+                            })
+                            .await
+                            .is_ok()
+                        {
+                            opened = true;
+                        }
+                    }
+                    if !opened {
+                        *session_replaced = true;
+                    }
+                }
+                if !opened {
+                    wire.session_new(acp::schema::NewSessionRequest {
+                        cwd,
+                        mcp_servers,
+                        additional_directories: Vec::new(),
+                        system_prompt: None,
+                        meta,
+                    })
+                    .await
+                    .map_err(|_| Error::Protocol("Antigravity session open"))?;
+                }
+                antigravity_apply_model_and_effort(wire, profile).await?;
                 *bound = Some(scope.clone());
                 Ok(())
             }
@@ -933,7 +1148,9 @@ impl Session {
         }
         ledger.owner(owner)?;
         let bound = match self {
-            Self::Claude { scope, .. } | Self::Octos { scope, .. } => scope.as_ref(),
+            Self::Claude { scope, .. }
+            | Self::Octos { scope, .. }
+            | Self::Antigravity { scope, .. } => scope.as_ref(),
             _ => unreachable!(),
         };
         if bound != Some(scope) {
@@ -950,8 +1167,11 @@ impl Session {
         if mode.admit(ledger, scope, call, dispatch)? != Reservation::New {
             return Err(Error::Protocol("refusing provider replay"));
         }
-        if let Self::Claude { reusable, .. } = self {
-            *reusable = false;
+        match self {
+            Self::Claude { reusable, .. } | Self::Antigravity { reusable, .. } => {
+                *reusable = false;
+            }
+            _ => {}
         }
         let mut charge = Charge {
             ledger,
@@ -1006,6 +1226,33 @@ impl Session {
                 )
                 .await
             }
+            Self::Antigravity {
+                wire,
+                profile,
+                context,
+                session_replaced,
+                room_bridge,
+                ..
+            } => {
+                let replaced = std::mem::take(session_replaced);
+                run_antigravity(
+                    wire,
+                    profile,
+                    charge.ledger,
+                    owner,
+                    scope,
+                    call,
+                    context,
+                    dispatch,
+                    input.unwrap_or_default(),
+                    queue,
+                    started,
+                    controls,
+                    room_bridge.as_ref(),
+                    replaced,
+                )
+                .await
+            }
             _ => unreachable!(),
         };
         let TurnResult {
@@ -1037,6 +1284,9 @@ impl Session {
                 (context.as_str(), wire.session_id().ok_or(Error::Unknown)?)
             }
             Self::Octos { wire, context, .. } => {
+                (context.as_str(), wire.session_id().ok_or(Error::Unknown)?)
+            }
+            Self::Antigravity { wire, context, .. } => {
                 (context.as_str(), wire.session_id().ok_or(Error::Unknown)?)
             }
             _ => unreachable!(),
@@ -1097,8 +1347,14 @@ impl Session {
         if status == TurnStatus::Failed {
             return Err(Error::Failed);
         }
-        if let Self::Claude { reusable, .. } = self {
-            *reusable = usage.is_reported() && cumulative;
+        match self {
+            Self::Claude { reusable, .. } => {
+                *reusable = usage.is_reported() && cumulative;
+            }
+            Self::Antigravity { wire, reusable, .. } => {
+                *reusable = wire.phase() == acp::session::Phase::Open;
+            }
+            _ => {}
         }
         Ok(Completed {
             text,
@@ -1198,6 +1454,403 @@ fn usage_delta(current: &Usage, prior: &Usage) -> Option<Usage> {
 /// The protocol error of a Claude Code installation below the floor. The host
 /// matches it to tell the owner to update the CLI.
 pub const CLAUDE_VERSION_REQUIRED: &str = "Claude Code 2.1.322 or newer is required";
+/// The protocol error of an Antigravity CLI installation below the floor.
+pub const ANTIGRAVITY_VERSION_REQUIRED: &str = "Antigravity CLI 1.5.16 or newer is required";
+const ANTIGRAVITY_ROOM_NOTE: &str = "You answer in a chat room through Hagency. To do something later or on a schedule, use the schedule_wakeup tool on the hagency_matrix MCP server if available and end your answer; do not sleep inside a command. If the user gives standing instructions for this room, save them with set_room_role on hagency_matrix.";
+
+fn antigravity_initialize_error(error: acp::Error) -> Error {
+    match error {
+        acp::Error::Unsupported => Error::Protocol(ANTIGRAVITY_VERSION_REQUIRED),
+        acp::Error::Rpc {
+            code: acp::error_code::AUTHENTICATION_REQUIRED,
+            ..
+        } => Error::Profile("dedicated owner provider login required"),
+        _ => Error::Protocol("Antigravity initialize"),
+    }
+}
+
+pub fn antigravity_uses_default_config(home: &Path, config: &Path) -> bool {
+    std::env::var_os("ANTIGRAVITY_HOME").is_none()
+        && (home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .canonicalize()
+            .ok()
+            .as_deref()
+            == Some(config)
+            || home.join(".gemini").canonicalize().ok().as_deref() == Some(config))
+}
+
+async fn antigravity_apply_model_and_effort(
+    wire: &mut Antigravity,
+    profile: &Profile,
+) -> Result<()> {
+    let effort = match profile.effort.as_str() {
+        "" | "none" => None,
+        other => Some(other),
+    };
+    if let Some(state) = wire.models().cloned() {
+        let target = if let Some(eff) = effort {
+            let suffixed = format!("{}-{eff}", profile.model);
+            if state.available_models.iter().any(|m| m.model_id == suffixed) {
+                Some(suffixed)
+            } else if state
+                .available_models
+                .iter()
+                .any(|m| m.model_id == profile.model)
+            {
+                Some(profile.model.clone())
+            } else {
+                None
+            }
+        } else if state
+            .available_models
+            .iter()
+            .any(|m| m.model_id == profile.model)
+        {
+            Some(profile.model.clone())
+        } else {
+            ["medium", "high", "low", "xhigh", "max"]
+                .iter()
+                .map(|pref| format!("{}-{pref}", profile.model))
+                .find(|cand| state.available_models.iter().any(|m| &m.model_id == cand))
+        };
+        if let Some(target) = target {
+            if state.current_model_id.as_deref() != Some(target.as_str()) {
+                let _ = wire.session_set_model(&target).await;
+            }
+            return Ok(());
+        }
+    }
+    if wire
+        .config_options()
+        .iter()
+        .any(|o| o.id == "model" || o.category.as_deref() == Some("model"))
+    {
+        let _ = wire
+            .session_set_config_option("model", serde_json::json!(profile.model), None)
+            .await;
+    }
+    if let Some(eff) = effort {
+        if wire
+            .config_options()
+            .iter()
+            .any(|o| o.id == "thought_level" || o.category.as_deref() == Some("thought_level"))
+        {
+            let _ = wire
+                .session_set_config_option("thought_level", serde_json::json!(eff), None)
+                .await;
+        }
+    }
+    Ok(())
+}
+
+struct PersonalAntigravityHost<'a> {
+    ledger: &'a mut Ledger,
+    owner: &'a str,
+    scope: &'a Scope,
+    call: &'a str,
+    context: &'a str,
+    dispatch: &'a str,
+    queue: &'a ApprovalQueue,
+    web_search: bool,
+}
+
+impl antigravity_turn::Host for PersonalAntigravityHost<'_> {
+    async fn start(&mut self, process: &mut Antigravity, input: &str) -> Result<()> {
+        process
+            .start_prompt(vec![acp::schema::ContentBlock::Text {
+                text: input.to_owned(),
+                annotations: None,
+                meta: None,
+            }])
+            .await
+            .map(|_| ())
+            .map_err(|_| Error::Protocol("Antigravity prompt"))
+    }
+    fn bind_session(&mut self, session: &str) -> Result<()> {
+        self.ledger
+            .bind_external_session(
+                self.scope,
+                self.call,
+                self.context,
+                session,
+                &Usage {
+                    input: 0,
+                    output: 0,
+                    cached_input: 0,
+                    cache_write_input: Some(0),
+                    reasoning_output: 0,
+                    accounting_version: antigravity_turn::ACCOUNTING_VERSION.into(),
+                },
+            )
+            .map_err(Into::into)
+    }
+    fn replace_session(&mut self, session: &str) -> Result<()> {
+        self.ledger
+            .replace_external_session(
+                self.scope,
+                self.call,
+                self.context,
+                session,
+                &Usage {
+                    input: 0,
+                    output: 0,
+                    cached_input: 0,
+                    cache_write_input: Some(0),
+                    reasoning_output: 0,
+                    accounting_version: antigravity_turn::ACCOUNTING_VERSION.into(),
+                },
+            )
+            .map_err(Into::into)
+    }
+    async fn permission(
+        &mut self,
+        _request_id: &str,
+        tool: String,
+        arguments: Value,
+        directory: &Path,
+        _tool_call: &acp::schema::ToolCallInfo,
+    ) -> claude_turn::ToolAnswer {
+        if !self.web_search
+            && matches!(
+                tool.as_str(),
+                "antigravity.search_web" | "antigravity.read_url" | "antigravity.fetch"
+            )
+        {
+            return claude_turn::ToolAnswer::Deny;
+        }
+        permission(
+            self.ledger,
+            self.owner,
+            self.scope,
+            self.dispatch,
+            tool,
+            arguments,
+            directory,
+            self.queue,
+        )
+        .await
+    }
+}
+
+struct PersonalAntigravityCapture;
+impl antigravity_turn::Capture for PersonalAntigravityCapture {
+    async fn bind(&mut self, _process: &Antigravity) -> Result<()> {
+        Ok(())
+    }
+    async fn observe_usage(
+        &mut self,
+        _evidence: hagency_runtime::owned::AntigravityUsageEvidence,
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn complete(
+        &mut self,
+        _process: &Antigravity,
+        _stop_reason: acp::schema::StopReason,
+        _evidence: Option<hagency_runtime::owned::AntigravityUsageEvidence>,
+        _text: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_antigravity(
+    wire: &mut Antigravity,
+    profile: &Profile,
+    ledger: &mut Ledger,
+    owner: &str,
+    scope: &Scope,
+    call: &str,
+    context: &str,
+    dispatch: &str,
+    input: &str,
+    queue: &ApprovalQueue,
+    started: Option<tokio::sync::oneshot::Sender<()>>,
+    stream: Option<crate::run_controls::Stream>,
+    room_bridge: Option<&antigravity_turn::RoomMcpBridge>,
+    session_replaced: bool,
+) -> Result<TurnResult> {
+    let mut host = PersonalAntigravityHost {
+        ledger,
+        owner,
+        scope,
+        call,
+        context,
+        dispatch,
+        queue,
+        web_search: profile.web_search,
+    };
+    antigravity_turn::run(
+        wire,
+        profile,
+        scope,
+        dispatch,
+        input,
+        queue,
+        started,
+        stream,
+        &mut host,
+        &mut PersonalAntigravityCapture,
+        room_bridge,
+        session_replaced,
+    )
+    .await
+}
+
+/// Public read-only result of probing a local `agy acp` installation (no prompt sent,
+/// zero tokens billed). Never holds or logs credentials.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AntigravityProbe {
+    pub authenticated: bool,
+    pub version: Option<String>,
+    pub models: Vec<antigravity::DiscoveredModel>,
+}
+
+/// Probe `agy acp --stdio --sandbox --disable-telemetry` via ACP v1 `initialize` +
+/// `session/new` (and best-effort `session/close` + `session/delete`) to verify
+/// authentication readiness and discover the live model/effort catalog.
+pub async fn antigravity_probe(
+    binary: &Path,
+    home: &Path,
+    config: Option<&Path>,
+) -> Result<AntigravityProbe> {
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .args(["acp", "--stdio", "--sandbox", "--disable-telemetry"])
+        .env_clear()
+        .env("HOME", home)
+        .current_dir(std::env::temp_dir())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(config) = config {
+        if !antigravity_uses_default_config(home, config) {
+            command.arg("--gemini-dir").arg(config);
+        }
+    }
+    for name in [
+        "USER",
+        "PATH",
+        "TMPDIR",
+        "GEMINI_API_KEY",
+        "AGY_ADC_AUTH",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "AGY_MODEL",
+        "AGY_EFFORT",
+        "ANTIGRAVITY_HOME",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let mut child = command.spawn()?;
+    let stdin = child.stdin.take().ok_or(Error::Profile("antigravity stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or(Error::Profile("antigravity stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or(Error::Profile("antigravity stderr"))?;
+    let limits = acp::session::Limits {
+        init_timeout: Duration::from_secs(12),
+        rpc_timeout: Duration::from_secs(12),
+        ..Default::default()
+    };
+    let mut driver = acp::session::SessionDriver::new(
+        stdout,
+        stdin,
+        stderr,
+        limits,
+        acp::session::ClientHostHandlers::default(),
+    )
+    .map_err(|_| Error::Protocol("Antigravity probe limits"))?;
+
+    let cwd = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .to_string_lossy()
+        .into_owned();
+
+    let work = async {
+        let init = driver
+            .initialize(acp::schema::ImplementationInfo {
+                name: "hagency-probe".into(),
+                title: Some("Hagency Probe".into()),
+                version: env!("CARGO_PKG_VERSION").into(),
+            })
+            .await
+            .map_err(antigravity_initialize_error)?;
+        let version = init.agent_info.as_ref().map(|i| i.version.clone());
+        if let Some(info) = init.agent_info.as_ref() {
+            if info.name.to_ascii_lowercase().contains("antigravity") {
+                antigravity::check_version(Some(&info.version))
+                    .map_err(antigravity_initialize_error)?;
+            }
+        }
+        match driver
+            .session_new(acp::schema::NewSessionRequest {
+                cwd,
+                mcp_servers: Vec::new(),
+                additional_directories: Vec::new(),
+                system_prompt: None,
+                meta: None,
+            })
+            .await
+        {
+            Ok(resp) => {
+                let models = antigravity::discover_models_from_session(&resp);
+                let sid = resp.session_id.clone();
+                if driver.agent_capabilities().session_capabilities.close.is_some() {
+                    let _ = driver.session_close(&sid).await;
+                }
+                if driver.agent_capabilities().session_capabilities.delete.is_some() {
+                    let _ = driver.session_delete(&sid).await;
+                }
+                Ok(AntigravityProbe {
+                    authenticated: true,
+                    version,
+                    models,
+                })
+            }
+            Err(acp::Error::Rpc {
+                code: acp::error_code::AUTHENTICATION_REQUIRED,
+                ..
+            }) => Ok(AntigravityProbe {
+                authenticated: false,
+                version,
+                models: Vec::new(),
+            }),
+            Err(err) => Err(antigravity_initialize_error(err)),
+        }
+    };
+
+    let result = tokio::time::timeout(Duration::from_secs(15), work)
+        .await
+        .map_err(|_| Error::Timeout)
+        .and_then(|r| r);
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    result
+}
+
+/// Public auth readiness check for a local Antigravity CLI installation.
+pub async fn antigravity_account(binary: &Path, home: &Path, config: &Path) -> Result<bool> {
+    let config_opt = if antigravity_uses_default_config(home, config) {
+        None
+    } else {
+        Some(config)
+    };
+    antigravity_probe(binary, home, config_opt)
+        .await
+        .map(|probe| probe.authenticated)
+}
 fn claude_initialize_error(error: claude::session::Error) -> Error {
     match error {
         claude::session::Error::UnsupportedVersion => Error::Protocol(CLAUDE_VERSION_REQUIRED),
@@ -2504,9 +3157,14 @@ read rest"#,
             managed_reference(&format!("octos-managed:shared-home:{hash}:coding")),
             Some((Kind::Octos, Some("coding")))
         );
+        assert_eq!(
+            managed_reference(&format!("antigravity-managed:shared-home:{hash}")),
+            Some((Kind::Antigravity, None))
+        );
         for reference in [
             format!("octos-managed:shared-home:{hash}"),
             format!("claude-managed:shared-home:{hash}:coding"),
+            format!("antigravity-managed:shared-home:{hash}:coding"),
             format!("octos-managed:shared-home:{hash}:../private"),
             "claude-managed:shared-home:bad".into(),
         ] {

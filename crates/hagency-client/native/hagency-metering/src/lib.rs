@@ -1,6 +1,7 @@
 //! Bounded, untrusted transcript normalization. Reports do not establish Agent
 //! attribution, provider authenticity, quota availability or task completion.
 
+pub mod antigravity_usage;
 pub mod attribution;
 pub mod claude_usage;
 pub mod dashboard;
@@ -29,6 +30,8 @@ pub enum Framework {
     Codex,
     /// Runtime evidence only (ADR-193): Octos has no transcript parser.
     Octos,
+    /// Runtime evidence only: Antigravity reports ACP v1 `session/prompt` usage.
+    Antigravity,
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]
@@ -199,7 +202,7 @@ pub fn parse_session(framework: Framework, snapshot: &str) -> Result<SessionRepo
         match framework {
             Framework::Claude => parser.claude(record)?,
             Framework::Codex => parser.codex(record)?,
-            Framework::Octos => return Err(MeteringError::InvalidRecord),
+            Framework::Octos | Framework::Antigravity => return Err(MeteringError::InvalidRecord),
         }
     }
     if let Some(totals) = parser.totals {
@@ -219,7 +222,7 @@ pub fn parse_session(framework: Framework, snapshot: &str) -> Result<SessionRepo
                 models,
             }
         }
-        Framework::Octos => return Err(MeteringError::InvalidRecord),
+        Framework::Octos | Framework::Antigravity => return Err(MeteringError::InvalidRecord),
         Framework::Codex => SessionDetails::Codex {
             turns: (parser.totals.is_some() && parser.turns_known).then_some(parser.turns),
             reasoning_output: parser.reasoning,

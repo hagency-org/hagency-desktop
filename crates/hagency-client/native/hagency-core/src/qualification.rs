@@ -99,7 +99,7 @@ pub struct ConfigurationChoice {
 pub fn configuration_choices(
     profile: &ModelProfile,
 ) -> Result<Vec<ConfigurationChoice>, InvalidInput> {
-    if !matches!(profile.framework.as_str(), "claude" | "codex") {
+    if !matches!(profile.framework.as_str(), "claude" | "codex" | "antigravity") {
         return Ok(Vec::new());
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -152,7 +152,7 @@ pub fn model(profile: &ModelProfile) -> (Option<Tier>, Option<&'static str>) {
     if profile.model.is_empty() {
         return (None, None);
     }
-    if matches!(profile.framework.as_str(), "claude" | "octos")
+    if matches!(profile.framework.as_str(), "claude" | "octos" | "antigravity")
         && profile.provider.as_deref() == Some(OWNER_ENDPOINT) {
         return (Some(OWNER_ENDPOINT_TIER), None);
     }

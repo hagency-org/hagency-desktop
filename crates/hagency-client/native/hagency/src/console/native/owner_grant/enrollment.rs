@@ -162,6 +162,7 @@ pub(super) fn validate_admission(
     match c.runtime.as_str() {
         "codex" => Ok(ManagementRuntime::Codex),
         "claude" => Ok(ManagementRuntime::Claude),
+        "antigravity" => Ok(ManagementRuntime::Antigravity),
         // Only macOS runs a pooled Octos launch.
         "octos" if cfg!(target_os = "macos") => Ok(ManagementRuntime::Octos),
         "octos" => Err(failure(409, "octos_pool_platform_unsupported")),
@@ -554,7 +555,7 @@ impl OwnerGrantIntents {
                     .verify_claude_launch_resource(io.profile.clone(), resource_id, provider)
                     .await
             }
-            ("codex", ResourceWitness::Account(provider)) => {
+            ("codex" | "antigravity", ResourceWitness::Account(provider)) => {
                 registry
                     .verify_provider_resource(io.profile.clone(), resource_id, provider)
                     .await

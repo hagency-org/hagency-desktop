@@ -1186,18 +1186,20 @@ A.policy_auto_available = fn(row){return A.full_trust_tool(row.framework) || (A.
 // Full trust exists for the two tools whose shared runs implement it, and means something
 // different for each: Codex leaves its workspace sandbox; Claude Code stops asking before it
 // uses a tool but stays inside its own work folder.
-A.full_trust_tool = fn(framework){return framework=="codex" || framework=="claude"}
+A.full_trust_tool = fn(framework){return framework=="codex" || framework=="claude" || framework=="antigravity"}
 // A pooled Agent of either tool has its own web search switch.
-A.shared_web_tool = fn(framework){return framework=="codex" || framework=="claude" || framework=="octos"}
+A.shared_web_tool = fn(framework){return framework=="codex" || framework=="claude" || framework=="octos" || framework=="antigravity"}
 A.standard_hint = fn(framework){
     if framework=="codex" {return A.t("Works inside its workspace; the person who sent the message approves changes there, and anything beyond is refused","在工作区内工作；工作区内的修改由发消息的人批准，超出范围的请求直接拒绝")}
     if framework=="claude" {return A.t("Works in its own work folder; asks the person who sent the message before it runs a command or changes a file","在自己的工作文件夹内工作；运行命令或修改文件前会先请求发消息的人批准")}
+    if framework=="antigravity" {return A.t("Works in its own work folder inside the Antigravity sandbox; asks the person who sent the message before it runs a command or changes a file","在 Antigravity 沙箱和自己的工作文件夹内工作；运行命令或修改文件前会先请求发消息的人批准")}
     if framework=="octos" {return A.t("Works in its own folder; asks before each command, including interactive terminal sessions","在自己的文件夹内工作；运行命令（包括交互式终端）前会先请求你批准")}
     return A.t("Keeps this runtime’s normal approval rules","沿用此运行环境的常规审批规则")
 }
 A.full_trust_hint = fn(framework,codex_text){
     if framework=="codex" {return codex_text}
     if framework=="claude" {return A.t("Uses its tools without asking you; still limited to its own work folder","使用工具时不再请求你批准；仍只能读写自己的工作文件夹")}
+    if framework=="antigravity" {return A.t("Uses its tools inside the Antigravity sandbox without asking you; still limited to its own work folder","在 Antigravity 沙箱内使用工具时不再请求你批准；仍只能读写自己的工作文件夹")}
     return A.t("Not available for this coding agent","此编码智能体不支持")
 }
 A.policy_web = fn(row){let {webSearch=nil}=row return webSearch}
@@ -2461,7 +2463,7 @@ A.server_status=fn(c){
     if cap.id==c.id && (cap.state=="ready" || cap.state=="missing") {return {text:A.t("Not published","未发布") tone:"waiting" step:3}}
     return {text:A.t("Connected","已连接") tone:"elsewhere" step:3}
 }
-A.server_runtime=fn(runtime){if runtime=="codex" {return "Codex"} if runtime=="claude" {return "Claude"} if runtime=="octos" {return "Octos"} return ""+runtime}
+A.server_runtime=fn(runtime){if runtime=="codex" {return "Codex"} if runtime=="claude" {return "Claude"} if runtime=="octos" {return "Octos"} if runtime=="antigravity" {return "Antigravity"} return ""+runtime}
 A.server_caps=fn(caps){let acc={text:""} for cap in caps {acc.text=acc.text+(if acc.text=="" {""} else {"、"})+A.capability_label(cap)} return acc.text}
 // Publishing happens on the pool page, where the per-request limit is set.
 A.server_publish=fn(c){
@@ -5383,6 +5385,7 @@ A.pool_frame=fn(row){
     if row.framework=="codex" {return "Codex"}
     if row.framework=="claude" {return "Claude"}
     if row.framework=="octos" {return "Octos"}
+    if row.framework=="antigravity" {return "Antigravity"}
     return ""+row.framework
 }
 A.pool_tool_text=fn(row){return A.pool_frame(row)+" · "+row.model}
@@ -6307,7 +6310,7 @@ A.pool_account_use=fn(row){
     for r in rows {let rb=A.pool_budget(r) if r.framework==row.framework && rb.quota==b.quota && rb.ceiling!=nil {out.pools+=1 out.used+=rb.ceiling}}
     return out
 }
-A.pool_frame_name=fn(runtime){if runtime=="codex" {return "Codex"} if runtime=="claude" {return "Claude"} if runtime=="octos" {return "Octos"} return ""+runtime}
+A.pool_frame_name=fn(runtime){if runtime=="codex" {return "Codex"} if runtime=="claude" {return "Claude"} if runtime=="octos" {return "Octos"} if runtime=="antigravity" {return "Antigravity"} return ""+runtime}
 // One account-limit row per coding agent on the list, when the limit is known.
 A.pool_account_rows=fn(){
     let out=[] let seen=[]
@@ -7217,7 +7220,7 @@ A.pool_binding_text=fn(){return A.t("A pool is bound to this computer and your a
 A.dev_move_new=fn(){return [
     {title:A.t("Install Hagency and sign in","安装 Hagency 并登录") text:A.t("Use the same account: ","用同一个账号：")+A.dev_account() go:""},
     {title:A.t("Set up the new computer","设置新电脑") text:A.t("On the new computer, the first time Hagency opens, follow This Computer › Getting Started there.","在新电脑上第一次打开 Hagency 时，按那台电脑的「这台电脑 › 上手步骤」完成设置。") go:""},
-    {title:A.t("Connect your coding agent","接入编码智能体") text:A.t("On the new computer, sign in with the Codex or Claude Code CLI, then connect it under My Agents.","在新电脑上用 Codex 或 Claude Code 的 CLI 登录，然后在「我的 Agent」中接入。") go:""},
+    {title:A.t("Connect your coding agent","接入编码智能体") text:A.t("On the new computer, sign in with the Codex, Claude Code or Antigravity CLI, then connect it under My Agents.","在新电脑上用 Codex、Claude Code 或 Antigravity 的 CLI 登录，然后在「我的 Agent」中接入。") go:""},
     {title:A.t("Create pools and connect them","新建资源池并连接服务器") text:A.t("Once the pools on this computer are closed, tap ⊕ New Pool on Resource Pools on the new computer, connect to a server and wait for approval.","这台电脑上的资源池关闭后，在新电脑的「资源池」里点「⊕ 新建」，连接服务器，等服务器管理员批准。") go:""},
     {title:A.t("Publish this month’s capacity","发布本月额度") text:A.t("Then Agents can request the new computer’s pools.","发布后，Agent 就能申请新电脑上的资源池。") go:""}
 ]}
@@ -8185,7 +8188,8 @@ A.open_accounts=fn(){if H.busy {return} A.pool_create_show(true) A.tab_counts_lo
 A.pool_create_sign_ins=fn(){return [
     {name:"Codex" how:A.t("Run “codex login” in a terminal.","在终端运行“codex login”。")},
     {name:"Claude Code" how:A.t("Sign in to Claude Code, or set an API key or an endpoint token in its settings.","登录 Claude Code，或在它的配置里设置 API 密钥或端点凭据。")},
-    {name:"Octos" how:A.t("Add a profile in Octos.","在 Octos 中添加配置。")}]}
+    {name:"Octos" how:A.t("Add a profile in Octos.","在 Octos 中添加配置。")},
+    {name:"Antigravity" how:A.t("Sign in to the Antigravity CLI (agy), or set GEMINI_API_KEY / Vertex ADC.","登录 Antigravity CLI (agy)，或配置 GEMINI_API_KEY / Vertex ADC。")}]}
 A.pool_create_tab=fn(){return H.page=="pool_create" && H.pool_create!=nil && A.recipient_optional(H.pool_create,"tab")==true}
 A.pool_create_close=fn(){
     if H.busy {return}
@@ -8280,7 +8284,7 @@ A.pool_create_model=fn(model){
 }
 A.pool_account_name=fn(account,many){
     let {runtime="",ordinal=nil,profile=nil}=account
-    let name=if runtime=="codex" {"Codex"} else if runtime=="claude" {"Claude Code"} else if runtime=="octos" {"Octos"+if profile!=nil && profile!="" {" · "+profile} else {""}} else {runtime}
+    let name=if runtime=="codex" {"Codex"} else if runtime=="claude" {"Claude Code"} else if runtime=="antigravity" {"Antigravity"} else if runtime=="octos" {"Octos"+if profile!=nil && profile!="" {" · "+profile} else {""}} else {runtime}
     return if many && ordinal!=nil {name+" #"+ordinal} else {name}
 }
 A.pool_login_text=fn(account){
@@ -8288,14 +8292,21 @@ A.pool_login_text=fn(account){
     let login=if readiness=="subscription" {A.t("Signed in · subscription","已登录 · 订阅账号")} else if readiness=="api_key" {A.t("Signed in · API key","已登录 · API 密钥")} else {A.t("Sign-in not checked yet","尚未确认登录")}
     // The owner's own Claude Code on this computer: a pool runs on whichever sign-in it has.
     if kind=="local_configuration" && runtime=="claude" {login=if readiness=="api_key" {A.t("This computer’s settings · API key or endpoint token","本机配置 · API 密钥或端点凭据")} else if readiness=="subscription" {A.t("This computer’s settings · claude.ai sign-in","本机配置 · claude.ai 订阅登录")} else {A.t("This computer’s settings · not signed in","本机配置 · 尚未登录")}}
+    if kind=="local_configuration" && runtime=="antigravity" {login=if readiness=="api_key" {A.t("This computer’s settings · Gemini API key","本机配置 · Gemini API 密钥")} else if readiness=="subscription" {A.t("This computer’s settings · Antigravity sign-in","本机配置 · Antigravity 登录")} else {A.t("This computer’s settings · not signed in","本机配置 · 尚未登录")}}
     if kind=="local_configuration" && runtime=="codex" {login=A.t("This computer’s Codex sign-in","本机 Codex 登录")}
     if kind=="local_configuration" && runtime=="octos" {login=A.t("Local Octos profile","本机 Octos 配置")}
     return login+if resourceCount>0 {A.t(" · pools: "," · 已有 ")+resourceCount+A.t(""," 个资源池")} else {""}
 }
-// Why the models of a tool can't be listed; Codex and Claude Code have their own reasons.
+// Why the models of a tool can't be listed; Codex, Claude Code and Antigravity have their own reasons.
 A.pool_models_error=fn(row,code){
     let {runtime=""}=row
     if runtime=="codex" {return A.codex_models_error(code)}
+    if runtime=="antigravity" {
+        if code=="provider_connection_required" || code=="provider_identity_unavailable" {return A.t("Antigravity on this computer isn’t signed in. Sign in through “agy” in a terminal, then try again.","本机 Antigravity 尚未登录。请在终端运行 “agy” 完成登录，然后重试。")}
+        if code=="provider_profile_mismatch" || code=="management_not_found" {return A.t("Antigravity is no longer connected on this computer. Connect it under My Agents first.","本机的 Antigravity 已不再接入。请先在「我的 Agent」中接入。")}
+        if code=="provider_account_changed" || code=="management_revision_conflict" {return A.t("Antigravity’s settings changed. Choose it again.","Antigravity 的配置已变化，请重新选择。")}
+        return A.account_models_error(code)
+    }
     if runtime!="claude" {return A.account_models_error(code)}
     if code=="provider_connection_required" {return A.t("Claude Code on this computer isn’t signed in. Sign in to Claude Code, or set an API key or an endpoint token in its settings, then try again.","本机 Claude Code 尚未登录。请先登录 Claude Code，或在它的配置里设置 API 密钥或端点凭据，然后重试。")}
     if code=="provider_identity_unavailable" {return A.t("Claude Code’s sign-in on this computer couldn’t be confirmed. With a claude.ai sign-in, open Claude Code once and try again. An API key or endpoint token must be in the “env” section of settings.json.","无法确认本机 Claude Code 的登录。若使用 claude.ai 登录，请先打开一次 Claude Code 再重试；API 密钥或端点凭据需要写在 settings.json 的 “env” 部分。")}
@@ -8316,6 +8327,7 @@ A.account_sign_in_hint=fn(row){
     let {kind="",runtime=""}=row
     if kind=="local_configuration" && runtime=="codex" {return A.t("Hagency uses the Codex sign-in on this computer and keeps none of its own. To sign in or switch accounts, run “codex login” in a terminal.","Hagency 使用这台电脑上 Codex 的登录，不另存登录。要登录或切换账号，请在终端运行“codex login”。")}
     if kind=="local_configuration" && runtime=="claude" {return A.t("Hagency uses Claude Code’s sign-in on this computer and keeps none of its own. Sign in with Claude Code, or set an API key or endpoint token in its settings.","Hagency 使用这台电脑上 Claude Code 的登录，不另存登录。请在 Claude Code 中登录，或在它的配置里设置 API 密钥或端点凭据。")}
+    if kind=="local_configuration" && runtime=="antigravity" {return A.t("Hagency uses Antigravity’s sign-in on this computer and keeps none of its own. Sign in with “agy” in a terminal, or configure GEMINI_API_KEY / Vertex ADC.","Hagency 使用这台电脑上 Antigravity 的登录，不另存登录。请在终端运行 “agy” 登录，或配置 GEMINI_API_KEY / Vertex ADC。")}
     if kind=="local_configuration" && runtime=="octos" {return A.t("Octos uses this computer’s own profiles.","Octos 使用这台电脑上的配置。")}
     return A.t("Pools recorded on this computer.","这台电脑上记录的资源池。")
 }
@@ -8410,7 +8422,7 @@ A.pool_menu_provider=fn(family){if H.busy || H.command!=nil {return} H.pool_menu
 A.pool_tools=fn(accounts){
     let out=[]
     if accounts==nil {return out}
-    for runtime in ["codex","claude","octos"] {
+    for runtime in ["codex","claude","octos","antigravity"] {
         let rows=[] for row in accounts {if row.runtime==runtime {rows.push(row)}}
         if rows.len()>0 {out.push({runtime:runtime accounts:rows})}
     }
@@ -8421,7 +8433,8 @@ A.pool_tools=fn(accounts){
     }
     return out
 }
-A.pool_tool_name=fn(runtime){return if runtime=="codex" {"Codex"} else if runtime=="claude" {"Claude Code"} else if runtime=="octos" {"Octos"} else {runtime}}
+A.pool_tool_name=fn(runtime){return if runtime=="codex" {"Codex"} else if runtime=="claude" {"Claude Code"} else if runtime=="octos" {"Octos"} else if runtime=="antigravity" {"Antigravity"} else {runtime}}
+A.has_reasoning_choices=fn(model){if model==nil {return false} for effort in model.sharedReasoning {if effort!=nil {return true}} return false}
 // The chosen tool, from its chosen sign-in or profile once there is one.
 A.pool_create_tool=fn(c){
     if c==nil {return nil}
@@ -10041,7 +10054,7 @@ A.my_agents_none=fn(view){
 }
 // With no Agent yet: how to get one, either way.
 A.my_agents_steps=fn(){return [
-    {title:A.t("Sign in to a coding agent","登录一个编码智能体") text:A.t("Codex, Claude Code or Octos, in its own app, on the computer that hosts your account.","在托管你账号的电脑上，用 Codex、Claude Code 或 Octos 自己的应用登录。")},
+    {title:A.t("Sign in to a coding agent","登录一个编码智能体") text:A.t("Codex, Claude Code, Octos or Antigravity, in its own app, on the computer that hosts your account.","在托管你账号的电脑上，用 Codex、Claude Code、Octos 或 Antigravity 自己的应用登录。")},
     {title:A.t("Add a local Agent","添加本地 Agent") text:A.t("It runs there with your own model account. No one approves it.","它在那台电脑上运行，使用你自己的模型账号，不用审批。")},
     {title:A.t("Or request one from a pool","或向资源池申请") text:A.t("Pick an open pool on Resource Pools, and ask for the tokens it needs.","在「资源池」里选一个可申请的资源池，申请需要的 token。")},
     {title:A.t("Use it once it’s ready","就绪后开始使用") text:A.t("A requested Agent runs once the pool’s owner approves. Both kinds show up here.","申请的 Agent 在资源池所有者批准后运行。两种 Agent 都会显示在这里。")}
@@ -12065,7 +12078,7 @@ A.render_page = fn(){
             let quota=A.pool_create_quota()
             let tab=A.pool_create_tab()
             if tab {mod.widgets.HagencyLargeTitle{text:A.t("Coding Agents","编码智能体")}}
-            mod.widgets.HagencyListNote{padding:Inset{left:7 right:7 top:0 bottom:4} text:if tab {A.t("Share Codex, Claude Code or Octos on this computer as a pool, with its own model and reasoning.","把这台电脑上的 Codex、Claude Code 或 Octos 共享成资源池，并给它选好模型和推理强度。")} else {A.t("A pool shares one coding agent and model with Agents, up to a monthly maximum.","资源池把一个编码智能体和模型分享给 Agent，每月不超过你设定的上限。")}}
+            mod.widgets.HagencyListNote{padding:Inset{left:7 right:7 top:0 bottom:4} text:if tab {A.t("Share Codex, Claude Code, Octos or Antigravity on this computer as a pool, with its own model and reasoning.","把这台电脑上的 Codex、Claude Code、Octos 或 Antigravity 共享成资源池，并给它选好模型和推理强度。")} else {A.t("A pool shares one coding agent and model with Agents, up to a monthly maximum.","资源池把一个编码智能体和模型分享给 Agent，每月不超过你设定的上限。")}}
             mod.widgets.HagencyListNote{padding:Inset{left:7 right:7 top:0 bottom:4} text:A.pool_binding_text()}
             if H.notice!="" && !H.busy {View{width:Fill height:Fit padding:Inset{bottom:4} mod.widgets.HagencyStatus{draw_bg.color:mod.widgets.RINX_WARNING_BG
                 mod.widgets.HagencyCopy{text:A.notice_text() draw_text.color:mod.widgets.RINX_WARNING_FG}
@@ -12225,7 +12238,7 @@ A.render_page = fn(){
                         }
                     }}
                 }}
-                if chosen!=nil && c.account.runtime!="octos" {View{width:Fill height:Fit flow:Down
+                if chosen!=nil && c.account.runtime!="octos" && A.has_reasoning_choices(chosen) {View{width:Fill height:Fit flow:Down
                     let reasoning_open=A.pool_menu_is("reasoning")
                     mod.widgets.HagencyListDivider{margin:Inset{left:14}}
                     pool_pull_reasoning := mod.widgets.HagencyPullDown{open:reasoning_open on_toggle:|open|A.pool_menu_shown("reasoning",open)
@@ -12271,7 +12284,7 @@ A.render_page = fn(){
                         mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_ACCENT mod.widgets.HagencyListValue{text:"2" draw_text.color:mod.widgets.RINX_SURFACE}}
                         mod.widgets.HagencyListText{
                             mod.widgets.HagencyWrapTitle{text:A.t("Connect it under My Agents","在「我的 Agent」中接入")}
-                            mod.widgets.HagencyWrapSubtitle{text:A.t("Codex and Claude Code only; Octos uses this computer’s own profiles.","只有 Codex 和 Claude Code 需要；Octos 直接使用这台电脑上的配置。")}
+                            mod.widgets.HagencyWrapSubtitle{text:A.t("Codex, Claude Code and Antigravity only; Octos uses this computer’s own profiles.","Codex、Claude Code 和 Antigravity 需要；Octos 直接使用这台电脑上的配置。")}
                         }
                     }}
                     mod.widgets.HagencyListDivider{}
@@ -12299,7 +12312,7 @@ A.render_page = fn(){
                 }}}
             }}
             if c.account!=nil && c.account.runtime=="octos" {mod.widgets.HagencyListNote{text:if A.pool_create_duplicate() {A.t("All configured models already have pools. Add another model in Octos to share it.","已为所有已配置模型创建资源池。请先在 Octos 中添加模型，再共享它。")} else {A.t("Models in one Octos profile share its monthly limit and its reasoning settings. Local models and custom endpoints are supported.","同一 Octos 配置中的模型共用每月上限和推理设置，支持本地模型和自定义端点。")}}}
-            if chosen!=nil && c.account.runtime!="octos" {mod.widgets.HagencyListNote{text:A.t("Higher reasoning thinks longer and uses more of the pool.","推理强度越高，思考越久，也更耗额度。")}}
+            if chosen!=nil && c.account.runtime!="octos" && A.has_reasoning_choices(chosen) {mod.widgets.HagencyListNote{text:A.t("Higher reasoning thinks longer and uses more of the pool.","推理强度越高，思考越久，也更耗额度。")}}
             if c.account!=nil && c.models!=nil && !ready && !A.pool_create_duplicate() {View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{top:4}
                 let {unavailableReason=nil}=c.models
                 if unavailableReason=="unsupported_platform" {mod.widgets.HagencyListNote{text:A.t("Sharing Octos pools currently requires macOS.","目前共享 Octos 资源池需要 macOS。")}}
@@ -16042,7 +16055,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                         if s.pools==0 {mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_ACCENT mod.widgets.HagencyListValue{text:"2" draw_text.color:mod.widgets.RINX_SURFACE}}}
                         mod.widgets.HagencyListText{
                             mod.widgets.HagencyWrapTitle{text:A.t("Connect your coding agent","接入编码智能体")}
-                            mod.widgets.HagencyWrapSubtitle{text:if s.pools>0 {A.t("Connected. Its sign-in stays with its own app.","已接入。登录由它自己的应用管理。")} else {A.t("Sign in with the Codex or Claude Code CLI, then connect it under My Agents.","用 Codex 或 Claude Code 的 CLI 登录，然后在「我的 Agent」中接入。")}}
+                            mod.widgets.HagencyWrapSubtitle{text:if s.pools>0 {A.t("Connected. Its sign-in stays with its own app.","已接入。登录由它自己的应用管理。")} else {A.t("Sign in with the Codex, Claude Code or Antigravity CLI, then connect it under My Agents.","用 Codex、Claude Code 或 Antigravity 的 CLI 登录，然后在「我的 Agent」中接入。")}}
                         }
                         mod.widgets.HagencyChevron{}
                     }
@@ -16870,7 +16883,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                     }}
                 }
             }}
-            mod.widgets.HagencyListNote{text:if yolo && detail.resource.framework=="claude" {A.t("Full trust: new Claude Code Agents never ask before using tools; they stay inside their own work folders.","完全信任：新的 Claude Code Agent 使用工具前不会询问；仍只能读写各自的工作文件夹。")} else if yolo {A.t("Full trust: new Codex Agents run without the workspace sandbox and never ask before using tools.","完全信任：新的 Codex Agent 不使用工作区沙箱，使用工具前也不会询问。")} else {A.t("Agents created in the new pool start with standard permissions.","新资源池里创建的 Agent 默认使用标准权限。")} draw_text.color:if yolo {mod.widgets.RINX_WARNING_FG} else {mod.widgets.RINX_MUTED}}
+            mod.widgets.HagencyListNote{text:if yolo && (detail.resource.framework=="claude" || detail.resource.framework=="antigravity") {A.t("Full trust: new Agents never ask before using tools; they stay inside their own work folders and sandbox.","完全信任：新建的 Agent 使用工具前不会询问；仍限制在各自的工作文件夹和沙箱内。")} else if yolo {A.t("Full trust: new Codex Agents run without the workspace sandbox and never ask before using tools.","完全信任：新的 Codex Agent 不使用工作区沙箱，使用工具前也不会询问。")} else {A.t("Agents created in the new pool start with standard permissions.","新资源池里创建的 Agent 默认使用标准权限。")} draw_text.color:if yolo {mod.widgets.RINX_WARNING_FG} else {mod.widgets.RINX_MUTED}}
             mod.widgets.HagencyListLabel{text:A.t("MONTHLY MAXIMUM","每月上限")}
             mod.widgets.HagencyList{View{width:Fill height:Fit flow:Down spacing:10 padding:Inset{left:12 right:12 top:12 bottom:12}
                 mod.widgets.HagencySegments{
@@ -19539,7 +19552,7 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
             let name=H.policy_detail.agent
             let full=H.policy_draft.executionPolicy.yolo
             mod.widgets.HagencyAlertTitle{text:if full && H.policy_detail.framework=="octos" && A.shared_mode(H.policy_detail)!=nil {A.t("Automatically Approve Commands?","自动批准命令？")} else if full {A.t("Fully Trust “"+name+"”?","要完全信任「"+name+"」吗？")} else {A.t("Use Standard Permissions?","改为标准权限？")}}
-            mod.widgets.HagencyAlertMessage{padding:Inset{left:16 right:16 top:6 bottom:0} text:if full && H.policy_detail.framework=="octos" && A.shared_mode(H.policy_detail)!=nil {A.t("It can run commands without asking. Commands remain confined to its work folder and cannot use the network.","它运行命令时不会先请求批准。命令仍限制在工作文件夹内，不能联网。")} else if full && H.policy_detail.framework=="claude" {A.t("It uses its tools, shell commands included, without asking anyone first. It still cannot read or change files outside its own work folder.","它使用工具（包括运行命令）时不会先请求任何人批准；仍然不能读写自己工作文件夹以外的文件。")} else if full {A.t("It can read and change files outside its workspace and use the network, without asking anyone first.","它将能读写工作区以外的文件、访问网络，而且不会先请求任何人批准。")} else if H.policy_detail.framework=="octos" {A.t("Its next task works inside its workspace and asks before doing more.","它的下一个任务会在工作区内运行，超出范围前会先请求批准。")} else {A.t("Its next task works inside its workspace. The person who sent the message approves its tool use, requests beyond the workspace are refused, and you are not asked.","它的下一个任务会在工作区内运行：工具使用由发消息的人批准，超出工作区的请求直接拒绝，不会再问你。")}}
+            mod.widgets.HagencyAlertMessage{padding:Inset{left:16 right:16 top:6 bottom:0} text:if full && H.policy_detail.framework=="octos" && A.shared_mode(H.policy_detail)!=nil {A.t("It can run commands without asking. Commands remain confined to its work folder and cannot use the network.","它运行命令时不会先请求批准。命令仍限制在工作文件夹内，不能联网。")} else if full && (H.policy_detail.framework=="claude" || H.policy_detail.framework=="antigravity") {A.t("It uses its tools, shell commands included, without asking anyone first. It still cannot read or change files outside its own work folder.","它使用工具（包括运行命令）时不会先请求任何人批准；仍然不能读写自己工作文件夹以外的文件。")} else if full {A.t("It can read and change files outside its workspace and use the network, without asking anyone first.","它将能读写工作区以外的文件、访问网络，而且不会先请求任何人批准。")} else if H.policy_detail.framework=="octos" {A.t("Its next task works inside its workspace and asks before doing more.","它的下一个任务会在工作区内运行，超出范围前会先请求批准。")} else {A.t("Its next task works inside its workspace. The person who sent the message approves its tool use, requests beyond the workspace are refused, and you are not asked.","它的下一个任务会在工作区内运行：工具使用由发消息的人批准，超出工作区的请求直接拒绝，不会再问你。")}}
             mod.widgets.HagencyAlertMessage{text:if full {A.t("Only do this for an Agent you trust. It applies to its next task.","请只对你信任的 Agent 开启。下一个任务开始时生效。")} else {A.t("It applies to its next task.","下一个任务开始时生效。")}}
             mod.widgets.HagencyDivider{}
             View{width:Fill height:44 flow:Right
@@ -19591,7 +19604,7 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
         }}
         if kind=="create_trust" {View{width:Fill height:Fit flow:Down
             mod.widgets.HagencyAlertTitle{text:A.t("Fully Trust New Agents?","新 Agent 默认完全信任？")}
-            mod.widgets.HagencyAlertMessage{padding:Inset{left:16 right:16 top:6 bottom:0} text:if H.resource_detail!=nil && H.resource_detail.resource.framework=="claude" {A.t("Agents created in this pool use their tools, shell commands included, without asking anyone first. They still cannot read or change files outside their own work folders.","这个资源池里新建的 Agent 使用工具（包括运行命令）时不会先请求任何人批准；仍然不能读写各自工作文件夹以外的文件。")} else {A.t("Agents created in this pool can read and change files outside their workspace and use the network, without asking anyone first.","这个资源池里新建的 Agent 将能读写工作区以外的文件、访问网络，而且不会先请求任何人批准。")}}
+            mod.widgets.HagencyAlertMessage{padding:Inset{left:16 right:16 top:6 bottom:0} text:if H.resource_detail!=nil && (H.resource_detail.resource.framework=="claude" || H.resource_detail.resource.framework=="antigravity") {A.t("Agents created in this pool use their tools, shell commands included, without asking anyone first. They still cannot read or change files outside their own work folders.","这个资源池里新建的 Agent 使用工具（包括运行命令）时不会先请求任何人批准；仍然不能读写各自工作文件夹以外的文件。")} else {A.t("Agents created in this pool can read and change files outside their workspace and use the network, without asking anyone first.","这个资源池里新建的 Agent 将能读写工作区以外的文件、访问网络，而且不会先请求任何人批准。")}}
             mod.widgets.HagencyAlertMessage{text:A.t("Only do this if you trust everyone who can request this pool. You can change it later.","请只在你信任所有申请者时开启。以后可以再改。")}
             mod.widgets.HagencyDivider{}
             View{width:Fill height:44 flow:Right
@@ -19603,7 +19616,7 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
         if kind=="default_policy" {View{width:Fill height:Fit flow:Down
             let full=H.dpol.ask==true
             mod.widgets.HagencyAlertTitle{text:if full {A.t("Fully Trust New Agents?","新 Agent 默认完全信任？")} else {A.t("Use Standard Permissions?","新 Agent 改为标准权限？")}}
-            mod.widgets.HagencyAlertMessage{padding:Inset{left:16 right:16 top:6 bottom:0} text:if full && A.dpol_framework()=="claude" {A.t("Agents created from now on use their tools, shell commands included, without asking anyone first. They still cannot read or change files outside their own work folders.","以后新建的 Agent 使用工具（包括运行命令）时不会先请求任何人批准；仍然不能读写各自工作文件夹以外的文件。")} else if full {A.t("Agents created from now on can read and change files outside their workspace and use the network, without asking anyone first.","以后新建的 Agent 将能读写工作区以外的文件、访问网络，而且不会先请求任何人批准。")} else {A.t("Agents created from now on work inside their workspace. The person who sent the message approves their tool use, and you are not asked.","以后新建的 Agent 会在工作区内运行，工具使用由发消息的人批准，不会再问你。")}}
+            mod.widgets.HagencyAlertMessage{padding:Inset{left:16 right:16 top:6 bottom:0} text:if full && (A.dpol_framework()=="claude" || A.dpol_framework()=="antigravity") {A.t("Agents created from now on use their tools, shell commands included, without asking anyone first. They still cannot read or change files outside their own work folders.","以后新建的 Agent 使用工具（包括运行命令）时不会先请求任何人批准；仍然不能读写各自工作文件夹以外的文件。")} else if full {A.t("Agents created from now on can read and change files outside their workspace and use the network, without asking anyone first.","以后新建的 Agent 将能读写工作区以外的文件、访问网络，而且不会先请求任何人批准。")} else {A.t("Agents created from now on work inside their workspace. The person who sent the message approves their tool use, and you are not asked.","以后新建的 Agent 会在工作区内运行，工具使用由发消息的人批准，不会再问你。")}}
             mod.widgets.HagencyAlertMessage{text:if full {A.t("Only do this if you trust everyone who can request this pool. Existing Agents keep their own permissions.","请只在你信任所有申请者时开启。现有 Agent 保持各自的权限。")} else {A.t("Existing Agents keep their own permissions.","现有 Agent 保持各自的权限。")}}
             mod.widgets.HagencyDivider{}
             View{width:Fill height:44 flow:Right

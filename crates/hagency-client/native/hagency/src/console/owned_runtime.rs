@@ -364,11 +364,14 @@ impl RuntimeStatus {
         status.native_tools = !config.shared_workspace
             && matches!(
                 runtime::kind(&config.credential_ref),
-                runtime::Kind::Codex | runtime::Kind::Claude
+                runtime::Kind::Codex | runtime::Kind::Claude | runtime::Kind::Antigravity
             );
         status.network_tools = status.native_tools;
         status.web_search = config.profile.web_search
-            && runtime::kind(&config.credential_ref) == runtime::Kind::Codex;
+            && matches!(
+                runtime::kind(&config.credential_ref),
+                runtime::Kind::Codex | runtime::Kind::Antigravity
+            );
         status
     }
     fn with_host_files(mut self, enabled: bool) -> Self {
@@ -2875,7 +2878,7 @@ async fn space_project<T: Transport>(
         || config.host_files
         || !matches!(
             runtime::kind(&config.credential_ref),
-            runtime::Kind::Codex | runtime::Kind::Claude
+            runtime::Kind::Codex | runtime::Kind::Claude | runtime::Kind::Antigravity
         )
     {
         return None;
@@ -3172,6 +3175,7 @@ async fn run_turn<T: Transport>(
             runtime::Kind::Codex => hagency_metering::dashboard::ledger::Runtime::Codex,
             runtime::Kind::Claude => hagency_metering::dashboard::ledger::Runtime::Claude,
             runtime::Kind::Octos => hagency_metering::dashboard::ledger::Runtime::Octos,
+            runtime::Kind::Antigravity => hagency_metering::dashboard::ledger::Runtime::Antigravity,
         },
         runtime_version: None,
         model: Some(profile.model.clone()),

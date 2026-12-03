@@ -136,6 +136,7 @@ fn saved_rule(
     let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
     let runtime = match request.method.as_str() {
         policy::CLAUDE_TOOL_METHOD => "claude",
+        policy::ANTIGRAVITY_TOOL_METHOD => "antigravity",
         policy::OCTOS_APPROVAL_METHOD => "octos",
         _ => "codex",
     };

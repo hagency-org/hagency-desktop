@@ -28,7 +28,7 @@ impl ExecutionPolicy {
 /// A shared Claude Code run has its tool requests allowed without asking the
 /// owner, inside the same OS sandbox as every other shared Claude run.
 pub fn full_trust_supported(framework: &str) -> bool {
-    matches!(framework, "codex" | "claude")
+    matches!(framework, "codex" | "claude" | "antigravity")
 }
 pub fn normalize_policy(
     value: Option<&Value>,
@@ -75,6 +75,11 @@ pub enum ScopeKind {
 /// `turnId` and the control request as `itemId`, beside `toolName`, an
 /// optional `toolUseId` and the tool's `input`.
 pub const CLAUDE_TOOL_METHOD: &str = "claude/canUseTool";
+/// The approval method of an Antigravity ACP `session/request_permission` call.
+/// Its params carry the session as `threadId`, the dispatch's turn as `turnId`
+/// and the permission request as `itemId`, beside `toolName`, an optional
+/// `toolUseId`, and the tool's `input`.
+pub const ANTIGRAVITY_TOOL_METHOD: &str = "antigravity/canUseTool";
 /// The approval method of an Octos `approval/requested` (ADR-193 decision 4).
 /// Its params carry the session as `threadId`, the dispatch's turn as `turnId`
 /// and the approval as `itemId`, beside the `toolName`, the turn Octos raised
@@ -249,7 +254,7 @@ pub fn derive(request: HostRequest<'_>) -> Option<Authorization> {
                 description,
             )
         }
-        CLAUDE_TOOL_METHOD => {
+        CLAUDE_TOOL_METHOD | ANTIGRAVITY_TOOL_METHOD => {
             // A grant matches the same tool with the same canonical input only.
             // Nothing is read from the input's meaning: no command prefix, no
             // path or working directory is widened into the scope.

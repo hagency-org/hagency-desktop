@@ -52,7 +52,7 @@ impl SavePersonalModel {
         super::key(&self.agent_id)?;
         if !(1..=MAX).contains(&self.expected_generation)
             || !digest(&self.expected_profile_digest)
-            || !matches!(self.runtime.as_str(), "codex" | "claude" | "octos")
+            || !matches!(self.runtime.as_str(), "codex" | "claude" | "octos" | "antigravity")
             || !text(&self.model, 512)
             || self.profile_id.as_ref().is_some_and(|id| self.runtime != "octos" || !hagency_runtime::octos::profile_id(id))
             || self.reasoning_effort.len() > 32
@@ -263,7 +263,7 @@ impl NativeManagement {
                         .ok_or_else(invalid)?;
                     let runtime = provider["runtime"]
                         .as_str()
-                        .filter(|s| matches!(*s, "codex" | "claude" | "octos"))
+                        .filter(|s| matches!(*s, "codex" | "claude" | "octos" | "antigravity"))
                         .ok_or_else(invalid)?;
                     let efforts = row["supportedReasoningEfforts"]
                         .as_array()

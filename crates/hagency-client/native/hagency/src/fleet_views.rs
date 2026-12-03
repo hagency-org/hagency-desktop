@@ -223,8 +223,33 @@ const OCTOS: Manifest = Manifest {
     guard_message: Some("Octos sandbox flag is managed by hagency: {token}"),
 };
 
+const ANTIGRAVITY: Manifest = Manifest {
+    id: "antigravity",
+    display_name: "Antigravity",
+    transport: "acp",
+    launchable: false,
+    not_launchable_reason: Some(
+        "Antigravity runs over ACP v1 (`agy acp --stdio`) directly inside Hagency",
+    ),
+    command: "agy",
+    default_args: &[],
+    acp_args: &["acp", "--stdio", "--sandbox", "--disable-telemetry"],
+    model_flag: Some("--model"),
+    permission_summary: Some(
+        "agy --sandbox with strict ACP v1 permission gating (hagency never passes --dangerously-skip-permissions)",
+    ),
+    acp_model_flag: None,
+    acp_model_flag_note: Some(
+        "Model and thought level are selected per session via ACP v1 session/set_model and session/set_config_option.",
+    ),
+    command_note: None,
+    guard_exact: &["--dangerously-skip-permissions", "--yolo"],
+    guard_prefix: &["--tool-permission="],
+    guard_message: Some("Antigravity permission flag is managed by hagency: {token}"),
+};
+
 /// Registry order is the manifest file order (lib/frameworks/index.js:27).
-static REGISTRY: [Manifest; 5] = [CLAUDE, CODEX_ACP, CODEX, HERMES, OCTOS];
+static REGISTRY: [Manifest; 6] = [CLAUDE, CODEX_ACP, CODEX, HERMES, OCTOS, ANTIGRAVITY];
 
 /// serializeFramework (backend-v2.js:13356-13381), field for field.
 fn serialize_framework(f: &Manifest) -> Value {
@@ -267,6 +292,7 @@ fn credential_home(id: &str) -> Option<&'static str> {
         "codex" | "codex-acp" => ".codex",
         "octos" => ".config/octos",
         "hermes" => ".hermes",
+        "antigravity" => ".gemini/antigravity-cli",
         _ => return None,
     })
 }
