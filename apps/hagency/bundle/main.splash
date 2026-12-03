@@ -3397,7 +3397,7 @@ A.connections_received = fn(data){
 A.execution_reason = fn(code){
     if code == "shared_successors_disabled" {return A.t("Starting another process is not enabled in this build. Existing agent records and work history remain available.", "此版本尚未启用再次启动进程。已有 Agent 记录与任务历史仍可查看。")}
     if code == "current_profile_required" {return A.t("Set up this device before opening shared execution.", "请先设置此设备，再打开共享执行。")}
-    if code == "adopted_executor_device_reauthorization_required" {return A.t("Open this assignment on its original execution device and owner account.", "请使用原执行设备和资源主人账号打开此分配。")}
+    if code == "current_executor_device_reauthorization_required" {return A.t("Open this assignment on its original execution device and owner account.", "请使用原执行设备和资源主人账号打开此分配。")}
     if code == "shared_successor_issuance_unavailable" {return A.t("The server does not currently allow another process. Original saved starts remain recoverable.", "服务器当前不允许启动另一进程。仍可恢复已保存的原始启动请求。")}
     return A.error_text(code)
 }
@@ -7149,7 +7149,7 @@ A.dev_exec_reason=fn(data){
     let code=if data==nil {nil} else {A.recipient_optional(data,"reason")}
     if code=="shared_successors_disabled" {return A.t("This version can’t restart Agents yet. Their records stay available.","此版本还不能重新启动 Agent。已有记录仍可查看。")}
     if code=="current_profile_required" {return A.t("Finish Set Up This Computer first.","请先在「这台电脑」里完成设置。")}
-    if code=="adopted_executor_device_reauthorization_required" {return A.t("Use the computer that ran this Agent before.","请在原来运行这个 Agent 的电脑上操作。")}
+    if code=="current_executor_device_reauthorization_required" {return A.t("Use the computer that ran this Agent before.","请在原来运行这个 Agent 的电脑上操作。")}
     if code=="shared_successor_issuance_unavailable" {return A.t("The server doesn’t allow a new start now; under Other Ways you can still continue the last start.","服务器现在不允许重新启动；在「其他办法」里还可以接着上次的启动。")}
     return A.read_error(if code==nil {""} else {code})
 }

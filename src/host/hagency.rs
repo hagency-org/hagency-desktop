@@ -468,7 +468,7 @@ impl Host {
                     }
                     Some(access)
                 }
-                Err(error) if matches!(error.as_str(), "current_profile_required" | "adopted_grant_device_reauthorization_required") => None,
+                Err(error) if matches!(error.as_str(), "current_profile_required" | "current_grant_device_reauthorization_required") => None,
                 Err(error) => { manager.retire(); return Err(error); }
             }
         } else { None };
