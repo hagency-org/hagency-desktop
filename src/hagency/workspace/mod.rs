@@ -8,6 +8,7 @@
 //!   and `OwnerDashboardHost` (Hosting).
 pub mod client;
 pub mod model;
+pub mod styles;
 pub mod ui;
 
 pub use client::{WorkspaceClient, invalidate_sessions};
@@ -15,5 +16,6 @@ pub use model::{NativeSheetRequest, RoleWorkspace, Route, WorkspaceTab};
 pub use ui::{HagencyWorkspace, HagencyWorkspaceAction, HagencyWorkspaceRef, HagencyWorkspaceWidgetExt, HagencyWorkspaceWidgetRefExt};
 
 pub fn script_mod(vm: &mut makepad_widgets::ScriptVm) {
+    styles::script_mod(vm);
     ui::script_mod(vm);
 }

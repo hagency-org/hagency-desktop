@@ -7,6 +7,7 @@ use ::hagency::native_owner::{
     ToolApprovalPage, WorkspacePage,
 };
 use hagency_core::recurring_quota::RenewalMode;
+use hagency_store::management::ResourceSummary;
 use makepad_widgets::*;
 use serde_json::Value;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -19,9 +20,12 @@ const ROW_IDS: [LiveId; CARD_SLOTS] = [
     id!(r8), id!(r9), id!(r10), id!(r11), id!(r12), id!(r13), id!(r14), id!(r15),
 ];
 const TAB_IDS: [LiveId; 5] = [id!(t0), id!(t1), id!(t2), id!(t3), id!(t4)];
-const FILTER_TAB_IDS: [LiveId; 6] = [id!(f0), id!(f1), id!(f2), id!(f3), id!(f4), id!(f5)];
+const SEG4_IDS: [LiveId; 4] = [id!(f0), id!(f1), id!(f2), id!(f3)];
+const SEG5_IDS: [LiveId; 5] = [id!(f0), id!(f1), id!(f2), id!(f3), id!(f4)];
+const SEG6_IDS: [LiveId; 6] = [id!(f0), id!(f1), id!(f2), id!(f3), id!(f4), id!(f5)];
 const TIP_ROW_IDS: [LiveId; 6] = [id!(tip0), id!(tip1), id!(tip2), id!(tip3), id!(tip4), id!(tip5)];
 const DELETE_STEP_IDS: [LiveId; 6] = [id!(pd0), id!(pd1), id!(pd2), id!(pd3), id!(pd4), id!(pd5)];
+const OWNER_POOL_MINI_IDS: [LiveId; SUB_SLOTS] = [id!(op0), id!(op1), id!(op2), id!(op3), id!(op4), id!(op5)];
 const TOPUP_IDS: [LiveId; SUB_SLOTS] = [id!(u0), id!(u1), id!(u2), id!(u3), id!(u4), id!(u5)];
 const WORK_IDS: [LiveId; SUB_SLOTS] = [id!(w0), id!(w1), id!(w2), id!(w3), id!(w4), id!(w5)];
 const ALERT_IDS: [LiveId; SUB_SLOTS] = [id!(a0), id!(a1), id!(a2), id!(a3), id!(a4), id!(a5)];
@@ -29,543 +33,1097 @@ const WORKSPACE_IDS: [LiveId; SUB_SLOTS] = [id!(ws0), id!(ws1), id!(ws2), id!(ws
 const STOPPED_IDS: [LiveId; SUB_SLOTS] = [id!(s0), id!(s1), id!(s2), id!(s3), id!(s4), id!(s5)];
 const HISTORY_IDS: [LiveId; SUB_SLOTS] = [id!(h0), id!(h1), id!(h2), id!(h3), id!(h4), id!(h5)];
 
+const CIRCLE_ICON_IDS: [LiveId; 13] = [
+    id!(ic_folder),
+    id!(ic_robot),
+    id!(ic_shield),
+    id!(ic_device),
+    id!(ic_link),
+    id!(ic_plus),
+    id!(ic_check),
+    id!(ic_pause),
+    id!(ic_grid),
+    id!(ic_cpu),
+    id!(ic_trash),
+    id!(ic_usage),
+    id!(ic_file),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+enum CircleGlyph {
+    Folder,
+    Robot,
+    Shield,
+    Device,
+    Link,
+    Plus,
+    Check,
+    Pause,
+    Grid,
+    Cpu,
+    Trash,
+    Usage,
+    File,
+}
+
+impl CircleGlyph {
+    fn id(self) -> LiveId {
+        match self {
+            Self::Folder => id!(ic_folder),
+            Self::Robot => id!(ic_robot),
+            Self::Shield => id!(ic_shield),
+            Self::Device => id!(ic_device),
+            Self::Link => id!(ic_link),
+            Self::Plus => id!(ic_plus),
+            Self::Check => id!(ic_check),
+            Self::Pause => id!(ic_pause),
+            Self::Grid => id!(ic_grid),
+            Self::Cpu => id!(ic_cpu),
+            Self::Trash => id!(ic_trash),
+            Self::Usage => id!(ic_usage),
+            Self::File => id!(ic_file),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IconTone {
+    Accent,
+    Warn,
+    Ok,
+    Danger,
+    Muted,
+    Info,
+}
+
+impl IconTone {
+    fn shader_val(self) -> f64 {
+        match self {
+            Self::Accent => 0.0,
+            Self::Warn => 1.0,
+            Self::Ok => 2.0,
+            Self::Danger => 3.0,
+            Self::Muted => 4.0,
+            Self::Info => 5.0,
+        }
+    }
+}
+
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
-    let RoleChip = NavigationBarButton {
-        width: Fit height: 34 flow: Right spacing: 6 padding: Inset{left: 12 right: 12}
-        align: Align{y: 0.5}
-        draw_bg +: {
-            color_hover: RINX_HOVER
-            color_active: RINX_SELECTED
-            border_radius: theme.corner_radius
-        }
-        label := RinxLabel {}
-    }
-
-    let SectionTab = NavigationBarButton {
-        visible: false
-        width: Fit height: 36 flow: Right spacing: 6 padding: Inset{left: 12 right: 12}
-        align: Align{y: 0.5}
-        draw_bg +: {
-            color_hover: RINX_HOVER
-            color_active: RINX_SELECTED
-            border_radius: theme.corner_radius
-        }
-        label := RinxLabel {}
-    }
-
-    let FilterTab = NavigationBarButton {
-        visible: false
-        width: Fit height: 32 flow: Right spacing: 4 padding: Inset{left: 10 right: 10}
-        align: Align{y: 0.5}
-        draw_bg +: {
-            color_hover: RINX_HOVER
-            color_active: RINX_SELECTED
-            border_radius: theme.corner_radius
-        }
-        label := RinxHint {width: Fit}
-    }
-
-    let StepRow = RoundedView {
-        visible: false
-        width: Fill height: Fit flow: Down spacing: 4
-        padding: Inset{left: 12 right: 12 top: 10 bottom: 10}
-        show_bg: true
-        draw_bg +: {
-            color: RINX_PAGE
-            border_color: RINX_BORDER
-            border_size: 1.0
-            border_radius: 8.0
-        }
-        head := View {
-            width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
-            title := RinxLabel {
-                width: Fill flow: Flow.Right{wrap: true}
-                draw_text +: {text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
-            }
-            badge := RoundedView {
-                width: Fit height: Fit
-                padding: Inset{left: 8 right: 8 top: 2 bottom: 2}
-                show_bg: true
-                draw_bg +: {color: RINX_SELECTED border_radius: 8.0}
-                badge_text := RinxHint {width: Fit draw_text +: {color: RINX_ACCENT}}
-            }
-        }
-        meta := RinxHint {width: Fill flow: Flow.Right{wrap: true}}
-    }
-
-    let WorkspaceCard = RoundedView {
-        visible: false
-        width: Fill height: Fit flow: Down spacing: 6
-        padding: Inset{left: 14 right: 14 top: 12 bottom: 12}
-        show_bg: true
-        draw_bg +: {
-            color: RINX_SURFACE
-            border_color: RINX_BORDER
-            border_size: 1.0
-            border_radius: 10.0
-        }
-        head := View {
-            width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
-            title := RinxLabel {
-                width: Fill flow: Flow.Right{wrap: true}
-                draw_text +: {text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
-            }
-            badge := RoundedView {
-                visible: false width: Fit height: Fit
-                padding: Inset{left: 8 right: 8 top: 3 bottom: 3}
-                show_bg: true
-                draw_bg +: {color: RINX_SELECTED border_radius: 8.0}
-                badge_text := RinxHint {width: Fit draw_text +: {color: RINX_ACCENT}}
-            }
-        }
-        subtitle := RinxHint {visible: false width: Fill flow: Flow.Right{wrap: true}}
-        meta := RinxHint {visible: false width: Fill flow: Flow.Right{wrap: true}}
-        actions := View {
-            visible: false width: Fill height: Fit flow: Right{wrap: true} spacing: 8
-            padding: Inset{top: 4}
-            act_a := RinxPrimaryButton {visible: false height: 34 text: ""}
-            act_b := RinxButton {visible: false height: 34 text: ""}
-            act_c := RinxButton {visible: false height: 34 text: ""}
-        }
-    }
-
-    let SubRow = RoundedView {
-        visible: false
-        width: Fill height: Fit flow: Down spacing: 4
-        padding: Inset{left: 12 right: 12 top: 10 bottom: 10}
-        show_bg: true
-        draw_bg +: {
-            color: RINX_PAGE
-            border_color: RINX_BORDER
-            border_size: 1.0
-            border_radius: 8.0
-        }
-        title := RinxLabel {width: Fill flow: Flow.Right{wrap: true}}
-        meta := RinxHint {visible: false width: Fill flow: Flow.Right{wrap: true}}
-        actions := View {
-            visible: false width: Fill height: Fit flow: Right{wrap: true} spacing: 8 padding: Inset{top: 2}
-            act_a := RinxPrimaryButton {visible: false height: 32 text: ""}
-            act_b := RinxButton {visible: false height: 32 text: ""}
-        }
-    }
-
-    let DetailPanel = RoundedView {
-        width: Fill height: Fit flow: Down spacing: 10
-        padding: Inset{left: 16 right: 16 top: 14 bottom: 14}
-        show_bg: true
-        draw_bg +: {
-            color: RINX_SURFACE
-            border_color: RINX_BORDER
-            border_size: 1.0
-            border_radius: 10.0
-        }
-    }
-
     mod.widgets.HagencyWorkspace = #(HagencyWorkspace::register_widget(vm)) {
-        width: Fill height: Fill flow: Down
+        width: Fill
+        height: Fill
+        flow: Down
+        spacing: 6
+        padding: Inset{left: 20 right: 20 top: 12 bottom: 0}
         show_bg: true
         draw_bg.color: RINX_PAGE
 
-        chrome := View {
-            width: Fill height: Fit flow: Down spacing: 8
-            padding: Inset{left: 16 right: 16 top: 12 bottom: 10}
-            show_bg: true
-            draw_bg.color: RINX_SURFACE
+        // Single-row top pill navigation bar (shown on top-level tabs).
+        nav_bar := View {
+            width: Fill
+            height: Fit
+            flow: Right
+            spacing: 6
+            align: Align{y: 0.5}
 
-            top_row := View {
-                width: Fill height: Fit flow: Right{wrap: true} spacing: 8 align: Align{y: 0.5}
-                back_btn := RinxButton {
-                    visible: false height: 34
-                    text: #(crate::i18n::tr("Back"))
-                }
-                role_bar := View {
-                    width: Fit height: Fit flow: Right spacing: 4 align: Align{y: 0.5}
-                    role_applicant := RoleChip {label.text: #(crate::i18n::tr("Applicant"))}
-                    role_owner := RoleChip {label.text: #(crate::i18n::tr("Owner"))}
-                    role_admin := RoleChip {visible: false label.text: #(crate::i18n::tr("Admin"))}
-                }
-                account_label := RinxHint {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                refresh_btn := RinxButton {
-                    height: 34
-                    text: #(crate::i18n::tr("Refresh"))
-                }
-            }
+            t0 := HagencyNavTab {}
+            t1 := HagencyNavTab {}
+            t2 := HagencyNavTab {}
+            t3 := HagencyNavTab {}
+            t4 := HagencyNavTab {}
 
-            tab_bar := View {
-                width: Fill height: Fit flow: Right{wrap: true} spacing: 4 align: Align{y: 0.5}
-                t0 := SectionTab {}
-                t1 := SectionTab {}
-                t2 := SectionTab {}
-                t3 := SectionTab {}
-                t4 := SectionTab {}
+            role_btn := HagencyRoleBtn {text: "Applicant ▾"}
+
+            refresh_slot := View {
+                width: 44 height: 44 flow: Overlay align: Align{x: 0.5 y: 0.5}
+                refresh_btn := HagencyIconPill {draw_icon +: {svg: mod.rinx_icons.refresh color: RINX_INK}}
+                spinner := LoadingSpinner {visible: false width: 20 height: 20}
             }
         }
 
-        banners := View {
-            width: Fill height: Fit flow: Down spacing: 6
-            padding: Inset{left: 16 right: 16 top: 6 bottom: 0}
-
-            loading_bar := RinxHint {
-                visible: false width: Fill
-                text: #(crate::i18n::tr("Loading…"))
-            }
-
-            notice_bar := RoundedView {
-                visible: false width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
-                padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
-                show_bg: true
-                draw_bg +: {color: RINX_INFO_BG border_radius: 8.0}
-                notice_text := RinxLabel {
-                    width: Fill flow: Flow.Right{wrap: true}
-                    draw_text +: {color: RINX_INFO_FG}
+        // Inline role-switcher card (no Popover overlay crash).
+        role_menu_wrap := View {
+            visible: false
+            width: Fill
+            height: Fit
+            align: Align{x: 1.0}
+            padding: Inset{top: 2 bottom: 4}
+            role_menu := HagencyList {
+                width: 240
+                role_applicant := HagencySettingsRow {
+                    icon +: {ic_robot +: {visible: true}}
+                    text_col +: {
+                        title.text: #(crate::i18n::tr("Applicant"))
+                        subtitle +: {visible: true text: #(crate::i18n::tr("Request and run Agents"))}
+                    }
+                    chev +: {visible: false}
+                    value +: {visible: false text: "✓"}
                 }
-                notice_dismiss := RinxButton {
-                    height: 30 text: #(crate::i18n::tr("Dismiss"))
+                HagencyInsetDivider {}
+                role_owner := HagencySettingsRow {
+                    icon +: {ic_folder +: {visible: true}}
+                    text_col +: {
+                        title.text: #(crate::i18n::tr("Resource Owner"))
+                        subtitle +: {visible: true text: #(crate::i18n::tr("Share pools and approve requests"))}
+                    }
+                    chev +: {visible: false}
+                    value +: {visible: false text: "✓"}
                 }
-            }
-
-            undo_bar := RoundedView {
-                visible: false width: Fill height: Fit flow: Right{wrap: true} spacing: 8 align: Align{y: 0.5}
-                padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
-                show_bg: true
-                draw_bg +: {color: RINX_INFO_BG border_radius: 8.0}
-                undo_text := RinxLabel {
-                    width: Fill flow: Flow.Right{wrap: true}
-                    draw_text +: {color: RINX_INFO_FG}
-                }
-                undo_btn := RinxPrimaryButton {
-                    height: 30 text: #(crate::i18n::tr("Undo"))
-                }
-                undo_ok := RinxButton {
-                    height: 30 text: #(crate::i18n::tr("OK"))
-                }
-            }
-
-            reauth_banner := RoundedView {
-                visible: false width: Fill height: Fit flow: Right{wrap: true} spacing: 10 align: Align{y: 0.5}
-                padding: Inset{left: 12 right: 12 top: 10 bottom: 10}
-                show_bg: true
-                draw_bg +: {color: RINX_WARNING_BG border_radius: 8.0}
-                reauth_text := RinxLabel {
-                    width: Fill flow: Flow.Right{wrap: true}
-                    text: #(crate::i18n::tr("Sign in again to continue managing Hagency resources."))
-                    draw_text +: {color: RINX_WARNING_FG}
-                }
-                reauth_btn := RinxPrimaryButton {
-                    height: 34 text: #(crate::i18n::tr("Sign in again"))
-                }
-            }
-
-            saved_banner := RoundedView {
-                visible: false width: Fill height: Fit flow: Right{wrap: true} spacing: 8 align: Align{y: 0.5}
-                padding: Inset{left: 12 right: 12 top: 10 bottom: 10}
-                show_bg: true
-                draw_bg +: {color: RINX_WARNING_BG border_radius: 8.0}
-                saved_text := RinxLabel {
-                    width: Fill flow: Flow.Right{wrap: true}
-                    draw_text +: {color: RINX_WARNING_FG}
-                }
-                saved_retry := RinxPrimaryButton {
-                    height: 32 text: #(crate::i18n::tr("Retry"))
-                }
-                saved_ack := RinxButton {
-                    height: 32 text: #(crate::i18n::tr("Acknowledge"))
+                role_admin_div := HagencyInsetDivider {visible: false}
+                role_admin := HagencySettingsRow {
+                    visible: false
+                    icon +: {ic_shield +: {visible: true}}
+                    text_col +: {
+                        title.text: #(crate::i18n::tr("Admin"))
+                        subtitle +: {visible: true text: #(crate::i18n::tr("Review server admissions"))}
+                    }
+                    chev +: {visible: false}
+                    value +: {visible: false text: "✓"}
                 }
             }
         }
 
+        // iOS-style detail page navigation bar (shown on detail routes).
+        page_bar := View {
+            visible: false
+            width: Fill
+            height: Fit
+            flow: Down
+            align: Align{x: 0.5}
+            spacing: 4
+
+            bar_inner := View {
+                width: Fill{max: 720}
+                height: 44
+                flow: Overlay
+
+                title_wrap := View {
+                    width: Fill height: Fill
+                    align: Align{x: 0.5 y: 0.5}
+                    padding: Inset{left: 110 right: 110}
+                    page_title := HagencyBarTitle {text: ""}
+                }
+
+                sides := View {
+                    width: Fill height: Fill
+                    flow: Right
+                    align: Align{y: 0.5}
+                    page_back := HagencyBackLink {text: #(crate::i18n::tr("Back"))}
+                    page_cancel_btn := HagencyLinkBtn {
+                        visible: false
+                        text: #(crate::i18n::tr("Cancel"))
+                    }
+                    View {width: Fill height: 1}
+                    page_spinner := LoadingSpinner {visible: false width: 18 height: 18 margin: Inset{right: 8}}
+                    page_refresh := HagencyIconPill {
+                        width: 40 height: 40
+                        draw_icon +: {svg: mod.rinx_icons.refresh color: RINX_INK}
+                    }
+                    page_rename_btn := HagencyLinkBtn {
+                        visible: false
+                        text: #(crate::i18n::tr("Rename"))
+                    }
+                    page_done_btn := HagencyLinkBtn {
+                        visible: false
+                        draw_text +: {text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                        text: #(crate::i18n::tr("Done"))
+                    }
+                }
+            }
+            HagencyDivider {}
+        }
+
+        // Main scrollable body with centered 720px reading column.
         body_scroll := ScrollYView {
-            width: Fill height: Fill flow: Down spacing: 14
-            padding: Inset{left: 16 right: 16 top: 12 bottom: 24}
+            width: Fill
+            height: Fill
+            flow: Down
+            align: Align{x: 0.5}
+            padding: Inset{top: 4 bottom: 32}
 
-            overview_page := View {
-                visible: true width: Fill height: Fit flow: Down spacing: 12
-                hero := DetailPanel {
-                    ov_title := RinxPageTitle {width: Fill flow: Flow.Right{wrap: true} text: #(crate::i18n::tr("Hagency"))}
-                    ov_subtitle := RinxHint {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                    ov_stats := RinxLabel {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                    ov_actions := View {
-                        width: Fill height: Fit flow: Right{wrap: true} spacing: 8 padding: Inset{top: 4}
-                        ov_pools_btn := RinxPrimaryButton {height: 36 text: #(crate::i18n::tr("Browse Pools"))}
-                        ov_agents_btn := RinxButton {height: 36 text: #(crate::i18n::tr("My Agents"))}
-                        ov_local_agents_btn := RinxButton {height: 36 text: #(crate::i18n::tr("Local Agents"))}
-                        ov_spaces_btn := RinxButton {height: 36 text: #(crate::i18n::tr("Agent Spaces"))}
-                        ov_hosting_btn := RinxButton {height: 36 text: #(crate::i18n::tr("Hosting"))}
-                    }
-                }
-            }
+            page_col := HagencyColumn {
+                // Contextual banners (notice, undo removed ended agents, reauth, saved commands).
+                banners := View {
+                    width: Fill height: Fit flow: Down spacing: 8
 
-            list_page := View {
-                visible: false width: Fill height: Fit flow: Down spacing: 10
-                list_header := View {
-                    width: Fill height: Fit flow: Right{wrap: true} spacing: 8 align: Align{y: 0.5}
-                    head_text := View {
-                        width: Fill height: Fit flow: Down spacing: 2
-                        list_title := RinxPageTitle {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                        list_subtitle := RinxHint {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                    }
-                    list_primary_btn := RinxPrimaryButton {visible: false height: 36 text: ""}
-                    list_secondary_btn := RinxButton {visible: false height: 36 text: ""}
-                }
-                filter_tabs_row := View {
-                    visible: false width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.0}
-                    filter_tabs := View {
-                        width: Fill height: Fit flow: Right{wrap: true} spacing: 6
-                        f0 := FilterTab {} f1 := FilterTab {} f2 := FilterTab {}
-                        f3 := FilterTab {} f4 := FilterTab {} f5 := FilterTab {}
-                    }
-                    list_tip_btn := RinxButton {
-                        width: 32 height: 32 text: "i"
-                    }
-                }
-                list_tip_card := DetailPanel {
-                    visible: false
-                    tip_heading := RinxLabel {
-                        width: Fill flow: Flow.Right{wrap: true}
-                        draw_text +: {text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
-                        text: #(crate::i18n::tr("What each list shows"))
-                    }
-                    tip0 := SubRow {} tip1 := SubRow {} tip2 := SubRow {}
-                    tip3 := SubRow {} tip4 := SubRow {} tip5 := SubRow {}
-                }
-                filter_row := View {
-                    visible: false width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
-                    filter_input := RinxInput {width: Fill height: 38 empty_text: #(crate::i18n::tr("Filter by capability or name…"))}
-                    filter_apply := RinxButton {height: 38 text: #(crate::i18n::tr("Filter"))}
-                    filter_clear := RinxButton {height: 38 text: #(crate::i18n::tr("Clear"))}
-                }
-                empty_card := DetailPanel {
-                    visible: false
-                    empty_title := RinxLabel {
-                        width: Fill flow: Flow.Right{wrap: true}
-                        draw_text +: {text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
-                        text: ""
-                    }
-                    empty_hint := RinxHint {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                }
-                r0 := WorkspaceCard {} r1 := WorkspaceCard {} r2 := WorkspaceCard {} r3 := WorkspaceCard {}
-                r4 := WorkspaceCard {} r5 := WorkspaceCard {} r6 := WorkspaceCard {} r7 := WorkspaceCard {}
-                r8 := WorkspaceCard {} r9 := WorkspaceCard {} r10 := WorkspaceCard {} r11 := WorkspaceCard {}
-                r12 := WorkspaceCard {} r13 := WorkspaceCard {} r14 := WorkspaceCard {} r15 := WorkspaceCard {}
-                load_more_btn := RinxButton {
-                    visible: false width: Fit height: 36
-                    text: #(crate::i18n::tr("Load more"))
-                }
-                remove_ended_btn := RinxButton {
-                    visible: false width: Fit height: 36
-                    text: #(crate::i18n::tr("Remove Ended Agents"))
-                }
-            }
-
-            pool_apply_page := View {
-                visible: false width: Fill height: Fit flow: Down spacing: 12
-                summary := DetailPanel {
-                    pa_title := RinxPageTitle {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                    pa_meta := RinxHint {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                }
-                form := DetailPanel {
-                    RinxLabel {text: #(crate::i18n::tr("Agent name"))}
-                    pa_name := RinxInput {width: Fill height: 40 empty_text: #(crate::i18n::tr("e.g. Code Reviewer"))}
-                    RinxLabel {text: #(crate::i18n::tr("Capability"))}
-                    pa_capability := RinxInput {width: Fill height: 40 empty_text: #(crate::i18n::tr("coding"))}
-                    RinxLabel {text: #(crate::i18n::tr("Purpose / description"))}
-                    pa_desc := RinxInput {width: Fill height: 40 empty_text: #(crate::i18n::tr("Describe what this agent will work on"))}
-                    RinxLabel {text: #(crate::i18n::tr("Token limit"))}
-                    pa_tokens := RinxInput {width: Fill height: 40 empty_text: "1000000"}
-                    presets := View {
-                        width: Fill height: Fit flow: Right{wrap: true} spacing: 6
-                        pa_p25 := RinxButton {height: 32 text: "25%"}
-                        pa_p50 := RinxButton {height: 32 text: "50%"}
-                        pa_p75 := RinxButton {height: 32 text: "75%"}
-                        pa_p100 := RinxButton {height: 32 text: "100%"}
-                    }
-                    pa_renewal_row := View {
-                        visible: false width: Fill height: Fit flow: Right{wrap: true} spacing: 8 align: Align{y: 0.5}
-                        RinxLabel {text: #(crate::i18n::tr("Renewal"))}
-                        pa_renew_auto := RinxButton {height: 32 text: #(crate::i18n::tr("Automatic"))}
-                        pa_renew_manual := RinxButton {height: 32 text: #(crate::i18n::tr("Manual"))}
-                        pa_renew_state := RinxHint {text: ""}
-                    }
-                    pa_validation := RinxHint {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                    buttons := View {
-                        width: Fill height: Fit flow: Right spacing: 8 padding: Inset{top: 6}
-                        pa_submit := RinxPrimaryButton {height: 38 text: #(crate::i18n::tr("Submit Request"))}
-                        pa_cancel := RinxButton {height: 38 text: #(crate::i18n::tr("Cancel"))}
-                    }
-                }
-            }
-
-            agent_detail_page := View {
-                visible: false width: Fill height: Fit flow: Down spacing: 12
-                summary := DetailPanel {
-                    ad_title := RinxPageTitle {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                    ad_meta := RinxHint {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                    ad_budget := RinxLabel {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                    ad_actions := View {
-                        width: Fill height: Fit flow: Right{wrap: true} spacing: 8 padding: Inset{top: 4}
-                        ad_open_chat := RinxPrimaryButton {visible: false height: 34 text: #(crate::i18n::tr("Open Chat"))}
-                        ad_approve := RinxPrimaryButton {visible: false height: 34 text: #(crate::i18n::tr("Approve"))}
-                        ad_reject := RinxButton {visible: false height: 34 text: #(crate::i18n::tr("Reject"))}
-                        ad_renew := RinxButton {visible: false height: 34 text: #(crate::i18n::tr("Renew Period"))}
-                        ad_reallocate := RinxButton {visible: false height: 34 text: #(crate::i18n::tr("Switch Renewal"))}
-                        ad_stop := RinxButton {visible: false height: 34 text: #(crate::i18n::tr("Stop Agent"))}
-                        ad_remove_ended := RinxButton {visible: false height: 34 text: #(crate::i18n::tr("Remove from My Agents"))}
-                    }
-                }
-                topup_panel := DetailPanel {
-                    visible: false
-                    RinxLabel {
-                        draw_text +: {text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
-                        text: #(crate::i18n::tr("Budget Top-Ups"))
-                    }
-                    topup_form := View {
-                        visible: false width: Fill height: Fit flow: Down spacing: 6
-                        ad_topup_tokens := RinxInput {width: Fill height: 38 empty_text: #(crate::i18n::tr("Additional tokens"))}
-                        ad_topup_purpose := RinxInput {width: Fill height: 38 empty_text: #(crate::i18n::tr("Reason for top-up"))}
-                        ad_topup_submit := RinxPrimaryButton {width: Fit height: 34 text: #(crate::i18n::tr("Request Top-Up"))}
-                    }
-                    u0 := SubRow {} u1 := SubRow {} u2 := SubRow {} u3 := SubRow {} u4 := SubRow {} u5 := SubRow {}
-                }
-                work_panel := DetailPanel {
-                    RinxLabel {
-                        draw_text +: {text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
-                        text: #(crate::i18n::tr("Recent Work"))
-                    }
-                    ad_work_empty := RinxHint {visible: false text: #(crate::i18n::tr("No recorded work items yet."))}
-                    w0 := SubRow {} w1 := SubRow {} w2 := SubRow {} w3 := SubRow {} w4 := SubRow {} w5 := SubRow {}
-                }
-            }
-
-            resource_detail_page := View {
-                visible: false width: Fill height: Fit flow: Down spacing: 12
-                summary := DetailPanel {
-                    rd_title := RinxPageTitle {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                    rd_meta := RinxHint {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                    rd_budget := RinxLabel {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                    rename_row := View {
-                        width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
-                        rd_name_input := RinxInput {width: Fill height: 38 empty_text: #(crate::i18n::tr("Local pool name"))}
-                        rd_rename_btn := RinxButton {height: 38 text: #(crate::i18n::tr("Save Name"))}
-                    }
-                    rd_actions := View {
-                        width: Fill height: Fit flow: Right{wrap: true} spacing: 8 padding: Inset{top: 4}
-                        rd_publish_btn := RinxPrimaryButton {height: 34 text: #(crate::i18n::tr("Publish"))}
-                        rd_grant_btn := RinxButton {visible: false height: 34 text: #(crate::i18n::tr("Manage Sharing"))}
-                        rd_ceiling_btn := RinxButton {visible: false height: 34 text: #(crate::i18n::tr("Adjust Maximum"))}
-                        rd_offer_btn := RinxButton {visible: false height: 34 text: #(crate::i18n::tr("Offer Connection"))}
-                        rd_delete_btn := RinxButton {height: 34 text: #(crate::i18n::tr("Delete This Pool"))}
-                    }
-                }
-                alerts_panel := DetailPanel {
-                    RinxLabel {
-                        draw_text +: {text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
-                        text: #(crate::i18n::tr("Alerts"))
-                    }
-                    rd_alerts_empty := RinxHint {visible: false text: #(crate::i18n::tr("No active alerts."))}
-                    a0 := SubRow {} a1 := SubRow {} a2 := SubRow {} a3 := SubRow {} a4 := SubRow {} a5 := SubRow {}
-                }
-                workspaces_panel := DetailPanel {
-                    RinxLabel {
-                        draw_text +: {text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
-                        text: #(crate::i18n::tr("Workspaces & Stopped Tasks"))
-                    }
-                    rd_ops_empty := RinxHint {visible: false text: #(crate::i18n::tr("No dirty workspaces or stopped tasks."))}
-                    ws0 := SubRow {} ws1 := SubRow {} ws2 := SubRow {} ws3 := SubRow {} ws4 := SubRow {} ws5 := SubRow {}
-                    s0 := SubRow {} s1 := SubRow {} s2 := SubRow {} s3 := SubRow {} s4 := SubRow {} s5 := SubRow {}
-                }
-            }
-
-            connection_detail_page := View {
-                visible: false width: Fill height: Fit flow: Down spacing: 12
-                summary := DetailPanel {
-                    cd_title := RinxPageTitle {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                    cd_meta := RinxHint {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                    cd_actions := View {
-                        width: Fill height: Fit flow: Right{wrap: true} spacing: 8 padding: Inset{top: 4}
-                        cd_verify_btn := RinxPrimaryButton {height: 34 text: #(crate::i18n::tr("Verify"))}
-                        cd_resume_btn := RinxButton {height: 34 text: #(crate::i18n::tr("Resume"))}
-                        cd_revoke_btn := RinxButton {height: 34 text: #(crate::i18n::tr("Revoke"))}
-                    }
-                }
-                history_panel := DetailPanel {
-                    RinxLabel {
-                        draw_text +: {text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
-                        text: #(crate::i18n::tr("Connection History"))
-                    }
-                    cd_history_empty := RinxHint {visible: false text: #(crate::i18n::tr("No history entries recorded."))}
-                    h0 := SubRow {} h1 := SubRow {} h2 := SubRow {} h3 := SubRow {} h4 := SubRow {} h5 := SubRow {}
-                }
-            }
-
-            pool_delete_page := View {
-                visible: false width: Fill height: Fit flow: Down spacing: 12
-                summary := DetailPanel {
-                    pd_title := RinxPageTitle {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                    pd_summary := RinxHint {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                }
-                steps_panel := DetailPanel {
-                    RinxLabel {
-                        draw_text +: {text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
-                        text: #(crate::i18n::tr("What deleting takes"))
-                    }
-                    pd0 := StepRow {} pd1 := StepRow {} pd2 := StepRow {}
-                    pd3 := StepRow {} pd4 := StepRow {} pd5 := StepRow {}
-                }
-                stays_panel := DetailPanel {
-                    RinxLabel {
-                        draw_text +: {text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
-                        text: #(crate::i18n::tr("What stays"))
-                    }
-                    pd_what_stays := RinxHint {width: Fill flow: Flow.Right{wrap: true} text: ""}
-                }
-                actions := View {
-                    width: Fill height: Fit flow: Right{wrap: true} spacing: 8
-                    pd_confirm_btn := RinxPrimaryButton {height: 38 text: #(crate::i18n::tr("Delete Pool"))}
-                    pd_cancel_btn := RinxButton {height: 38 text: #(crate::i18n::tr("Cancel"))}
-                }
-            }
-
-            create_pool_page := View {
-                visible: false width: Fill height: Fit flow: Down spacing: 12
-                summary := DetailPanel {
-                    cp_title := RinxPageTitle {width: Fill flow: Flow.Right{wrap: true} text: #(crate::i18n::tr("New Resource Pool"))}
-                    cp_subtitle := RinxHint {
-                        width: Fill flow: Flow.Right{wrap: true}
-                        text: #(crate::i18n::tr("Share Codex, Claude Code, or Octos on this computer as a pool with its own model, reasoning, and monthly maximum."))
-                    }
-                }
-                form := DetailPanel {
-                    RinxLabel {text: #(crate::i18n::tr("Coding agent account"))}
-                    cp_account_dd := DropDown {width: Fill labels: [""]}
-                    RinxLabel {text: #(crate::i18n::tr("Model"))}
-                    cp_model_dd := DropDown {width: Fill labels: [""]}
-                    RinxLabel {text: #(crate::i18n::tr("Reasoning"))}
-                    cp_reasoning_dd := DropDown {width: Fill labels: [""]}
-                    RinxLabel {text: #(crate::i18n::tr("Monthly maximum (tokens)"))}
-                    cp_tokens_input := RinxInput {width: Fill height: 40 empty_text: "10000000"}
-                    presets := View {
-                        width: Fill height: Fit flow: Right{wrap: true} spacing: 6
-                        cp_p1m := RinxButton {height: 32 text: "1M"}
-                        cp_p5m := RinxButton {height: 32 text: "5M"}
-                        cp_p20m := RinxButton {height: 32 text: "20M"}
-                        cp_p100m := RinxButton {height: 32 text: "100M"}
-                    }
-                    cp_containers_row := View {
-                        visible: false width: Fill height: Fit flow: Down spacing: 4 padding: Inset{top: 4}
-                        cp_containers_check := CheckBox {text: #(crate::i18n::tr("Run Agents in containers"))}
-                        cp_containers_hint := RinxHint {
+                    notice_bar := RoundedView {
+                        visible: false width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
+                        padding: Inset{left: 14 right: 12 top: 10 bottom: 10}
+                        show_bg: true
+                        draw_bg +: {color: RINX_INFO_BG border_radius: 14.0}
+                        notice_text := RinxLabel {
                             width: Fill flow: Flow.Right{wrap: true}
-                            text: #(crate::i18n::tr("Each Agent runs in its own container and sees only its own folders."))
+                            draw_text +: {color: RINX_INFO_FG}
+                        }
+                        notice_dismiss := HagencyLinkBtn {
+                            height: 30 text: #(crate::i18n::tr("Dismiss"))
                         }
                     }
-                    cp_error := RinxHint {visible: false width: Fill flow: Flow.Right{wrap: true} text: ""}
+
+                    undo_bar := RoundedView {
+                        visible: false width: Fill height: Fit flow: Right{wrap: true} spacing: 8 align: Align{y: 0.5}
+                        padding: Inset{left: 14 right: 12 top: 10 bottom: 10}
+                        show_bg: true
+                        draw_bg +: {color: RINX_INFO_BG border_radius: 14.0}
+                        undo_text := RinxLabel {
+                            width: Fill flow: Flow.Right{wrap: true}
+                            draw_text +: {color: RINX_INFO_FG}
+                        }
+                        undo_btn := HagencySoftPill {
+                            height: 32 text: #(crate::i18n::tr("Undo"))
+                        }
+                        undo_ok := HagencyLinkBtn {
+                            height: 32 text: #(crate::i18n::tr("OK"))
+                        }
+                    }
+
+                    reauth_banner := RoundedView {
+                        visible: false width: Fill height: Fit flow: Right{wrap: true} spacing: 10 align: Align{y: 0.5}
+                        padding: Inset{left: 14 right: 12 top: 12 bottom: 12}
+                        show_bg: true
+                        draw_bg +: {color: RINX_WARNING_BG border_radius: 14.0}
+                        reauth_text := RinxLabel {
+                            width: Fill flow: Flow.Right{wrap: true}
+                            text: #(crate::i18n::tr("Sign in again to continue managing Hagency resources."))
+                            draw_text +: {color: RINX_WARNING_FG}
+                        }
+                        reauth_btn := HagencySoftPill {
+                            height: 34 text: #(crate::i18n::tr("Sign in again"))
+                        }
+                    }
+
+                    saved_banner := RoundedView {
+                        visible: false width: Fill height: Fit flow: Right{wrap: true} spacing: 8 align: Align{y: 0.5}
+                        padding: Inset{left: 14 right: 12 top: 12 bottom: 12}
+                        show_bg: true
+                        draw_bg +: {color: RINX_WARNING_BG border_radius: 14.0}
+                        saved_text := RinxLabel {
+                            width: Fill flow: Flow.Right{wrap: true}
+                            draw_text +: {color: RINX_WARNING_FG}
+                        }
+                        saved_retry := HagencySoftPill {
+                            height: 32 text: #(crate::i18n::tr("Retry"))
+                        }
+                        saved_ack := HagencyLinkBtn {
+                            height: 32 text: #(crate::i18n::tr("Acknowledge"))
+                        }
+                    }
+                }
+
+                // =========================================================
+                // 1. HOME / OVERVIEW PAGE
+                // =========================================================
+                overview_page := View {
+                    visible: true width: Fill height: Fit flow: Down spacing: 8
+
+                    hero := HagencyHero {
+                        ov_title := HagencyHeroTitle {text: #(crate::i18n::tr("Applicant"))}
+                        ov_subtitle := HagencyHeroCopy {text: ""}
+                        ov_hero_actions := View {
+                            width: Fill height: Fit flow: Right spacing: 10 padding: Inset{top: 4}
+                            ov_primary_btn := HagencyHeroBtn {text: #(crate::i18n::tr("My Agents"))}
+                        }
+                    }
+
+                    ov_section_lbl := HagencyListLabel {text: #(crate::i18n::tr("START OR CONTINUE YOUR WORK"))}
+
+                    ov_list := HagencyList {
+                        ov_row_pools := HagencySettingsRow {
+                            icon +: {ic_folder +: {visible: true}}
+                            text_col +: {
+                                title.text: #(crate::i18n::tr("Resource Pools"))
+                                subtitle +: {visible: true text: #(crate::i18n::tr("Pick a pool to request an Agent."))}
+                            }
+                            value +: {visible: true text: ""}
+                        }
+                        HagencyInsetDivider {}
+                        ov_row_agents := HagencySettingsRow {
+                            icon +: {ic_robot +: {visible: true}}
+                            text_col +: {
+                                title.text: #(crate::i18n::tr("My Agents"))
+                                subtitle +: {visible: true text: #(crate::i18n::tr("Your pooled and local Agents."))}
+                            }
+                            value +: {visible: true text: ""}
+                        }
+                        ov_div_local := HagencyInsetDivider {}
+                        ov_row_local := HagencySettingsRow {
+                            icon +: {ic_device +: {visible: true}}
+                            text_col +: {
+                                title.text: #(crate::i18n::tr("Local Agents"))
+                                subtitle +: {visible: true text: #(crate::i18n::tr("Uses your own model account on this computer."))}
+                            }
+                            value +: {visible: true text: ""}
+                        }
+                        ov_div_spaces := HagencyInsetDivider {}
+                        ov_row_spaces := HagencySettingsRow {
+                            icon +: {ic_grid +: {visible: true}}
+                            text_col +: {
+                                title.text: #(crate::i18n::tr("Agent Spaces"))
+                                subtitle +: {visible: true text: #(crate::i18n::tr("Rooms and workspaces for your local Agents."))}
+                            }
+                        }
+                        ov_div_hosting := HagencyInsetDivider {}
+                        ov_row_hosting := HagencySettingsRow {
+                            icon +: {ic_link +: {visible: true}}
+                            text_col +: {
+                                title.text: #(crate::i18n::tr("This Computer"))
+                                subtitle +: {visible: true text: #(crate::i18n::tr("Hosting status and local provider daemon."))}
+                            }
+                        }
+                    }
+
+                    ov_account_note := HagencyListNote {text: ""}
+                }
+
+                // =========================================================
+                // 2. LIST PAGE (Pools, My Agents, Owner Pools, Requests, Approvals, Admin)
+                // =========================================================
+                list_page := View {
+                    visible: false width: Fill height: Fit flow: Down spacing: 8
+
+                    list_header := View {
+                        width: Fill height: Fit flow: Down spacing: 2
+                        head_top := View {
+                            width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                            list_title := HagencyLargeTitle {text: ""}
+                            list_secondary_btn := HagencyLinkBtn {visible: false text: ""}
+                            list_primary_btn := HagencyLinkBtn {
+                                visible: false
+                                draw_icon +: {svg: mod.rinx_icons.add color: RINX_ACCENT}
+                                text: ""
+                            }
+                        }
+                        list_subtitle := HagencyListNote {text: ""}
+                    }
+
+                    // Optional quick-context grouped card ("THIS COMPUTER" / "ON OTHER TABS").
+                    context_section := View {
+                        visible: false width: Fill height: Fit flow: Down spacing: 4
+                        context_label := HagencyListLabel {text: ""}
+                        context_card := HagencyList {
+                            context_row := View {
+                                width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                                padding: Inset{left: 4 right: 12 top: 2 bottom: 2}
+                                tap := NavigationBarButton {
+                                    width: Fill height: Fit flow: Right spacing: 12
+                                    padding: Inset{left: 10 right: 6 top: 11 bottom: 11}
+                                    align: Align{y: 0.5}
+                                    draw_bg +: {color_hover: instance(RINX_HOVER) color_active: instance(RINX_SELECTED) border_radius: uniform(12.0)}
+                                    icon := HagencyCircleIcon {}
+                                    text_col := View {
+                                        width: Fill height: Fit flow: Down spacing: 2
+                                        title := RinxLabel {
+                                            width: Fill padding: 0
+                                            draw_text +: {color: RINX_INK text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                                        }
+                                        subtitle := HagencyHint {}
+                                    }
+                                    badge := HagencyCountBadge {visible: false}
+                                    chev := RinxChevron {visible: false}
+                                }
+                                action_btn := HagencySoftPill {visible: false text: ""}
+                            }
+                        }
+                    }
+
+                    // Pill search bar.
+                    search_row := View {
+                        visible: false width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                        padding: Inset{top: 4}
+                        search_input := HagencySearchInput {empty_text: ""}
+                        search_apply := HagencyMutedPill {text: #(crate::i18n::tr("Search"))}
+                        search_clear := HagencyMutedPill {visible: false text: #(crate::i18n::tr("Clear"))}
+                    }
+
+                    // Segmented pill filter bar + circular (i) tip button.
+                    filter_tabs_row := View {
+                        visible: false width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.0}
+
+                        seg_4 := HagencySegments {
+                            visible: false
+                            f0 := HagencySegTab {} f1 := HagencySegTab {}
+                            f2 := HagencySegTab {} f3 := HagencySegTab {}
+                        }
+                        seg_5 := HagencyWrapSegments {
+                            visible: false
+                            f0 := HagencySegTabFive {} f1 := HagencySegTabFive {} f2 := HagencySegTabFive {}
+                            f3 := HagencySegTabFive {} f4 := HagencySegTabFive {}
+                        }
+                        seg_6 := HagencyWrapSegments {
+                            visible: false
+                            f0 := HagencySegTabSix {} f1 := HagencySegTabSix {} f2 := HagencySegTabSix {}
+                            f3 := HagencySegTabSix {} f4 := HagencySegTabSix {} f5 := HagencySegTabSix {}
+                        }
+
+                        list_tip_btn := HagencyTipIconBtn {}
+                    }
+
+                    // Sleek white (i) tip card explaining each filter tab.
+                    list_tip_card := HagencyList {
+                        visible: false
+                        tip_heading := HagencyListLabel {
+                            padding: Inset{left: 14 right: 14 top: 12 bottom: 4}
+                            text: #(crate::i18n::tr("WHAT EACH LIST SHOWS"))
+                        }
+                        tip0 := HagencyTipRow {} tip1 := HagencyTipRow {} tip2 := HagencyTipRow {}
+                        tip3 := HagencyTipRow {} tip4 := HagencyTipRow {} tip5 := HagencyTipRow {}
+                    }
+
+                    // Uppercase section heading + right-aligned sort control.
+                    section_head := View {
+                        width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                        padding: Inset{top: 4}
+                        section_label := HagencyListLabel {width: Fill text: ""}
+                        sort_btn := HagencyLinkBtn {
+                            visible: false
+                            height: 32
+                            text: #(crate::i18n::tr("Name A–Z ⌄"))
+                        }
+                    }
+
+                    empty_card := HagencyList {
+                        visible: false
+                        padding: Inset{left: 18 right: 18 top: 18 bottom: 18}
+                        spacing: 4
+                        empty_title := RinxLabel {
+                            width: Fill flow: Flow.Right{wrap: true}
+                            draw_text +: {color: RINX_INK text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                            text: ""
+                        }
+                        empty_hint := HagencyHint {text: ""}
+                    }
+
+                    // Single grouped white inset list containing rows separated by inset hairlines.
+                    list_card := HagencyList {
+                        visible: false
+                        r0 := HagencyListRow {} r1 := HagencyListRow {} r2 := HagencyListRow {} r3 := HagencyListRow {}
+                        r4 := HagencyListRow {} r5 := HagencyListRow {} r6 := HagencyListRow {} r7 := HagencyListRow {}
+                        r8 := HagencyListRow {} r9 := HagencyListRow {} r10 := HagencyListRow {} r11 := HagencyListRow {}
+                        r12 := HagencyListRow {} r13 := HagencyListRow {} r14 := HagencyListRow {} r15 := HagencyListRow {}
+                    }
+
+                    list_footnote := HagencyListNote {visible: false text: ""}
+
+                    // Secondary "YOUR POOLS" grouped list shown below Owner Agent Requests.
+                    owner_pools_summary := View {
+                        visible: false width: Fill height: Fit flow: Down spacing: 4
+                        HagencyListLabel {text: #(crate::i18n::tr("YOUR POOLS"))}
+                        card := HagencyList {
+                            op0 := HagencySettingsRow {visible: false}
+                            op1 := HagencySettingsRow {visible: false}
+                            op2 := HagencySettingsRow {visible: false}
+                            op3 := HagencySettingsRow {visible: false}
+                            op4 := HagencySettingsRow {visible: false}
+                            op5 := HagencySettingsRow {visible: false}
+                        }
+                    }
+
+                    load_more_btn := HagencyWideSecondaryPill {
+                        visible: false
+                        text: #(crate::i18n::tr("Load more"))
+                    }
+
+                    remove_ended_btn := HagencyDangerWidePill {
+                        visible: false
+                        text: #(crate::i18n::tr("Remove Ended Agents"))
+                    }
+                }
+
+                // =========================================================
+                // 3. CODING AGENTS / NEW RESOURCE POOL PAGE (Owner tab + New Pool)
+                // =========================================================
+                create_pool_page := View {
+                    visible: false width: Fill height: Fit flow: Down spacing: 8
+
+                    cp_header := View {
+                        width: Fill height: Fit flow: Down spacing: 4
+                        head_top := View {
+                            width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                            cp_title := HagencyLargeTitle {text: #(crate::i18n::tr("Coding Agents"))}
+                        }
+                        cp_subtitle := HagencyListNote {
+                            text: #(crate::i18n::tr("Share Codex, Claude Code or Octos on this computer as a pool, with its own model and reasoning."))
+                        }
+                        cp_bind_note := HagencyListNote {
+                            text: #(crate::i18n::tr("A pool is bound to this computer and your account. A pool of the same provider account can't also be offered from another computer: to move, close its connection here first."))
+                        }
+                    }
+
+                    // Card 1: Coding agent / Model / Reasoning rows.
+                    config_card := HagencyList {
+                        acct_row := View {
+                            width: Fill height: Fit flow: Right spacing: 12 align: Align{y: 0.5}
+                            padding: Inset{left: 16 right: 14 top: 10 bottom: 10}
+                            RinxLabel {
+                                width: Fill
+                                draw_text +: {color: RINX_INK text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                                text: #(crate::i18n::tr("Coding agent"))
+                            }
+                            cp_account_dd := HagencyDropDown {labels: [#(crate::i18n::tr("Choose"))]}
+                        }
+                        HagencyCardDivider {}
+                        model_row := View {
+                            width: Fill height: Fit flow: Right spacing: 12 align: Align{y: 0.5}
+                            padding: Inset{left: 16 right: 14 top: 10 bottom: 10}
+                            RinxLabel {
+                                width: Fill
+                                draw_text +: {color: RINX_INK text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                                text: #(crate::i18n::tr("Model"))
+                            }
+                            cp_model_dd := HagencyDropDown {labels: [#(crate::i18n::tr("Choose a coding agent first"))]}
+                        }
+                        cp_reasoning_div := HagencyCardDivider {}
+                        reasoning_row := View {
+                            width: Fill height: Fit flow: Right spacing: 12 align: Align{y: 0.5}
+                            padding: Inset{left: 16 right: 14 top: 10 bottom: 10}
+                            RinxLabel {
+                                width: Fill
+                                draw_text +: {color: RINX_INK text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                                text: #(crate::i18n::tr("Reasoning"))
+                            }
+                            cp_reasoning_dd := HagencyDropDown {labels: [#(crate::i18n::tr("Default"))]}
+                        }
+                    }
+                    cp_reasoning_note := HagencyListNote {
+                        visible: false
+                        text: #(crate::i18n::tr("Higher reasoning thinks longer and uses more of the pool."))
+                    }
+
+                    // Card 2: NAME (plain name only, NO animal faces/avatars).
+                    HagencyListLabel {text: #(crate::i18n::tr("NAME"))}
+                    name_card := HagencyList {
+                        padding: Inset{left: 14 right: 14 top: 12 bottom: 12}
+                        cp_name_input := HagencyFieldInput {
+                            is_read_only: true
+                            empty_text: #(crate::i18n::tr("Filled in with the model's name"))
+                        }
+                    }
+                    HagencyListNote {
+                        text: #(crate::i18n::tr("Shown only on this computer. The name starts as the model's name."))
+                    }
+
+                    // Card 3: MONTHLY MAXIMUM (slider + M box + round pill presets + Claude containers switch).
+                    HagencyListLabel {text: #(crate::i18n::tr("MONTHLY MAXIMUM"))}
+                    cap_card := HagencyList {
+                        padding: Inset{left: 16 right: 16 top: 14 bottom: 14}
+                        spacing: 12
+                        cp_amount := HagencyAmountEditor {}
+                        presets := View {
+                            width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
+                            cp_p05m := HagencyPresetChip {label_idle.text: "0.5 M" label_active.text: "0.5 M"}
+                            cp_p1m := HagencyPresetChip {label_idle.text: "1 M" label_active.text: "1 M"}
+                            cp_p2m := HagencyPresetChip {label_idle.text: "2 M" label_active.text: "2 M"}
+                            cp_p5m := HagencyPresetChip {label_idle.text: "5 M" label_active.text: "5 M"}
+                        }
+                        cp_containers_row := View {
+                            visible: false width: Fill height: Fit flow: Down spacing: 8
+                            HagencyDivider {}
+                            sw_line := View {
+                                width: Fill height: Fit flow: Right spacing: 12 align: Align{y: 0.5}
+                                text_col := View {
+                                    width: Fill height: Fit flow: Down spacing: 2
+                                    RinxLabel {
+                                        width: Fill
+                                        draw_text +: {color: RINX_INK text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                                        text: #(crate::i18n::tr("Run Agents in containers"))
+                                    }
+                                    HagencyHint {
+                                        text: #(crate::i18n::tr("Each Agent runs in its own container and sees only its own folders."))
+                                    }
+                                }
+                                cp_containers_switch := HagencySwitchBtn {}
+                            }
+                        }
+                    }
+                    HagencyListNote {
+                        text: #(crate::i18n::tr("Next, connect it to a server and publish it from its page."))
+                    }
+
+                    cp_error := HagencyListNote {
+                        visible: false
+                        draw_text +: {color: RINX_DANGER_FG}
+                        text: ""
+                    }
+
+                    cp_actions := View {
+                        width: Fill height: Fit flow: Down spacing: 8 padding: Inset{top: 4}
+                        cp_submit := HagencyCapsuleBtn {
+                            draw_icon +: {svg: mod.rinx_icons.add color: RINX_ON_ACCENT}
+                            text: #(crate::i18n::tr("Create Resource Pool"))
+                        }
+                        cp_cancel := HagencyWideSecondaryPill {
+                            visible: false
+                            text: #(crate::i18n::tr("Cancel"))
+                        }
+                    }
+
+                    // Card 4: Expandable "WHAT THESE WORDS MEAN" glossary.
+                    HagencyListLabel {text: #(crate::i18n::tr("WHAT THESE WORDS MEAN"))}
+                    glossary_card := HagencyList {
+                        g0 := HagencyGlossaryRow {
+                            tap +: {text_col +: {
+                                term.text: #(crate::i18n::tr("Monthly maximum"))
+                                gist.text: #(crate::i18n::tr("The most it uses in a month"))
+                            }}
+                            body_wrap +: {body.text: #(crate::i18n::tr("The monthly ceiling on tokens this pool can supply across all Agents using it. You can raise or adjust it from the pool's page when permitted."))}
+                        }
+                        g1 := HagencyGlossaryRow {
+                            divider +: {visible: true}
+                            tap +: {text_col +: {
+                                term.text: "1 M"
+                                gist.text: #(crate::i18n::tr("One million tokens"))
+                            }}
+                            body_wrap +: {body.text: #(crate::i18n::tr("Token budgets are shown in millions (M). 0.5 M is 500,000 tokens; 1 M is 1,000,000 tokens."))}
+                        }
+                        g2 := HagencyGlossaryRow {
+                            divider +: {visible: true}
+                            tap +: {text_col +: {
+                                term.text: #(crate::i18n::tr("Publish"))
+                                gist.text: #(crate::i18n::tr("Lets people on the list request"))
+                            }}
+                            body_wrap +: {body.text: #(crate::i18n::tr("A new pool stays private on this computer until you offer it to your server and publish it so applicants can request Agents."))}
+                        }
+                    }
+                }
+
+                // =========================================================
+                // 4. OWNER POOL DETAIL PAGE (matches 74-pool.png / 74-poolb.png / 75-rename.png)
+                // =========================================================
+                resource_detail_page := View {
+                    visible: false width: Fill height: Fit flow: Down spacing: 8
+
+                    // Dedicated clean Rename view (matches 75-rename.png: Cancel | Name | Done).
+                    rd_rename_view := View {
+                        visible: false width: Fill height: Fit flow: Down spacing: 6
+                        HagencyListLabel {text: #(crate::i18n::tr("NAME"))}
+                        rd_rename_card := HagencyList {
+                            padding: Inset{left: 14 right: 14 top: 12 bottom: 12}
+                            rd_name_input := HagencyFieldInput {empty_text: #(crate::i18n::tr("Local pool name"))}
+                        }
+                        HagencyListNote {
+                            text: #(crate::i18n::tr("Only shown on this device. Leave it empty to show the model name."))
+                        }
+                    }
+
+                    rd_body := View {
+                        width: Fill height: Fit flow: Down spacing: 8
+
+                        // Centered subtitle + clickable connection pill.
+                        rd_hero := View {
+                            width: Fill height: Fit flow: Right{wrap: true} spacing: 10
+                            align: Align{x: 0.5 y: 0.5}
+                            padding: Inset{top: 4 bottom: 6}
+                            rd_meta := HagencySecondary {text: ""}
+                            rd_conn_pill := NavigationBarButton {
+                                width: Fit height: 28
+                                flow: Right spacing: 6
+                                padding: Inset{left: 10 right: 10}
+                                align: Align{y: 0.5}
+                                draw_bg +: {
+                                    color_base: uniform(RINX_FIELD)
+                                    color_hover: instance(RINX_HOVER)
+                                    color_active: instance(RINX_SELECTED)
+                                    border_radius: uniform(14.0)
+                                    get_color: fn() -> vec4 {
+                                        return self.color_base.mix(self.color_hover, max(self.hover, self.focus)).mix(self.color_active, self.active)
+                                    }
+                                }
+                                dot := RoundedView {width: 8 height: 8 show_bg: true draw_bg +: {color: RINX_MUTED border_radius: 4.0}}
+                                label := HagencySecondary {text: ""}
+                                RinxChevron {width: 6 height: 10}
+                            }
+                        }
+
+                        // 3 side-by-side white quick-action tiles.
+                        rd_tiles := View {
+                            width: Fill height: Fit flow: Right spacing: 8
+                            padding: Inset{top: 2 bottom: 4}
+                            tile_requests := HagencyQuickTile {
+                                body +: {
+                                    glyph +: {draw_icon +: {svg: mod.rinx_icons.shield}}
+                                    label.text: #(crate::i18n::tr("Requests"))
+                                }
+                            }
+                            tile_health := HagencyQuickTile {
+                                body +: {
+                                    glyph +: {draw_icon +: {svg: mod.rinx_icons.usage}}
+                                    label.text: #(crate::i18n::tr("Health & Recovery"))
+                                }
+                            }
+                            tile_sharing := HagencyQuickTile {
+                                body +: {
+                                    glyph +: {draw_icon +: {svg: mod.rinx_icons.lock}}
+                                    label.text: #(crate::i18n::tr("Sharing & Access"))
+                                }
+                            }
+                        }
+
+                        // CAPACITY grouped white card.
+                        HagencyListLabel {text: #(crate::i18n::tr("CAPACITY"))}
+                        cap_card := HagencyList {
+                            top := View {
+                                width: Fill height: Fit flow: Down spacing: 8
+                                padding: Inset{left: 16 right: 16 top: 16 bottom: 14}
+                                rd_cap_big := HagencyStatValue {text: ""}
+                                rd_cap_bar := HagencyCapacityBar {}
+                                rd_cap_legend := HagencyHint {text: ""}
+                            }
+                            HagencyCardDivider {}
+                            ceiling_row := View {
+                                width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
+                                padding: Inset{left: 16 right: 16 top: 12 bottom: 12}
+                                text_col := View {
+                                    width: Fill height: Fit flow: Down spacing: 2
+                                    RinxLabel {
+                                        width: Fill
+                                        draw_text +: {color: RINX_INK text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                                        text: #(crate::i18n::tr("Monthly maximum"))
+                                    }
+                                    rd_ceiling_note := HagencyHint {text: ""}
+                                }
+                                rd_ceiling_lock := Icon {
+                                    visible: false width: 15 height: 15
+                                    icon_walk: Walk{width: 15 height: 15}
+                                    draw_icon +: {svg: mod.rinx_icons.lock color: RINX_MUTED}
+                                }
+                                rd_ceiling_val := RinxLabel {
+                                    width: Fit
+                                    draw_text +: {color: RINX_INK text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                                    text: ""
+                                }
+                                rd_ceiling_btn := HagencySoftPill {
+                                    visible: false height: 32
+                                    text: #(crate::i18n::tr("Adjust"))
+                                }
+                            }
+                            HagencyCardDivider {}
+                            who_row := NavigationBarButton {
+                                width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
+                                padding: Inset{left: 16 right: 16 top: 12 bottom: 12}
+                                draw_bg +: {color_hover: instance(RINX_HOVER) color_active: instance(RINX_SELECTED) border_radius: uniform(12.0)}
+                                text_col := View {
+                                    width: Fill height: Fit flow: Down spacing: 2
+                                    RinxLabel {
+                                        width: Fill
+                                        draw_text +: {color: RINX_INK text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                                        text: #(crate::i18n::tr("Who can request"))
+                                    }
+                                    rd_who_sub := HagencyHint {text: ""}
+                                }
+                                RinxChevron {}
+                            }
+                        }
+
+                        // AGENTS AND SETTINGS grouped white card.
+                        HagencyListLabel {text: #(crate::i18n::tr("AGENTS AND SETTINGS"))}
+                        settings_card := HagencyList {
+                            row_agents := HagencySettingsRow {
+                                icon +: {ic_robot +: {visible: true}}
+                                text_col +: {title.text: #(crate::i18n::tr("Agents using this pool"))}
+                                value +: {visible: true text: ""}
+                            }
+                            HagencyInsetDivider {}
+                            row_publish := HagencySettingsRow {
+                                icon +: {ic_link +: {visible: true}}
+                                text_col +: {
+                                    title.text: #(crate::i18n::tr("Server and publishing"))
+                                    subtitle +: {visible: true text: ""}
+                                }
+                                value +: {visible: true text: ""}
+                            }
+                            HagencyInsetDivider {}
+                            row_model := View {
+                                width: Fill height: Fit flow: Right spacing: 12 align: Align{y: 0.5}
+                                padding: Inset{left: 14 right: 14 top: 12 bottom: 12}
+                                icon := HagencyCircleIcon {ic_cpu +: {visible: true}}
+                                text_col := View {
+                                    width: Fill height: Fit flow: Down spacing: 2
+                                    RinxLabel {
+                                        width: Fill
+                                        draw_text +: {color: RINX_INK text_style: theme.font_regular{font_size: RINX_BODY_SIZE}}
+                                        text: #(crate::i18n::tr("Model"))
+                                    }
+                                    rd_model_sub := HagencyHint {text: ""}
+                                }
+                                Icon {
+                                    width: 15 height: 15
+                                    icon_walk: Walk{width: 15 height: 15}
+                                    draw_icon +: {svg: mod.rinx_icons.lock color: RINX_MUTED}
+                                }
+                            }
+                            HagencyInsetDivider {}
+                            row_delete := HagencySettingsRow {
+                                icon +: {ic_trash +: {visible: true}}
+                                text_col +: {
+                                    title +: {
+                                        text: #(crate::i18n::tr("Delete This Pool"))
+                                        draw_text +: {color: RINX_DANGER_FG}
+                                    }
+                                    subtitle +: {
+                                        visible: true
+                                        text: #(crate::i18n::tr("You'll first see what deleting it takes: its Agents, requests and server connection. Nothing changes until you confirm."))
+                                    }
+                                }
+                            }
+                        }
+
+                        // Health & Recovery section (Alerts + Workspaces & Stopped tasks).
+                        health_section := View {
+                            width: Fill height: Fit flow: Down spacing: 6
+                            HagencyListLabel {text: #(crate::i18n::tr("ALERTS"))}
+                            alerts_panel := HagencyList {
+                                rd_alerts_empty := HagencyListNote {
+                                    visible: false
+                                    padding: Inset{left: 16 right: 16 top: 12 bottom: 12}
+                                    text: #(crate::i18n::tr("No active alerts."))
+                                }
+                                a0 := HagencySubRow {} a1 := HagencySubRow {} a2 := HagencySubRow {}
+                                a3 := HagencySubRow {} a4 := HagencySubRow {} a5 := HagencySubRow {}
+                            }
+
+                            HagencyListLabel {text: #(crate::i18n::tr("WORKSPACES & STOPPED TASKS"))}
+                            workspaces_panel := HagencyList {
+                                rd_ops_empty := HagencyListNote {
+                                    visible: false
+                                    padding: Inset{left: 16 right: 16 top: 12 bottom: 12}
+                                    text: #(crate::i18n::tr("No dirty workspaces or stopped tasks."))
+                                }
+                                ws0 := HagencySubRow {} ws1 := HagencySubRow {} ws2 := HagencySubRow {}
+                                ws3 := HagencySubRow {} ws4 := HagencySubRow {} ws5 := HagencySubRow {}
+                                s0 := HagencySubRow {} s1 := HagencySubRow {} s2 := HagencySubRow {}
+                                s3 := HagencySubRow {} s4 := HagencySubRow {} s5 := HagencySubRow {}
+                            }
+                        }
+                    }
+                }
+
+                // =========================================================
+                // 5. GUIDED 6-STEP DELETE POOL PAGE (matches d1-ready-active.png / d2-running.png)
+                // =========================================================
+                pool_delete_page := View {
+                    visible: false width: Fill height: Fit flow: Down spacing: 8
+
+                    pd_header := View {
+                        width: Fill height: Fit flow: Down spacing: 2
+                        pd_title := HagencyLargeTitle {text: ""}
+                        pd_summary := HagencyListNote {text: ""}
+                    }
+
+                    pd_steps_label := HagencyListLabel {text: #(crate::i18n::tr("WHAT DELETING TAKES"))}
+                    steps_panel := HagencyList {
+                        pd0 := HagencyDeleteStepRow {}
+                        pd1 := HagencyDeleteStepRow {}
+                        pd2 := HagencyDeleteStepRow {}
+                        pd3 := HagencyDeleteStepRow {}
+                        pd4 := HagencyDeleteStepRow {}
+                        pd5 := HagencyDeleteStepRow {}
+                    }
+                    pd_steps_note := HagencyListNote {
+                        text: #(crate::i18n::tr("Stopped Agents can't come back to this pool. Their applicants can request another."))
+                    }
+
+                    HagencyListLabel {text: #(crate::i18n::tr("WHAT STAYS"))}
+                    stays_panel := HagencyList {
+                        stay_usage := View {
+                            width: Fill height: Fit flow: Right spacing: 12 align: Align{y: 0.5}
+                            padding: Inset{left: 14 right: 14 top: 12 bottom: 12}
+                            icon := HagencyCircleIcon {ic_usage +: {visible: true}}
+                            text_col := View {
+                                width: Fill height: Fit flow: Down spacing: 2
+                                RinxLabel {
+                                    width: Fill
+                                    draw_text +: {color: RINX_INK text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                                    text: #(crate::i18n::tr("Its history and usage records"))
+                                }
+                                HagencyHint {text: #(crate::i18n::tr("Kept, including usage not yet settled."))}
+                            }
+                        }
+                        HagencyInsetDivider {}
+                        stay_tool := View {
+                            width: Fill height: Fit flow: Right spacing: 12 align: Align{y: 0.5}
+                            padding: Inset{left: 14 right: 14 top: 12 bottom: 12}
+                            icon := HagencyCircleIcon {ic_device +: {visible: true}}
+                            text_col := View {
+                                width: Fill height: Fit flow: Down spacing: 2
+                                pd_stays_tool_title := RinxLabel {
+                                    width: Fill
+                                    draw_text +: {color: RINX_INK text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                                    text: #(crate::i18n::tr("Your coding agent on this computer"))
+                                }
+                                pd_stays_tool_desc := HagencyHint {
+                                    text: #(crate::i18n::tr("Sign-in and local settings stay untouched; you can create another pool any time."))
+                                }
+                            }
+                        }
+                    }
+
+                    actions := View {
+                        width: Fill height: Fit flow: Down spacing: 8 padding: Inset{top: 8}
+                        pd_confirm_btn := HagencyDangerWidePill {text: #(crate::i18n::tr("Delete Pool"))}
+                        pd_cancel_btn := HagencyWideSecondaryPill {text: #(crate::i18n::tr("Cancel"))}
+                    }
+                }
+
+                // =========================================================
+                // 6. POOL APPLY PAGE (Applicant requesting a new pooled Agent)
+                // =========================================================
+                pool_apply_page := View {
+                    visible: false width: Fill height: Fit flow: Down spacing: 8
+
+                    summary := View {
+                        width: Fill height: Fit flow: Down spacing: 2
+                        pa_title := HagencyLargeTitle {text: ""}
+                        pa_meta := HagencyListNote {text: ""}
+                    }
+
+                    HagencyListLabel {text: #(crate::i18n::tr("AGENT DETAILS"))}
+                    form := HagencyList {
+                        padding: Inset{left: 16 right: 16 top: 14 bottom: 16}
+                        spacing: 10
+                        RinxLabel {
+                            draw_text +: {color: RINX_INK text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                            text: #(crate::i18n::tr("Agent name"))
+                        }
+                        pa_name := HagencyFieldInput {empty_text: #(crate::i18n::tr("e.g. Code Reviewer"))}
+                        RinxLabel {
+                            draw_text +: {color: RINX_INK text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                            text: #(crate::i18n::tr("Capability"))
+                        }
+                        pa_capability := HagencyFieldInput {empty_text: #(crate::i18n::tr("coding"))}
+                        RinxLabel {
+                            draw_text +: {color: RINX_INK text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                            text: #(crate::i18n::tr("Purpose / description"))
+                        }
+                        pa_desc := HagencyFieldInput {empty_text: #(crate::i18n::tr("Describe what this agent will work on"))}
+                        HagencyDivider {}
+                        RinxLabel {
+                            draw_text +: {color: RINX_INK text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                            text: #(crate::i18n::tr("Token limit"))
+                        }
+                        pa_tokens := HagencyFieldInput {empty_text: "1000000"}
+                        presets := View {
+                            width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
+                            pa_p25 := HagencyPresetChip {label_idle.text: "25%" label_active.text: "25%"}
+                            pa_p50 := HagencyPresetChip {label_idle.text: "50%" label_active.text: "50%"}
+                            pa_p75 := HagencyPresetChip {label_idle.text: "75%" label_active.text: "75%"}
+                            pa_p100 := HagencyPresetChip {label_idle.text: "100%" label_active.text: "100%"}
+                        }
+                        pa_renewal_row := View {
+                            visible: false width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8 align: Align{y: 0.5}
+                            RinxLabel {
+                                draw_text +: {color: RINX_INK text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                                text: #(crate::i18n::tr("Renewal"))
+                            }
+                            pa_renew_auto := HagencyPresetChip {
+                                label_idle.text: #(crate::i18n::tr("Automatic"))
+                                label_active.text: #(crate::i18n::tr("Automatic"))
+                            }
+                            pa_renew_manual := HagencyPresetChip {
+                                label_idle.text: #(crate::i18n::tr("Manual"))
+                                label_active.text: #(crate::i18n::tr("Manual"))
+                            }
+                            pa_renew_state := HagencySecondary {text: ""}
+                        }
+                        pa_validation := HagencyHint {text: ""}
+                    }
+
                     buttons := View {
-                        width: Fill height: Fit flow: Right{wrap: true} spacing: 8 padding: Inset{top: 6}
-                        cp_submit := RinxPrimaryButton {height: 38 text: #(crate::i18n::tr("Review & Create Pool"))}
-                        cp_cancel := RinxButton {height: 38 text: #(crate::i18n::tr("Cancel"))}
+                        width: Fill height: Fit flow: Down spacing: 8 padding: Inset{top: 4}
+                        pa_submit := HagencyCapsuleBtn {text: #(crate::i18n::tr("Submit Request"))}
+                        pa_cancel := HagencyWideSecondaryPill {text: #(crate::i18n::tr("Cancel"))}
+                    }
+                }
+
+                // =========================================================
+                // 7. POOL AGENT DETAIL PAGE
+                // =========================================================
+                agent_detail_page := View {
+                    visible: false width: Fill height: Fit flow: Down spacing: 8
+
+                    summary := HagencyList {
+                        padding: Inset{left: 18 right: 18 top: 18 bottom: 18}
+                        spacing: 10
+                        align: Align{x: 0.5}
+                        HagencyAvatar {}
+                        ad_title := HagencyStatValue {text: ""}
+                        ad_meta := HagencyHint {align: Align{x: 0.5} text: ""}
+                        ad_budget_bar := HagencyCapacityBar {}
+                        ad_budget := HagencySecondary {text: ""}
+                        ad_actions := View {
+                            width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
+                            align: Align{x: 0.5}
+                            padding: Inset{top: 6}
+                            ad_open_chat := HagencySoftPill {visible: false text: #(crate::i18n::tr("Open Chat"))}
+                            ad_approve := HagencySoftPill {visible: false text: #(crate::i18n::tr("Approve"))}
+                            ad_reject := HagencyMutedPill {visible: false height: 36 text: #(crate::i18n::tr("Decline"))}
+                            ad_renew := HagencySoftPill {visible: false text: #(crate::i18n::tr("Renew Period"))}
+                            ad_reallocate := HagencyMutedPill {visible: false height: 36 text: #(crate::i18n::tr("Switch Renewal"))}
+                            ad_stop := HagencyMutedPill {visible: false height: 36 text: #(crate::i18n::tr("Stop Agent"))}
+                            ad_remove_ended := HagencyMutedPill {visible: false height: 36 text: #(crate::i18n::tr("Remove from My Agents"))}
+                        }
+                    }
+
+                    topup_section := View {
+                        visible: false width: Fill height: Fit flow: Down spacing: 4
+                        HagencyListLabel {text: #(crate::i18n::tr("BUDGET TOP-UPS"))}
+                        topup_panel := HagencyList {
+                            topup_form := View {
+                                visible: false width: Fill height: Fit flow: Down spacing: 8
+                                padding: Inset{left: 16 right: 16 top: 14 bottom: 14}
+                                ad_topup_tokens := HagencyFieldInput {empty_text: #(crate::i18n::tr("Additional tokens"))}
+                                ad_topup_purpose := HagencyFieldInput {empty_text: #(crate::i18n::tr("Reason for top-up"))}
+                                ad_topup_submit := HagencyCapsuleBtn {height: 40 text: #(crate::i18n::tr("Request Top-Up"))}
+                            }
+                            u0 := HagencySubRow {} u1 := HagencySubRow {} u2 := HagencySubRow {}
+                            u3 := HagencySubRow {} u4 := HagencySubRow {} u5 := HagencySubRow {}
+                        }
+                    }
+
+                    HagencyListLabel {text: #(crate::i18n::tr("RECENT WORK"))}
+                    work_panel := HagencyList {
+                        ad_work_empty := HagencyListNote {
+                            visible: false
+                            padding: Inset{left: 16 right: 16 top: 12 bottom: 12}
+                            text: #(crate::i18n::tr("No recorded work items yet."))
+                        }
+                        w0 := HagencySubRow {} w1 := HagencySubRow {} w2 := HagencySubRow {}
+                        w3 := HagencySubRow {} w4 := HagencySubRow {} w5 := HagencySubRow {}
+                    }
+                }
+
+                // =========================================================
+                // 8. ADMIN CONNECTION DETAIL PAGE
+                // =========================================================
+                connection_detail_page := View {
+                    visible: false width: Fill height: Fit flow: Down spacing: 8
+
+                    summary := HagencyList {
+                        padding: Inset{left: 18 right: 18 top: 18 bottom: 18}
+                        spacing: 10
+                        cd_title := HagencyStatValue {text: ""}
+                        cd_meta := HagencyHint {text: ""}
+                        cd_actions := View {
+                            width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8 padding: Inset{top: 4}
+                            cd_verify_btn := HagencySoftPill {text: #(crate::i18n::tr("Verify"))}
+                            cd_resume_btn := HagencyMutedPill {height: 36 text: #(crate::i18n::tr("Resume"))}
+                            cd_revoke_btn := HagencyMutedPill {height: 36 text: #(crate::i18n::tr("Revoke"))}
+                        }
+                    }
+
+                    HagencyListLabel {text: #(crate::i18n::tr("CONNECTION HISTORY"))}
+                    history_panel := HagencyList {
+                        cd_history_empty := HagencyListNote {
+                            visible: false
+                            padding: Inset{left: 16 right: 16 top: 12 bottom: 12}
+                            text: #(crate::i18n::tr("No history entries recorded."))
+                        }
+                        h0 := HagencySubRow {} h1 := HagencySubRow {} h2 := HagencySubRow {}
+                        h3 := HagencySubRow {} h4 := HagencySubRow {} h5 := HagencySubRow {}
                     }
                 }
             }
@@ -588,8 +1146,10 @@ pub enum HagencyWorkspaceAction {
     Close,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
 enum RowAction {
+    #[default]
     None,
     OpenPoolApply(String),
     OpenPoolAgent(String),
@@ -614,23 +1174,20 @@ enum RowAction {
     OpenConnectionDetail(String),
     OpenNativeSheet(NativeSheetRequest),
     OpenCreatePoolForAccount(String),
+    OpenOwnerRequests,
 }
 
 #[derive(Clone, Debug, Default)]
 struct RowBinding {
-    act_a: RowAction,
-    act_b: RowAction,
-    act_c: RowAction,
+    row_tap: RowAction,
+    trailing: RowAction,
+    approve: RowAction,
+    decline: RowAction,
 }
 
-impl Default for RowAction {
-    fn default() -> Self {
-        Self::None
-    }
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 enum SubAction {
+    #[default]
     None,
     DecideTopUp {
         top_up_id: String,
@@ -658,12 +1215,6 @@ enum SubAction {
     },
 }
 
-impl Default for SubAction {
-    fn default() -> Self {
-        Self::None
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 struct SubBinding {
     act_a: SubAction,
@@ -675,6 +1226,8 @@ struct CachedData {
     pools: Vec<PoolSummary>,
     pools_next: Option<String>,
     pool_filter: String,
+    search_query: String,
+    sort_desc: bool,
     personal_agents: Vec<PersonalAgentItem>,
     pooled_agents: Vec<PoolAgentItem>,
     shared_approvals: Vec<SharedApprovalItem>,
@@ -703,6 +1256,7 @@ struct CachedData {
 
 struct PoolAgentDetailState {
     item: PoolAgentItem,
+    #[allow(dead_code)]
     status: Option<AgentStatus>,
     budget: Option<AgentBudgetView>,
     topups: Vec<AgentTopUpItem>,
@@ -715,6 +1269,7 @@ struct ResourceDetailState {
     alerts: Option<ResourceAlertPage>,
     stopped: Option<StoppedPage>,
     workspaces: Option<WorkspacePage>,
+    #[allow(dead_code)]
     tool_approvals: Option<ToolApprovalPage>,
 }
 
@@ -758,6 +1313,14 @@ pub struct HagencyWorkspace {
     #[rust]
     list_tip_open: bool,
     #[rust]
+    role_menu_open: bool,
+    #[rust]
+    rd_rename_open: bool,
+    #[rust]
+    rd_health_expanded: bool,
+    #[rust]
+    glossary_open: Option<usize>,
+    #[rust]
     pool_del_timer: Timer,
     #[rust]
     notice: Option<(String, bool)>,
@@ -765,6 +1328,12 @@ pub struct HagencyWorkspace {
     needs_reauth: bool,
     #[rust]
     rows: Vec<RowBinding>,
+    #[rust]
+    owner_mini_pool_ids: Vec<String>,
+    #[rust]
+    context_tap_action: RowAction,
+    #[rust]
+    context_btn_action: RowAction,
     #[rust]
     topup_rows: Vec<SubBinding>,
     #[rust]
@@ -803,9 +1372,11 @@ impl Widget for HagencyWorkspace {
         }
         if let Event::KeyDown(ke) = event
             && ke.key_code == KeyCode::Escape
-            && self.list_tip_open
+            && (self.list_tip_open || self.role_menu_open || self.rd_rename_open)
         {
             self.list_tip_open = false;
+            self.role_menu_open = false;
+            self.rd_rename_open = false;
             self.render(cx);
         }
         self.view.handle_event(cx, event, scope);
@@ -897,6 +1468,8 @@ impl HagencyWorkspace {
         self.bootstrapped = false;
         self.in_flight = 0;
         self.list_tip_open = false;
+        self.role_menu_open = false;
+        self.rd_rename_open = false;
         self.view.redraw(cx);
     }
 
@@ -916,10 +1489,21 @@ impl HagencyWorkspace {
         self.seq = self.seq.wrapping_add(1);
         self.in_flight += 1;
         client.send(self.seq, req, tx);
-        self.view
-            .label(cx, ids!(banners.loading_bar))
-            .set_visible(cx, true);
+        self.sync_busy_spinners(cx);
         self.view.redraw(cx);
+    }
+
+    fn sync_busy_spinners(&self, cx: &mut Cx) {
+        let busy = self.in_flight > 0;
+        self.view
+            .button(cx, ids!(nav_bar.refresh_slot.refresh_btn))
+            .set_visible(cx, !busy);
+        self.view
+            .widget(cx, ids!(nav_bar.refresh_slot.spinner))
+            .set_visible(cx, busy);
+        self.view
+            .widget(cx, ids!(page_bar.bar_inner.sides.page_spinner))
+            .set_visible(cx, busy);
     }
 
     fn drain_replies(&mut self, cx: &mut Cx) {
@@ -1023,7 +1607,7 @@ impl HagencyWorkspace {
             }
             WorkspaceData::Accounts(inventory) => {
                 self.data.accounts = Some(inventory);
-                if matches!(self.route, Route::CreatePool) {
+                if matches!(self.route, Route::CreatePool | Route::Accounts) {
                     self.sync_create_pool_account_dropdown(cx);
                 }
             }
@@ -1033,10 +1617,13 @@ impl HagencyWorkspace {
                 self.create_draft.reasoning_idx = 0;
                 if let Some(cat) = self.data.account_models.as_ref()
                     && let Some(first) = cat.models.first()
-                    && let Some(def) = first.default_reasoning.as_deref()
-                    && let Some(idx) = first.reasoning_options.iter().position(|r| r == def)
                 {
-                    self.create_draft.reasoning_idx = idx;
+                    self.create_draft.name = first.label.clone();
+                    if let Some(def) = first.default_reasoning.as_deref()
+                        && let Some(idx) = first.reasoning_options.iter().position(|r| r == def)
+                    {
+                        self.create_draft.reasoning_idx = idx;
+                    }
                 }
                 self.sync_create_pool_model_dropdowns(cx);
             }
@@ -1074,7 +1661,10 @@ impl HagencyWorkspace {
                     .map(|n| n.name.clone())
                     .unwrap_or_default();
                 self.view
-                    .text_input(cx, ids!(resource_detail_page.summary.rename_row.rd_name_input))
+                    .text_input(
+                        cx,
+                        ids!(body_scroll.page_col.resource_detail_page.rd_rename_view.rd_rename_card.rd_name_input),
+                    )
                     .set_text(cx, &current_name);
                 self.data.resource_detail = Some(ResourceDetailState {
                     detail: *detail,
@@ -1106,6 +1696,7 @@ impl HagencyWorkspace {
                 });
             }
             WorkspaceData::ActionApplied(msg) => {
+                self.rd_rename_open = false;
                 self.set_notice(cx, crate::i18n::tr(msg).to_owned(), false);
                 self.refresh_current(cx);
             }
@@ -1124,6 +1715,9 @@ impl HagencyWorkspace {
         self.role = role;
         self.back_stack.clear();
         self.list_tip_open = false;
+        self.role_menu_open = false;
+        self.rd_rename_open = false;
+        self.data.search_query.clear();
         self.data.last_hidden_batch.clear();
         cx.stop_timer(self.pool_del_timer);
         self.route = role.default_tab().root_route();
@@ -1140,17 +1734,28 @@ impl HagencyWorkspace {
         }
         self.back_stack.clear();
         self.list_tip_open = false;
+        self.role_menu_open = false;
+        self.rd_rename_open = false;
+        self.data.search_query.clear();
+        self.view
+            .text_input(cx, ids!(body_scroll.page_col.list_page.search_row.search_input))
+            .set_text(cx, "");
         if tab != WorkspaceTab::MyAgents {
             self.data.last_hidden_batch.clear();
         }
         cx.stop_timer(self.pool_del_timer);
         self.route = tab.root_route();
+        if matches!(self.route, Route::Accounts) {
+            self.init_create_pool_defaults(cx, None);
+        }
         self.load_current_route(cx);
         self.render(cx);
     }
 
     fn push_route(&mut self, cx: &mut Cx, next: Route) {
         self.list_tip_open = false;
+        self.role_menu_open = false;
+        self.rd_rename_open = false;
         if !matches!(next, Route::MyAgents) {
             self.data.last_hidden_batch.clear();
         }
@@ -1167,6 +1772,8 @@ impl HagencyWorkspace {
 
     fn go_back(&mut self, cx: &mut Cx) {
         self.list_tip_open = false;
+        self.role_menu_open = false;
+        self.rd_rename_open = false;
         cx.stop_timer(self.pool_del_timer);
         if let Some(prev) = self.back_stack.pop() {
             self.route = prev;
@@ -1220,6 +1827,9 @@ impl HagencyWorkspace {
                         capability: cap,
                     },
                 );
+                if self.data.pooled_agents.is_empty() {
+                    self.send(cx, WorkspaceRequest::LoadMyAgents);
+                }
             }
             Route::PoolApply { pool_id } => {
                 if let Some(pool) = self.data.pools.iter().find(|p| p.id == pool_id).cloned() {
@@ -1229,8 +1839,10 @@ impl HagencyWorkspace {
                 }
             }
             Route::Approvals => self.send(cx, WorkspaceRequest::LoadApprovals),
-            Route::Accounts => self.send(cx, WorkspaceRequest::LoadAccounts),
-            Route::CreatePool => {
+            Route::Accounts | Route::CreatePool => {
+                if self.create_draft.monthly_tokens_text.is_empty() {
+                    self.init_create_pool_defaults(cx, None);
+                }
                 if self.data.accounts.is_none() {
                     self.send(cx, WorkspaceRequest::LoadAccounts);
                 } else {
@@ -1256,7 +1868,12 @@ impl HagencyWorkspace {
                     },
                 );
             }
-            Route::OwnerRequests => self.send(cx, WorkspaceRequest::LoadOwnerRequests),
+            Route::OwnerRequests => {
+                self.send(cx, WorkspaceRequest::LoadOwnerRequests);
+                if self.data.owner_resources.is_none() {
+                    self.send(cx, WorkspaceRequest::LoadOwnerPools { after: None });
+                }
+            }
             Route::Hosting => cx.action(HagencyWorkspaceAction::OpenHosting),
             Route::LocalAgent { agent_id } => {
                 cx.action(HagencyWorkspaceAction::OpenLocalAgents(agent_id));
@@ -1298,28 +1915,75 @@ impl HagencyWorkspace {
             renewal_mode: pool.renewal_mode,
             field_error: None,
         };
-        self.view.text_input(cx, ids!(pool_apply_page.form.pa_name)).set_text(cx, "");
         self.view
-            .text_input(cx, ids!(pool_apply_page.form.pa_capability))
+            .text_input(cx, ids!(body_scroll.page_col.pool_apply_page.form.pa_name))
+            .set_text(cx, "");
+        self.view
+            .text_input(cx, ids!(body_scroll.page_col.pool_apply_page.form.pa_capability))
             .set_text(cx, &default_cap);
-        self.view.text_input(cx, ids!(pool_apply_page.form.pa_desc)).set_text(cx, "");
         self.view
-            .text_input(cx, ids!(pool_apply_page.form.pa_tokens))
+            .text_input(cx, ids!(body_scroll.page_col.pool_apply_page.form.pa_desc))
+            .set_text(cx, "");
+        self.view
+            .text_input(cx, ids!(body_scroll.page_col.pool_apply_page.form.pa_tokens))
             .set_text(cx, &default_tokens);
     }
 
     fn handle_chrome_actions(&mut self, cx: &mut Cx, actions: &Actions) {
-        if self.view.button(cx, ids!(chrome.top_row.back_btn)).clicked(actions) {
+        if self
+            .view
+            .button(cx, ids!(page_bar.bar_inner.sides.page_back))
+            .clicked(actions)
+        {
             self.go_back(cx);
             return;
         }
-        if self.view.button(cx, ids!(chrome.top_row.refresh_btn)).clicked(actions) {
+        if self
+            .view
+            .button(cx, ids!(nav_bar.refresh_slot.refresh_btn))
+            .clicked(actions)
+            || self
+                .view
+                .button(cx, ids!(page_bar.bar_inner.sides.page_refresh))
+                .clicked(actions)
+        {
             self.refresh_current(cx);
             return;
         }
         if self
             .view
-            .navigation_bar_button(cx, ids!(chrome.top_row.role_bar.role_applicant))
+            .button(cx, ids!(page_bar.bar_inner.sides.page_rename_btn))
+            .clicked(actions)
+        {
+            self.rd_rename_open = true;
+            self.render(cx);
+            return;
+        }
+        if self
+            .view
+            .button(cx, ids!(page_bar.bar_inner.sides.page_cancel_btn))
+            .clicked(actions)
+        {
+            self.rd_rename_open = false;
+            self.render(cx);
+            return;
+        }
+        if self
+            .view
+            .button(cx, ids!(page_bar.bar_inner.sides.page_done_btn))
+            .clicked(actions)
+        {
+            self.submit_resource_rename(cx);
+            return;
+        }
+        if self.view.button(cx, ids!(nav_bar.role_btn)).clicked(actions) {
+            self.role_menu_open = !self.role_menu_open;
+            self.render(cx);
+            return;
+        }
+        if self
+            .view
+            .navigation_bar_button(cx, ids!(role_menu_wrap.role_menu.role_applicant))
             .clicked(actions)
         {
             self.set_role(cx, RoleWorkspace::Applicant, true);
@@ -1327,7 +1991,7 @@ impl HagencyWorkspace {
         }
         if self
             .view
-            .navigation_bar_button(cx, ids!(chrome.top_row.role_bar.role_owner))
+            .navigation_bar_button(cx, ids!(role_menu_wrap.role_menu.role_owner))
             .clicked(actions)
         {
             self.set_role(cx, RoleWorkspace::Owner, true);
@@ -1335,7 +1999,7 @@ impl HagencyWorkspace {
         }
         if self
             .view
-            .navigation_bar_button(cx, ids!(chrome.top_row.role_bar.role_admin))
+            .navigation_bar_button(cx, ids!(role_menu_wrap.role_menu.role_admin))
             .clicked(actions)
         {
             self.set_role(cx, RoleWorkspace::Admin, true);
@@ -1348,7 +2012,7 @@ impl HagencyWorkspace {
             }
             if self
                 .view
-                .navigation_bar_button(cx, &[id!(chrome), id!(tab_bar), TAB_IDS[idx]])
+                .navigation_bar_button(cx, &[id!(nav_bar), TAB_IDS[idx]])
                 .clicked(actions)
             {
                 self.navigate_tab(cx, *tab);
@@ -1358,35 +2022,59 @@ impl HagencyWorkspace {
     }
 
     fn handle_banner_actions(&mut self, cx: &mut Cx, actions: &Actions) {
-        if self.view.button(cx, ids!(banners.notice_bar.notice_dismiss)).clicked(actions) {
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.banners.notice_bar.notice_dismiss))
+            .clicked(actions)
+        {
             self.notice = None;
             self.render(cx);
         }
-        if self.view.button(cx, ids!(banners.undo_bar.undo_btn)).clicked(actions) {
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.banners.undo_bar.undo_btn))
+            .clicked(actions)
+        {
             let batch = std::mem::take(&mut self.data.last_hidden_batch);
             if !batch.is_empty() {
                 self.data.hidden_agents.restore_batch(&batch);
                 self.data.hidden_agents.save(crate::app_data_dir());
                 self.render(cx);
             }
-        } else if self.view.button(cx, ids!(banners.undo_bar.undo_ok)).clicked(actions) {
+        } else if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.banners.undo_bar.undo_ok))
+            .clicked(actions)
+        {
             self.data.last_hidden_batch.clear();
             self.render(cx);
         }
-        if self.view.button(cx, ids!(banners.reauth_banner.reauth_btn)).clicked(actions) {
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.banners.reauth_banner.reauth_btn))
+            .clicked(actions)
+        {
             cx.action(HagencyWorkspaceAction::OpenNativeSheet(
                 NativeSheetRequest::Reauthenticate,
             ));
         }
         if let Some(first) = self.saved_commands.first().cloned() {
-            if self.view.button(cx, ids!(banners.saved_banner.saved_retry)).clicked(actions) {
+            if self
+                .view
+                .button(cx, ids!(body_scroll.page_col.banners.saved_banner.saved_retry))
+                .clicked(actions)
+            {
                 self.send(
                     cx,
                     WorkspaceRequest::RetrySavedCommand {
                         command_id: first.command_id,
                     },
                 );
-            } else if self.view.button(cx, ids!(banners.saved_banner.saved_ack)).clicked(actions) {
+            } else if self
+                .view
+                .button(cx, ids!(body_scroll.page_col.banners.saved_banner.saved_ack))
+                .clicked(actions)
+            {
                 self.send(
                     cx,
                     WorkspaceRequest::AcknowledgeSavedCommand {
@@ -1398,91 +2086,233 @@ impl HagencyWorkspace {
     }
 
     fn handle_overview_actions(&mut self, cx: &mut Cx, actions: &Actions) {
-        if self.view.button(cx, ids!(overview_page.hero.ov_actions.ov_pools_btn)).clicked(actions) {
+        if !matches!(self.route, Route::Overview) {
+            return;
+        }
+        if self
+            .view
+            .button(
+                cx,
+                ids!(body_scroll.page_col.overview_page.hero.ov_hero_actions.ov_primary_btn),
+            )
+            .clicked(actions)
+        {
+            match self.role {
+                RoleWorkspace::Admin => self.navigate_tab(cx, WorkspaceTab::AdminAdmission),
+                RoleWorkspace::Owner => self.navigate_tab(cx, WorkspaceTab::OwnerPools),
+                RoleWorkspace::Applicant => self.navigate_tab(cx, WorkspaceTab::MyAgents),
+            }
+            return;
+        }
+        if self
+            .view
+            .navigation_bar_button(cx, ids!(body_scroll.page_col.overview_page.ov_list.ov_row_pools))
+            .clicked(actions)
+        {
             if self.role == RoleWorkspace::Admin {
                 self.navigate_tab(cx, WorkspaceTab::AdminAdmission);
             } else {
                 self.navigate_tab(cx, WorkspaceTab::Pools);
             }
-        } else if self.view.button(cx, ids!(overview_page.hero.ov_actions.ov_agents_btn)).clicked(actions) {
+        } else if self
+            .view
+            .navigation_bar_button(cx, ids!(body_scroll.page_col.overview_page.ov_list.ov_row_agents))
+            .clicked(actions)
+        {
             if self.role == RoleWorkspace::Admin {
                 self.navigate_tab(cx, WorkspaceTab::AdminConnections);
             } else {
                 self.navigate_tab(cx, WorkspaceTab::MyAgents);
             }
-        } else if self.view.button(cx, ids!(overview_page.hero.ov_actions.ov_local_agents_btn)).clicked(actions) {
+        } else if self
+            .view
+            .navigation_bar_button(cx, ids!(body_scroll.page_col.overview_page.ov_list.ov_row_local))
+            .clicked(actions)
+        {
             cx.action(HagencyWorkspaceAction::OpenLocalAgents(None));
-        } else if self.view.button(cx, ids!(overview_page.hero.ov_actions.ov_spaces_btn)).clicked(actions) {
+        } else if self
+            .view
+            .navigation_bar_button(cx, ids!(body_scroll.page_col.overview_page.ov_list.ov_row_spaces))
+            .clicked(actions)
+        {
             cx.action(HagencyWorkspaceAction::OpenLocalSpaces);
-        } else if self.view.button(cx, ids!(overview_page.hero.ov_actions.ov_hosting_btn)).clicked(actions) {
+        } else if self
+            .view
+            .navigation_bar_button(cx, ids!(body_scroll.page_col.overview_page.ov_list.ov_row_hosting))
+            .clicked(actions)
+        {
             cx.action(HagencyWorkspaceAction::OpenHosting);
         }
     }
 
     fn handle_list_actions(&mut self, cx: &mut Cx, actions: &Actions) {
-        if self.view.button(cx, ids!(list_page.list_header.list_primary_btn)).clicked(actions) {
+        if !self.is_list_route() {
+            return;
+        }
+        if self
+            .view
+            .button(
+                cx,
+                ids!(body_scroll.page_col.list_page.list_header.head_top.list_primary_btn),
+            )
+            .clicked(actions)
+        {
             match self.route {
                 Route::MyAgents => cx.action(HagencyWorkspaceAction::OpenLocalAgents(None)),
-                Route::OwnerPools => {
-                    cx.action(HagencyWorkspaceAction::OpenNativeSheet(
-                        NativeSheetRequest::ReviewAdoption,
-                    ));
-                }
-                Route::Accounts => {
-                    cx.action(HagencyWorkspaceAction::OpenNativeSheet(
-                        NativeSheetRequest::Reauthenticate,
-                    ));
-                }
+                Route::OwnerPools => self.open_create_pool(cx, None),
                 Route::AdminAdmission => {
                     self.data.admin_admission_needs_action = !self.data.admin_admission_needs_action;
                     self.load_current_route(cx);
                 }
                 _ => {}
             }
+            return;
         }
-        if self.view.button(cx, ids!(list_page.list_header.list_secondary_btn)).clicked(actions) {
+        if self
+            .view
+            .button(
+                cx,
+                ids!(body_scroll.page_col.list_page.list_header.head_top.list_secondary_btn),
+            )
+            .clicked(actions)
+        {
             match self.route {
                 Route::MyAgents => cx.action(HagencyWorkspaceAction::OpenLocalSpaces),
                 Route::OwnerPools => cx.action(HagencyWorkspaceAction::OpenHosting),
-                Route::Accounts => self.open_create_pool(cx, None),
                 _ => {}
             }
+            return;
         }
-        if self.view.button(cx, ids!(list_page.filter_tabs_row.list_tip_btn)).clicked(actions) {
+        if self
+            .view
+            .navigation_bar_button(
+                cx,
+                ids!(body_scroll.page_col.list_page.context_section.context_card.context_row.tap),
+            )
+            .clicked(actions)
+        {
+            let act = self.context_tap_action.clone();
+            self.dispatch_row_action(cx, act);
+            return;
+        }
+        if self
+            .view
+            .button(
+                cx,
+                ids!(body_scroll.page_col.list_page.context_section.context_card.context_row.action_btn),
+            )
+            .clicked(actions)
+        {
+            let act = self.context_btn_action.clone();
+            self.dispatch_row_action(cx, act);
+            return;
+        }
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.list_page.filter_tabs_row.list_tip_btn))
+            .clicked(actions)
+        {
             self.list_tip_open = !self.list_tip_open;
             self.render(cx);
             return;
         }
-        for (idx, fid) in FILTER_TAB_IDS.iter().enumerate() {
+        for (idx, fid) in SEG4_IDS.iter().enumerate() {
             if self
                 .view
-                .navigation_bar_button(cx, &[id!(list_page), id!(filter_tabs_row), id!(filter_tabs), *fid])
+                .navigation_bar_button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(filter_tabs_row), id!(seg_4), *fid],
+                )
                 .clicked(actions)
             {
                 self.select_list_filter(cx, idx);
                 return;
             }
         }
-        if self.view.button(cx, ids!(list_page.remove_ended_btn)).clicked(actions) {
+        for (idx, fid) in SEG5_IDS.iter().enumerate() {
+            if self
+                .view
+                .navigation_bar_button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(filter_tabs_row), id!(seg_5), *fid],
+                )
+                .clicked(actions)
+            {
+                self.select_list_filter(cx, idx);
+                return;
+            }
+        }
+        for (idx, fid) in SEG6_IDS.iter().enumerate() {
+            if self
+                .view
+                .navigation_bar_button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(filter_tabs_row), id!(seg_6), *fid],
+                )
+                .clicked(actions)
+            {
+                self.select_list_filter(cx, idx);
+                return;
+            }
+        }
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.list_page.section_head.sort_btn))
+            .clicked(actions)
+        {
+            self.data.sort_desc = !self.data.sort_desc;
+            self.render(cx);
+            return;
+        }
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.list_page.remove_ended_btn))
+            .clicked(actions)
+        {
             self.hide_visible_ended_agents(cx);
             return;
         }
-        if self.view.button(cx, ids!(list_page.filter_row.filter_apply)).clicked(actions) {
-            self.data.pool_filter = self
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.list_page.search_row.search_apply))
+            .clicked(actions)
+            || self
                 .view
-                .text_input(cx, ids!(list_page.filter_row.filter_input))
+                .text_input(cx, ids!(body_scroll.page_col.list_page.search_row.search_input))
+                .returned(actions)
+                .is_some()
+        {
+            let q = self
+                .view
+                .text_input(cx, ids!(body_scroll.page_col.list_page.search_row.search_input))
                 .text()
                 .trim()
                 .to_owned();
-            self.load_current_route(cx);
-        } else if self.view.button(cx, ids!(list_page.filter_row.filter_clear)).clicked(actions) {
+            self.data.search_query = q.clone();
+            if matches!(self.route, Route::Pools) {
+                self.data.pool_filter = q;
+            }
+            self.render(cx);
+            return;
+        }
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.list_page.search_row.search_clear))
+            .clicked(actions)
+        {
+            self.data.search_query.clear();
             self.data.pool_filter.clear();
             self.view
-                .text_input(cx, ids!(list_page.filter_row.filter_input))
+                .text_input(cx, ids!(body_scroll.page_col.list_page.search_row.search_input))
                 .set_text(cx, "");
-            self.load_current_route(cx);
+            self.render(cx);
+            return;
         }
-        if self.view.button(cx, ids!(list_page.load_more_btn)).clicked(actions) {
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.list_page.load_more_btn))
+            .clicked(actions)
+        {
             match self.route {
                 Route::Pools => {
                     if let Some(after) = self.data.pools_next.clone() {
@@ -1527,6 +2357,25 @@ impl HagencyWorkspace {
                 }
                 _ => {}
             }
+            return;
+        }
+
+        // Secondary "YOUR POOLS" rows under Owner Requests.
+        for (idx, op_id) in OWNER_POOL_MINI_IDS.iter().enumerate() {
+            let Some(res_id) = self.owner_mini_pool_ids.get(idx).cloned() else {
+                break;
+            };
+            if self
+                .view
+                .navigation_bar_button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(owner_pools_summary), id!(card), *op_id],
+                )
+                .clicked(actions)
+            {
+                self.push_route(cx, Route::ResourceDetail { id: res_id });
+                return;
+            }
         }
 
         for (idx, row_id) in ROW_IDS.iter().enumerate() {
@@ -1535,26 +2384,46 @@ impl HagencyWorkspace {
             };
             if self
                 .view
-                .button(cx, &[id!(list_page), *row_id, id!(actions), id!(act_a)])
+                .button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(trailing_btn)],
+                )
                 .clicked(actions)
             {
-                self.dispatch_row_action(cx, binding.act_a);
+                self.dispatch_row_action(cx, binding.trailing);
                 return;
             }
             if self
                 .view
-                .button(cx, &[id!(list_page), *row_id, id!(actions), id!(act_b)])
+                .button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(decision_row), id!(approve_btn)],
+                )
                 .clicked(actions)
             {
-                self.dispatch_row_action(cx, binding.act_b);
+                self.dispatch_row_action(cx, binding.approve);
                 return;
             }
             if self
                 .view
-                .button(cx, &[id!(list_page), *row_id, id!(actions), id!(act_c)])
+                .button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(decision_row), id!(decline_btn)],
+                )
                 .clicked(actions)
             {
-                self.dispatch_row_action(cx, binding.act_c);
+                self.dispatch_row_action(cx, binding.decline);
+                return;
+            }
+            if self
+                .view
+                .navigation_bar_button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap)],
+                )
+                .clicked(actions)
+            {
+                self.dispatch_row_action(cx, binding.row_tap);
                 return;
             }
         }
@@ -1573,7 +2442,11 @@ impl HagencyWorkspace {
                 self.push_route(cx, Route::PoolAgentDetail { id });
             }
             RowAction::OpenLocalAgent(agent_id) => {
-                cx.action(HagencyWorkspaceAction::OpenLocalAgents(Some(agent_id)));
+                cx.action(HagencyWorkspaceAction::OpenLocalAgents(if agent_id.is_empty() {
+                    None
+                } else {
+                    Some(agent_id)
+                }));
             }
             RowAction::OpenChatRoom(room_id) => {
                 if let Ok(parsed) = matrix_sdk::ruma::OwnedRoomId::try_from(room_id.as_str()) {
@@ -1634,6 +2507,9 @@ impl HagencyWorkspace {
             RowAction::OpenCreatePoolForAccount(account_id) => {
                 self.open_create_pool(cx, Some(account_id));
             }
+            RowAction::OpenOwnerRequests => {
+                self.navigate_tab(cx, WorkspaceTab::OwnerRequests);
+            }
         }
     }
 
@@ -1645,13 +2521,29 @@ impl HagencyWorkspace {
             return;
         };
         if let Some(limit) = pool.effective_request_limit() {
-            let pct = if self.view.button(cx, ids!(pool_apply_page.form.presets.pa_p25)).clicked(actions) {
+            let pct = if self
+                .view
+                .navigation_bar_button(cx, ids!(body_scroll.page_col.pool_apply_page.form.presets.pa_p25))
+                .clicked(actions)
+            {
                 Some(25)
-            } else if self.view.button(cx, ids!(pool_apply_page.form.presets.pa_p50)).clicked(actions) {
+            } else if self
+                .view
+                .navigation_bar_button(cx, ids!(body_scroll.page_col.pool_apply_page.form.presets.pa_p50))
+                .clicked(actions)
+            {
                 Some(50)
-            } else if self.view.button(cx, ids!(pool_apply_page.form.presets.pa_p75)).clicked(actions) {
+            } else if self
+                .view
+                .navigation_bar_button(cx, ids!(body_scroll.page_col.pool_apply_page.form.presets.pa_p75))
+                .clicked(actions)
+            {
                 Some(75)
-            } else if self.view.button(cx, ids!(pool_apply_page.form.presets.pa_p100)).clicked(actions) {
+            } else if self
+                .view
+                .navigation_bar_button(cx, ids!(body_scroll.page_col.pool_apply_page.form.presets.pa_p100))
+                .clicked(actions)
+            {
                 Some(100)
             } else {
                 None
@@ -1661,48 +2553,64 @@ impl HagencyWorkspace {
                 let text = val.to_string();
                 self.apply_draft.requested_tokens_text = text.clone();
                 self.view
-                    .text_input(cx, ids!(pool_apply_page.form.pa_tokens))
+                    .text_input(cx, ids!(body_scroll.page_col.pool_apply_page.form.pa_tokens))
                     .set_text(cx, &text);
                 self.render(cx);
                 return;
             }
         }
-        if self.view.button(cx, ids!(pool_apply_page.form.pa_renewal_row.pa_renew_auto)).clicked(actions) {
+        if self
+            .view
+            .navigation_bar_button(cx, ids!(body_scroll.page_col.pool_apply_page.form.pa_renewal_row.pa_renew_auto))
+            .clicked(actions)
+        {
             self.apply_draft.renewal_mode = Some(RenewalMode::Automatic);
             self.render(cx);
             return;
         }
-        if self.view.button(cx, ids!(pool_apply_page.form.pa_renewal_row.pa_renew_manual)).clicked(actions) {
+        if self
+            .view
+            .navigation_bar_button(cx, ids!(body_scroll.page_col.pool_apply_page.form.pa_renewal_row.pa_renew_manual))
+            .clicked(actions)
+        {
             self.apply_draft.renewal_mode = Some(RenewalMode::Owner);
             self.render(cx);
             return;
         }
-        if self.view.button(cx, ids!(pool_apply_page.form.buttons.pa_cancel)).clicked(actions) {
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.pool_apply_page.buttons.pa_cancel))
+            .clicked(actions)
+        {
             self.go_back(cx);
             return;
         }
-        if self.view.button(cx, ids!(pool_apply_page.form.buttons.pa_submit)).clicked(actions) {
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.pool_apply_page.buttons.pa_submit))
+            .clicked(actions)
+        {
             self.apply_draft.name = self
                 .view
-                .text_input(cx, ids!(pool_apply_page.form.pa_name))
+                .text_input(cx, ids!(body_scroll.page_col.pool_apply_page.form.pa_name))
                 .text()
                 .trim()
                 .to_owned();
             self.apply_draft.capability = self
                 .view
-                .text_input(cx, ids!(pool_apply_page.form.pa_capability))
+                .text_input(cx, ids!(body_scroll.page_col.pool_apply_page.form.pa_capability))
                 .text()
                 .trim()
                 .to_owned();
             self.apply_draft.description = self
                 .view
-                .text_input(cx, ids!(pool_apply_page.form.pa_desc))
+                .text_input(cx, ids!(body_scroll.page_col.pool_apply_page.form.pa_desc))
                 .text()
                 .trim()
                 .to_owned();
             self.apply_draft.requested_tokens_text = self
                 .view
-                .text_input(cx, ids!(pool_apply_page.form.pa_tokens))
+                .text_input(cx, ids!(body_scroll.page_col.pool_apply_page.form.pa_tokens))
                 .text()
                 .trim()
                 .to_owned();
@@ -1748,19 +2656,30 @@ impl HagencyWorkspace {
     }
 
     fn handle_agent_detail_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        if !matches!(self.route, Route::PoolAgentDetail { .. }) {
+            return;
+        }
         let Some(detail) = self.data.agent_detail.as_ref() else {
             return;
         };
         let item = detail.item.clone();
         let budget = detail.budget.clone();
 
-        if self.view.button(cx, ids!(agent_detail_page.summary.ad_actions.ad_open_chat)).clicked(actions) {
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.agent_detail_page.summary.ad_actions.ad_open_chat))
+            .clicked(actions)
+        {
             if let Ok(room_id) = matrix_sdk::ruma::OwnedRoomId::try_from(item.room_id.as_str()) {
                 cx.action(OpenAgentChat { room_id });
             }
             return;
         }
-        if self.view.button(cx, ids!(agent_detail_page.summary.ad_actions.ad_approve)).clicked(actions) {
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.agent_detail_page.summary.ad_actions.ad_approve))
+            .clicked(actions)
+        {
             self.send(
                 cx,
                 WorkspaceRequest::DecidePoolAgent {
@@ -1771,7 +2690,11 @@ impl HagencyWorkspace {
             );
             return;
         }
-        if self.view.button(cx, ids!(agent_detail_page.summary.ad_actions.ad_reject)).clicked(actions) {
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.agent_detail_page.summary.ad_actions.ad_reject))
+            .clicked(actions)
+        {
             self.send(
                 cx,
                 WorkspaceRequest::DecidePoolAgent {
@@ -1782,7 +2705,11 @@ impl HagencyWorkspace {
             );
             return;
         }
-        if self.view.button(cx, ids!(agent_detail_page.summary.ad_actions.ad_renew)).clicked(actions) {
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.agent_detail_page.summary.ad_actions.ad_renew))
+            .clicked(actions)
+        {
             self.send(
                 cx,
                 WorkspaceRequest::RenewPoolAgent {
@@ -1793,7 +2720,11 @@ impl HagencyWorkspace {
             );
             return;
         }
-        if self.view.button(cx, ids!(agent_detail_page.summary.ad_actions.ad_reallocate)).clicked(actions) {
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.agent_detail_page.summary.ad_actions.ad_reallocate))
+            .clicked(actions)
+        {
             if let Some(grant_rev) = item.current_grant_revision {
                 let next_mode = match item.renewal_mode {
                     Some(RenewalMode::Automatic) => RenewalMode::Owner,
@@ -1811,7 +2742,11 @@ impl HagencyWorkspace {
             }
             return;
         }
-        if self.view.button(cx, ids!(agent_detail_page.summary.ad_actions.ad_stop)).clicked(actions) {
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.agent_detail_page.summary.ad_actions.ad_stop))
+            .clicked(actions)
+        {
             self.send(
                 cx,
                 WorkspaceRequest::StopPoolAgent {
@@ -1821,7 +2756,11 @@ impl HagencyWorkspace {
             );
             return;
         }
-        if self.view.button(cx, ids!(agent_detail_page.summary.ad_actions.ad_remove_ended)).clicked(actions) {
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.agent_detail_page.summary.ad_actions.ad_remove_ended))
+            .clicked(actions)
+        {
             if item.is_ended() {
                 let added = self.data.hidden_agents.hide_batch(&[item.id]);
                 if !added.is_empty() {
@@ -1834,15 +2773,28 @@ impl HagencyWorkspace {
             }
             return;
         }
-        if self.view.button(cx, ids!(agent_detail_page.topup_panel.topup_form.ad_topup_submit)).clicked(actions) {
+        if self
+            .view
+            .button(
+                cx,
+                ids!(body_scroll.page_col.agent_detail_page.topup_section.topup_panel.topup_form.ad_topup_submit),
+            )
+            .clicked(actions)
+        {
             if let Some(b) = budget {
                 let tokens_str = self
                     .view
-                    .text_input(cx, ids!(agent_detail_page.topup_panel.topup_form.ad_topup_tokens))
+                    .text_input(
+                        cx,
+                        ids!(body_scroll.page_col.agent_detail_page.topup_section.topup_panel.topup_form.ad_topup_tokens),
+                    )
                     .text();
                 let purpose = self
                     .view
-                    .text_input(cx, ids!(agent_detail_page.topup_panel.topup_form.ad_topup_purpose))
+                    .text_input(
+                        cx,
+                        ids!(body_scroll.page_col.agent_detail_page.topup_section.topup_panel.topup_form.ad_topup_purpose),
+                    )
                     .text()
                     .trim()
                     .to_owned();
@@ -1881,7 +2833,10 @@ impl HagencyWorkspace {
             };
             if self
                 .view
-                .button(cx, &[id!(agent_detail_page), id!(topup_panel), *sub_id, id!(actions), id!(act_a)])
+                .button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(agent_detail_page), id!(topup_section), id!(topup_panel), *sub_id, id!(body), id!(actions), id!(act_a)],
+                )
                 .clicked(actions)
             {
                 self.dispatch_sub_action(cx, binding.act_a);
@@ -1889,7 +2844,10 @@ impl HagencyWorkspace {
             }
             if self
                 .view
-                .button(cx, &[id!(agent_detail_page), id!(topup_panel), *sub_id, id!(actions), id!(act_b)])
+                .button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(agent_detail_page), id!(topup_section), id!(topup_panel), *sub_id, id!(body), id!(actions), id!(act_b)],
+                )
                 .clicked(actions)
             {
                 self.dispatch_sub_action(cx, binding.act_b);
@@ -1898,13 +2856,11 @@ impl HagencyWorkspace {
         }
     }
 
-    fn handle_resource_detail_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+    fn submit_resource_rename(&mut self, cx: &mut Cx) {
         let Some(rd) = self.data.resource_detail.as_ref() else {
             return;
         };
         let resource_id = rd.detail.resource.id.clone();
-        let revision = rd.detail.resource.revision.clone();
-        let published = rd.detail.resource.published;
         let name_rev = rd
             .detail
             .resource
@@ -1912,6 +2868,50 @@ impl HagencyWorkspace {
             .as_ref()
             .map(|n| n.revision)
             .unwrap_or(0);
+        let name = self
+            .view
+            .text_input(
+                cx,
+                ids!(body_scroll.page_col.resource_detail_page.rd_rename_view.rd_rename_card.rd_name_input),
+            )
+            .text()
+            .trim()
+            .to_owned();
+        self.send(
+            cx,
+            WorkspaceRequest::RenameResource {
+                resource_id,
+                expected_name_revision: name_rev,
+                name,
+            },
+        );
+    }
+
+    fn handle_resource_detail_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        if !matches!(self.route, Route::ResourceDetail { .. }) {
+            return;
+        }
+        if self.rd_rename_open {
+            if self
+                .view
+                .text_input(
+                    cx,
+                    ids!(body_scroll.page_col.resource_detail_page.rd_rename_view.rd_rename_card.rd_name_input),
+                )
+                .returned(actions)
+                .is_some()
+            {
+                self.submit_resource_rename(cx);
+            }
+            return;
+        }
+        let Some(rd) = self.data.resource_detail.as_ref() else {
+            return;
+        };
+        let resource_id = rd.detail.resource.id.clone();
+        let revision = rd.detail.resource.revision.clone();
+        let published = rd.detail.resource.published;
+        let framework = rd.detail.resource.framework.clone();
         let connection_id = rd.connection.as_ref().map(|c| c.id.clone());
         let ceiling_allowed = rd.detail.ceiling_amendment.allowed;
         let ceiling_seq = rd.detail.ceiling_amendment.sequence;
@@ -1921,48 +2921,45 @@ impl HagencyWorkspace {
             .as_ref()
             .and_then(|c| c.tokens.map(u64::from))
             .unwrap_or(1_000_000);
-        let label = rd
-            .detail
-            .resource
-            .local_name
-            .as_ref()
-            .map(|n| n.name.clone())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| format!("{} · {}", rd.detail.resource.framework, rd.detail.resource.model));
+        let label = pool_display_name(&rd.detail.resource);
 
-        if self.view.button(cx, ids!(resource_detail_page.summary.rename_row.rd_rename_btn)).clicked(actions) {
-            let name = self
+        // Quick action tiles.
+        if self
+            .view
+            .navigation_bar_button(cx, ids!(body_scroll.page_col.resource_detail_page.rd_body.rd_tiles.tile_requests))
+            .clicked(actions)
+            || self
                 .view
-                .text_input(cx, ids!(resource_detail_page.summary.rename_row.rd_name_input))
-                .text()
-                .trim()
-                .to_owned();
-            if name.is_empty() {
-                self.set_notice(cx, crate::i18n::tr("Enter a pool name.").to_owned(), true);
-                return;
-            }
-            self.send(
-                cx,
-                WorkspaceRequest::RenameResource {
-                    resource_id,
-                    expected_name_revision: name_rev,
-                    name,
-                },
-            );
+                .navigation_bar_button(
+                    cx,
+                    ids!(body_scroll.page_col.resource_detail_page.rd_body.settings_card.row_agents),
+                )
+                .clicked(actions)
+        {
+            self.navigate_tab(cx, WorkspaceTab::OwnerRequests);
             return;
         }
-        if self.view.button(cx, ids!(resource_detail_page.summary.rd_actions.rd_publish_btn)).clicked(actions) {
-            self.send(
-                cx,
-                WorkspaceRequest::PublishResource {
-                    resource_id,
-                    expected_revision: revision,
-                    published: !published,
-                },
-            );
+        if self
+            .view
+            .navigation_bar_button(cx, ids!(body_scroll.page_col.resource_detail_page.rd_body.rd_tiles.tile_health))
+            .clicked(actions)
+        {
+            self.rd_health_expanded = !self.rd_health_expanded;
+            self.render(cx);
             return;
         }
-        if self.view.button(cx, ids!(resource_detail_page.summary.rd_actions.rd_grant_btn)).clicked(actions) {
+        if self
+            .view
+            .navigation_bar_button(cx, ids!(body_scroll.page_col.resource_detail_page.rd_body.rd_tiles.tile_sharing))
+            .clicked(actions)
+            || self
+                .view
+                .navigation_bar_button(
+                    cx,
+                    ids!(body_scroll.page_col.resource_detail_page.rd_body.cap_card.who_row),
+                )
+                .clicked(actions)
+        {
             if let Some(contribution_id) = connection_id {
                 cx.action(HagencyWorkspaceAction::OpenNativeSheet(
                     NativeSheetRequest::ReviewGrant {
@@ -1973,10 +2970,66 @@ impl HagencyWorkspace {
                         choose_people: false,
                     },
                 ));
+            } else {
+                let coordinator = self.session.account.clone();
+                self.send(
+                    cx,
+                    WorkspaceRequest::OfferConnection {
+                        resource_id,
+                        expected_revision: revision,
+                        label,
+                        coordinator_mxid: coordinator,
+                    },
+                );
             }
             return;
         }
-        if self.view.button(cx, ids!(resource_detail_page.summary.rd_actions.rd_ceiling_btn)).clicked(actions) {
+
+        // Connection pill or "Server and publishing" row: offer if unconnected, else publish/unpublish.
+        if self
+            .view
+            .navigation_bar_button(cx, ids!(body_scroll.page_col.resource_detail_page.rd_body.rd_hero.rd_conn_pill))
+            .clicked(actions)
+            || self
+                .view
+                .navigation_bar_button(
+                    cx,
+                    ids!(body_scroll.page_col.resource_detail_page.rd_body.settings_card.row_publish),
+                )
+                .clicked(actions)
+        {
+            if connection_id.is_none() {
+                let coordinator = self.session.account.clone();
+                self.send(
+                    cx,
+                    WorkspaceRequest::OfferConnection {
+                        resource_id,
+                        expected_revision: revision,
+                        label,
+                        coordinator_mxid: coordinator,
+                    },
+                );
+            } else {
+                self.send(
+                    cx,
+                    WorkspaceRequest::PublishResource {
+                        resource_id,
+                        expected_revision: revision,
+                        published: !published,
+                    },
+                );
+            }
+            return;
+        }
+
+        if self
+            .view
+            .button(
+                cx,
+                ids!(body_scroll.page_col.resource_detail_page.rd_body.cap_card.ceiling_row.rd_ceiling_btn),
+            )
+            .clicked(actions)
+        {
             if ceiling_allowed {
                 cx.action(HagencyWorkspaceAction::OpenNativeSheet(
                     NativeSheetRequest::AmendCeiling {
@@ -1989,21 +3042,15 @@ impl HagencyWorkspace {
             }
             return;
         }
-        if self.view.button(cx, ids!(resource_detail_page.summary.rd_actions.rd_offer_btn)).clicked(actions) {
-            let coordinator = self.session.account.clone();
-            self.send(
+
+        if self
+            .view
+            .navigation_bar_button(
                 cx,
-                WorkspaceRequest::OfferConnection {
-                    resource_id,
-                    expected_revision: revision,
-                    label,
-                    coordinator_mxid: coordinator,
-                },
-            );
-            return;
-        }
-        if self.view.button(cx, ids!(resource_detail_page.summary.rd_actions.rd_delete_btn)).clicked(actions) {
-            let framework = rd.detail.resource.framework.clone();
+                ids!(body_scroll.page_col.resource_detail_page.rd_body.settings_card.row_delete),
+            )
+            .clicked(actions)
+        {
             self.push_route(
                 cx,
                 Route::PoolDelete {
@@ -2021,7 +3068,10 @@ impl HagencyWorkspace {
             };
             if self
                 .view
-                .button(cx, &[id!(resource_detail_page), id!(alerts_panel), *sub_id, id!(actions), id!(act_a)])
+                .button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(alerts_panel), *sub_id, id!(body), id!(actions), id!(act_a)],
+                )
                 .clicked(actions)
             {
                 self.dispatch_sub_action(cx, binding.act_a);
@@ -2029,7 +3079,10 @@ impl HagencyWorkspace {
             }
             if self
                 .view
-                .button(cx, &[id!(resource_detail_page), id!(alerts_panel), *sub_id, id!(actions), id!(act_b)])
+                .button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(alerts_panel), *sub_id, id!(body), id!(actions), id!(act_b)],
+                )
                 .clicked(actions)
             {
                 self.dispatch_sub_action(cx, binding.act_b);
@@ -2042,7 +3095,10 @@ impl HagencyWorkspace {
             };
             if self
                 .view
-                .button(cx, &[id!(resource_detail_page), id!(workspaces_panel), *sub_id, id!(actions), id!(act_a)])
+                .button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(workspaces_panel), *sub_id, id!(body), id!(actions), id!(act_a)],
+                )
                 .clicked(actions)
             {
                 self.dispatch_sub_action(cx, binding.act_a);
@@ -2055,7 +3111,10 @@ impl HagencyWorkspace {
             };
             if self
                 .view
-                .button(cx, &[id!(resource_detail_page), id!(workspaces_panel), *sub_id, id!(actions), id!(act_a)])
+                .button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(workspaces_panel), *sub_id, id!(body), id!(actions), id!(act_a)],
+                )
                 .clicked(actions)
             {
                 self.dispatch_sub_action(cx, binding.act_a);
@@ -2065,15 +3124,30 @@ impl HagencyWorkspace {
     }
 
     fn handle_connection_detail_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        if !matches!(self.route, Route::AdminConnectionDetail { .. }) {
+            return;
+        }
         let Some(cd) = self.data.connection_detail.as_ref() else {
             return;
         };
         let conn = cd.connection.clone();
-        let kind = if self.view.button(cx, ids!(connection_detail_page.summary.cd_actions.cd_verify_btn)).clicked(actions) {
+        let kind = if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.connection_detail_page.summary.cd_actions.cd_verify_btn))
+            .clicked(actions)
+        {
             Some(ConnectionActionKind::Verify)
-        } else if self.view.button(cx, ids!(connection_detail_page.summary.cd_actions.cd_resume_btn)).clicked(actions) {
+        } else if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.connection_detail_page.summary.cd_actions.cd_resume_btn))
+            .clicked(actions)
+        {
             Some(ConnectionActionKind::Resume)
-        } else if self.view.button(cx, ids!(connection_detail_page.summary.cd_actions.cd_revoke_btn)).clicked(actions) {
+        } else if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.connection_detail_page.summary.cd_actions.cd_revoke_btn))
+            .clicked(actions)
+        {
             Some(ConnectionActionKind::Revoke)
         } else {
             None
@@ -2162,37 +3236,40 @@ impl HagencyWorkspace {
         }
     }
 
+    fn is_list_route(&self) -> bool {
+        matches!(
+            self.route,
+            Route::MyAgents
+                | Route::Pools
+                | Route::Approvals
+                | Route::OwnerPools
+                | Route::OwnerRequests
+                | Route::AdminAdmission
+                | Route::AdminConnections
+        )
+    }
+
     fn render(&mut self, cx: &mut Cx) {
         self.render_chrome(cx);
         self.render_banners(cx);
 
         let show_overview = matches!(self.route, Route::Overview);
-        let show_list = matches!(
-            self.route,
-            Route::MyAgents
-                | Route::Pools
-                | Route::Approvals
-                | Route::Accounts
-                | Route::OwnerPools
-                | Route::OwnerRequests
-                | Route::AdminAdmission
-                | Route::AdminConnections
-        );
+        let show_list = self.is_list_route();
         let show_apply = matches!(self.route, Route::PoolApply { .. });
         let show_agent_detail = matches!(self.route, Route::PoolAgentDetail { .. });
         let show_resource_detail = matches!(self.route, Route::ResourceDetail { .. });
         let show_conn_detail = matches!(self.route, Route::AdminConnectionDetail { .. });
         let show_pool_delete = matches!(self.route, Route::PoolDelete { .. });
-        let show_create_pool = matches!(self.route, Route::CreatePool);
+        let show_create_pool = matches!(self.route, Route::Accounts | Route::CreatePool);
 
-        self.view.view(cx, ids!(body_scroll.overview_page)).set_visible(cx, show_overview);
-        self.view.view(cx, ids!(body_scroll.list_page)).set_visible(cx, show_list);
-        self.view.view(cx, ids!(body_scroll.pool_apply_page)).set_visible(cx, show_apply);
-        self.view.view(cx, ids!(body_scroll.agent_detail_page)).set_visible(cx, show_agent_detail);
-        self.view.view(cx, ids!(body_scroll.resource_detail_page)).set_visible(cx, show_resource_detail);
-        self.view.view(cx, ids!(body_scroll.connection_detail_page)).set_visible(cx, show_conn_detail);
-        self.view.view(cx, ids!(body_scroll.pool_delete_page)).set_visible(cx, show_pool_delete);
-        self.view.view(cx, ids!(body_scroll.create_pool_page)).set_visible(cx, show_create_pool);
+        self.view.view(cx, ids!(body_scroll.page_col.overview_page)).set_visible(cx, show_overview);
+        self.view.view(cx, ids!(body_scroll.page_col.list_page)).set_visible(cx, show_list);
+        self.view.view(cx, ids!(body_scroll.page_col.pool_apply_page)).set_visible(cx, show_apply);
+        self.view.view(cx, ids!(body_scroll.page_col.agent_detail_page)).set_visible(cx, show_agent_detail);
+        self.view.view(cx, ids!(body_scroll.page_col.resource_detail_page)).set_visible(cx, show_resource_detail);
+        self.view.view(cx, ids!(body_scroll.page_col.connection_detail_page)).set_visible(cx, show_conn_detail);
+        self.view.view(cx, ids!(body_scroll.page_col.pool_delete_page)).set_visible(cx, show_pool_delete);
+        self.view.view(cx, ids!(body_scroll.page_col.create_pool_page)).set_visible(cx, show_create_pool);
 
         if show_overview {
             self.render_overview(cx);
@@ -2215,51 +3292,156 @@ impl HagencyWorkspace {
     }
 
     fn render_chrome(&self, cx: &mut Cx) {
+        let is_detail = self.route.is_detail();
+        self.view.view(cx, ids!(nav_bar)).set_visible(cx, !is_detail);
+        self.view.view(cx, ids!(page_bar)).set_visible(cx, is_detail);
         self.view
-            .button(cx, ids!(chrome.top_row.back_btn))
-            .set_visible(cx, self.route.is_detail());
-        self.view
-            .navigation_bar_button(cx, ids!(chrome.top_row.role_bar.role_applicant))
-            .set_selected(cx, self.role == RoleWorkspace::Applicant);
-        self.view
-            .navigation_bar_button(cx, ids!(chrome.top_row.role_bar.role_owner))
-            .set_selected(cx, self.role == RoleWorkspace::Owner);
-        let admin_btn = self
-            .view
-            .navigation_bar_button(cx, ids!(chrome.top_row.role_bar.role_admin));
-        admin_btn.set_visible(cx, self.session.can_decide_inbox);
-        admin_btn.set_selected(cx, self.role == RoleWorkspace::Admin);
+            .view(cx, ids!(role_menu_wrap))
+            .set_visible(cx, !is_detail && self.role_menu_open);
+        self.sync_busy_spinners(cx);
 
-        let acct = if self.session.account.is_empty() {
-            String::new()
-        } else {
-            self.session.account.clone()
-        };
-        self.view
-            .label(cx, ids!(chrome.top_row.account_label))
-            .set_text(cx, &acct);
+        if !is_detail {
+            let role_txt = format!("{} ▾", tr_role(self.role));
+            self.view.button(cx, ids!(nav_bar.role_btn)).set_text(cx, &role_txt);
 
-        let tabs = self.role.tabs();
-        let current_tab = self.route.tab();
-        for (idx, tab_id) in TAB_IDS.iter().enumerate() {
-            let btn = self
-                .view
-                .navigation_bar_button(cx, &[id!(chrome), id!(tab_bar), *tab_id]);
-            if let Some(tab) = tabs.get(idx) {
-                btn.set_visible(cx, true);
-                btn.set_selected(cx, *tab == current_tab);
-                let badge = self.tab_badge_count(*tab);
-                let label_text = if badge > 0 {
-                    format!("{} ({badge})", crate::i18n::tr(tab.label()))
+            let tabs = self.role.tabs();
+            let current_tab = self.route.tab();
+            for (idx, tab_id) in TAB_IDS.iter().enumerate() {
+                let btn = self.view.navigation_bar_button(cx, &[id!(nav_bar), *tab_id]);
+                if let Some(tab) = tabs.get(idx) {
+                    let active = *tab == current_tab;
+                    btn.set_visible(cx, true);
+                    btn.set_selected(cx, active);
+                    let txt = tr_workspace_tab(*tab);
+                    let idle_lbl = self
+                        .view
+                        .label(cx, &[id!(nav_bar), *tab_id, id!(center), id!(label_idle)]);
+                    let act_lbl = self
+                        .view
+                        .label(cx, &[id!(nav_bar), *tab_id, id!(center), id!(label_active)]);
+                    idle_lbl.set_visible(cx, !active);
+                    idle_lbl.set_text(cx, txt);
+                    act_lbl.set_visible(cx, active);
+                    act_lbl.set_text(cx, txt);
+
+                    let badge = self.tab_badge_count(*tab);
+                    self.view
+                        .view(cx, &[id!(nav_bar), *tab_id, id!(badge_wrap)])
+                        .set_visible(cx, badge > 0);
+                    if badge > 0 {
+                        let btxt = if badge > 99 { "99+".into() } else { badge.to_string() };
+                        self.view
+                            .label(cx, &[id!(nav_bar), *tab_id, id!(badge_wrap), id!(badge), id!(badge_text)])
+                            .set_text(cx, &btxt);
+                    }
                 } else {
-                    crate::i18n::tr(tab.label()).to_owned()
-                };
-                self.view
-                    .label(cx, &[id!(chrome), id!(tab_bar), *tab_id, id!(label)])
-                    .set_text(cx, &label_text);
-            } else {
-                btn.set_visible(cx, false);
+                    btn.set_visible(cx, false);
+                }
             }
+
+            if self.role_menu_open {
+                self.view
+                    .label(cx, ids!(role_menu_wrap.role_menu.role_applicant.value))
+                    .set_visible(cx, self.role == RoleWorkspace::Applicant);
+                self.view
+                    .label(cx, ids!(role_menu_wrap.role_menu.role_owner.value))
+                    .set_visible(cx, self.role == RoleWorkspace::Owner);
+                let show_admin = self.session.can_decide_inbox;
+                self.view
+                    .view(cx, ids!(role_menu_wrap.role_menu.role_admin_div))
+                    .set_visible(cx, show_admin);
+                self.view
+                    .navigation_bar_button(cx, ids!(role_menu_wrap.role_menu.role_admin))
+                    .set_visible(cx, show_admin);
+                self.view
+                    .label(cx, ids!(role_menu_wrap.role_menu.role_admin.value))
+                    .set_visible(cx, show_admin && self.role == RoleWorkspace::Admin);
+            }
+        } else {
+            let renaming = matches!(self.route, Route::ResourceDetail { .. }) && self.rd_rename_open;
+            let (back_lbl, title_lbl, show_rename) = if renaming {
+                ("", crate::i18n::tr("Name").to_owned(), false)
+            } else {
+                match &self.route {
+                    Route::ResourceDetail { .. } => {
+                        let title = self
+                            .data
+                            .resource_detail
+                            .as_ref()
+                            .map(|rd| pool_display_name(&rd.detail.resource))
+                            .unwrap_or_else(|| crate::i18n::tr("Pool").to_owned());
+                        (crate::i18n::tr("Pools"), title, true)
+                    }
+                    Route::PoolDelete { .. } => (
+                        crate::i18n::tr("Pool"),
+                        crate::i18n::tr("Delete Pool").to_owned(),
+                        false,
+                    ),
+                    Route::CreatePool => (
+                        crate::i18n::tr("Pools"),
+                        crate::i18n::tr("New Resource Pool").to_owned(),
+                        false,
+                    ),
+                    Route::PoolApply { pool_id } => {
+                        let name = self
+                            .data
+                            .pools
+                            .iter()
+                            .find(|p| &p.id == pool_id)
+                            .map(|p| p.label.clone())
+                            .unwrap_or_else(|| crate::i18n::tr("Request Agent").to_owned());
+                        (crate::i18n::tr("Pools"), name, false)
+                    }
+                    Route::PoolAgentDetail { .. } => {
+                        let back = if self.role == RoleWorkspace::Owner {
+                            crate::i18n::tr("Requests")
+                        } else {
+                            crate::i18n::tr("My Agents")
+                        };
+                        let title = self
+                            .data
+                            .agent_detail
+                            .as_ref()
+                            .map(|d| {
+                                non_empty(&d.item.definition.name)
+                                    .unwrap_or_else(|| d.item.agent_id.clone())
+                            })
+                            .unwrap_or_else(|| crate::i18n::tr("Agent").to_owned());
+                        (back, title, false)
+                    }
+                    Route::AdminConnectionDetail { .. } => {
+                        let title = self
+                            .data
+                            .connection_detail
+                            .as_ref()
+                            .and_then(|c| non_empty(&c.connection.label))
+                            .unwrap_or_else(|| crate::i18n::tr("Connection").to_owned());
+                        (crate::i18n::tr("Servers"), title, false)
+                    }
+                    _ => (crate::i18n::tr("Back"), String::new(), false),
+                }
+            };
+            self.view
+                .button(cx, ids!(page_bar.bar_inner.sides.page_back))
+                .set_visible(cx, !renaming);
+            self.view
+                .button(cx, ids!(page_bar.bar_inner.sides.page_back))
+                .set_text(cx, back_lbl);
+            self.view
+                .button(cx, ids!(page_bar.bar_inner.sides.page_cancel_btn))
+                .set_visible(cx, renaming);
+            self.view
+                .button(cx, ids!(page_bar.bar_inner.sides.page_refresh))
+                .set_visible(cx, !renaming);
+            self.view
+                .button(cx, ids!(page_bar.bar_inner.sides.page_done_btn))
+                .set_visible(cx, renaming);
+            self.view
+                .label(cx, ids!(page_bar.bar_inner.title_wrap.page_title))
+                .set_text(cx, &title_lbl);
+            self.view
+                .button(cx, ids!(page_bar.bar_inner.sides.page_rename_btn))
+                .set_visible(cx, show_rename);
         }
     }
 
@@ -2295,20 +3477,18 @@ impl HagencyWorkspace {
     }
 
     fn render_banners(&self, cx: &mut Cx) {
-        self.view
-            .label(cx, ids!(banners.loading_bar))
-            .set_visible(cx, self.in_flight > 0);
-        let notice_bar = self.view.view(cx, ids!(banners.notice_bar));
+        let notice_bar = self.view.view(cx, ids!(body_scroll.page_col.banners.notice_bar));
         if let Some((text, _is_err)) = &self.notice {
             notice_bar.set_visible(cx, true);
             self.view
-                .label(cx, ids!(banners.notice_bar.notice_text))
+                .label(cx, ids!(body_scroll.page_col.banners.notice_bar.notice_text))
                 .set_text(cx, text);
         } else {
             notice_bar.set_visible(cx, false);
         }
-        let undo_bar = self.view.view(cx, ids!(banners.undo_bar));
-        let show_undo = matches!(self.route, Route::MyAgents) && !self.data.last_hidden_batch.is_empty();
+        let undo_bar = self.view.view(cx, ids!(body_scroll.page_col.banners.undo_bar));
+        let show_undo =
+            matches!(self.route, Route::MyAgents) && !self.data.last_hidden_batch.is_empty();
         undo_bar.set_visible(cx, show_undo);
         if show_undo {
             let n = self.data.last_hidden_batch.len();
@@ -2321,13 +3501,13 @@ impl HagencyWorkspace {
                 )
             };
             self.view
-                .label(cx, ids!(banners.undo_bar.undo_text))
+                .label(cx, ids!(body_scroll.page_col.banners.undo_bar.undo_text))
                 .set_text(cx, &msg);
         }
         self.view
-            .view(cx, ids!(banners.reauth_banner))
+            .view(cx, ids!(body_scroll.page_col.banners.reauth_banner))
             .set_visible(cx, self.needs_reauth);
-        let saved_banner = self.view.view(cx, ids!(banners.saved_banner));
+        let saved_banner = self.view.view(cx, ids!(body_scroll.page_col.banners.saved_banner));
         if self.saved_commands.is_empty() {
             saved_banner.set_visible(cx, false);
         } else {
@@ -2337,119 +3517,316 @@ impl HagencyWorkspace {
                 self.saved_commands.len()
             );
             self.view
-                .label(cx, ids!(banners.saved_banner.saved_text))
+                .label(cx, ids!(body_scroll.page_col.banners.saved_banner.saved_text))
                 .set_text(cx, &msg);
         }
     }
 
     fn render_overview(&self, cx: &mut Cx) {
-        let (title, subtitle, stats, b1, b2) = match self.role {
-            RoleWorkspace::Admin => (
+        let is_admin = self.role == RoleWorkspace::Admin;
+        let (title, subtitle, cta, section_lbl) = if is_admin {
+            (
                 crate::i18n::tr("Server Administration"),
                 crate::i18n::tr("Review pool resource admissions and manage live server connections."),
-                format!(
-                    "Admission queue: {} · Live connections: {}",
-                    self.data.admin_admission.len(),
-                    self.data.admin_connections.len()
-                ),
                 crate::i18n::tr("Admission Queue"),
-                crate::i18n::tr("Connections"),
-            ),
-            _ => (
-                crate::i18n::tr("Hagency Workspace"),
-                crate::i18n::tr("Request pooled agents, manage local agents and spaces, and review pending approvals."),
-                format!(
-                    "Published pools: {} · Pooled agents: {} · Personal agents: {} · Pending approvals: {}",
-                    self.data.pools.len(),
-                    self.data.pooled_agents.len(),
-                    self.data.personal_agents.len(),
-                    self.tab_badge_count(WorkspaceTab::Approvals),
-                ),
-                crate::i18n::tr("Browse Pools"),
+                crate::i18n::tr("SERVER MANAGEMENT"),
+            )
+        } else {
+            (
+                crate::i18n::tr("Applicant"),
+                crate::i18n::tr("Your Agents, their resource pools, and the work they do."),
                 crate::i18n::tr("My Agents"),
-            ),
+                crate::i18n::tr("START OR CONTINUE YOUR WORK"),
+            )
         };
-        self.view.label(cx, ids!(body_scroll.overview_page.hero.ov_title)).set_text(cx, title);
-        self.view.label(cx, ids!(body_scroll.overview_page.hero.ov_subtitle)).set_text(cx, subtitle);
-        self.view.label(cx, ids!(body_scroll.overview_page.hero.ov_stats)).set_text(cx, &stats);
-        self.view.button(cx, ids!(body_scroll.overview_page.hero.ov_actions.ov_pools_btn)).set_text(cx, b1);
-        self.view.button(cx, ids!(body_scroll.overview_page.hero.ov_actions.ov_agents_btn)).set_text(cx, b2);
+        self.view
+            .label(cx, ids!(body_scroll.page_col.overview_page.hero.ov_title))
+            .set_text(cx, title);
+        self.view
+            .label(cx, ids!(body_scroll.page_col.overview_page.hero.ov_subtitle))
+            .set_text(cx, subtitle);
+        self.view
+            .button(cx, ids!(body_scroll.page_col.overview_page.hero.ov_hero_actions.ov_primary_btn))
+            .set_text(cx, cta);
+        self.view
+            .label(cx, ids!(body_scroll.page_col.overview_page.ov_section_lbl))
+            .set_text(cx, section_lbl);
+
+        if is_admin {
+            self.view
+                .label(cx, ids!(body_scroll.page_col.overview_page.ov_list.ov_row_pools.text_col.title))
+                .set_text(cx, crate::i18n::tr("Admission Queue"));
+            self.view
+                .label(cx, ids!(body_scroll.page_col.overview_page.ov_list.ov_row_pools.text_col.subtitle))
+                .set_text(cx, crate::i18n::tr("Approve or reject resource connection offers from owners."));
+            self.view
+                .label(cx, ids!(body_scroll.page_col.overview_page.ov_list.ov_row_pools.value))
+                .set_text(cx, &self.data.admin_admission.len().to_string());
+
+            self.view
+                .label(cx, ids!(body_scroll.page_col.overview_page.ov_list.ov_row_agents.text_col.title))
+                .set_text(cx, crate::i18n::tr("Connections"));
+            self.view
+                .label(cx, ids!(body_scroll.page_col.overview_page.ov_list.ov_row_agents.text_col.subtitle))
+                .set_text(cx, crate::i18n::tr("Verify, resume, or revoke live server resource connections."));
+            self.view
+                .label(cx, ids!(body_scroll.page_col.overview_page.ov_list.ov_row_agents.value))
+                .set_text(cx, &self.data.admin_connections.len().to_string());
+        } else {
+            self.view
+                .label(cx, ids!(body_scroll.page_col.overview_page.ov_list.ov_row_pools.text_col.title))
+                .set_text(cx, crate::i18n::tr("Resource Pools"));
+            self.view
+                .label(cx, ids!(body_scroll.page_col.overview_page.ov_list.ov_row_pools.text_col.subtitle))
+                .set_text(cx, crate::i18n::tr("Pick a pool to request an Agent."));
+            self.view
+                .label(cx, ids!(body_scroll.page_col.overview_page.ov_list.ov_row_pools.value))
+                .set_text(cx, &self.data.pools.len().to_string());
+
+            self.view
+                .label(cx, ids!(body_scroll.page_col.overview_page.ov_list.ov_row_agents.text_col.title))
+                .set_text(cx, crate::i18n::tr("My Agents"));
+            self.view
+                .label(cx, ids!(body_scroll.page_col.overview_page.ov_list.ov_row_agents.text_col.subtitle))
+                .set_text(cx, crate::i18n::tr("Your pooled and local Agents."));
+            let total_agents = self
+                .data
+                .pooled_agents
+                .iter()
+                .filter(|a| !self.data.hidden_agents.is_hidden(a))
+                .count()
+                + self.data.personal_agents.len();
+            self.view
+                .label(cx, ids!(body_scroll.page_col.overview_page.ov_list.ov_row_agents.value))
+                .set_text(cx, &total_agents.to_string());
+            self.view
+                .label(cx, ids!(body_scroll.page_col.overview_page.ov_list.ov_row_local.value))
+                .set_text(cx, &self.data.personal_agents.len().to_string());
+        }
+
+        for id_row in [
+            id!(ov_div_local),
+            id!(ov_row_local),
+            id!(ov_div_spaces),
+            id!(ov_row_spaces),
+            id!(ov_div_hosting),
+            id!(ov_row_hosting),
+        ] {
+            self.view
+                .widget(cx, &[id!(body_scroll), id!(page_col), id!(overview_page), id!(ov_list), id_row])
+                .set_visible(cx, !is_admin);
+        }
+
+        let acct_note = if self.session.account.is_empty() {
+            String::new()
+        } else {
+            format!("{}: {}", crate::i18n::tr("Account"), self.session.account)
+        };
+        self.view
+            .label(cx, ids!(body_scroll.page_col.overview_page.ov_account_note))
+            .set_text(cx, &acct_note);
+    }
+
+    fn set_circle_icon(&self, cx: &mut Cx, path: &[LiveId], glyph: CircleGlyph, tone: IconTone) {
+        let mut icon_view = self.view.widget(cx, path);
+        let t = tone.shader_val();
+        script_apply_eval!(cx, icon_view, { draw_bg +: { tone: #(t) } });
+        let target = glyph.id();
+        for g_id in CIRCLE_ICON_IDS {
+            let mut full = path.to_vec();
+            full.push(g_id);
+            self.view.widget(cx, &full).set_visible(cx, g_id == target);
+        }
     }
 
     fn render_list(&mut self, cx: &mut Cx) {
         self.rows.clear();
+        self.owner_mini_pool_ids.clear();
+        self.context_tap_action = RowAction::None;
+        self.context_btn_action = RowAction::None;
         self.render_list_filters_and_tip(cx);
-        let mut cards: Vec<CardView> = Vec::new();
+
+        let q = self.data.search_query.to_ascii_lowercase();
+        let mut cards: Vec<RowItemView> = Vec::new();
         let mut visible_ended_count: usize = 0;
-        let (title, subtitle, primary_btn, secondary_btn, show_filter, empty_title, empty_hint, has_more) =
+        let mut show_context = false;
+        let mut context_lbl = "";
+        let mut context_title = String::new();
+        let mut context_sub = String::new();
+        let mut context_glyph = CircleGlyph::Device;
+        let mut context_tone = IconTone::Accent;
+        let mut context_badge: Option<usize> = None;
+        let mut context_chev = false;
+        let mut context_btn: Option<&'static str> = None;
+        let mut section_prefix = "";
+        let mut show_sort = false;
+        let mut sort_is_time = false;
+        let mut footnote: Option<&'static str> = None;
+
+        let (title, subtitle, primary_btn, secondary_btn, search_placeholder, empty_title, empty_hint, has_more) =
             match self.route {
                 Route::Pools => {
-                    for pool in &self.data.pools {
-                        let matches_tab = match self.data.pools_filter {
-                            PoolsFilter::All => true,
-                            PoolsFilter::Open => pool.can_request,
-                            PoolsFilter::Closed => !pool.can_request,
-                        };
-                        if !matches_tab {
-                            continue;
-                        }
-                        let limit_txt = pool
+                    show_context = true;
+                    context_lbl = "THIS COMPUTER";
+                    context_title = crate::i18n::tr("Local Agents").to_owned();
+                    context_sub = crate::i18n::tr("Uses your own model account.").to_owned();
+                    context_glyph = CircleGlyph::Device;
+                    context_tone = IconTone::Accent;
+                    context_btn = Some("Add");
+                    self.context_tap_action = RowAction::OpenLocalAgent(String::new());
+                    self.context_btn_action = RowAction::OpenLocalAgent(String::new());
+                    show_sort = true;
+                    section_prefix = "ALL POOLS";
+
+                    let mut list: Vec<&PoolSummary> = self
+                        .data
+                        .pools
+                        .iter()
+                        .filter(|pool| {
+                            let has_mine = self
+                                .data
+                                .pooled_agents
+                                .iter()
+                                .any(|a| a.pool_id == pool.id && !self.data.hidden_agents.is_hidden(a));
+                            let tab_ok = match self.data.pools_filter {
+                                PoolsFilter::All => true,
+                                PoolsFilter::Open => pool.can_request,
+                                PoolsFilter::Requested => has_mine,
+                                PoolsFilter::Closed => !pool.can_request,
+                            };
+                            let q_ok = q.is_empty()
+                                || pool.label.to_ascii_lowercase().contains(&q)
+                                || pool.owner_mxid.to_ascii_lowercase().contains(&q)
+                                || pool.runtime.to_ascii_lowercase().contains(&q)
+                                || pool
+                                    .capabilities
+                                    .iter()
+                                    .any(|c| c.to_ascii_lowercase().contains(&q));
+                            tab_ok && q_ok
+                        })
+                        .collect();
+                    list.sort_by(|a, b| {
+                        let cmp = a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase());
+                        if self.data.sort_desc { cmp.reverse() } else { cmp }
+                    });
+                    for pool in list {
+                        let total_str = pool
+                            .published_tokens
+                            .map(|t| format!("{} total", fmt_millions(t as u64)))
+                            .unwrap_or_default();
+                        let per_req_str = pool
                             .effective_request_limit()
-                            .map(|n| format!("Up to {} tokens/request", fmt_tokens(n)))
+                            .map(|n| format!("up to {} per Agent", fmt_millions(n as u64)))
                             .unwrap_or_else(|| "Unavailable".into());
-                        let caps = if pool.capabilities.is_empty() {
-                            "general".into()
+                        let sub = if total_str.is_empty() {
+                            format!("{} · {}", short_mxid(&pool.owner_mxid), per_req_str)
                         } else {
-                            pool.capabilities.join(", ")
+                            format!("{} · {} · {}", short_mxid(&pool.owner_mxid), total_str, per_req_str)
                         };
-                        let badge = if pool.can_request {
-                            Some("Open".into())
+                        let mine: Vec<String> = self
+                            .data
+                            .pooled_agents
+                            .iter()
+                            .filter(|a| a.pool_id == pool.id && !self.data.hidden_agents.is_hidden(a))
+                            .map(|a| {
+                                non_empty(&a.definition.name)
+                                    .unwrap_or_else(|| a.agent_id.clone())
+                            })
+                            .take(2)
+                            .collect();
+                        let meta = if !mine.is_empty() {
+                            format!("My Agents: {}", mine.join(", "))
+                        } else if !pool.can_request {
+                            pool.blocking_reason
+                                .clone()
+                                .unwrap_or_else(|| "Not open for new requests right now.".into())
                         } else {
-                            pool.blocking_reason.clone().or_else(|| Some("Closed".into()))
+                            String::new()
                         };
-                        let act_a = if pool.can_request {
-                            Some(("Apply".into(), RowAction::OpenPoolApply(pool.id.clone())))
+                        let status_pill = if !pool.can_request {
+                            Some("Not open".into())
                         } else {
                             None
                         };
-                        cards.push(CardView {
+                        let trailing = if pool.can_request {
+                            Some(("Request", RowAction::OpenPoolApply(pool.id.clone())))
+                        } else {
+                            None
+                        };
+                        let row_tap = if pool.can_request {
+                            RowAction::OpenPoolApply(pool.id.clone())
+                        } else {
+                            RowAction::None
+                        };
+                        let tag_a = pool.capabilities.first().cloned();
+                        let tag_b = pool.capabilities.get(1).cloned();
+                        cards.push(RowItemView {
+                            glyph: CircleGlyph::Folder,
+                            tone: if pool.can_request { IconTone::Accent } else { IconTone::Muted },
                             title: pool.label.clone(),
-                            badge,
-                            subtitle: format!("{} · {} · Owner {}", pool.runtime, caps, pool.owner_mxid),
-                            meta: limit_txt,
-                            act_a,
-                            act_b: None,
-                            act_c: None,
+                            subtitle: sub,
+                            meta,
+                            cap_bar: None,
+                            cap_text: None,
+                            warn_pill: None,
+                            tag_a,
+                            tag_b,
+                            right_val: None,
+                            status_pill,
+                            count_badge: None,
+                            chevron: false,
+                            row_tap,
+                            trailing,
+                            decision: None,
                         });
                     }
                     (
-                        "Pools",
-                        "Published pools you can request agents from.",
+                        "Resource Pools",
+                        "Pick a pool to request an Agent. It's ready once the owner approves.",
                         None,
                         None,
-                        true,
+                        Some("Search pools or owners"),
                         "No published pools match this filter",
                         "Try another filter or refresh to check for newly published pools.",
                         self.data.pools_next.is_some(),
                     )
                 }
                 Route::MyAgents => {
+                    show_sort = true;
+                    sort_is_time = true;
+                    section_prefix = "ALL AGENTS";
                     let filter = self.data.my_agents_filter;
-                    for agent in &self.data.pooled_agents {
-                        if self.data.hidden_agents.is_hidden(agent) {
-                            continue;
-                        }
-                        let matches_tab = match filter {
-                            MyAgentsFilter::All => true,
-                            MyAgentsFilter::Local => false,
-                            MyAgentsFilter::Pending => agent.state == "pending_approval",
-                            MyAgentsFilter::Using => !agent.is_ended() && agent.state != "pending_approval",
-                            MyAgentsFilter::Stopped => agent.is_ended() && agent.state != "expired",
-                            MyAgentsFilter::Expired => agent.state == "expired",
-                        };
-                        if !matches_tab {
-                            continue;
-                        }
+                    let mut pooled_list: Vec<&PoolAgentItem> = self
+                        .data
+                        .pooled_agents
+                        .iter()
+                        .filter(|agent| {
+                            if self.data.hidden_agents.is_hidden(agent) {
+                                return false;
+                            }
+                            let tab_ok = match filter {
+                                MyAgentsFilter::All => true,
+                                MyAgentsFilter::Local => false,
+                                MyAgentsFilter::Pending => agent.state == "pending_approval",
+                                MyAgentsFilter::Using => {
+                                    !agent.is_ended() && agent.state != "pending_approval"
+                                }
+                                MyAgentsFilter::Stopped => {
+                                    agent.is_ended() && agent.state != "expired"
+                                }
+                                MyAgentsFilter::Expired => agent.state == "expired",
+                            };
+                            let q_ok = q.is_empty()
+                                || agent.definition.name.to_ascii_lowercase().contains(&q)
+                                || agent.pool_label.to_ascii_lowercase().contains(&q)
+                                || agent.resource_owner_mxid.to_ascii_lowercase().contains(&q);
+                            tab_ok && q_ok
+                        })
+                        .collect();
+                    if self.data.sort_desc {
+                        pooled_list.reverse();
+                    }
+                    for agent in pooled_list {
                         if agent.is_ended() {
                             visible_ended_count += 1;
                         }
@@ -2457,198 +3834,231 @@ impl HagencyWorkspace {
                             .unwrap_or_else(|| agent.agent_id.clone());
                         let pool = non_empty(&agent.pool_label)
                             .unwrap_or_else(|| agent.pool_id.clone());
-                        let act_b = if !agent.room_id.is_empty() {
-                            Some(("Open Chat".into(), RowAction::OpenChatRoom(agent.room_id.clone())))
-                        } else {
-                            None
-                        };
-                        cards.push(CardView {
+                        let state_txt = human_agent_state(&agent.state);
+                        cards.push(RowItemView {
+                            glyph: CircleGlyph::Robot,
+                            tone: if agent.is_ended() {
+                                IconTone::Muted
+                            } else if agent.state == "pending_approval" {
+                                IconTone::Warn
+                            } else {
+                                IconTone::Accent
+                            },
                             title: name,
-                            badge: Some(agent.state.clone()),
-                            subtitle: format!("Pool: {} · {}", pool, agent.definition.capability),
-                            meta: format!("Requested {} tokens", fmt_tokens(agent.requested_tokens)),
-                            act_a: Some(("Details".into(), RowAction::OpenPoolAgent(agent.id.clone()))),
-                            act_b,
-                            act_c: None,
+                            subtitle: state_txt.to_owned(),
+                            meta: format!("{pool} · {}", short_mxid(&agent.resource_owner_mxid)),
+                            cap_bar: None,
+                            cap_text: None,
+                            warn_pill: None,
+                            tag_a: None,
+                            tag_b: None,
+                            right_val: Some(format!("{} tokens", fmt_tokens(agent.requested_tokens))),
+                            status_pill: None,
+                            count_badge: None,
+                            chevron: true,
+                            row_tap: RowAction::OpenPoolAgent(agent.id.clone()),
+                            trailing: None,
+                            decision: None,
                         });
                     }
                     if matches!(filter, MyAgentsFilter::All | MyAgentsFilter::Local) {
                         for personal in &self.data.personal_agents {
                             let name = non_empty(&personal.display_name)
                                 .unwrap_or_else(|| personal.id.clone());
-                            let act_b = personal
-                                .owner_direct_room_id
-                                .clone()
-                                .map(|r| ("Open Chat".into(), RowAction::OpenChatRoom(r)));
-                            cards.push(CardView {
-                                title: format!("{name} (Personal)"),
-                                badge: non_empty(&personal.state),
+                            if !q.is_empty() && !name.to_ascii_lowercase().contains(&q) {
+                                continue;
+                            }
+                            cards.push(RowItemView {
+                                glyph: CircleGlyph::Device,
+                                tone: IconTone::Accent,
+                                title: name,
                                 subtitle: format!(
-                                    "{} · {}",
+                                    "Local · {} · {}",
                                     personal.provider.as_deref().unwrap_or("local"),
                                     personal.model.as_deref().unwrap_or("default")
                                 ),
-                                meta: personal.puppet_mxid.clone(),
-                                act_a: Some((
-                                    "Local Settings".into(),
-                                    RowAction::OpenLocalAgent(personal.id.clone()),
-                                )),
-                                act_b,
-                                act_c: None,
+                                meta: short_mxid(&personal.puppet_mxid).to_owned(),
+                                cap_bar: None,
+                                cap_text: None,
+                                warn_pill: None,
+                                tag_a: None,
+                                tag_b: None,
+                                right_val: non_empty(&personal.state),
+                                status_pill: None,
+                                count_badge: None,
+                                chevron: true,
+                                row_tap: RowAction::OpenLocalAgent(personal.id.clone()),
+                                trailing: None,
+                                decision: None,
                             });
                         }
                     }
                     (
                         "My Agents",
-                        "Your pooled agents and personal local agents.",
-                        Some("Local Agents"),
+                        "Your pooled Agents and personal local Agents.",
+                        Some("Local Agent"),
                         Some("Agent Spaces"),
-                        false,
+                        Some("Search Agents or pools"),
                         "No agents in this view",
                         "Switch filter tabs, browse Pools to apply, or open Local Agents.",
                         false,
                     )
                 }
                 Route::Approvals => {
+                    section_prefix = "PENDING APPROVALS";
                     for item in &self.data.shared_approvals {
-                        let (act_a, act_b) = if item.can_decide && item.decision.is_none() {
-                            (
-                                Some((
-                                    "Approve".into(),
-                                    RowAction::DecideSharedApproval {
-                                        id: item.id.clone(),
-                                        digest: item.digest.clone(),
-                                        decision: "allow_once",
-                                    },
-                                )),
-                                Some((
-                                    "Deny".into(),
-                                    RowAction::DecideSharedApproval {
-                                        id: item.id.clone(),
-                                        digest: item.digest.clone(),
-                                        decision: "deny",
-                                    },
-                                )),
-                            )
+                        let decision = if item.can_decide && item.decision.is_none() {
+                            Some((
+                                "Deny",
+                                RowAction::DecideSharedApproval {
+                                    id: item.id.clone(),
+                                    digest: item.digest.clone(),
+                                    decision: "deny",
+                                },
+                                "Approve",
+                                RowAction::DecideSharedApproval {
+                                    id: item.id.clone(),
+                                    digest: item.digest.clone(),
+                                    decision: "allow_once",
+                                },
+                            ))
                         } else {
-                            (None, None)
+                            None
                         };
-                        cards.push(CardView {
+                        cards.push(RowItemView {
+                            glyph: CircleGlyph::Shield,
+                            tone: if decision.is_some() {
+                                IconTone::Warn
+                            } else {
+                                IconTone::Muted
+                            },
                             title: item.title.clone(),
-                            badge: item.decision.clone().or_else(|| Some("Pending".into())),
                             subtitle: item.summary.clone(),
                             meta: item.room_id.clone(),
-                            act_a,
-                            act_b,
-                            act_c: None,
+                            cap_bar: None,
+                            cap_text: None,
+                            warn_pill: None,
+                            tag_a: None,
+                            tag_b: None,
+                            right_val: None,
+                            status_pill: item.decision.clone().or_else(|| Some("Pending".into())),
+                            count_badge: None,
+                            chevron: false,
+                            row_tap: RowAction::None,
+                            trailing: None,
+                            decision,
                         });
                     }
                     (
-                        "Approvals",
+                        "Work & Approvals",
                         "Pending tool and permission approvals awaiting your decision.",
                         None,
                         None,
-                        false,
+                        None,
                         "No pending approvals",
                         "You are all caught up.",
                         false,
                     )
                 }
-                Route::Accounts => {
-                    if let Some(inv) = &self.data.accounts {
-                        for acct in &inv.accounts {
-                            let label = acct
-                                .profile
-                                .clone()
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| acct.id.clone());
-                            cards.push(CardView {
-                                title: format!("{} · {}", acct.runtime, label),
-                                badge: Some(acct.readiness.to_string()),
-                                subtitle: format!("State: {} · Kind: {}", acct.state, acct.kind),
-                                meta: format!("{} visible resource(s)", acct.resource_count),
-                                act_a: Some((
-                                    "New Pool".into(),
-                                    RowAction::OpenCreatePoolForAccount(acct.id.clone()),
-                                )),
-                                act_b: None,
-                                act_c: None,
-                            });
-                        }
-                    }
-                    (
-                        "Coding Agents & Accounts",
-                        "Share Codex, Claude Code, or Octos on this computer as a resource pool.",
-                        Some("Sign In / Refresh Account"),
-                        Some("New Pool"),
-                        false,
-                        "No provider accounts enrolled",
-                        "Connect a local provider account on this computer to host pools.",
-                        false,
-                    )
-                }
                 Route::OwnerPools => {
+                    show_sort = true;
+                    section_prefix = "ALL POOLS";
+                    let pending_n = self.tab_badge_count(WorkspaceTab::OwnerRequests);
+                    if pending_n > 0 {
+                        show_context = true;
+                        context_lbl = "ON OTHER TABS";
+                        context_title = if pending_n == 1 {
+                            "1 Agent request to review".into()
+                        } else {
+                            format!("{pending_n} Agent requests to review")
+                        };
+                        context_sub = crate::i18n::tr("Review them under Agent Requests").to_owned();
+                        context_glyph = CircleGlyph::Shield;
+                        context_tone = IconTone::Warn;
+                        context_badge = Some(pending_n);
+                        context_chev = true;
+                        self.context_tap_action = RowAction::OpenOwnerRequests;
+                    }
                     if let Some(page) = &self.data.owner_resources {
-                        for res in &page.resources {
+                        let mut resources: Vec<&ResourceSummary> = page
+                            .resources
+                            .iter()
+                            .filter(|res| {
+                                let conn = self
+                                    .data
+                                    .owner_connections
+                                    .iter()
+                                    .find(|c| c.resource_id == res.id);
+                                let tab_ok = match self.data.owner_pools_filter {
+                                    OwnerPoolsFilter::All => true,
+                                    OwnerPoolsFilter::Draft => !res.published && conn.is_none(),
+                                    OwnerPoolsFilter::Published => res.published,
+                                    OwnerPoolsFilter::Connected => conn.is_some(),
+                                };
+                                let name = pool_display_name(res);
+                                let q_ok = q.is_empty()
+                                    || name.to_ascii_lowercase().contains(&q)
+                                    || res.model.to_ascii_lowercase().contains(&q)
+                                    || res.framework.to_ascii_lowercase().contains(&q);
+                                tab_ok && q_ok
+                            })
+                            .collect();
+                        resources.sort_by(|a, b| {
+                            let cmp = pool_display_name(a)
+                                .to_ascii_lowercase()
+                                .cmp(&pool_display_name(b).to_ascii_lowercase());
+                            if self.data.sort_desc { cmp.reverse() } else { cmp }
+                        });
+                        for res in resources {
                             let conn = self
                                 .data
                                 .owner_connections
                                 .iter()
                                 .find(|c| c.resource_id == res.id);
-                            let matches_tab = match self.data.owner_pools_filter {
-                                OwnerPoolsFilter::All => true,
-                                OwnerPoolsFilter::Draft => !res.published && conn.is_none(),
-                                OwnerPoolsFilter::Published => res.published,
-                                OwnerPoolsFilter::Connected => conn.is_some(),
-                            };
-                            if !matches_tab {
-                                continue;
-                            }
-                            let name = res
-                                .local_name
-                                .as_ref()
-                                .map(|n| n.name.clone())
-                                .filter(|n| !n.is_empty())
-                                .unwrap_or_else(|| format!("{} · {}", res.framework, res.model));
-                            let badge = if res.published {
-                                "Published"
+                            let name = pool_display_name(res);
+                            let req_count = self
+                                .data
+                                .owner_pending_requests
+                                .iter()
+                                .filter(|r| conn.is_some_and(|c| c.id == r.pool_id))
+                                .count();
+                            let status_pill = if res.published {
+                                Some("Published".into())
+                            } else if conn.is_none() {
+                                Some("Not connected".into())
                             } else {
-                                "Draft"
+                                Some("Connected".into())
                             };
-                            let conn_txt = conn
-                                .map(|c| format!("Connection: {}", c.state))
-                                .unwrap_or_else(|| "Not offered".into());
-                            let act_b = conn.map(|c| {
-                                (
-                                    "Sharing".into(),
-                                    RowAction::OpenNativeSheet(NativeSheetRequest::ReviewGrant {
-                                        contribution_id: c.id.clone(),
-                                        proposed_tokens: None,
-                                        proposed_per_request_tokens: None,
-                                        succession: None,
-                                        choose_people: false,
-                                    }),
-                                )
-                            });
-                            cards.push(CardView {
+                            let (cap_bar, cap_text) = resource_capacity_summary(res);
+                            cards.push(RowItemView {
+                                glyph: CircleGlyph::Folder,
+                                tone: IconTone::Accent,
                                 title: name,
-                                badge: Some(badge.into()),
-                                subtitle: format!("{} · {} · {}", res.framework, res.model, conn_txt),
-                                meta: format!("Capabilities: {}", res.capabilities.join(", ")),
-                                act_a: Some(("Manage".into(), RowAction::OpenResourceDetail(res.id.clone()))),
-                                act_b,
-                                act_c: None,
+                                subtitle: format!("{} · {}", title_case(&res.framework), res.model),
+                                meta: String::new(),
+                                cap_bar,
+                                cap_text,
+                                warn_pill: (req_count > 0).then(|| format!("Requests {req_count}")),
+                                tag_a: None,
+                                tag_b: None,
+                                right_val: None,
+                                status_pill: if req_count > 0 { None } else { status_pill },
+                                count_badge: (req_count > 0).then_some(req_count),
+                                chevron: true,
+                                row_tap: RowAction::OpenResourceDetail(res.id.clone()),
+                                trailing: None,
+                                decision: None,
                             });
                         }
                     }
                     (
-                        "My Pools",
-                        "Resources hosted from your local provider accounts.",
-                        Some("Review Adoption"),
-                        Some("Hosting"),
-                        false,
+                        "Resource Pools",
+                        "Share your coding agent's capacity. Agents can request a pool once you publish it.",
+                        Some("New"),
+                        Some("This Computer"),
+                        Some("Search pools or models"),
                         "No pools match this filter",
-                        "Try another filter, review local adoption, or create a pool under Accounts.",
+                        "Try another filter or create a new pool from Coding Agents.",
                         self.data
                             .owner_resources
                             .as_ref()
@@ -2656,101 +4066,161 @@ impl HagencyWorkspace {
                     )
                 }
                 Route::OwnerRequests => {
-                    for req in &self.data.owner_requests {
-                        let matches_tab = match self.data.owner_requests_filter {
-                            OwnerRequestsFilter::All => true,
-                            OwnerRequestsFilter::Pending => req.can_decide || req.state == "pending_approval",
-                            OwnerRequestsFilter::Active => !req.is_ended() && !req.can_decide && req.state != "pending_approval",
-                            OwnerRequestsFilter::Ended => req.is_ended(),
-                        };
-                        if !matches_tab {
-                            continue;
-                        }
+                    show_sort = true;
+                    sort_is_time = true;
+                    let pending_mode = matches!(
+                        self.data.owner_requests_filter,
+                        OwnerRequestsFilter::Pending | OwnerRequestsFilter::All
+                    );
+                    section_prefix = if pending_mode {
+                        "NEEDS YOUR DECISION"
+                    } else {
+                        "AGENT REQUESTS"
+                    };
+                    let mut reqs: Vec<&PoolAgentItem> = self
+                        .data
+                        .owner_requests
+                        .iter()
+                        .filter(|req| {
+                            let tab_ok = match self.data.owner_requests_filter {
+                                OwnerRequestsFilter::All => true,
+                                OwnerRequestsFilter::Pending => {
+                                    req.can_decide || req.state == "pending_approval"
+                                }
+                                OwnerRequestsFilter::Active => {
+                                    !req.is_ended()
+                                        && !req.can_decide
+                                        && req.state != "pending_approval"
+                                }
+                                OwnerRequestsFilter::Ended => {
+                                    req.is_ended() && req.state != "expired"
+                                }
+                                OwnerRequestsFilter::Expired => req.state == "expired",
+                            };
+                            let q_ok = q.is_empty()
+                                || req.definition.name.to_ascii_lowercase().contains(&q)
+                                || req.manager_mxid.to_ascii_lowercase().contains(&q)
+                                || req.pool_label.to_ascii_lowercase().contains(&q);
+                            tab_ok && q_ok
+                        })
+                        .collect();
+                    if self.data.sort_desc {
+                        reqs.reverse();
+                    }
+                    let mut has_pending_decision = false;
+                    for req in reqs {
                         let name = non_empty(&req.definition.name)
                             .unwrap_or_else(|| req.agent_id.clone());
-                        let (act_a, act_b) = if req.can_decide {
-                            (
-                                Some((
-                                    "Approve".into(),
-                                    RowAction::DecidePoolAgent {
-                                        request_id: req.id.clone(),
-                                        revision: req.revision,
-                                        approve: true,
-                                    },
-                                )),
-                                Some((
-                                    "Reject".into(),
-                                    RowAction::DecidePoolAgent {
-                                        request_id: req.id.clone(),
-                                        revision: req.revision,
-                                        approve: false,
-                                    },
-                                )),
-                            )
+                        let decision = if req.can_decide {
+                            has_pending_decision = true;
+                            Some((
+                                "Decline",
+                                RowAction::DecidePoolAgent {
+                                    request_id: req.id.clone(),
+                                    revision: req.revision,
+                                    approve: false,
+                                },
+                                "Approve",
+                                RowAction::DecidePoolAgent {
+                                    request_id: req.id.clone(),
+                                    revision: req.revision,
+                                    approve: true,
+                                },
+                            ))
                         } else {
-                            (None, None)
+                            None
                         };
-                        cards.push(CardView {
+                        let req_amt = fmt_millions(req.requested_tokens.max(0) as u64);
+                        cards.push(RowItemView {
+                            glyph: CircleGlyph::Robot,
+                            tone: if req.can_decide {
+                                IconTone::Warn
+                            } else if req.is_ended() {
+                                IconTone::Muted
+                            } else {
+                                IconTone::Accent
+                            },
                             title: name,
-                            badge: Some(req.state.clone()),
-                            subtitle: format!("Requester {} · Pool {}", req.manager_mxid, req.pool_label),
-                            meta: format!("Requested {} tokens", fmt_tokens(req.requested_tokens)),
-                            act_a,
-                            act_b,
-                            act_c: Some(("Inspect".into(), RowAction::OpenPoolAgent(req.id.clone()))),
+                            subtitle: format!("Requests {req_amt} · from {}", short_mxid(&req.manager_mxid)),
+                            meta: non_empty(&req.pool_label).unwrap_or_else(|| req.pool_id.clone()),
+                            cap_bar: None,
+                            cap_text: None,
+                            warn_pill: None,
+                            tag_a: None,
+                            tag_b: None,
+                            right_val: if req.can_decide {
+                                None
+                            } else {
+                                Some(human_agent_state(&req.state).to_owned())
+                            },
+                            status_pill: None,
+                            count_badge: None,
+                            chevron: true,
+                            row_tap: RowAction::OpenPoolAgent(req.id.clone()),
+                            trailing: None,
+                            decision,
                         });
+                    }
+                    if has_pending_decision {
+                        footnote = Some(
+                            "Approving gives that Agent the amount it asked for from the pool. Declining closes the request.",
+                        );
                     }
                     (
                         "Agent Requests",
-                        "Incoming requests from applicants to run agents on your pools.",
+                        "Agents asking to use your resource pools",
                         None,
                         None,
-                        false,
+                        Some("Search Agents, people or pools"),
                         "No agent requests match this filter",
                         "Incoming pool applications will appear here.",
                         false,
                     )
                 }
                 Route::AdminAdmission => {
+                    section_prefix = "ADMISSION QUEUE";
                     for item in &self.data.admin_admission {
-                        let (act_a, act_b) = if item.can_decide {
-                            (
-                                Some((
-                                    "Admit".into(),
-                                    RowAction::DecideAdmission {
-                                        request_id: item.id.clone(),
-                                        revision: item.revision,
-                                        approve: true,
-                                    },
-                                )),
-                                Some((
-                                    "Reject".into(),
-                                    RowAction::DecideAdmission {
-                                        request_id: item.id.clone(),
-                                        revision: item.revision,
-                                        approve: false,
-                                    },
-                                )),
-                            )
-                        } else {
-                            (None, None)
-                        };
-                        let act_c = if !item.contribution_id.is_empty() {
+                        let decision = if item.can_decide {
                             Some((
-                                "Connection".into(),
-                                RowAction::OpenConnectionDetail(item.contribution_id.clone()),
+                                "Reject",
+                                RowAction::DecideAdmission {
+                                    request_id: item.id.clone(),
+                                    revision: item.revision,
+                                    approve: false,
+                                },
+                                "Admit",
+                                RowAction::DecideAdmission {
+                                    request_id: item.id.clone(),
+                                    revision: item.revision,
+                                    approve: true,
+                                },
                             ))
                         } else {
                             None
                         };
-                        cards.push(CardView {
+                        let row_tap = if !item.contribution_id.is_empty() {
+                            RowAction::OpenConnectionDetail(item.contribution_id.clone())
+                        } else {
+                            RowAction::None
+                        };
+                        cards.push(RowItemView {
+                            glyph: CircleGlyph::Shield,
+                            tone: if item.can_decide { IconTone::Warn } else { IconTone::Accent },
                             title: item.label.clone(),
-                            badge: Some(item.state.clone()),
-                            subtitle: format!("Owner {}", item.owner_mxid),
+                            subtitle: format!("Owner {}", short_mxid(&item.owner_mxid)),
                             meta: format!("Request {}", item.id),
-                            act_a,
-                            act_b,
-                            act_c,
+                            cap_bar: None,
+                            cap_text: None,
+                            warn_pill: None,
+                            tag_a: None,
+                            tag_b: None,
+                            right_val: None,
+                            status_pill: Some(item.state.clone()),
+                            count_badge: None,
+                            chevron: !item.contribution_id.is_empty(),
+                            row_tap,
+                            trailing: None,
+                            decision,
                         });
                     }
                     let toggle_label = if self.data.admin_admission_needs_action {
@@ -2763,22 +4233,33 @@ impl HagencyWorkspace {
                         "Approve or reject resource connection offers from owners.",
                         Some(toggle_label),
                         None,
-                        false,
+                        None,
                         "Admission queue is empty",
                         "No resource admission requests match this filter.",
                         self.data.admin_admission_next.is_some(),
                     )
                 }
                 Route::AdminConnections => {
+                    section_prefix = "CONNECTIONS";
                     for conn in &self.data.admin_connections {
-                        cards.push(CardView {
+                        cards.push(RowItemView {
+                            glyph: CircleGlyph::Link,
+                            tone: IconTone::Accent,
                             title: non_empty(&conn.label).unwrap_or_else(|| conn.id.clone()),
-                            badge: Some(conn.state.clone()),
-                            subtitle: format!("Owner {} · Runtime {}", conn.owner_mxid, conn.runtime),
+                            subtitle: format!("Owner {} · {}", short_mxid(&conn.owner_mxid), title_case(&conn.runtime)),
                             meta: format!("Resource {} · Rev {}", conn.resource_id, conn.revision),
-                            act_a: Some(("Inspect".into(), RowAction::OpenConnectionDetail(conn.id.clone()))),
-                            act_b: None,
-                            act_c: None,
+                            cap_bar: None,
+                            cap_text: None,
+                            warn_pill: None,
+                            tag_a: None,
+                            tag_b: None,
+                            right_val: None,
+                            status_pill: Some(conn.state.clone()),
+                            count_badge: None,
+                            chevron: true,
+                            row_tap: RowAction::OpenConnectionDetail(conn.id.clone()),
+                            trailing: None,
+                            decision: None,
                         });
                     }
                     (
@@ -2786,108 +4267,423 @@ impl HagencyWorkspace {
                         "Verify, resume, or revoke live server resource connections.",
                         None,
                         None,
-                        false,
+                        None,
                         "No resource connections",
                         "Admitted owner pools will appear here.",
                         self.data.admin_connections_next.is_some(),
                     )
                 }
-                _ => ("", "", None, None, false, "", "", false),
+                _ => ("", "", None, None, None, "", "", false),
             };
 
+        // Header.
         self.view
-            .label(cx, ids!(body_scroll.list_page.list_header.head_text.list_title))
+            .label(cx, ids!(body_scroll.page_col.list_page.list_header.head_top.list_title))
             .set_text(cx, crate::i18n::tr(title));
         self.view
-            .label(cx, ids!(body_scroll.list_page.list_header.head_text.list_subtitle))
+            .label(cx, ids!(body_scroll.page_col.list_page.list_header.list_subtitle))
             .set_text(cx, crate::i18n::tr(subtitle));
 
-        let pbtn = self.view.button(cx, ids!(body_scroll.list_page.list_header.list_primary_btn));
+        let pbtn = self
+            .view
+            .button(cx, ids!(body_scroll.page_col.list_page.list_header.head_top.list_primary_btn));
         if let Some(txt) = primary_btn {
             pbtn.set_visible(cx, true);
-            pbtn.set_text(cx, crate::i18n::tr(txt));
+            pbtn.set_text(cx, tr_header_action(txt));
         } else {
             pbtn.set_visible(cx, false);
         }
-        let sbtn = self.view.button(cx, ids!(body_scroll.list_page.list_header.list_secondary_btn));
+        let sbtn = self.view.button(
+            cx,
+            ids!(body_scroll.page_col.list_page.list_header.head_top.list_secondary_btn),
+        );
         if let Some(txt) = secondary_btn {
             sbtn.set_visible(cx, true);
             sbtn.set_text(cx, crate::i18n::tr(txt));
         } else {
             sbtn.set_visible(cx, false);
         }
+
+        // Context card ("THIS COMPUTER" / "ON OTHER TABS").
         self.view
-            .view(cx, ids!(body_scroll.list_page.filter_row))
-            .set_visible(cx, show_filter);
+            .view(cx, ids!(body_scroll.page_col.list_page.context_section))
+            .set_visible(cx, show_context);
+        if show_context {
+            self.view
+                .label(cx, ids!(body_scroll.page_col.list_page.context_section.context_label))
+                .set_text(cx, crate::i18n::tr(context_lbl));
+            self.set_circle_icon(
+                cx,
+                ids!(body_scroll.page_col.list_page.context_section.context_card.context_row.tap.icon),
+                context_glyph,
+                context_tone,
+            );
+            self.view
+                .label(
+                    cx,
+                    ids!(body_scroll.page_col.list_page.context_section.context_card.context_row.tap.text_col.title),
+                )
+                .set_text(cx, &context_title);
+            self.view
+                .label(
+                    cx,
+                    ids!(body_scroll.page_col.list_page.context_section.context_card.context_row.tap.text_col.subtitle),
+                )
+                .set_text(cx, &context_sub);
+            let cbadge = self.view.view(
+                cx,
+                ids!(body_scroll.page_col.list_page.context_section.context_card.context_row.tap.badge),
+            );
+            if let Some(n) = context_badge {
+                cbadge.set_visible(cx, true);
+                self.view
+                    .label(
+                        cx,
+                        ids!(body_scroll.page_col.list_page.context_section.context_card.context_row.tap.badge.text),
+                    )
+                    .set_text(cx, &n.to_string());
+            } else {
+                cbadge.set_visible(cx, false);
+            }
+            self.view
+                .widget(
+                    cx,
+                    ids!(body_scroll.page_col.list_page.context_section.context_card.context_row.tap.chev),
+                )
+                .set_visible(cx, context_chev);
+            let cbtn = self.view.button(
+                cx,
+                ids!(body_scroll.page_col.list_page.context_section.context_card.context_row.action_btn),
+            );
+            if let Some(lbl) = context_btn {
+                cbtn.set_visible(cx, true);
+                cbtn.set_text(cx, crate::i18n::tr(lbl));
+            } else {
+                cbtn.set_visible(cx, false);
+            }
+        }
+
+        // Search row.
+        let search_row = self.view.view(cx, ids!(body_scroll.page_col.list_page.search_row));
+        if let Some(ph) = search_placeholder {
+            search_row.set_visible(cx, true);
+            self.view
+                .text_input(cx, ids!(body_scroll.page_col.list_page.search_row.search_input))
+                .set_empty_text(cx, crate::i18n::tr(ph).to_owned());
+            self.view
+                .button(cx, ids!(body_scroll.page_col.list_page.search_row.search_clear))
+                .set_visible(cx, !self.data.search_query.is_empty());
+        } else {
+            search_row.set_visible(cx, false);
+        }
+
+        // Uppercase section heading + sort toggle.
+        let sec_txt = if section_prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{} · {}", crate::i18n::tr(section_prefix), cards.len())
+        };
+        self.view
+            .label(cx, ids!(body_scroll.page_col.list_page.section_head.section_label))
+            .set_text(cx, &sec_txt);
+        let sort_btn = self
+            .view
+            .button(cx, ids!(body_scroll.page_col.list_page.section_head.sort_btn));
+        sort_btn.set_visible(cx, show_sort);
+        if show_sort {
+            let sort_lbl = match (sort_is_time, self.data.sort_desc) {
+                (true, false) => crate::i18n::tr("Newest first ⌄"),
+                (true, true) => crate::i18n::tr("Oldest first ⌄"),
+                (false, false) => crate::i18n::tr("Name A–Z ⌄"),
+                (false, true) => crate::i18n::tr("Name Z–A ⌄"),
+            };
+            sort_btn.set_text(cx, sort_lbl);
+        }
 
         let is_empty = cards.is_empty();
         self.view
-            .view(cx, ids!(body_scroll.list_page.empty_card))
+            .view(cx, ids!(body_scroll.page_col.list_page.empty_card))
             .set_visible(cx, is_empty);
+        self.view
+            .view(cx, ids!(body_scroll.page_col.list_page.list_card))
+            .set_visible(cx, !is_empty);
         if is_empty {
             self.view
-                .label(cx, ids!(body_scroll.list_page.empty_card.empty_title))
+                .label(cx, ids!(body_scroll.page_col.list_page.empty_card.empty_title))
                 .set_text(cx, crate::i18n::tr(empty_title));
             self.view
-                .label(cx, ids!(body_scroll.list_page.empty_card.empty_hint))
+                .label(cx, ids!(body_scroll.page_col.list_page.empty_card.empty_hint))
                 .set_text(cx, crate::i18n::tr(empty_hint));
         }
 
         for (idx, row_id) in ROW_IDS.iter().enumerate() {
-            let card_view = self.view.view(cx, &[id!(body_scroll), id!(list_page), *row_id]);
+            let row_view = self
+                .view
+                .view(cx, &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id]);
             if let Some(card) = cards.get(idx) {
-                card_view.set_visible(cx, true);
+                row_view.set_visible(cx, true);
                 self.view
-                    .label(cx, &[id!(body_scroll), id!(list_page), *row_id, id!(head), id!(title)])
+                    .widget(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(divider)],
+                    )
+                    .set_visible(cx, idx > 0);
+                self.set_circle_icon(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap), id!(top_line), id!(icon)],
+                    card.glyph,
+                    card.tone,
+                );
+                self.view
+                    .label(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap), id!(top_line), id!(text_col), id!(title)],
+                    )
                     .set_text(cx, &card.title);
-                let badge = self.view.view(cx, &[id!(body_scroll), id!(list_page), *row_id, id!(head), id!(badge)]);
-                if let Some(b) = &card.badge {
-                    badge.set_visible(cx, true);
-                    self.view
-                        .label(cx, &[id!(body_scroll), id!(list_page), *row_id, id!(head), id!(badge), id!(badge_text)])
-                        .set_text(cx, b);
-                } else {
-                    badge.set_visible(cx, false);
-                }
-                let sub = self.view.label(cx, &[id!(body_scroll), id!(list_page), *row_id, id!(subtitle)]);
+                let sub = self.view.label(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap), id!(top_line), id!(text_col), id!(subtitle)],
+                );
                 sub.set_visible(cx, !card.subtitle.is_empty());
                 sub.set_text(cx, &card.subtitle);
-                let meta = self.view.label(cx, &[id!(body_scroll), id!(list_page), *row_id, id!(meta)]);
+                let meta = self.view.label(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap), id!(top_line), id!(text_col), id!(meta)],
+                );
                 meta.set_visible(cx, !card.meta.is_empty());
                 meta.set_text(cx, &card.meta);
 
-                let has_acts = card.act_a.is_some() || card.act_b.is_some() || card.act_c.is_some();
-                self.view
-                    .view(cx, &[id!(body_scroll), id!(list_page), *row_id, id!(actions)])
-                    .set_visible(cx, has_acts);
+                let rval = self.view.label(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap), id!(top_line), id!(right_val)],
+                );
+                if let Some(txt) = &card.right_val {
+                    rval.set_visible(cx, true);
+                    rval.set_text(cx, txt);
+                } else {
+                    rval.set_visible(cx, false);
+                }
 
-                let mut binding = RowBinding::default();
-                for (slot_id, opt, target) in [
-                    (id!(act_a), &card.act_a, &mut binding.act_a),
-                    (id!(act_b), &card.act_b, &mut binding.act_b),
-                    (id!(act_c), &card.act_c, &mut binding.act_c),
-                ] {
-                    let btn = self.view.button(
+                let spill = self.view.view(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap), id!(top_line), id!(status_pill)],
+                );
+                if let Some(txt) = &card.status_pill {
+                    spill.set_visible(cx, true);
+                    self.view
+                        .label(
+                            cx,
+                            &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap), id!(top_line), id!(status_pill), id!(text)],
+                        )
+                        .set_text(cx, txt);
+                } else {
+                    spill.set_visible(cx, false);
+                }
+
+                let cbadge = self.view.view(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap), id!(top_line), id!(count_badge)],
+                );
+                if let Some(n) = card.count_badge {
+                    cbadge.set_visible(cx, true);
+                    self.view
+                        .label(
+                            cx,
+                            &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap), id!(top_line), id!(count_badge), id!(text)],
+                        )
+                        .set_text(cx, &n.to_string());
+                } else {
+                    cbadge.set_visible(cx, false);
+                }
+
+                self.view
+                    .widget(
                         cx,
-                        &[id!(body_scroll), id!(list_page), *row_id, id!(actions), slot_id],
+                        &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap), id!(top_line), id!(chev)],
+                    )
+                    .set_visible(cx, card.chevron);
+
+                // Capacity bar (Owner pools).
+                let cap_wrap = self.view.view(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap), id!(cap_wrap)],
+                );
+                if let (Some(frac), Some(txt)) = (card.cap_bar, &card.cap_text) {
+                    cap_wrap.set_visible(cx, true);
+                    let mut bar = self.view.widget(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap), id!(cap_wrap), id!(bar)],
                     );
-                    if let Some((txt, act)) = opt {
-                        btn.set_visible(cx, true);
-                        btn.set_text(cx, crate::i18n::tr(txt));
-                        *target = act.clone();
-                    } else {
-                        btn.set_visible(cx, false);
+                    script_apply_eval!(cx, bar, { draw_bg +: { progress: #(frac) } });
+                    self.view
+                        .label(
+                            cx,
+                            &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap), id!(cap_wrap), id!(cap_text)],
+                        )
+                        .set_text(cx, txt);
+                } else {
+                    cap_wrap.set_visible(cx, false);
+                }
+
+                // Warning pill ("Requests 1") aligned flush left under capacity bar, & capability tags under text.
+                let warn_wrap = self.view.view(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap), id!(warn_wrap)],
+                );
+                if let Some(txt) = &card.warn_pill {
+                    warn_wrap.set_visible(cx, true);
+                    let wp = self.view.view(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap), id!(warn_wrap), id!(warn_pill)],
+                    );
+                    wp.set_visible(cx, true);
+                    self.view
+                        .label(
+                            cx,
+                            &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap), id!(warn_wrap), id!(warn_pill), id!(text)],
+                        )
+                        .set_text(cx, txt);
+                } else {
+                    warn_wrap.set_visible(cx, false);
+                }
+
+                let has_tags = card.tag_a.is_some() || card.tag_b.is_some();
+                self.view
+                    .view(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap), id!(tags_row)],
+                    )
+                    .set_visible(cx, has_tags);
+                if has_tags {
+                    for (tag_id, opt) in [(id!(tag_a), &card.tag_a), (id!(tag_b), &card.tag_b)] {
+                        let tv = self.view.view(
+                            cx,
+                            &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap), id!(tags_row), tag_id],
+                        );
+                        if let Some(txt) = opt {
+                            tv.set_visible(cx, true);
+                            self.view
+                                .label(
+                                    cx,
+                                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(row_tap), id!(tags_row), tag_id, id!(text)],
+                                )
+                                .set_text(cx, &title_case(txt));
+                        } else {
+                            tv.set_visible(cx, false);
+                        }
                     }
                 }
+
+                let mut binding = RowBinding {
+                    row_tap: card.row_tap.clone(),
+                    ..Default::default()
+                };
+
+                // Trailing soft pill button ("Request", etc.).
+                let tbtn = self.view.button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(main_row), id!(trailing_btn)],
+                );
+                if let Some((lbl, act)) = &card.trailing {
+                    tbtn.set_visible(cx, true);
+                    tbtn.set_text(cx, crate::i18n::tr(lbl));
+                    binding.trailing = act.clone();
+                } else {
+                    tbtn.set_visible(cx, false);
+                }
+
+                // Side-by-side Decline / Approve pill buttons.
+                let dec_row = self.view.view(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(decision_row)],
+                );
+                if let Some((dec_lbl, dec_act, app_lbl, app_act)) = &card.decision {
+                    dec_row.set_visible(cx, true);
+                    self.view
+                        .button(
+                            cx,
+                            &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(decision_row), id!(decline_btn)],
+                        )
+                        .set_text(cx, crate::i18n::tr(dec_lbl));
+                    self.view
+                        .button(
+                            cx,
+                            &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_card), *row_id, id!(decision_row), id!(approve_btn)],
+                        )
+                        .set_text(cx, crate::i18n::tr(app_lbl));
+                    binding.decline = dec_act.clone();
+                    binding.approve = app_act.clone();
+                } else {
+                    dec_row.set_visible(cx, false);
+                }
+
                 self.rows.push(binding);
             } else {
-                card_view.set_visible(cx, false);
+                row_view.set_visible(cx, false);
             }
         }
+
+        let fn_lbl = self
+            .view
+            .label(cx, ids!(body_scroll.page_col.list_page.list_footnote));
+        if let Some(txt) = footnote {
+            fn_lbl.set_visible(cx, true);
+            fn_lbl.set_text(cx, crate::i18n::tr(txt));
+        } else {
+            fn_lbl.set_visible(cx, false);
+        }
+
+        // Secondary "YOUR POOLS" card below Owner Requests (matches 72-requests.png).
+        let show_your_pools = matches!(self.route, Route::OwnerRequests)
+            && self
+                .data
+                .owner_resources
+                .as_ref()
+                .is_some_and(|p| !p.resources.is_empty());
         self.view
-            .button(cx, ids!(body_scroll.list_page.load_more_btn))
+            .view(cx, ids!(body_scroll.page_col.list_page.owner_pools_summary))
+            .set_visible(cx, show_your_pools);
+        if show_your_pools
+            && let Some(page) = &self.data.owner_resources
+        {
+            for (idx, op_id) in OWNER_POOL_MINI_IDS.iter().enumerate() {
+                let row = self.view.navigation_bar_button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(owner_pools_summary), id!(card), *op_id],
+                );
+                if let Some(res) = page.resources.get(idx) {
+                    row.set_visible(cx, true);
+                    self.set_circle_icon(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(list_page), id!(owner_pools_summary), id!(card), *op_id, id!(icon)],
+                        CircleGlyph::Folder,
+                        IconTone::Accent,
+                    );
+                    self.view
+                        .label(
+                            cx,
+                            &[id!(body_scroll), id!(page_col), id!(list_page), id!(owner_pools_summary), id!(card), *op_id, id!(text_col), id!(title)],
+                        )
+                        .set_text(cx, &pool_display_name(res));
+                    let sub = self.view.label(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(list_page), id!(owner_pools_summary), id!(card), *op_id, id!(text_col), id!(subtitle)],
+                    );
+                    sub.set_visible(cx, true);
+                    sub.set_text(cx, &format!("{} · {}", title_case(&res.framework), res.model));
+                    self.owner_mini_pool_ids.push(res.id.clone());
+                } else {
+                    row.set_visible(cx, false);
+                }
+            }
+        }
+
+        self.view
+            .button(cx, ids!(body_scroll.page_col.list_page.load_more_btn))
             .set_visible(cx, has_more);
-        let remove_btn = self.view.button(cx, ids!(body_scroll.list_page.remove_ended_btn));
+        let remove_btn = self
+            .view
+            .button(cx, ids!(body_scroll.page_col.list_page.remove_ended_btn));
         let show_remove = matches!(self.route, Route::MyAgents) && visible_ended_count > 0;
         remove_btn.set_visible(cx, show_remove);
         if show_remove {
@@ -2906,33 +4702,39 @@ impl HagencyWorkspace {
         };
         let Some(pool) = self.data.pools.iter().find(|p| &p.id == pool_id) else {
             self.view
-                .label(cx, ids!(body_scroll.pool_apply_page.summary.pa_title))
+                .label(cx, ids!(body_scroll.page_col.pool_apply_page.summary.pa_title))
                 .set_text(cx, crate::i18n::tr("Loading pool…"));
             return;
         };
         self.view
-            .label(cx, ids!(body_scroll.pool_apply_page.summary.pa_title))
-            .set_text(cx, &format!("Apply to {}", pool.label));
+            .label(cx, ids!(body_scroll.page_col.pool_apply_page.summary.pa_title))
+            .set_text(cx, &format!("Request from {}", pool.label));
         let limit_str = pool
             .effective_request_limit()
-            .map(|l| format!("Max per request: {} tokens", fmt_tokens(l)))
+            .map(|l| format!("Up to {} per request", fmt_millions(l as u64)))
             .unwrap_or_else(|| "Published limit unavailable".into());
         self.view
-            .label(cx, ids!(body_scroll.pool_apply_page.summary.pa_meta))
-            .set_text(cx, &format!("{} · Owner {} · {}", pool.runtime, pool.owner_mxid, limit_str));
+            .label(cx, ids!(body_scroll.page_col.pool_apply_page.summary.pa_meta))
+            .set_text(
+                cx,
+                &format!("{} · Owner {} · {}", title_case(&pool.runtime), short_mxid(&pool.owner_mxid), limit_str),
+            );
 
         let recurring = pool.calendar.is_some() || pool.renewal_mode.is_some();
         self.view
-            .view(cx, ids!(body_scroll.pool_apply_page.form.pa_renewal_row))
+            .view(cx, ids!(body_scroll.page_col.pool_apply_page.form.pa_renewal_row))
             .set_visible(cx, recurring);
         if recurring {
             let mode_str = match self.apply_draft.renewal_mode {
-                Some(RenewalMode::Automatic) => "Selected: Automatic",
-                Some(RenewalMode::Owner) => "Selected: Owner approval",
+                Some(RenewalMode::Automatic) => "Automatic",
+                Some(RenewalMode::Owner) => "Owner approval",
                 None => "Pool default",
             };
             self.view
-                .label(cx, ids!(body_scroll.pool_apply_page.form.pa_renewal_row.pa_renew_state))
+                .label(
+                    cx,
+                    ids!(body_scroll.page_col.pool_apply_page.form.pa_renewal_row.pa_renew_state),
+                )
                 .set_text(cx, mode_str);
         }
 
@@ -2942,7 +4744,7 @@ impl HagencyWorkspace {
             .clone()
             .unwrap_or_else(|| limit_str);
         self.view
-            .label(cx, ids!(body_scroll.pool_apply_page.form.pa_validation))
+            .label(cx, ids!(body_scroll.page_col.pool_apply_page.form.pa_validation))
             .set_text(cx, &hint);
     }
 
@@ -2950,92 +4752,132 @@ impl HagencyWorkspace {
         self.topup_rows.clear();
         let Some(detail) = self.data.agent_detail.as_ref() else {
             self.view
-                .label(cx, ids!(body_scroll.agent_detail_page.summary.ad_title))
+                .label(cx, ids!(body_scroll.page_col.agent_detail_page.summary.ad_title))
                 .set_text(cx, crate::i18n::tr("Loading pool agent…"));
             return;
         };
         let item = &detail.item;
         let name = non_empty(&item.definition.name).unwrap_or_else(|| item.agent_id.clone());
         self.view
-            .label(cx, ids!(body_scroll.agent_detail_page.summary.ad_title))
+            .label(cx, ids!(body_scroll.page_col.agent_detail_page.summary.ad_title))
             .set_text(cx, &name);
-        let runtime_summary = detail
-            .status
-            .as_ref()
-            .map(|_| "Live status observed")
-            .unwrap_or("Status pending");
         self.view
-            .label(cx, ids!(body_scroll.agent_detail_page.summary.ad_meta))
+            .label(cx, ids!(body_scroll.page_col.agent_detail_page.summary.ad_meta))
             .set_text(
                 cx,
                 &format!(
-                    "State: {} · Pool: {} · Capability: {} · {}",
-                    item.state, item.pool_label, item.definition.capability, runtime_summary
+                    "{} · {} · {}",
+                    human_agent_state(&item.state),
+                    non_empty(&item.pool_label).unwrap_or_else(|| item.pool_id.clone()),
+                    item.definition.capability,
                 ),
             );
-        let budget_txt = if let Some(b) = &detail.budget {
+
+        let (frac, budget_txt) = if let Some(b) = &detail.budget {
+            let frac = if b.effective_ceiling_tokens > 0 {
+                (b.known_consumed_tokens.max(0) as f64 / b.effective_ceiling_tokens as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let rem = b
                 .native_remaining_tokens
-                .map(fmt_tokens)
+                .map(|r| fmt_millions(r.max(0) as u64))
                 .unwrap_or_else(|| "unknown".into());
-            format!(
-                "Ceiling: {} · Used: {} · Remaining: {}",
-                fmt_tokens(b.effective_ceiling_tokens),
-                fmt_tokens(b.known_consumed_tokens),
-                rem
+            (
+                frac,
+                format!(
+                    "Used {} · Left {} of {}",
+                    fmt_millions(b.known_consumed_tokens.max(0) as u64),
+                    rem,
+                    fmt_millions(b.effective_ceiling_tokens.max(0) as u64),
+                ),
             )
         } else {
-            format!("Requested: {} tokens", fmt_tokens(item.requested_tokens))
+            (
+                0.0,
+                format!("Requested {} tokens", fmt_tokens(item.requested_tokens)),
+            )
         };
+        let mut bar = self
+            .view
+            .widget(cx, ids!(body_scroll.page_col.agent_detail_page.summary.ad_budget_bar));
+        script_apply_eval!(cx, bar, { draw_bg +: { progress: #(frac) } });
         self.view
-            .label(cx, ids!(body_scroll.agent_detail_page.summary.ad_budget))
+            .label(cx, ids!(body_scroll.page_col.agent_detail_page.summary.ad_budget))
             .set_text(cx, &budget_txt);
 
         self.view
-            .button(cx, ids!(body_scroll.agent_detail_page.summary.ad_actions.ad_open_chat))
+            .button(cx, ids!(body_scroll.page_col.agent_detail_page.summary.ad_actions.ad_open_chat))
             .set_visible(cx, !item.room_id.is_empty());
         self.view
-            .button(cx, ids!(body_scroll.agent_detail_page.summary.ad_actions.ad_approve))
+            .button(cx, ids!(body_scroll.page_col.agent_detail_page.summary.ad_actions.ad_approve))
             .set_visible(cx, item.can_decide);
         self.view
-            .button(cx, ids!(body_scroll.agent_detail_page.summary.ad_actions.ad_reject))
+            .button(cx, ids!(body_scroll.page_col.agent_detail_page.summary.ad_actions.ad_reject))
             .set_visible(cx, item.can_decide);
         self.view
-            .button(cx, ids!(body_scroll.agent_detail_page.summary.ad_actions.ad_renew))
+            .button(cx, ids!(body_scroll.page_col.agent_detail_page.summary.ad_actions.ad_renew))
             .set_visible(cx, item.can_renew);
         self.view
-            .button(cx, ids!(body_scroll.agent_detail_page.summary.ad_actions.ad_reallocate))
+            .button(cx, ids!(body_scroll.page_col.agent_detail_page.summary.ad_actions.ad_reallocate))
             .set_visible(cx, item.can_reallocate && item.current_grant_revision.is_some());
         self.view
-            .button(cx, ids!(body_scroll.agent_detail_page.summary.ad_actions.ad_stop))
+            .button(cx, ids!(body_scroll.page_col.agent_detail_page.summary.ad_actions.ad_stop))
             .set_visible(cx, item.can_stop_supply || item.can_cancel);
         self.view
-            .button(cx, ids!(body_scroll.agent_detail_page.summary.ad_actions.ad_remove_ended))
+            .button(cx, ids!(body_scroll.page_col.agent_detail_page.summary.ad_actions.ad_remove_ended))
             .set_visible(cx, item.is_ended() && !self.data.hidden_agents.is_hidden(item));
 
-        let show_topup_form = detail.budget.as_ref().is_some_and(|b| b.can_request || b.can_owner_fund);
+        let show_topup_form = detail
+            .budget
+            .as_ref()
+            .is_some_and(|b| b.can_request || b.can_owner_fund);
         self.view
-            .view(cx, ids!(body_scroll.agent_detail_page.topup_panel))
+            .view(cx, ids!(body_scroll.page_col.agent_detail_page.topup_section))
             .set_visible(cx, show_topup_form || !detail.topups.is_empty());
         self.view
-            .view(cx, ids!(body_scroll.agent_detail_page.topup_panel.topup_form))
+            .view(
+                cx,
+                ids!(body_scroll.page_col.agent_detail_page.topup_section.topup_panel.topup_form),
+            )
             .set_visible(cx, show_topup_form);
 
         for (idx, sub_id) in TOPUP_IDS.iter().enumerate() {
-            let row = self.view.view(cx, &[id!(body_scroll), id!(agent_detail_page), id!(topup_panel), *sub_id]);
+            let row = self.view.view(
+                cx,
+                &[id!(body_scroll), id!(page_col), id!(agent_detail_page), id!(topup_section), id!(topup_panel), *sub_id],
+            );
             if let Some(tu) = detail.topups.get(idx) {
                 row.set_visible(cx, true);
                 self.view
-                    .label(cx, &[id!(body_scroll), id!(agent_detail_page), id!(topup_panel), *sub_id, id!(title)])
+                    .widget(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(agent_detail_page), id!(topup_section), id!(topup_panel), *sub_id, id!(divider)],
+                    )
+                    .set_visible(cx, show_topup_form || idx > 0);
+                self.view
+                    .label(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(agent_detail_page), id!(topup_section), id!(topup_panel), *sub_id, id!(body), id!(title)],
+                    )
                     .set_text(cx, &format!("+{} tokens · {}", fmt_tokens(tu.add_tokens), tu.state));
-                let m = self.view.label(cx, &[id!(body_scroll), id!(agent_detail_page), id!(topup_panel), *sub_id, id!(meta)]);
+                let m = self.view.label(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(agent_detail_page), id!(topup_section), id!(topup_panel), *sub_id, id!(body), id!(meta)],
+                );
                 m.set_visible(cx, !tu.purpose.is_empty());
                 m.set_text(cx, &tu.purpose);
 
                 let mut binding = SubBinding::default();
                 let mut has_act = false;
-                let btn_a = self.view.button(cx, &[id!(body_scroll), id!(agent_detail_page), id!(topup_panel), *sub_id, id!(actions), id!(act_a)]);
-                let btn_b = self.view.button(cx, &[id!(body_scroll), id!(agent_detail_page), id!(topup_panel), *sub_id, id!(actions), id!(act_b)]);
+                let btn_a = self.view.button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(agent_detail_page), id!(topup_section), id!(topup_panel), *sub_id, id!(body), id!(actions), id!(act_a)],
+                );
+                let btn_b = self.view.button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(agent_detail_page), id!(topup_section), id!(topup_panel), *sub_id, id!(body), id!(actions), id!(act_b)],
+                );
                 if tu.can_decide {
                     has_act = true;
                     btn_a.set_visible(cx, true);
@@ -3047,7 +4889,7 @@ impl HagencyWorkspace {
                         approve: true,
                     };
                     btn_b.set_visible(cx, true);
-                    btn_b.set_text(cx, crate::i18n::tr("Reject"));
+                    btn_b.set_text(cx, crate::i18n::tr("Decline"));
                     binding.act_b = SubAction::DecideTopUp {
                         top_up_id: tu.id.clone(),
                         revision: tu.revision,
@@ -3068,7 +4910,10 @@ impl HagencyWorkspace {
                     btn_b.set_visible(cx, false);
                 }
                 self.view
-                    .view(cx, &[id!(body_scroll), id!(agent_detail_page), id!(topup_panel), *sub_id, id!(actions)])
+                    .view(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(agent_detail_page), id!(topup_section), id!(topup_panel), *sub_id, id!(body), id!(actions)],
+                    )
                     .set_visible(cx, has_act);
                 self.topup_rows.push(binding);
             } else {
@@ -3077,20 +4922,35 @@ impl HagencyWorkspace {
         }
 
         self.view
-            .label(cx, ids!(body_scroll.agent_detail_page.work_panel.ad_work_empty))
+            .label(cx, ids!(body_scroll.page_col.agent_detail_page.work_panel.ad_work_empty))
             .set_visible(cx, detail.work.is_empty());
         for (idx, sub_id) in WORK_IDS.iter().enumerate() {
-            let row = self.view.view(cx, &[id!(body_scroll), id!(agent_detail_page), id!(work_panel), *sub_id]);
+            let row = self.view.view(
+                cx,
+                &[id!(body_scroll), id!(page_col), id!(agent_detail_page), id!(work_panel), *sub_id],
+            );
             if let Some(work) = detail.work.get(idx) {
                 row.set_visible(cx, true);
+                self.view
+                    .widget(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(agent_detail_page), id!(work_panel), *sub_id, id!(divider)],
+                    )
+                    .set_visible(cx, idx > 0);
                 let tok = work
                     .tokens
                     .map(|t| format!(" · {} tokens", fmt_tokens(t)))
                     .unwrap_or_default();
                 self.view
-                    .label(cx, &[id!(body_scroll), id!(agent_detail_page), id!(work_panel), *sub_id, id!(title)])
+                    .label(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(agent_detail_page), id!(work_panel), *sub_id, id!(body), id!(title)],
+                    )
                     .set_text(cx, &format!("{} ({}){}", work.id, work.state, tok));
-                let m = self.view.label(cx, &[id!(body_scroll), id!(agent_detail_page), id!(work_panel), *sub_id, id!(meta)]);
+                let m = self.view.label(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(agent_detail_page), id!(work_panel), *sub_id, id!(body), id!(meta)],
+                );
                 m.set_visible(cx, !work.room_id.is_empty());
                 m.set_text(cx, &work.room_id);
             } else {
@@ -3103,99 +4963,321 @@ impl HagencyWorkspace {
         self.alert_rows.clear();
         self.workspace_rows.clear();
         self.stopped_rows.clear();
+        self.view
+            .view(cx, ids!(body_scroll.page_col.resource_detail_page.rd_rename_view))
+            .set_visible(cx, self.rd_rename_open);
+        self.view
+            .view(cx, ids!(body_scroll.page_col.resource_detail_page.rd_body))
+            .set_visible(cx, !self.rd_rename_open);
+        if self.rd_rename_open {
+            return;
+        }
+
         let Some(rd) = self.data.resource_detail.as_ref() else {
             self.view
-                .label(cx, ids!(body_scroll.resource_detail_page.summary.rd_title))
+                .label(cx, ids!(body_scroll.page_col.resource_detail_page.rd_body.rd_hero.rd_meta))
                 .set_text(cx, crate::i18n::tr("Loading resource…"));
             return;
         };
         let res = &rd.detail.resource;
-        let name = res
-            .local_name
-            .as_ref()
-            .map(|n| n.name.clone())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| format!("{} · {}", res.framework, res.model));
         self.view
-            .label(cx, ids!(body_scroll.resource_detail_page.summary.rd_title))
-            .set_text(cx, &name);
-        let conn_str = rd
-            .connection
-            .as_ref()
-            .map(|c| format!("Connection: {}", c.state))
-            .unwrap_or_else(|| "Not connected".into());
+            .label(cx, ids!(body_scroll.page_col.resource_detail_page.rd_body.rd_hero.rd_meta))
+            .set_text(cx, &format!("{} · {}", title_case(&res.framework), res.model));
+
+        let conn_lbl = if res.published {
+            crate::i18n::tr("Published")
+        } else if rd.connection.is_some() {
+            crate::i18n::tr("Server and Publishing")
+        } else {
+            crate::i18n::tr("Not connected")
+        };
         self.view
-            .label(cx, ids!(body_scroll.resource_detail_page.summary.rd_meta))
-            .set_text(
+            .label(
                 cx,
-                &format!(
-                    "{} · {} · {} · {}",
-                    res.framework,
-                    res.model,
-                    if res.published { "Published" } else { "Unpublished" },
-                    conn_str
-                ),
-            );
-        let ceiling_txt = rd
+                ids!(body_scroll.page_col.resource_detail_page.rd_body.rd_hero.rd_conn_pill.label),
+            )
+            .set_text(cx, conn_lbl);
+
+        // Quick-action tile badges.
+        let req_count = self
+            .data
+            .owner_pending_requests
+            .iter()
+            .filter(|r| rd.connection.as_ref().is_some_and(|c| c.id == r.pool_id))
+            .count();
+        self.view
+            .view(
+                cx,
+                ids!(body_scroll.page_col.resource_detail_page.rd_body.rd_tiles.tile_requests.badge_wrap),
+            )
+            .set_visible(cx, req_count > 0);
+        if req_count > 0 {
+            self.view
+                .label(
+                    cx,
+                    ids!(body_scroll.page_col.resource_detail_page.rd_body.rd_tiles.tile_requests.badge_wrap.badge.text),
+                )
+                .set_text(cx, &req_count.to_string());
+        }
+
+        let alerts = rd.alerts.as_ref().map(|p| p.alerts.as_slice()).unwrap_or(&[]);
+        let workspaces = rd
+            .workspaces
+            .as_ref()
+            .map(|p| p.workspaces.as_slice())
+            .unwrap_or(&[]);
+        let stopped = rd
+            .stopped
+            .as_ref()
+            .map(|p| p.dispatches.as_slice())
+            .unwrap_or(&[]);
+        let issues_n = alerts.iter().filter(|a| !a.resolved).count()
+            + workspaces.iter().filter(|w| w.dirty).count()
+            + stopped.len();
+        self.view
+            .view(
+                cx,
+                ids!(body_scroll.page_col.resource_detail_page.rd_body.rd_tiles.tile_health.badge_wrap),
+            )
+            .set_visible(cx, issues_n > 0);
+        if issues_n > 0 {
+            self.view
+                .label(
+                    cx,
+                    ids!(body_scroll.page_col.resource_detail_page.rd_body.rd_tiles.tile_health.badge_wrap.badge.text),
+                )
+                .set_text(cx, &issues_n.to_string());
+        }
+
+        // Capacity card (matches 74-pool.png).
+        let ceil = rd
             .detail
             .ceiling
             .as_ref()
-            .and_then(|c| c.tokens.map(|t| crate::utils::format_token_count(u64::from(t))))
-            .unwrap_or_else(|| "No monthly ceiling".into());
-        let approvals_n = rd
-            .tool_approvals
-            .as_ref()
-            .map(|p| p.approvals.len())
-            .unwrap_or(0);
+            .and_then(|c| c.tokens.map(u64::from))
+            .or(res.usage.ceiling_tokens);
+        let used = res.usage.consumed.or(res.usage.spent).unwrap_or(0);
+        let given = res.usage.reserved;
+        let (big_txt, frac, legend_txt, ceil_val_txt) = if let Some(max_tok) = ceil {
+            let left = res
+                .budget
+                .remaining_tokens
+                .map(u64::from)
+                .unwrap_or_else(|| max_tok.saturating_sub(res.usage.drawn));
+            let frac = if max_tok > 0 {
+                (res.usage.drawn as f64 / max_tok as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (
+                format!("{} left", fmt_millions(left)),
+                frac,
+                format!(
+                    "Used {} · Given out {} · Left {} of {}",
+                    fmt_millions(used),
+                    fmt_millions(given),
+                    fmt_millions(left),
+                    fmt_millions(max_tok),
+                ),
+                fmt_millions(max_tok),
+            )
+        } else {
+            (
+                crate::i18n::tr("No monthly ceiling").to_owned(),
+                0.0,
+                format!("Used {} · Given out {}", fmt_millions(used), fmt_millions(given)),
+                crate::i18n::tr("Not set").to_owned(),
+            )
+        };
         self.view
-            .label(cx, ids!(body_scroll.resource_detail_page.summary.rd_budget))
-            .set_text(
-                cx,
-                &format!("Maximum: {ceiling_txt} · Tool approvals: {approvals_n}"),
-            );
+            .label(cx, ids!(body_scroll.page_col.resource_detail_page.rd_body.cap_card.top.rd_cap_big))
+            .set_text(cx, &big_txt);
+        let mut bar = self
+            .view
+            .widget(cx, ids!(body_scroll.page_col.resource_detail_page.rd_body.cap_card.top.rd_cap_bar));
+        script_apply_eval!(cx, bar, { draw_bg +: { progress: #(frac) } });
+        self.view
+            .label(cx, ids!(body_scroll.page_col.resource_detail_page.rd_body.cap_card.top.rd_cap_legend))
+            .set_text(cx, &legend_txt);
 
         self.view
-            .button(cx, ids!(body_scroll.resource_detail_page.summary.rd_actions.rd_publish_btn))
-            .set_text(
+            .label(
                 cx,
-                crate::i18n::tr(if res.published { "Unpublish" } else { "Publish" }),
-            );
+                ids!(body_scroll.page_col.resource_detail_page.rd_body.cap_card.ceiling_row.rd_ceiling_val),
+            )
+            .set_text(cx, &ceil_val_txt);
+        let can_amend = rd.detail.ceiling_amendment.allowed;
         self.view
-            .button(cx, ids!(body_scroll.resource_detail_page.summary.rd_actions.rd_grant_btn))
-            .set_visible(cx, rd.connection.is_some());
+            .widget(
+                cx,
+                ids!(body_scroll.page_col.resource_detail_page.rd_body.cap_card.ceiling_row.rd_ceiling_lock),
+            )
+            .set_visible(cx, !can_amend);
         self.view
-            .button(cx, ids!(body_scroll.resource_detail_page.summary.rd_actions.rd_ceiling_btn))
-            .set_visible(cx, rd.detail.ceiling_amendment.allowed);
+            .button(
+                cx,
+                ids!(body_scroll.page_col.resource_detail_page.rd_body.cap_card.ceiling_row.rd_ceiling_btn),
+            )
+            .set_visible(cx, can_amend);
+        let ceil_note = if can_amend {
+            crate::i18n::tr("You can adjust this pool's monthly maximum.")
+        } else {
+            crate::i18n::tr("Locked while current server commitments are active.")
+        };
         self.view
-            .button(cx, ids!(body_scroll.resource_detail_page.summary.rd_actions.rd_offer_btn))
-            .set_visible(cx, rd.connection.is_none());
+            .label(
+                cx,
+                ids!(body_scroll.page_col.resource_detail_page.rd_body.cap_card.ceiling_row.text_col.rd_ceiling_note),
+            )
+            .set_text(cx, ceil_note);
 
-        let alerts = rd
-            .alerts
-            .as_ref()
-            .map(|p| p.alerts.as_slice())
-            .unwrap_or(&[]);
+        let who_sub = if rd.connection.is_none() {
+            crate::i18n::tr("Not connected yet · click to offer this pool to your server")
+        } else if res.published {
+            crate::i18n::tr("Published · manage who can request and per-request limits")
+        } else {
+            crate::i18n::tr("Not published · you can pick people now")
+        };
         self.view
-            .label(cx, ids!(body_scroll.resource_detail_page.alerts_panel.rd_alerts_empty))
+            .label(
+                cx,
+                ids!(body_scroll.page_col.resource_detail_page.rd_body.cap_card.who_row.text_col.rd_who_sub),
+            )
+            .set_text(cx, who_sub);
+
+        // AGENTS AND SETTINGS rows.
+        self.set_circle_icon(
+            cx,
+            ids!(body_scroll.page_col.resource_detail_page.rd_body.settings_card.row_agents.icon),
+            CircleGlyph::Robot,
+            IconTone::Info,
+        );
+        self.set_circle_icon(
+            cx,
+            ids!(body_scroll.page_col.resource_detail_page.rd_body.settings_card.row_publish.icon),
+            CircleGlyph::Link,
+            IconTone::Accent,
+        );
+        self.set_circle_icon(
+            cx,
+            ids!(body_scroll.page_col.resource_detail_page.rd_body.settings_card.row_model.icon),
+            CircleGlyph::Cpu,
+            IconTone::Warn,
+        );
+        self.set_circle_icon(
+            cx,
+            ids!(body_scroll.page_col.resource_detail_page.rd_body.settings_card.row_delete.icon),
+            CircleGlyph::Trash,
+            IconTone::Danger,
+        );
+
+        let agents_val = self
+            .data
+            .owner_requests
+            .iter()
+            .filter(|r| !r.is_ended() && rd.connection.as_ref().is_some_and(|c| c.id == r.pool_id))
+            .count();
+        self.view
+            .label(
+                cx,
+                ids!(body_scroll.page_col.resource_detail_page.rd_body.settings_card.row_agents.value),
+            )
+            .set_text(cx, &agents_val.to_string());
+
+        let (pub_sub, pub_val) = if rd.connection.is_none() {
+            (
+                crate::i18n::tr("Connect this pool to your server before publishing."),
+                crate::i18n::tr("Offer Connection"),
+            )
+        } else if res.published {
+            (
+                crate::i18n::tr("Visible to applicants. Click to unpublish."),
+                crate::i18n::tr("Published"),
+            )
+        } else {
+            (
+                crate::i18n::tr("Connected to server. Click to publish."),
+                crate::i18n::tr("Not published"),
+            )
+        };
+        self.view
+            .label(
+                cx,
+                ids!(body_scroll.page_col.resource_detail_page.rd_body.settings_card.row_publish.text_col.subtitle),
+            )
+            .set_text(cx, pub_sub);
+        self.view
+            .label(
+                cx,
+                ids!(body_scroll.page_col.resource_detail_page.rd_body.settings_card.row_publish.value),
+            )
+            .set_text(cx, pub_val);
+
+        let mut model_parts = vec![res.model.clone()];
+        if let Some(r) = res.reasoning.as_deref().filter(|s| !s.is_empty()) {
+            model_parts.push(format!("reasoning {}", title_case(r)));
+        }
+        if !res.capabilities.is_empty() {
+            model_parts.push(res.capabilities.join(", "));
+        }
+        self.view
+            .label(
+                cx,
+                ids!(body_scroll.page_col.resource_detail_page.rd_body.settings_card.row_model.text_col.rd_model_sub),
+            )
+            .set_text(cx, &model_parts.join(" · "));
+
+        // Health & Recovery section (always visible when issues exist or explicitly toggled open).
+        let show_health = issues_n > 0 || self.rd_health_expanded;
+        self.view
+            .view(cx, ids!(body_scroll.page_col.resource_detail_page.rd_body.health_section))
+            .set_visible(cx, show_health);
+
+        self.view
+            .label(
+                cx,
+                ids!(body_scroll.page_col.resource_detail_page.rd_body.health_section.alerts_panel.rd_alerts_empty),
+            )
             .set_visible(cx, alerts.is_empty());
         for (idx, sub_id) in ALERT_IDS.iter().enumerate() {
-            let row = self.view.view(cx, &[id!(body_scroll), id!(resource_detail_page), id!(alerts_panel), *sub_id]);
+            let row = self.view.view(
+                cx,
+                &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(alerts_panel), *sub_id],
+            );
             if let Some(alert) = alerts.get(idx) {
                 row.set_visible(cx, true);
                 self.view
-                    .label(cx, &[id!(body_scroll), id!(resource_detail_page), id!(alerts_panel), *sub_id, id!(title)])
+                    .widget(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(alerts_panel), *sub_id, id!(divider)],
+                    )
+                    .set_visible(cx, idx > 0);
+                self.view
+                    .label(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(alerts_panel), *sub_id, id!(body), id!(title)],
+                    )
                     .set_text(cx, &format!("[{}] {}", alert.severity, alert.summary));
-                let m = self.view.label(cx, &[id!(body_scroll), id!(resource_detail_page), id!(alerts_panel), *sub_id, id!(meta)]);
+                let m = self.view.label(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(alerts_panel), *sub_id, id!(body), id!(meta)],
+                );
                 m.set_visible(cx, !alert.impact.is_empty());
                 m.set_text(cx, &format!("Status: {} · {}", alert.status, alert.impact));
 
                 let mut binding = SubBinding::default();
                 let show_triage = !alert.resolved;
                 self.view
-                    .view(cx, &[id!(body_scroll), id!(resource_detail_page), id!(alerts_panel), *sub_id, id!(actions)])
+                    .view(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(alerts_panel), *sub_id, id!(body), id!(actions)],
+                    )
                     .set_visible(cx, show_triage);
                 if show_triage {
-                    let btn_a = self.view.button(cx, &[id!(body_scroll), id!(resource_detail_page), id!(alerts_panel), *sub_id, id!(actions), id!(act_a)]);
+                    let btn_a = self.view.button(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(alerts_panel), *sub_id, id!(body), id!(actions), id!(act_a)],
+                    );
                     btn_a.set_visible(cx, true);
                     btn_a.set_text(cx, crate::i18n::tr("Acknowledge"));
                     binding.act_a = SubAction::TriageAlert {
@@ -3204,7 +5286,10 @@ impl HagencyWorkspace {
                         revision: alert.revision.clone(),
                         to: "acknowledged",
                     };
-                    let btn_b = self.view.button(cx, &[id!(body_scroll), id!(resource_detail_page), id!(alerts_panel), *sub_id, id!(actions), id!(act_b)]);
+                    let btn_b = self.view.button(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(alerts_panel), *sub_id, id!(body), id!(actions), id!(act_b)],
+                    );
                     btn_b.set_visible(cx, true);
                     btn_b.set_text(cx, crate::i18n::tr("Resolve"));
                     binding.act_b = SubAction::TriageAlert {
@@ -3220,26 +5305,31 @@ impl HagencyWorkspace {
             }
         }
 
-        let workspaces = rd
-            .workspaces
-            .as_ref()
-            .map(|p| p.workspaces.as_slice())
-            .unwrap_or(&[]);
-        let stopped = rd
-            .stopped
-            .as_ref()
-            .map(|p| p.dispatches.as_slice())
-            .unwrap_or(&[]);
         self.view
-            .label(cx, ids!(body_scroll.resource_detail_page.workspaces_panel.rd_ops_empty))
+            .label(
+                cx,
+                ids!(body_scroll.page_col.resource_detail_page.rd_body.health_section.workspaces_panel.rd_ops_empty),
+            )
             .set_visible(cx, workspaces.is_empty() && stopped.is_empty());
 
         for (idx, sub_id) in WORKSPACE_IDS.iter().enumerate() {
-            let row = self.view.view(cx, &[id!(body_scroll), id!(resource_detail_page), id!(workspaces_panel), *sub_id]);
+            let row = self.view.view(
+                cx,
+                &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(workspaces_panel), *sub_id],
+            );
             if let Some(ws) = workspaces.get(idx) {
                 row.set_visible(cx, true);
                 self.view
-                    .label(cx, &[id!(body_scroll), id!(resource_detail_page), id!(workspaces_panel), *sub_id, id!(title)])
+                    .widget(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(workspaces_panel), *sub_id, id!(divider)],
+                    )
+                    .set_visible(cx, idx > 0);
+                self.view
+                    .label(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(workspaces_panel), *sub_id, id!(body), id!(title)],
+                    )
                     .set_text(
                         cx,
                         &format!(
@@ -3250,10 +5340,16 @@ impl HagencyWorkspace {
                     );
                 let mut binding = SubBinding::default();
                 self.view
-                    .view(cx, &[id!(body_scroll), id!(resource_detail_page), id!(workspaces_panel), *sub_id, id!(actions)])
+                    .view(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(workspaces_panel), *sub_id, id!(body), id!(actions)],
+                    )
                     .set_visible(cx, ws.dirty);
                 if ws.dirty {
-                    let btn = self.view.button(cx, &[id!(body_scroll), id!(resource_detail_page), id!(workspaces_panel), *sub_id, id!(actions), id!(act_a)]);
+                    let btn = self.view.button(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(workspaces_panel), *sub_id, id!(body), id!(actions), id!(act_a)],
+                    );
                     btn.set_visible(cx, true);
                     btn.set_text(cx, crate::i18n::tr("Clear Dirty"));
                     binding.act_a = SubAction::ClearWorkspaceDirty {
@@ -3269,17 +5365,35 @@ impl HagencyWorkspace {
         }
 
         for (idx, sub_id) in STOPPED_IDS.iter().enumerate() {
-            let row = self.view.view(cx, &[id!(body_scroll), id!(resource_detail_page), id!(workspaces_panel), *sub_id]);
+            let row = self.view.view(
+                cx,
+                &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(workspaces_panel), *sub_id],
+            );
             if let Some(st) = stopped.get(idx) {
                 row.set_visible(cx, true);
                 self.view
-                    .label(cx, &[id!(body_scroll), id!(resource_detail_page), id!(workspaces_panel), *sub_id, id!(title)])
+                    .widget(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(workspaces_panel), *sub_id, id!(divider)],
+                    )
+                    .set_visible(cx, !workspaces.is_empty() || idx > 0);
+                self.view
+                    .label(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(workspaces_panel), *sub_id, id!(body), id!(title)],
+                    )
                     .set_text(cx, &format!("Stopped task {} · {}", st.agent, st.reason));
                 let mut binding = SubBinding::default();
                 self.view
-                    .view(cx, &[id!(body_scroll), id!(resource_detail_page), id!(workspaces_panel), *sub_id, id!(actions)])
+                    .view(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(workspaces_panel), *sub_id, id!(body), id!(actions)],
+                    )
                     .set_visible(cx, true);
-                let btn = self.view.button(cx, &[id!(body_scroll), id!(resource_detail_page), id!(workspaces_panel), *sub_id, id!(actions), id!(act_a)]);
+                let btn = self.view.button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(resource_detail_page), id!(rd_body), id!(health_section), id!(workspaces_panel), *sub_id, id!(body), id!(actions), id!(act_a)],
+                );
                 btn.set_visible(cx, true);
                 btn.set_text(cx, crate::i18n::tr("Review"));
                 binding.act_a = SubAction::ReviewStopped {
@@ -3295,16 +5409,16 @@ impl HagencyWorkspace {
     fn render_connection_detail(&self, cx: &mut Cx) {
         let Some(cd) = self.data.connection_detail.as_ref() else {
             self.view
-                .label(cx, ids!(body_scroll.connection_detail_page.summary.cd_title))
+                .label(cx, ids!(body_scroll.page_col.connection_detail_page.summary.cd_title))
                 .set_text(cx, crate::i18n::tr("Loading connection…"));
             return;
         };
         let conn = &cd.connection;
         self.view
-            .label(cx, ids!(body_scroll.connection_detail_page.summary.cd_title))
+            .label(cx, ids!(body_scroll.page_col.connection_detail_page.summary.cd_title))
             .set_text(cx, &non_empty(&conn.label).unwrap_or_else(|| conn.id.clone()));
         self.view
-            .label(cx, ids!(body_scroll.connection_detail_page.summary.cd_meta))
+            .label(cx, ids!(body_scroll.page_col.connection_detail_page.summary.cd_meta))
             .set_text(
                 cx,
                 &format!(
@@ -3313,12 +5427,24 @@ impl HagencyWorkspace {
                 ),
             );
         self.view
-            .label(cx, ids!(body_scroll.connection_detail_page.history_panel.cd_history_empty))
+            .label(
+                cx,
+                ids!(body_scroll.page_col.connection_detail_page.history_panel.cd_history_empty),
+            )
             .set_visible(cx, cd.history.is_empty());
         for (idx, sub_id) in HISTORY_IDS.iter().enumerate() {
-            let row = self.view.view(cx, &[id!(body_scroll), id!(connection_detail_page), id!(history_panel), *sub_id]);
+            let row = self.view.view(
+                cx,
+                &[id!(body_scroll), id!(page_col), id!(connection_detail_page), id!(history_panel), *sub_id],
+            );
             if let Some(entry) = cd.history.get(idx) {
                 row.set_visible(cx, true);
+                self.view
+                    .widget(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(connection_detail_page), id!(history_panel), *sub_id, id!(divider)],
+                    )
+                    .set_visible(cx, idx > 0);
                 let kind = entry
                     .get("kind")
                     .or_else(|| entry.get("state"))
@@ -3330,7 +5456,10 @@ impl HagencyWorkspace {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 self.view
-                    .label(cx, &[id!(body_scroll), id!(connection_detail_page), id!(history_panel), *sub_id, id!(title)])
+                    .label(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(connection_detail_page), id!(history_panel), *sub_id, id!(body), id!(title)],
+                    )
                     .set_text(cx, &format!("{kind} {actor}"));
             } else {
                 row.set_visible(cx, false);
@@ -3389,181 +5518,283 @@ impl HagencyWorkspace {
     }
 
     fn render_list_filters_and_tip(&self, cx: &mut Cx) {
-        let entries: Vec<(&'static str, &'static str, usize, bool)> = match self.route {
-            Route::MyAgents => {
-                let visible_pooled: Vec<&PoolAgentItem> = self
-                    .data
-                    .pooled_agents
-                    .iter()
-                    .filter(|a| !self.data.hidden_agents.is_hidden(a))
-                    .collect();
-                let local_n = self.data.personal_agents.len();
-                MyAgentsFilter::ALL
-                    .iter()
-                    .map(|&f| {
-                        let count = match f {
-                            MyAgentsFilter::All => visible_pooled.len() + local_n,
-                            MyAgentsFilter::Local => local_n,
-                            MyAgentsFilter::Pending => visible_pooled
-                                .iter()
-                                .filter(|a| a.state == "pending_approval")
-                                .count(),
-                            MyAgentsFilter::Using => visible_pooled
-                                .iter()
-                                .filter(|a| !a.is_ended() && a.state != "pending_approval")
-                                .count(),
-                            MyAgentsFilter::Stopped => visible_pooled
-                                .iter()
-                                .filter(|a| a.is_ended() && a.state != "expired")
-                                .count(),
-                            MyAgentsFilter::Expired => visible_pooled
-                                .iter()
-                                .filter(|a| a.state == "expired")
-                                .count(),
-                        };
-                        (f.label(), f.tip(), count, self.data.my_agents_filter == f)
-                    })
-                    .collect()
-            }
-            Route::Pools => PoolsFilter::ALL
-                .iter()
-                .map(|&f| {
-                    let count = match f {
-                        PoolsFilter::All => self.data.pools.len(),
-                        PoolsFilter::Open => self.data.pools.iter().filter(|p| p.can_request).count(),
-                        PoolsFilter::Closed => {
-                            self.data.pools.iter().filter(|p| !p.can_request).count()
-                        }
-                    };
-                    (f.label(), f.tip(), count, self.data.pools_filter == f)
-                })
-                .collect(),
-            Route::OwnerPools => {
-                let resources = self
-                    .data
-                    .owner_resources
-                    .as_ref()
-                    .map(|p| p.resources.as_slice())
-                    .unwrap_or(&[]);
-                OwnerPoolsFilter::ALL
-                    .iter()
-                    .map(|&f| {
-                        let count = resources
-                            .iter()
-                            .filter(|r| {
-                                let has_conn = self
-                                    .data
-                                    .owner_connections
-                                    .iter()
-                                    .any(|c| c.resource_id == r.id);
-                                match f {
-                                    OwnerPoolsFilter::All => true,
-                                    OwnerPoolsFilter::Draft => !r.published && !has_conn,
-                                    OwnerPoolsFilter::Published => r.published,
-                                    OwnerPoolsFilter::Connected => has_conn,
-                                }
-                            })
-                            .count();
-                        (f.label(), f.tip(), count, self.data.owner_pools_filter == f)
-                    })
-                    .collect()
-            }
-            Route::OwnerRequests => OwnerRequestsFilter::ALL
-                .iter()
-                .map(|&f| {
-                    let count = self
+        let entries: Vec<(&'static str, &'static str, usize, bool, CircleGlyph, IconTone)> =
+            match self.route {
+                Route::MyAgents => {
+                    let visible_pooled: Vec<&PoolAgentItem> = self
                         .data
-                        .owner_requests
+                        .pooled_agents
                         .iter()
-                        .filter(|r| match f {
-                            OwnerRequestsFilter::All => true,
-                            OwnerRequestsFilter::Pending => {
-                                r.can_decide || r.state == "pending_approval"
-                            }
-                            OwnerRequestsFilter::Active => {
-                                !r.is_ended() && !r.can_decide && r.state != "pending_approval"
-                            }
-                            OwnerRequestsFilter::Ended => r.is_ended(),
+                        .filter(|a| !self.data.hidden_agents.is_hidden(a))
+                        .collect();
+                    let local_n = self.data.personal_agents.len();
+                    MyAgentsFilter::ALL
+                        .iter()
+                        .map(|&f| {
+                            let (count, glyph, tone) = match f {
+                                MyAgentsFilter::All => (visible_pooled.len() + local_n, CircleGlyph::Grid, IconTone::Accent),
+                                MyAgentsFilter::Local => (local_n, CircleGlyph::Device, IconTone::Info),
+                                MyAgentsFilter::Pending => (
+                                    visible_pooled.iter().filter(|a| a.state == "pending_approval").count(),
+                                    CircleGlyph::Shield,
+                                    IconTone::Warn,
+                                ),
+                                MyAgentsFilter::Using => (
+                                    visible_pooled.iter().filter(|a| !a.is_ended() && a.state != "pending_approval").count(),
+                                    CircleGlyph::Check,
+                                    IconTone::Ok,
+                                ),
+                                MyAgentsFilter::Stopped => (
+                                    visible_pooled.iter().filter(|a| a.is_ended() && a.state != "expired").count(),
+                                    CircleGlyph::Trash,
+                                    IconTone::Muted,
+                                ),
+                                MyAgentsFilter::Expired => (
+                                    visible_pooled.iter().filter(|a| a.state == "expired").count(),
+                                    CircleGlyph::Pause,
+                                    IconTone::Muted,
+                                ),
+                            };
+                            (f.label(), f.tip(), count, self.data.my_agents_filter == f, glyph, tone)
                         })
-                        .count();
-                    (
-                        f.label(),
-                        f.tip(),
-                        count,
-                        self.data.owner_requests_filter == f,
-                    )
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
+                        .collect()
+                }
+                Route::Pools => PoolsFilter::ALL
+                    .iter()
+                    .map(|&f| {
+                        let (count, glyph, tone) = match f {
+                            PoolsFilter::All => (self.data.pools.len(), CircleGlyph::Grid, IconTone::Accent),
+                            PoolsFilter::Open => (
+                                self.data.pools.iter().filter(|p| p.can_request).count(),
+                                CircleGlyph::Check,
+                                IconTone::Ok,
+                            ),
+                            PoolsFilter::Requested => (
+                                self.data
+                                    .pools
+                                    .iter()
+                                    .filter(|p| {
+                                        self.data.pooled_agents.iter().any(|a| {
+                                            a.pool_id == p.id && !self.data.hidden_agents.is_hidden(a)
+                                        })
+                                    })
+                                    .count(),
+                                CircleGlyph::Robot,
+                                IconTone::Info,
+                            ),
+                            PoolsFilter::Closed => (
+                                self.data.pools.iter().filter(|p| !p.can_request).count(),
+                                CircleGlyph::Pause,
+                                IconTone::Muted,
+                            ),
+                        };
+                        (f.label(), f.tip(), count, self.data.pools_filter == f, glyph, tone)
+                    })
+                    .collect(),
+                Route::OwnerPools => {
+                    let resources = self
+                        .data
+                        .owner_resources
+                        .as_ref()
+                        .map(|p| p.resources.as_slice())
+                        .unwrap_or(&[]);
+                    OwnerPoolsFilter::ALL
+                        .iter()
+                        .map(|&f| {
+                            let (count, glyph, tone) = match f {
+                                OwnerPoolsFilter::All => (resources.len(), CircleGlyph::Grid, IconTone::Accent),
+                                OwnerPoolsFilter::Draft => (
+                                    resources
+                                        .iter()
+                                        .filter(|r| {
+                                            !r.published
+                                                && !self
+                                                    .data
+                                                    .owner_connections
+                                                    .iter()
+                                                    .any(|c| c.resource_id == r.id)
+                                        })
+                                        .count(),
+                                    CircleGlyph::Plus,
+                                    IconTone::Warn,
+                                ),
+                                OwnerPoolsFilter::Published => (
+                                    resources.iter().filter(|r| r.published).count(),
+                                    CircleGlyph::Check,
+                                    IconTone::Ok,
+                                ),
+                                OwnerPoolsFilter::Connected => (
+                                    resources
+                                        .iter()
+                                        .filter(|r| {
+                                            self.data
+                                                .owner_connections
+                                                .iter()
+                                                .any(|c| c.resource_id == r.id)
+                                        })
+                                        .count(),
+                                    CircleGlyph::Link,
+                                    IconTone::Info,
+                                ),
+                            };
+                            (f.label(), f.tip(), count, self.data.owner_pools_filter == f, glyph, tone)
+                        })
+                        .collect()
+                }
+                Route::OwnerRequests => OwnerRequestsFilter::ALL
+                    .iter()
+                    .map(|&f| {
+                        let (count, glyph, tone) = match f {
+                            OwnerRequestsFilter::All => (self.data.owner_requests.len(), CircleGlyph::Grid, IconTone::Accent),
+                            OwnerRequestsFilter::Pending => (
+                                self.data
+                                    .owner_requests
+                                    .iter()
+                                    .filter(|r| r.can_decide || r.state == "pending_approval")
+                                    .count(),
+                                CircleGlyph::Shield,
+                                IconTone::Warn,
+                            ),
+                            OwnerRequestsFilter::Active => (
+                                self.data
+                                    .owner_requests
+                                    .iter()
+                                    .filter(|r| {
+                                        !r.is_ended()
+                                            && !r.can_decide
+                                            && r.state != "pending_approval"
+                                    })
+                                    .count(),
+                                CircleGlyph::Check,
+                                IconTone::Ok,
+                            ),
+                            OwnerRequestsFilter::Ended => (
+                                self.data
+                                    .owner_requests
+                                    .iter()
+                                    .filter(|r| r.is_ended() && r.state != "expired")
+                                    .count(),
+                                CircleGlyph::Trash,
+                                IconTone::Muted,
+                            ),
+                            OwnerRequestsFilter::Expired => (
+                                self.data
+                                    .owner_requests
+                                    .iter()
+                                    .filter(|r| r.state == "expired")
+                                    .count(),
+                                CircleGlyph::Pause,
+                                IconTone::Muted,
+                            ),
+                        };
+                        (f.label(), f.tip(), count, self.data.owner_requests_filter == f, glyph, tone)
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
 
         let show = !entries.is_empty();
         self.view
-            .view(cx, ids!(body_scroll.list_page.filter_tabs_row))
+            .view(cx, ids!(body_scroll.page_col.list_page.filter_tabs_row))
             .set_visible(cx, show);
         self.view
-            .view(cx, ids!(body_scroll.list_page.list_tip_card))
+            .view(cx, ids!(body_scroll.page_col.list_page.list_tip_card))
             .set_visible(cx, show && self.list_tip_open);
         if !show {
             return;
         }
-        for (idx, fid) in FILTER_TAB_IDS.iter().enumerate() {
+        let mut tip_btn = self
+            .view
+            .button(cx, ids!(body_scroll.page_col.list_page.filter_tabs_row.list_tip_btn));
+        if self.list_tip_open {
+            script_apply_eval!(cx, tip_btn, {
+                draw_bg +: {color: mod.widgets.RINX_SELECTED color_focus: mod.widgets.RINX_SELECTED}
+                draw_icon +: {color: mod.widgets.RINX_ACCENT}
+            });
+        } else {
+            script_apply_eval!(cx, tip_btn, {
+                draw_bg +: {color: mod.widgets.RINX_FIELD color_focus: mod.widgets.RINX_FIELD}
+                draw_icon +: {color: mod.widgets.RINX_MUTED}
+            });
+        }
+
+        let n = entries.len();
+        self.view
+            .view(cx, ids!(body_scroll.page_col.list_page.filter_tabs_row.seg_4))
+            .set_visible(cx, n <= 4);
+        self.view
+            .view(cx, ids!(body_scroll.page_col.list_page.filter_tabs_row.seg_5))
+            .set_visible(cx, n == 5);
+        self.view
+            .view(cx, ids!(body_scroll.page_col.list_page.filter_tabs_row.seg_6))
+            .set_visible(cx, n >= 6);
+
+        let (track_id, ids_slice): (LiveId, &[LiveId]) = if n <= 4 {
+            (id!(seg_4), &SEG4_IDS)
+        } else if n == 5 {
+            (id!(seg_5), &SEG5_IDS)
+        } else {
+            (id!(seg_6), &SEG6_IDS)
+        };
+
+        for (idx, fid) in ids_slice.iter().enumerate() {
             let btn = self.view.navigation_bar_button(
                 cx,
-                &[id!(body_scroll), id!(list_page), id!(filter_tabs_row), id!(filter_tabs), *fid],
+                &[id!(body_scroll), id!(page_col), id!(list_page), id!(filter_tabs_row), track_id, *fid],
             );
-            if let Some((label, _tip, count, selected)) = entries.get(idx) {
+            if let Some((label, _tip, count, selected, _, _)) = entries.get(idx) {
                 btn.set_visible(cx, true);
                 btn.set_selected(cx, *selected);
-                let txt = format!("{} ({count})", crate::i18n::tr(label));
-                self.view
-                    .label(
-                        cx,
-                        &[
-                            id!(body_scroll),
-                            id!(list_page),
-                            id!(filter_tabs_row),
-                            id!(filter_tabs),
-                            *fid,
-                            id!(label),
-                        ],
-                    )
-                    .set_text(cx, &txt);
+                let txt = format!("{} {count}", tr_filter_label(&self.route, label));
+                let idle = self.view.label(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(filter_tabs_row), track_id, *fid, id!(label_idle)],
+                );
+                let act = self.view.label(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(filter_tabs_row), track_id, *fid, id!(label_active)],
+                );
+                idle.set_visible(cx, !*selected);
+                idle.set_text(cx, &txt);
+                act.set_visible(cx, *selected);
+                act.set_text(cx, &txt);
             } else {
                 btn.set_visible(cx, false);
             }
         }
+
         if self.list_tip_open {
             for (idx, tip_id) in TIP_ROW_IDS.iter().enumerate() {
-                let row = self
-                    .view
-                    .view(cx, &[id!(body_scroll), id!(list_page), id!(list_tip_card), *tip_id]);
-                if let Some((label, tip, _count, _sel)) = entries.get(idx) {
+                let row = self.view.view(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_tip_card), *tip_id],
+                );
+                if let Some((label, tip, _count, _sel, glyph, tone)) = entries.get(idx) {
                     row.set_visible(cx, true);
+                    self.view
+                        .widget(
+                            cx,
+                            &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_tip_card), *tip_id, id!(divider)],
+                        )
+                        .set_visible(cx, idx > 0);
+                    self.set_circle_icon(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_tip_card), *tip_id, id!(body), id!(icon)],
+                        *glyph,
+                        *tone,
+                    );
                     self.view
                         .label(
                             cx,
-                            &[
-                                id!(body_scroll),
-                                id!(list_page),
-                                id!(list_tip_card),
-                                *tip_id,
-                                id!(title),
-                            ],
+                            &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_tip_card), *tip_id, id!(body), id!(text_col), id!(title)],
                         )
-                        .set_text(cx, crate::i18n::tr(label));
-                    let m = self.view.label(
-                        cx,
-                        &[
-                            id!(body_scroll),
-                            id!(list_page),
-                            id!(list_tip_card),
-                            *tip_id,
-                            id!(meta),
-                        ],
-                    );
-                    m.set_visible(cx, true);
-                    m.set_text(cx, crate::i18n::tr(tip));
+                        .set_text(cx, tr_filter_label(&self.route, label));
+                    self.view
+                        .label(
+                            cx,
+                            &[id!(body_scroll), id!(page_col), id!(list_page), id!(list_tip_card), *tip_id, id!(body), id!(text_col), id!(desc)],
+                        )
+                        .set_text(cx, crate::i18n::tr(tip));
                 } else {
                     row.set_visible(cx, false);
                 }
@@ -3641,7 +5872,11 @@ impl HagencyWorkspace {
         if !matches!(self.route, Route::PoolDelete { .. }) {
             return;
         }
-        if self.view.button(cx, ids!(pool_delete_page.actions.pd_confirm_btn)).clicked(actions) {
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.pool_delete_page.actions.pd_confirm_btn))
+            .clicked(actions)
+        {
             if let Some(del) = self.data.pool_delete.as_mut()
                 && matches!(del.phase, PoolDeletePhase::Ready | PoolDeletePhase::Failed)
             {
@@ -3659,7 +5894,11 @@ impl HagencyWorkspace {
             }
             return;
         }
-        if self.view.button(cx, ids!(pool_delete_page.actions.pd_cancel_btn)).clicked(actions) {
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.pool_delete_page.actions.pd_cancel_btn))
+            .clicked(actions)
+        {
             cx.stop_timer(self.pool_del_timer);
             self.data.pool_delete = None;
             self.go_back(cx);
@@ -3670,6 +5909,7 @@ impl HagencyWorkspace {
         let Some(del) = self.data.pool_delete.as_ref() else {
             return;
         };
+        let is_running = matches!(del.phase, PoolDeletePhase::Running | PoolDeletePhase::Waiting);
         let title = match del.phase {
             PoolDeletePhase::Done => format!("“{}” Deleted", del.name),
             PoolDeletePhase::Failed => crate::i18n::tr("Not Deleted Yet").to_owned(),
@@ -3679,62 +5919,105 @@ impl HagencyWorkspace {
             PoolDeletePhase::Loading | PoolDeletePhase::Ready => format!("Delete “{}”?", del.name),
         };
         self.view
-            .label(cx, ids!(body_scroll.pool_delete_page.summary.pd_title))
+            .label(cx, ids!(body_scroll.page_col.pool_delete_page.pd_header.pd_title))
             .set_text(cx, &title);
         self.view
-            .label(cx, ids!(body_scroll.pool_delete_page.summary.pd_summary))
+            .label(cx, ids!(body_scroll.page_col.pool_delete_page.pd_header.pd_summary))
             .set_text(cx, &del.summary());
         self.view
-            .label(cx, ids!(body_scroll.pool_delete_page.stays_panel.pd_what_stays))
-            .set_text(cx, &del.what_stays());
+            .label(cx, ids!(body_scroll.page_col.pool_delete_page.pd_steps_label))
+            .set_text(
+                cx,
+                crate::i18n::tr(if is_running { "STEPS" } else { "WHAT DELETING TAKES" }),
+            );
+        self.view
+            .label(cx, ids!(body_scroll.page_col.pool_delete_page.pd_steps_note))
+            .set_text(
+                cx,
+                crate::i18n::tr(if is_running {
+                    "Deleting goes on if you leave this page, and after a restart."
+                } else {
+                    "Stopped Agents can't come back to this pool. Their applicants can request another."
+                }),
+            );
+
+        let tool_title = if del.framework.trim().is_empty() {
+            crate::i18n::tr("Your coding agent on this computer").to_owned()
+        } else {
+            format!("{} on this computer", title_case(del.framework.trim()))
+        };
+        self.view
+            .label(
+                cx,
+                ids!(body_scroll.page_col.pool_delete_page.stays_panel.stay_tool.text_col.pd_stays_tool_title),
+            )
+            .set_text(cx, &tool_title);
 
         let steps = del.steps();
         for (idx, sid) in DELETE_STEP_IDS.iter().enumerate() {
             let row = self.view.view(
                 cx,
-                &[id!(body_scroll), id!(pool_delete_page), id!(steps_panel), *sid],
+                &[id!(body_scroll), id!(page_col), id!(pool_delete_page), id!(steps_panel), *sid],
             );
             if let Some(step) = steps.get(idx) {
                 row.set_visible(cx, true);
                 self.view
+                    .widget(
+                        cx,
+                        &[id!(body_scroll), id!(page_col), id!(pool_delete_page), id!(steps_panel), *sid, id!(divider)],
+                    )
+                    .set_visible(cx, idx > 0);
+                let glyph = match step.key {
+                    PoolDeleteStepKey::Agents => CircleGlyph::Robot,
+                    PoolDeleteStepKey::Requests => CircleGlyph::Shield,
+                    PoolDeleteStepKey::Templates => CircleGlyph::File,
+                    PoolDeleteStepKey::Server => CircleGlyph::Link,
+                    PoolDeleteStepKey::Finish => CircleGlyph::Device,
+                    PoolDeleteStepKey::Delete => CircleGlyph::Trash,
+                };
+                let tone = match step.status {
+                    PoolDeleteStepStatus::Active | PoolDeleteStepStatus::Waiting => IconTone::Accent,
+                    PoolDeleteStepStatus::Done => IconTone::Ok,
+                    PoolDeleteStepStatus::Failed => IconTone::Danger,
+                    PoolDeleteStepStatus::Todo | PoolDeleteStepStatus::NotNeeded => IconTone::Muted,
+                };
+                self.set_circle_icon(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(pool_delete_page), id!(steps_panel), *sid, id!(body), id!(icon)],
+                    glyph,
+                    tone,
+                );
+                self.view
                     .label(
                         cx,
-                        &[
-                            id!(body_scroll),
-                            id!(pool_delete_page),
-                            id!(steps_panel),
-                            *sid,
-                            id!(head),
-                            id!(title),
-                        ],
+                        &[id!(body_scroll), id!(page_col), id!(pool_delete_page), id!(steps_panel), *sid, id!(body), id!(text_col), id!(title)],
                     )
                     .set_text(cx, &step.title);
                 self.view
                     .label(
                         cx,
-                        &[
-                            id!(body_scroll),
-                            id!(pool_delete_page),
-                            id!(steps_panel),
-                            *sid,
-                            id!(head),
-                            id!(badge),
-                            id!(badge_text),
-                        ],
-                    )
-                    .set_text(cx, crate::i18n::tr(step.status.badge()));
-                self.view
-                    .label(
-                        cx,
-                        &[
-                            id!(body_scroll),
-                            id!(pool_delete_page),
-                            id!(steps_panel),
-                            *sid,
-                            id!(meta),
-                        ],
+                        &[id!(body_scroll), id!(page_col), id!(pool_delete_page), id!(steps_panel), *sid, id!(body), id!(text_col), id!(detail)],
                     )
                     .set_text(cx, &step.detail);
+                let status_lbl = self.view.label(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(pool_delete_page), id!(steps_panel), *sid, id!(body), id!(status_lbl)],
+                );
+                let show_status = is_running
+                    || matches!(
+                        step.status,
+                        PoolDeleteStepStatus::Done
+                            | PoolDeleteStepStatus::Failed
+                            | PoolDeleteStepStatus::NotNeeded
+                    );
+                status_lbl.set_visible(cx, show_status);
+                if show_status {
+                    let badge_txt = match step.status {
+                        PoolDeleteStepStatus::Active => crate::i18n::tr("In progress"),
+                        other => crate::i18n::tr(other.badge()),
+                    };
+                    status_lbl.set_text(cx, badge_txt);
+                }
             } else {
                 row.set_visible(cx, false);
             }
@@ -3742,10 +6025,10 @@ impl HagencyWorkspace {
 
         let confirm_btn = self
             .view
-            .button(cx, ids!(body_scroll.pool_delete_page.actions.pd_confirm_btn));
+            .button(cx, ids!(body_scroll.page_col.pool_delete_page.actions.pd_confirm_btn));
         let cancel_btn = self
             .view
-            .button(cx, ids!(body_scroll.pool_delete_page.actions.pd_cancel_btn));
+            .button(cx, ids!(body_scroll.page_col.pool_delete_page.actions.pd_cancel_btn));
         match del.phase {
             PoolDeletePhase::Loading | PoolDeletePhase::Running => {
                 confirm_btn.set_visible(cx, false);
@@ -3777,20 +6060,31 @@ impl HagencyWorkspace {
         }
     }
 
-    fn open_create_pool(&mut self, cx: &mut Cx, preselect_account_id: Option<String>) {
+    fn init_create_pool_defaults(&mut self, cx: &mut Cx, preselect_account_id: Option<String>) {
         self.create_draft = PoolCreateDraft {
             account_id: preselect_account_id.unwrap_or_default(),
-            monthly_tokens_text: "10000000".into(),
+            monthly_tokens_text: "1000000".into(),
             ..Default::default()
         };
         self.data.account_models = None;
         self.view
-            .text_input(cx, ids!(body_scroll.create_pool_page.form.cp_tokens_input))
-            .set_text(cx, "10000000");
-        self.view
-            .check_box(cx, ids!(body_scroll.create_pool_page.form.cp_containers_row.cp_containers_check))
-            .set_active(cx, false, Animate::No);
+            .widget(cx, ids!(body_scroll.page_col.create_pool_page.cap_card.cp_amount))
+            .set_text(cx, "1000000");
+        self.sync_containers_switch(cx);
+    }
+
+    fn open_create_pool(&mut self, cx: &mut Cx, preselect_account_id: Option<String>) {
+        self.init_create_pool_defaults(cx, preselect_account_id);
         self.push_route(cx, Route::CreatePool);
+    }
+
+    fn sync_containers_switch(&self, cx: &mut Cx) {
+        let mut sw = self.view.widget(
+            cx,
+            ids!(body_scroll.page_col.create_pool_page.cap_card.cp_containers_row.sw_line.cp_containers_switch),
+        );
+        let sel = if self.create_draft.containers { 1.0_f64 } else { 0.0_f64 };
+        script_apply_eval!(cx, sw, { draw_bg +: { selected: #(sel) } });
     }
 
     fn sync_create_pool_account_dropdown(&mut self, cx: &mut Cx) {
@@ -3802,7 +6096,10 @@ impl HagencyWorkspace {
             .unwrap_or(&[]);
         if accounts.is_empty() {
             self.view
-                .drop_down(cx, ids!(body_scroll.create_pool_page.form.cp_account_dd))
+                .drop_down(
+                    cx,
+                    ids!(body_scroll.page_col.create_pool_page.config_card.acct_row.cp_account_dd),
+                )
                 .set_labels(cx, vec![crate::i18n::tr("No coding agent accounts found").to_owned()]);
             return;
         }
@@ -3814,7 +6111,7 @@ impl HagencyWorkspace {
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&a.id);
-                format!("{} · {} ({})", a.runtime, prof, a.readiness)
+                format!("{} · {}", title_case(&a.runtime), prof)
             })
             .collect();
         let selected_idx = accounts
@@ -3825,9 +6122,10 @@ impl HagencyWorkspace {
         let changed = self.create_draft.account_id != acct.id || self.data.account_models.is_none();
         self.create_draft.account_id = acct.id.clone();
         self.create_draft.runtime = acct.runtime.clone();
-        let dd = self
-            .view
-            .drop_down(cx, ids!(body_scroll.create_pool_page.form.cp_account_dd));
+        let dd = self.view.drop_down(
+            cx,
+            ids!(body_scroll.page_col.create_pool_page.config_card.acct_row.cp_account_dd),
+        );
         dd.set_labels(cx, labels);
         dd.set_selected_item(cx, selected_idx);
         if changed && let Some(rev) = acct.revision.clone() {
@@ -3845,15 +6143,20 @@ impl HagencyWorkspace {
     }
 
     fn sync_create_pool_model_dropdowns(&mut self, cx: &mut Cx) {
-        let model_dd = self
-            .view
-            .drop_down(cx, ids!(body_scroll.create_pool_page.form.cp_model_dd));
-        let reasoning_dd = self
-            .view
-            .drop_down(cx, ids!(body_scroll.create_pool_page.form.cp_reasoning_dd));
+        let model_dd = self.view.drop_down(
+            cx,
+            ids!(body_scroll.page_col.create_pool_page.config_card.model_row.cp_model_dd),
+        );
+        let reasoning_dd = self.view.drop_down(
+            cx,
+            ids!(body_scroll.page_col.create_pool_page.config_card.reasoning_row.cp_reasoning_dd),
+        );
         let Some(cat) = self.data.account_models.as_ref() else {
-            model_dd.set_labels(cx, vec![crate::i18n::tr("Loading models…").to_owned()]);
+            model_dd.set_labels(cx, vec![crate::i18n::tr("Choose a coding agent first").to_owned()]);
             reasoning_dd.set_labels(cx, vec![crate::i18n::tr("Default").to_owned()]);
+            self.view
+                .text_input(cx, ids!(body_scroll.page_col.create_pool_page.name_card.cp_name_input))
+                .set_text(cx, "");
             return;
         };
         if cat.models.is_empty() {
@@ -3868,6 +6171,11 @@ impl HagencyWorkspace {
         model_dd.set_selected_item(cx, model_idx);
 
         let chosen = &cat.models[model_idx];
+        self.create_draft.name = chosen.label.clone();
+        self.view
+            .text_input(cx, ids!(body_scroll.page_col.create_pool_page.name_card.cp_name_input))
+            .set_text(cx, &chosen.label);
+
         if chosen.reasoning_options.is_empty() {
             reasoning_dd.set_labels(cx, vec![crate::i18n::tr("Default").to_owned()]);
             reasoning_dd.set_selected_item(cx, 0);
@@ -3883,9 +6191,9 @@ impl HagencyWorkspace {
                 .iter()
                 .map(|r| {
                     if chosen.default_reasoning.as_deref() == Some(r.as_str()) {
-                        format!("{r} (default)")
+                        format!("{} (default)", title_case(r))
                     } else {
-                        r.clone()
+                        title_case(r)
                     }
                 })
                 .collect();
@@ -3895,12 +6203,34 @@ impl HagencyWorkspace {
     }
 
     fn handle_create_pool_actions(&mut self, cx: &mut Cx, actions: &Actions) {
-        if !matches!(self.route, Route::CreatePool) {
+        if !matches!(self.route, Route::CreatePool | Route::Accounts) {
             return;
+        }
+        // Glossary accordion taps.
+        for (idx, gid) in [id!(g0), id!(g1), id!(g2)].iter().enumerate() {
+            if self
+                .view
+                .navigation_bar_button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(create_pool_page), id!(glossary_card), *gid, id!(tap)],
+                )
+                .clicked(actions)
+            {
+                self.glossary_open = if self.glossary_open == Some(idx) {
+                    None
+                } else {
+                    Some(idx)
+                };
+                self.render(cx);
+                return;
+            }
         }
         if let Some(idx) = self
             .view
-            .drop_down(cx, ids!(create_pool_page.form.cp_account_dd))
+            .drop_down(
+                cx,
+                ids!(body_scroll.page_col.create_pool_page.config_card.acct_row.cp_account_dd),
+            )
             .selected(actions)
             && let Some(acct) = self
                 .data
@@ -3930,7 +6260,10 @@ impl HagencyWorkspace {
         }
         if let Some(idx) = self
             .view
-            .drop_down(cx, ids!(create_pool_page.form.cp_model_dd))
+            .drop_down(
+                cx,
+                ids!(body_scroll.page_col.create_pool_page.config_card.model_row.cp_model_dd),
+            )
             .selected(actions)
         {
             self.create_draft.model_idx = idx;
@@ -3948,61 +6281,94 @@ impl HagencyWorkspace {
         }
         if let Some(idx) = self
             .view
-            .drop_down(cx, ids!(create_pool_page.form.cp_reasoning_dd))
+            .drop_down(
+                cx,
+                ids!(body_scroll.page_col.create_pool_page.config_card.reasoning_row.cp_reasoning_dd),
+            )
             .selected(actions)
         {
             self.create_draft.reasoning_idx = idx;
             return;
         }
+        // Track live slider/box edits from RinxNumberInput.
+        let amount_uid = self
+            .view
+            .widget(cx, ids!(body_scroll.page_col.create_pool_page.cap_card.cp_amount))
+            .widget_uid();
+        if let TextInputAction::Changed(raw) = actions.find_widget_action(amount_uid).cast() {
+            self.create_draft.monthly_tokens_text = raw;
+            self.create_draft.error = None;
+            self.render_create_pool_presets(cx);
+        }
         for (btn_id, val) in [
+            (id!(cp_p05m), "500000"),
             (id!(cp_p1m), "1000000"),
+            (id!(cp_p2m), "2000000"),
             (id!(cp_p5m), "5000000"),
-            (id!(cp_p20m), "20000000"),
-            (id!(cp_p100m), "100000000"),
         ] {
             if self
                 .view
-                .button(cx, &[id!(create_pool_page), id!(form), id!(presets), btn_id])
+                .navigation_bar_button(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(create_pool_page), id!(cap_card), id!(presets), btn_id],
+                )
                 .clicked(actions)
             {
                 self.create_draft.monthly_tokens_text = val.to_owned();
                 self.view
-                    .text_input(cx, ids!(create_pool_page.form.cp_tokens_input))
+                    .widget(cx, ids!(body_scroll.page_col.create_pool_page.cap_card.cp_amount))
                     .set_text(cx, val);
                 self.create_draft.error = None;
                 self.render(cx);
                 return;
             }
         }
-        if let Some(checked) = self
+        if self
             .view
-            .check_box(cx, ids!(create_pool_page.form.cp_containers_row.cp_containers_check))
-            .changed(actions)
+            .button(
+                cx,
+                ids!(body_scroll.page_col.create_pool_page.cap_card.cp_containers_row.sw_line.cp_containers_switch),
+            )
+            .clicked(actions)
         {
-            self.create_draft.containers = checked;
+            self.create_draft.containers = !self.create_draft.containers;
+            self.sync_containers_switch(cx);
+            self.view.redraw(cx);
             return;
         }
-        if self.view.button(cx, ids!(create_pool_page.form.buttons.cp_cancel)).clicked(actions) {
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.create_pool_page.cp_actions.cp_cancel))
+            .clicked(actions)
+        {
             self.go_back(cx);
             return;
         }
-        if self.view.button(cx, ids!(create_pool_page.form.buttons.cp_submit)).clicked(actions) {
+        if self
+            .view
+            .button(cx, ids!(body_scroll.page_col.create_pool_page.cp_actions.cp_submit))
+            .clicked(actions)
+        {
             let tokens_str = self
                 .view
-                .text_input(cx, ids!(create_pool_page.form.cp_tokens_input))
+                .widget(cx, ids!(body_scroll.page_col.create_pool_page.cap_card.cp_amount))
                 .text();
             let Ok(monthly_tokens) = tokens_str.trim().parse::<u64>() else {
-                self.create_draft.error = Some("Enter a whole number of tokens greater than zero.".into());
+                self.create_draft.error =
+                    Some("Enter a positive monthly maximum greater than zero.".into());
                 self.render(cx);
                 return;
             };
             if monthly_tokens == 0 || monthly_tokens > 9_007_199_254_740_991 {
-                self.create_draft.error = Some("Enter a whole number of tokens greater than zero.".into());
+                self.create_draft.error =
+                    Some("Enter a positive monthly maximum greater than zero.".into());
                 self.render(cx);
                 return;
             }
             let Some(cat) = self.data.account_models.as_ref() else {
-                self.create_draft.error = Some("Select a coding agent account and wait for its models to load.".into());
+                self.create_draft.error = Some(
+                    "Select a coding agent account and wait for its models to load.".into(),
+                );
                 self.render(cx);
                 return;
             };
@@ -4032,18 +6398,97 @@ impl HagencyWorkspace {
     }
 
     fn render_create_pool(&self, cx: &mut Cx) {
+        let is_pushed = matches!(self.route, Route::CreatePool);
+        self.view
+            .label(cx, ids!(body_scroll.page_col.create_pool_page.cp_header.head_top.cp_title))
+            .set_text(
+                cx,
+                crate::i18n::tr(if is_pushed { "New Resource Pool" } else { "Coding Agents" }),
+            );
+        self.view
+            .button(cx, ids!(body_scroll.page_col.create_pool_page.cp_actions.cp_cancel))
+            .set_visible(cx, is_pushed);
+
+        let show_reasoning = self
+            .data
+            .account_models
+            .as_ref()
+            .and_then(|c| c.models.get(self.create_draft.model_idx))
+            .is_some_and(|m| !m.reasoning_options.is_empty());
+        self.view
+            .widget(cx, ids!(body_scroll.page_col.create_pool_page.config_card.cp_reasoning_div))
+            .set_visible(cx, show_reasoning);
+        self.view
+            .view(cx, ids!(body_scroll.page_col.create_pool_page.config_card.reasoning_row))
+            .set_visible(cx, show_reasoning);
+        self.view
+            .label(cx, ids!(body_scroll.page_col.create_pool_page.cp_reasoning_note))
+            .set_visible(cx, show_reasoning);
+        self.render_create_pool_presets(cx);
+
         let offer_containers = cfg!(unix) && self.create_draft.runtime == "claude";
         self.view
-            .view(cx, ids!(body_scroll.create_pool_page.form.cp_containers_row))
+            .view(cx, ids!(body_scroll.page_col.create_pool_page.cap_card.cp_containers_row))
             .set_visible(cx, offer_containers);
+
         let err_lbl = self
             .view
-            .label(cx, ids!(body_scroll.create_pool_page.form.cp_error));
+            .label(cx, ids!(body_scroll.page_col.create_pool_page.cp_error));
         if let Some(err) = &self.create_draft.error {
             err_lbl.set_visible(cx, true);
             err_lbl.set_text(cx, err);
         } else {
             err_lbl.set_visible(cx, false);
+        }
+
+        for (idx, gid) in [id!(g0), id!(g1), id!(g2)].iter().enumerate() {
+            let open = self.glossary_open == Some(idx);
+            self.view
+                .view(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(create_pool_page), id!(glossary_card), *gid, id!(body_wrap)],
+                )
+                .set_visible(cx, open);
+            self.view
+                .widget(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(create_pool_page), id!(glossary_card), *gid, id!(tap), id!(chev_down)],
+                )
+                .set_visible(cx, !open);
+            self.view
+                .widget(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(create_pool_page), id!(glossary_card), *gid, id!(tap), id!(chev_up)],
+                )
+                .set_visible(cx, open);
+        }
+    }
+    fn render_create_pool_presets(&self, cx: &mut Cx) {
+        let cur = self.create_draft.monthly_tokens_text.trim();
+        for (btn_id, val) in [
+            (id!(cp_p05m), "500000"),
+            (id!(cp_p1m), "1000000"),
+            (id!(cp_p2m), "2000000"),
+            (id!(cp_p5m), "5000000"),
+        ] {
+            let active = cur == val;
+            let btn = self.view.navigation_bar_button(
+                cx,
+                &[id!(body_scroll), id!(page_col), id!(create_pool_page), id!(cap_card), id!(presets), btn_id],
+            );
+            btn.set_selected(cx, active);
+            self.view
+                .label(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(create_pool_page), id!(cap_card), id!(presets), btn_id, id!(label_idle)],
+                )
+                .set_visible(cx, !active);
+            self.view
+                .label(
+                    cx,
+                    &[id!(body_scroll), id!(page_col), id!(create_pool_page), id!(cap_card), id!(presets), btn_id, id!(label_active)],
+                )
+                .set_visible(cx, active);
         }
     }
 }
@@ -4076,14 +6521,56 @@ impl HagencyWorkspaceRef {
     }
 }
 
-struct CardView {
+struct RowItemView {
+    glyph: CircleGlyph,
+    tone: IconTone,
     title: String,
-    badge: Option<String>,
     subtitle: String,
     meta: String,
-    act_a: Option<(String, RowAction)>,
-    act_b: Option<(String, RowAction)>,
-    act_c: Option<(String, RowAction)>,
+    cap_bar: Option<f64>,
+    cap_text: Option<String>,
+    warn_pill: Option<String>,
+    tag_a: Option<String>,
+    tag_b: Option<String>,
+    right_val: Option<String>,
+    status_pill: Option<String>,
+    count_badge: Option<usize>,
+    chevron: bool,
+    row_tap: RowAction,
+    trailing: Option<(&'static str, RowAction)>,
+    decision: Option<(&'static str, RowAction, &'static str, RowAction)>,
+}
+
+fn pool_display_name(res: &ResourceSummary) -> String {
+    res.local_name
+        .as_ref()
+        .map(|n| n.name.clone())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| res.model.clone())
+}
+
+fn resource_capacity_summary(res: &ResourceSummary) -> (Option<f64>, Option<String>) {
+    let Some(max_tok) = res.usage.ceiling_tokens.or(res.budget.pool.ceiling.map(u64::from)) else {
+        return (None, None);
+    };
+    let left = res
+        .budget
+        .remaining_tokens
+        .map(u64::from)
+        .unwrap_or_else(|| max_tok.saturating_sub(res.usage.drawn));
+    let frac = if max_tok > 0 {
+        (res.usage.drawn as f64 / max_tok as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (
+        Some(frac),
+        Some(format!(
+            "{} left · {} a month",
+            fmt_millions(left),
+            fmt_millions(max_tok)
+        )),
+    )
 }
 
 fn non_empty(s: &str) -> Option<String> {
@@ -4095,11 +6582,81 @@ fn non_empty(s: &str) -> Option<String> {
     }
 }
 
+fn short_mxid(mxid: &str) -> &str {
+    mxid.split(':').next().unwrap_or(mxid)
+}
+
+fn title_case(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+    }
+}
+
+fn human_agent_state(state: &str) -> &'static str {
+    match state {
+        "pending_approval" => "Awaiting approval",
+        "active" | "approved" => "Approved",
+        "revoked" => "Authorization revoked",
+        "stopped" | "cancelled" | "declined" | "rejected" => "Removed",
+        "expired" => "Expired",
+        _ => "Active",
+    }
+}
+
+fn fmt_millions(n: u64) -> String {
+    format!("{} M", crate::utils::token_millions(n))
+}
+
 fn fmt_tokens(n: i64) -> String {
     if n < 0 {
         format!("-{}", crate::utils::format_token_count(n.unsigned_abs()))
     } else {
         crate::utils::format_token_count(n as u64)
+    }
+}
+
+fn tr_role(role: RoleWorkspace) -> &'static str {
+    let zh = crate::i18n::language() == crate::i18n::Language::Chinese;
+    match role {
+        RoleWorkspace::Applicant => if zh { "申请者" } else { "Applicant" },
+        RoleWorkspace::Owner => if zh { "资源方" } else { "Owner" },
+        RoleWorkspace::Admin => if zh { "管理员" } else { "Admin" },
+    }
+}
+
+fn tr_workspace_tab(tab: WorkspaceTab) -> &'static str {
+    let zh = crate::i18n::language() == crate::i18n::Language::Chinese;
+    match tab {
+        WorkspaceTab::Overview => if zh { "首页" } else { "Home" },
+        WorkspaceTab::MyAgents => "Agent",
+        WorkspaceTab::Pools | WorkspaceTab::OwnerPools => if zh { "资源池" } else { "Pools" },
+        WorkspaceTab::Approvals => if zh { "工作" } else { "Work" },
+        WorkspaceTab::Accounts => if zh { "编码智能体" } else { "Coding Agents" },
+        WorkspaceTab::OwnerRequests => if zh { "申请" } else { "Requests" },
+        WorkspaceTab::Hosting => if zh { "此电脑" } else { "This Computer" },
+        WorkspaceTab::AdminAdmission => if zh { "审批" } else { "Review" },
+        WorkspaceTab::AdminConnections => if zh { "连接" } else { "Servers" },
+    }
+}
+
+fn tr_header_action(label: &'static str) -> &'static str {
+    if label == "New" && crate::i18n::language() == crate::i18n::Language::Chinese {
+        return "新建";
+    }
+    crate::i18n::tr(label)
+}
+
+fn tr_filter_label(route: &Route, label: &'static str) -> &'static str {
+    if crate::i18n::language() != crate::i18n::Language::Chinese {
+        return label;
+    }
+    match (route, label) {
+        (Route::Pools, "Open") => "可申请",
+        (Route::OwnerPools, "New") => "新建",
+        (Route::OwnerRequests, "New") => "新申请",
+        _ => crate::i18n::tr(label),
     }
 }
 
@@ -4116,6 +6673,16 @@ fn format_error(code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn register_test_widgets(vm: &mut ScriptVm) {
+        crate::theme::tests::install(vm, crate::theme::Selection::default());
+        crate::i18n::install(vm);
+        makepad_code_editor::script_mod(vm);
+        crate::shared::styles::script_mod(vm);
+        crate::shared::navigation_bar_button::script_mod(vm);
+        crate::miniapps::script_mod(vm);
+        super::super::script_mod(vm);
+    }
 
     fn sample_pool(published: Option<i64>, per_req: Option<i64>, avail: Option<i64>) -> PoolSummary {
         PoolSummary {
@@ -4201,13 +6768,8 @@ mod tests {
     fn workspace_widget_registers_and_instantiates_without_script_errors() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.with_vm(|vm| {
-            crate::theme::tests::install(vm, crate::theme::Selection::default());
-            crate::i18n::install(vm);
-            makepad_code_editor::script_mod(vm);
-            crate::shared::styles::script_mod(vm);
-            crate::shared::navigation_bar_button::script_mod(vm);
             vm.bx.captured_errors = Some(Vec::new());
-            script_mod(vm);
+            register_test_widgets(vm);
             let value = script_eval!(vm, { mod.widgets.HagencyWorkspace {} });
             let widget = WidgetRef::script_from_value(vm, value);
             let errors = vm.take_errors();
@@ -4223,12 +6785,7 @@ mod tests {
     fn role_switching_gates_admin_and_back_stack_pops_detail_routes() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let widget = cx.with_vm(|vm| {
-            crate::theme::tests::install(vm, crate::theme::Selection::default());
-            crate::i18n::install(vm);
-            makepad_code_editor::script_mod(vm);
-            crate::shared::styles::script_mod(vm);
-            crate::shared::navigation_bar_button::script_mod(vm);
-            script_mod(vm);
+            register_test_widgets(vm);
             let value = script_eval!(vm, { mod.widgets.HagencyWorkspace {} });
             WidgetRef::script_from_value(vm, value)
         });
@@ -4236,12 +6793,10 @@ mod tests {
         assert_eq!(ws.role, RoleWorkspace::Applicant);
         assert_eq!(ws.route, Route::Overview);
 
-        // Non-admin session cannot switch to Admin workspace.
         ws.session.can_decide_inbox = false;
         ws.set_role(&mut cx, RoleWorkspace::Admin, false);
         assert_eq!(ws.role, RoleWorkspace::Applicant);
 
-        // Owner switch lands on OwnerPools; detail push & back restores parent route.
         ws.set_role(&mut cx, RoleWorkspace::Owner, false);
         assert_eq!(ws.role, RoleWorkspace::Owner);
         assert_eq!(ws.route, Route::OwnerPools);
@@ -4252,7 +6807,6 @@ mod tests {
         ws.route = ws.back_stack.pop().unwrap();
         assert_eq!(ws.route, Route::OwnerPools);
 
-        // Admin permission enables Admin workspace.
         ws.session.can_decide_inbox = true;
         ws.set_role(&mut cx, RoleWorkspace::Admin, false);
         assert_eq!(ws.role, RoleWorkspace::Admin);
@@ -4298,7 +6852,6 @@ mod tests {
 
     #[test]
     fn guided_pool_deletion_lists_six_steps_and_bounds_waiting() {
-        // Unused pool: only Delete step is needed; first 5 say NotNeeded.
         let mut unused = PoolDeleteState::loading("res-1".into(), "Research".into(), "codex".into());
         unused.apply_plan(&PoolDeletePlan {
             resource_id: "res-1".into(),
@@ -4321,7 +6874,6 @@ mod tests {
         assert!(unused.what_stays().contains("codex on this computer"));
         assert!(unused.what_stays().contains("usage records"));
 
-        // Busy pool: all 6 steps needed, step progression updates cleanly.
         let mut busy = PoolDeleteState::loading("res-2".into(), "Shared Claude".into(), "claude".into());
         busy.apply_plan(&PoolDeletePlan {
             resource_id: "res-2".into(),
@@ -4384,15 +6936,12 @@ mod tests {
         store.save(&dir);
 
         let mut reloaded = HiddenEndedAgentsStore::load_for("@alice:example.org", &dir);
-        // An active agent is never hidden even if its ID was written to the file.
         assert!(!reloaded.is_hidden(&active));
         assert!(reloaded.is_hidden(&stopped));
         assert!(reloaded.is_hidden(&expired));
-        // Another account has an independent empty list.
         let other = HiddenEndedAgentsStore::load_for("@bob:example.org", &dir);
         assert!(!other.is_hidden(&stopped));
 
-        // Undo restores the exact batch.
         reloaded.restore_batch(&batch);
         assert!(!reloaded.is_hidden(&stopped));
         assert!(!reloaded.is_hidden(&expired));
@@ -4445,7 +6994,10 @@ mod tests {
             cx2d.begin_pass(&pass, None);
             list.begin_always(&mut cx2d);
             cx2d.begin_root_turtle(dvec2(width, height), Layout::flow_overlay());
-            widget.borrow_mut::<HagencyWorkspace>().unwrap().draw_all(&mut cx2d, &mut Scope::empty());
+            widget
+                .borrow_mut::<HagencyWorkspace>()
+                .unwrap()
+                .draw_all(&mut cx2d, &mut Scope::empty());
             cx2d.end_pass_sized_turtle();
             list.end(&mut cx2d);
             cx2d.end_pass(&pass);
@@ -4453,13 +7005,8 @@ mod tests {
 
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let widget = cx.with_vm(|vm| {
-            crate::theme::tests::install(vm, crate::theme::Selection::default());
-            crate::i18n::install(vm);
-            makepad_code_editor::script_mod(vm);
-            crate::shared::styles::script_mod(vm);
-            crate::shared::navigation_bar_button::script_mod(vm);
             vm.bx.captured_errors = Some(Vec::new());
-            script_mod(vm);
+            register_test_widgets(vm);
             let value = script_eval!(vm, { mod.widgets.HagencyWorkspace {} });
             let w = WidgetRef::script_from_value(vm, value);
             let errors = vm.take_errors();
@@ -4467,7 +7014,7 @@ mod tests {
             w
         });
 
-        // Populate MyAgents with active + ended agents, open (i) tip, and draw at wide & narrow.
+        // 1. MyAgents + (i) tip + role switcher menu at wide & narrow.
         {
             let mut ws = widget.borrow_mut::<HagencyWorkspace>().unwrap();
             ws.route = Route::MyAgents;
@@ -4476,12 +7023,13 @@ mod tests {
                 sample_pool_agent("a2", "Ended Reviewer", "stopped", false, false),
             ];
             ws.list_tip_open = true;
+            ws.role_menu_open = true;
             ws.render(&mut cx);
         }
         for (w, h) in [(1000.0, 800.0), (430.0, 850.0)] {
             draw_workspace(&mut cx, &widget, w, h);
         }
-        // Escape dismisses the open list tip cleanly.
+        // Escape dismisses open tip and role switcher cleanly.
         widget.borrow_mut::<HagencyWorkspace>().unwrap().handle_event(
             &mut cx,
             &Event::KeyDown(KeyEvent {
@@ -4493,8 +7041,21 @@ mod tests {
             &mut Scope::empty(),
         );
         assert!(!widget.borrow::<HagencyWorkspace>().unwrap().list_tip_open);
+        assert!(!widget.borrow::<HagencyWorkspace>().unwrap().role_menu_open);
 
-        // Render PoolDelete at wide & narrow without panic.
+        // 2. OwnerRequests with Decline/Approve decision pills.
+        {
+            let mut ws = widget.borrow_mut::<HagencyWorkspace>().unwrap();
+            ws.role = RoleWorkspace::Owner;
+            ws.route = Route::OwnerRequests;
+            ws.data.owner_requests = vec![sample_pool_agent("r1", "Test Runner", "pending_approval", false, true)];
+            ws.render(&mut cx);
+        }
+        for (w, h) in [(1000.0, 800.0), (430.0, 850.0)] {
+            draw_workspace(&mut cx, &widget, w, h);
+        }
+
+        // 3. Guided PoolDelete at wide & narrow.
         {
             let mut ws = widget.borrow_mut::<HagencyWorkspace>().unwrap();
             ws.route = Route::PoolDelete {
@@ -4511,11 +7072,12 @@ mod tests {
             draw_workspace(&mut cx, &widget, w, h);
         }
 
-        // Render CreatePool with native DropDowns at wide & narrow without overlay panic.
+        // 4. Coding Agents / CreatePool with RinxNumberInput slider + DropDowns + glossary.
         {
             let mut ws = widget.borrow_mut::<HagencyWorkspace>().unwrap();
-            ws.route = Route::CreatePool;
+            ws.route = Route::Accounts;
             ws.create_draft.runtime = "claude".into();
+            ws.glossary_open = Some(0);
             ws.data.account_models = Some(AccountModelsCatalog {
                 account_id: "account_claude_code".into(),
                 revision: "a".repeat(64),

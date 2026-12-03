@@ -35,7 +35,6 @@ impl RoleWorkspace {
                 WorkspaceTab::Accounts,
                 WorkspaceTab::OwnerPools,
                 WorkspaceTab::OwnerRequests,
-                WorkspaceTab::Hosting,
             ],
             Self::Admin => &[
                 WorkspaceTab::Overview,
@@ -72,16 +71,16 @@ pub enum WorkspaceTab {
 impl WorkspaceTab {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Overview => "Overview",
-            Self::MyAgents => "My Agents",
+            Self::Overview => "Home",
+            Self::MyAgents => "Agents",
             Self::Pools => "Pools",
-            Self::Approvals => "Approvals",
-            Self::Accounts => "Accounts",
-            Self::OwnerPools => "My Pools",
+            Self::Approvals => "Work",
+            Self::Accounts => "Coding Agents",
+            Self::OwnerPools => "Pools",
             Self::OwnerRequests => "Requests",
-            Self::Hosting => "Hosting",
-            Self::AdminAdmission => "Admission",
-            Self::AdminConnections => "Connections",
+            Self::Hosting => "This Computer",
+            Self::AdminAdmission => "Review",
+            Self::AdminConnections => "Servers",
         }
     }
 
@@ -1014,9 +1013,9 @@ impl MyAgentsFilter {
         match self {
             Self::All => "All",
             Self::Local => "Local",
-            Self::Pending => "Pending",
-            Self::Using => "Using",
-            Self::Stopped => "Stopped",
+            Self::Pending => "Awaiting",
+            Self::Using => "In Use",
+            Self::Stopped => "Removed",
             Self::Expired => "Expired",
         }
     }
@@ -1039,17 +1038,19 @@ pub enum PoolsFilter {
     #[default]
     All,
     Open,
+    Requested,
     Closed,
 }
 
 impl PoolsFilter {
-    pub const ALL: [Self; 3] = [Self::All, Self::Open, Self::Closed];
+    pub const ALL: [Self; 4] = [Self::All, Self::Open, Self::Requested, Self::Closed];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
             Self::Open => "Open",
-            Self::Closed => "Closed",
+            Self::Requested => "Requested",
+            Self::Closed => "Not Open",
         }
     }
 
@@ -1057,6 +1058,7 @@ impl PoolsFilter {
         match self {
             Self::All => "Every published pool visible to your account.",
             Self::Open => "Pools you can request an Agent from right now.",
+            Self::Requested => "Pools where you already have a pending or active Agent.",
             Self::Closed => "Pools currently paused, full, or blocked from new requests.",
         }
     }
@@ -1078,7 +1080,7 @@ impl OwnerPoolsFilter {
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
-            Self::Draft => "Draft",
+            Self::Draft => "New",
             Self::Published => "Published",
             Self::Connected => "Connected",
         }
@@ -1086,9 +1088,9 @@ impl OwnerPoolsFilter {
 
     pub fn tip(self) -> &'static str {
         match self {
-            Self::All => "Every resource pool configured on this computer.",
-            Self::Draft => "Pools not yet published or shared to the server.",
-            Self::Published => "Pools marked published on this device.",
+            Self::All => "Every pool, whatever its state.",
+            Self::Draft => "Drafts, pools not on a server yet, and pools waiting for the administrator.",
+            Self::Published => "Agents can request them now.",
             Self::Connected => "Pools with an active or pending server connection.",
         }
     }
@@ -1102,17 +1104,19 @@ pub enum OwnerRequestsFilter {
     Pending,
     Active,
     Ended,
+    Expired,
 }
 
 impl OwnerRequestsFilter {
-    pub const ALL: [Self; 4] = [Self::All, Self::Pending, Self::Active, Self::Ended];
+    pub const ALL: [Self; 5] = [Self::All, Self::Pending, Self::Active, Self::Ended, Self::Expired];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
-            Self::Pending => "Pending",
-            Self::Active => "Active",
-            Self::Ended => "Ended",
+            Self::Pending => "New",
+            Self::Active => "In Use",
+            Self::Ended => "Removed",
+            Self::Expired => "Expired",
         }
     }
 
@@ -1121,7 +1125,8 @@ impl OwnerRequestsFilter {
             Self::All => "Every request ever sent to your pools, including ended ones.",
             Self::Pending => "Requests waiting for you to approve or decline.",
             Self::Active => "Approved Agents currently using your pools.",
-            Self::Ended => "Stopped, declined, revoked, or expired requests.",
+            Self::Ended => "Stopped, declined, or revoked requests.",
+            Self::Expired => "Requests whose authorization period has ended.",
         }
     }
 }
@@ -1230,6 +1235,7 @@ pub struct PoolCreateDraft {
     pub runtime: String,
     pub model_idx: usize,
     pub reasoning_idx: usize,
+    pub name: String,
     pub monthly_tokens_text: String,
     pub containers: bool,
     pub error: Option<String>,
