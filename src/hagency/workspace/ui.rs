@@ -19,6 +19,9 @@ const ROW_IDS: [LiveId; CARD_SLOTS] = [
     id!(r8), id!(r9), id!(r10), id!(r11), id!(r12), id!(r13), id!(r14), id!(r15),
 ];
 const TAB_IDS: [LiveId; 5] = [id!(t0), id!(t1), id!(t2), id!(t3), id!(t4)];
+const FILTER_TAB_IDS: [LiveId; 6] = [id!(f0), id!(f1), id!(f2), id!(f3), id!(f4), id!(f5)];
+const TIP_ROW_IDS: [LiveId; 6] = [id!(tip0), id!(tip1), id!(tip2), id!(tip3), id!(tip4), id!(tip5)];
+const DELETE_STEP_IDS: [LiveId; 6] = [id!(pd0), id!(pd1), id!(pd2), id!(pd3), id!(pd4), id!(pd5)];
 const TOPUP_IDS: [LiveId; SUB_SLOTS] = [id!(u0), id!(u1), id!(u2), id!(u3), id!(u4), id!(u5)];
 const WORK_IDS: [LiveId; SUB_SLOTS] = [id!(w0), id!(w1), id!(w2), id!(w3), id!(w4), id!(w5)];
 const ALERT_IDS: [LiveId; SUB_SLOTS] = [id!(a0), id!(a1), id!(a2), id!(a3), id!(a4), id!(a5)];
@@ -51,6 +54,46 @@ script_mod! {
             border_radius: theme.corner_radius
         }
         label := RinxLabel {}
+    }
+
+    let FilterTab = NavigationBarButton {
+        visible: false
+        width: Fit height: 32 flow: Right spacing: 4 padding: Inset{left: 10 right: 10}
+        align: Align{y: 0.5}
+        draw_bg +: {
+            color_hover: RINX_HOVER
+            color_active: RINX_SELECTED
+            border_radius: theme.corner_radius
+        }
+        label := RinxHint {width: Fit}
+    }
+
+    let StepRow = RoundedView {
+        visible: false
+        width: Fill height: Fit flow: Down spacing: 4
+        padding: Inset{left: 12 right: 12 top: 10 bottom: 10}
+        show_bg: true
+        draw_bg +: {
+            color: RINX_PAGE
+            border_color: RINX_BORDER
+            border_size: 1.0
+            border_radius: 8.0
+        }
+        head := View {
+            width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+            title := RinxLabel {
+                width: Fill flow: Flow.Right{wrap: true}
+                draw_text +: {text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+            }
+            badge := RoundedView {
+                width: Fit height: Fit
+                padding: Inset{left: 8 right: 8 top: 2 bottom: 2}
+                show_bg: true
+                draw_bg +: {color: RINX_SELECTED border_radius: 8.0}
+                badge_text := RinxHint {width: Fit draw_text +: {color: RINX_ACCENT}}
+            }
+        }
+        meta := RinxHint {width: Fill flow: Flow.Right{wrap: true}}
     }
 
     let WorkspaceCard = RoundedView {
@@ -184,6 +227,23 @@ script_mod! {
                 }
             }
 
+            undo_bar := RoundedView {
+                visible: false width: Fill height: Fit flow: Right{wrap: true} spacing: 8 align: Align{y: 0.5}
+                padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
+                show_bg: true
+                draw_bg +: {color: RINX_INFO_BG border_radius: 8.0}
+                undo_text := RinxLabel {
+                    width: Fill flow: Flow.Right{wrap: true}
+                    draw_text +: {color: RINX_INFO_FG}
+                }
+                undo_btn := RinxPrimaryButton {
+                    height: 30 text: #(crate::i18n::tr("Undo"))
+                }
+                undo_ok := RinxButton {
+                    height: 30 text: #(crate::i18n::tr("OK"))
+                }
+            }
+
             reauth_banner := RoundedView {
                 visible: false width: Fill height: Fit flow: Right{wrap: true} spacing: 10 align: Align{y: 0.5}
                 padding: Inset{left: 12 right: 12 top: 10 bottom: 10}
@@ -250,6 +310,27 @@ script_mod! {
                     list_primary_btn := RinxPrimaryButton {visible: false height: 36 text: ""}
                     list_secondary_btn := RinxButton {visible: false height: 36 text: ""}
                 }
+                filter_tabs_row := View {
+                    visible: false width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.0}
+                    filter_tabs := View {
+                        width: Fill height: Fit flow: Right{wrap: true} spacing: 6
+                        f0 := FilterTab {} f1 := FilterTab {} f2 := FilterTab {}
+                        f3 := FilterTab {} f4 := FilterTab {} f5 := FilterTab {}
+                    }
+                    list_tip_btn := RinxButton {
+                        width: 32 height: 32 text: "i"
+                    }
+                }
+                list_tip_card := DetailPanel {
+                    visible: false
+                    tip_heading := RinxLabel {
+                        width: Fill flow: Flow.Right{wrap: true}
+                        draw_text +: {text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                        text: #(crate::i18n::tr("What each list shows"))
+                    }
+                    tip0 := SubRow {} tip1 := SubRow {} tip2 := SubRow {}
+                    tip3 := SubRow {} tip4 := SubRow {} tip5 := SubRow {}
+                }
                 filter_row := View {
                     visible: false width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
                     filter_input := RinxInput {width: Fill height: 38 empty_text: #(crate::i18n::tr("Filter by capability or name…"))}
@@ -272,6 +353,10 @@ script_mod! {
                 load_more_btn := RinxButton {
                     visible: false width: Fit height: 36
                     text: #(crate::i18n::tr("Load more"))
+                }
+                remove_ended_btn := RinxButton {
+                    visible: false width: Fit height: 36
+                    text: #(crate::i18n::tr("Remove Ended Agents"))
                 }
             }
 
@@ -327,6 +412,7 @@ script_mod! {
                         ad_renew := RinxButton {visible: false height: 34 text: #(crate::i18n::tr("Renew Period"))}
                         ad_reallocate := RinxButton {visible: false height: 34 text: #(crate::i18n::tr("Switch Renewal"))}
                         ad_stop := RinxButton {visible: false height: 34 text: #(crate::i18n::tr("Stop Agent"))}
+                        ad_remove_ended := RinxButton {visible: false height: 34 text: #(crate::i18n::tr("Remove from My Agents"))}
                     }
                 }
                 topup_panel := DetailPanel {
@@ -370,6 +456,7 @@ script_mod! {
                         rd_grant_btn := RinxButton {visible: false height: 34 text: #(crate::i18n::tr("Manage Sharing"))}
                         rd_ceiling_btn := RinxButton {visible: false height: 34 text: #(crate::i18n::tr("Adjust Maximum"))}
                         rd_offer_btn := RinxButton {visible: false height: 34 text: #(crate::i18n::tr("Offer Connection"))}
+                        rd_delete_btn := RinxButton {height: 34 text: #(crate::i18n::tr("Delete This Pool"))}
                     }
                 }
                 alerts_panel := DetailPanel {
@@ -410,6 +497,76 @@ script_mod! {
                     }
                     cd_history_empty := RinxHint {visible: false text: #(crate::i18n::tr("No history entries recorded."))}
                     h0 := SubRow {} h1 := SubRow {} h2 := SubRow {} h3 := SubRow {} h4 := SubRow {} h5 := SubRow {}
+                }
+            }
+
+            pool_delete_page := View {
+                visible: false width: Fill height: Fit flow: Down spacing: 12
+                summary := DetailPanel {
+                    pd_title := RinxPageTitle {width: Fill flow: Flow.Right{wrap: true} text: ""}
+                    pd_summary := RinxHint {width: Fill flow: Flow.Right{wrap: true} text: ""}
+                }
+                steps_panel := DetailPanel {
+                    RinxLabel {
+                        draw_text +: {text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                        text: #(crate::i18n::tr("What deleting takes"))
+                    }
+                    pd0 := StepRow {} pd1 := StepRow {} pd2 := StepRow {}
+                    pd3 := StepRow {} pd4 := StepRow {} pd5 := StepRow {}
+                }
+                stays_panel := DetailPanel {
+                    RinxLabel {
+                        draw_text +: {text_style: theme.font_bold{font_size: RINX_BODY_SIZE}}
+                        text: #(crate::i18n::tr("What stays"))
+                    }
+                    pd_what_stays := RinxHint {width: Fill flow: Flow.Right{wrap: true} text: ""}
+                }
+                actions := View {
+                    width: Fill height: Fit flow: Right{wrap: true} spacing: 8
+                    pd_confirm_btn := RinxPrimaryButton {height: 38 text: #(crate::i18n::tr("Delete Pool"))}
+                    pd_cancel_btn := RinxButton {height: 38 text: #(crate::i18n::tr("Cancel"))}
+                }
+            }
+
+            create_pool_page := View {
+                visible: false width: Fill height: Fit flow: Down spacing: 12
+                summary := DetailPanel {
+                    cp_title := RinxPageTitle {width: Fill flow: Flow.Right{wrap: true} text: #(crate::i18n::tr("New Resource Pool"))}
+                    cp_subtitle := RinxHint {
+                        width: Fill flow: Flow.Right{wrap: true}
+                        text: #(crate::i18n::tr("Share Codex, Claude Code, or Octos on this computer as a pool with its own model, reasoning, and monthly maximum."))
+                    }
+                }
+                form := DetailPanel {
+                    RinxLabel {text: #(crate::i18n::tr("Coding agent account"))}
+                    cp_account_dd := DropDown {width: Fill labels: [""]}
+                    RinxLabel {text: #(crate::i18n::tr("Model"))}
+                    cp_model_dd := DropDown {width: Fill labels: [""]}
+                    RinxLabel {text: #(crate::i18n::tr("Reasoning"))}
+                    cp_reasoning_dd := DropDown {width: Fill labels: [""]}
+                    RinxLabel {text: #(crate::i18n::tr("Monthly maximum (tokens)"))}
+                    cp_tokens_input := RinxInput {width: Fill height: 40 empty_text: "10000000"}
+                    presets := View {
+                        width: Fill height: Fit flow: Right{wrap: true} spacing: 6
+                        cp_p1m := RinxButton {height: 32 text: "1M"}
+                        cp_p5m := RinxButton {height: 32 text: "5M"}
+                        cp_p20m := RinxButton {height: 32 text: "20M"}
+                        cp_p100m := RinxButton {height: 32 text: "100M"}
+                    }
+                    cp_containers_row := View {
+                        visible: false width: Fill height: Fit flow: Down spacing: 4 padding: Inset{top: 4}
+                        cp_containers_check := CheckBox {text: #(crate::i18n::tr("Run Agents in containers"))}
+                        cp_containers_hint := RinxHint {
+                            width: Fill flow: Flow.Right{wrap: true}
+                            text: #(crate::i18n::tr("Each Agent runs in its own container and sees only its own folders."))
+                        }
+                    }
+                    cp_error := RinxHint {visible: false width: Fill flow: Flow.Right{wrap: true} text: ""}
+                    buttons := View {
+                        width: Fill height: Fit flow: Right{wrap: true} spacing: 8 padding: Inset{top: 6}
+                        cp_submit := RinxPrimaryButton {height: 38 text: #(crate::i18n::tr("Review & Create Pool"))}
+                        cp_cancel := RinxButton {height: 38 text: #(crate::i18n::tr("Cancel"))}
+                    }
                 }
             }
         }
@@ -456,6 +613,7 @@ enum RowAction {
     },
     OpenConnectionDetail(String),
     OpenNativeSheet(NativeSheetRequest),
+    OpenCreatePoolForAccount(String),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -533,6 +691,14 @@ struct CachedData {
     agent_detail: Option<PoolAgentDetailState>,
     resource_detail: Option<ResourceDetailState>,
     connection_detail: Option<ConnectionDetailState>,
+    account_models: Option<AccountModelsCatalog>,
+    pool_delete: Option<PoolDeleteState>,
+    my_agents_filter: MyAgentsFilter,
+    pools_filter: PoolsFilter,
+    owner_pools_filter: OwnerPoolsFilter,
+    owner_requests_filter: OwnerRequestsFilter,
+    hidden_agents: HiddenEndedAgentsStore,
+    last_hidden_batch: Vec<String>,
 }
 
 struct PoolAgentDetailState {
@@ -588,6 +754,12 @@ pub struct HagencyWorkspace {
     #[rust]
     apply_draft: PoolApplyDraft,
     #[rust]
+    create_draft: PoolCreateDraft,
+    #[rust]
+    list_tip_open: bool,
+    #[rust]
+    pool_del_timer: Timer,
+    #[rust]
     notice: Option<(String, bool)>,
     #[rust]
     needs_reauth: bool,
@@ -626,6 +798,16 @@ impl ScriptHook for HagencyWorkspace {
 impl Widget for HagencyWorkspace {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.drain_replies(cx);
+        if self.pool_del_timer.is_event(event).is_some() {
+            self.on_pool_delete_timer(cx);
+        }
+        if let Event::KeyDown(ke) = event
+            && ke.key_code == KeyCode::Escape
+            && self.list_tip_open
+        {
+            self.list_tip_open = false;
+            self.render(cx);
+        }
         self.view.handle_event(cx, event, scope);
         let Event::Actions(actions) = event else {
             return;
@@ -638,6 +820,8 @@ impl Widget for HagencyWorkspace {
         self.handle_agent_detail_actions(cx, actions);
         self.handle_resource_detail_actions(cx, actions);
         self.handle_connection_detail_actions(cx, actions);
+        self.handle_pool_delete_actions(cx, actions);
+        self.handle_create_pool_actions(cx, actions);
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
@@ -657,6 +841,13 @@ impl HagencyWorkspace {
             match WorkspaceClient::open() {
                 Ok(client) => self.client = Some(client),
                 Err(err) => {
+                    if matches!(self.route, Route::PoolDelete { .. })
+                        && let Some(del) = self.data.pool_delete.as_mut()
+                    {
+                        cx.stop_timer(self.pool_del_timer);
+                        del.phase = PoolDeletePhase::Failed;
+                        del.error = Some(format_error(&err));
+                    }
                     self.set_notice(cx, format_error(&err), true);
                     self.render(cx);
                     return;
@@ -699,11 +890,13 @@ impl HagencyWorkspace {
 
     /// Close and retire the workspace's daemon management handle.
     pub fn close(&mut self, cx: &mut Cx) {
+        cx.stop_timer(self.pool_del_timer);
         if let Some(client) = self.client.take() {
             client.retire();
         }
         self.bootstrapped = false;
         self.in_flight = 0;
+        self.list_tip_open = false;
         self.view.redraw(cx);
     }
 
@@ -753,6 +946,13 @@ impl HagencyWorkspace {
                             self.bootstrapped = false;
                         }
                     }
+                    if matches!(self.route, Route::PoolDelete { .. })
+                        && let Some(del) = self.data.pool_delete.as_mut()
+                    {
+                        cx.stop_timer(self.pool_del_timer);
+                        del.phase = PoolDeletePhase::Failed;
+                        del.error = Some(format_error(&err));
+                    }
                     self.set_notice(cx, format_error(&err), true);
                 }
             }
@@ -765,6 +965,11 @@ impl HagencyWorkspace {
             WorkspaceData::Bootstrap { session, saved } => {
                 self.bootstrapped = true;
                 self.needs_reauth = false;
+                if self.data.hidden_agents.account() != session.account {
+                    self.data.hidden_agents =
+                        HiddenEndedAgentsStore::load_for(&session.account, crate::app_data_dir());
+                    self.data.last_hidden_batch.clear();
+                }
                 self.session = session;
                 self.saved_commands = saved;
                 if self.role == RoleWorkspace::Admin && !self.session.can_decide_inbox {
@@ -818,6 +1023,32 @@ impl HagencyWorkspace {
             }
             WorkspaceData::Accounts(inventory) => {
                 self.data.accounts = Some(inventory);
+                if matches!(self.route, Route::CreatePool) {
+                    self.sync_create_pool_account_dropdown(cx);
+                }
+            }
+            WorkspaceData::AccountModels(catalog) => {
+                self.data.account_models = Some(catalog);
+                self.create_draft.model_idx = 0;
+                self.create_draft.reasoning_idx = 0;
+                if let Some(cat) = self.data.account_models.as_ref()
+                    && let Some(first) = cat.models.first()
+                    && let Some(def) = first.default_reasoning.as_deref()
+                    && let Some(idx) = first.reasoning_options.iter().position(|r| r == def)
+                {
+                    self.create_draft.reasoning_idx = idx;
+                }
+                self.sync_create_pool_model_dropdowns(cx);
+            }
+            WorkspaceData::PoolDeletePlan(plan) => {
+                if let Some(del) = self.data.pool_delete.as_mut()
+                    && del.resource_id == plan.resource_id
+                {
+                    del.apply_plan(&plan);
+                }
+            }
+            WorkspaceData::PoolDeleteStep(outcome) => {
+                self.handle_pool_delete_step_outcome(cx, outcome);
             }
             WorkspaceData::OwnerPools {
                 page,
@@ -892,6 +1123,9 @@ impl HagencyWorkspace {
         }
         self.role = role;
         self.back_stack.clear();
+        self.list_tip_open = false;
+        self.data.last_hidden_batch.clear();
+        cx.stop_timer(self.pool_del_timer);
         self.route = role.default_tab().root_route();
         if load {
             self.load_current_route(cx);
@@ -905,12 +1139,24 @@ impl HagencyWorkspace {
             return;
         }
         self.back_stack.clear();
+        self.list_tip_open = false;
+        if tab != WorkspaceTab::MyAgents {
+            self.data.last_hidden_batch.clear();
+        }
+        cx.stop_timer(self.pool_del_timer);
         self.route = tab.root_route();
         self.load_current_route(cx);
         self.render(cx);
     }
 
     fn push_route(&mut self, cx: &mut Cx, next: Route) {
+        self.list_tip_open = false;
+        if !matches!(next, Route::MyAgents) {
+            self.data.last_hidden_batch.clear();
+        }
+        if !matches!(next, Route::PoolDelete { .. }) {
+            cx.stop_timer(self.pool_del_timer);
+        }
         if self.route != next {
             self.back_stack.push(self.route.clone());
             self.route = next;
@@ -920,10 +1166,15 @@ impl HagencyWorkspace {
     }
 
     fn go_back(&mut self, cx: &mut Cx) {
+        self.list_tip_open = false;
+        cx.stop_timer(self.pool_del_timer);
         if let Some(prev) = self.back_stack.pop() {
             self.route = prev;
         } else {
             self.route = self.role.default_tab().root_route();
+        }
+        if !matches!(self.route, Route::MyAgents) {
+            self.data.last_hidden_batch.clear();
         }
         self.load_current_route(cx);
         self.render(cx);
@@ -979,9 +1230,31 @@ impl HagencyWorkspace {
             }
             Route::Approvals => self.send(cx, WorkspaceRequest::LoadApprovals),
             Route::Accounts => self.send(cx, WorkspaceRequest::LoadAccounts),
+            Route::CreatePool => {
+                if self.data.accounts.is_none() {
+                    self.send(cx, WorkspaceRequest::LoadAccounts);
+                } else {
+                    self.sync_create_pool_account_dropdown(cx);
+                }
+            }
             Route::OwnerPools => self.send(cx, WorkspaceRequest::LoadOwnerPools { after: None }),
             Route::ResourceDetail { id } => {
                 self.send(cx, WorkspaceRequest::LoadResourceDetail { id });
+            }
+            Route::PoolDelete { id, name, framework } => {
+                self.data.pool_delete = Some(PoolDeleteState::loading(
+                    id.clone(),
+                    name.clone(),
+                    framework.clone(),
+                ));
+                self.send(
+                    cx,
+                    WorkspaceRequest::PlanPoolDelete {
+                        resource_id: id,
+                        name,
+                        framework,
+                    },
+                );
             }
             Route::OwnerRequests => self.send(cx, WorkspaceRequest::LoadOwnerRequests),
             Route::Hosting => cx.action(HagencyWorkspaceAction::OpenHosting),
@@ -1089,6 +1362,17 @@ impl HagencyWorkspace {
             self.notice = None;
             self.render(cx);
         }
+        if self.view.button(cx, ids!(banners.undo_bar.undo_btn)).clicked(actions) {
+            let batch = std::mem::take(&mut self.data.last_hidden_batch);
+            if !batch.is_empty() {
+                self.data.hidden_agents.restore_batch(&batch);
+                self.data.hidden_agents.save(crate::app_data_dir());
+                self.render(cx);
+            }
+        } else if self.view.button(cx, ids!(banners.undo_bar.undo_ok)).clicked(actions) {
+            self.data.last_hidden_batch.clear();
+            self.render(cx);
+        }
         if self.view.button(cx, ids!(banners.reauth_banner.reauth_btn)).clicked(actions) {
             cx.action(HagencyWorkspaceAction::OpenNativeSheet(
                 NativeSheetRequest::Reauthenticate,
@@ -1160,8 +1444,28 @@ impl HagencyWorkspace {
             match self.route {
                 Route::MyAgents => cx.action(HagencyWorkspaceAction::OpenLocalSpaces),
                 Route::OwnerPools => cx.action(HagencyWorkspaceAction::OpenHosting),
+                Route::Accounts => self.open_create_pool(cx, None),
                 _ => {}
             }
+        }
+        if self.view.button(cx, ids!(list_page.filter_tabs_row.list_tip_btn)).clicked(actions) {
+            self.list_tip_open = !self.list_tip_open;
+            self.render(cx);
+            return;
+        }
+        for (idx, fid) in FILTER_TAB_IDS.iter().enumerate() {
+            if self
+                .view
+                .navigation_bar_button(cx, &[id!(list_page), id!(filter_tabs_row), id!(filter_tabs), *fid])
+                .clicked(actions)
+            {
+                self.select_list_filter(cx, idx);
+                return;
+            }
+        }
+        if self.view.button(cx, ids!(list_page.remove_ended_btn)).clicked(actions) {
+            self.hide_visible_ended_agents(cx);
+            return;
         }
         if self.view.button(cx, ids!(list_page.filter_row.filter_apply)).clicked(actions) {
             self.data.pool_filter = self
@@ -1326,6 +1630,9 @@ impl HagencyWorkspace {
             }
             RowAction::OpenNativeSheet(req) => {
                 cx.action(HagencyWorkspaceAction::OpenNativeSheet(req));
+            }
+            RowAction::OpenCreatePoolForAccount(account_id) => {
+                self.open_create_pool(cx, Some(account_id));
             }
         }
     }
@@ -1514,6 +1821,19 @@ impl HagencyWorkspace {
             );
             return;
         }
+        if self.view.button(cx, ids!(agent_detail_page.summary.ad_actions.ad_remove_ended)).clicked(actions) {
+            if item.is_ended() {
+                let added = self.data.hidden_agents.hide_batch(&[item.id]);
+                if !added.is_empty() {
+                    self.data.hidden_agents.save(crate::app_data_dir());
+                    self.data.last_hidden_batch = added;
+                }
+                self.back_stack.clear();
+                self.route = Route::MyAgents;
+                self.render(cx);
+            }
+            return;
+        }
         if self.view.button(cx, ids!(agent_detail_page.topup_panel.topup_form.ad_topup_submit)).clicked(actions) {
             if let Some(b) = budget {
                 let tokens_str = self
@@ -1678,6 +1998,18 @@ impl HagencyWorkspace {
                     expected_revision: revision,
                     label,
                     coordinator_mxid: coordinator,
+                },
+            );
+            return;
+        }
+        if self.view.button(cx, ids!(resource_detail_page.summary.rd_actions.rd_delete_btn)).clicked(actions) {
+            let framework = rd.detail.resource.framework.clone();
+            self.push_route(
+                cx,
+                Route::PoolDelete {
+                    id: resource_id,
+                    name: label,
+                    framework,
                 },
             );
             return;
@@ -1850,6 +2182,8 @@ impl HagencyWorkspace {
         let show_agent_detail = matches!(self.route, Route::PoolAgentDetail { .. });
         let show_resource_detail = matches!(self.route, Route::ResourceDetail { .. });
         let show_conn_detail = matches!(self.route, Route::AdminConnectionDetail { .. });
+        let show_pool_delete = matches!(self.route, Route::PoolDelete { .. });
+        let show_create_pool = matches!(self.route, Route::CreatePool);
 
         self.view.view(cx, ids!(body_scroll.overview_page)).set_visible(cx, show_overview);
         self.view.view(cx, ids!(body_scroll.list_page)).set_visible(cx, show_list);
@@ -1857,6 +2191,8 @@ impl HagencyWorkspace {
         self.view.view(cx, ids!(body_scroll.agent_detail_page)).set_visible(cx, show_agent_detail);
         self.view.view(cx, ids!(body_scroll.resource_detail_page)).set_visible(cx, show_resource_detail);
         self.view.view(cx, ids!(body_scroll.connection_detail_page)).set_visible(cx, show_conn_detail);
+        self.view.view(cx, ids!(body_scroll.pool_delete_page)).set_visible(cx, show_pool_delete);
+        self.view.view(cx, ids!(body_scroll.create_pool_page)).set_visible(cx, show_create_pool);
 
         if show_overview {
             self.render_overview(cx);
@@ -1870,6 +2206,10 @@ impl HagencyWorkspace {
             self.render_resource_detail(cx);
         } else if show_conn_detail {
             self.render_connection_detail(cx);
+        } else if show_pool_delete {
+            self.render_pool_delete(cx);
+        } else if show_create_pool {
+            self.render_create_pool(cx);
         }
         self.view.redraw(cx);
     }
@@ -1967,6 +2307,23 @@ impl HagencyWorkspace {
         } else {
             notice_bar.set_visible(cx, false);
         }
+        let undo_bar = self.view.view(cx, ids!(banners.undo_bar));
+        let show_undo = matches!(self.route, Route::MyAgents) && !self.data.last_hidden_batch.is_empty();
+        undo_bar.set_visible(cx, show_undo);
+        if show_undo {
+            let n = self.data.last_hidden_batch.len();
+            let msg = if n == 1 {
+                crate::i18n::tr("Removed 1 ended Agent from this computer. The pool owner keeps the record.").to_owned()
+            } else {
+                format!(
+                    "Removed {n} ended Agents from this computer. {}",
+                    crate::i18n::tr("The pool owner keeps the record.")
+                )
+            };
+            self.view
+                .label(cx, ids!(banners.undo_bar.undo_text))
+                .set_text(cx, &msg);
+        }
         self.view
             .view(cx, ids!(banners.reauth_banner))
             .set_visible(cx, self.needs_reauth);
@@ -2021,11 +2378,21 @@ impl HagencyWorkspace {
 
     fn render_list(&mut self, cx: &mut Cx) {
         self.rows.clear();
+        self.render_list_filters_and_tip(cx);
         let mut cards: Vec<CardView> = Vec::new();
+        let mut visible_ended_count: usize = 0;
         let (title, subtitle, primary_btn, secondary_btn, show_filter, empty_title, empty_hint, has_more) =
             match self.route {
                 Route::Pools => {
                     for pool in &self.data.pools {
+                        let matches_tab = match self.data.pools_filter {
+                            PoolsFilter::All => true,
+                            PoolsFilter::Open => pool.can_request,
+                            PoolsFilter::Closed => !pool.can_request,
+                        };
+                        if !matches_tab {
+                            continue;
+                        }
                         let limit_txt = pool
                             .effective_request_limit()
                             .map(|n| format!("Up to {} tokens/request", fmt_tokens(n)))
@@ -2061,13 +2428,31 @@ impl HagencyWorkspace {
                         None,
                         None,
                         true,
-                        "No published pools available",
-                        "Refresh or ask an owner to publish a pool.",
+                        "No published pools match this filter",
+                        "Try another filter or refresh to check for newly published pools.",
                         self.data.pools_next.is_some(),
                     )
                 }
                 Route::MyAgents => {
+                    let filter = self.data.my_agents_filter;
                     for agent in &self.data.pooled_agents {
+                        if self.data.hidden_agents.is_hidden(agent) {
+                            continue;
+                        }
+                        let matches_tab = match filter {
+                            MyAgentsFilter::All => true,
+                            MyAgentsFilter::Local => false,
+                            MyAgentsFilter::Pending => agent.state == "pending_approval",
+                            MyAgentsFilter::Using => !agent.is_ended() && agent.state != "pending_approval",
+                            MyAgentsFilter::Stopped => agent.is_ended() && agent.state != "expired",
+                            MyAgentsFilter::Expired => agent.state == "expired",
+                        };
+                        if !matches_tab {
+                            continue;
+                        }
+                        if agent.is_ended() {
+                            visible_ended_count += 1;
+                        }
                         let name = non_empty(&agent.definition.name)
                             .unwrap_or_else(|| agent.agent_id.clone());
                         let pool = non_empty(&agent.pool_label)
@@ -2087,29 +2472,31 @@ impl HagencyWorkspace {
                             act_c: None,
                         });
                     }
-                    for personal in &self.data.personal_agents {
-                        let name = non_empty(&personal.display_name)
-                            .unwrap_or_else(|| personal.id.clone());
-                        let act_b = personal
-                            .owner_direct_room_id
-                            .clone()
-                            .map(|r| ("Open Chat".into(), RowAction::OpenChatRoom(r)));
-                        cards.push(CardView {
-                            title: format!("{name} (Personal)"),
-                            badge: non_empty(&personal.state),
-                            subtitle: format!(
-                                "{} · {}",
-                                personal.provider.as_deref().unwrap_or("local"),
-                                personal.model.as_deref().unwrap_or("default")
-                            ),
-                            meta: personal.puppet_mxid.clone(),
-                            act_a: Some((
-                                "Local Settings".into(),
-                                RowAction::OpenLocalAgent(personal.id.clone()),
-                            )),
-                            act_b,
-                            act_c: None,
-                        });
+                    if matches!(filter, MyAgentsFilter::All | MyAgentsFilter::Local) {
+                        for personal in &self.data.personal_agents {
+                            let name = non_empty(&personal.display_name)
+                                .unwrap_or_else(|| personal.id.clone());
+                            let act_b = personal
+                                .owner_direct_room_id
+                                .clone()
+                                .map(|r| ("Open Chat".into(), RowAction::OpenChatRoom(r)));
+                            cards.push(CardView {
+                                title: format!("{name} (Personal)"),
+                                badge: non_empty(&personal.state),
+                                subtitle: format!(
+                                    "{} · {}",
+                                    personal.provider.as_deref().unwrap_or("local"),
+                                    personal.model.as_deref().unwrap_or("default")
+                                ),
+                                meta: personal.puppet_mxid.clone(),
+                                act_a: Some((
+                                    "Local Settings".into(),
+                                    RowAction::OpenLocalAgent(personal.id.clone()),
+                                )),
+                                act_b,
+                                act_c: None,
+                            });
+                        }
                     }
                     (
                         "My Agents",
@@ -2117,8 +2504,8 @@ impl HagencyWorkspace {
                         Some("Local Agents"),
                         Some("Agent Spaces"),
                         false,
-                        "No agents yet",
-                        "Browse Pools to apply for a pooled agent, or open Local Agents.",
+                        "No agents in this view",
+                        "Switch filter tabs, browse Pools to apply, or open Local Agents.",
                         false,
                     )
                 }
@@ -2180,17 +2567,20 @@ impl HagencyWorkspace {
                                 badge: Some(acct.readiness.to_string()),
                                 subtitle: format!("State: {} · Kind: {}", acct.state, acct.kind),
                                 meta: format!("{} visible resource(s)", acct.resource_count),
-                                act_a: None,
+                                act_a: Some((
+                                    "New Pool".into(),
+                                    RowAction::OpenCreatePoolForAccount(acct.id.clone()),
+                                )),
                                 act_b: None,
                                 act_c: None,
                             });
                         }
                     }
                     (
-                        "Connected Accounts",
-                        "Local provider accounts backing your hosted pools on this computer.",
+                        "Coding Agents & Accounts",
+                        "Share Codex, Claude Code, or Octos on this computer as a resource pool.",
                         Some("Sign In / Refresh Account"),
-                        None,
+                        Some("New Pool"),
                         false,
                         "No provider accounts enrolled",
                         "Connect a local provider account on this computer to host pools.",
@@ -2200,17 +2590,26 @@ impl HagencyWorkspace {
                 Route::OwnerPools => {
                     if let Some(page) = &self.data.owner_resources {
                         for res in &page.resources {
+                            let conn = self
+                                .data
+                                .owner_connections
+                                .iter()
+                                .find(|c| c.resource_id == res.id);
+                            let matches_tab = match self.data.owner_pools_filter {
+                                OwnerPoolsFilter::All => true,
+                                OwnerPoolsFilter::Draft => !res.published && conn.is_none(),
+                                OwnerPoolsFilter::Published => res.published,
+                                OwnerPoolsFilter::Connected => conn.is_some(),
+                            };
+                            if !matches_tab {
+                                continue;
+                            }
                             let name = res
                                 .local_name
                                 .as_ref()
                                 .map(|n| n.name.clone())
                                 .filter(|n| !n.is_empty())
                                 .unwrap_or_else(|| format!("{} · {}", res.framework, res.model));
-                            let conn = self
-                                .data
-                                .owner_connections
-                                .iter()
-                                .find(|c| c.resource_id == res.id);
                             let badge = if res.published {
                                 "Published"
                             } else {
@@ -2248,8 +2647,8 @@ impl HagencyWorkspace {
                         Some("Review Adoption"),
                         Some("Hosting"),
                         false,
-                        "No pools configured yet",
-                        "Review local adoption or enroll an account to create your first pool.",
+                        "No pools match this filter",
+                        "Try another filter, review local adoption, or create a pool under Accounts.",
                         self.data
                             .owner_resources
                             .as_ref()
@@ -2258,6 +2657,15 @@ impl HagencyWorkspace {
                 }
                 Route::OwnerRequests => {
                     for req in &self.data.owner_requests {
+                        let matches_tab = match self.data.owner_requests_filter {
+                            OwnerRequestsFilter::All => true,
+                            OwnerRequestsFilter::Pending => req.can_decide || req.state == "pending_approval",
+                            OwnerRequestsFilter::Active => !req.is_ended() && !req.can_decide && req.state != "pending_approval",
+                            OwnerRequestsFilter::Ended => req.is_ended(),
+                        };
+                        if !matches_tab {
+                            continue;
+                        }
                         let name = non_empty(&req.definition.name)
                             .unwrap_or_else(|| req.agent_id.clone());
                         let (act_a, act_b) = if req.can_decide {
@@ -2298,7 +2706,7 @@ impl HagencyWorkspace {
                         None,
                         None,
                         false,
-                        "No agent requests",
+                        "No agent requests match this filter",
                         "Incoming pool applications will appear here.",
                         false,
                     )
@@ -2479,6 +2887,17 @@ impl HagencyWorkspace {
         self.view
             .button(cx, ids!(body_scroll.list_page.load_more_btn))
             .set_visible(cx, has_more);
+        let remove_btn = self.view.button(cx, ids!(body_scroll.list_page.remove_ended_btn));
+        let show_remove = matches!(self.route, Route::MyAgents) && visible_ended_count > 0;
+        remove_btn.set_visible(cx, show_remove);
+        if show_remove {
+            let text = if visible_ended_count == 1 {
+                crate::i18n::tr("Remove 1 Ended Agent").to_owned()
+            } else {
+                format!("Remove {visible_ended_count} Ended Agents")
+            };
+            remove_btn.set_text(cx, &text);
+        }
     }
 
     fn render_pool_apply(&self, cx: &mut Cx) {
@@ -2590,6 +3009,9 @@ impl HagencyWorkspace {
         self.view
             .button(cx, ids!(body_scroll.agent_detail_page.summary.ad_actions.ad_stop))
             .set_visible(cx, item.can_stop_supply || item.can_cancel);
+        self.view
+            .button(cx, ids!(body_scroll.agent_detail_page.summary.ad_actions.ad_remove_ended))
+            .set_visible(cx, item.is_ended() && !self.data.hidden_agents.is_hidden(item));
 
         let show_topup_form = detail.budget.as_ref().is_some_and(|b| b.can_request || b.can_owner_fund);
         self.view
@@ -2915,6 +3337,715 @@ impl HagencyWorkspace {
             }
         }
     }
+
+    fn select_list_filter(&mut self, cx: &mut Cx, idx: usize) {
+        match self.route {
+            Route::MyAgents => {
+                if let Some(&f) = MyAgentsFilter::ALL.get(idx) {
+                    self.data.my_agents_filter = f;
+                }
+            }
+            Route::Pools => {
+                if let Some(&f) = PoolsFilter::ALL.get(idx) {
+                    self.data.pools_filter = f;
+                }
+            }
+            Route::OwnerPools => {
+                if let Some(&f) = OwnerPoolsFilter::ALL.get(idx) {
+                    self.data.owner_pools_filter = f;
+                }
+            }
+            Route::OwnerRequests => {
+                if let Some(&f) = OwnerRequestsFilter::ALL.get(idx) {
+                    self.data.owner_requests_filter = f;
+                }
+            }
+            _ => return,
+        }
+        self.render(cx);
+    }
+
+    fn hide_visible_ended_agents(&mut self, cx: &mut Cx) {
+        let filter = self.data.my_agents_filter;
+        let ids: Vec<String> = self
+            .data
+            .pooled_agents
+            .iter()
+            .filter(|a| !self.data.hidden_agents.is_hidden(a) && a.is_ended())
+            .filter(|a| match filter {
+                MyAgentsFilter::All => true,
+                MyAgentsFilter::Stopped => a.state != "expired",
+                MyAgentsFilter::Expired => a.state == "expired",
+                _ => false,
+            })
+            .map(|a| a.id.clone())
+            .collect();
+        let added = self.data.hidden_agents.hide_batch(&ids);
+        if !added.is_empty() {
+            self.data.hidden_agents.save(crate::app_data_dir());
+            self.data.last_hidden_batch = added;
+            self.render(cx);
+        }
+    }
+
+    fn render_list_filters_and_tip(&self, cx: &mut Cx) {
+        let entries: Vec<(&'static str, &'static str, usize, bool)> = match self.route {
+            Route::MyAgents => {
+                let visible_pooled: Vec<&PoolAgentItem> = self
+                    .data
+                    .pooled_agents
+                    .iter()
+                    .filter(|a| !self.data.hidden_agents.is_hidden(a))
+                    .collect();
+                let local_n = self.data.personal_agents.len();
+                MyAgentsFilter::ALL
+                    .iter()
+                    .map(|&f| {
+                        let count = match f {
+                            MyAgentsFilter::All => visible_pooled.len() + local_n,
+                            MyAgentsFilter::Local => local_n,
+                            MyAgentsFilter::Pending => visible_pooled
+                                .iter()
+                                .filter(|a| a.state == "pending_approval")
+                                .count(),
+                            MyAgentsFilter::Using => visible_pooled
+                                .iter()
+                                .filter(|a| !a.is_ended() && a.state != "pending_approval")
+                                .count(),
+                            MyAgentsFilter::Stopped => visible_pooled
+                                .iter()
+                                .filter(|a| a.is_ended() && a.state != "expired")
+                                .count(),
+                            MyAgentsFilter::Expired => visible_pooled
+                                .iter()
+                                .filter(|a| a.state == "expired")
+                                .count(),
+                        };
+                        (f.label(), f.tip(), count, self.data.my_agents_filter == f)
+                    })
+                    .collect()
+            }
+            Route::Pools => PoolsFilter::ALL
+                .iter()
+                .map(|&f| {
+                    let count = match f {
+                        PoolsFilter::All => self.data.pools.len(),
+                        PoolsFilter::Open => self.data.pools.iter().filter(|p| p.can_request).count(),
+                        PoolsFilter::Closed => {
+                            self.data.pools.iter().filter(|p| !p.can_request).count()
+                        }
+                    };
+                    (f.label(), f.tip(), count, self.data.pools_filter == f)
+                })
+                .collect(),
+            Route::OwnerPools => {
+                let resources = self
+                    .data
+                    .owner_resources
+                    .as_ref()
+                    .map(|p| p.resources.as_slice())
+                    .unwrap_or(&[]);
+                OwnerPoolsFilter::ALL
+                    .iter()
+                    .map(|&f| {
+                        let count = resources
+                            .iter()
+                            .filter(|r| {
+                                let has_conn = self
+                                    .data
+                                    .owner_connections
+                                    .iter()
+                                    .any(|c| c.resource_id == r.id);
+                                match f {
+                                    OwnerPoolsFilter::All => true,
+                                    OwnerPoolsFilter::Draft => !r.published && !has_conn,
+                                    OwnerPoolsFilter::Published => r.published,
+                                    OwnerPoolsFilter::Connected => has_conn,
+                                }
+                            })
+                            .count();
+                        (f.label(), f.tip(), count, self.data.owner_pools_filter == f)
+                    })
+                    .collect()
+            }
+            Route::OwnerRequests => OwnerRequestsFilter::ALL
+                .iter()
+                .map(|&f| {
+                    let count = self
+                        .data
+                        .owner_requests
+                        .iter()
+                        .filter(|r| match f {
+                            OwnerRequestsFilter::All => true,
+                            OwnerRequestsFilter::Pending => {
+                                r.can_decide || r.state == "pending_approval"
+                            }
+                            OwnerRequestsFilter::Active => {
+                                !r.is_ended() && !r.can_decide && r.state != "pending_approval"
+                            }
+                            OwnerRequestsFilter::Ended => r.is_ended(),
+                        })
+                        .count();
+                    (
+                        f.label(),
+                        f.tip(),
+                        count,
+                        self.data.owner_requests_filter == f,
+                    )
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        let show = !entries.is_empty();
+        self.view
+            .view(cx, ids!(body_scroll.list_page.filter_tabs_row))
+            .set_visible(cx, show);
+        self.view
+            .view(cx, ids!(body_scroll.list_page.list_tip_card))
+            .set_visible(cx, show && self.list_tip_open);
+        if !show {
+            return;
+        }
+        for (idx, fid) in FILTER_TAB_IDS.iter().enumerate() {
+            let btn = self.view.navigation_bar_button(
+                cx,
+                &[id!(body_scroll), id!(list_page), id!(filter_tabs_row), id!(filter_tabs), *fid],
+            );
+            if let Some((label, _tip, count, selected)) = entries.get(idx) {
+                btn.set_visible(cx, true);
+                btn.set_selected(cx, *selected);
+                let txt = format!("{} ({count})", crate::i18n::tr(label));
+                self.view
+                    .label(
+                        cx,
+                        &[
+                            id!(body_scroll),
+                            id!(list_page),
+                            id!(filter_tabs_row),
+                            id!(filter_tabs),
+                            *fid,
+                            id!(label),
+                        ],
+                    )
+                    .set_text(cx, &txt);
+            } else {
+                btn.set_visible(cx, false);
+            }
+        }
+        if self.list_tip_open {
+            for (idx, tip_id) in TIP_ROW_IDS.iter().enumerate() {
+                let row = self
+                    .view
+                    .view(cx, &[id!(body_scroll), id!(list_page), id!(list_tip_card), *tip_id]);
+                if let Some((label, tip, _count, _sel)) = entries.get(idx) {
+                    row.set_visible(cx, true);
+                    self.view
+                        .label(
+                            cx,
+                            &[
+                                id!(body_scroll),
+                                id!(list_page),
+                                id!(list_tip_card),
+                                *tip_id,
+                                id!(title),
+                            ],
+                        )
+                        .set_text(cx, crate::i18n::tr(label));
+                    let m = self.view.label(
+                        cx,
+                        &[
+                            id!(body_scroll),
+                            id!(list_page),
+                            id!(list_tip_card),
+                            *tip_id,
+                            id!(meta),
+                        ],
+                    );
+                    m.set_visible(cx, true);
+                    m.set_text(cx, crate::i18n::tr(tip));
+                } else {
+                    row.set_visible(cx, false);
+                }
+            }
+        }
+    }
+
+    fn on_pool_delete_timer(&mut self, cx: &mut Cx) {
+        let Some(del) = self.data.pool_delete.as_mut() else {
+            return;
+        };
+        if del.phase != PoolDeletePhase::Waiting {
+            return;
+        }
+        del.phase = PoolDeletePhase::Running;
+        let req = WorkspaceRequest::StepPoolDelete {
+            resource_id: del.resource_id.clone(),
+            name: del.name.clone(),
+            framework: del.framework.clone(),
+            wait_attempts: del.wait_attempts,
+        };
+        self.send(cx, req);
+        self.render(cx);
+    }
+
+    fn handle_pool_delete_step_outcome(&mut self, cx: &mut Cx, outcome: PoolDeleteStepOutcome) {
+        let Some(del) = self.data.pool_delete.as_mut() else {
+            return;
+        };
+        match outcome {
+            PoolDeleteStepOutcome::Continue { step } => {
+                del.phase = PoolDeletePhase::Running;
+                del.current_step = step;
+                del.wait_attempts = 0;
+                del.error = None;
+                let req = WorkspaceRequest::StepPoolDelete {
+                    resource_id: del.resource_id.clone(),
+                    name: del.name.clone(),
+                    framework: del.framework.clone(),
+                    wait_attempts: 0,
+                };
+                self.send(cx, req);
+            }
+            PoolDeleteStepOutcome::Waiting { reason } => {
+                del.phase = PoolDeletePhase::Waiting;
+                del.current_step = PoolDeleteStepKey::Finish;
+                del.wait_reason = reason;
+                del.wait_attempts = del.wait_attempts.saturating_add(1);
+                cx.stop_timer(self.pool_del_timer);
+                self.pool_del_timer = cx.start_timeout(3.0);
+            }
+            PoolDeleteStepOutcome::Deleted => {
+                cx.stop_timer(self.pool_del_timer);
+                let name = del.name.clone();
+                del.phase = PoolDeletePhase::Done;
+                del.current_step = PoolDeleteStepKey::Delete;
+                self.data.pool_delete = None;
+                self.back_stack.clear();
+                self.route = Route::OwnerPools;
+                let msg = if name.is_empty() {
+                    crate::i18n::tr("Pool deleted. Its usage history is kept.").to_owned()
+                } else {
+                    format!(
+                        "Deleted “{name}”. {}",
+                        crate::i18n::tr("Its usage history is kept.")
+                    )
+                };
+                self.set_notice(cx, msg, false);
+                self.send(cx, WorkspaceRequest::LoadOwnerPools { after: None });
+            }
+        }
+    }
+
+    fn handle_pool_delete_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        if !matches!(self.route, Route::PoolDelete { .. }) {
+            return;
+        }
+        if self.view.button(cx, ids!(pool_delete_page.actions.pd_confirm_btn)).clicked(actions) {
+            if let Some(del) = self.data.pool_delete.as_mut()
+                && matches!(del.phase, PoolDeletePhase::Ready | PoolDeletePhase::Failed)
+            {
+                del.phase = PoolDeletePhase::Running;
+                del.error = None;
+                del.wait_attempts = 0;
+                let req = WorkspaceRequest::StepPoolDelete {
+                    resource_id: del.resource_id.clone(),
+                    name: del.name.clone(),
+                    framework: del.framework.clone(),
+                    wait_attempts: 0,
+                };
+                self.send(cx, req);
+                self.render(cx);
+            }
+            return;
+        }
+        if self.view.button(cx, ids!(pool_delete_page.actions.pd_cancel_btn)).clicked(actions) {
+            cx.stop_timer(self.pool_del_timer);
+            self.data.pool_delete = None;
+            self.go_back(cx);
+        }
+    }
+
+    fn render_pool_delete(&self, cx: &mut Cx) {
+        let Some(del) = self.data.pool_delete.as_ref() else {
+            return;
+        };
+        let title = match del.phase {
+            PoolDeletePhase::Done => format!("“{}” Deleted", del.name),
+            PoolDeletePhase::Failed => crate::i18n::tr("Not Deleted Yet").to_owned(),
+            PoolDeletePhase::Running | PoolDeletePhase::Waiting => {
+                format!("Deleting “{}”", del.name)
+            }
+            PoolDeletePhase::Loading | PoolDeletePhase::Ready => format!("Delete “{}”?", del.name),
+        };
+        self.view
+            .label(cx, ids!(body_scroll.pool_delete_page.summary.pd_title))
+            .set_text(cx, &title);
+        self.view
+            .label(cx, ids!(body_scroll.pool_delete_page.summary.pd_summary))
+            .set_text(cx, &del.summary());
+        self.view
+            .label(cx, ids!(body_scroll.pool_delete_page.stays_panel.pd_what_stays))
+            .set_text(cx, &del.what_stays());
+
+        let steps = del.steps();
+        for (idx, sid) in DELETE_STEP_IDS.iter().enumerate() {
+            let row = self.view.view(
+                cx,
+                &[id!(body_scroll), id!(pool_delete_page), id!(steps_panel), *sid],
+            );
+            if let Some(step) = steps.get(idx) {
+                row.set_visible(cx, true);
+                self.view
+                    .label(
+                        cx,
+                        &[
+                            id!(body_scroll),
+                            id!(pool_delete_page),
+                            id!(steps_panel),
+                            *sid,
+                            id!(head),
+                            id!(title),
+                        ],
+                    )
+                    .set_text(cx, &step.title);
+                self.view
+                    .label(
+                        cx,
+                        &[
+                            id!(body_scroll),
+                            id!(pool_delete_page),
+                            id!(steps_panel),
+                            *sid,
+                            id!(head),
+                            id!(badge),
+                            id!(badge_text),
+                        ],
+                    )
+                    .set_text(cx, crate::i18n::tr(step.status.badge()));
+                self.view
+                    .label(
+                        cx,
+                        &[
+                            id!(body_scroll),
+                            id!(pool_delete_page),
+                            id!(steps_panel),
+                            *sid,
+                            id!(meta),
+                        ],
+                    )
+                    .set_text(cx, &step.detail);
+            } else {
+                row.set_visible(cx, false);
+            }
+        }
+
+        let confirm_btn = self
+            .view
+            .button(cx, ids!(body_scroll.pool_delete_page.actions.pd_confirm_btn));
+        let cancel_btn = self
+            .view
+            .button(cx, ids!(body_scroll.pool_delete_page.actions.pd_cancel_btn));
+        match del.phase {
+            PoolDeletePhase::Loading | PoolDeletePhase::Running => {
+                confirm_btn.set_visible(cx, false);
+                cancel_btn.set_visible(cx, true);
+                cancel_btn.set_text(cx, crate::i18n::tr("Back"));
+            }
+            PoolDeletePhase::Waiting => {
+                confirm_btn.set_visible(cx, false);
+                cancel_btn.set_visible(cx, true);
+                cancel_btn.set_text(cx, crate::i18n::tr("Stop Deleting"));
+            }
+            PoolDeletePhase::Failed => {
+                confirm_btn.set_visible(cx, true);
+                confirm_btn.set_text(cx, crate::i18n::tr("Try Again"));
+                cancel_btn.set_visible(cx, true);
+                cancel_btn.set_text(cx, crate::i18n::tr("Stop Deleting"));
+            }
+            PoolDeletePhase::Ready => {
+                confirm_btn.set_visible(cx, true);
+                confirm_btn.set_text(cx, crate::i18n::tr("Delete Pool"));
+                cancel_btn.set_visible(cx, true);
+                cancel_btn.set_text(cx, crate::i18n::tr("Cancel"));
+            }
+            PoolDeletePhase::Done => {
+                confirm_btn.set_visible(cx, false);
+                cancel_btn.set_visible(cx, true);
+                cancel_btn.set_text(cx, crate::i18n::tr("Done"));
+            }
+        }
+    }
+
+    fn open_create_pool(&mut self, cx: &mut Cx, preselect_account_id: Option<String>) {
+        self.create_draft = PoolCreateDraft {
+            account_id: preselect_account_id.unwrap_or_default(),
+            monthly_tokens_text: "10000000".into(),
+            ..Default::default()
+        };
+        self.data.account_models = None;
+        self.view
+            .text_input(cx, ids!(body_scroll.create_pool_page.form.cp_tokens_input))
+            .set_text(cx, "10000000");
+        self.view
+            .check_box(cx, ids!(body_scroll.create_pool_page.form.cp_containers_row.cp_containers_check))
+            .set_active(cx, false, Animate::No);
+        self.push_route(cx, Route::CreatePool);
+    }
+
+    fn sync_create_pool_account_dropdown(&mut self, cx: &mut Cx) {
+        let accounts = self
+            .data
+            .accounts
+            .as_ref()
+            .map(|inv| inv.accounts.as_slice())
+            .unwrap_or(&[]);
+        if accounts.is_empty() {
+            self.view
+                .drop_down(cx, ids!(body_scroll.create_pool_page.form.cp_account_dd))
+                .set_labels(cx, vec![crate::i18n::tr("No coding agent accounts found").to_owned()]);
+            return;
+        }
+        let labels: Vec<String> = accounts
+            .iter()
+            .map(|a| {
+                let prof = a
+                    .profile
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&a.id);
+                format!("{} · {} ({})", a.runtime, prof, a.readiness)
+            })
+            .collect();
+        let selected_idx = accounts
+            .iter()
+            .position(|a| a.id == self.create_draft.account_id)
+            .unwrap_or(0);
+        let acct = &accounts[selected_idx];
+        let changed = self.create_draft.account_id != acct.id || self.data.account_models.is_none();
+        self.create_draft.account_id = acct.id.clone();
+        self.create_draft.runtime = acct.runtime.clone();
+        let dd = self
+            .view
+            .drop_down(cx, ids!(body_scroll.create_pool_page.form.cp_account_dd));
+        dd.set_labels(cx, labels);
+        dd.set_selected_item(cx, selected_idx);
+        if changed && let Some(rev) = acct.revision.clone() {
+            self.send(
+                cx,
+                WorkspaceRequest::LoadAccountModels {
+                    account_id: acct.id.clone(),
+                    expected_revision: rev,
+                    runtime: acct.runtime.clone(),
+                },
+            );
+        } else {
+            self.sync_create_pool_model_dropdowns(cx);
+        }
+    }
+
+    fn sync_create_pool_model_dropdowns(&mut self, cx: &mut Cx) {
+        let model_dd = self
+            .view
+            .drop_down(cx, ids!(body_scroll.create_pool_page.form.cp_model_dd));
+        let reasoning_dd = self
+            .view
+            .drop_down(cx, ids!(body_scroll.create_pool_page.form.cp_reasoning_dd));
+        let Some(cat) = self.data.account_models.as_ref() else {
+            model_dd.set_labels(cx, vec![crate::i18n::tr("Loading models…").to_owned()]);
+            reasoning_dd.set_labels(cx, vec![crate::i18n::tr("Default").to_owned()]);
+            return;
+        };
+        if cat.models.is_empty() {
+            model_dd.set_labels(cx, vec![crate::i18n::tr("No models available").to_owned()]);
+            reasoning_dd.set_labels(cx, vec![crate::i18n::tr("Default").to_owned()]);
+            return;
+        }
+        let model_idx = self.create_draft.model_idx.min(cat.models.len() - 1);
+        self.create_draft.model_idx = model_idx;
+        let model_labels: Vec<String> = cat.models.iter().map(|m| m.label.clone()).collect();
+        model_dd.set_labels(cx, model_labels);
+        model_dd.set_selected_item(cx, model_idx);
+
+        let chosen = &cat.models[model_idx];
+        if chosen.reasoning_options.is_empty() {
+            reasoning_dd.set_labels(cx, vec![crate::i18n::tr("Default").to_owned()]);
+            reasoning_dd.set_selected_item(cx, 0);
+            self.create_draft.reasoning_idx = 0;
+        } else {
+            let r_idx = self
+                .create_draft
+                .reasoning_idx
+                .min(chosen.reasoning_options.len() - 1);
+            self.create_draft.reasoning_idx = r_idx;
+            let r_labels: Vec<String> = chosen
+                .reasoning_options
+                .iter()
+                .map(|r| {
+                    if chosen.default_reasoning.as_deref() == Some(r.as_str()) {
+                        format!("{r} (default)")
+                    } else {
+                        r.clone()
+                    }
+                })
+                .collect();
+            reasoning_dd.set_labels(cx, r_labels);
+            reasoning_dd.set_selected_item(cx, r_idx);
+        }
+    }
+
+    fn handle_create_pool_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        if !matches!(self.route, Route::CreatePool) {
+            return;
+        }
+        if let Some(idx) = self
+            .view
+            .drop_down(cx, ids!(create_pool_page.form.cp_account_dd))
+            .selected(actions)
+            && let Some(acct) = self
+                .data
+                .accounts
+                .as_ref()
+                .and_then(|inv| inv.accounts.get(idx))
+        {
+            let id = acct.id.clone();
+            let rt = acct.runtime.clone();
+            let rev = acct.revision.clone();
+            self.create_draft.account_id = id.clone();
+            self.create_draft.runtime = rt.clone();
+            self.create_draft.error = None;
+            self.data.account_models = None;
+            if let Some(expected_revision) = rev {
+                self.send(
+                    cx,
+                    WorkspaceRequest::LoadAccountModels {
+                        account_id: id,
+                        expected_revision,
+                        runtime: rt,
+                    },
+                );
+            }
+            self.render(cx);
+            return;
+        }
+        if let Some(idx) = self
+            .view
+            .drop_down(cx, ids!(create_pool_page.form.cp_model_dd))
+            .selected(actions)
+        {
+            self.create_draft.model_idx = idx;
+            self.create_draft.reasoning_idx = 0;
+            if let Some(cat) = self.data.account_models.as_ref()
+                && let Some(m) = cat.models.get(idx)
+                && let Some(def) = m.default_reasoning.as_deref()
+                && let Some(r_idx) = m.reasoning_options.iter().position(|r| r == def)
+            {
+                self.create_draft.reasoning_idx = r_idx;
+            }
+            self.sync_create_pool_model_dropdowns(cx);
+            self.render(cx);
+            return;
+        }
+        if let Some(idx) = self
+            .view
+            .drop_down(cx, ids!(create_pool_page.form.cp_reasoning_dd))
+            .selected(actions)
+        {
+            self.create_draft.reasoning_idx = idx;
+            return;
+        }
+        for (btn_id, val) in [
+            (id!(cp_p1m), "1000000"),
+            (id!(cp_p5m), "5000000"),
+            (id!(cp_p20m), "20000000"),
+            (id!(cp_p100m), "100000000"),
+        ] {
+            if self
+                .view
+                .button(cx, &[id!(create_pool_page), id!(form), id!(presets), btn_id])
+                .clicked(actions)
+            {
+                self.create_draft.monthly_tokens_text = val.to_owned();
+                self.view
+                    .text_input(cx, ids!(create_pool_page.form.cp_tokens_input))
+                    .set_text(cx, val);
+                self.create_draft.error = None;
+                self.render(cx);
+                return;
+            }
+        }
+        if let Some(checked) = self
+            .view
+            .check_box(cx, ids!(create_pool_page.form.cp_containers_row.cp_containers_check))
+            .changed(actions)
+        {
+            self.create_draft.containers = checked;
+            return;
+        }
+        if self.view.button(cx, ids!(create_pool_page.form.buttons.cp_cancel)).clicked(actions) {
+            self.go_back(cx);
+            return;
+        }
+        if self.view.button(cx, ids!(create_pool_page.form.buttons.cp_submit)).clicked(actions) {
+            let tokens_str = self
+                .view
+                .text_input(cx, ids!(create_pool_page.form.cp_tokens_input))
+                .text();
+            let Ok(monthly_tokens) = tokens_str.trim().parse::<u64>() else {
+                self.create_draft.error = Some("Enter a whole number of tokens greater than zero.".into());
+                self.render(cx);
+                return;
+            };
+            if monthly_tokens == 0 || monthly_tokens > 9_007_199_254_740_991 {
+                self.create_draft.error = Some("Enter a whole number of tokens greater than zero.".into());
+                self.render(cx);
+                return;
+            }
+            let Some(cat) = self.data.account_models.as_ref() else {
+                self.create_draft.error = Some("Select a coding agent account and wait for its models to load.".into());
+                self.render(cx);
+                return;
+            };
+            let Some(model) = cat.models.get(self.create_draft.model_idx) else {
+                self.create_draft.error = Some("Choose a model first.".into());
+                self.render(cx);
+                return;
+            };
+            let reasoning = model
+                .reasoning_options
+                .get(self.create_draft.reasoning_idx)
+                .cloned()
+                .or_else(|| model.default_reasoning.clone());
+            self.create_draft.error = None;
+            let containers = cfg!(unix) && cat.runtime == "claude" && self.create_draft.containers;
+            cx.action(HagencyWorkspaceAction::OpenNativeSheet(
+                NativeSheetRequest::EnrollAccount {
+                    account_id: cat.account_id.clone(),
+                    expected_revision: cat.revision.clone(),
+                    model: model.model.clone(),
+                    reasoning,
+                    monthly_tokens,
+                    containers,
+                },
+            ));
+        }
+    }
+
+    fn render_create_pool(&self, cx: &mut Cx) {
+        let offer_containers = cfg!(unix) && self.create_draft.runtime == "claude";
+        self.view
+            .view(cx, ids!(body_scroll.create_pool_page.form.cp_containers_row))
+            .set_visible(cx, offer_containers);
+        let err_lbl = self
+            .view
+            .label(cx, ids!(body_scroll.create_pool_page.form.cp_error));
+        if let Some(err) = &self.create_draft.error {
+            err_lbl.set_visible(cx, true);
+            err_lbl.set_text(cx, err);
+        } else {
+            err_lbl.set_visible(cx, false);
+        }
+    }
 }
 
 impl HagencyWorkspaceRef {
@@ -3126,5 +4257,284 @@ mod tests {
         ws.set_role(&mut cx, RoleWorkspace::Admin, false);
         assert_eq!(ws.role, RoleWorkspace::Admin);
         assert_eq!(ws.route, Route::AdminAdmission);
+    }
+
+    fn sample_pool_agent(id: &str, name: &str, state: &str, can_stop: bool, can_decide: bool) -> PoolAgentItem {
+        PoolAgentItem {
+            id: id.into(),
+            pool_id: "conn-1".into(),
+            pool_label: "Team Pool".into(),
+            resource_owner_mxid: "@owner:example.org".into(),
+            manager_mxid: "@applicant:example.org".into(),
+            agent_id: format!("agt-{id}"),
+            room_id: "!room:example.org".into(),
+            definition: AgentDefinitionView {
+                name: name.into(),
+                capability: "coding".into(),
+                description: String::new(),
+                tool_mode: "none".into(),
+            },
+            requested_tokens: 1_000_000,
+            period_key: "2026-12".into(),
+            assignment_id: None,
+            membership_state: None,
+            runtime_state: None,
+            reservation_state: None,
+            reservation_reason: None,
+            state: state.into(),
+            revision: 1,
+            calendar: None,
+            renewal_mode: None,
+            current_period: None,
+            can_renew: false,
+            can_reallocate: false,
+            current_grant_revision: None,
+            can_decide,
+            can_cancel: false,
+            can_stop_supply: can_stop,
+            blocking_reason: None,
+        }
+    }
+
+    #[test]
+    fn guided_pool_deletion_lists_six_steps_and_bounds_waiting() {
+        // Unused pool: only Delete step is needed; first 5 say NotNeeded.
+        let mut unused = PoolDeleteState::loading("res-1".into(), "Research".into(), "codex".into());
+        unused.apply_plan(&PoolDeletePlan {
+            resource_id: "res-1".into(),
+            name: "Research".into(),
+            framework: "codex".into(),
+            active_agents: vec![],
+            waiting_requests: vec![],
+            template_count: 0,
+            first_template: None,
+            templates_readable: true,
+            open_connections: vec![],
+            can_retire: true,
+            retire_blocked_reason: None,
+            catalog_revision: Some("a".repeat(64)),
+        });
+        let steps = unused.steps();
+        assert_eq!(steps.len(), 6);
+        assert!(steps[..5].iter().all(|s| s.status == PoolDeleteStepStatus::NotNeeded));
+        assert_eq!(steps[5].status, PoolDeleteStepStatus::Todo);
+        assert!(unused.what_stays().contains("codex on this computer"));
+        assert!(unused.what_stays().contains("usage records"));
+
+        // Busy pool: all 6 steps needed, step progression updates cleanly.
+        let mut busy = PoolDeleteState::loading("res-2".into(), "Shared Claude".into(), "claude".into());
+        busy.apply_plan(&PoolDeletePlan {
+            resource_id: "res-2".into(),
+            name: "Shared Claude".into(),
+            framework: "claude".into(),
+            active_agents: vec![sample_pool_agent("a1", "Coder", "active", true, false)],
+            waiting_requests: vec![sample_pool_agent("w1", "Reviewer", "pending_approval", false, true)],
+            template_count: 1,
+            first_template: Some(("tpl-1".into(), "b".repeat(64))),
+            templates_readable: true,
+            open_connections: vec![ConnectionItem {
+                id: "conn-1".into(),
+                label: "Shared Claude".into(),
+                resource_id: "res-2".into(),
+                owner_mxid: "@owner:example.org".into(),
+                executor_device_id: "DEV".into(),
+                executor_generation: 1,
+                state: "admitted".into(),
+                revision: 2,
+                runtime: "claude".into(),
+                capabilities: vec!["coding".into()],
+            }],
+            can_retire: false,
+            retire_blocked_reason: Some("active_agents".into()),
+            catalog_revision: Some("a".repeat(64)),
+        });
+        let ready_steps = busy.steps();
+        assert!(ready_steps.iter().all(|s| s.status == PoolDeleteStepStatus::Todo));
+        assert!(ready_steps[0].detail.contains("Coder"));
+
+        busy.phase = PoolDeletePhase::Waiting;
+        busy.current_step = PoolDeleteStepKey::Finish;
+        busy.wait_attempts = 3;
+        busy.wait_reason = Some("active_grant".into());
+        let wait_steps = busy.steps();
+        assert!(wait_steps[..4].iter().all(|s| s.status == PoolDeleteStepStatus::Done));
+        assert_eq!(wait_steps[4].status, PoolDeleteStepStatus::Waiting);
+        assert_eq!(wait_steps[5].status, PoolDeleteStepStatus::Todo);
+        assert!(busy.summary().contains(&format!("3/{MAX_POOL_DELETE_WAIT_ATTEMPTS}")));
+    }
+
+    #[test]
+    fn ended_agents_hide_undo_and_persist_without_hiding_active_agents() {
+        let active = sample_pool_agent("a-live", "Live", "active", true, false);
+        let pending = sample_pool_agent("a-pend", "Pend", "pending_approval", false, true);
+        let stopped = sample_pool_agent("a-stop", "Stopped", "stopped", false, false);
+        let expired = sample_pool_agent("a-exp", "Expired", "expired", false, false);
+        assert!(!active.is_ended());
+        assert!(!pending.is_ended());
+        assert!(stopped.is_ended());
+        assert!(expired.is_ended());
+
+        let dir = std::env::temp_dir().join(format!("rinx-hidden-agents-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut store = HiddenEndedAgentsStore::load_for("@alice:example.org", &dir);
+        let batch = store.hide_batch(&[active.id.clone(), stopped.id.clone(), expired.id.clone()]);
+        assert_eq!(batch.len(), 3);
+        store.save(&dir);
+
+        let mut reloaded = HiddenEndedAgentsStore::load_for("@alice:example.org", &dir);
+        // An active agent is never hidden even if its ID was written to the file.
+        assert!(!reloaded.is_hidden(&active));
+        assert!(reloaded.is_hidden(&stopped));
+        assert!(reloaded.is_hidden(&expired));
+        // Another account has an independent empty list.
+        let other = HiddenEndedAgentsStore::load_for("@bob:example.org", &dir);
+        assert!(!other.is_hidden(&stopped));
+
+        // Undo restores the exact batch.
+        reloaded.restore_batch(&batch);
+        assert!(!reloaded.is_hidden(&stopped));
+        assert!(!reloaded.is_hidden(&expired));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_models_catalog_parses_reasoning_and_no_animal_avatars() {
+        let raw = serde_json::json!({
+            "accountId": "account_claude_code",
+            "revision": "c".repeat(64),
+            "enrollmentReady": true,
+            "provider": {
+                "runtime": "claude",
+                "connected": true,
+                "models": [
+                    {
+                        "id": "claude-sonnet",
+                        "model": "claude-sonnet",
+                        "label": "Claude Sonnet",
+                        "sharedReasoning": ["medium", "high"],
+                        "sharedDefaultReasoning": "high"
+                    }
+                ]
+            }
+        });
+        let cat = AccountModelsCatalog::from_raw(
+            "account_claude_code".into(),
+            String::new(),
+            "claude".into(),
+            &raw,
+        );
+        assert_eq!(cat.models.len(), 1);
+        assert_eq!(cat.models[0].label, "Claude Sonnet");
+        assert_eq!(cat.models[0].reasoning_options, vec!["medium", "high"]);
+        assert_eq!(cat.models[0].default_reasoning.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn list_filters_tips_delete_and_create_pool_render_wide_and_narrow_without_overlay_panic() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+
+        fn draw_workspace(cx: &mut Cx, widget: &WidgetRef, width: f64, height: f64) {
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, dvec2(width, height));
+            let mut list = DrawList2d::new(cx);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(dvec2(width, height), Layout::flow_overlay());
+            widget.borrow_mut::<HagencyWorkspace>().unwrap().draw_all(&mut cx2d, &mut Scope::empty());
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        }
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let widget = cx.with_vm(|vm| {
+            crate::theme::tests::install(vm, crate::theme::Selection::default());
+            crate::i18n::install(vm);
+            makepad_code_editor::script_mod(vm);
+            crate::shared::styles::script_mod(vm);
+            crate::shared::navigation_bar_button::script_mod(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            script_mod(vm);
+            let value = script_eval!(vm, { mod.widgets.HagencyWorkspace {} });
+            let w = WidgetRef::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "HagencyWorkspace DSL errors: {errors:?}");
+            w
+        });
+
+        // Populate MyAgents with active + ended agents, open (i) tip, and draw at wide & narrow.
+        {
+            let mut ws = widget.borrow_mut::<HagencyWorkspace>().unwrap();
+            ws.route = Route::MyAgents;
+            ws.data.pooled_agents = vec![
+                sample_pool_agent("a1", "Active Coder", "active", true, false),
+                sample_pool_agent("a2", "Ended Reviewer", "stopped", false, false),
+            ];
+            ws.list_tip_open = true;
+            ws.render(&mut cx);
+        }
+        for (w, h) in [(1000.0, 800.0), (430.0, 850.0)] {
+            draw_workspace(&mut cx, &widget, w, h);
+        }
+        // Escape dismisses the open list tip cleanly.
+        widget.borrow_mut::<HagencyWorkspace>().unwrap().handle_event(
+            &mut cx,
+            &Event::KeyDown(KeyEvent {
+                key_code: KeyCode::Escape,
+                is_repeat: false,
+                modifiers: KeyModifiers::default(),
+                time: 0.0,
+            }),
+            &mut Scope::empty(),
+        );
+        assert!(!widget.borrow::<HagencyWorkspace>().unwrap().list_tip_open);
+
+        // Render PoolDelete at wide & narrow without panic.
+        {
+            let mut ws = widget.borrow_mut::<HagencyWorkspace>().unwrap();
+            ws.route = Route::PoolDelete {
+                id: "res-1".into(),
+                name: "Research Pool".into(),
+                framework: "codex".into(),
+            };
+            let mut del = PoolDeleteState::loading("res-1".into(), "Research Pool".into(), "codex".into());
+            del.phase = PoolDeletePhase::Ready;
+            ws.data.pool_delete = Some(del);
+            ws.render(&mut cx);
+        }
+        for (w, h) in [(1000.0, 800.0), (430.0, 850.0)] {
+            draw_workspace(&mut cx, &widget, w, h);
+        }
+
+        // Render CreatePool with native DropDowns at wide & narrow without overlay panic.
+        {
+            let mut ws = widget.borrow_mut::<HagencyWorkspace>().unwrap();
+            ws.route = Route::CreatePool;
+            ws.create_draft.runtime = "claude".into();
+            ws.data.account_models = Some(AccountModelsCatalog {
+                account_id: "account_claude_code".into(),
+                revision: "a".repeat(64),
+                runtime: "claude".into(),
+                connected: true,
+                enrollment_ready: true,
+                models: vec![AccountModelChoice {
+                    id: "claude-sonnet".into(),
+                    model: "claude-sonnet".into(),
+                    label: "Claude Sonnet".into(),
+                    reasoning_options: vec!["medium".into(), "high".into()],
+                    default_reasoning: Some("medium".into()),
+                }],
+            });
+            ws.sync_create_pool_model_dropdowns(&mut cx);
+            ws.render(&mut cx);
+        }
+        for (w, h) in [(1000.0, 800.0), (430.0, 850.0)] {
+            draw_workspace(&mut cx, &widget, w, h);
+        }
     }
 }

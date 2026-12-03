@@ -113,8 +113,14 @@ pub enum Route {
     PoolApply { pool_id: String },
     Approvals,
     Accounts,
+    CreatePool,
     OwnerPools,
     ResourceDetail { id: String },
+    PoolDelete {
+        id: String,
+        name: String,
+        framework: String,
+    },
     OwnerRequests,
     Hosting,
     AdminAdmission,
@@ -131,8 +137,10 @@ impl Route {
             }
             Self::Pools | Self::PoolApply { .. } => WorkspaceTab::Pools,
             Self::Approvals => WorkspaceTab::Approvals,
-            Self::Accounts => WorkspaceTab::Accounts,
-            Self::OwnerPools | Self::ResourceDetail { .. } => WorkspaceTab::OwnerPools,
+            Self::Accounts | Self::CreatePool => WorkspaceTab::Accounts,
+            Self::OwnerPools | Self::ResourceDetail { .. } | Self::PoolDelete { .. } => {
+                WorkspaceTab::OwnerPools
+            }
             Self::OwnerRequests => WorkspaceTab::OwnerRequests,
             Self::Hosting => WorkspaceTab::Hosting,
             Self::AdminAdmission => WorkspaceTab::AdminAdmission,
@@ -149,7 +157,9 @@ impl Route {
                 | Self::LocalAgent { .. }
                 | Self::LocalSpaces
                 | Self::PoolApply { .. }
+                | Self::CreatePool
                 | Self::ResourceDetail { .. }
+                | Self::PoolDelete { .. }
                 | Self::AdminConnectionDetail { .. }
         )
     }
@@ -188,9 +198,11 @@ pub enum NativeSheetRequest {
     },
     EnrollAccount {
         account_id: String,
+        expected_revision: String,
         model: String,
         reasoning: Option<String>,
         monthly_tokens: u64,
+        containers: bool,
     },
     Reauthenticate,
     ReviewAdoption,
@@ -334,6 +346,28 @@ pub struct PoolAgentItem {
     #[serde(default)]
     pub can_stop_supply: bool,
     pub blocking_reason: Option<String>,
+}
+
+impl PoolAgentItem {
+    /// Whether this pooled agent has reached a terminal/ended state and can be
+    /// hidden from the applicant's My Agents list without affecting active runs.
+    pub fn is_ended(&self) -> bool {
+        !self.can_decide
+            && !self.can_stop_supply
+            && matches!(
+                self.state.as_str(),
+                "stopped"
+                    | "revoked"
+                    | "rejected"
+                    | "declined"
+                    | "cancelled"
+                    | "canceled"
+                    | "expired"
+                    | "ended"
+                    | "removed"
+                    | "completed"
+            )
+    }
 }
 
 /// Budget & top-up view from `ManagementClient::agent_budget` / `AgentTopUps`.
@@ -596,5 +630,710 @@ impl PoolApplyDraft {
             return Err("Requested amount exceeds the pool's available limit.");
         }
         Ok(tokens)
+    }
+}
+
+/// Bounded wait polls while waiting for local agents / server grants to finish
+/// closing during guided pool deletion (prevents infinite background polling).
+pub const MAX_POOL_DELETE_WAIT_ATTEMPTS: u8 = 15;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PoolDeleteCounts {
+    pub using: usize,
+    pub waiting: usize,
+    pub templates: usize,
+    pub server: bool,
+    pub agent_names: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PoolDeletePlan {
+    pub resource_id: String,
+    pub name: String,
+    pub framework: String,
+    pub active_agents: Vec<PoolAgentItem>,
+    pub waiting_requests: Vec<PoolAgentItem>,
+    pub template_count: usize,
+    pub first_template: Option<(String, String)>,
+    pub templates_readable: bool,
+    pub open_connections: Vec<ConnectionItem>,
+    pub can_retire: bool,
+    pub retire_blocked_reason: Option<String>,
+    pub catalog_revision: Option<String>,
+}
+
+impl PoolDeletePlan {
+    pub fn counts(&self) -> PoolDeleteCounts {
+        let mut agent_names = Vec::new();
+        for a in self.active_agents.iter().take(3) {
+            let n = a.definition.name.trim();
+            if !n.is_empty() {
+                agent_names.push(n.to_owned());
+            }
+        }
+        PoolDeleteCounts {
+            using: self.active_agents.len(),
+            waiting: self.waiting_requests.len(),
+            templates: self.template_count,
+            server: !self.open_connections.is_empty(),
+            agent_names,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolDeleteStepKey {
+    Agents,
+    Requests,
+    Templates,
+    Server,
+    Finish,
+    Delete,
+}
+
+impl PoolDeleteStepKey {
+    pub const ALL: [Self; 6] = [
+        Self::Agents,
+        Self::Requests,
+        Self::Templates,
+        Self::Server,
+        Self::Finish,
+        Self::Delete,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Agents => 0,
+            Self::Requests => 1,
+            Self::Templates => 2,
+            Self::Server => 3,
+            Self::Finish => 4,
+            Self::Delete => 5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolDeleteStepStatus {
+    NotNeeded,
+    Todo,
+    Active,
+    Waiting,
+    Done,
+    Failed,
+}
+
+impl PoolDeleteStepStatus {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::NotNeeded => "Not needed",
+            Self::Todo => "Pending",
+            Self::Active => "Running…",
+            Self::Waiting => "Waiting…",
+            Self::Done => "Done",
+            Self::Failed => "Stopped",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolDeleteStepView {
+    pub key: PoolDeleteStepKey,
+    pub status: PoolDeleteStepStatus,
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolDeletePhase {
+    Loading,
+    Ready,
+    Running,
+    Waiting,
+    Failed,
+    Done,
+}
+
+#[derive(Clone, Debug)]
+pub struct PoolDeleteState {
+    pub resource_id: String,
+    pub name: String,
+    pub framework: String,
+    pub counts: PoolDeleteCounts,
+    pub phase: PoolDeletePhase,
+    pub current_step: PoolDeleteStepKey,
+    pub wait_reason: Option<String>,
+    pub error: Option<String>,
+    pub wait_attempts: u8,
+}
+
+impl PoolDeleteState {
+    pub fn loading(resource_id: String, name: String, framework: String) -> Self {
+        Self {
+            resource_id,
+            name,
+            framework,
+            counts: PoolDeleteCounts::default(),
+            phase: PoolDeletePhase::Loading,
+            current_step: PoolDeleteStepKey::Agents,
+            wait_reason: None,
+            error: None,
+            wait_attempts: 0,
+        }
+    }
+
+    pub fn apply_plan(&mut self, plan: &PoolDeletePlan) {
+        self.counts = plan.counts();
+        self.phase = PoolDeletePhase::Ready;
+        self.error = None;
+        self.wait_reason = None;
+        self.wait_attempts = 0;
+        self.current_step = self.first_needed_step();
+    }
+
+    fn needs(&self, key: PoolDeleteStepKey) -> bool {
+        match key {
+            PoolDeleteStepKey::Agents => self.counts.using > 0,
+            PoolDeleteStepKey::Requests => self.counts.waiting > 0,
+            PoolDeleteStepKey::Templates => self.counts.templates > 0,
+            PoolDeleteStepKey::Server => self.counts.server,
+            PoolDeleteStepKey::Finish => self.counts.using > 0 || self.counts.server,
+            PoolDeleteStepKey::Delete => true,
+        }
+    }
+
+    fn first_needed_step(&self) -> PoolDeleteStepKey {
+        PoolDeleteStepKey::ALL
+            .into_iter()
+            .find(|k| self.needs(*k))
+            .unwrap_or(PoolDeleteStepKey::Delete)
+    }
+
+    pub fn steps(&self) -> Vec<PoolDeleteStepView> {
+        let active_idx = PoolDeleteStepKey::ALL
+            .iter()
+            .copied()
+            .find(|k| self.needs(*k) && k.index() >= self.current_step.index())
+            .map(PoolDeleteStepKey::index);
+
+        PoolDeleteStepKey::ALL
+            .iter()
+            .copied()
+            .map(|key| {
+                let need = self.needs(key);
+                let idx = key.index();
+                let status = if !need {
+                    PoolDeleteStepStatus::NotNeeded
+                } else if self.phase == PoolDeletePhase::Done {
+                    PoolDeleteStepStatus::Done
+                } else if !matches!(
+                    self.phase,
+                    PoolDeletePhase::Running | PoolDeletePhase::Waiting | PoolDeletePhase::Failed
+                ) {
+                    PoolDeleteStepStatus::Todo
+                } else {
+                    match active_idx {
+                        None => PoolDeleteStepStatus::Todo,
+                        Some(cur) if idx < cur => PoolDeleteStepStatus::Done,
+                        Some(cur) if idx > cur => PoolDeleteStepStatus::Todo,
+                        Some(_) => match self.phase {
+                            PoolDeletePhase::Failed => PoolDeleteStepStatus::Failed,
+                            PoolDeletePhase::Waiting => PoolDeleteStepStatus::Waiting,
+                            _ => PoolDeleteStepStatus::Active,
+                        },
+                    }
+                };
+                let (title, detail) = self.step_copy(key, need);
+                PoolDeleteStepView {
+                    key,
+                    status,
+                    title,
+                    detail,
+                }
+            })
+            .collect()
+    }
+
+    fn step_copy(&self, key: PoolDeleteStepKey, need: bool) -> (String, String) {
+        let c = &self.counts;
+        match key {
+            PoolDeleteStepKey::Agents => {
+                let title = match c.using {
+                    0 => "Stop the Agents using it".into(),
+                    1 => "Stop 1 Agent".into(),
+                    n => format!("Stop {n} Agents"),
+                };
+                let detail = if !need {
+                    "No Agent is using it.".into()
+                } else if c.agent_names.is_empty() {
+                    "Stops immediately and can no longer use this pool.".into()
+                } else {
+                    format!(
+                        "{}. Stops immediately and can no longer use this pool.",
+                        c.agent_names.join(", ")
+                    )
+                };
+                (title, detail)
+            }
+            PoolDeleteStepKey::Requests => {
+                let title = match c.waiting {
+                    0 => "Decline waiting requests".into(),
+                    1 => "Decline 1 waiting request".into(),
+                    n => format!("Decline {n} waiting requests"),
+                };
+                let detail = if !need {
+                    "No request is waiting.".into()
+                } else {
+                    "Applicants are notified that their request was declined.".into()
+                };
+                (title, detail)
+            }
+            PoolDeleteStepKey::Templates => {
+                let title = match c.templates {
+                    0 | 1 => "Remove its Agent template".into(),
+                    n => format!("Remove its {n} Agent templates"),
+                };
+                let detail = if !need {
+                    "It has no Agent template.".into()
+                } else {
+                    "Removes templates attached only to this pool.".into()
+                };
+                (title, detail)
+            }
+            PoolDeleteStepKey::Server => (
+                "Disconnect it from the server".into(),
+                if !need {
+                    "It isn't connected.".into()
+                } else {
+                    "Agents can no longer discover or request this pool.".into()
+                },
+            ),
+            PoolDeleteStepKey::Finish => (
+                "Let this computer finish up".into(),
+                if !need {
+                    "Nothing of it is running here.".into()
+                } else if c.using > 0 {
+                    "Running Agents end on this computer and the pool's authorization closes.".into()
+                } else {
+                    "The pool's authorization closes on this computer.".into()
+                },
+            ),
+            PoolDeleteStepKey::Delete => (
+                "Delete the pool".into(),
+                "Removes the pool from your list. Usage history stays recorded.".into(),
+            ),
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self.phase {
+            PoolDeletePhase::Loading => "Checking what deleting this pool takes…".into(),
+            PoolDeletePhase::Done => "Pool deleted. Its usage history is kept.".into(),
+            PoolDeletePhase::Failed => self
+                .error
+                .clone()
+                .unwrap_or_else(|| "A step could not finish. Try again or stop deleting.".into()),
+            PoolDeletePhase::Waiting => match self.wait_reason.as_deref() {
+                Some("active_agents" | "runtime_not_stopped") => {
+                    format!(
+                        "Waiting for Agents to stop on this computer ({}/{MAX_POOL_DELETE_WAIT_ATTEMPTS})…",
+                        self.wait_attempts
+                    )
+                }
+                Some("active_grant" | "grant_state_unknown") => {
+                    format!(
+                        "Waiting for the server to close the pool's authorization ({}/{MAX_POOL_DELETE_WAIT_ATTEMPTS})…",
+                        self.wait_attempts
+                    )
+                }
+                Some("agent_templates_exist") => {
+                    "Waiting for Agent templates to be removed…".into()
+                }
+                _ => format!(
+                    "Finishing up on this computer ({}/{MAX_POOL_DELETE_WAIT_ATTEMPTS})…",
+                    self.wait_attempts
+                ),
+            },
+            PoolDeletePhase::Running => "Running the required steps in order…".into(),
+            PoolDeletePhase::Ready => {
+                let c = &self.counts;
+                let mut parts = Vec::new();
+                match c.using {
+                    0 => parts.push("No Agent is using this pool.".to_owned()),
+                    1 => parts.push("1 Agent is using this pool.".to_owned()),
+                    n => parts.push(format!("{n} Agents are using this pool.")),
+                }
+                match c.waiting {
+                    0 => {}
+                    1 => parts.push("1 request is waiting.".to_owned()),
+                    n => parts.push(format!("{n} requests are waiting.")),
+                }
+                if c.using == 0 && c.waiting == 0 && !c.server {
+                    parts.push("It is not connected to the server and can be deleted right away.".to_owned());
+                }
+                parts.join(" ")
+            }
+        }
+    }
+
+    pub fn what_stays(&self) -> String {
+        let tool = if self.framework.trim().is_empty() {
+            "The coding agent on this computer".to_owned()
+        } else {
+            format!("{} on this computer", self.framework.trim())
+        };
+        format!(
+            "What stays: this pool's history and usage records (including unsettled usage), plus {tool} sign-in and local settings."
+        )
+    }
+}
+
+/// Filter tabs for My Agents (Applicant).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MyAgentsFilter {
+    #[default]
+    All,
+    Local,
+    Pending,
+    Using,
+    Stopped,
+    Expired,
+}
+
+impl MyAgentsFilter {
+    pub const ALL: [Self; 6] = [
+        Self::All,
+        Self::Local,
+        Self::Pending,
+        Self::Using,
+        Self::Stopped,
+        Self::Expired,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Local => "Local",
+            Self::Pending => "Pending",
+            Self::Using => "Using",
+            Self::Stopped => "Stopped",
+            Self::Expired => "Expired",
+        }
+    }
+
+    pub fn tip(self) -> &'static str {
+        match self {
+            Self::All => "Every local and pooled Agent not hidden on this computer.",
+            Self::Local => "Personal Agents running directly on this computer.",
+            Self::Pending => "Pool requests waiting for the owner's approval.",
+            Self::Using => "Active pooled Agents currently authorized to run.",
+            Self::Stopped => "Stopped, revoked, or declined pooled Agents.",
+            Self::Expired => "Pooled Agents whose authorization period has ended.",
+        }
+    }
+}
+
+/// Filter tabs for Applicant Pools catalog.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PoolsFilter {
+    #[default]
+    All,
+    Open,
+    Closed,
+}
+
+impl PoolsFilter {
+    pub const ALL: [Self; 3] = [Self::All, Self::Open, Self::Closed];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Open => "Open",
+            Self::Closed => "Closed",
+        }
+    }
+
+    pub fn tip(self) -> &'static str {
+        match self {
+            Self::All => "Every published pool visible to your account.",
+            Self::Open => "Pools you can request an Agent from right now.",
+            Self::Closed => "Pools currently paused, full, or blocked from new requests.",
+        }
+    }
+}
+
+/// Filter tabs for Owner My Pools list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OwnerPoolsFilter {
+    #[default]
+    All,
+    Draft,
+    Published,
+    Connected,
+}
+
+impl OwnerPoolsFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Draft, Self::Published, Self::Connected];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Draft => "Draft",
+            Self::Published => "Published",
+            Self::Connected => "Connected",
+        }
+    }
+
+    pub fn tip(self) -> &'static str {
+        match self {
+            Self::All => "Every resource pool configured on this computer.",
+            Self::Draft => "Pools not yet published or shared to the server.",
+            Self::Published => "Pools marked published on this device.",
+            Self::Connected => "Pools with an active or pending server connection.",
+        }
+    }
+}
+
+/// Filter tabs for Owner Agent Requests list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OwnerRequestsFilter {
+    #[default]
+    All,
+    Pending,
+    Active,
+    Ended,
+}
+
+impl OwnerRequestsFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Pending, Self::Active, Self::Ended];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Pending => "Pending",
+            Self::Active => "Active",
+            Self::Ended => "Ended",
+        }
+    }
+
+    pub fn tip(self) -> &'static str {
+        match self {
+            Self::All => "Every request ever sent to your pools, including ended ones.",
+            Self::Pending => "Requests waiting for you to approve or decline.",
+            Self::Active => "Approved Agents currently using your pools.",
+            Self::Ended => "Stopped, declined, revoked, or expired requests.",
+        }
+    }
+}
+
+/// Model option returned by `ManagementClient::account_models`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountModelChoice {
+    pub id: String,
+    pub model: String,
+    pub label: String,
+    pub reasoning_options: Vec<String>,
+    pub default_reasoning: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AccountModelsCatalog {
+    pub account_id: String,
+    pub revision: String,
+    pub runtime: String,
+    pub connected: bool,
+    pub enrollment_ready: bool,
+    pub models: Vec<AccountModelChoice>,
+}
+
+impl AccountModelsCatalog {
+    pub fn from_raw(account_id: String, fallback_rev: String, fallback_runtime: String, raw: &Value) -> Self {
+        let revision = raw
+            .get("revision")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or(fallback_rev);
+        let enrollment_ready = raw
+            .get("enrollmentReady")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let provider = raw.get("provider").unwrap_or(raw);
+        let runtime = provider
+            .get("runtime")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or(fallback_runtime);
+        let connected = provider
+            .get("connected")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let mut models = Vec::new();
+        if let Some(arr) = provider.get("models").and_then(Value::as_array) {
+            for item in arr {
+                let Some(model_name) = item
+                    .get("model")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(model_name)
+                    .to_owned();
+                let label = item
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(model_name)
+                    .to_owned();
+                let reasoning_options = item
+                    .get("sharedReasoning")
+                    .and_then(Value::as_array)
+                    .map(|vals| {
+                        vals.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let default_reasoning = item
+                    .get("sharedDefaultReasoning")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                models.push(AccountModelChoice {
+                    id,
+                    model: model_name.to_owned(),
+                    label,
+                    reasoning_options,
+                    default_reasoning,
+                });
+            }
+        }
+        Self {
+            account_id,
+            revision,
+            runtime,
+            connected,
+            enrollment_ready,
+            models,
+        }
+    }
+}
+
+/// Draft state for creating a new pool from a local coding agent account.
+/// Intentionally has NO animal avatar/face fields (plain pool naming only).
+#[derive(Clone, Debug, Default)]
+pub struct PoolCreateDraft {
+    pub account_id: String,
+    pub runtime: String,
+    pub model_idx: usize,
+    pub reasoning_idx: usize,
+    pub monthly_tokens_text: String,
+    pub containers: bool,
+    pub error: Option<String>,
+}
+
+/// Per-account native persistence for ended agents hidden from My Agents.
+/// Stored in Rinx's native profile data dir (`hagency-hidden-agents-v1.json`)
+/// instead of a Splash sandbox file.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct HiddenAgentsFile {
+    version: u8,
+    accounts: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+const MAX_HIDDEN_AGENTS_PER_ACCOUNT: usize = 512;
+
+#[derive(Clone, Debug, Default)]
+pub struct HiddenEndedAgentsStore {
+    account: String,
+    ids: std::collections::BTreeSet<String>,
+}
+
+impl HiddenEndedAgentsStore {
+    pub fn load_for(account: &str, base_dir: &std::path::Path) -> Self {
+        let mut store = Self {
+            account: account.to_owned(),
+            ids: std::collections::BTreeSet::new(),
+        };
+        if account.is_empty() {
+            return store;
+        }
+        let path = base_dir.join("hagency-hidden-agents-v1.json");
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return store;
+        };
+        if let Ok(parsed) = serde_json::from_str::<HiddenAgentsFile>(&raw)
+            && parsed.version == 1
+            && let Some(list) = parsed.accounts.get(account)
+        {
+            for id in list.iter().take(MAX_HIDDEN_AGENTS_PER_ACCOUNT) {
+                if !id.is_empty() {
+                    store.ids.insert(id.clone());
+                }
+            }
+        }
+        store
+    }
+
+    pub fn save(&self, base_dir: &std::path::Path) {
+        if self.account.is_empty() {
+            return;
+        }
+        let path = base_dir.join("hagency-hidden-agents-v1.json");
+        let mut file = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<HiddenAgentsFile>(&s).ok())
+            .filter(|f| f.version == 1)
+            .unwrap_or(HiddenAgentsFile {
+                version: 1,
+                accounts: std::collections::BTreeMap::new(),
+            });
+        let list: Vec<String> = self
+            .ids
+            .iter()
+            .take(MAX_HIDDEN_AGENTS_PER_ACCOUNT)
+            .cloned()
+            .collect();
+        if list.is_empty() {
+            file.accounts.remove(&self.account);
+        } else {
+            file.accounts.insert(self.account.clone(), list);
+        }
+        if let Ok(bytes) = serde_json::to_vec(&file) {
+            let tmp = base_dir.join(format!("hagency-hidden-agents-v1.tmp.{}", std::process::id()));
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    pub fn is_hidden(&self, agent: &PoolAgentItem) -> bool {
+        agent.is_ended() && self.ids.contains(&agent.id)
+    }
+
+    pub fn hide_batch(&mut self, ids: &[String]) -> Vec<String> {
+        let mut added = Vec::new();
+        for id in ids {
+            if self.ids.len() >= MAX_HIDDEN_AGENTS_PER_ACCOUNT {
+                break;
+            }
+            if !id.is_empty() && self.ids.insert(id.clone()) {
+                added.push(id.clone());
+            }
+        }
+        added
+    }
+
+    pub fn restore_batch(&mut self, ids: &[String]) {
+        for id in ids {
+            self.ids.remove(id);
+        }
     }
 }

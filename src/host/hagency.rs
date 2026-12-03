@@ -9,7 +9,7 @@ use ::hagency::daemon::bridge::ManagementClient as NativeManagement;
 use ::hagency::native_owner::{ManagementPackage, ManagementPermission};
 use crate::miniapps::{InstanceId, Lease};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},

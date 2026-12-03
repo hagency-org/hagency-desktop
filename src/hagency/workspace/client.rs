@@ -5,12 +5,13 @@
 use super::model::*;
 use ::hagency::daemon::bridge::ManagementClient;
 use ::hagency::native_owner::{
-    AccountInventory, AccountInventoryQuery, AgentStatus, ClearWorkspaceDirty, ManagementCommand,
-    ManagementPackage, ManagementPermission, PersonalAgentQuery, PoolAgentInput, PublishResource,
-    RenameResource, ResourceAlertPage, ResourceAlertQuery, ResourceDetail, ResourceDetailQuery,
-    ResourcePage, ResourceQuery, RetireResourceApprovalBinding, RevokeToolGrant, StoppedListQuery,
-    StoppedPage, ToolApprovalPage, ToolApprovalQuery, TriageResourceAlert, WorkspaceListQuery,
-    WorkspacePage,
+    AccountInventory, AccountInventoryQuery, AccountModelQuery, AgentStatus, ClearWorkspaceDirty,
+    ManagementCommand, ManagementPackage, ManagementPermission, PersonalAgentQuery, PoolAgentInput,
+    PublishResource, RenameResource, ResourceAlertPage, ResourceAlertQuery, ResourceDetail,
+    ResourceDetailQuery, ResourcePage, ResourceQuery, RetireResourceApprovalBinding,
+    RevokeToolGrant, StoppedListQuery, StoppedPage, TemplateDeleteInput, ToolApprovalPage,
+    ToolApprovalQuery, TriageResourceAlert, WebCatalogChange, WebCatalogPrepare, WebCatalogQuery,
+    WorkspaceListQuery, WorkspacePage,
 };
 use hagency_core::recurring_quota::RenewalMode;
 use makepad_widgets::SignalToUI;
@@ -49,6 +50,10 @@ fn native_permissions() -> Vec<ManagementPermission> {
         RenameResources,
         ConfigureResources,
         PublishResources,
+        ReadWebCatalog,
+        ManageWebCatalog,
+        ReadResourceTemplates,
+        ManageResourceTemplates,
         ReadAlerts,
         TriageAlerts,
         ReadStoppedTasks,
@@ -593,6 +598,42 @@ impl WorkspaceClient {
                     .ok_or_else(|| "account_inventory_unavailable".to_owned())?;
                 WorkspaceData::Accounts(inventory)
             }
+            WorkspaceRequest::LoadAccountModels {
+                account_id,
+                expected_revision,
+                runtime,
+            } => {
+                let raw = m
+                    .account_models(AccountModelQuery {
+                        account_id: account_id.clone(),
+                        expected_revision: expected_revision.clone(),
+                    })
+                    .await
+                    .map_err(|e| e.code)?;
+                let catalog =
+                    AccountModelsCatalog::from_raw(account_id, expected_revision, runtime, &raw);
+                WorkspaceData::AccountModels(catalog)
+            }
+            WorkspaceRequest::PlanPoolDelete {
+                resource_id,
+                name,
+                framework,
+            } => {
+                let plan =
+                    plan_pool_delete(&m, &account, resource_id, name, framework).await?;
+                WorkspaceData::PoolDeletePlan(Box::new(plan))
+            }
+            WorkspaceRequest::StepPoolDelete {
+                resource_id,
+                name,
+                framework,
+                wait_attempts,
+            } => {
+                let outcome =
+                    step_pool_delete(&m, &account, resource_id, name, framework, wait_attempts)
+                        .await?;
+                WorkspaceData::PoolDeleteStep(outcome)
+            }
             WorkspaceRequest::LoadOwnerPools { after } => {
                 let page = m
                     .resources(ResourceQuery {
@@ -941,6 +982,312 @@ fn parse_items<T: for<'de> serde::Deserialize<'de>>(raw: &Value, key: &str) -> R
     Ok(out)
 }
 
+const MAX_DELETE_PAGES: usize = 64;
+const MAX_DELETE_ITEMS: usize = 2_000;
+
+async fn collect_connections(m: &ManagementClient) -> Result<Vec<ConnectionItem>, String> {
+    let mut all = Vec::new();
+    let mut after: Option<String> = None;
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..MAX_DELETE_PAGES {
+        let raw = m
+            .central(ManagementCommand::Connections {
+                after: after.clone(),
+            })
+            .await
+            .map_err(|e| e.code)?;
+        all.extend(parse_items::<ConnectionItem>(&raw, "items")?);
+        if all.len() > MAX_DELETE_ITEMS {
+            return Err("pool_delete_too_many_items".into());
+        }
+        let Some(next) = raw.get("nextAfter").and_then(Value::as_str).map(str::to_owned) else {
+            return Ok(all);
+        };
+        if !seen.insert(next.clone()) {
+            return Err("pool_delete_cursor_loop".into());
+        }
+        after = Some(next);
+    }
+    Err("pool_delete_too_many_items".into())
+}
+
+async fn collect_pool_agents(
+    m: &ManagementClient,
+    pool_id: &str,
+) -> Result<Vec<PoolAgentItem>, String> {
+    let mut all = Vec::new();
+    let mut after: Option<String> = None;
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..MAX_DELETE_PAGES {
+        let raw = m
+            .central(ManagementCommand::PoolAgents {
+                after: after.clone(),
+                pool_id: Some(pool_id.to_owned()),
+                needs_my_action: false,
+            })
+            .await
+            .map_err(|e| e.code)?;
+        all.extend(parse_items::<PoolAgentItem>(&raw, "items")?);
+        if all.len() > MAX_DELETE_ITEMS {
+            return Err("pool_delete_too_many_items".into());
+        }
+        let Some(next) = raw.get("nextAfter").and_then(Value::as_str).map(str::to_owned) else {
+            return Ok(all);
+        };
+        if !seen.insert(next.clone()) {
+            return Err("pool_delete_cursor_loop".into());
+        }
+        after = Some(next);
+    }
+    Err("pool_delete_too_many_items".into())
+}
+
+async fn plan_pool_delete(
+    m: &ManagementClient,
+    account: &str,
+    resource_id: String,
+    name: String,
+    framework: String,
+) -> Result<PoolDeletePlan, String> {
+    let connections = collect_connections(m).await?;
+    let mut all_cids = Vec::new();
+    let mut open_connections = Vec::new();
+    for c in connections {
+        if c.resource_id == resource_id && c.owner_mxid == account {
+            all_cids.push(c.id.clone());
+            if matches!(c.state.as_str(), "pending_admission" | "admitted") {
+                open_connections.push(c);
+            }
+        }
+    }
+    let mut active_agents = Vec::new();
+    let mut waiting_requests = Vec::new();
+    for cid in &all_cids {
+        for q in collect_pool_agents(m, cid).await? {
+            if q.pool_id != *cid || q.resource_owner_mxid != account {
+                continue;
+            }
+            let asked = matches!(q.state.as_str(), "pending_approval" | "expired");
+            if asked && (q.can_decide || q.can_stop_supply) {
+                waiting_requests.push(q);
+            } else if !asked && q.can_stop_supply {
+                active_agents.push(q);
+            }
+        }
+    }
+    let (template_count, first_template, templates_readable) =
+        match m.resource_templates(resource_id.clone(), None).await {
+            Ok(page) => {
+                let first = page
+                    .items
+                    .first()
+                    .map(|t| (t.id.clone(), page.revision.clone()));
+                (page.items.len(), first, true)
+            }
+            Err(_) => (0, None, false),
+        };
+    let catalog = m
+        .web_catalog(WebCatalogQuery {
+            resource_id: resource_id.clone(),
+            after: None,
+        })
+        .await
+        .ok();
+    let can_retire = catalog.as_ref().is_some_and(|c| c.can_retire);
+    let retire_blocked_reason = catalog
+        .as_ref()
+        .and_then(|c| c.retire_blocked_reason.clone());
+    let catalog_revision = catalog.map(|c| c.revision);
+
+    Ok(PoolDeletePlan {
+        resource_id,
+        name,
+        framework,
+        active_agents,
+        waiting_requests,
+        template_count,
+        first_template,
+        templates_readable,
+        open_connections,
+        can_retire,
+        retire_blocked_reason,
+        catalog_revision,
+    })
+}
+
+fn is_pool_already_gone(code: &str) -> bool {
+    matches!(
+        code,
+        "management_not_found" | "management_resource_not_found" | "not_found"
+    )
+}
+
+/// Runs ONE idempotent round of guided pool deletion.
+/// Unlike the retired Splash implementation:
+/// - Only acknowledges a saved command after confirmed success (never on
+///   `management_outcome_unknown` / transient error), preserving recovery.
+/// - Bounds waiting polls to `MAX_POOL_DELETE_WAIT_ATTEMPTS` instead of
+///   polling indefinitely forever.
+async fn step_pool_delete(
+    m: &ManagementClient,
+    account: &str,
+    resource_id: String,
+    name: String,
+    framework: String,
+    wait_attempts: u8,
+) -> Result<PoolDeleteStepOutcome, String> {
+    let plan = plan_pool_delete(m, account, resource_id.clone(), name, framework).await?;
+
+    // 1. Stop one active Agent using the pool.
+    if let Some(agent) = plan.active_agents.first() {
+        let cmd_id = uuid::Uuid::new_v4().to_string();
+        m.central(ManagementCommand::PoolAgentStop {
+            command_id: cmd_id.clone(),
+            request_id: agent.id.clone(),
+            expected_revision: agent.revision,
+        })
+        .await
+        .map_err(|e| e.code)?;
+        let _ = m.acknowledge_command(cmd_id).await;
+        return Ok(PoolDeleteStepOutcome::Continue {
+            step: PoolDeleteStepKey::Agents,
+        });
+    }
+
+    // 2. Decline one waiting request.
+    if let Some(req) = plan.waiting_requests.first() {
+        let cmd_id = uuid::Uuid::new_v4().to_string();
+        let cmd = if req.can_decide {
+            ManagementCommand::PoolAgentDecide {
+                command_id: cmd_id.clone(),
+                request_id: req.id.clone(),
+                expected_revision: req.revision,
+                approve: false,
+            }
+        } else {
+            ManagementCommand::PoolAgentStop {
+                command_id: cmd_id.clone(),
+                request_id: req.id.clone(),
+                expected_revision: req.revision,
+            }
+        };
+        m.central(cmd).await.map_err(|e| e.code)?;
+        let _ = m.acknowledge_command(cmd_id).await;
+        return Ok(PoolDeleteStepOutcome::Continue {
+            step: PoolDeleteStepKey::Requests,
+        });
+    }
+
+    // 3. Remove one Agent template attached to this pool.
+    if let Some((tpl_id, tpl_rev)) = plan.first_template.as_ref() {
+        let prepared = m
+            .prepare_template_delete(TemplateDeleteInput {
+                resource_id: resource_id.clone(),
+                id: tpl_id.clone(),
+                expected_revision: tpl_rev.clone(),
+            })
+            .await
+            .map_err(|e| e.code)?;
+        if let Some(refused) = prepared.error {
+            let _ = m.acknowledge_command(prepared.command_id).await;
+            return Err(refused);
+        }
+        m.apply_saved_template(prepared.command_id.clone())
+            .await
+            .map_err(|e| e.code)?;
+        let _ = m.acknowledge_command(prepared.command_id).await;
+        return Ok(PoolDeleteStepOutcome::Continue {
+            step: PoolDeleteStepKey::Templates,
+        });
+    }
+
+    // 4. Disconnect one open server connection.
+    if let Some(conn) = plan.open_connections.first() {
+        let cmd_id = uuid::Uuid::new_v4().to_string();
+        m.central(ManagementCommand::Revoke {
+            command_id: cmd_id.clone(),
+            contribution_id: conn.id.clone(),
+            expected_revision: conn.revision,
+        })
+        .await
+        .map_err(|e| e.code)?;
+        let _ = m.acknowledge_command(cmd_id).await;
+        return Ok(PoolDeleteStepOutcome::Continue {
+            step: PoolDeleteStepKey::Server,
+        });
+    }
+
+    // 5. Check whether the local daemon & server have finished settling.
+    let catalog = match m
+        .web_catalog(WebCatalogQuery {
+            resource_id: resource_id.clone(),
+            after: None,
+        })
+        .await
+    {
+        Ok(view) => view,
+        Err(err) if is_pool_already_gone(&err.code) => {
+            return Ok(PoolDeleteStepOutcome::Deleted);
+        }
+        Err(err) => return Err(err.code),
+    };
+
+    if !catalog.can_retire {
+        let reason = catalog.retire_blocked_reason.clone();
+        if reason.as_deref() == Some("agent_templates_exist") && !plan.templates_readable {
+            return Err("agent_templates_unreadable".into());
+        }
+        if wait_attempts >= MAX_POOL_DELETE_WAIT_ATTEMPTS {
+            return Err(reason.unwrap_or_else(|| "pool_delete_wait_timed_out".into()));
+        }
+        return Ok(PoolDeleteStepOutcome::Waiting { reason });
+    }
+
+    // 6. Retire / delete the pool.
+    let prepared = match m
+        .prepare_web_catalog(WebCatalogPrepare {
+            resource_id,
+            expected_revision: catalog.revision,
+            change: WebCatalogChange::Retire {},
+        })
+        .await
+    {
+        Ok(p) => p,
+        Err(err) if is_pool_already_gone(&err.code) => {
+            return Ok(PoolDeleteStepOutcome::Deleted);
+        }
+        Err(err) => return Err(err.code),
+    };
+    if let Some(refused) = prepared.error {
+        let _ = m.acknowledge_command(prepared.command_id).await;
+        return Err(refused);
+    }
+    let applied = match m.apply_saved_web_catalog(prepared.command_id.clone()).await {
+        Ok(res) => res,
+        Err(err) if is_pool_already_gone(&err.code) => {
+            let _ = m.acknowledge_command(prepared.command_id).await;
+            return Ok(PoolDeleteStepOutcome::Deleted);
+        }
+        Err(err) => {
+            // Preserve saved command on unknown/transient failure for recovery.
+            return Err(err.code);
+        }
+    };
+    let _ = m.acknowledge_command(prepared.command_id).await;
+    if applied.retired {
+        Ok(PoolDeleteStepOutcome::Deleted)
+    } else {
+        Err("management_outcome_unknown".into())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PoolDeleteStepOutcome {
+    Continue { step: PoolDeleteStepKey },
+    Waiting { reason: Option<String> },
+    Deleted,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionActionKind {
     Verify,
@@ -1014,6 +1361,22 @@ pub enum WorkspaceRequest {
         decision: String,
     },
     LoadAccounts,
+    LoadAccountModels {
+        account_id: String,
+        expected_revision: String,
+        runtime: String,
+    },
+    PlanPoolDelete {
+        resource_id: String,
+        name: String,
+        framework: String,
+    },
+    StepPoolDelete {
+        resource_id: String,
+        name: String,
+        framework: String,
+        wait_attempts: u8,
+    },
     LoadOwnerPools { after: Option<String> },
     LoadResourceDetail { id: String },
     RenameResource {
@@ -1117,6 +1480,9 @@ pub enum WorkspaceData {
         shared: Vec<SharedApprovalItem>,
     },
     Accounts(AccountInventory),
+    AccountModels(AccountModelsCatalog),
+    PoolDeletePlan(Box<PoolDeletePlan>),
+    PoolDeleteStep(PoolDeleteStepOutcome),
     OwnerPools {
         page: ResourcePage,
         connections: Vec<ConnectionItem>,

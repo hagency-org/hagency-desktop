@@ -2243,20 +2243,25 @@ impl MiniAppsPanel {
             }
             NativeSheetRequest::EnrollAccount {
                 account_id,
+                expected_revision,
                 model,
                 reasoning,
                 monthly_tokens,
+                containers,
             } => {
                 if pool_needs_a_computer(crate::host::hagency::enrollment::ENROLL, PHONE) {
                     return Err("pool_needs_computer".into());
                 }
-                let args = json!({
+                let mut args = json!({
                     "commandId": uuid::Uuid::new_v4().to_string(),
-                    "account": { "accountId": account_id, "expectedRevision": "0".repeat(64) },
+                    "account": { "accountId": account_id, "expectedRevision": expected_revision },
                     "model": model,
                     "reasoning": reasoning,
                     "monthlyTokens": monthly_tokens,
                 });
+                if *containers && let Some(obj) = args.as_object_mut() {
+                    obj.insert("containers".into(), json!(true));
+                }
                 self.begin_provider_confirmation(
                     cx,
                     crate::host::hagency::enrollment::ENROLL,
