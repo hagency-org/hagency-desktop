@@ -104,6 +104,8 @@ impl Fixture {
             retired: std::sync::atomic::AtomicBool::new(false),
             logout_requested: std::sync::atomic::AtomicBool::new(false),
             matrix_checked: tokio::sync::Mutex::new(None),
+            token_whoami_inflight: Mutex::new(None),
+            token_whoami_seq: std::sync::atomic::AtomicU64::new(0),
         }));
         let requests = Arc::new(AtomicUsize::new(0));
         let authorizations = Arc::new(AtomicUsize::new(0));

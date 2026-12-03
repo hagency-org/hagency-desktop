@@ -3324,7 +3324,7 @@ A.scroll_route = fn(){
 }
 A.redraw = fn(){
     H.redraw_seq=H.redraw_seq+1
-    let {vis_head=true,vis_nav=true,vis_bar=true,vis_alert=true}=H
+    let {sig_head="",sig_nav="",vis_bar=true,vis_alert=true}=H
     let workspace=H.ready && H.entry_role!="" && !H.entry_choosing
     let bar_vis=A.page_bar_visible()
     let show_head=!workspace || (mod.widgets.RINX_TEXT_SCALE>1.2 && !bar_vis)
@@ -3332,8 +3332,12 @@ A.redraw = fn(){
     ui.heading.set_visible(show_head)
     ui.navigation.set_visible(show_nav)
     A.nav_track()
-    if show_head || vis_head {H.vis_head=show_head ui.heading.render()}
-    if show_nav || vis_nav {H.vis_nav=show_nav ui.navigation.render()}
+    let lang=mod.rinx_i18n.language()
+    let head_sig=if !show_head {"off"} else {""+H.ready+"|"+H.entry_role+"|"+H.entry_choosing+"|"+H.busy+"|"+A.nav_free()+"|"+A.must_reopen()+"|"+mod.widgets.RINX_TEXT_SCALE+"|"+mod.widgets.RINX_DARK+"|"+lang}
+    if head_sig != sig_head {H.sig_head=head_sig ui.heading.render()}
+    let adm_more=if H.adm==nil {false} else {H.adm.pendingMore}
+    let nav_sig=if !show_nav {"off"} else {""+A.entry_parent()+"|"+H.entry_role+"|"+H.busy+"|"+A.nav_free()+"|"+A.must_reopen()+"|"+A.tab_badge("resources")+"|"+A.tab_badge("inbox")+"|"+adm_more+"|"+mod.widgets.RINX_TEXT_SCALE+"|"+mod.widgets.RINX_DARK+"|"+lang}
+    if nav_sig != sig_nav {H.sig_nav=nav_sig ui.navigation.render()}
     if bar_vis || vis_bar {H.vis_bar=bar_vis ui.page_bar.render()}
     let has_alert=A.alert_kind()!="" || A.pool_footer_state().show || A.settings_feedback()!=nil
     if has_alert || vis_alert {H.vis_alert=has_alert ui.alert_layer.render()}

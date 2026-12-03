@@ -1688,7 +1688,7 @@ impl MiniAppsPanel {
         self.poll_grant_confirmation(cx);
         self.poll_adoption_confirmation(cx);
         let owned_heaps: Vec<_> = heap.into_iter().collect();
-        self.drain_splash_requests(cx, &owned_heaps);
+        let mut responded = self.drain_splash_requests(cx, &owned_heaps);
         let mut updates = Vec::new();
         self.pending.retain_mut(|pending| {
             let mut done = false;
@@ -1731,7 +1731,6 @@ impl MiniAppsPanel {
             !done
         });
         let mut redraw = false;
-        let mut responded = false;
         for (reply, target, turn, navigation, event) in updates {
             let (complete, mut result) = match event {
                 ServiceEvent::Data(v) => (false, Ok(v)),
@@ -1812,9 +1811,9 @@ impl MiniAppsPanel {
         }
         if responded {
             // Run Splash host-response callbacks and immediately dispatch any
-            // follow-up host.request calls in the same tick rather than waiting
-            // two extra display frames between waterfall rounds.
-            for _ in 0..2 {
+            // follow-up host.request calls (including inline ReadCache hits) in
+            // the same tick so multi-hop waterfalls finish without frame gaps.
+            for _ in 0..8 {
                 cx.handle_script_tasks();
                 if !self.drain_splash_requests(cx, &owned_heaps) {
                     break;
@@ -1861,6 +1860,17 @@ impl MiniAppsPanel {
                     self.begin_room_picker(cx, args, (req.heap_key, req.req_id))
                 } else if req.service == "rinx.event" {
                     self.event(cx, args)
+                } else if HostNavigation::for_service(&req.service).is_none()
+                    && let Some(cached) = self
+                        .hagency
+                        .as_ref()
+                        .zip(self.lease.as_ref())
+                        .and_then(|(host, lease)| host.try_read_cached_sync(lease, &req.service, &args))
+                {
+                    let text = cached.to_string();
+                    splash_host_respond(cx, req.heap_key, req.req_id, Ok(&text));
+                    replied_inline = true;
+                    Ok(())
                 } else {
                     self.dispatch(&req.service, args, Some((req.heap_key, req.req_id)), None)
                 }

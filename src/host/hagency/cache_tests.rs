@@ -193,24 +193,39 @@ async fn failed_adoption_cache_eviction_releases_original_profile_before_recover
 #[test]
 fn read_cache_generation_fences_stale_writes_and_invalidates_on_retire() {
     let (host, _lease) = host_and_lease();
-    let key = ("hagency.resources.list".to_owned(), "{}".to_owned());
+    let key = cache_key("hagency.resources.list", &json!({"limit": 16, "after": ""}));
+    assert_eq!(
+        key,
+        cache_key("hagency.resources.list", &json!({"after": "", "limit": 16})),
+        "canonical key ignores JSON object key order"
+    );
     {
         let mut cache = host.0.read_cache.lock().unwrap();
         let gen0 = cache.generation;
         cache.insert(key.clone(), gen0, json!({"resources": ["a"]}));
-        assert_eq!(cache.get_fresh(&key, Instant::now()), Some(json!({"resources": ["a"]})));
+        assert!(matches!(
+            cache.lookup(&key, Instant::now()),
+            CacheLookup::Fresh(v) if v == json!({"resources": ["a"]})
+        ));
+        assert!(matches!(
+            cache.lookup(&key, Instant::now() + READ_CACHE_FRESH_TTL + Duration::from_secs(1)),
+            CacheLookup::Stale(v) if v == json!({"resources": ["a"]})
+        ));
         cache.invalidate();
-        assert_eq!(cache.get_fresh(&key, Instant::now()), None);
+        assert!(matches!(cache.lookup(&key, Instant::now()), CacheLookup::Miss));
         // A late reply from before invalidation cannot repopulate the cache.
         cache.insert(key.clone(), gen0, json!({"resources": ["stale"]}));
-        assert_eq!(cache.get_fresh(&key, Instant::now()), None);
+        assert!(matches!(cache.lookup(&key, Instant::now()), CacheLookup::Miss));
         let gen1 = cache.generation;
         cache.insert(key.clone(), gen1, json!({"resources": ["fresh"]}));
-        assert_eq!(cache.get_fresh(&key, Instant::now()), Some(json!({"resources": ["fresh"]})));
+        assert!(matches!(
+            cache.lookup(&key, Instant::now()),
+            CacheLookup::Fresh(v) if v == json!({"resources": ["fresh"]})
+        ));
     }
     host.retire();
-    assert_eq!(
-        host.0.read_cache.lock().unwrap().get_fresh(&key, Instant::now()),
-        None
-    );
+    assert!(matches!(
+        host.0.read_cache.lock().unwrap().lookup(&key, Instant::now()),
+        CacheLookup::Miss
+    ));
 }
