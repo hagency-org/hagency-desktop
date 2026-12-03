@@ -3444,5 +3444,6 @@
   "Antigravity is not installed or could not be started. Check the local agy installation.": "未安装 Antigravity 或无法启动。请检查本机 agy 安装。",
   "Update Antigravity CLI to version 1.5.16 or newer, then retry.": "请将 Antigravity CLI 更新至 1.5.16 或更高版本后再试。",
   "Check your local Antigravity sign-in, then connect the account again.": "请检查本机 Antigravity 登录状态，然后重新连接账号。",
+  "Check your local coding tool sign-in, then connect the account again.": "请检查本机编码工具的登录状态，然后重新连接账号。",
   "Antigravity uses its local sign-in. Sign in through the Antigravity CLI (agy) before connecting.": "Antigravity 使用本机登录。请先通过 Antigravity CLI (agy) 完成登录，再在此连接。"
 }

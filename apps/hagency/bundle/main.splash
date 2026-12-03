@@ -1870,7 +1870,7 @@ A.tool_rule_text=fn(details){
     let where=if cwd==nil {""} else {A.t(" in "+cwd,"在 "+cwd+" 里")}
     if command!=nil {return A.t("Run "+command+where+(if perms=="" {""} else {" with "+perms}),where+"运行 "+command+(if perms=="" {""} else {"（权限："+perms+"）"}))}
     if host!=nil {return A.t("Connect to "+(if protocol==nil {""} else {protocol+"://"})+host,"连接网络地址 "+(if protocol==nil {""} else {protocol+"://"})+host)}
-    if tool!=nil {return A.t("Use the tool "+tool+(if runtime=="claude" {" in Claude"} else {""}),(if runtime=="claude" {"在 Claude 里"} else {""})+"使用工具 "+tool)}
+    if tool!=nil {return A.t("Use the tool "+tool+(if runtime=="claude" {" in Claude"} else if runtime=="antigravity" {" in Antigravity"} else {""}),(if runtime=="claude" {"在 Claude 里"} else if runtime=="antigravity" {"在 Antigravity 里"} else {""})+"使用工具 "+tool)}
     if perms!="" {return A.t("Use "+perms+where,where+"使用这些权限："+perms)}
     return fallback
 }
@@ -3167,6 +3167,7 @@ A.personal_model_choice=fn(){
 }
 A.personal_model_effort_label=fn(row,effort){
     if row.runtime=="octos" && effort=="none" {return A.t("Use profile settings","使用配置中的设置")}
+    if row.runtime=="antigravity" && effort=="none" {return A.t("Default","默认")}
     return A.reasoning_label(effort)
 }
 A.effort_rank=fn(effort){
@@ -8302,6 +8303,8 @@ A.pool_models_error=fn(row,code){
     let {runtime=""}=row
     if runtime=="codex" {return A.codex_models_error(code)}
     if runtime=="antigravity" {
+        if code=="antigravity_version_unsupported" {return A.t("Update Antigravity CLI (agy) to version 1.5.16 or newer, then try again.","请将 Antigravity CLI (agy) 更新至 1.5.16 或更高版本后重试。")}
+        if code=="antigravity_binary_unavailable" {return A.t("Antigravity (agy) is not installed or could not be found on this computer.","这台电脑上未安装或找不到 Antigravity (agy)。")}
         if code=="provider_connection_required" || code=="provider_identity_unavailable" {return A.t("Antigravity on this computer isn’t signed in. Sign in through “agy” in a terminal, then try again.","本机 Antigravity 尚未登录。请在终端运行 “agy” 完成登录，然后重试。")}
         if code=="provider_profile_mismatch" || code=="management_not_found" {return A.t("Antigravity is no longer connected on this computer. Connect it under My Agents first.","本机的 Antigravity 已不再接入。请先在「我的 Agent」中接入。")}
         if code=="provider_account_changed" || code=="management_revision_conflict" {return A.t("Antigravity’s settings changed. Choose it again.","Antigravity 的配置已变化，请重新选择。")}
@@ -8711,14 +8714,23 @@ A.enrollment_error=fn(code){
     if code=="provider_connection_required" {return A.t("Sign in to this account before enrolling a resource.","请先登录此账号，再登记资源。")}
     return A.error_text(code)
 }
-// The owner's Claude Code configuration is refused for reasons a retry of the same request can't change.
+// The owner's Claude Code or Antigravity configuration is refused for reasons a retry of the same request can't change.
 A.enrollment_claude=fn(args){
     let account=A.recipient_optional(args,"account")
     if account==nil {return false}
     return A.recipient_optional(account,"accountId")=="account_claude_code"
 }
-A.enrollment_claude_refused=fn(args,code){return A.enrollment_claude(args) && (code=="provider_connection_required" || code=="provider_profile_mismatch" || code=="provider_model_changed")}
+A.enrollment_antigravity=fn(args){
+    let account=A.recipient_optional(args,"account")
+    if account==nil {return false}
+    return A.recipient_optional(account,"accountId")=="account_antigravity"
+}
+A.enrollment_claude_refused=fn(args,code){return (A.enrollment_claude(args) || A.enrollment_antigravity(args)) && (code=="provider_connection_required" || code=="provider_profile_mismatch" || code=="provider_model_changed" || code=="antigravity_version_unsupported" || code=="antigravity_binary_unavailable")}
 A.enrollment_error_for=fn(args,code){
+    if A.enrollment_antigravity(args) {
+        if code=="provider_model_changed" {return A.t("Antigravity no longer offers this model. Choose a model again.","Antigravity 当前不再提供这个模型，请重新选择模型。")}
+        return A.pool_models_error({runtime:"antigravity"},code)
+    }
     if !A.enrollment_claude(args) {return A.enrollment_error(code)}
     if code=="provider_model_changed" {return A.t("Claude Code’s settings no longer name this model. Choose a model again.","Claude Code 的配置里已没有这个模型，请重新选择模型。")}
     return A.pool_models_error({runtime:"claude"},code)

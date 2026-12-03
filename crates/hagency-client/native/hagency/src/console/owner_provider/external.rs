@@ -433,7 +433,12 @@ pub(crate) async fn call(
                 config_opt,
             )
             .await
-            .map_err(|_| failure(503, "antigravity_account_unavailable"))?;
+            .map_err(|err| match err {
+                hagency_agent_local::codex::Error::Protocol(
+                    hagency_agent_local::runtime::ANTIGRAVITY_VERSION_REQUIRED,
+                ) => failure(409, "antigravity_version_unsupported"),
+                _ => failure(503, "antigravity_account_unavailable"),
+            })?;
             observation.complete();
             let models = probe
                 .models

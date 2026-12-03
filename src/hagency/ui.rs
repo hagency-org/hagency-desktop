@@ -306,7 +306,8 @@ fn provider_error_message(error: &str) -> Option<&'static str> {
         "antigravity_binary_unavailable" => "Antigravity is not installed or could not be started. Check the local agy installation.",
         "antigravity_version_unsupported" => "Update Antigravity CLI to version 1.5.16 or newer, then retry.",
         "antigravity_account_unavailable" => "Check your local Antigravity sign-in, then connect the account again.",
-        "claude_account_unavailable" | "local_provider_not_signed_in" => "Check your local Claude sign-in, then connect the account again.",
+        "claude_account_unavailable" => "Check your local Claude sign-in, then connect the account again.",
+        "local_provider_not_signed_in" => "Check your local coding tool sign-in, then connect the account again.",
         "local_provider_home_unavailable" => "The local runtime's account directory is unavailable. Check its local setup.",
         "octos_profiles_unavailable" => "No usable Octos profiles were found. Configure a local Octos profile, then refresh.",
         "provider_authorization_lost" => "The local runtime's account or configuration is unavailable. Check Model & resources and reconnect.",
@@ -1302,8 +1303,10 @@ impl HagencyPanel {
         let default=model.as_ref().map(|m|string(m,"defaultReasoningEffort")).unwrap_or("");
         let saved = if model.as_ref().is_some_and(|m|m["model"] == self.policy["modelProfile"]["model"]) {string(&self.policy["modelProfile"],"reasoning_effort")} else {""};
         let selected=self.runtime_efforts.iter().position(|s|s==saved).or_else(||self.runtime_efforts.iter().position(|s|s==default)).unwrap_or(0);
-        let octos = self.provider_runtime(cx)=="octos";
-        self.view.drop_down(cx,ids!(effort)).set_labels(cx,if self.runtime_efforts.is_empty(){vec![crate::i18n::tr("Load this model's reasoning choices").into()]}else{self.runtime_efforts.iter().map(|effort|format!("{}{}",if octos {crate::i18n::tr("Use profile settings")} else {effort},if effort==default {crate::i18n::tr(" (default)")} else {""})).collect()});
+        let runtime = self.provider_runtime(cx);
+        let octos = runtime == "octos";
+        let antigravity = runtime == "antigravity";
+        self.view.drop_down(cx,ids!(effort)).set_labels(cx,if self.runtime_efforts.is_empty(){vec![crate::i18n::tr("Load this model's reasoning choices").into()]}else{self.runtime_efforts.iter().map(|effort|if antigravity && effort=="none" {crate::i18n::tr("Default").into()} else {format!("{}{}",if octos {crate::i18n::tr("Use profile settings")} else {effort},if effort==default {crate::i18n::tr(" (default)")} else {""})}).collect()});
         self.view.drop_down(cx,ids!(effort)).set_selected_item(cx,selected);
         self.render_effort_note(cx);
         // Catalog text from a coding tool has no translation and stays as given.

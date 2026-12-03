@@ -267,6 +267,8 @@ impl PersonalConsent {
                 };
                 let reasoning = if s.model.runtime == "octos" && s.model.reasoning_effort == "none" {
                     tr("Use profile settings")
+                } else if s.model.runtime == "antigravity" && s.model.reasoning_effort == "none" {
+                    tr("Default")
                 } else {
                     &s.model.reasoning_effort
                 };

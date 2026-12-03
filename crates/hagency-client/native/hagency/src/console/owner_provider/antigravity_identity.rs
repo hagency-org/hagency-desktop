@@ -127,7 +127,12 @@ pub(in crate::console) async fn observe(
     };
     let probe = antigravity_probe(&executable, &paths.home, config_opt)
         .await
-        .map_err(|_| unavailable())?;
+        .map_err(|err| match err {
+            hagency_agent_local::codex::Error::Protocol(
+                hagency_agent_local::runtime::ANTIGRAVITY_VERSION_REQUIRED,
+            ) => failure(409, "antigravity_version_unsupported"),
+            _ => unavailable(),
+        })?;
     if !probe.authenticated || Instant::now() >= deadline {
         return Err(unavailable());
     }
@@ -149,7 +154,12 @@ pub(in crate::console) async fn probe_status(
     };
     let probe = antigravity_probe(&executable, &paths.home, config_opt)
         .await
-        .map_err(|_| unavailable())?;
+        .map_err(|err| match err {
+            hagency_agent_local::codex::Error::Protocol(
+                hagency_agent_local::runtime::ANTIGRAVITY_VERSION_REQUIRED,
+            ) => failure(409, "antigravity_version_unsupported"),
+            _ => unavailable(),
+        })?;
     if !probe.authenticated {
         return Ok((false, "unknown", Vec::new()));
     }

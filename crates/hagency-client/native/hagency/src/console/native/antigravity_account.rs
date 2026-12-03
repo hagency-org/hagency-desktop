@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 /// One Google Gemini Antigravity configuration per computer user in this version.
 pub(super) const ACCOUNT: &str = "account_antigravity";
 const KIND: &str = "local_configuration";
-const SHARED_EFFORTS: [&str; 4] = ["medium", "low", "high", "xhigh"];
+const SHARED_EFFORTS: [&str; 5] = ["medium", "low", "high", "xhigh", "max"];
 
 fn revision(paths: &ProviderPaths) -> Result<String, NativeError> {
     hagency_core::canonical::digest(
@@ -27,21 +27,28 @@ fn revision(paths: &ProviderPaths) -> Result<String, NativeError> {
 }
 
 fn catalog(offered: &[DiscoveredModel]) -> Value {
-    let mut rows: Vec<(String, String, Vec<String>, bool)> = Vec::new();
+    let mut rows: Vec<(String, String, Vec<String>, Option<String>, bool)> = Vec::new();
     for choice in offered {
-        let profile = hagency_core::qualification::ModelProfile {
-            framework: "antigravity".into(),
-            model: choice.id.clone(),
-            provider: None,
-            reasoning: None,
+        let candidates: Vec<Option<String>> = if choice.efforts.is_empty() {
+            vec![None]
+        } else {
+            choice.efforts.iter().cloned().map(Some).collect()
         };
-        if hagency_core::qualification::model(&profile).0.is_some()
-            && !rows.iter().any(|(id, _, _, _)| id == &choice.id)
-        {
+        let qualifies = candidates.iter().any(|effort| {
+            let profile = hagency_core::qualification::ModelProfile {
+                framework: "antigravity".into(),
+                model: choice.id.clone(),
+                provider: None,
+                reasoning: effort.clone(),
+            };
+            hagency_core::qualification::model(&profile).0.is_some()
+        });
+        if qualifies && !rows.iter().any(|(id, _, _, _, _)| id == &choice.id) {
             rows.push((
                 choice.id.clone(),
                 choice.label.clone(),
                 choice.efforts.clone(),
+                choice.default_effort.clone(),
                 choice.is_default,
             ));
         }
@@ -54,7 +61,8 @@ fn catalog(offered: &[DiscoveredModel]) -> Value {
         for choice in
             hagency_core::qualification::configuration_choices(&profile).unwrap_or_default()
         {
-            if let Some((_, _, efforts, _)) = rows.iter_mut().find(|(id, _, _, _)| id == &choice.model)
+            if let Some((_, _, efforts, _, _)) =
+                rows.iter_mut().find(|(id, _, _, _, _)| id == &choice.model)
             {
                 if let Some(reasoning) = choice.reasoning {
                     if !efforts.contains(&reasoning) {
@@ -64,15 +72,16 @@ fn catalog(offered: &[DiscoveredModel]) -> Value {
             } else {
                 let efforts = choice.reasoning.into_iter().collect();
                 let label = choice.model.clone();
-                rows.push((choice.model, label, efforts, false));
+                rows.push((choice.model, label, efforts, None, false));
             }
         }
     }
+    let any_default = rows.iter().any(|(_, _, _, _, is_default)| *is_default);
     let models: Vec<Value> = rows
         .iter()
         .take(32)
         .enumerate()
-        .map(|(index, (id, label, known, is_default))| {
+        .map(|(index, (id, label, known, default_hint, is_default))| {
             let taken: Vec<&str> = SHARED_EFFORTS
                 .iter()
                 .copied()
@@ -82,16 +91,17 @@ fn catalog(offered: &[DiscoveredModel]) -> Value {
                 .iter()
                 .map(|effort| json!({"reasoningEffort": effort, "description": ""}))
                 .collect();
-            let default_effort = taken
-                .first()
-                .copied()
+            let default_effort = default_hint
+                .as_deref()
+                .filter(|hint| taken.contains(hint))
+                .or_else(|| taken.first().copied())
                 .map(Value::from)
                 .unwrap_or(Value::Null);
             json!({
                 "id": id,
                 "model": id,
                 "displayName": label,
-                "isDefault": *is_default || index == 0,
+                "isDefault": if any_default { *is_default } else { index == 0 },
                 "defaultReasoningEffort": default_effort,
                 "supportedReasoningEfforts": supported,
             })
@@ -423,5 +433,67 @@ impl NativeManagement {
             let result = consent.approve().await;
             self.finish(&context, result, true).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_catalog_retains_live_gemini_and_claude_models_with_efforts() {
+        let offered = vec![
+            DiscoveredModel {
+                id: "gemini-4-neon".into(),
+                label: "Gemini 4 Neon".into(),
+                efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                default_effort: Some("high".into()),
+                is_default: true,
+            },
+            DiscoveredModel {
+                id: "gemini-4-carbon".into(),
+                label: "Gemini 4 Carbon".into(),
+                efforts: vec!["low".into(), "medium".into(), "high".into()],
+                default_effort: Some("medium".into()),
+                is_default: false,
+            },
+            DiscoveredModel {
+                id: "gemini-pro-orchestrator".into(),
+                label: "Orchestrator (Carbon)".into(),
+                efforts: Vec::new(),
+                default_effort: None,
+                is_default: false,
+            },
+            DiscoveredModel {
+                id: "claude-opus-5-5".into(),
+                label: "Claude Opus 5.5".into(),
+                efforts: vec!["low".into(), "medium".into(), "high".into()],
+                default_effort: Some("high".into()),
+                is_default: false,
+            },
+            DiscoveredModel {
+                id: "claude-sonnet-5-5".into(),
+                label: "Claude Sonnet 5.5".into(),
+                efforts: vec!["low".into(), "medium".into(), "high".into()],
+                default_effort: Some("medium".into()),
+                is_default: false,
+            },
+        ];
+        let result = projected(&offered);
+        let models = result["models"].as_array().unwrap();
+        assert_eq!(models.len(), 5);
+        assert_eq!(models[0]["model"], "gemini-4-neon");
+        assert_eq!(models[0]["default"], true);
+        assert_eq!(models[0]["sharedDefaultReasoning"], "high");
+        assert_eq!(
+            models[0]["sharedReasoning"],
+            json!(["medium", "low", "high", "xhigh"])
+        );
+        assert_eq!(models[2]["model"], "gemini-pro-orchestrator");
+        assert_eq!(models[2]["sharedReasoning"], json!([null]));
+        assert_eq!(models[3]["model"], "claude-opus-5-5");
+        assert_eq!(models[3]["sharedDefaultReasoning"], "high");
+        assert_eq!(models[4]["model"], "claude-sonnet-5-5");
+        assert_eq!(models[4]["sharedDefaultReasoning"], "medium");
     }
 }

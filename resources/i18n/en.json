@@ -3444,5 +3444,6 @@
   "Antigravity is not installed or could not be started. Check the local agy installation.": "Antigravity is not installed or could not be started. Check the local agy installation.",
   "Update Antigravity CLI to version 1.5.16 or newer, then retry.": "Update Antigravity CLI to version 1.5.16 or newer, then retry.",
   "Check your local Antigravity sign-in, then connect the account again.": "Check your local Antigravity sign-in, then connect the account again.",
+  "Check your local coding tool sign-in, then connect the account again.": "Check your local coding tool sign-in, then connect the account again.",
   "Antigravity uses its local sign-in. Sign in through the Antigravity CLI (agy) before connecting.": "Antigravity uses its local sign-in. Sign in through the Antigravity CLI (agy) before connecting."
 }
