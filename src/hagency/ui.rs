@@ -71,6 +71,11 @@ enum Target {
     OwnerDirect,
     OwnerDirectCreated,
     ProviderModels,
+    CreateProviderModels,
+    CreateProvider,
+    CreateWorkspacePrepared,
+    CreatePolicyLoaded,
+    CreateModelSaved,
     ConfigurationStatus,
     ExecutionEnvironment,
     WorkspacePrepared,
@@ -88,6 +93,54 @@ enum Target {
     RoomAdopted,
     AgentCreated,
     AgentBound,
+}
+#[derive(Clone, Debug)]
+struct PendingCreateModel {
+    agent_id: String,
+    model: String,
+    credential_ref: String,
+    effort: String,
+    web_search: bool,
+    workspace_root: String,
+}
+fn dedup_models(models: Vec<Value>) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(models.len());
+    for item in models {
+        let key = (
+            string(&item, "model").to_owned(),
+            string(&item, "credentialRef").to_owned(),
+        );
+        if key.0.is_empty() || seen.insert(key) {
+            out.push(item);
+        }
+    }
+    out
+}
+fn dedup_and_order_agents(
+    agents: Vec<Value>,
+    current_device_id: &str,
+    execution_devices: &[Value],
+    devices_loaded: bool,
+) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let mut here = Vec::new();
+    let mut other = Vec::new();
+    for agent in agents {
+        let id = string(&agent, "id");
+        if !id.is_empty() && !seen.insert(id.to_owned()) {
+            continue;
+        }
+        if agent_device_state(&agent, current_device_id, execution_devices, devices_loaded)
+            == AgentDeviceState::Here
+        {
+            here.push(agent);
+        } else {
+            other.push(agent);
+        }
+    }
+    here.extend(other);
+    here
 }
 #[derive(Debug)]
 struct Completed {
@@ -601,6 +654,10 @@ script_mod! {
                     agent_pending_details := Text {}
                     resume_agent_command := Action {text: #(crate::i18n::tr("Resume original Agent request")) i18n_text: "Resume original Agent request"}
                 }
+            agent_filter_bar := View {visible: false width: Fill height: 40 flow: Right spacing: 10 align: Align{y: 0.5}
+                agent_filter_summary := Text {draw_text.color: mod.widgets.RINX_MUTED}
+                agent_device_filter := Select {width: 180 labels: [#(crate::i18n::tr("All devices")) #(crate::i18n::tr("This device")) #(crate::i18n::tr("Other devices"))] i18n_labels: ["All devices" "This device" "Other devices"]}
+            }
             project_list_holder := View {width: Fill height: Fill project_list := Cards {}}
             agent_list_holder := View {visible: false width: Fill height: Fill agent_list := Cards {}}
         }
@@ -694,13 +751,28 @@ script_mod! {
                 View {visible: false width: 0 height: 0 agents := Select {labels: [#(crate::i18n::tr("Select my Agent"))]}}
                 agent_create := Section {visible: false width: Fill height: Fit flow: Down spacing: 8
                     agent_creation_heading := Text {visible: false text: #(crate::i18n::tr("Create local agent")) i18n_text: "Create local agent" draw_text.text_style: theme.font_bold{font_size: (16 * mod.widgets.RINX_TEXT_SCALE)}}
-                    Text {text: #(crate::i18n::tr("Create an Agent on this device. Connect a local runtime and add Rooms afterward.")) i18n_text: "Create an Agent on this device. Connect a local runtime and add Rooms afterward." draw_text.color: mod.widgets.RINX_MUTED}
                     agent_binding_target := View {visible: false width: Fill height: Fit flow: Down spacing: 8
                         agent_project := Select {labels: [#(crate::i18n::tr("Select a Project"))]}
                         agent_room := Select {labels: [#(crate::i18n::tr("Select a visible registered Room"))]}
                     }
                     agent_name_holder := View {width: Fill height: Fit flow: Down spacing: 4 Text {text: #(crate::i18n::tr("Agent name")) i18n_text: "Agent name"}
  agent_name := Input {empty_text: #(crate::i18n::tr("Agent display name")) i18n_empty_text: "Agent display name"}}
+                    agent_create_model_fields := View {width: Fill height: Fit flow: Down spacing: 8
+                        Text {text: #(crate::i18n::tr("Coding agent")) i18n_text: "Coding agent"}
+                        create_runtime_kind := Select {labels: ["Codex" "Claude Code" "Octos" "Antigravity"]}
+                        create_provider_status := Text {draw_text.color: mod.widgets.RINX_MUTED}
+                        View {width: Fill height: Fit flow: Right spacing: 8
+                            create_use_local_provider := Action {visible: false text: #(crate::i18n::tr("Connect my local account")) i18n_text: "Connect my local account"}
+                            create_refresh_models := Action {text: #(crate::i18n::tr("Refresh available models")) i18n_text: "Refresh available models"}
+                        }
+                        Text {text: #(crate::i18n::tr("Local model or Octos profile")) i18n_text: "Local model or Octos profile"}
+                        create_model := Select {labels: [#(crate::i18n::tr("Select a model or profile"))]}
+                        Text {text: #(crate::i18n::tr("Reasoning effort")) i18n_text: "Reasoning effort"}
+                        create_effort := Select {labels: [#(crate::i18n::tr("Checking model choices…"))]}
+                        create_web_search_holder := View {width: Fill height: Fit flow: Down spacing: 4
+                            create_web_search := CheckBox {active: true text: #(crate::i18n::tr("Live web search")) i18n_text: "Live web search"}
+                        }
+                    }
                     create_agent := Primary {text: #(crate::i18n::tr("Create local agent")) i18n_text: "Create local agent"}
                     bind_agent := Primary {text: #(crate::i18n::tr("Bind selected existing Agent to Room")) i18n_text: "Bind selected existing Agent to Room"}
                 }
@@ -985,6 +1057,18 @@ pub struct HagencyPanel {
     provider_authenticated: bool,
     #[rust]
     runtime_efforts: Vec<String>,
+    #[rust]
+    agent_device_filter: usize,
+    #[rust]
+    create_credential_ref: String,
+    #[rust]
+    create_provider_models: Vec<Value>,
+    #[rust]
+    create_provider_authenticated: bool,
+    #[rust]
+    create_efforts: Vec<String>,
+    #[rust]
+    pending_create_model: Option<PendingCreateModel>,
     #[rust]
     model_advanced: bool,
     #[rust]
@@ -1319,6 +1403,176 @@ impl HagencyPanel {
         self.view.label(cx,ids!(effort_note)).set_text(cx,&description);
         self.view.label(cx,ids!(runtime_model_settings)).set_text(cx,&format!("{} · {}",string(&self.policy["modelProfile"],"model"),effort.map(String::as_str).unwrap_or("")));
     }
+    fn create_provider_runtime(&self, cx: &mut Cx) -> &'static str {
+        match self.view.drop_down(cx, ids!(create_runtime_kind)).selected_item() {
+            1 => "claude",
+            2 => "octos",
+            3 => "antigravity",
+            _ => "codex",
+        }
+    }
+    fn selected_create_credential(&self, cx: &mut Cx) -> String {
+        self.selected(cx, ids!(create_model), &self.create_provider_models)
+            .and_then(|m| m["credentialRef"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| self.create_credential_ref.clone())
+    }
+    fn render_create_models(&mut self, cx: &mut Cx) {
+        let runtime = self.create_provider_runtime(cx);
+        let web = matches!(runtime, "codex" | "claude" | "antigravity");
+        self.view.view(cx, ids!(create_web_search_holder)).set_visible(cx, web);
+        let previous = self
+            .selected(cx, ids!(create_model), &self.create_provider_models)
+            .map(|m| string(&m, "model").to_owned());
+        let selected = previous
+            .as_deref()
+            .and_then(|id| {
+                self.create_provider_models
+                    .iter()
+                    .position(|m| string(m, "model") == id)
+            })
+            .or_else(|| {
+                self.create_provider_models
+                    .iter()
+                    .position(|m| m["isDefault"] == true)
+            })
+            .or_else(|| (!self.create_provider_models.is_empty()).then_some(0));
+        let labels = std::iter::once(crate::i18n::tr("Select a model or profile").to_owned())
+            .chain(self.create_provider_models.iter().map(|m| {
+                format!(
+                    "{}{}",
+                    string(m, "displayName"),
+                    if m["isDefault"] == true {
+                        crate::i18n::tr(" (default)")
+                    } else {
+                        ""
+                    }
+                )
+            }))
+            .collect();
+        self.view.drop_down(cx, ids!(create_model)).set_labels(cx, labels);
+        self.view
+            .drop_down(cx, ids!(create_model))
+            .set_selected_item(cx, selected.map_or(0, |i| i + 1));
+        self.render_create_efforts(cx);
+    }
+    fn render_create_efforts(&mut self, cx: &mut Cx) {
+        let model = self.selected(cx, ids!(create_model), &self.create_provider_models);
+        self.create_efforts = model
+            .as_ref()
+            .map(|m| {
+                array(m, "supportedReasoningEfforts")
+                    .iter()
+                    .filter_map(|r| r["reasoningEffort"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let default = model
+            .as_ref()
+            .map(|m| string(m, "defaultReasoningEffort"))
+            .unwrap_or("");
+        let selected = self
+            .create_efforts
+            .iter()
+            .position(|s| s == default)
+            .unwrap_or(0);
+        let runtime = self.create_provider_runtime(cx);
+        let octos = runtime == "octos";
+        let antigravity = runtime == "antigravity";
+        self.view.drop_down(cx, ids!(create_effort)).set_labels(
+            cx,
+            if self.create_efforts.is_empty() {
+                vec![crate::i18n::tr("Load this model's reasoning choices").into()]
+            } else {
+                self.create_efforts
+                    .iter()
+                    .map(|effort| {
+                        if antigravity && effort == "none" {
+                            crate::i18n::tr("Default").into()
+                        } else {
+                            format!(
+                                "{}{}",
+                                if octos {
+                                    crate::i18n::tr("Use profile settings")
+                                } else {
+                                    effort
+                                },
+                                if effort == default {
+                                    crate::i18n::tr(" (default)")
+                                } else {
+                                    ""
+                                }
+                            )
+                        }
+                    })
+                    .collect()
+            },
+        );
+        self.view
+            .drop_down(cx, ids!(create_effort))
+            .set_selected_item(cx, selected);
+    }
+    fn open_agent_create(&mut self, cx: &mut Cx, load_models: bool) {
+        self.view
+            .view(cx, ids!(agent_list_holder))
+            .set_visible(cx, false);
+        self.view.view(cx, ids!(agent_create)).set_visible(cx, true);
+        self.view
+            .view(cx, ids!(agent_name_holder))
+            .set_visible(cx, true);
+        self.view
+            .view(cx, ids!(agent_create_model_fields))
+            .set_visible(cx, true);
+        self.view
+            .button(cx, ids!(create_agent))
+            .set_visible(cx, true);
+        self.view
+            .button(cx, ids!(bind_agent))
+            .set_visible(cx, false);
+        self.view
+            .check_box(cx, ids!(create_web_search))
+            .set_active(cx, true, Animate::No);
+        self.pending_create_model = None;
+        self.create_provider_models.clear();
+        self.create_efforts.clear();
+        self.create_credential_ref.clear();
+        self.create_provider_authenticated = false;
+        self.view
+            .button(cx, ids!(create_use_local_provider))
+            .set_visible(cx, false);
+        self.view
+            .label(cx, ids!(create_provider_status))
+            .set_text(cx, crate::i18n::tr("Checking local account…"));
+        self.render_create_models(cx);
+        if load_models {
+            self.run(
+                cx,
+                Target::CreateProviderModels,
+                Command::Provider {
+                    action: ProviderAction::Models,
+                },
+            );
+        }
+    }
+    fn filtered_agent_indices(&self) -> Vec<usize> {
+        self.agents
+            .iter()
+            .enumerate()
+            .filter_map(|(index, agent)| {
+                let here = agent_device_state(
+                    agent,
+                    &self.current_device_id,
+                    &self.execution_devices,
+                    self.devices_loaded,
+                ) == AgentDeviceState::Here;
+                let keep = match self.agent_device_filter {
+                    1 => here,
+                    2 => !here,
+                    _ => true,
+                };
+                keep.then_some(index)
+            })
+            .collect()
+    }
     fn render_room_advanced(&self, cx: &mut Cx) {
         self.view.view(cx, ids!(room_advanced_content)).set_visible(cx, self.room_advanced);
         let mut toggle = self.view.button(cx, ids!(room_advanced_toggle));
@@ -1462,6 +1716,13 @@ impl HagencyPanel {
             ids!(prepare_workspace),
             ids!(refresh_models),
             ids!(effort),
+            ids!(agent_device_filter),
+            ids!(create_runtime_kind),
+            ids!(create_use_local_provider),
+            ids!(create_refresh_models),
+            ids!(create_model),
+            ids!(create_effort),
+            ids!(create_web_search),
             ids!(found_room),
             ids!(takeover),
             ids!(host_files),
@@ -1612,14 +1873,13 @@ impl HagencyPanel {
             .set_text(cx, crate::i18n::tr("Select a Room and refresh its runtime status."));
         self.view.label(cx, ids!(room_roster)).set_text(cx, "");
         self.bindings.clear();
-        self.view.label(cx, ids!(agent_details)).set_text(
-            cx,
-            &format!(
-                "{}\n{}",
-                string(&a, "state"),
-                string(&a, "puppetMxid")
-            ),
-        );
+        let state_label = match string(&a, "state") {
+            "active" => crate::i18n::tr("Active"),
+            "suspended" => crate::i18n::tr("Paused"),
+            "retiring" | "retired" => crate::i18n::tr("Retired"),
+            _ => crate::i18n::tr("Setting up…"),
+        };
+        self.view.label(cx, ids!(agent_details)).set_text(cx, state_label);
         self.run(
             cx,
             Target::AgentDetails,
@@ -1922,8 +2182,33 @@ impl HagencyPanel {
             ] { self.view.label(cx,id).set_text(cx,crate::i18n::tr(text)); }
             self.view.view(cx,ids!(context_project_icon)).set_visible(cx,projects);
             self.view.view(cx,ids!(context_agent_icon)).set_visible(cx,!projects);
+            self.view.view(cx,ids!(list_intro)).set_visible(cx,projects || no_host.is_some());
             self.view.label(cx,ids!(heading)).set_text(cx,crate::i18n::tr(if self.page==Page::Projects {"Agent spaces"} else {"Local agents"}));
             self.view.button(cx,ids!(new_item)).set_text(cx,crate::i18n::tr(if self.page==Page::Projects {"Create a space or room…"} else {"New local agent"}));
+        }
+        let show_agent_filter = !detail && self.page == Page::Agents && !self.agents.is_empty();
+        self.view.view(cx, ids!(agent_filter_bar)).set_visible(cx, show_agent_filter);
+        if show_agent_filter {
+            let here_count = self
+                .agents
+                .iter()
+                .filter(|a| {
+                    agent_device_state(a, &self.current_device_id, &self.execution_devices, self.devices_loaded)
+                        == AgentDeviceState::Here
+                })
+                .count();
+            let other_count = self.agents.len().saturating_sub(here_count);
+            let summary = if other_count == 0 {
+                crate::i18n::format("{count} on this device", &[("count", here_count.to_string())])
+            } else if here_count == 0 {
+                crate::i18n::format("{count} on other devices", &[("count", other_count.to_string())])
+            } else {
+                crate::i18n::format(
+                    "{here} on this device · {other} on other devices",
+                    &[("here", here_count.to_string()), ("other", other_count.to_string())],
+                )
+            };
+            self.view.label(cx, ids!(agent_filter_summary)).set_text(cx, &summary);
         }
         self.view.view(cx,ids!(lists_pane)).set_visible(cx,!detail && !self.display_blocked);
         self.view.view(cx,ids!(details_scroll)).set_visible(cx,detail && !self.display_blocked);
@@ -1966,9 +2251,15 @@ impl HagencyPanel {
                 ids!(agent_list)
             },
         );
+        let agent_indices = if self.page == Page::Agents {
+            self.filtered_agent_indices()
+        } else {
+            Vec::new()
+        };
         for (index, row) in list.items_with_actions(actions) {
             if self.page == Page::Agents && !list.was_scrolling() && row.button(cx,ids!(service_control)).clicked(actions) {
-                let Some(agent)=self.agents.get(index).cloned() else {return true;};
+                let Some(&real_index) = agent_indices.get(index) else {return true;};
+                let Some(agent)=self.agents.get(real_index).cloned() else {return true;};
                 if agent_device_state(&agent,&self.current_device_id,&self.execution_devices,self.devices_loaded)!=AgentDeviceState::Here {return true;}
                 let id=string(&agent,"id").to_owned();
                 if self.agent_card_targets.get(&row.widget_uid()) != Some(&id) {return true;}
@@ -1981,8 +2272,8 @@ impl HagencyPanel {
             if !list.was_scrolling() && row.button(cx, ids!(open)).clicked(actions) {
                 if self.page == Page::Projects {
                     self.project_detail(cx, index);
-                } else {
-                    self.agent_detail(cx, index);
+                } else if let Some(&real_index) = agent_indices.get(index) {
+                    self.agent_detail(cx, real_index);
                 }
                 return true;
             }
@@ -2148,15 +2439,28 @@ impl HagencyPanel {
         self.selected(cx,ids!(model),&self.provider_models).and_then(|m|m["credentialRef"].as_str().map(str::to_owned)).unwrap_or_else(||self.credential_ref.clone())
     }
     fn run(&mut self, cx: &mut Cx, target: Target, command: Command) {
+        let runtime_for_provider = if matches!(target, Target::CreateProvider | Target::CreateProviderModels) {
+            self.create_provider_runtime(cx)
+        } else {
+            self.provider_runtime(cx)
+        };
         let command=match command {
-            Command::Provider {action} if self.provider_runtime(cx)!="codex"=>Command::RuntimeProvider {runtime:self.provider_runtime(cx).into(),action},
+            Command::Provider {action} if runtime_for_provider!="codex"=>Command::RuntimeProvider {runtime:runtime_for_provider.into(),action},
             other=>other,
         };
+        let create_local = matches!(
+            target,
+            Target::CreateProvider
+                | Target::CreateProviderModels
+                | Target::CreateWorkspacePrepared
+                | Target::CreatePolicyLoaded
+                | Target::CreateModelSaved
+        );
         let list_control = matches!(target,Target::ListService) && matches!(&command,Command::Local {agent_id,action:LocalAction::StartAgentService | LocalAction::StopAgentService,binding_id:None,requester:None,..} if self.agents.iter().any(|a|string(a,"id")==agent_id && agent_device_state(a,&self.current_device_id,&self.execution_devices,self.devices_loaded)==AgentDeviceState::Here));
         let remote = self.remote_agent(cx);
         let mut configuration_fence = None;
         let mut configuration_digest = None;
-        let command = if matches!(&command, Command::Local {..} | Command::Provider {..} | Command::RuntimeProvider {..} | Command::PrepareAgentWorkspace {..}) && !self.local_agent(cx) && !list_control {
+        let command = if matches!(&command, Command::Local {..} | Command::Provider {..} | Command::RuntimeProvider {..} | Command::PrepareAgentWorkspace {..}) && !self.local_agent(cx) && !list_control && !create_local {
             if !remote || !remote_configuration_command(&command) {self.status(cx, "This action is available only on the execution device.");return;}
             if !self.configuration_online() {self.status(cx,"Execution device offline. Cached settings are read-only.");return;}
             let agent_id=string(&self.execution_agent_record,"id").to_owned();
@@ -2475,11 +2779,16 @@ impl HagencyPanel {
                 self.read_local_host();
                 self.agents_loaded = true;
                 self.agents_loading = false;
-                self.agents = array(value, "agents");
                 self.runtime_list.clear(); self.runtime_list_loading=false;
                 self.execution_devices = array(value, "devices");
                 self.current_device_id = string(value, "currentDeviceId").into();
                 self.devices_loaded = value["devices"].is_array() && !self.current_device_id.is_empty();
+                self.agents = dedup_and_order_agents(
+                    array(value, "agents"),
+                    &self.current_device_id,
+                    &self.execution_devices,
+                    self.devices_loaded,
+                );
                 self.projects = projects_with_names(value);
                 self.refresh_runtime_list(cx);
                 self.labels(cx, ids!(agents), "Select my Agent", &self.agents, "id");
@@ -2511,7 +2820,22 @@ impl HagencyPanel {
                             Target::Rooms,
                             Command::ProjectRooms { project_id: wanted },
                         );
+                        return;
                     }
+                }
+                if self.page == Page::Agents
+                    && self.view.view(cx, ids!(agent_create)).visible()
+                    && self.view.button(cx, ids!(create_agent)).visible()
+                    && self.create_provider_models.is_empty()
+                    && self.create_credential_ref.is_empty()
+                {
+                    self.run(
+                        cx,
+                        Target::CreateProviderModels,
+                        Command::Provider {
+                            action: ProviderAction::Models,
+                        },
+                    );
                 }
             }
             Target::AgentAssigned | Target::AgentDetails => {
@@ -2813,7 +3137,7 @@ impl HagencyPanel {
             Target::ProviderModels => {
                 let runtime_check = self.runtime_resources_loading && self.view.view(cx,ids!(runtime_section)).visible();
                 self.apply(cx,Target::Provider,value);
-                self.provider_models=array(value,"models");
+                self.provider_models=dedup_models(array(value,"models"));
                 self.provider_authenticated=value["authenticated"] == true;
                 self.credential_ref=string(value,"credentialRef").into();
                 self.render_models(cx);
@@ -2830,12 +3154,17 @@ impl HagencyPanel {
                 let signed_in = value["authenticated"] == true;
                 let external=matches!(string(value,"runtime"),"claude"|"octos"|"antigravity");
                 let shared=value["shared"] == true && (value["credentialSource"] == "local_codex" || external);
+                let has_models = value["models"].as_array().is_some_and(|rows| !rows.is_empty());
+                if has_models {
+                    self.provider_models = dedup_models(array(value, "models"));
+                    self.render_models(cx);
+                }
                 // Every runtime is signed in with its own app or CLI; Hagency only connects it.
                 self.view.button(cx,ids!(use_local_provider)).set_visible(cx,!shared || (external && !signed_in));
                 self.view.button(cx,ids!(disconnect_provider)).set_visible(cx,shared);
                 self.view.label(cx, ids!(provider_status)).set_text(
                     cx,
-                    if external && signed_in {crate::i18n::tr("Local runtime connected. Credentials remain managed by its own app.")} else if external {crate::i18n::tr("Sign in or configure profiles in the local runtime, then connect it here.")} else if shared && signed_in {crate::i18n::tr("Using your signed-in local Codex account on this device.")} else if shared {crate::i18n::tr("Local Codex is signed out. Run “codex login” in a terminal, then check the account.")} else if signed_in {crate::i18n::tr("A separate Codex sign-in from an earlier version is still in use. Connect your local Codex account to use your own sign-in.")} else {crate::i18n::tr("Sign in with “codex login” in a terminal, then connect your local account here.")},
+                    if external && signed_in {crate::i18n::tr("Local runtime connected. Credentials remain managed by its own app.")} else if external && has_models {crate::i18n::tr("Local runtime is signed in on this device. Connect it here to use it.")} else if external {crate::i18n::tr("Sign in or configure profiles in the local runtime, then connect it here.")} else if shared && signed_in {crate::i18n::tr("Using your signed-in local Codex account on this device.")} else if shared {crate::i18n::tr("Local Codex is signed out. Run “codex login” in a terminal, then check the account.")} else if signed_in {crate::i18n::tr("A separate Codex sign-in from an earlier version is still in use. Connect your local Codex account to use your own sign-in.")} else {crate::i18n::tr("Sign in with “codex login” in a terminal, then connect your local account here.")},
                 );
                 if self.remote_agent(cx) {
                     let installation=if value["installed"]==true {crate::i18n::tr("Installed")} else {crate::i18n::tr("Not installed")};
@@ -2847,6 +3176,113 @@ impl HagencyPanel {
                     self.view.button(cx,ids!(disconnect_provider)).set_visible(cx,false);
                 }
                 self.render_model_advanced(cx);
+            }
+            Target::CreateProviderModels | Target::CreateProvider => {
+                self.create_credential_ref = string(value, "credentialRef").into();
+                self.create_provider_authenticated = value["authenticated"] == true;
+                let models = dedup_models(array(value, "models"));
+                let has_models = !models.is_empty();
+                if matches!(target, Target::CreateProviderModels) || has_models {
+                    self.create_provider_models = models;
+                    self.render_create_models(cx);
+                }
+                let signed_in = value["authenticated"] == true;
+                let external = matches!(string(value, "runtime"), "claude" | "octos" | "antigravity");
+                let shared = value["shared"] == true && (value["credentialSource"] == "local_codex" || external);
+                self.view
+                    .button(cx, ids!(create_use_local_provider))
+                    .set_visible(cx, !shared || (external && !signed_in));
+                self.view.label(cx, ids!(create_provider_status)).set_text(
+                    cx,
+                    if external && signed_in {
+                        crate::i18n::tr("Local runtime connected. Credentials remain managed by its own app.")
+                    } else if external && has_models {
+                        crate::i18n::tr("Local runtime is signed in on this device. Connect it here to use it.")
+                    } else if external {
+                        crate::i18n::tr("Sign in or configure profiles in the local runtime, then connect it here.")
+                    } else if shared && signed_in {
+                        crate::i18n::tr("Using your signed-in local Codex account on this device.")
+                    } else if shared {
+                        crate::i18n::tr("Local Codex is signed out. Run “codex login” in a terminal, then check the account.")
+                    } else if signed_in {
+                        crate::i18n::tr("A separate Codex sign-in from an earlier version is still in use. Connect your local Codex account to use your own sign-in.")
+                    } else {
+                        crate::i18n::tr("Sign in with “codex login” in a terminal, then connect your local account here.")
+                    },
+                );
+            }
+            Target::CreateWorkspacePrepared => {
+                let workspace = string(value, "workspace").to_owned();
+                if let Some(pending) = self.pending_create_model.as_mut() {
+                    pending.workspace_root = workspace;
+                    let agent_id = pending.agent_id.clone();
+                    self.run(
+                        cx,
+                        Target::CreatePolicyLoaded,
+                        Command::Local {
+                            agent_id,
+                            action: LocalAction::AgentModel,
+                            input: None,
+                            binding_id: None,
+                            requester: None,
+                        },
+                    );
+                } else {
+                    self.run(cx, Target::AgentJournal, Command::AgentCommands);
+                }
+            }
+            Target::CreatePolicyLoaded => {
+                if let Some(pending) = self.pending_create_model.clone() {
+                    let existing = if value["modelProfile"].is_object() {
+                        &value["modelProfile"]
+                    } else {
+                        &Value::Null
+                    };
+                    if let Some(input) = ::hagency::native_owner::model_save_request(
+                        existing,
+                        json!({
+                            "model": pending.model,
+                            "credential_ref": pending.credential_ref,
+                            "workspace_root": pending.workspace_root,
+                            "reasoning_effort": pending.effort,
+                            "web_search": pending.web_search,
+                        }),
+                    ) {
+                        self.run(
+                            cx,
+                            Target::CreateModelSaved,
+                            Command::Local {
+                                agent_id: pending.agent_id,
+                                action: LocalAction::SaveAgentModel,
+                                input: Some(input),
+                                binding_id: None,
+                                requester: None,
+                            },
+                        );
+                        return;
+                    }
+                    self.pending_create_model = None;
+                }
+                self.run(cx, Target::AgentJournal, Command::AgentCommands);
+            }
+            Target::CreateModelSaved => {
+                let agent_id = self
+                    .pending_create_model
+                    .take()
+                    .map(|p| p.agent_id)
+                    .unwrap_or_default();
+                if !agent_id.is_empty() {
+                    self.direct_agent = agent_id.clone();
+                    self.direct_state = json!({"state":"pending"});
+                    self.wanted_agent = Some(agent_id.clone());
+                    self.run(
+                        cx,
+                        Target::OwnerDirectCreated,
+                        Command::EnsureAgentOwnerDirect { agent_id },
+                    );
+                } else {
+                    self.run(cx, Target::AgentJournal, Command::AgentCommands);
+                }
             }
             Target::Runtime => {
                 cx.stop_timer(self.runtime_list_timer);
@@ -2878,11 +3314,26 @@ impl HagencyPanel {
                 self.list_page(cx);
                 let id=string(&value["creation"]["agent"],"id");
                 if !id.is_empty() {
-                    self.direct_agent=id.into();
-                    self.direct_state=json!({"state":"pending"});
-                    self.wanted_agent=Some(id.into());
-                    self.run(cx,Target::OwnerDirectCreated,Command::EnsureAgentOwnerDirect {agent_id:id.into()});
-                } else {self.run(cx,Target::AgentJournal,Command::AgentCommands);}
+                    if let Some(pending) = self.pending_create_model.as_mut() {
+                        pending.agent_id = id.into();
+                        self.wanted_agent = Some(id.into());
+                        self.run(
+                            cx,
+                            Target::CreateWorkspacePrepared,
+                            Command::PrepareAgentWorkspace {
+                                agent_id: id.into(),
+                            },
+                        );
+                    } else {
+                        self.direct_agent=id.into();
+                        self.direct_state=json!({"state":"pending"});
+                        self.wanted_agent=Some(id.into());
+                        self.run(cx,Target::OwnerDirectCreated,Command::EnsureAgentOwnerDirect {agent_id:id.into()});
+                    }
+                } else {
+                    self.pending_create_model = None;
+                    self.run(cx,Target::AgentJournal,Command::AgentCommands);
+                }
             }
             Target::OwnerDirect | Target::OwnerDirectCreated => {
                 self.direct_state=value["ownerDirect"].clone();
@@ -3266,12 +3717,58 @@ impl Widget for HagencyPanel {
                         self.view.button(cx, ids!(login)).set_visible(cx, false);
                         if !matches!(done.target,Target::ConfigurationStatus) {self.status(cx, "");}
                         self.apply(cx, done.target, value);
-                        if matches!(done.target,Target::Provider) && value["authenticated"] == true && self.view.view(cx,ids!(model_section)).visible() {
+                        let returned_models = value["models"].as_array().is_some_and(|rows| !rows.is_empty());
+                        if matches!(done.target,Target::Provider) && value["authenticated"] == true && !returned_models && self.view.view(cx,ids!(model_section)).visible() {
                             self.run(cx,Target::ProviderModels,Command::Provider {action:ProviderAction::Models});
+                        }
+                        if matches!(done.target, Target::CreateProvider)
+                            && value["authenticated"] == true
+                            && !returned_models
+                            && self.view.view(cx, ids!(agent_create)).visible()
+                        {
+                            self.run(
+                                cx,
+                                Target::CreateProviderModels,
+                                Command::Provider {
+                                    action: ProviderAction::Models,
+                                },
+                            );
                         }
                     }
                     Err(error) => {
                         if done.configuration_fence.is_some() {self.sync_navigation(cx);}
+                        if matches!(done.target, Target::CreateWorkspacePrepared | Target::CreatePolicyLoaded | Target::CreateModelSaved) {
+                            let agent_id = self
+                                .pending_create_model
+                                .take()
+                                .map(|p| p.agent_id)
+                                .unwrap_or_default();
+                            if !agent_id.is_empty() {
+                                self.direct_agent = agent_id.clone();
+                                self.direct_state = json!({"state":"pending"});
+                                self.wanted_agent = Some(agent_id.clone());
+                                self.run(
+                                    cx,
+                                    Target::OwnerDirectCreated,
+                                    Command::EnsureAgentOwnerDirect { agent_id },
+                                );
+                            } else {
+                                self.run(cx, Target::AgentJournal, Command::AgentCommands);
+                            }
+                        }
+                        if matches!(done.target, Target::CreateProvider | Target::CreateProviderModels) {
+                            self.create_provider_models.clear();
+                            self.create_efforts.clear();
+                            self.create_credential_ref.clear();
+                            self.create_provider_authenticated = false;
+                            self.render_create_models(cx);
+                            self.view
+                                .button(cx, ids!(create_use_local_provider))
+                                .set_visible(cx, true);
+                            self.view
+                                .label(cx, ids!(create_provider_status))
+                                .set_text(cx, &visible_error(error));
+                        }
                         if matches!(done.target,Target::ApprovalDecision) {
                             self.view.label(cx,ids!(approval_feedback)).set_text(cx,crate::i18n::tr("Decision delivery is unconfirmed. Refresh status; do not resubmit this request."));
                             self.refresh_approvals(cx);
@@ -3370,20 +3867,65 @@ impl Widget for HagencyPanel {
                 self.sync_navigation(cx);
                 return;
             } else {
-                self.view
-                    .view(cx, ids!(agent_list_holder))
-                    .set_visible(cx, false);
-                self.view.view(cx, ids!(agent_create)).set_visible(cx, true);
-                self.view
-                    .view(cx, ids!(agent_name_holder))
-                    .set_visible(cx, true);
-                self.view
-                    .button(cx, ids!(create_agent))
-                    .set_visible(cx, true);
-                self.view
-                    .button(cx, ids!(bind_agent))
-                    .set_visible(cx, false);
+                self.open_agent_create(cx, true);
             }
+            return;
+        }
+        if self.view.drop_down(cx, ids!(agent_device_filter)).selected(actions).is_some() {
+            self.agent_device_filter = self
+                .view
+                .drop_down(cx, ids!(agent_device_filter))
+                .selected_item()
+                .min(2);
+            self.view.redraw(cx);
+            return;
+        }
+        if self.view.drop_down(cx, ids!(create_runtime_kind)).selected(actions).is_some() {
+            if self.busy {
+                return;
+            }
+            self.create_provider_models.clear();
+            self.create_efforts.clear();
+            self.create_credential_ref.clear();
+            self.create_provider_authenticated = false;
+            self.view
+                .button(cx, ids!(create_use_local_provider))
+                .set_visible(cx, false);
+            self.view
+                .label(cx, ids!(create_provider_status))
+                .set_text(cx, crate::i18n::tr("Checking local account…"));
+            self.render_create_models(cx);
+            self.run(
+                cx,
+                Target::CreateProviderModels,
+                Command::Provider {
+                    action: ProviderAction::Models,
+                },
+            );
+            return;
+        }
+        if self.view.drop_down(cx, ids!(create_model)).selected(actions).is_some() {
+            self.render_create_efforts(cx);
+            return;
+        }
+        if self.view.button(cx, ids!(create_use_local_provider)).clicked(actions) {
+            self.run(
+                cx,
+                Target::CreateProvider,
+                Command::Provider {
+                    action: ProviderAction::UseLocal,
+                },
+            );
+            return;
+        }
+        if self.view.button(cx, ids!(create_refresh_models)).clicked(actions) {
+            self.run(
+                cx,
+                Target::CreateProviderModels,
+                Command::Provider {
+                    action: ProviderAction::Models,
+                },
+            );
             return;
         }
         if self.view.button(cx, ids!(permissions_tab)).clicked(actions)
@@ -3587,6 +4129,9 @@ impl Widget for HagencyPanel {
             self.view.button(cx, ids!(bind_agent)).set_visible(cx, true);
             self.view
                 .view(cx, ids!(agent_name_holder))
+                .set_visible(cx, false);
+            self.view
+                .view(cx, ids!(agent_create_model_fields))
                 .set_visible(cx, false);
             self.view
                 .button(cx, ids!(create_agent))
@@ -3804,6 +4349,34 @@ impl Widget for HagencyPanel {
                     );
                 }
             } else {
+                self.pending_create_model = if self.create_provider_authenticated {
+                    let model = self.selected(cx, ids!(create_model), &self.create_provider_models);
+                    let effort = self
+                        .create_efforts
+                        .get(self.view.drop_down(cx, ids!(create_effort)).selected_item())
+                        .cloned();
+                    let credential_ref = self.selected_create_credential(cx);
+                    match (model, effort) {
+                        (Some(m), Some(effort))
+                            if !string(&m, "model").is_empty() && !credential_ref.is_empty() =>
+                        {
+                            Some(PendingCreateModel {
+                                agent_id: String::new(),
+                                model: string(&m, "model").to_owned(),
+                                credential_ref,
+                                effort,
+                                web_search: self
+                                    .view
+                                    .check_box(cx, ids!(create_web_search))
+                                    .active(cx),
+                                workspace_root: String::new(),
+                            })
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 self.run(cx, Target::AgentCreated, Command::CreateAgent { input });
             }
             return;
@@ -4250,24 +4823,38 @@ impl Widget for HagencyPanel {
                 }
                 continue;
             }
-            let rows = if self.page == Page::Projects {
-                &self.projects
+            let filtered_agents = if self.page == Page::Agents {
+                self.filtered_agent_indices()
             } else {
-                &self.agents
+                Vec::new()
             };
-            let total = rows.len().max(1);
+            let row_count = if self.page == Page::Projects {
+                self.projects.len()
+            } else {
+                filtered_agents.len()
+            };
+            let total = row_count.max(1);
             if list.first_id() >= total {
                 list.set_first_id_and_scroll(0, 0.0);
             }
             list.set_item_range(cx, 0, total);
             while let Some(index) = list.next_visible_item(cx) {
-                let Some(value) = rows.get(index) else {
-                    let row = list.item(cx, index, card_template(rows.len(), index));
-                    if rows.is_empty() && index == 0 {
+                let value = if self.page == Page::Projects {
+                    self.projects.get(index)
+                } else {
+                    filtered_agents.get(index).and_then(|&i| self.agents.get(i))
+                };
+                let Some(value) = value else {
+                    let row = list.item(cx, index, card_template(row_count, index));
+                    if row_count == 0 && index == 0 {
                         row.label(cx, ids!(empty_message)).set_text(
                             cx,
                             crate::i18n::tr(if self.page == Page::Projects {
                                 "No Agent spaces yet. Choose Agent space in the creation wizard to get started."
+                            } else if !self.agents.is_empty() && self.agent_device_filter == 1 {
+                                "No local Agents on this device yet. Create one or switch the filter above."
+                            } else if !self.agents.is_empty() && self.agent_device_filter == 2 {
+                                "No local Agents on other devices."
                             } else {
                                 agent_empty_message(self.agents_loaded, self.agents_loading)
                             }),
@@ -4294,15 +4881,15 @@ impl Widget for HagencyPanel {
                         description.push_str(&format!("\n{topic}"));
                     }
                     description
+                } else if string(value, "state") != "active" {
+                    crate::i18n::tr("Setting up…").to_owned()
                 } else {
-                    let identity_state=crate::i18n::tr(if string(value,"state")=="active" {"Server identity active"} else {"Server identity pending"});
-                    let local=match agent_device_state(value,&self.current_device_id,&self.execution_devices,self.devices_loaded) {
+                    match agent_device_state(value,&self.current_device_id,&self.execution_devices,self.devices_loaded) {
                         AgentDeviceState::Here=>runtime_service_description(self.runtime_list.get(string(value,"id")),string(value,"id")),
-                        AgentDeviceState::Other=>crate::i18n::tr("Processing is assigned to another device; this device does not run it.").to_owned(),
+                        AgentDeviceState::Other=>crate::i18n::tr("Runs on another device.").to_owned(),
                         AgentDeviceState::Checking=>crate::i18n::tr("Checking execution device…").to_owned(),
-                        _=>crate::i18n::tr("No available execution device. Open Agent settings to assign this device.").to_owned(),
-                    };
-                    format!("{identity_state} · {}\n{local}", string(value,"puppetMxid"))
+                        _=>crate::i18n::tr("Open details to assign this device.").to_owned(),
+                    }
                 };
                 row.view(cx, ids!(device_badge)).set_visible(cx, self.page == Page::Agents);
                 if self.page == Page::Agents {
@@ -4377,6 +4964,13 @@ impl HagencyPanelRef {
             panel.credential_ref.clear();
             panel.direct_agent.clear();panel.direct_state=Value::Null;panel.wanted_agent=None;
             panel.provider_models.clear();panel.runtime_efforts.clear();panel.provider_authenticated=false;panel.runtime_resources_loading=false;panel.runtime_resources_checked=false;
+            panel.agent_device_filter = 0;
+            panel.view.drop_down(cx, ids!(agent_device_filter)).set_selected_item(cx, 0);
+            panel.create_credential_ref.clear();
+            panel.create_provider_models.clear();
+            panel.create_provider_authenticated = false;
+            panel.create_efforts.clear();
+            panel.pending_create_model = None;
             panel.agent_command = None;
             for id in [
                 ids!(creation_name),
@@ -4480,26 +5074,7 @@ impl HagencyPanelRef {
                 if let HagencyAction::AgentRun {agent_id,binding_id}=action {panel.wanted_agent=Some(agent_id.clone()); panel.wanted_run=Some((agent_id.clone(),binding_id.clone()));}
                 if let HagencyAction::OpenAgent {agent_id}=action {panel.wanted_agent=Some(agent_id.clone());}
                 if matches!(action, HagencyAction::NewAgent { .. }) && panel.no_local_host().is_none() {
-                    panel
-                        .view
-                        .view(cx, ids!(agent_name_holder))
-                        .set_visible(cx, true);
-                    panel
-                        .view
-                        .button(cx, ids!(create_agent))
-                        .set_visible(cx, true);
-                    panel
-                        .view
-                        .button(cx, ids!(bind_agent))
-                        .set_visible(cx, false);
-                    panel
-                        .view
-                        .view(cx, ids!(agent_list_holder))
-                        .set_visible(cx, false);
-                    panel
-                        .view
-                        .view(cx, ids!(agent_create))
-                        .set_visible(cx, true);
+                    panel.open_agent_create(cx, false);
                 }
                 if let HagencyAction::NewAgent { project_id } = action {
                     panel.wanted_project = project_id.clone();
@@ -6115,5 +6690,73 @@ mod tests {
                     .visible()
             );
         }
+    }
+    #[test]
+    fn local_agent_create_form_supports_antigravity_dedup_and_clean_list() {
+        use crate::hagency::backend::LocalAgentHost;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut panel = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, { mod.widgets.HagencyPanel {} });
+            let panel = HagencyPanel::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            panel
+        });
+        panel.local_host = Some(LocalAgentHost::Here);
+        panel.set_page(&mut cx, Page::Agents);
+        panel.apply(
+            &mut cx,
+            Target::Agents,
+            &json!({
+                "currentDeviceId": "dev-here",
+                "devices": [
+                    {"id": "dev-here", "name": "This Mac", "revoked": false},
+                    {"id": "dev-old", "name": "Old Mac", "revoked": false}
+                ],
+                "agents": [
+                    {"id": "a-old", "displayName": "Codex Live", "state": "active", "generation": 1, "executionDeviceId": "dev-old"},
+                    {"id": "a-old", "displayName": "Codex Live", "state": "active", "generation": 1, "executionDeviceId": "dev-old"},
+                    {"id": "a-here", "displayName": "Antigravity Local", "state": "active", "generation": 1, "executionDeviceId": "dev-here"}
+                ],
+                "projects": []
+            }),
+        );
+        // Deduplicated and ordered with this-device agents first.
+        assert_eq!(panel.agents.len(), 2);
+        assert_eq!(string(&panel.agents[0], "id"), "a-here");
+        assert_eq!(string(&panel.agents[1], "id"), "a-old");
+        panel.list_page(&mut cx);
+        panel.sync_navigation(&mut cx);
+        // Giant intro box is hidden when local agents can run here.
+        assert!(!panel.view.view(&mut cx, ids!(list_intro)).visible());
+        assert!(panel.view.view(&mut cx, ids!(agent_filter_bar)).visible());
+        // Device filter narrows to this device cleanly.
+        panel.agent_device_filter = 1;
+        assert_eq!(panel.filtered_agent_indices(), vec![0]);
+        // Create form allows selecting Antigravity (index 3), deduplicates models, and shows inline connect.
+        panel.open_agent_create(&mut cx, false);
+        panel.view.drop_down(&mut cx, ids!(create_runtime_kind)).set_selected_item(&mut cx, 3);
+        assert_eq!(panel.create_provider_runtime(&mut cx), "antigravity");
+        panel.apply(
+            &mut cx,
+            Target::CreateProviderModels,
+            &json!({
+                "runtime": "antigravity",
+                "authenticated": false,
+                "shared": true,
+                "credentialRef": "antigravity-managed:shared-home:abc",
+                "models": [
+                    {"model": "gemini-4-neon", "displayName": "Gemini 4 Neon", "isDefault": true, "credentialRef": "antigravity-managed:shared-home:abc", "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}]},
+                    {"model": "gemini-4-neon", "displayName": "Gemini 4 Neon", "isDefault": false, "credentialRef": "antigravity-managed:shared-home:abc", "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [{"reasoningEffort": "low"}]}
+                ]
+            }),
+        );
+        assert_eq!(panel.create_provider_models.len(), 1);
+        assert!(panel.view.button(&mut cx, ids!(create_use_local_provider)).visible());
+        assert!(panel.view.label(&mut cx, ids!(create_provider_status)).text().contains("signed in on this device"));
+        assert_eq!(panel.view.drop_down(&mut cx, ids!(create_model)).selected_item(), 1);
+        assert_eq!(panel.create_efforts, vec!["low", "medium"]);
     }
 }

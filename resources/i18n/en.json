@@ -3445,5 +3445,20 @@
   "Update Antigravity CLI to version 1.5.16 or newer, then retry.": "Update Antigravity CLI to version 1.5.16 or newer, then retry.",
   "Check your local Antigravity sign-in, then connect the account again.": "Check your local Antigravity sign-in, then connect the account again.",
   "Check your local coding tool sign-in, then connect the account again.": "Check your local coding tool sign-in, then connect the account again.",
-  "Antigravity uses its local sign-in. Sign in through the Antigravity CLI (agy) before connecting.": "Antigravity uses its local sign-in. Sign in through the Antigravity CLI (agy) before connecting."
+  "Antigravity uses its local sign-in. Sign in through the Antigravity CLI (agy) before connecting.": "Antigravity uses its local sign-in. Sign in through the Antigravity CLI (agy) before connecting.",
+  "All devices": "All devices",
+  "Other devices": "Other devices",
+  "Coding agent": "Coding agent",
+  "Checking local account…": "Checking local account…",
+  "Paused": "Paused",
+  "Retired": "Retired",
+  "Setting up…": "Setting up…",
+  "{count} on this device": "{count} on this device",
+  "{count} on other devices": "{count} on other devices",
+  "{here} on this device · {other} on other devices": "{here} on this device · {other} on other devices",
+  "Local runtime is signed in on this device. Connect it here to use it.": "Local runtime is signed in on this device. Connect it here to use it.",
+  "Runs on another device.": "Runs on another device.",
+  "Open details to assign this device.": "Open details to assign this device.",
+  "No local Agents on this device yet. Create one or switch the filter above.": "No local Agents on this device yet. Create one or switch the filter above.",
+  "No local Agents on other devices.": "No local Agents on other devices."
 }

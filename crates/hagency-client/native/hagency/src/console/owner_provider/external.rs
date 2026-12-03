@@ -440,6 +440,7 @@ pub(crate) async fn call(
                 _ => failure(503, "antigravity_account_unavailable"),
             })?;
             observation.complete();
+            let any_default = probe.models.iter().any(|m| m.is_default);
             let models = probe
                 .models
                 .into_iter()
@@ -460,7 +461,7 @@ pub(crate) async fn call(
                         "model": m.id,
                         "displayName": m.label,
                         "description": "Google Gemini Antigravity (ACP v1)",
-                        "isDefault": m.is_default || index == 0,
+                        "isDefault": m.is_default || (!any_default && index == 0),
                         "credentialRef": selected,
                         "defaultReasoningEffort": default_effort,
                         "supportedReasoningEfforts": effort_list

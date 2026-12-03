@@ -248,6 +248,7 @@ impl NativeManagement {
             .personal_edit_snapshot(&agent_id, Permission::ReadPersonalAgentSettings)
             .await?;
         let mut models = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for provider in &snapshot.providers {
             if provider["authenticated"] != true {
                 continue;
@@ -265,6 +266,10 @@ impl NativeManagement {
                         .as_str()
                         .filter(|s| matches!(*s, "codex" | "claude" | "octos" | "antigravity"))
                         .ok_or_else(invalid)?;
+                    let profile_id = choice_profile(runtime, row)?.map(str::to_owned);
+                    if !seen.insert((runtime.to_owned(), model.to_owned(), profile_id.clone())) {
+                        continue;
+                    }
                     let efforts = row["supportedReasoningEfforts"]
                         .as_array()
                         .filter(|v| v.len() <= 16)
@@ -281,7 +286,7 @@ impl NativeManagement {
                     models.push(PersonalModelChoice {
                         runtime: runtime.into(),
                         model: model.into(),
-                        profile_id: choice_profile(runtime, row)?.map(str::to_owned),
+                        profile_id,
                         display_name: row["displayName"].as_str().unwrap_or(model).into(),
                         reasoning_efforts: efforts,
                     });

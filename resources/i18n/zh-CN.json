@@ -3445,5 +3445,20 @@
   "Update Antigravity CLI to version 1.5.16 or newer, then retry.": "请将 Antigravity CLI 更新至 1.5.16 或更高版本后再试。",
   "Check your local Antigravity sign-in, then connect the account again.": "请检查本机 Antigravity 登录状态，然后重新连接账号。",
   "Check your local coding tool sign-in, then connect the account again.": "请检查本机编码工具的登录状态，然后重新连接账号。",
-  "Antigravity uses its local sign-in. Sign in through the Antigravity CLI (agy) before connecting.": "Antigravity 使用本机登录。请先通过 Antigravity CLI (agy) 完成登录，再在此连接。"
+  "Antigravity uses its local sign-in. Sign in through the Antigravity CLI (agy) before connecting.": "Antigravity 使用本机登录。请先通过 Antigravity CLI (agy) 完成登录，再在此连接。",
+  "All devices": "全部设备",
+  "Other devices": "其他设备",
+  "Coding agent": "编码智能体",
+  "Checking local account…": "正在检查本地账号…",
+  "Paused": "已暂停",
+  "Retired": "已停用",
+  "Setting up…": "正在设置…",
+  "{count} on this device": "本机 {count} 个",
+  "{count} on other devices": "其他设备 {count} 个",
+  "{here} on this device · {other} on other devices": "本机 {here} 个 · 其他设备 {other} 个",
+  "Local runtime is signed in on this device. Connect it here to use it.": "本机运行时已登录，点击接入即可在此使用。",
+  "Runs on another device.": "在其他设备上运行。",
+  "Open details to assign this device.": "打开详情以分配到本机。",
+  "No local Agents on this device yet. Create one or switch the filter above.": "本机还没有本地 Agent，可以新建一个或切换上方筛选。",
+  "No local Agents on other devices.": "其他设备上没有本地 Agent。"
 }
