@@ -78,41 +78,8 @@ fn codex_account_is_listed_once_connected_and_reads_the_owners_own_codex() {
             expected_revision: revision.into(),
         };
 
-        // Not connected for local Agents: there is no such account to make pools from.
-        let page = m
-            .account_inventory(AccountInventoryQuery { id: None, after: None })
-            .await
-            .unwrap();
-        assert!(!listed(&page.accounts));
-        let refused = m.account_models(models(&"0".repeat(64))).await.unwrap_err();
-        assert_eq!(refused.code, "provider_profile_mismatch");
-
-        // Connected as "Connect my local account" records it.
-        let console = &f.owner.0.host.console;
-        let device = console.authorized_device().await.unwrap();
-        let root = console.0.server_login.state_directory().unwrap();
-        let paths = crate::console::owner_provider::paths(
-            &root,
-            device.origin(),
-            device.issuer(),
-            device.subject(),
-            device.owner_mxid(),
-        )
-        .unwrap();
-        assert!(!paths.shared);
-        let choice = paths.home.parent().unwrap().join("provider-choice.json");
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&choice)
-                .unwrap();
-            file.write_all(json!({"version":1,"home":home.to_string_lossy()}).to_string().as_bytes())
-                .unwrap();
-        }
+        // Auto-discovered from the installed Codex CLI and existing CODEX_HOME
+        // without requiring a prior manual "Connect my local account" file.
         let page = m
             .account_inventory(AccountInventoryQuery { id: None, after: None })
             .await
@@ -121,7 +88,7 @@ fn codex_account_is_listed_once_connected_and_reads_the_owners_own_codex() {
             .accounts
             .iter()
             .find(|a| a.id == ACCOUNT)
-            .expect("the connected Codex sign-in is an account");
+            .expect("the installed local Codex sign-in is auto-discovered");
         assert_eq!(account.kind, "local_configuration");
         assert_eq!(account.runtime, "codex");
         assert_eq!(account.state, "active");
@@ -145,13 +112,44 @@ fn codex_account_is_listed_once_connected_and_reads_the_owners_own_codex() {
         let stale = m.account_models(models(&"f".repeat(64))).await.unwrap_err();
         assert_eq!(stale.code, "provider_account_changed");
 
-        // Disconnected again: the account is gone, its pools are left as they are.
-        std::fs::remove_file(&choice).unwrap();
+        // Explicitly disconnected: the account is hidden and refused until reconnected.
+        let console = &f.owner.0.host.console;
+        let device = console.authorized_device().await.unwrap();
+        let root = console.0.server_login.state_directory().unwrap();
+        let paths = crate::console::owner_provider::paths(
+            &root,
+            device.origin(),
+            device.issuer(),
+            device.subject(),
+            device.owner_mxid(),
+        )
+        .unwrap();
+        assert!(paths.shared);
+        let choice = paths.home.parent().unwrap().join("provider-choice.json");
+        hagency_store::private::replace(
+            &choice,
+            &json!({"version":1,"disconnected":true}).to_string().into_bytes(),
+        )
+        .unwrap();
         let page = m
             .account_inventory(AccountInventoryQuery { id: None, after: None })
             .await
             .unwrap();
         assert!(!listed(&page.accounts));
+        let refused = m.account_models(models(&revision)).await.unwrap_err();
+        assert_eq!(refused.code, "provider_profile_mismatch");
+
+        // Explicitly reconnected as "Connect my local account" records it.
+        hagency_store::private::replace(
+            &choice,
+            &json!({"version":1,"home":home.to_string_lossy()}).to_string().into_bytes(),
+        )
+        .unwrap();
+        let page = m
+            .account_inventory(AccountInventoryQuery { id: None, after: None })
+            .await
+            .unwrap();
+        assert!(listed(&page.accounts));
         f.stop().await;
         println!("CODEX_ACCOUNT_FIXTURE_COMPLETE");
     });

@@ -47,18 +47,14 @@ impl Selection {
         if self.fixture_mode.is_some() {
             return true;
         }
-        let current = if self.kind == Kind::Antigravity {
-            owner_provider::external::antigravity_pool_paths()
-        } else {
-            owner_provider::external::connected_paths(
-                &self.root,
-                &self.origin,
-                &self.issuer,
-                &self.subject,
-                &self.owner,
-                self.kind,
-            )
-        };
+        let current = owner_provider::external::connected_paths(
+            &self.root,
+            &self.origin,
+            &self.issuer,
+            &self.subject,
+            &self.owner,
+            self.kind,
+        );
         current.is_ok_and(|p| {
             p.home == self.paths.home
                 && p.codex_home == self.paths.codex_home
@@ -168,8 +164,15 @@ impl Launch {
                 )
                 .await
                 .map_err(store)?;
-            let paths = owner_provider::external::antigravity_pool_paths()
-                .map_err(|e| failure(e.status, e.code))?;
+            let paths = owner_provider::external::connected_paths(
+                root,
+                device.origin(),
+                device.issuer(),
+                device.subject(),
+                device.owner_mxid(),
+                Kind::Antigravity,
+            )
+            .map_err(|e| failure(e.status, e.code))?;
             let base = crate::console::owned_agents::journal_profile_directory(
                 root,
                 device.origin(),

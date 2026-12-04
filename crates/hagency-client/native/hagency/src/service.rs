@@ -200,6 +200,53 @@ fn stable_daemon_executable(exe: &Path, user_home: &Path) -> bool {
         .iter().any(|root| exe.starts_with(root))
 }
 
+/// Build the service PATH preserving the caller's entries first and appending
+/// standard user/package-manager CLI directories that exist on this computer so
+/// a daemon installed from a Finder-launched app bundle still discovers coding
+/// tools (`codex`, `claude`, `octos`, `agy`) and their helper binaries.
+fn daemon_path(user_home: &Path) -> String {
+    let mut parts: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|raw| std::env::split_paths(&raw).collect())
+        .unwrap_or_default();
+    let mut extras: Vec<PathBuf> = [
+        ".local/bin",
+        ".cargo/bin",
+        ".npm-global/bin",
+        ".volta/bin",
+        ".bun/bin",
+        ".asdf/shims",
+        ".local/share/mise/shims",
+        "Library/pnpm",
+        ".local/share/pnpm",
+    ]
+    .into_iter()
+    .map(|rel| user_home.join(rel))
+    .filter(|dir| dir.is_dir())
+    .collect();
+    for sys in [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ] {
+        let dir = PathBuf::from(sys);
+        if dir.is_dir() {
+            extras.push(dir);
+        }
+    }
+    for dir in extras {
+        if !parts.contains(&dir) {
+            parts.push(dir);
+        }
+    }
+    std::env::join_paths(parts)
+        .ok()
+        .and_then(|value| value.into_string().ok())
+        .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default())
+}
+
 pub fn install_daemon(home_dir: &Path) -> Result<String, String> {
     if !home_dir.is_absolute() {
         return Err("--home must be absolute".into());
@@ -207,10 +254,11 @@ pub fn install_daemon(home_dir: &Path) -> Result<String, String> {
     let exe = std::env::current_exe()
         .and_then(|p| p.canonicalize())
         .map_err(|e| format!("this binary's path: {e}"))?;
-    if !stable_daemon_executable(&exe, &home()?) {
+    let user_home = home()?;
+    if !stable_daemon_executable(&exe, &user_home) {
         return Err("daemon_install_location_unsupported: Move the app to /Applications or ~/Applications before enabling login hosting. For a command-line build, install it in ~/.local/bin or /usr/local/bin first; temporary, disk-image and development paths cannot be used for a login service.".into());
     }
-    let path = std::env::var("PATH").unwrap_or_default();
+    let path = daemon_path(&user_home);
     #[cfg(not(all(feature = "test-support", feature = "resource-adoption")))]
     let installation: Option<PathBuf> = None;
     #[cfg(all(feature = "test-support", feature = "resource-adoption"))]
@@ -362,5 +410,19 @@ mod tests {
         assert!(unit.contains("--hagency-isolated-installation-root \"/Users/a/isolated & original\" daemon run"));
         assert!(!daemon_launchd_plist(exe, home, "/usr/bin", Path::new("/tmp/daemon.log")).contains("isolated-installation"));
         assert!(!daemon_systemd_unit(exe, home, "/usr/bin").contains("isolated-installation"));
+    }
+
+    #[test]
+    fn daemon_path_includes_existing_user_cli_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let local_bin = home.join(".local/bin");
+        let cargo_bin = home.join(".cargo/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        let path = daemon_path(&home);
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert!(dirs.contains(&local_bin), "{path}");
+        assert!(dirs.contains(&cargo_bin), "{path}");
     }
 }

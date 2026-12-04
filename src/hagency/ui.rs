@@ -1137,6 +1137,7 @@ pub struct HagencyPanel {
     #[rust] approval_blocked: HashSet<String>,
     #[rust] read_timer: Timer,
     #[rust] read_wait: Option<ReadWait>,
+    #[rust] create_auto_probe: bool,
 }
 impl HagencyPanel {
     fn approval_scope(&self,cx:&mut Cx)->Option<(String,String,String)> {
@@ -1548,6 +1549,12 @@ impl HagencyPanel {
         self.create_efforts.clear();
         self.create_credential_ref.clear();
         self.create_provider_authenticated = false;
+        self.create_auto_probe = load_models;
+        if load_models {
+            self.view
+                .drop_down(cx, ids!(create_runtime_kind))
+                .set_selected_item(cx, 0);
+        }
         self.view
             .button(cx, ids!(create_use_local_provider))
             .set_visible(cx, false);
@@ -3224,7 +3231,7 @@ impl HagencyPanel {
                 }
                 // Every runtime is signed in with its own app or CLI; Hagency only connects it.
                 self.view.button(cx,ids!(use_local_provider)).set_visible(cx,!shared || (external && !signed_in));
-                self.view.button(cx,ids!(disconnect_provider)).set_visible(cx,shared);
+                self.view.button(cx,ids!(disconnect_provider)).set_visible(cx,shared && (!external || signed_in));
                 self.view.label(cx, ids!(provider_status)).set_text(
                     cx,
                     if external && signed_in {crate::i18n::tr("Local runtime connected. Credentials remain managed by its own app.")} else if external && has_models {crate::i18n::tr("Local runtime is signed in on this device. Connect it here to use it.")} else if external {crate::i18n::tr("Sign in or configure profiles in the local runtime, then connect it here.")} else if shared && signed_in {crate::i18n::tr("Using your signed-in local Codex account on this device.")} else if shared {crate::i18n::tr("Local Codex is signed out. Run “codex login” in a terminal, then check the account.")} else if signed_in {crate::i18n::tr("A separate Codex sign-in from an earlier version is still in use. Connect your local Codex account to use your own sign-in.")} else {crate::i18n::tr("Sign in with “codex login” in a terminal, then connect your local account here.")},
@@ -3817,6 +3824,40 @@ impl Widget for HagencyPanel {
                         if matches!(done.target,Target::Provider) && value["authenticated"] == true && !returned_models && self.view.view(cx,ids!(model_section)).visible() {
                             self.run(cx,Target::ProviderModels,Command::Provider {action:ProviderAction::Models});
                         }
+                        if matches!(done.target, Target::CreateProviderModels)
+                            && self.create_auto_probe
+                            && self.view.view(cx, ids!(agent_create)).visible()
+                        {
+                            if value["authenticated"] == true {
+                                self.create_auto_probe = false;
+                            } else {
+                                let next = self
+                                    .view
+                                    .drop_down(cx, ids!(create_runtime_kind))
+                                    .selected_item()
+                                    + 1;
+                                if next < 4 {
+                                    self.view
+                                        .drop_down(cx, ids!(create_runtime_kind))
+                                        .set_selected_item(cx, next);
+                                    self.view
+                                        .button(cx, ids!(create_use_local_provider))
+                                        .set_visible(cx, false);
+                                    self.view
+                                        .label(cx, ids!(create_provider_status))
+                                        .set_text(cx, crate::i18n::tr("Checking local account…"));
+                                    self.run(
+                                        cx,
+                                        Target::CreateProviderModels,
+                                        Command::Provider {
+                                            action: ProviderAction::Models,
+                                        },
+                                    );
+                                } else {
+                                    self.create_auto_probe = false;
+                                }
+                            }
+                        }
                         if matches!(done.target, Target::CreateProvider)
                             && value["authenticated"] == true
                             && !returned_models
@@ -3853,6 +3894,41 @@ impl Widget for HagencyPanel {
                             }
                         }
                         if matches!(done.target, Target::CreateProvider | Target::CreateProviderModels) {
+                            if matches!(done.target, Target::CreateProviderModels)
+                                && self.create_auto_probe
+                                && self.view.view(cx, ids!(agent_create)).visible()
+                            {
+                                let next = self
+                                    .view
+                                    .drop_down(cx, ids!(create_runtime_kind))
+                                    .selected_item()
+                                    + 1;
+                                if next < 4 {
+                                    self.view
+                                        .drop_down(cx, ids!(create_runtime_kind))
+                                        .set_selected_item(cx, next);
+                                    self.create_provider_models.clear();
+                                    self.create_efforts.clear();
+                                    self.create_credential_ref.clear();
+                                    self.create_provider_authenticated = false;
+                                    self.render_create_models(cx);
+                                    self.view
+                                        .button(cx, ids!(create_use_local_provider))
+                                        .set_visible(cx, false);
+                                    self.view
+                                        .label(cx, ids!(create_provider_status))
+                                        .set_text(cx, crate::i18n::tr("Checking local account…"));
+                                    self.run(
+                                        cx,
+                                        Target::CreateProviderModels,
+                                        Command::Provider {
+                                            action: ProviderAction::Models,
+                                        },
+                                    );
+                                    return;
+                                }
+                                self.create_auto_probe = false;
+                            }
                             self.create_provider_models.clear();
                             self.create_efforts.clear();
                             self.create_credential_ref.clear();
@@ -3981,6 +4057,7 @@ impl Widget for HagencyPanel {
             if self.busy {
                 return;
             }
+            self.create_auto_probe = false;
             self.create_provider_models.clear();
             self.create_efforts.clear();
             self.create_credential_ref.clear();
@@ -4006,6 +4083,7 @@ impl Widget for HagencyPanel {
             return;
         }
         if self.view.button(cx, ids!(create_use_local_provider)).clicked(actions) {
+            self.create_auto_probe = false;
             self.run(
                 cx,
                 Target::CreateProvider,
@@ -4016,6 +4094,7 @@ impl Widget for HagencyPanel {
             return;
         }
         if self.view.button(cx, ids!(create_refresh_models)).clicked(actions) {
+            self.create_auto_probe = false;
             self.run(
                 cx,
                 Target::CreateProviderModels,
@@ -6936,5 +7015,25 @@ mod tests {
         assert!(panel.view.label(&mut cx, ids!(create_provider_status)).text().contains("signed in on this device"));
         assert_eq!(panel.view.drop_down(&mut cx, ids!(create_model)).selected_item(), 1);
         assert_eq!(panel.create_efforts, vec!["low", "medium"]);
+        // When opening Create Agent normally, auto-probe starts enabled at Codex (0),
+        // and stops once an authenticated runtime is found.
+        panel.open_agent_create(&mut cx, false);
+        panel.create_auto_probe = true;
+        panel.view.drop_down(&mut cx, ids!(create_runtime_kind)).set_selected_item(&mut cx, 0);
+        assert_eq!(panel.create_provider_runtime(&mut cx), "codex");
+        panel.apply(
+            &mut cx,
+            Target::CreateProviderModels,
+            &json!({
+                "runtime": "codex",
+                "authenticated": true,
+                "shared": true,
+                "credentialSource": "local_codex",
+                "credentialRef": "codex-managed:shared-home:abc",
+                "models": [{"model": "gpt-5.4", "displayName": "GPT-5.4", "isDefault": true, "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [{"reasoningEffort": "medium"}]}]
+            }),
+        );
+        assert!(panel.create_provider_authenticated);
+        assert!(!panel.view.button(&mut cx, ids!(create_use_local_provider)).visible());
     }
 }
