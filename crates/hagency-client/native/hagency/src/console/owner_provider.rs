@@ -81,18 +81,142 @@ pub(crate) fn credential_reference(home: &Path) -> Result<String, ProviderError>
         &format!("{digest:x}")[..16]
     ))
 }
+/// Resolve the current OS user's home directory without relying solely on
+/// Unix `HOME` (which is unset on standard Windows processes).
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
+    let env_home = std::env::var_os("HOME").map(PathBuf::from);
+    #[cfg(windows)]
+    let home = env_home
+        .or_else(|| hagency_platform::current_user_profile_dir().ok())
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
+    #[cfg(not(windows))]
+    let home = env_home.or_else(|| hagency_platform::owner_home().ok());
+    home
+}
+
+#[cfg(not(windows))]
+fn newest_versioned_bin(root: PathBuf, bin_suffix: &[&str], binary_name: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut versions: Vec<String> = entries
+        .take(64)
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    versions.sort_by(|a, b| {
+        let parse = |s: &str| -> Vec<u64> {
+            s.trim_start_matches('v')
+                .split('.')
+                .filter_map(|p| p.parse::<u64>().ok())
+                .collect()
+        };
+        parse(b).cmp(&parse(a)).then_with(|| b.cmp(a))
+    });
+    versions
+        .into_iter()
+        .take(8)
+        .map(|ver| {
+            let mut path = root.join(ver);
+            for part in bin_suffix {
+                path.push(part);
+            }
+            path.push(binary_name);
+            path
+        })
+        .collect()
+}
+
+/// Ordered executable candidates for a coding-agent CLI across PATH, common
+/// user/package-manager install locations (critical for Finder/launchd GUI
+/// launches with minimal PATH), and platform app bundles.
+pub(crate) fn search_binary_candidates(binary_name: &str, extra_paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(windows)]
+    {
+        let exe_name = format!("{binary_name}.exe");
+        if let Some(path) = std::env::var_os("PATH") {
+            candidates.extend(std::env::split_paths(&path).map(|p| p.join(&exe_name)));
+        }
+        if let Some(home) = user_home_dir() {
+            for rel in [
+                ".local\\bin",
+                ".cargo\\bin",
+                ".volta\\bin",
+                ".bun\\bin",
+                ".npm-global",
+            ] {
+                candidates.push(home.join(rel).join(&exe_name));
+            }
+        }
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            candidates.push(
+                local_app_data
+                    .join("Microsoft\\WinGet\\Links")
+                    .join(&exe_name),
+            );
+            candidates.push(
+                local_app_data
+                    .join("Programs")
+                    .join(binary_name)
+                    .join(&exe_name),
+            );
+        }
+        if let Some(app_data) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            candidates.push(app_data.join("npm").join(&exe_name));
+        }
+        candidates.extend(extra_paths.iter().cloned());
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(path) = std::env::var_os("PATH") {
+            candidates.extend(std::env::split_paths(&path).map(|p| p.join(binary_name)));
+        }
+        if let Some(home) = user_home_dir() {
+            for rel in [
+                ".local/bin",
+                ".cargo/bin",
+                ".npm-global/bin",
+                ".volta/bin",
+                ".bun/bin",
+                ".asdf/shims",
+                ".local/share/mise/shims",
+                "Library/pnpm",
+                ".local/share/pnpm",
+            ] {
+                candidates.push(home.join(rel).join(binary_name));
+            }
+            candidates.extend(newest_versioned_bin(
+                home.join(".nvm/versions/node"),
+                &["bin"],
+                binary_name,
+            ));
+            candidates.extend(newest_versioned_bin(
+                home.join(".fnm/node-versions"),
+                &["installation", "bin"],
+                binary_name,
+            ));
+        }
+        for sys in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            candidates.push(PathBuf::from(sys).join(binary_name));
+        }
+        candidates.extend(extra_paths.iter().cloned());
+    }
+    candidates
+}
+
 pub(crate) fn executable() -> Result<PathBuf, ProviderError> {
     let candidates = if let Some(configured) = std::env::var_os("HAGENCY_CODEX_BINARY") {
         vec![PathBuf::from(configured)]
     } else {
-        let mut paths = vec![PathBuf::from(
+        #[cfg(target_os = "macos")]
+        let extra = [PathBuf::from(
             "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
         )];
-        if let Some(path) = std::env::var_os("PATH") {
-            let name = if cfg!(windows) { "codex.exe" } else { "codex" };
-            paths.extend(std::env::split_paths(&path).map(|p| p.join(name)));
-        }
-        paths
+        #[cfg(not(target_os = "macos"))]
+        let extra: [PathBuf; 0] = [];
+        search_binary_candidates("codex", &extra)
     };
     candidates
         .into_iter()
@@ -165,7 +289,10 @@ pub(crate) fn paths(
     let home = private_directory(&directory.join("provider-home"))?;
     let choice = directory.join("provider-choice.json");
     let shared = match std::fs::symlink_metadata(&choice) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        // Default auto-discovery: reuse the owner's installed local Codex home
+        // (~/.codex or CODEX_HOME) whenever it exists, unless explicitly
+        // disconnected for this profile.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => trusted_local_home().is_ok(),
         Err(_) => return Err(failure(503, "provider_choice_unavailable")),
         Ok(_) => {
             let file = hagency_store::private::open(&choice, false)
@@ -180,10 +307,13 @@ pub(crate) fn paths(
             }
             let v: Value = serde_json::from_slice(&raw)
                 .map_err(|_| failure(503, "provider_choice_unavailable"))?;
-            if v != json!({"version":1,"home":trusted_local_home()?.to_string_lossy()}) {
+            if v == json!({"version":1,"disconnected":true}) {
+                false
+            } else if v == json!({"version":1,"home":trusted_local_home()?.to_string_lossy()}) {
+                true
+            } else {
                 return Err(failure(409, "provider_profile_mismatch"));
             }
-            true
         }
     };
     let codex_home = if shared {
@@ -823,11 +953,12 @@ impl OwnerProvider {
                 .map_err(|_| failure(503, "provider_choice_unavailable"))?;
                 return Ok(checked);
             }
-            match std::fs::remove_file(choice_path(&paths)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(failure(503, "provider_choice_unavailable")),
-            }
+            hagency_store::private::replace(
+                &choice_path(&paths),
+                &serde_json::to_vec(&json!({"version":1,"disconnected":true}))
+                    .map_err(|_| failure(503, "provider_choice_unavailable"))?,
+            )
+            .map_err(|_| failure(503, "provider_choice_unavailable"))?;
             let paths = self::paths(
                 &root,
                 &reply.origin,
@@ -1385,10 +1516,38 @@ mod tests {
         process.child.kill().await.unwrap();
     }
     use super::*;
+    fn record_disconnected(
+        root: &Path,
+        origin: &str,
+        issuer: &str,
+        subject: &str,
+        owner: &str,
+    ) {
+        let directory = journal_profile_directory(root, origin, issuer, subject, owner).unwrap();
+        private_directory(&directory).unwrap();
+        hagency_store::private::replace(
+            &directory.join("provider-choice.json"),
+            &serde_json::to_vec(&json!({"version":1,"disconnected":true})).unwrap(),
+        )
+        .unwrap();
+    }
     #[test]
     fn dedicated_provider_paths_are_private_canonical_and_owner_scoped() {
         let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
         let root = root.path().canonicalize().unwrap().join("state");
+        for (sub, owner) in [
+            ("test-subject", "@alice:example"),
+            ("test-subject", "@bob:example"),
+            ("different-subject", "@alice:example"),
+        ] {
+            record_disconnected(
+                &root,
+                "https://server.example/",
+                "https://server.example/auth/",
+                sub,
+                owner,
+            );
+        }
         let first = paths(
             &root,
             "https://server.example/",
@@ -1472,6 +1631,13 @@ for line in sys.stdin:
         let manager = OwnerProvider::default();
         let mut held = vec![];
         for sub in ["subject-a", "subject-b"] {
+            record_disconnected(
+                &root.join("state"),
+                "https://server.example/",
+                "https://server.example/auth/",
+                sub,
+                "@alice:example",
+            );
             let paths = paths(
                 &root.join("state"),
                 "https://server.example/",
@@ -1508,6 +1674,13 @@ for line in sys.stdin:
     async fn onboarding_managed_keyring_login_status_and_logout_never_execute_turns() {
         let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
         let directory = root.path().canonicalize().unwrap();
+        record_disconnected(
+            &directory.join("state"),
+            "https://server.example/",
+            "https://server.example/auth/",
+            "test-subject",
+            "@owner:example",
+        );
         let paths = paths(
             &directory.join("state"),
             "https://server.example/",
@@ -1627,5 +1800,26 @@ for line in sys.stdin:
         assert!(!reopened.status(&paths).await.unwrap().authenticated);
         assert!(!paths.codex_home.join("skills").exists());
         let _ = reopened.child.kill().await;
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn binary_candidates_discover_user_local_homebrew_and_newest_nvm_without_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let nvm_old = home.join(".nvm/versions/node/v18.20.0/bin");
+        let nvm_new = home.join(".nvm/versions/node/v22.14.0/bin");
+        std::fs::create_dir_all(&nvm_old).unwrap();
+        std::fs::create_dir_all(&nvm_new).unwrap();
+        let nvm = newest_versioned_bin(home.join(".nvm/versions/node"), &["bin"], "codex");
+        assert_eq!(nvm[0], nvm_new.join("codex"));
+        assert_eq!(nvm[1], nvm_old.join("codex"));
+        let candidates = search_binary_candidates("codex", &[]);
+        assert!(candidates.contains(&PathBuf::from("/opt/homebrew/bin/codex")));
+        assert!(candidates.contains(&PathBuf::from("/usr/local/bin/codex")));
+        if let Some(real_home) = user_home_dir() {
+            assert!(candidates.contains(&real_home.join(".local/bin/codex")));
+            assert!(candidates.contains(&real_home.join(".cargo/bin/codex")));
+        }
     }
 }

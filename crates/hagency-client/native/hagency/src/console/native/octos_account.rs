@@ -180,7 +180,9 @@ impl NativeManagement {
             Err(e)
                 if matches!(
                     e.code.as_str(),
-                    "provider_profile_mismatch" | "local_provider_home_unavailable"
+                    "provider_profile_mismatch"
+                        | "local_provider_home_unavailable"
+                        | "octos_binary_unavailable"
                 ) =>
             {
                 return Ok(Vec::new());

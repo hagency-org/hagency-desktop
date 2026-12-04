@@ -69,6 +69,7 @@ impl NativeManagement {
             if !paths.shared {
                 return Err(failure(409, "provider_profile_mismatch"));
             }
+            self.codex_executable()?;
             Ok(paths)
         }
     }

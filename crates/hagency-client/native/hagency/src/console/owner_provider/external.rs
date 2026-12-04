@@ -23,19 +23,17 @@ pub(crate) fn executable(kind: Kind) -> Result<PathBuf, ProviderError> {
     }) {
         vec![PathBuf::from(path)]
     } else {
-        let mut values = Vec::new();
-        if let Some(home) = std::env::var_os("HOME") {
-            for part in [".local/bin", ".cargo/bin"] {
-                values.push(PathBuf::from(&home).join(part).join(binary_name));
-            }
-        }
-        for part in ["/opt/homebrew/bin", "/usr/local/bin"] {
-            values.push(PathBuf::from(part).join(binary_name));
-        }
-        if let Some(path) = std::env::var_os("PATH") {
-            values.extend(std::env::split_paths(&path).map(|p| p.join(binary_name)));
-        }
-        values
+        #[cfg(target_os = "macos")]
+        let extra: Vec<PathBuf> = if kind == Kind::Antigravity {
+            vec![PathBuf::from(
+                "/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
+            )]
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let extra: Vec<PathBuf> = Vec::new();
+        super::search_binary_candidates(binary_name, &extra)
     };
     for candidate in candidates.drain(..) {
         if candidate.is_absolute()
@@ -87,8 +85,7 @@ fn native_octos(path: &Path) -> Option<PathBuf> {
     })
 }
 fn homes(kind: Kind) -> Result<(PathBuf, PathBuf), ProviderError> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
+    let home = super::user_home_dir()
         .and_then(|p| p.canonicalize().ok())
         .filter(|p| p.is_dir())
         .ok_or(failure(503, "local_provider_home_unavailable"))?;
@@ -160,10 +157,27 @@ fn directory(
 fn consent_path(directory: &Path, kind: Kind) -> PathBuf {
     directory.join(format!("{}-connection.json", kind.name()))
 }
-fn connected(directory: &Path, kind: Kind, home: &Path) -> Result<bool, ProviderError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectionState {
+    /// No explicit connection or disconnect marker recorded yet: auto-discover
+    /// when both the local CLI binary and configuration directory exist.
+    Auto,
+    /// Explicitly connected to this exact local home directory.
+    Connected,
+    /// Explicitly disconnected by the owner for this profile.
+    Disconnected,
+}
+
+fn connection_state(
+    directory: &Path,
+    kind: Kind,
+    home: &Path,
+) -> Result<ConnectionState, ProviderError> {
     let path = consent_path(directory, kind);
-    if !path.exists() {
-        return Ok(false);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ConnectionState::Auto),
+        Err(_) => return Err(failure(503, "provider_choice_unavailable")),
+        Ok(_) => {}
     }
     use std::io::Read;
     let file = hagency_store::private::open(&path, false)
@@ -172,10 +186,29 @@ fn connected(directory: &Path, kind: Kind, home: &Path) -> Result<bool, Provider
     file.take(8193)
         .read_to_end(&mut bytes)
         .map_err(|_| failure(503, "provider_choice_unavailable"))?;
+    if bytes.len() > 8192 {
+        return Err(failure(503, "provider_choice_unavailable"));
+    }
     let value: Value =
         serde_json::from_slice(&bytes).map_err(|_| failure(503, "provider_choice_unavailable"))?;
-    Ok(value == json!({"version":1,"runtime":kind.name(),"home":home}))
+    if value == json!({"version":1,"runtime":kind.name(),"disconnected":true}) {
+        Ok(ConnectionState::Disconnected)
+    } else if value == json!({"version":1,"runtime":kind.name(),"home":home}) {
+        Ok(ConnectionState::Connected)
+    } else {
+        Err(failure(409, "provider_profile_mismatch"))
+    }
 }
+
+fn write_disconnected(directory: &Path, kind: Kind) -> Result<(), ProviderError> {
+    hagency_store::private::replace(
+        &consent_path(directory, kind),
+        &serde_json::to_vec(&json!({"version":1,"runtime":kind.name(),"disconnected":true}))
+            .map_err(|_| failure(503, "provider_choice_unavailable"))?,
+    )
+    .map_err(|_| failure(503, "provider_choice_unavailable"))
+}
+
 pub(crate) fn paths_for_reference(
     root: &Path,
     origin: &str,
@@ -189,10 +222,12 @@ pub(crate) fn paths_for_reference(
     };
     let directory = directory(root, origin, issuer, subject, owner)?;
     let (home, folder) = homes(kind)?;
-    if kind == Kind::Antigravity {
-        executable(Kind::Antigravity)?;
-    } else if !connected(&directory, kind, &folder)? {
-        return Err(failure(409, "provider_profile_mismatch"));
+    match connection_state(&directory, kind, &folder)? {
+        ConnectionState::Disconnected => return Err(failure(409, "provider_profile_mismatch")),
+        ConnectionState::Auto => {
+            executable(kind)?;
+        }
+        ConnectionState::Connected => {}
     }
     if reference(kind, &folder, profile)? != selected {
         return Err(failure(409, "provider_profile_mismatch"));
@@ -223,8 +258,22 @@ pub(crate) fn record_connection(
     )
     .map_err(|_| failure(503, "provider_choice_unavailable"))
 }
-/// The original owner-selected local provider, without accepting a path or
-/// credential reference from a resource command.
+/// What "disconnect" records, for tests of the code that reads it.
+#[cfg(test)]
+pub(crate) fn record_disconnection(
+    root: &Path,
+    origin: &str,
+    issuer: &str,
+    subject: &str,
+    owner: &str,
+    kind: Kind,
+) -> Result<(), ProviderError> {
+    let directory = directory(root, origin, issuer, subject, owner)?;
+    write_disconnected(&directory, kind)
+}
+/// The owner's local provider installation (auto-discovered when installed and
+/// not explicitly disconnected, or explicitly connected), without accepting a
+/// path or credential reference from a resource command.
 pub(in crate::console) fn connected_paths(
     root: &Path,
     origin: &str,
@@ -235,28 +284,16 @@ pub(in crate::console) fn connected_paths(
 ) -> Result<ProviderPaths, ProviderError> {
     let directory = directory(root, origin, issuer, subject, owner)?;
     let (home, folder) = homes(kind)?;
-    if kind == Kind::Antigravity {
-        executable(Kind::Antigravity)?;
-    } else if !connected(&directory, kind, &folder)? {
-        return Err(failure(409, "provider_profile_mismatch"));
+    match connection_state(&directory, kind, &folder)? {
+        ConnectionState::Disconnected => return Err(failure(409, "provider_profile_mismatch")),
+        ConnectionState::Auto => {
+            executable(kind)?;
+        }
+        ConnectionState::Connected => {}
     }
     Ok(ProviderPaths {
         home,
         credential_ref: reference(kind, &folder, None)?,
-        codex_home: folder,
-        shared: true,
-    })
-}
-/// Auto-detected local Google Gemini Antigravity installation for shared pools.
-/// Local pools are parallel to local Agents: when `agy` is installed on this
-/// computer, it is discovered directly without requiring a prior Local Agents
-/// connection file. Pool creation itself enforces explicit native confirmation.
-pub(in crate::console) fn antigravity_pool_paths() -> Result<ProviderPaths, ProviderError> {
-    executable(Kind::Antigravity)?;
-    let (home, folder) = homes(Kind::Antigravity)?;
-    Ok(ProviderPaths {
-        home,
-        credential_ref: reference(Kind::Antigravity, &folder, None)?,
         codex_home: folder,
         shared: true,
     })
@@ -381,10 +418,7 @@ pub(crate) async fn call(
             .stop_profile(&device)
             .await
             .map_err(|_| failure(401, "owner_authorization_required"))?;
-        let path = consent_path(&directory, kind);
-        if path.exists() {
-            std::fs::remove_file(path).map_err(|_| failure(503, "provider_choice_unavailable"))?;
-        }
+        write_disconnected(&directory, kind)?;
         device
             .bearer()
             .map_err(|_| failure(401, "owner_authorization_required"))?;
@@ -519,22 +553,15 @@ pub(crate) async fn call(
                 .stop_profile(&device)
                 .await
                 .map_err(|_| failure(401, "owner_authorization_required"))?;
-            let path = consent_path(&directory, kind);
-            if path.exists() {
-                std::fs::remove_file(path)
-                    .map_err(|_| failure(503, "provider_choice_unavailable"))?;
-            }
+            write_disconnected(&directory, kind)?;
         }
         _ => return Err(failure(409, "local_provider_login_managed_locally")),
     }
     device
         .bearer()
         .map_err(|_| failure(401, "owner_authorization_required"))?;
-    let authenticated = if kind == Kind::Antigravity {
-        signed_in
-    } else {
-        signed_in && connected(&directory, kind, &folder)?
-    };
+    let state = connection_state(&directory, kind, &folder)?;
+    let authenticated = signed_in && !matches!(state, ConnectionState::Disconnected);
     let default = models
         .first()
         .and_then(|m| m["model"].as_str())
@@ -574,6 +601,57 @@ mod tests {
             !serde_json::to_string(&models)
                 .unwrap()
                 .contains("secret-not-exported")
+        );
+    }
+
+    #[test]
+    fn external_connection_state_auto_discovers_and_respects_disconnect_and_reconnect() {
+        let temp = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("claude-home");
+        let other = root.join("other-home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let dir = private_directory(&root.join("owner-dir")).unwrap();
+
+        // Fresh profile with no marker file: Auto-discovered.
+        assert_eq!(
+            connection_state(&dir, Kind::Claude, &home).unwrap(),
+            ConnectionState::Auto
+        );
+        assert_eq!(
+            connection_state(&dir, Kind::Octos, &home).unwrap(),
+            ConnectionState::Auto
+        );
+        assert_eq!(
+            connection_state(&dir, Kind::Antigravity, &home).unwrap(),
+            ConnectionState::Auto
+        );
+
+        // Explicit disconnect suppresses auto-discovery for that runtime only.
+        write_disconnected(&dir, Kind::Claude).unwrap();
+        assert_eq!(
+            connection_state(&dir, Kind::Claude, &home).unwrap(),
+            ConnectionState::Disconnected
+        );
+        assert_eq!(
+            connection_state(&dir, Kind::Antigravity, &home).unwrap(),
+            ConnectionState::Auto
+        );
+
+        // Explicit reconnect binds to that exact home and rejects a mismatched home.
+        hagency_store::private::replace(
+            &consent_path(&dir, Kind::Claude),
+            &serde_json::to_vec(&json!({"version":1,"runtime":"claude","home":home})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            connection_state(&dir, Kind::Claude, &home).unwrap(),
+            ConnectionState::Connected
+        );
+        assert_eq!(
+            connection_state(&dir, Kind::Claude, &other).unwrap_err().code,
+            "provider_profile_mismatch"
         );
     }
 }

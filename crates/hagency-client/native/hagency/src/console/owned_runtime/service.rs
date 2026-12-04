@@ -854,17 +854,17 @@ mod tests {
         let check = |config: &StartConfig| {
             owner_connection(&state, ORIGIN, ISSUER, "subject", OWNER, config)
         };
-        // The owner has not chosen "use my local account" yet.
+        // Auto-discovered by default when the local Claude CLI and folder exist.
+        check(&config).unwrap();
+        // Explicitly disconnected: refused for this owner without affecting others.
+        external::record_disconnection(&state, ORIGIN, ISSUER, "subject", OWNER, runtime::Kind::Claude)
+            .unwrap();
         assert!(matches!(check(&config), Err(RuntimeError::Profile)));
+        owner_connection(&state, ORIGIN, ISSUER, "other", OWNER, &config).unwrap();
+        // Reconnected via "use my local account": allowed again.
         external::record_connection(&state, ORIGIN, ISSUER, "subject", OWNER, runtime::Kind::Claude)
             .unwrap();
-        // This is the start that was refused before.
         check(&config).unwrap();
-        // Another owner on this computer has no such connection.
-        assert!(matches!(
-            owner_connection(&state, ORIGIN, ISSUER, "other", OWNER, &config),
-            Err(RuntimeError::Profile)
-        ));
         // A profile that names another folder or another binary is not it.
         let mut other = config.clone();
         other.profile.codex_home = root.join("work");
