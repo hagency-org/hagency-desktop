@@ -72,6 +72,7 @@ mod embedded_content {
 
 mod account_overlay {
     use makepad_widgets::*;
+    const MODAL_CAPTION_PADDING: f64 = if cfg!(target_os = "macos") { 32.0 } else { 0.0 };
     #[derive(Script, ScriptHook, Widget)]
     pub struct AccountOverlay {
         #[deref] view: View,
@@ -164,8 +165,10 @@ mod account_overlay {
                 approval_inbox_modal := Modal {can_dismiss: false content := ApprovalInbox {}}
                 agent_access_modal := Modal {can_dismiss: false content := AgentAccessPanel {}}
                 space_management_modal := Modal {can_dismiss: false content := SpaceManagementPanel {}}
-                hagency_management_modal := Modal {can_dismiss: false content := View {
-                    width: Fill height: Fill flow: Down padding: Inset{top: 32 left: 0 right: 0 bottom: 0}
+                hagency_management_modal := Modal {can_dismiss: false content := SolidView {
+                    width: Fill height: Fill flow: Down
+                    padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(MODAL_CAPTION_PADDING) left: 0 right: 0 bottom: 0}
+                    draw_bg.color: mod.widgets.RINX_PAGE
                     close := RinxBackButton {margin: Inset{left: 16 top: 8}}
                     management := HagencyPanel {}
                 }}
@@ -197,7 +200,9 @@ mod account_overlay {
                 }
 
                 article_app_modal := Modal {can_dismiss: false content := ArticlePanel {}}
-                octoscript_apps_modal := Modal {can_dismiss: false content := MiniAppsPanel {}}
+                octoscript_apps_modal := Modal {can_dismiss: false content := MiniAppsPanel {
+                    padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(MODAL_CAPTION_PADDING) + 12 right: 20 bottom: 20 left: 20}
+                }}
                 // The assistant's read and send requests: answered only here.
                 assistant_sheet_modal := Modal {can_dismiss: false content := AssistantSheet {}}
                 mini_app_modal := Modal {
@@ -3254,6 +3259,68 @@ mod back_navigation_tests {
         assert!(!browser.overlay_occluded());
         assert_eq!(browser.browser_id(), browser_id);
         assert_eq!(browser.session().tabs.len(), 1);
+    }
+
+    #[test]
+    fn fullscreen_and_compact_modals_clear_macos_window_controls() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut app = embedded_app(&mut cx);
+        let draw_at = |cx: &mut Cx, ui: &WidgetRef, size: Vec2d| {
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, size);
+            let mut list = DrawList2d::new(cx);
+            let overlay = Overlay {
+                draw_list: DrawList::new(cx),
+            };
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            overlay.begin(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_overlay());
+            ui.draw_walk_all(&mut cx2d, &mut Scope::empty(), Walk::fixed(size.x, size.y));
+            overlay.end(&mut cx2d);
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        };
+        let cases: &[(&[LiveId], &[LiveId], Vec2d, &str)] = &[
+            (ids!(octoscript_apps_modal), ids!(octoscript_apps_modal.content.header.close), dvec2(900.0, 720.0), "MiniAppsPanel back"),
+            (ids!(hagency_management_modal), ids!(hagency_management_modal.content.close), dvec2(900.0, 720.0), "HagencyPanel modal back"),
+            (ids!(theme_studio_modal), ids!(theme_studio_modal.content.header.studio_close), dvec2(880.0, 720.0), "ThemeStudio close"),
+            (ids!(work_review_modal), ids!(work_review_modal.content.close), dvec2(680.0, 680.0), "WorkReview close"),
+            (ids!(space_management_modal), ids!(space_management_modal.content.navigation.close), dvec2(1000.0, 720.0), "SpaceManagement cancel"),
+            (ids!(approval_inbox_modal), ids!(approval_inbox_modal.content.close), dvec2(900.0, 720.0), "ApprovalInbox back"),
+            (ids!(agent_access_modal), ids!(agent_access_modal.content.close), dvec2(900.0, 720.0), "AgentAccess back"),
+            (ids!(agent_ops_modal), ids!(agent_ops_modal.content.close), dvec2(900.0, 720.0), "AgentOps back"),
+            (ids!(forward_modal), ids!(forward_modal.content.header.controls.back), dvec2(900.0, 720.0), "ForwardPanel back"),
+            (ids!(moments_modal), ids!(moments_modal.content.header.controls.back), dvec2(900.0, 720.0), "MomentsPanel back"),
+            (ids!(mini_app_modal), ids!(mini_app_modal.content.header.mini_close), dvec2(900.0, 720.0), "MiniAppPanel close"),
+        ];
+        for (modal_id, control_id, size, label) in cases {
+            let modal = app.ui.modal(&mut cx, modal_id);
+            modal.open(&mut cx);
+            draw_at(&mut cx, &app.ui, *size);
+            let rect = app.ui.widget(&mut cx, control_id).area().rect(&cx);
+            assert!(
+                rect.size.x > 0.0 && rect.size.y > 0.0,
+                "{label} must have non-zero drawn rect: {rect:?}"
+            );
+            if cfg!(target_os = "macos") {
+                assert!(
+                    rect.pos.y >= 28.0,
+                    "{label} must clear macOS traffic lights: {rect:?}"
+                );
+            }
+            assert!(
+                rect.pos.x + rect.size.x <= size.x + 0.5,
+                "{label} must stay inside viewport width {}: {rect:?}",
+                size.x
+            );
+            modal.close(&mut cx);
+        }
     }
 }
 

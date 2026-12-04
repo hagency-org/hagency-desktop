@@ -237,7 +237,7 @@ script_mod! {
                     write_mode_preview := mod.widgets.ArticleSegment {text: #(crate::i18n::tr("Preview")) i18n_text: "Preview"}
                 }
                 write_saved := mod.widgets.ArticleLabel {width: 88 max_lines: 1 draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
-                write_publish := RinxPrimaryButton {width: 80 height: 44 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} text: #(crate::i18n::tr("Publish")) i18n_text: "Publish" draw_bg.border_radius: 12 draw_text.text_style: theme.font_bold{font_size: (14 * mod.widgets.RINX_TEXT_SCALE)}}
+                write_publish := RinxPrimaryButton {width: Fit{min: FitBound.Abs(80.0)} height: 44 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} text: #(crate::i18n::tr("Publish")) i18n_text: "Publish" draw_bg.border_radius: 12 draw_text.text_style: theme.font_bold{font_size: (14 * mod.widgets.RINX_TEXT_SCALE)}}
             }
             article_save := mod.widgets.ArticleIconButton {visible: false draw_icon +: {svg: crate_resource("self://resources/icons/article_save.svg")}}
             article_done := mod.widgets.ArticleIconButton {visible: false draw_icon.color: mod.widgets.RINX_ACCENT draw_icon +: {svg: ICON_CHECKMARK}}
@@ -589,7 +589,7 @@ script_mod! {
             mod.widgets.ArticleLabel {text: #(crate::i18n::tr("Cover")) i18n_text: "Cover" draw_text.text_style: theme.font_bold{font_size: (13 * mod.widgets.RINX_TEXT_SCALE)}}
             View {width: Fill height: Fit flow: Down spacing: 8
                 cover_wide := Image {width: Fill height: 190 fit: ImageFit.Biggest}
-                cover_pick := mod.widgets.ArticleTextButton {width: Fill text: #(crate::i18n::tr("Choose cover image"))}
+                cover_pick := mod.widgets.ArticleTextButton {width: Fill text: #(crate::i18n::tr("Choose cover image")) i18n_text: "Choose cover image"}
             }
             cover_card_label := mod.widgets.ArticleLabel {text: #(crate::i18n::tr("Share card")) i18n_text: "Share card" draw_text.text_style: theme.font_bold{font_size: (13 * mod.widgets.RINX_TEXT_SCALE)}}
             cover_square := Image {width: 100 height: 100 fit: ImageFit.Biggest}
@@ -597,14 +597,14 @@ script_mod! {
             mod.widgets.ArticleLabel {text: #(crate::i18n::tr("Summary")) i18n_text: "Summary" draw_text.text_style: theme.font_bold{font_size: (13 * mod.widgets.RINX_TEXT_SCALE)}}
             cover_summary := mod.widgets.ArticleInput {height: 85 is_multiline: true flow: Flow.Right{wrap: true} empty_text: #(crate::i18n::tr("Summary")) i18n_empty_text: "Summary"}
             View {width: Fill height: 12}
-            cover_done := RinxPrimaryButton {width: Fill height: 48 text: #(crate::i18n::tr("Done")) draw_bg.border_radius: 12}
+            cover_done := RinxPrimaryButton {width: Fill height: 48 text: #(crate::i18n::tr("Done")) i18n_text: "Done" draw_bg.border_radius: 12}
             // Crop and placement adjustments, below the atlas's primary action.
             cover_adjustments := View {width: Fill height: Fit flow: Down spacing: 10
             View {width: Fill height: 16}
             mod.widgets.ArticleLabel {text: #(crate::i18n::tr("Cover focal point · horizontal / vertical")) i18n_text: "Cover focal point · horizontal / vertical" draw_text.color: mod.widgets.RINX_MUTED}
             cover_x := Slider {width: Fill height: 30 min: 0 max: 1000 step: 1}
             cover_y := Slider {width: Fill height: 30 min: 0 max: 1000 step: 1}
-            cover_show := CheckBox {text: #(crate::i18n::tr("Show cover at the top of the article"))}
+            cover_show := CheckBox {text: #(crate::i18n::tr("Show cover at the top of the article")) i18n_text: "Show cover at the top of the article"}
             cover_remove := mod.widgets.ArticleTextButton {width: Fill text: #(crate::i18n::tr("Remove cover")) i18n_text: "Remove cover" draw_text.color: mod.widgets.RINX_DANGER_FG}
             }
           }

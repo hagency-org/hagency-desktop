@@ -691,7 +691,7 @@ impl Widget for ImageViewer {
         // in which 0.0 means fully visible and 1.0 means fully off-screen.
         let slide = self.ui_overlay_slide as f64;
         let insets = cx.display_context.safe_area_insets;
-        let button_top_visible = 20.0_f64.max(insets.top);
+        let button_top_visible = (if cfg!(target_os = "macos") { 32.0 } else { 20.0 }).max(insets.top);
         let button_right        = 20.0_f64.max(insets.right);
         let meta_top            = 20.0_f64.max(insets.top);
         let meta_left           = 20.0_f64.max(insets.left);

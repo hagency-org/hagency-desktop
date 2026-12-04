@@ -3486,5 +3486,9 @@
   "No retired Agents.": "没有已停用的 Agent。",
   "Retiring…": "正在停用…",
   "Retired (permanently stopped)": "已停用（已永久停止）",
-  "Runs on another device under your account. Open details to move it here.": "运行在你账号的另一台设备上，可在详情页切换为本机运行。"
+  "Runs on another device under your account. Open details to move it here.": "运行在你账号的另一台设备上，可在详情页切换为本机运行。",
+  "Untitled": "未命名",
+  "No rooms or spaces found.": "未找到聊天室或空间。",
+  "No matching rooms or spaces.": "没有匹配的聊天室或空间。",
+  "Agents, resource pools and pending actions.": "管理 Agent、资源池与待处理操作。"
 }

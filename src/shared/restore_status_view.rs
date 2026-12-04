@@ -41,8 +41,8 @@ script_mod! {
         }
         restore_actions := View {
             width: Fill, height: Fit, align: Align{x: 0.5}, spacing: 8, visible: false
-            restore_retry := Button { text: "Retry" }
-            restore_close := Button { text: "Close" }
+            restore_retry := Button { text: #(crate::i18n::tr("Retry")) i18n_text: "Retry" }
+            restore_close := Button { text: #(crate::i18n::tr("Close")) i18n_text: "Close" }
         }
 
     }

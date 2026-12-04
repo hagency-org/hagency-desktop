@@ -23,6 +23,8 @@ const TONES: [SkinTone; 6] = [
     SkinTone::Dark,
 ];
 
+const CAPTION_PADDING: f64 = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
+
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
@@ -35,6 +37,7 @@ script_mod! {
     mod.widgets.ReactionPicker = set_type_default() do #(ReactionPicker::register_widget(vm)) {
         ..RoundedView
         width: Fill {max: 420}, height: Fill {max: 460}
+        margin: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(CAPTION_PADDING) + 12 left: 20 right: 20 bottom: 20}
         padding: 16, spacing: 10, flow: Down
         draw_bg +: {color: mod.widgets.RBX_BG_SURFACE, border_color: mod.widgets.RINX_BORDER, border_size: 1, border_radius: 8}
         View {
@@ -227,8 +230,12 @@ impl Widget for ReactionPicker {
         self.cells.clear();
         while let Some(item) = self.view.draw_walk(cx, scope, walk).step() {
             if let Some(mut list) = item.borrow_mut::<PortalList>() {
-                list.set_item_range(cx, 0, self.results.len().div_ceil(6));
+                let row_count = self.results.len().div_ceil(6);
+                list.set_item_range(cx, 0, row_count);
                 while let Some(row) = list.next_visible_item(cx) {
+                    if row >= row_count {
+                        continue;
+                    }
                     let item = list.item(cx, row, id!(Row));
                     for (column, id) in [ids!(c0), ids!(c1), ids!(c2), ids!(c3), ids!(c4), ids!(c5)]
                         .into_iter()
@@ -273,5 +280,63 @@ impl ReactionPickerRef {
         inner.text_input(cx, ids!(search)).set_text(cx, "");
         inner.focus_after_draw = true;
         inner.populate(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_results_draw_zero_rows_and_clear_window_controls() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut picker = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, { mod.widgets.ReactionPicker {} });
+            let picker = ReactionPicker::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            picker
+        });
+        picker.results.clear();
+        {
+            let pass = DrawPass::new(&mut cx);
+            pass.set_size(&mut cx, dvec2(600.0, 480.0));
+            let mut list = DrawList2d::new(&mut cx);
+            let overlay = Overlay {
+                draw_list: DrawList::new(&mut cx),
+            };
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            overlay.begin(&mut cx2d);
+            cx2d.begin_root_turtle(dvec2(600.0, 480.0), Layout::flow_overlay());
+            let walk = picker.walk(&mut cx2d);
+            picker.draw_walk_all(&mut cx2d, &mut Scope::empty(), walk);
+            overlay.end(&mut cx2d);
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        }
+        assert!(picker.cells.is_empty(), "empty results must draw zero emoji cells");
+        assert!(
+            picker.view.portal_list(&mut cx, ids!(emoji_list)).borrow().unwrap().items().is_empty(),
+            "empty results must not allocate out-of-range PortalList rows"
+        );
+        let close_rect = picker.view.button(&mut cx, ids!(close_button)).area().rect(&cx);
+        if cfg!(target_os = "macos") {
+            assert!(
+                close_rect.pos.y >= 32.0,
+                "ReactionPicker close button must clear macOS traffic lights: {close_rect:?}"
+            );
+        }
+        assert!(
+            close_rect.pos.x + close_rect.size.x <= 600.0,
+            "ReactionPicker close button must stay inside viewport: {close_rect:?}"
+        );
     }
 }

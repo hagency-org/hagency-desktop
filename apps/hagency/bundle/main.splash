@@ -8127,7 +8127,7 @@ A.who_submit=fn(){
     if !a.ready {return}
     // The username typed is part of this one Add.
     let typed=A.who_typed()
-    if typed!=nil && H.who.picks.len()<64 {H.who.picks.push(typed) H.who.name=""}
+    if typed!=nil && H.who.picks.len()<64 {H.who.picks.push(typed) H.who.name="" A.who_search("") A.who_typing_show()}
     if a.kind=="publish" {A.pool_publish_quota() return}
     if a.kind=="amend" && v.publishedTokens!=nil {A.pool_succeed("amendment",v.publishedTokens,H.who.picks)}
 }

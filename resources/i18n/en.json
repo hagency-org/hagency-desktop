@@ -3486,5 +3486,9 @@
   "No retired Agents.": "No retired Agents.",
   "Retiring…": "Retiring…",
   "Retired (permanently stopped)": "Retired (permanently stopped)",
-  "Runs on another device under your account. Open details to move it here.": "Runs on another device under your account. Open details to move it here."
+  "Runs on another device under your account. Open details to move it here.": "Runs on another device under your account. Open details to move it here.",
+  "Untitled": "Untitled",
+  "No rooms or spaces found.": "No rooms or spaces found.",
+  "No matching rooms or spaces.": "No matching rooms or spaces.",
+  "Agents, resource pools and pending actions.": "Agents, resource pools and pending actions."
 }

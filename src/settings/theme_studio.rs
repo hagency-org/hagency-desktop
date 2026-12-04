@@ -18,12 +18,14 @@ pub enum ThemeStudioAction {
     },
 }
 
+const CAPTION_PADDING: f64 = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
+
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
     mod.widgets.ThemeStudio = #(ThemeStudio::register_widget(vm)) {
         ..mod.widgets.SolidView
-        width: Fill{max: 920} height: Fill flow: Down padding: 20 spacing: 12
+        width: Fill{max: 920} height: Fill flow: Down padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(CAPTION_PADDING) + 12 right: 20 bottom: 20 left: 20} spacing: 12
         show_bg: true draw_bg.color: RINX_PAGE
         header := View {width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 12
             RinxPageTitle {width: Fill text: #(crate::i18n::tr("Customize appearance")) i18n_text: "Customize appearance"}

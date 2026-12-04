@@ -31,12 +31,13 @@ script_mod! {
             margin: Inset{top: 15}
 
             reason_input := RobrixTextInput {
+                width: Fill
                 height: Fit { max: FitBound.Rel{base: Base.Full, factor: 0.5} }
                 is_multiline: true
                 submit_on_enter: true
                 empty_text: #(crate::i18n::tr("Reason (optional)")) i18n_empty_text: "Reason (optional)"
                 draw_text +: {
-                    text_style: REGULAR_TEXT {font_size: 11},
+                    text_style: REGULAR_TEXT {font_size: (11 * mod.widgets.RINX_TEXT_SCALE)},
                     color: mod.widgets.RINX_INK
                 }
             }
