@@ -789,12 +789,17 @@ script_mod! {
     }
     mod.widgets.SpaceManagementPanel = #(SpaceManagementPanel::register_widget(vm)) {
         ..mod.widgets.SolidView
-        width: Fill height: Fill flow: Down align: Align{x: 0.5} spacing: 0 padding: 0
+        width: Fill height: Fill flow: Down align: Align{x: 0.5} spacing: 0 padding: Inset{top: 32 left: 0 right: 0 bottom: 0}
         draw_bg.color: mod.widgets.RINX_PAGE
-        navigation := View {width: Fill height: (56 * mod.widgets.RINX_TEXT_SCALE) padding: Inset{left: 16 right: 16} spacing: 8 align: Align{y: 0.5}
-            close := Quiet {text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"}
-            Text {width: Fill align: Align{x: 0.5} text: #(crate::i18n::tr("Rooms and spaces")) i18n_text: "Rooms and spaces" draw_text.text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}
-            refresh := Quiet {text: #(crate::i18n::tr("Refresh")) i18n_text: "Refresh" spacing: 6 draw_icon +: {svg: ICON_ROTATE_CW color: mod.widgets.RINX_ACCENT} icon_walk: Walk{width: 16 height: 16}}
+        navigation := View {width: Fill height: (56 * mod.widgets.RINX_TEXT_SCALE) padding: Inset{left: 16 right: 16} flow: Overlay align: Align{y: 0.5}
+            View {width: Fill height: Fill flow: Right align: Align{x: 0.5 y: 0.5}
+                Text {width: Fit text: #(crate::i18n::tr("Rooms and spaces")) i18n_text: "Rooms and spaces" draw_text.text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}
+            }
+            View {width: Fill height: Fill flow: Right align: Align{y: 0.5}
+                close := Quiet {text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"}
+                View {width: Fill height: 1}
+                refresh := Quiet {width: (116 * mod.widgets.RINX_TEXT_SCALE) text: #(crate::i18n::tr("Refresh")) i18n_text: "Refresh" spacing: 6 draw_icon +: {svg: ICON_ROTATE_CW color: mod.widgets.RINX_ACCENT} icon_walk: Walk{width: 16 height: 16}}
+            }
         }
         body := View {width: Fill{max: 600} height: Fill flow: Down spacing: 16 padding: Inset{left: 20 right: 20 top: 8 bottom: 20}
             mode_bar := RoundedView {width: Fill height: Fit padding: 3 spacing: 2 draw_bg +: {color: mod.widgets.RINX_HOVER border_radius: 6}
@@ -2437,5 +2442,38 @@ mod tests {
         for note in [folder_note(&kept), folder_note(&unsupported), folder_note(&silent)] {
             assert_ne!(crate::i18n::tr(note), "", "{note}");
         }
+    }
+    #[test]
+    fn navigation_clears_window_controls_and_keeps_refresh_in_viewport() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let (mut cx, mut panel) = panel();
+        {
+            let pass = DrawPass::new(&mut cx);
+            pass.set_size(&mut cx, dvec2(1000.0, 720.0));
+            let mut list = DrawList2d::new(&mut cx);
+            let overlay = Overlay {
+                draw_list: DrawList::new(&mut cx),
+            };
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            overlay.begin(&mut cx2d);
+            cx2d.begin_root_turtle(dvec2(1000.0, 720.0), Layout::flow_overlay());
+            panel.draw_walk_all(&mut cx2d, &mut Scope::empty(), Walk::fixed(1000.0, 720.0));
+            overlay.end(&mut cx2d);
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        }
+        let close_rect = panel.view.button(&mut cx, ids!(close)).area().rect(&cx);
+        let refresh_rect = panel.view.button(&mut cx, ids!(refresh)).area().rect(&cx);
+        assert!(close_rect.pos.y >= 32.0, "Cancel must clear macOS traffic lights: {close_rect:?}");
+        assert!(refresh_rect.size.x >= 90.0, "Refresh button must keep usable width: {refresh_rect:?}");
+        assert!(
+            refresh_rect.pos.x + refresh_rect.size.x <= 1000.0,
+            "Refresh button must not clip past right edge: {refresh_rect:?}"
+        );
     }
 }

@@ -165,8 +165,8 @@ mod account_overlay {
                 agent_access_modal := Modal {can_dismiss: false content := AgentAccessPanel {}}
                 space_management_modal := Modal {can_dismiss: false content := SpaceManagementPanel {}}
                 hagency_management_modal := Modal {can_dismiss: false content := View {
-                    width: Fill height: Fill flow: Down
-                    close := RinxBackButton {}
+                    width: Fill height: Fill flow: Down padding: Inset{top: 32 left: 0 right: 0 bottom: 0}
+                    close := RinxBackButton {margin: Inset{left: 16 top: 8}}
                     management := HagencyPanel {}
                 }}
 

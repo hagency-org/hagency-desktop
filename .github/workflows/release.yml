@@ -362,6 +362,8 @@ jobs:
         # release machine builds with every core.
         run: |
           if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then unset CARGO_BUILD_JOBS; fi
+          # A restored Rust build cache on Windows can carry a dirty kernel checkout.
+          rm -rf target/octos-runtime/src
           cargo packager --manifest-path Cargo.toml --verbose --release --out-dir "$PWD/dist" --formats "$FORMATS"
       - name: Set aside the Octos kernel this job built
         id: built_kernel
