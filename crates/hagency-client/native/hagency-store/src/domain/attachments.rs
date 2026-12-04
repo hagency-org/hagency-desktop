@@ -32,20 +32,6 @@ pub struct AttachmentTicket {
     metadata: AttachmentMetadata,
 }
 impl AttachmentTicket {
-    pub(crate) fn queue_value(&self) -> serde_json::Value {
-        json!([
-            self.capability_digest,
-            self.route_digest,
-            self.source_scope,
-            self.source_sequence,
-            self.projection_sequence,
-            self.event_id,
-            self.sdk_identity,
-            self.manifest_id,
-            self.content_digest,
-            self.metadata
-        ])
-    }
     pub fn source_scope(&self) -> &MatrixIngressScope {
         &self.source_scope
     }
@@ -355,16 +341,5 @@ impl DomainRepository {
         now: u64,
     ) -> Result<hagency_core::attachments::AttachmentPage, Error> {
         visible(&self.db, cap, after, limit, now)
-    }
-}
-impl DomainRepository {
-    pub(crate) fn visible_attachments_clock(
-        &mut self,
-        cap: &RunnerCapability,
-        after: u64,
-        limit: usize,
-        time: impl FnOnce() -> Result<u64, Error>,
-    ) -> Result<hagency_core::attachments::AttachmentPage, Error> {
-        self.upload_transaction(time, |tx, now| visible(tx, cap, after, limit, now))
     }
 }

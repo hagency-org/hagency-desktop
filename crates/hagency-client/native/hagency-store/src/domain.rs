@@ -22,40 +22,29 @@ use serde_json::{Value, json};
 use std::{fs::File, path::Path};
 pub(crate) mod accounts;
 mod management_accounts;
-mod activity;
-pub use activity::{ActivityEvent, ActivityUpdate};
 mod agent_fences;
 mod agent_lifecycle;
-mod agent_message_leftovers;
-mod console_feed;
 mod web_catalog;
 pub mod coordinator;
 pub use agent_fences::{AgentFence, FenceReason};
-pub use agent_message_leftovers::{
-    DeliveryEventRow, NewOperatorMessage, OperatorMessage, SuppressOutcome, Suppression, Tombstone,
-};
 mod approvals;
-mod engagement_retention;
 mod engagement_terms;
 pub use approvals::card::PrivateApprovalCard;
 mod attachments;
 mod attempt_events;
-mod catalog_publication;
 pub use attachments::AttachmentTicket;
 pub use attempt_events::{
     AttemptClock, AttemptClockRow, AttemptEvent, AttemptEventRow, AttemptPhase,
     OVER_BUDGET_NOTICE_KIND, OverBudgetNotice, over_budget_notice_body,
 };
-pub use catalog_publication::{PublishedCatalog, publication_fingerprint};
 mod ceiling_alerts;
 pub use ceiling_alerts::{
-    ALERT_KIND_CEILING_OVERRUN, ALERT_KIND_OTHER, ALERT_KINDS, ALERT_STATUSES, AlertListFilter, AlertNote, AlertPatch, AlertStats, AlertTransition,
-    CeilingAlert, MAX_OPEN_CEILING_ALERTS, SweepOutcome, allowed_transitions,
+    ALERT_KIND_CEILING_OVERRUN, ALERT_KIND_OTHER, ALERT_KINDS, ALERT_STATUSES, AlertListFilter,
+    AlertNote, AlertPatch, AlertStats, AlertTransition, CeilingAlert, MAX_OPEN_CEILING_ALERTS,
+    SweepOutcome, allowed_transitions,
 };
-mod command_notices;
 mod conversation_lifecycle;
 mod conversations;
-mod delivery_feedback;
 mod directives;
 pub use directives::{
     SessionOverrides, THREAD_DIRECTIVE_OPERATOR_REFUSAL, ThreadDirective, ThreadMode, confirmation,
@@ -66,7 +55,6 @@ mod execution;
 mod graphs;
 mod matrix_routes;
 mod messages;
-pub use engagement_retention::{ENDED_LIMIT, EngagementPruneOutcome, EngagementRetentionStatus};
 pub use engagement_terms::{AgentDefinition, RoleOffer, WhitelistEntry};
 pub use execution::{
     EXECUTION_RETENTION_BATCH, EXECUTION_RETENTION_DISPATCHES, EXECUTION_RETENTION_ROWS,
@@ -79,24 +67,12 @@ pub use operator_tasks::{
     MAX_TASK_COMMENTS, MAX_TASK_PAGE, OperatorTask, OperatorTaskComment, TASK_GRANULARITIES,
     TASK_PRIORITIES, TASK_STATUSES, TaskFilters, operator_transitions,
 };
-mod invites;
-pub use invites::PendingInvite;
-mod offer_book;
-pub use offer_book::{Contribution, OfferBook, OfferResource, OfferRole, OfferServing, Preview};
 mod outcome_resolution;
-mod owned_completion;
 mod owned_dispatch;
 mod stopped_inspection;
 pub use outcome_resolution::{OutcomeAction, OutcomeResolution};
-pub(crate) mod joined_rooms;
-pub(crate) mod owner_anchors;
-mod provision_runtime;
 mod quota_holds;
-mod reminders;
-mod room_trust;
-pub use reminders::{Reminder, ReminderReceipt, ReminderSweep};
 mod side_registration;
-pub use owned_completion::OwnedCompletion;
 pub use owned_dispatch::{
     OwnedClaimProfile, OwnedClaimRoom, OwnedDispatchScope, OwnedFailure, OwnedObservation,
 };
@@ -104,26 +80,17 @@ pub use peers::{
     PEER_RECEIPT_CEILING, PEER_RETENTION_CEILING, PEER_RETENTION_FLOOR, PeerRetentionStatus,
     PeerSweepOutcome,
 };
-pub use provision_runtime::{OwnedProvisionScope, OwnedRuntimeLease};
 pub use side_registration::{IssueSideRegistration, IssueSideRegistrationRequest, SideCredential};
 pub(crate) mod file_delivery;
 mod peers;
-pub(crate) mod received_files;
 mod replies;
 pub(crate) mod resource_configuration;
 pub(crate) mod resource_publication;
-mod side_budget;
-pub use side_budget::{SideBudget, SideCommitment, UsageTotals};
 mod side_lifecycle;
 pub use side_lifecycle::{Credential, Representative, SideProjectRecord, SideRecord};
 mod task_intents;
-pub(crate) mod uploads;
 mod usage;
-pub use uploads::{UploadAdmission, UploadClaim, UploadIdentity, UploadPreparation, UploadSend};
 mod verified_ingress;
-pub use delivery_feedback::{
-    DeliveryFeedback, DeliveryWarning, DirectTarget, MentionState, MentionTarget,
-};
 pub use usage::{
     CeilingReport, KnownTokens, MAX_ENGAGEMENT_USAGE_PERIODS, MAX_ENGAGEMENT_USAGE_SOURCES,
     MAX_SOURCE_USAGE_RECEIPTS, MAX_USAGE_PERIODS, MAX_USAGE_RECEIPTS, MAX_USAGE_SOURCES,
@@ -136,7 +103,6 @@ pub struct DomainRepository {
     db: Connection,
     _ownership: File,
     approval_owner: std::sync::Arc<()>,
-    warm_scopes: std::collections::BTreeMap<String, OwnedProvisionScope>,
     _legacy_writer: Option<hagency_platform::legacy_writer::LegacyWriterAdmission>,
 }
 /// Current domain schema version (the last sequential migration).
@@ -518,45 +484,6 @@ fn read_resource(db: &Connection, id: &str) -> Result<Resource, Error> {
         .ok_or(Error::NotFound)?;
     Ok(serde_json::from_str(&value)?)
 }
-/// One row of the read-only agent roster (ADR-126, widened by board #22):
-/// one row per AGENT — the TS roster is keyed by agent name
-/// (`backend-v2.js:11696` serializes every record), so the derivation groups
-/// the engagement projections by `agent_name` and every agent the service
-/// knows appears, including one whose engagements all ended. Exactly these
-/// nine scalar keys — no credential home, workspace path, tmux target or
-/// nested object can travel inside one. `online` is REAL worker state: a
-/// live dispatch (`leased`/`started`/`parked`) in one of the agent's
-/// sessions. `last_seen_ms` is the newest `runner_attempts.created_at` the
-/// agent produced — null, never zero, when it never attempted.
-#[derive(Debug, Clone, Serialize)]
-pub struct AgentRosterRow {
-    pub name: String,
-    pub framework: String,
-    pub role: String,
-    pub state: EngagementState,
-    pub engagement_id: String,
-    pub requested_tokens: u64,
-    pub online: bool,
-    pub last_seen_ms: Option<u64>,
-    pub last_activity_ms: Option<u64>,
-    /// The live dispatch's own word, separate from `state` (the engagement
-    /// lifecycle word): `running` (started), `waiting_approval` (parked),
-    /// `starting` (leased). `None` means native's dispatch record shows no
-    /// live dispatch — said as unknown, never guessed as `idle`.
-    pub liveness: Option<String>,
-    /// Tokens the agent's engagements were observed to consume:
-    /// `usage_sources.latest_counts` display volume summed the way the usage
-    /// report sums it. `None` when nothing was measured — unknown, not zero.
-    pub consumed: Option<u64>,
-    /// ADR-186 §B: the engagement holds an open quota hold — its allocation
-    /// is used up, the running turn finishes and nothing new is dispatched.
-    pub quota_paused: bool,
-    /// The operator's durable stop (`agent_lifecycle`, TS's `manualDown`):
-    /// the engagement's newest lifecycle row is stopped-and-not-restarted.
-    /// Roster-internal — it shapes `liveness`, and is deliberately NOT a
-    /// wire key (the console client refuses any key outside its eleven).
-    pub manual_down: bool,
-}
 /// One console engagement row (board #60 item 3). The label the triage list
 /// already rendered, plus the figures TS's `/api/engagements`
 /// (`backend-v2.js:14964-14975`) carries and native was dropping:
@@ -637,48 +564,6 @@ pub struct RuntimeProfileRole {
 pub struct RuntimeProfile {
     pub primary: Option<RuntimeProfileRole>,
     pub supervisor: Option<RuntimeProfileRole>,
-}
-/// One row of the read-only agent detail (board #22, TS `backend-v2.js:12155`
-/// `GET /api/agents/:name`): the agent-keyed identity plus the resource it
-/// works from, the rooms its sessions bind, its current (live) dispatch and
-/// its recent tasks. Scalar keys and two bounded lists of flat objects —
-/// no config payload, credential home or workspace path can travel inside.
-/// `engagements` counts every engagement the agent ever held, so an agent
-/// whose work all ended is still fully described.
-#[derive(Debug, Clone, Serialize)]
-pub struct AgentDetailRoom {
-    pub session_id: String,
-    pub room_id: String,
-    pub dispatch_state: Option<String>,
-    pub dispatch_id: Option<String>,
-}
-/// The read-only agent detail (board #22, TS `backend-v2.js:12155`
-/// `GET /api/agents/:name`): the agent-keyed identity plus the resource it
-/// works from, the rooms its sessions bind, its current (live) dispatch and
-/// its recent tasks. Scalar keys and two bounded lists of flat objects —
-/// no config payload, credential home or workspace path can travel inside.
-/// `engagements` counts every engagement the agent ever held, so an agent
-/// whose work all ended is still fully described.
-#[derive(Debug, Clone, Serialize)]
-pub struct AgentDetail {
-    pub name: String,
-    pub framework: String,
-    pub role: String,
-    pub state: EngagementState,
-    pub engagement_id: String,
-    pub requested_tokens: u64,
-    pub online: bool,
-    pub last_seen_ms: Option<u64>,
-    pub resource_id: String,
-    pub project_id: String,
-    pub engagements: u64,
-    pub rooms: Vec<AgentDetailRoom>,
-    pub dispatch: Option<AgentDetailRoom>,
-    pub tasks: Vec<hagency_core::tasks::Task>,
-    /// Board #53: this agent's self-reminders (every engagement the agent name
-    /// holds), oldest first. The reminder's `msg` is the agent's own text; no
-    /// credential or workspace path travels inside.
-    pub reminders: Vec<Reminder>,
 }
 fn role_available(db: &Connection, role: &str, fleet: Option<&str>) -> Result<bool, Error> {
     qualification::check_role(role)?;
@@ -1498,7 +1383,6 @@ impl DomainRepository {
             db: database.connection,
             _ownership: database.ownership,
             approval_owner: std::sync::Arc::new(()),
-            warm_scopes: std::collections::BTreeMap::new(),
             _legacy_writer: legacy_writer,
         })
     }
@@ -2048,265 +1932,6 @@ impl DomainRepository {
     /// (`backend-v2.js:11696`), so the derivation groups the engagement
     /// projections (ANY state, including ended ones) by `agent_name` and an
     /// agent whose engagements all ended still appears. The representative
-    /// engagement is the most-live one (active > reserved > pending > ended),
-    /// newest id among ties, so `engagement_id` targets a live engagement
-    /// whenever the agent has one and the lifecycle routes keep working.
-    /// `online` is REAL worker state: a live dispatch
-    /// (`leased`/`started`/`parked`, mirroring the TS delivery-state's
-    /// started/parked/leased online rule, `backend-v2.js:6854-6855`) in one
-    /// of the agent's sessions. `last_seen_ms` is the newest
-    /// `runner_attempts.created_at` across ALL the agent's engagements —
-    /// null, never zero, when the agent never attempted; `last_activity_ms`
-    /// keeps the representative engagement's own newest attempt clock.
-    /// Bounded to one read of at most 100 agents, ordered by name.
-    pub fn agent_roster(&self) -> Result<Vec<AgentRosterRow>, Error> {
-        let mut query = self.db.prepare(
-            "SELECT e.projection,r.config, \
-             EXISTS(SELECT 1 FROM runner_sessions s JOIN runner_dispatches d ON d.session_id=s.id \
-              JOIN engagements e2 ON e2.id=s.engagement_id \
-              WHERE json_extract(e2.projection,'$.agentName')=json_extract(e.projection,'$.agentName') \
-              AND d.state IN ('leased','started','parked')), \
-             (SELECT MAX(a.created_at) FROM runner_sessions s \
-              JOIN runner_dispatches d ON d.session_id=s.id \
-              JOIN runner_attempts a ON a.dispatch_id=d.id \
-              JOIN engagements e2 ON e2.id=s.engagement_id \
-              WHERE json_extract(e2.projection,'$.agentName')=json_extract(e.projection,'$.agentName')), \
-             (SELECT MAX(a.created_at) FROM runner_sessions s \
-              JOIN runner_dispatches d ON d.session_id=s.id \
-              JOIN runner_attempts a ON a.dispatch_id=d.id WHERE s.engagement_id=e.id), \
-             (SELECT EXISTS(SELECT 1 FROM agent_lifecycle l JOIN engagements e4 ON e4.id=l.engagement_id \
-               WHERE json_extract(e4.projection,'$.agentName')=json_extract(e.projection,'$.agentName') \
-               AND l.stopped_at IS NOT NULL AND l.started_at IS NULL)), \
-             (SELECT d.state FROM runner_sessions s JOIN runner_dispatches d ON d.session_id=s.id \
-               JOIN engagements e2 ON e2.id=s.engagement_id \
-               WHERE json_extract(e2.projection,'$.agentName')=json_extract(e.projection,'$.agentName') \
-               AND d.state IN ('leased','started','parked') \
-               ORDER BY CASE d.state WHEN 'started' THEN 3 WHEN 'parked' THEN 2 ELSE 1 END DESC, d.id LIMIT 1), \
-             (SELECT CASE \
-               WHEN COUNT(*)=0 THEN NULL \
-               WHEN MIN(CASE WHEN json_extract(u.latest_counts,'$.input') IS NULL \
-                              OR json_extract(u.latest_counts,'$.output') IS NULL \
-                              OR json_extract(u.latest_counts,'$.cacheWrite') IS NULL \
-                              OR json_extract(u.latest_counts,'$.cacheRead') IS NULL \
-                             THEN 0 ELSE 1 END)=0 THEN NULL \
-               ELSE SUM(json_extract(u.latest_counts,'$.input') + json_extract(u.latest_counts,'$.output') \
-               + json_extract(u.latest_counts,'$.cacheWrite') + json_extract(u.latest_counts,'$.cacheRead')) END \
-              FROM usage_sources u JOIN engagements e3 ON e3.id=u.engagement_id \
-              WHERE json_extract(e3.projection,'$.agentName')=json_extract(e.projection,'$.agentName')) \
-             FROM engagements e JOIN resources r ON r.id=e.resource_id \
-             WHERE NOT EXISTS (SELECT 1 FROM engagements b \
-              WHERE json_extract(b.projection,'$.agentName')=json_extract(e.projection,'$.agentName') \
-              AND (CASE b.state WHEN 'active' THEN 3 WHEN 'reserved' THEN 2 WHEN 'pending' THEN 1 ELSE 0 END,b.id) \
-               > (CASE e.state WHEN 'active' THEN 3 WHEN 'reserved' THEN 2 WHEN 'pending' THEN 1 ELSE 0 END,e.id)) \
-             ORDER BY json_extract(e.projection,'$.agentName') LIMIT 100",
-        )?;
-        query
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, bool>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                    row.get::<_, Option<i64>>(4)?,
-                    row.get::<_, bool>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<i64>>(7)?,
-                ))
-            })?
-            .map(|row| {
-                let (
-                    projection,
-                    config,
-                    online,
-                    last_seen,
-                    last_activity,
-                    manual_down,
-                    dispatch,
-                    consumed,
-                ) = row?;
-                let engagement: Engagement = serde_json::from_str(&projection)?;
-                let resource: Resource = serde_json::from_str(&config)?;
-                // TS `serializeAgent` (`backend-v2.js:6846-6848`) picks the
-                // agent-machine word: `agent.manualDown ? 'stopped' : ... :
-                // queued ? 'queued' : 'idle'`. Native's durable equivalent of
-                // `manualDown` is the `agent_lifecycle` row
-                // (`agent_lifecycle.rs:134`, read as `started_at IS NULL`),
-                // and the live dispatch supplies the working words. A stopped
-                // agent that still has a live dispatch row is reported
-                // stopped: the operator's decision outranks work the stop is
-                // still fencing.
-                // A deployed, unstopped engagement is SERVING — TS's
-                // `machine.online`, the word the retained roster shows for it
-                // (`workforce/page.jsx:446`). The live run reported exactly
-                // these agents as Unknown (board #106), so the serving case is
-                // named `running` rather than left null; an engagement that is
-                // not `active` (pending/reserved) has no worker yet and stays
-                // unknown — never an invented word.
-                let serving = engagement.state == EngagementState::Active && !manual_down;
-                let liveness = match (manual_down, dispatch.as_deref()) {
-                    (true, _) => Some("stopped".to_owned()),
-                    (false, Some("started")) => Some("running".to_owned()),
-                    (false, Some("parked")) => Some("waiting_approval".to_owned()),
-                    (false, Some("leased")) => Some("starting".to_owned()),
-                    (false, None) if serving => Some("running".to_owned()),
-                    // A live row native has no word for (queued, or an
-                    // outcome the operator still owns), or an engagement with
-                    // no worker at all: said as unknown, never guessed.
-                    (false, _) => None,
-                };
-                // TS `online` is worker liveness, not "a dispatch happens to
-                // be live" (`backend-v2.js:6789,6802`): a serving agent
-                // between dispatches is Online, which is the other half of
-                // what the live run reported (board #106).
-                let online = online || serving;
-                let quota_paused = quota_holds::paused(&self.db, &engagement.id)?;
-                Ok(AgentRosterRow {
-                    name: engagement.agent_name.as_str().to_owned(),
-                    framework: resource.framework,
-                    role: engagement.role,
-                    state: engagement.state,
-                    engagement_id: engagement.id,
-                    requested_tokens: u64::from(engagement.requested_tokens),
-                    online,
-                    last_seen_ms: last_seen.and_then(|v| u64::try_from(v).ok()),
-                    last_activity_ms: last_activity.and_then(|v| u64::try_from(v).ok()),
-                    liveness,
-                    manual_down,
-                    consumed: consumed.and_then(|v| u64::try_from(v).ok()),
-                    quota_paused,
-                })
-            })
-            .collect()
-    }
-    /// The read-only agent detail (board #22, TS `backend-v2.js:12155`):
-    /// `None` when no engagement names the agent (the route's 404), else the
-    /// agent-keyed identity — the same most-live representative engagement
-    /// the roster picks — plus the resource id, project id, the rooms its
-    /// sessions bind (each with its live dispatch state when one exists),
-    /// the current live dispatch across ALL the agent's sessions, and the
-    /// agent's ten most recently touched tasks. Same online/last-seen
-    /// derivation as the roster: one transaction-consistent read, never a
-    /// second arithmetic path.
-    pub fn agent_detail(&self, name: &str) -> Result<Option<AgentDetail>, Error> {
-        let Some(rep) = self
-            .db
-            .query_row(
-                "SELECT e.projection,r.config,e.resource_id,e.project_id FROM engagements e \
-                 JOIN resources r ON r.id=e.resource_id \
-                 WHERE json_extract(e.projection,'$.agentName')=?1 \
-                 ORDER BY CASE e.state WHEN 'active' THEN 3 WHEN 'reserved' THEN 2 \
-                  WHEN 'pending' THEN 1 ELSE 0 END DESC, e.id DESC LIMIT 1",
-                [name],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                },
-            )
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        let (projection, config, resource_id, project_id) = rep;
-        let engagement: Engagement = serde_json::from_str(&projection)?;
-        let resource: Resource = serde_json::from_str(&config)?;
-        let count: i64 = self.db.query_row(
-            "SELECT COUNT(*) FROM engagements WHERE json_extract(projection,'$.agentName')=?1",
-            [name],
-            |row| row.get(0),
-        )?;
-        let online: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runner_sessions s JOIN runner_dispatches d ON d.session_id=s.id \
-             JOIN engagements e ON e.id=s.engagement_id \
-             WHERE json_extract(e.projection,'$.agentName')=?1 AND d.state IN ('leased','started','parked'))",
-            [name],
-            |row| row.get(0),
-        )?;
-        let last_seen_ms: Option<u64> = self
-            .db
-            .query_row(
-                "SELECT MAX(a.created_at) FROM runner_sessions s JOIN runner_dispatches d ON d.session_id=s.id \
-                 JOIN runner_attempts a ON a.dispatch_id=d.id JOIN engagements e ON e.id=s.engagement_id \
-                 WHERE json_extract(e.projection,'$.agentName')=?1",
-                [name],
-                |row| row.get::<_, Option<i64>>(0),
-            )?
-            .and_then(|v| u64::try_from(v).ok());
-        let mut rooms_query = self.db.prepare(
-            "SELECT s.id,json_extract(s.binding,'$.room_id'), \
-             (SELECT d.state FROM runner_dispatches d WHERE d.session_id=s.id \
-              AND d.state IN ('leased','started','parked') LIMIT 1), \
-             (SELECT d.id FROM runner_dispatches d WHERE d.session_id=s.id \
-              AND d.state IN ('leased','started','parked') LIMIT 1) \
-             FROM runner_sessions s JOIN engagements e ON e.id=s.engagement_id \
-             WHERE json_extract(e.projection,'$.agentName')=?1 ORDER BY s.id LIMIT 100",
-        )?;
-        let rooms: Vec<AgentDetailRoom> = rooms_query
-            .query_map([name], |row| {
-                Ok(AgentDetailRoom {
-                    session_id: row.get(0)?,
-                    room_id: row.get(1)?,
-                    dispatch_state: row.get(2)?,
-                    dispatch_id: row.get(3)?,
-                })
-            })?
-            .collect::<Result<_, _>>()?;
-        let dispatch: Option<AgentDetailRoom> = rooms
-            .iter()
-            .find(|room| room.dispatch_state.is_some())
-            .cloned();
-        let mut tasks_query = self.db.prepare(
-            "SELECT t.config FROM canonical_tasks t JOIN runner_sessions s ON s.id=t.session_id \
-             JOIN engagements e ON e.id=s.engagement_id \
-             WHERE json_extract(e.projection,'$.agentName')=?1 \
-             ORDER BY json_extract(t.config,'$.updated_at') DESC, t.id LIMIT 10",
-        )?;
-        let tasks: Vec<hagency_core::tasks::Task> = tasks_query
-            .query_map([name], |row| row.get::<_, String>(0))?
-            .map(|row| Ok(serde_json::from_str(&row?)?))
-            .collect::<Result<_, Error>>()?;
-        // Board #53: the agent's own reminders, oldest first, across every
-        // engagement the agent name holds. Bounded to 100 rows, matching the
-        // rooms list's own bound.
-        let mut reminders_query = self.db.prepare(
-            "SELECT r.id,r.engagement_id,r.session_id,r.msg,r.created_at,r.fire_at,r.fired_at \
-             FROM reminders r JOIN engagements e ON e.id=r.engagement_id \
-             WHERE json_extract(e.projection,'$.agentName')=?1 ORDER BY r.id LIMIT 100",
-        )?;
-        let reminders: Vec<Reminder> = reminders_query
-            .query_map([name], |row| {
-                Ok(Reminder {
-                    id: row.get(0)?,
-                    engagement_id: row.get(1)?,
-                    session_id: row.get(2)?,
-                    msg: row.get(3)?,
-                    created_at: row.get(4)?,
-                    fire_at: row.get(5)?,
-                    fired_at: row.get(6)?,
-                })
-            })?
-            .collect::<Result<_, _>>()?;
-        Ok(Some(AgentDetail {
-            name: engagement.agent_name.as_str().to_owned(),
-            framework: resource.framework,
-            role: engagement.role,
-            state: engagement.state,
-            engagement_id: engagement.id,
-            requested_tokens: u64::from(engagement.requested_tokens),
-            online,
-            last_seen_ms,
-            resource_id,
-            project_id,
-            engagements: u64::try_from(count).unwrap_or_default(),
-            rooms,
-            dispatch,
-            tasks,
-            reminders,
-        }))
-    }
     /// The agent's launch runtime profile (board #49, TS `backend-v2.js:12344`
     /// `GET /api/agents/:name/launch-env`): the profile of the resource the
     /// agent's representative engagement works from, projected into the TS
@@ -2833,100 +2458,6 @@ impl DomainRepository {
             )
             .optional()?
             .and_then(|(owner, room)| owner.zip(room)))
-    }
-    /// ADR-187 §C: an owner's pinned anchor, if any (read-only).
-    pub fn owner_anchor(&self, owner: &str) -> Result<Option<owner_anchors::OwnerAnchor>, Error> {
-        owner_anchors::get(&self.db, owner)
-    }
-    pub fn owner_anchors(&self) -> Result<Vec<owner_anchors::OwnerAnchor>, Error> {
-        owner_anchors::list(&self.db)
-    }
-    /// ADR-187 §C: the key the homeserver reports now, against the pin.
-    pub fn observe_owner_anchor(
-        &mut self,
-        owner: &str,
-        key: &str,
-        now: u64,
-    ) -> Result<owner_anchors::OwnerAnchor, Error> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = owner_anchors::observe(&tx, owner, key, now);
-        // A refused key still records the mismatch for the operator.
-        tx.commit()?;
-        result
-    }
-    /// ADR-188: the engagement's joined rooms that are not retired.
-    pub fn joined_rooms(&self, engagement: &str) -> Result<Vec<joined_rooms::JoinedRoom>, Error> {
-        joined_rooms::live(&self.db, engagement)
-    }
-    pub fn joined_room(
-        &self,
-        engagement: &str,
-        room: &str,
-    ) -> Result<Option<joined_rooms::JoinedRoom>, Error> {
-        joined_rooms::get(&self.db, engagement, room)
-    }
-    /// ADR-188 §2: the agent joined `room` by invitation.
-    pub fn record_joined_room(
-        &mut self,
-        engagement: &str,
-        room: &str,
-        now: u64,
-    ) -> Result<joined_rooms::JoinedRoom, Error> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = joined_rooms::record(&tx, engagement, room, now)?;
-        tx.commit()?;
-        Ok(result)
-    }
-    pub fn set_joined_room_state(
-        &mut self,
-        engagement: &str,
-        room: &str,
-        state: joined_rooms::JoinedRoomState,
-        now: u64,
-    ) -> Result<joined_rooms::JoinedRoom, Error> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = joined_rooms::set_state(&tx, engagement, room, state, now)?;
-        tx.commit()?;
-        Ok(result)
-    }
-    /// ADR-188 §3: a repeat of the notice, at most once per gap.
-    pub fn claim_joined_room_renotice(
-        &mut self,
-        engagement: &str,
-        room: &str,
-        now: u64,
-        not_before: u64,
-    ) -> Result<bool, Error> {
-        joined_rooms::claim_renotice(&self.db, engagement, room, now, not_before)
-    }
-    /// ADR-188 §3: true only for the first caller; that caller posts the notice.
-    pub fn claim_joined_room_notice(
-        &mut self,
-        engagement: &str,
-        room: &str,
-        now: u64,
-    ) -> Result<bool, Error> {
-        joined_rooms::claim_notice(&self.db, engagement, room, now)
-    }
-    /// ADR-187 §C: the operator's explicit re-pin.
-    pub fn repin_owner_anchor(
-        &mut self,
-        owner: &str,
-        key: &str,
-        now: u64,
-    ) -> Result<owner_anchors::OwnerAnchor, Error> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = owner_anchors::repin(&tx, owner, key, now)?;
-        tx.commit()?;
-        Ok(result)
     }
     pub fn pending_unattached_retirements(&self, fleet_id: &str) -> Result<Vec<String>, Error> {
         self.pending_retirements(fleet_id, true)

@@ -2,6 +2,8 @@
 //! Descriptor provenance must come from an authenticated encrypted Matrix event.
 mod descriptor;
 pub use descriptor::Descriptor;
+mod media_id;
+pub use media_id::{MediaId, MediaIdError};
 pub mod mime;
 use hagency_files::Snapshot;
 use matrix_sdk_crypto::{AttachmentDecryptor, AttachmentEncryptor};

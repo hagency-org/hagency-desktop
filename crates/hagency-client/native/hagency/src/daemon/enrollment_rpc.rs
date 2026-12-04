@@ -43,7 +43,7 @@ pub struct Status {
 #[derive(Default)]
 pub struct EnrollmentControl {
     phase: AtomicU8,
-    cancelled: hagency_matrix::CancellationToken,
+    cancelled: tokio_util::sync::CancellationToken,
     registered: Mutex<Option<crate::native_owner::NativeOwner>>,
     custody: Mutex<Option<Arc<super::auth::SdkCustody>>>,
 }

@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 
 #[path = "web_connections/maintenance.rs"]
 mod maintenance;
+#[path = "web_connections/palpo_import.rs"]
+mod palpo_import;
+#[path = "web_connections/whoami.rs"]
+mod whoami;
 pub use maintenance::{
     NativeConnectionRegistration, WebConnectionEdit, WebConnectionReview,
     WebConnectionReviewSummary,

@@ -19,11 +19,6 @@ pub struct SettlementCommand {
     pub(crate) usage: FinalUsage,
     pub(crate) gate: crate::ResourcePublicationCommand,
 }
-impl SettlementCommand {
-    pub(crate) fn weight(&self) -> Result<u32, Error> {
-        u32::try_from(serialize(&self.usage)?.len() + 256).map_err(|_| Error::Capacity)
-    }
-}
 impl DomainRepository {
     pub fn settle_coordinator_agent(
         &mut self,

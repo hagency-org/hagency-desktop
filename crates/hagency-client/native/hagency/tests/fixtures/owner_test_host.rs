@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Command::Serve { state_dir, listen } => {
                 let host = hagency::owner_host::OwnerHost::open(&state_dir, listen)?;
-                let cancel = hagency_matrix::CancellationToken::new();
+                let cancel = tokio_util::sync::CancellationToken::new();
                 let signal = cancel.clone();
                 tokio::spawn(async move {
                     #[cfg(unix)]

@@ -4,69 +4,50 @@ pub use domain::resource_configuration::{
     CeilingAmendmentResult, CeilingChange, ProfileChange, ResourceConfigurationAccess,
     ResourceConfigurationCommand, ResourceConfigurationResult, ResourceEngagementChange,
 };
-pub mod agent_home;
-pub mod backup;
 mod database;
 mod domain;
 pub mod installation_authority;
 pub use domain::DOMAIN_SCHEMA_VERSION;
 pub use domain::coordinator;
-pub use domain::joined_rooms::{JoinedRoom, JoinedRoomState, MAX_JOINED_ROOMS};
-pub use domain::owner_anchors::OwnerAnchor;
 mod domain_worker;
 pub mod management;
 pub mod private;
-pub mod task_context;
 pub use domain::PrivateApprovalCard;
 pub use domain::StaleMatrixSessionReceipt;
 pub use domain::resource_publication::{
     ResourcePublicationAccess, ResourcePublicationCommand, ResourcePublicationResult,
     ResourcePublicationRetirement, resource_publication_revision,
 };
-pub use domain::uploads::UploadSettlement;
 pub use domain::{
-    ALERT_KIND_CEILING_OVERRUN, ALERT_KIND_OTHER, ALERT_KINDS, ALERT_STATUSES, ActivityEvent, ActivityUpdate, AgentDefinition, AgentDetail, AgentDetailRoom,
-    AgentFence, AgentRosterRow, AlertListFilter, AlertNote, AlertPatch, AlertStats,
-    AlertTransition, AttachmentTicket, AttemptClock, AttemptClockRow, AttemptEvent,
-    AttemptEventRow, AttemptPhase, CeilingAlert, CeilingReport, Contribution, CorpusSweepOutcome,
-    Credential, DeliveryEventRow, DomainRepository, ENDED_LIMIT, EXECUTION_RETENTION_BATCH,
-    EXECUTION_RETENTION_DISPATCHES, EXECUTION_RETENTION_ROWS, Effect, EffectOutcome, EffectState,
-    EngagementLabel, EngagementPruneOutcome, EngagementRetentionStatus, ExecutionPruneOutcome,
-    FenceReason, IssueSideRegistration, IssueSideRegistrationRequest, KnownTokens,
-    MAX_ENGAGEMENT_USAGE_PERIODS, MAX_ENGAGEMENT_USAGE_SOURCES, MAX_OPEN_CEILING_ALERTS,
-    MAX_SOURCE_USAGE_RECEIPTS, MAX_TASK_COMMENTS, MAX_TASK_PAGE, MAX_USAGE_PERIODS,
-    MAX_USAGE_RECEIPTS, MAX_USAGE_SOURCES, MESSAGE_RETENTION_FLOOR, NewOperatorMessage,
-    OVER_BUDGET_NOTICE_KIND, OfferBook, OfferResource, OfferRole, OfferServing, OperatorMessage,
-    OperatorTask, OperatorTaskComment, OverBudgetNotice, OwnedClaimProfile, OwnedClaimRoom,
-    OwnedCompletion, OwnedDispatchScope, OwnedFailure, OwnedObservation, OwnedProvisionScope,
-    OwnedRuntimeLease, PEER_RECEIPT_CEILING, PEER_RETENTION_CEILING, PEER_RETENTION_FLOOR,
-    PeerRetentionStatus, PeerSweepOutcome, PendingInvite, Preview, ProjectSide, QuotaStatus,
-    Reminder, ReminderReceipt, ReminderSweep, Representative, RetentionStatus, RoleOffer,
-    RuntimeProfile, RuntimeProfileRole, SideBudget, SideCommitment, SideCredential, SideProject,
-    SideProjectRecord, SideRecord, SourceUsage, SuppressOutcome, Suppression, SweepOutcome,
-    TASK_GRANULARITIES, TASK_PRIORITIES, TASK_STATUSES, TaskFilters, Tombstone, UploadAdmission,
-    UploadClaim, UploadIdentity, UploadPreparation, UploadSend, UsageCeiling, UsageEvidence,
-    UsagePeriod, UsagePeriodKind, UsageReceipt, UsageReport, UsageSource, UsageSummary,
-    UsageTotals, WhitelistEntry, allowed_transitions, operator_transitions,
-    over_budget_notice_body,
+    ALERT_KIND_CEILING_OVERRUN, ALERT_KIND_OTHER, ALERT_KINDS, ALERT_STATUSES, AgentDefinition,
+    AgentFence, AlertListFilter, AlertNote, AlertPatch, AlertStats, AlertTransition,
+    AttachmentTicket, AttemptClock, AttemptClockRow, AttemptEvent, AttemptEventRow, AttemptPhase,
+    CeilingAlert, CeilingReport, CorpusSweepOutcome, Credential, DomainRepository,
+    EXECUTION_RETENTION_BATCH, EXECUTION_RETENTION_DISPATCHES, EXECUTION_RETENTION_ROWS, Effect,
+    EffectOutcome, EffectState, EngagementLabel, ExecutionPruneOutcome, FenceReason,
+    IssueSideRegistration, IssueSideRegistrationRequest, KnownTokens, MAX_ENGAGEMENT_USAGE_PERIODS,
+    MAX_ENGAGEMENT_USAGE_SOURCES, MAX_OPEN_CEILING_ALERTS, MAX_SOURCE_USAGE_RECEIPTS,
+    MAX_TASK_COMMENTS, MAX_TASK_PAGE, MAX_USAGE_PERIODS, MAX_USAGE_RECEIPTS, MAX_USAGE_SOURCES,
+    MESSAGE_RETENTION_FLOOR, OVER_BUDGET_NOTICE_KIND, OperatorTask, OperatorTaskComment,
+    OverBudgetNotice, OwnedClaimProfile, OwnedClaimRoom, OwnedDispatchScope, OwnedFailure,
+    OwnedObservation, PEER_RECEIPT_CEILING, PEER_RETENTION_CEILING, PEER_RETENTION_FLOOR,
+    PeerRetentionStatus, PeerSweepOutcome, ProjectSide, QuotaStatus, Representative,
+    RetentionStatus, RoleOffer, RuntimeProfile, RuntimeProfileRole, SideCredential, SideProject,
+    SideProjectRecord, SideRecord, SourceUsage, SweepOutcome, TASK_GRANULARITIES, TASK_PRIORITIES,
+    TASK_STATUSES, TaskFilters, UsageCeiling, UsageEvidence, UsagePeriod, UsagePeriodKind,
+    UsageReceipt, UsageReport, UsageSource, UsageSummary, WhitelistEntry, allowed_transitions,
+    operator_transitions, over_budget_notice_body,
 };
-pub use domain::{DeliveryFeedback, DeliveryWarning, DirectTarget, MentionState, MentionTarget};
 pub use domain::{OutcomeAction, OutcomeResolution};
-pub use domain::{PublishedCatalog, publication_fingerprint};
 pub use domain::{
     SessionOverrides, THREAD_DIRECTIVE_OPERATOR_REFUSAL, ThreadDirective, ThreadMode, confirmation,
     parse,
 };
 pub use domain_worker::DomainStore;
-pub mod outbound;
-mod repository;
 mod shutdown;
-mod worker;
-pub use repository::Repository;
 pub use shutdown::{
     NativeWriterObservation, NativeWriterUnavailable, ShutdownOutcome, ShutdownSnapshot,
 };
-pub use worker::Store;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -171,17 +152,6 @@ pub enum Error {
     #[error("serialization error")]
     Json(#[from] serde_json::Error),
 }
-
-// Separate file-event custody; no Matrix acknowledgement proof constructor.
-pub use domain::file_delivery::{
-    FileDeliveryAdmission, FileDeliveryIdentity, FileDeliverySettlement, FilePublicationClaim,
-    FilePublicationSend,
-};
-
-// Original local cache association; none of these values is SDK/file proof.
-pub use domain::received_files::{
-    ReceiveAdmission, ReceiveIdentity, ReceiveReservation, ReceiveWrite,
-};
 
 // Original one-shot router response authority; no native application proof.
 pub use domain::{

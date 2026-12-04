@@ -8,8 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [package.metadata.cargo-machete]
-# Shared TLS fixtures are imported from hagency-matrix/tests/common with #[path].
-ignored = ["tokio-rustls"]
+ignored = []
 
 [features]
 shared-budget-execution = ["agent-budget", "shared-context", "hagency-store/shared-budget-execution"]
@@ -35,22 +34,16 @@ hagency-agent-local = { path = "../hagency-agent-local" }
 hagency-core.workspace = true
 hagency-store.workspace = true
 hagency-platform.workspace = true
-hagency-execution.workspace = true
-hagency-matrix.workspace = true
-hagency-palpo.workspace = true
 hagency-runtime.workspace = true
 hagency-files.workspace = true
 hagency-media.workspace = true
-hagency-media-store.workspace = true
 cap-std.workspace = true
 cap-fs-ext.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["process"] }
-hyper = { workspace = true, features = ["client", "http1"] }
-hyper-util = { workspace = true, features = ["tokio"] }
-http-body-util.workspace = true
+tokio-util.workspace = true
 httpdate = "1.0.3"
 reqwest = { workspace = true, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots", "json"] }
 unicode-normalization.workspace = true
@@ -78,40 +71,16 @@ lopdf = { version = "0.36", default-features = false }
 
 [dev-dependencies]
 hagency-store = { workspace = true, features = ["test-support"] }
-# The offline pins of ADR-182 need the execution crate's diagnostics fault
-# (an unproven stop no real fixture can force); test builds only.
-hagency-execution = { workspace = true, features = ["test-diagnostics"] }
 ruma = { workspace = true, features = ["client-api-c", "events"] }
 tokio = { workspace = true, features = ["process", "test-util"] }
-rmcp = { workspace = true, features = ["client", "transport-async-rw"] }
 rusqlite = { workspace = true, features = ["bundled"] }
 tempfile.workspace = true
-# Used by the shared Matrix HTTP fixtures in unit and integration tests.
+# Used by TLS fixtures in daemon lifecycle tests.
 tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
 
 [[bin]]
 name = "hagency-document-probe"
 path = "tests/fixtures/document_peer.rs"
-
-[[bin]]
-name = "hagency-owned-mcp-probe"
-path = "tests/fixtures/owned_mcp_peer.rs"
-
-[[bin]]
-name = "hagency-file-mcp-probe"
-path = "tests/fixtures/file_mcp_peer.rs"
-
-[[bin]]
-name = "hagency-receive-mcp-probe"
-path = "tests/fixtures/receive_mcp_peer.rs"
-
-[[bin]]
-name = "hagency-approval-mcp-probe"
-path = "tests/fixtures/approval_mcp_peer.rs"
-
-[[bin]]
-name = "hagency-sdk-mcp-test-peer"
-path = "tests/fixtures/sdk_mcp_test_peer.rs"
 
 [lints]
 workspace = true

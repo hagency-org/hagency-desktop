@@ -363,7 +363,7 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Command::Run { home } => {
             let home = daemon_home(home)?;
-            let cancel = hagency_matrix::CancellationToken::new();
+            let cancel = tokio_util::sync::CancellationToken::new();
             let signal = cancel.clone();
             tokio::spawn(async move {
                 if let Ok(mut termination) =

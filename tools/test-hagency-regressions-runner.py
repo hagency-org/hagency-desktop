@@ -183,7 +183,7 @@ def main():
         expect("six at a time: order rules hold", not order_faults(ran, output, listed), order_faults(ran, output, listed)[:3])
         expect("six at a time: every check has its log", all((output / f"{name}.log").is_file() for name in every))
 
-        done, ran, report = fixture.run("--jobs", "4", slow="hagency-matrix --lib approval_")
+        done, ran, report = fixture.run("--jobs", "4", slow="hagency-store --features shared-budget-execution,resource-adoption --test management_intents")
         long = [r for r in ran if r["end"] - r["start"] > 1]
         probe = next(index for index, key in enumerate(listed) if "--message-format=json" in key)
         place = {key: index for index, key in enumerate(listed)}
