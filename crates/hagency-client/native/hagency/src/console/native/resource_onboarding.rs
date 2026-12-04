@@ -12,6 +12,7 @@ pub enum ManagementRuntime {
     Codex,
     Claude,
     Octos,
+    Antigravity,
 }
 impl ManagementRuntime {
     pub fn as_str(self) -> &'static str {
@@ -19,6 +20,7 @@ impl ManagementRuntime {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Octos => "octos",
+            Self::Antigravity => "antigravity",
         }
     }
 }
@@ -80,6 +82,12 @@ impl NativeManagement {
             if resource.framework == "claude" {
                 // No sign-in folder: the owner's connected configuration.
                 let proof = self.claude_resource_proof(context, session).await?;
+                return self
+                    .verify_canonical_connection(context, resource, resume, proof)
+                    .await;
+            }
+            if resource.framework == "antigravity" {
+                let proof = self.antigravity_resource_proof(context, session).await?;
                 return self
                     .verify_canonical_connection(context, resource, resume, proof)
                     .await;

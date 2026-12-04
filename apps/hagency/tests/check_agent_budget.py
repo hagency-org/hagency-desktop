@@ -105,7 +105,9 @@ assert(find("budget_request")!=nil && find("topup_first")==nil && find("topup_ne
 assert(budget.nativeRemainingTokens==nil && budget.knownConsumedTokens==4813 && budget.effectiveCeilingTokens==5120 && !budget.executionSupported)
 widgets=[] H.page="agent_topup" let top=View{'''+section+'''} visit(top)
 assert(find("topup_approve")!=nil && find("topup_reject")!=nil && find("topup_cancel")!=nil)
-find("topup_approve").on_click() assert(calls.len()==0 && H.budget_confirmation.args.expectedAuthorityRevision==4)
+find("topup_reject").on_click() assert(calls.len()==0 && H.budget_confirmation.args.expectedAuthorityRevision==4 && !H.budget_confirmation.args.approve)
+H.budget_confirmation=nil
+find("topup_approve").on_click() assert(calls.len()==1 && calls[0].service=="hagency.agents.topups.decide" && calls[0].args.expectedAuthorityRevision==4 && calls[0].args.approve)
 '''
  CASES['owner_capacity_is_explicit_and_pool_back_uses_pool_route']='''
 H.page="agent_budget" budget.canRequest=false budget.canOwnerFund=true budget.canOwnerFundDirect=true H.session.features.push("resource-pool-agents-v1")

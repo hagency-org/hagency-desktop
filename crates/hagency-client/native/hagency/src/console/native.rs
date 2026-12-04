@@ -127,6 +127,7 @@ mod alert_observer;
 pub use hagency_store::management::{ResourceAlert, ResourceAlertPage, ResourceAlertQuery, ResourceAlertDetail, ResourceAlertDetailQuery, ResourceAlertNote, TriageResourceAlert};
 mod account_models;
 mod account_enrollment;
+mod antigravity_account;
 mod claude_account;
 mod codex_account;
 mod octos_account;
@@ -1249,7 +1250,7 @@ fn request(command: Command) -> Result<(&'static str, String, Option<Value>), Na
             )
         }
         Command::RuntimeProvider { runtime, action } => {
-            if !matches!(runtime.as_str(), "claude" | "octos") {
+            if !matches!(runtime.as_str(), "claude" | "octos" | "antigravity") {
                 return Err(failure(400, "invalid_arguments"));
             }
             let (method, suffix) = match action {

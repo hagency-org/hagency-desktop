@@ -205,7 +205,7 @@ impl VerifiedProviderAccount {
         subject: &str,
         expires: Instant,
     ) -> Result<Self, Error> {
-        if !matches!(runtime, "codex" | "claude")
+        if !matches!(runtime, "codex" | "claude" | "antigravity")
             || provider.is_empty()
             || provider.len() > 128
             || subject.is_empty()

@@ -208,7 +208,7 @@ impl Host {
             // Claude Code compacts, and Octos trims its messages to the
             // model's window before each call; neither reports Codex's
             // context samples that would refill a byte allowance.
-            if matches!(runtime::kind(&self.config.credential_ref), runtime::Kind::Claude | runtime::Kind::Octos) {
+            if matches!(runtime::kind(&self.config.credential_ref), runtime::Kind::Claude | runtime::Kind::Octos | runtime::Kind::Antigravity) {
                 history.use_native_compaction();
             }
             self.state = Some(State {

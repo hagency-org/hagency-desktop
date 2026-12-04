@@ -56,7 +56,7 @@ impl OwnerGrantIntents {
         io.check().await?;
         enrollment::validate_admission(&reply, &io, &contribution)?;
         let current = &reply.admission.contribution;
-        let history = History::load(&io.path, io.identity.clone())?;
+        let history = io.load_history()?;
         if history.data.records.iter().any(|r| r.original.binding.contribution_id == contribution
             && r.state == State::Recorded
             && r.original.admission.as_ref().is_some_and(|a| a.request_id == current.request_id)) {

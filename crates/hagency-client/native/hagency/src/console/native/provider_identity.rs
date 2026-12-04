@@ -65,8 +65,12 @@ impl NativeManagement {
         let result = crate::console::owner_provider::identity::verify_runtime(
             &self.owner.0.host.console,
             raw_cookie,
-            if runtime == ManagementRuntime::Claude { hagency_agent_local::runtime::Kind::Claude }
-            else { hagency_agent_local::runtime::Kind::Codex },
+            match runtime {
+                ManagementRuntime::Claude => hagency_agent_local::runtime::Kind::Claude,
+                ManagementRuntime::Antigravity => hagency_agent_local::runtime::Kind::Antigravity,
+                ManagementRuntime::Codex => hagency_agent_local::runtime::Kind::Codex,
+                ManagementRuntime::Octos => hagency_agent_local::runtime::Kind::Octos,
+            },
         )
         .await;
         let (fresh, live) = self.authorized().await?;
@@ -130,13 +134,19 @@ impl NativeManagement {
         // A pool bound to a retired separate Codex sign-in folder is refused,
         // never observed as the owner's own account.
         registry.check_sign_in(profile,resource,revision).await.map_err(super::management::store_error)?;
-        if runtime!=ManagementRuntime::Claude {return self.verified_provider_account(runtime).await}
-        // A Claude resource has no sign-in folder: it is the owner's
-        // connected configuration, observed as the shared launch does.
+        if !matches!(runtime, ManagementRuntime::Claude | ManagementRuntime::Antigravity) {
+            return self.verified_provider_account(runtime).await;
+        }
+        // Claude and Antigravity resources have no separate sign-in folder:
+        // they use the owner's connected local configuration.
         let _guard=self.owner.0.calls.lock().await;
         let (context,session)=self.authorized().await?;
         for p in [Permission::ReadProviders,Permission::ConnectProviders] {session.authorize(&context,p).map_err(super::management::store_error)?;}
-        let result=self.claude_resource_proof(&context,&session).await;
+        let result=if runtime==ManagementRuntime::Antigravity {
+            self.antigravity_resource_proof(&context,&session).await
+        } else {
+            self.claude_resource_proof(&context,&session).await
+        };
         let (fresh,live)=self.authorized().await?;
         if fresh!=context {return Err(failure(401,"management_scope_changed"));}
         for p in [Permission::ReadProviders,Permission::ConnectProviders] {live.authorize(&context,p).map_err(super::management::store_error)?;}

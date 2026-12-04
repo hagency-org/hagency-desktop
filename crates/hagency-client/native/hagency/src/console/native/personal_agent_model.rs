@@ -52,7 +52,7 @@ impl SavePersonalModel {
         super::key(&self.agent_id)?;
         if !(1..=MAX).contains(&self.expected_generation)
             || !digest(&self.expected_profile_digest)
-            || !matches!(self.runtime.as_str(), "codex" | "claude" | "octos")
+            || !matches!(self.runtime.as_str(), "codex" | "claude" | "octos" | "antigravity")
             || !text(&self.model, 512)
             || self.profile_id.as_ref().is_some_and(|id| self.runtime != "octos" || !hagency_runtime::octos::profile_id(id))
             || self.reasoning_effort.len() > 32
@@ -248,6 +248,7 @@ impl NativeManagement {
             .personal_edit_snapshot(&agent_id, Permission::ReadPersonalAgentSettings)
             .await?;
         let mut models = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for provider in &snapshot.providers {
             if provider["authenticated"] != true {
                 continue;
@@ -263,8 +264,12 @@ impl NativeManagement {
                         .ok_or_else(invalid)?;
                     let runtime = provider["runtime"]
                         .as_str()
-                        .filter(|s| matches!(*s, "codex" | "claude" | "octos"))
+                        .filter(|s| matches!(*s, "codex" | "claude" | "octos" | "antigravity"))
                         .ok_or_else(invalid)?;
+                    let profile_id = choice_profile(runtime, row)?.map(str::to_owned);
+                    if !seen.insert((runtime.to_owned(), model.to_owned(), profile_id.clone())) {
+                        continue;
+                    }
                     let efforts = row["supportedReasoningEfforts"]
                         .as_array()
                         .filter(|v| v.len() <= 16)
@@ -281,7 +286,7 @@ impl NativeManagement {
                     models.push(PersonalModelChoice {
                         runtime: runtime.into(),
                         model: model.into(),
-                        profile_id: choice_profile(runtime, row)?.map(str::to_owned),
+                        profile_id,
                         display_name: row["displayName"].as_str().unwrap_or(model).into(),
                         reasoning_efforts: efforts,
                     });

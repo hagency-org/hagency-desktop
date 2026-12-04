@@ -437,7 +437,8 @@ fn calls(db: &Connection, a: &PersonalAuditAuthority, h: &mut PersonalLedgerHist
                 "no-provider-call-v1" => h.missing_or_invalid_usage += 1,
                 "codex-app-server-0.160/cumulative-input-output-v1"
                 | "claude-reported-v1"
-                | "octos-reported-v1" => h.reported_usage_records += 1,
+                | "octos-reported-v1"
+                | "antigravity-reported-v1" => h.reported_usage_records += 1,
                 _ => h.unsupported_accounting_records += 1,
             }
         } else {

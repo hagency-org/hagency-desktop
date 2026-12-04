@@ -86,7 +86,7 @@ impl OwnerGrantIntents {
             .map_err(storage)?;
         let lane = self.manager.owner.0.management.mutations.lock().await;
         io.check().await?;
-        let history = History::load(&io.path, io.identity.clone())?;
+        let history = io.load_history()?;
         let record = &history.data.records[history.index(&id)?];
         if !io.accepts(&record.original.binding, registry) {
             return Err(failure(401, "owner_grant_binding_changed"));
@@ -194,7 +194,7 @@ impl OwnerGrantIntents {
             .map_err(storage)?;
         let lane = self.manager.owner.0.management.mutations.lock().await;
         io.check().await?;
-        let mut history = History::load(&io.path, io.identity.clone())?;
+        let mut history = io.load_history()?;
         let index = history.index(&id)?;
         let progress = self.recovered(&io, registry, &mut history, index).await?;
         if !matches!(progress.state, OwnerGrantState::Recorded) {
@@ -283,7 +283,7 @@ impl OwnerGrantIntents {
             .map_err(storage)?;
         let lane = self.manager.owner.0.management.mutations.lock().await;
         io.check().await?;
-        let mut history = History::load(&io.path, io.identity.clone())?;
+        let mut history = io.load_history()?;
         let index = history.index(&id)?;
         let local = self.recovered(&io, registry, &mut history, index).await?;
         if !matches!(local.state, OwnerGrantState::Recorded) {
@@ -423,7 +423,7 @@ impl OwnerGrantIntents {
         let io=self.io(&cookie,Permission::PublishGrants).await?;
         let original = {
             let _lane=self.manager.owner.0.management.mutations.lock().await;
-            let history=History::load(&io.path,io.identity.clone())?;
+            let history = io.load_history()?;
             let record=&history.data.records[history.index(id)?];
             let publication=record.publication.clone().filter(|p|p.confirmed).ok_or_else(history_error)?;
             if record.original.selection.calendar.is_none() || now_ms()?<record.original.period.end_ms || !io.accepts(&record.original.binding,registry) {return Err(history_error());}

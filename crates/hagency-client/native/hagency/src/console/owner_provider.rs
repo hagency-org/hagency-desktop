@@ -6,6 +6,7 @@ pub(in crate::console) mod managed;
 pub(crate) mod external;
 pub(super) mod identity;
 pub(in crate::console) mod claude_identity;
+pub(in crate::console) mod antigravity_identity;
 use super::{
     Console, body, console, cookie, current, owned_agents::journal_profile_directory, recheck,
     server_login::OwnerOperation,

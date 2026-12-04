@@ -358,6 +358,7 @@ pub(super) async fn run<T: Transport>(
             runtime::Kind::Codex => hagency_metering::dashboard::ledger::Runtime::Codex,
             runtime::Kind::Claude => hagency_metering::dashboard::ledger::Runtime::Claude,
             runtime::Kind::Octos => hagency_metering::dashboard::ledger::Runtime::Octos,
+            runtime::Kind::Antigravity => hagency_metering::dashboard::ledger::Runtime::Antigravity,
         },
         runtime_version: None,
         model: Some(config.profile.model.clone()),

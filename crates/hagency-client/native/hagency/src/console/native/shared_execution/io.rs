@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::sync::Weak;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PollVersion { Legacy, Claude, Octos }
+enum PollVersion { Legacy, Claude, Octos, Antigravity }
 pub(in crate::console::native) struct ServerOperation(Box<Action>, PollVersion);
 pub(super) enum Action {
     SessionRoute { id: String, input: SharedSessionRouteInput },
@@ -256,6 +256,7 @@ impl ServerOperation {
                 PollVersion::Legacy => {},
                 PollVersion::Claude => path.push_str("-v4"),
                 PollVersion::Octos => path.push_str("-v5"),
+                PollVersion::Antigravity => path.push_str("-v6"),
             }
         }
         Ok((
@@ -1062,7 +1063,9 @@ impl Bound {
                         {
                             return Err(invalid());
                         }
-                        if cfg!(target_os = "macos") && discovery.capabilities.iter().any(|c| c == "shared-octos-execution-v1") {
+                        if discovery.capabilities.iter().any(|c| c == "shared-antigravity-execution-v1") {
+                            PollVersion::Antigravity
+                        } else if cfg!(target_os = "macos") && discovery.capabilities.iter().any(|c| c == "shared-octos-execution-v1") {
                             PollVersion::Octos
                         } else if discovery.capabilities.iter().any(|c| c == "shared-claude-execution-v1") {
                             PollVersion::Claude

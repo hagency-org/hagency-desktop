@@ -1336,3 +1336,219 @@ async fn native_owner_grant_host_lease_revocation_fences_real_writer_without_ret
     drop(access);
     f.stop().await;
 }
+
+#[cfg(feature = "resource-adoption")]
+fn write_authorized_current_profile(
+    state: &Path,
+    registry: &OwnerResourceRegistry,
+    identity: &Identity,
+    authorized_device: &str,
+) {
+    let profile = profile_digest(identity).unwrap();
+    let descriptor = serde_json::json!({
+        "version": 4,
+        "registryId": registry.id(),
+        "migrationId": "current_test_reauth",
+        "origin": identity.origin,
+        "owner": identity.owner,
+        "profile": profile,
+        "originalDevice": authorized_device,
+        "currentProfile": true,
+    });
+    hagency_store::private::replace(
+        &state.join("adopted-management-initializer-v1.json"),
+        &serde_json::to_vec(&descriptor).unwrap(),
+    )
+    .unwrap();
+}
+
+#[cfg(feature = "resource-adoption")]
+fn rewrite_grant_journal_for_device(path: &Path, old_device: &str) -> (Identity, Vec<u8>, Vec<u8>) {
+    let mut journal: Journal = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    journal.identity.client = "previous-oauth-client".into();
+    journal.identity.installation = "previous-installation".into();
+    journal.identity.device = old_device.into();
+    for record in &mut journal.records {
+        record.original.binding.executor_device_id = old_device.into();
+        record.original_digest = digest(&record.original).unwrap();
+        if let Some(receipt_raw) = &record.receipt {
+            let mut receipt: NativeGrantReceipt = serde_json::from_str(receipt_raw).unwrap();
+            receipt.executor_device_id = old_device.into();
+            record.receipt = Some(serde_json::to_string(&receipt).unwrap());
+        }
+    }
+    let data_bytes = serde_json::to_vec(&journal).unwrap();
+    let marker_bytes = serde_json::to_vec(&journal.identity).unwrap();
+    hagency_store::private::replace(&History::marker(path), &marker_bytes).unwrap();
+    hagency_store::private::replace(path, &data_bytes).unwrap();
+    (journal.identity, data_bytes, marker_bytes)
+}
+
+#[cfg(feature = "resource-adoption")]
+#[tokio::test]
+async fn reauthorized_device_archives_terminal_grant_and_enrollment_journals_and_unblocks_new_device() {
+    let mut f = Fixture::new().await;
+    f.enable_factory().await;
+    let proof = f.factory().await.unwrap();
+    let review = f
+        .service
+        .prepare(&f.registry, proof, Fixture::choices())
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.service.confirm(&f.registry, review).await.unwrap().state,
+        OwnerGrantState::Recorded
+    ));
+
+    let current_history = f.history().await;
+    let current_identity = current_history.data.identity.clone();
+    let grant_path = current_history.path.clone();
+    let enroll_path = f.enrollment_path().await;
+    let state = f.owner.0.host.state_directory().to_path_buf();
+
+    // Rewrite both active journals to a valid previous-device session of the exact same profile.
+    let (old_identity, old_grant_bytes, old_grant_marker) =
+        rewrite_grant_journal_for_device(&grant_path, "dev_previous");
+    let mut enroll_val: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&enroll_path).unwrap()).unwrap();
+    enroll_val["identity"] = serde_json::to_value(&old_identity).unwrap();
+    let old_enroll_bytes = serde_json::to_vec(&enroll_val).unwrap();
+    let old_enroll_marker = serde_json::to_vec(&old_identity).unwrap();
+    hagency_store::private::replace(
+        &enrollment::Enrollments::marker(&enroll_path),
+        &old_enroll_marker,
+    )
+    .unwrap();
+    hagency_store::private::replace(&enroll_path, &old_enroll_bytes).unwrap();
+
+    // Without an authorized v4 descriptor for the current device, both loads fail closed untouched.
+    assert_eq!(
+        f.service
+            .list_existing(&f.registry)
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "owner_grant_history_unavailable"
+    );
+    assert_eq!(std::fs::read(&grant_path).unwrap(), old_grant_bytes);
+
+    // A descriptor still bound to dev_previous also refuses to archive.
+    write_authorized_current_profile(&state, &f.registry, &current_identity, "dev_previous");
+    assert_eq!(
+        f.service
+            .list_existing(&f.registry)
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "owner_grant_history_unavailable"
+    );
+    assert_eq!(std::fs::read(&grant_path).unwrap(), old_grant_bytes);
+
+    // Once owner-confirmed re-authorization names the current device, terminal journals archive
+    // cleanly with exact original bytes preserved and the new device unblocks.
+    write_authorized_current_profile(
+        &state,
+        &f.registry,
+        &current_identity,
+        &current_identity.device,
+    );
+    assert!(f.service.list_existing(&f.registry).await.unwrap().is_empty());
+    assert!(!grant_path.exists());
+    assert!(!History::marker(&grant_path).exists());
+
+    let archive_dir = reauthorized_archive_dir(grant_path.parent().unwrap(), "dev_previous");
+    assert_eq!(
+        std::fs::read(archive_dir.join("owner-grant-intents-v1.json")).unwrap(),
+        old_grant_bytes
+    );
+    assert_eq!(
+        std::fs::read(archive_dir.join("owner-grant-intents-v1.identity")).unwrap(),
+        old_grant_marker
+    );
+
+    // Enrollment journal archives on first load too.
+    let cookie = f.service.cookie().await.unwrap();
+    let io = f
+        .service
+        .io(&cookie, Permission::ConsentGrants)
+        .await
+        .unwrap();
+    assert!(io.load_enrollments().is_ok());
+    drop(io);
+    assert!(!enroll_path.exists());
+    assert!(!enrollment::Enrollments::marker(&enroll_path).exists());
+    assert_eq!(
+        std::fs::read(archive_dir.join("management-enrollments-v1.json")).unwrap(),
+        old_enroll_bytes
+    );
+    assert_eq!(
+        std::fs::read(archive_dir.join("management-enrollments-v1.identity")).unwrap(),
+        old_enroll_marker
+    );
+
+    // Crash recovery: if a stale previous-device marker remains after its data was removed,
+    // cleanup succeeds only when the verified archive matches.
+    hagency_store::private::replace(&History::marker(&grant_path), &old_grant_marker).unwrap();
+    assert!(f.service.list_existing(&f.registry).await.unwrap().is_empty());
+    assert!(!History::marker(&grant_path).exists());
+
+    f.stop().await;
+}
+
+#[cfg(feature = "resource-adoption")]
+#[tokio::test]
+async fn reauthorized_device_refuses_non_terminal_old_device_grant_journal_and_same_device_mismatch() {
+    let f = Fixture::new().await;
+    let _review = f.review().await; // Leaves a State::Review (non-terminal) record.
+    let current_history = f.history().await;
+    let current_identity = current_history.data.identity.clone();
+    let grant_path = current_history.path.clone();
+    let state = f.owner.0.host.state_directory().to_path_buf();
+
+    write_authorized_current_profile(
+        &state,
+        &f.registry,
+        &current_identity,
+        &current_identity.device,
+    );
+
+    // Case 1: Same device with wrong installation must still fail closed.
+    let mut same_dev_bad_install: Journal =
+        serde_json::from_slice(&std::fs::read(&grant_path).unwrap()).unwrap();
+    same_dev_bad_install.identity.installation = "other-installation".into();
+    let bad_marker = serde_json::to_vec(&same_dev_bad_install.identity).unwrap();
+    let bad_bytes = serde_json::to_vec(&same_dev_bad_install).unwrap();
+    hagency_store::private::replace(&History::marker(&grant_path), &bad_marker).unwrap();
+    hagency_store::private::replace(&grant_path, &bad_bytes).unwrap();
+    assert_eq!(
+        f.service
+            .list_existing(&f.registry)
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "owner_grant_history_unavailable"
+    );
+    assert_eq!(std::fs::read(&grant_path).unwrap(), bad_bytes);
+
+    // Case 2: Previous device with non-terminal State::Review must fail closed without archiving.
+    let (_, old_bytes, _) = rewrite_grant_journal_for_device(&grant_path, "dev_previous");
+    assert_eq!(
+        f.service
+            .list_existing(&f.registry)
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "owner_grant_history_unavailable"
+    );
+    assert_eq!(std::fs::read(&grant_path).unwrap(), old_bytes);
+    assert!(
+        !reauthorized_archive_dir(grant_path.parent().unwrap(), "dev_previous")
+            .join("owner-grant-intents-v1.json")
+            .exists()
+    );
+    f.stop().await;
+}

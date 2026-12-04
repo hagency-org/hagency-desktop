@@ -4,9 +4,14 @@ use super::*;
 use crate::console::{AuthorizedDevice, owner_provider};
 use hagency_agent_local::{codex::Profile, runtime::Kind};
 use hagency_runtime::{
+    acp,
+    antigravity,
     claude::account::{AccountBinding, SharedCredential},
     octos::profile_binding::ProfileBinding,
-    owned::{OwnedClaudeSession, OwnedOctosSession, SharedClaudePolicy, SharedOctosPolicy},
+    owned::{
+        OwnedAntigravitySession, OwnedClaudeSession, OwnedOctosSession, SharedAntigravityPolicy,
+        SharedClaudePolicy, SharedOctosPolicy,
+    },
 };
 use std::{
     collections::BTreeMap,
@@ -17,6 +22,7 @@ pub(super) enum Launch {
     Codex(PreparedLaunch),
     Claude(ClaudeLaunch),
     Octos(OctosLaunch),
+    Antigravity(AntigravityLaunch),
 }
 impl From<PreparedLaunch> for Launch {
     fn from(value: PreparedLaunch) -> Self {
@@ -41,15 +47,19 @@ impl Selection {
         if self.fixture_mode.is_some() {
             return true;
         }
-        owner_provider::external::connected_paths(
-            &self.root,
-            &self.origin,
-            &self.issuer,
-            &self.subject,
-            &self.owner,
-            self.kind,
-        )
-        .is_ok_and(|p| {
+        let current = if self.kind == Kind::Antigravity {
+            owner_provider::external::antigravity_pool_paths()
+        } else {
+            owner_provider::external::connected_paths(
+                &self.root,
+                &self.origin,
+                &self.issuer,
+                &self.subject,
+                &self.owner,
+                self.kind,
+            )
+        };
+        current.is_ok_and(|p| {
             p.home == self.paths.home
                 && p.codex_home == self.paths.codex_home
                 && p.credential_ref == self.paths.credential_ref
@@ -76,6 +86,19 @@ pub(super) struct OctosLaunch {
     pub policy: SharedOctosPolicy,
     #[cfg(test)]
     fixture_guardian: Option<PathBuf>,
+}
+pub(super) struct AntigravityLaunch {
+    selection: Arc<Selection>,
+    profile_authority: ProfileAuthority,
+    registry: OwnerResourceRegistry,
+    resource: String,
+    revision: String,
+    pub profile: Profile,
+    pub policy: SharedAntigravityPolicy,
+    binding: Option<VerifiedOwnerResourceBinding>,
+    workspaces: Option<super::claude_workspace::Workspaces>,
+    workspace: Option<super::claude_workspace::Lease>,
+    project: Option<hagency_runtime::owned::SharedProject>,
 }
 pub(super) struct ClaudeLaunch {
     selection: Arc<Selection>,
@@ -134,6 +157,65 @@ impl Launch {
                 running_guard: Arc::new(std::sync::OnceLock::new()), binding: None,
                 workspaces: None, workspace: None, project: None, policy: SharedOctosPolicy::Text,
                 #[cfg(test)] fixture_guardian: None,
+            }));
+        }
+        if resource.framework == "antigravity" {
+            registry
+                .check_sign_in(
+                    profile.clone(),
+                    resource.id.clone(),
+                    resource.revision.clone(),
+                )
+                .await
+                .map_err(store)?;
+            let paths = owner_provider::external::antigravity_pool_paths()
+                .map_err(|e| failure(e.status, e.code))?;
+            let base = crate::console::owned_agents::journal_profile_directory(
+                root,
+                device.origin(),
+                device.issuer(),
+                device.subject(),
+                device.owner_mxid(),
+            )
+            .map_err(|_| failure(409, "shared_execution_launch_unavailable"))?
+            .join("managed-antigravity");
+            hagency_store::private::directory(&base).map_err(store)?;
+            let selected = Selection {
+                root: root.into(),
+                origin: device.origin().into(),
+                issuer: device.issuer().into(),
+                subject: device.subject().into(),
+                owner: device.owner_mxid().into(),
+                paths: paths.clone(),
+                kind: Kind::Antigravity,
+                #[cfg(test)]
+                fixture_mode: None,
+            };
+            return Ok(Self::Antigravity(AntigravityLaunch {
+                selection: Arc::new(selected),
+                profile_authority: profile.clone(),
+                registry: registry.clone(),
+                resource: resource.id.clone(),
+                revision: resource.revision.clone(),
+                binding: None,
+                workspaces: None,
+                workspace: None,
+                project: None,
+                profile: Profile {
+                    executable: owner_provider::external::executable(Kind::Antigravity)
+                        .map_err(|e| failure(e.status, e.code))?,
+                    home: paths.home,
+                    codex_home: paths.codex_home,
+                    cwd: base,
+                    model: resource.model.clone(),
+                    effort: resource
+                        .reasoning
+                        .clone()
+                        .unwrap_or_else(|| "none".into()),
+                    shared_auth: true,
+                    web_search: false,
+                },
+                policy: SharedAntigravityPolicy::Text,
             }));
         }
         if resource.framework != "claude" {
@@ -228,6 +310,11 @@ impl Launch {
                 v.policy = SharedOctosPolicy::from_options(web, None).map_err(|_| invalid())?;
                 Ok(Self::Octos(v))
             }
+            Self::Antigravity(mut v) => {
+                v.policy = SharedAntigravityPolicy::from_options(web, None).map_err(|_| invalid())?;
+                v.profile.web_search = web;
+                Ok(Self::Antigravity(v))
+            }
         }
     }
     pub fn with_agent_workspace(self, agent: &str) -> Result<Self, NativeError> {
@@ -252,6 +339,12 @@ impl Launch {
                 v.policy = SharedOctosPolicy::from_options(v.policy.web(), mode).map_err(|_| invalid())?;
                 Ok(Self::Octos(v))
             }
+            Self::Antigravity(mut v) => {
+                super::super::key(agent)?;
+                v.policy = SharedAntigravityPolicy::from_options(v.profile.web_search, mode)
+                    .map_err(|_| invalid())?;
+                Ok(Self::Antigravity(v))
+            }
         }
     }
     pub fn io(&self, io: &Io) -> Io {
@@ -265,6 +358,10 @@ impl Launch {
                 let selection = v.selection.clone();
                 let guard = v.running_guard.clone();
                 io.with_provider_gate(Arc::new(move || selection.check() && guard.get().is_none_or(|g| g.check().is_ok())))
+            }
+            Self::Antigravity(v) => {
+                let selection = v.selection.clone();
+                io.with_provider_gate(Arc::new(move || selection.check()))
             }
         }
     }
@@ -351,6 +448,152 @@ impl Launch {
                 check().await?;
                 Ok(Self::Octos(v))
             }
+            Self::Antigravity(mut v) => {
+                check().await?;
+                if !v.selection.check() {
+                    return Err(failure(409, "provider_account_changed"));
+                }
+                let deadline = until.min(Instant::now() + Duration::from_secs(30));
+                let (proof, _, _) = tokio::time::timeout_at(
+                    until.into(),
+                    owner_provider::antigravity_identity::observe(&v.selection.paths, deadline),
+                )
+                .await
+                .map_err(|_| failure(409, "shared_execution_expired"))?
+                .map_err(|e| failure(e.status, e.code))?;
+                let verified = v
+                    .registry
+                    .verify_provider_resource(
+                        v.profile_authority.clone(),
+                        v.resource.clone(),
+                        proof,
+                    )
+                    .await
+                    .map_err(store)?;
+                if verified.resource_revision() != v.revision || !v.selection.check() {
+                    return Err(failure(409, "provider_account_changed"));
+                }
+                v.binding = Some(verified);
+                v.workspaces = Some(manager.owner.0.shared_execution.claude_workspaces.clone());
+                check().await?;
+                Ok(Self::Antigravity(v))
+            }
+        }
+    }
+}
+impl AntigravityLaunch {
+    pub fn check(&self) -> Result<(), NativeError> {
+        if !self.selection.check() {
+            return Err(failure(409, "provider_account_changed"));
+        }
+        Ok(())
+    }
+    pub fn bind_scope(
+        &mut self,
+        root: &SharedRuntimeCommand,
+        scope: &str,
+        project: Option<hagency_runtime::owned::SharedProject>,
+    ) -> Result<(), NativeError> {
+        self.check()?;
+        hash(scope)?;
+        if self.workspace.is_some() || root.runtime().map_err(store)? != "antigravity" {
+            return Err(invalid());
+        }
+        let lease = self.workspaces.as_ref().ok_or_else(invalid)?.open(
+            &self.profile.cwd,
+            scope,
+            &root.assignment_id,
+            root.assignment_generation,
+        )?;
+        self.project = project.filter(|p| p.apart_from(lease.path()));
+        self.workspace = Some(lease);
+        Ok(())
+    }
+    pub fn workspace(&self) -> Result<PathBuf, NativeError> {
+        let scope = self.workspace.as_ref().ok_or_else(invalid)?;
+        Ok(match &self.project {
+            Some(project) => project.directory().to_path_buf(),
+            None => {
+                let dir = scope.path().join("work");
+                std::fs::create_dir_all(&dir)
+                    .map_err(|_| failure(409, "shared_execution_launch_unavailable"))?;
+                dir
+            }
+        })
+    }
+    pub fn spawn(&self) -> Result<OwnedAntigravitySession, NativeError> {
+        self.check()?;
+        let scope = self.workspace.as_ref().ok_or_else(invalid)?;
+        let workspace = self.workspace()?;
+        let gemini_dir = scope.path().join("gemini");
+        hagency_store::private::directory(&gemini_dir).map_err(store)?;
+        antigravity::write_isolated_settings(&gemini_dir, self.policy)
+            .map_err(|_| failure(409, "shared_execution_launch_unavailable"))?;
+        let guardian = hagency_platform::helper_executable()
+            .map_err(|_| failure(409, "shared_execution_launch_unavailable"))?;
+        let args = SharedAntigravityPolicy::acp_arguments(Some(&gemini_dir));
+        let mut env: BTreeMap<std::ffi::OsString, std::ffi::OsString> = BTreeMap::new();
+        env.insert(
+            std::ffi::OsString::from("HOME"),
+            self.profile.home.as_os_str().to_owned(),
+        );
+        for name in [
+            "PATH",
+            "USER",
+            "TMPDIR",
+            "GEMINI_API_KEY",
+            "AGY_ADC_AUTH",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                env.insert(std::ffi::OsString::from(name), value);
+            }
+        }
+        let launch = hagency_platform::Launch {
+            executable: self.profile.executable.clone(),
+            arguments: args.into_iter().map(std::ffi::OsString::from).collect(),
+            directory: workspace.clone(),
+            environment: env,
+            require_crash_containment: false,
+        };
+        let handlers = acp::session::ClientHostHandlers {
+            fs: self
+                .policy
+                .tools()
+                .then(|| acp::fs::WorkspaceFs::new(workspace.clone(), Vec::new(), true, true)),
+            terminal_workspace: self.policy.tools().then_some(workspace),
+            terminal_enabled: self.policy.tools(),
+            elicitation_form: true,
+            elicitation_url: false,
+        };
+        OwnedAntigravitySession::spawn_shared(
+            &guardian,
+            &launch,
+            acp::session::Limits::default(),
+            handlers,
+            self.policy,
+            Some(gemini_dir),
+        )
+        .map_err(|_| failure(409, "shared_execution_launch_unavailable"))
+    }
+    pub fn qualify(
+        &self,
+        process: &mut OwnedAntigravitySession,
+    ) -> Result<hagency_runtime::owned::SharedTextProcessObservation, NativeError> {
+        self.check()?;
+        self.binding
+            .as_ref()
+            .ok_or_else(invalid)?
+            .qualify_antigravity_process(process)
+            .map_err(store)
+    }
+    pub fn seal_stopped(&self) -> Result<(), NativeError> {
+        self.workspace.as_ref().ok_or_else(invalid)?.seal_stopped()
+    }
+    pub fn retire_plaintext(&self) {
+        if let Some(workspace) = &self.workspace {
+            workspace.retire();
         }
     }
 }

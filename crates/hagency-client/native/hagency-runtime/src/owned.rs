@@ -20,6 +20,11 @@ pub use managed::{
     ManagedPolicyOverrides, ManagedProcessObservation, ManagedProcessSource, ManagedProcessState,
 };
 pub use session::OwnedSession;
+mod antigravity;
+pub use antigravity::{
+    AntigravityObservationSource, AntigravityUsageEvidence, OwnedAntigravitySession,
+};
+pub use crate::antigravity::SharedAntigravityPolicy;
 mod octos;
 pub use octos::{OwnedOctosSession, SharedOctosPolicy, SharedOctosShell};
 mod claude;

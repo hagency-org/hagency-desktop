@@ -11,22 +11,29 @@ pub(crate) fn executable(kind: Kind) -> Result<PathBuf, ProviderError> {
     if kind == Kind::Codex {
         return super::executable();
     }
-    let name = kind.name();
-    let variable = format!("HAGENCY_{}_BINARY", name.to_ascii_uppercase());
-    let mut candidates = if let Some(path) = std::env::var_os(variable) {
+    let binary_name = match kind {
+        Kind::Antigravity => "agy",
+        _ => kind.name(),
+    };
+    let variable = format!("HAGENCY_{}_BINARY", kind.name().to_ascii_uppercase());
+    let mut candidates = if let Some(path) = std::env::var_os(&variable).or_else(|| {
+        (kind == Kind::Antigravity)
+            .then(|| std::env::var_os("HAGENCY_AGY_BINARY"))
+            .flatten()
+    }) {
         vec![PathBuf::from(path)]
     } else {
         let mut values = Vec::new();
         if let Some(home) = std::env::var_os("HOME") {
             for part in [".local/bin", ".cargo/bin"] {
-                values.push(PathBuf::from(&home).join(part).join(name));
+                values.push(PathBuf::from(&home).join(part).join(binary_name));
             }
         }
         for part in ["/opt/homebrew/bin", "/usr/local/bin"] {
-            values.push(PathBuf::from(part).join(name));
+            values.push(PathBuf::from(part).join(binary_name));
         }
         if let Some(path) = std::env::var_os("PATH") {
-            values.extend(std::env::split_paths(&path).map(|p| p.join(name)));
+            values.extend(std::env::split_paths(&path).map(|p| p.join(binary_name)));
         }
         values
     };
@@ -46,6 +53,7 @@ pub(crate) fn executable(kind: Kind) -> Result<PathBuf, ProviderError> {
         match kind {
             Kind::Claude => "claude_binary_unavailable",
             Kind::Octos => "octos_binary_unavailable",
+            Kind::Antigravity => "antigravity_binary_unavailable",
             _ => "codex_binary_unavailable",
         },
     ))
@@ -91,6 +99,16 @@ fn homes(kind: Kind) -> Result<(PathBuf, PathBuf), ProviderError> {
         Kind::Octos => std::env::var_os("OCTOS_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".octos")),
+        Kind::Antigravity => std::env::var_os("ANTIGRAVITY_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let primary = home.join(".gemini").join("antigravity-cli");
+                if primary.is_dir() {
+                    primary
+                } else {
+                    home.join(".gemini")
+                }
+            }),
         _ => return Err(failure(400, "invalid_arguments")),
     };
     let folder = folder
@@ -171,7 +189,12 @@ pub(crate) fn paths_for_reference(
     };
     let directory = directory(root, origin, issuer, subject, owner)?;
     let (home, folder) = homes(kind)?;
-    if !connected(&directory, kind, &folder)? || reference(kind, &folder, profile)? != selected {
+    if kind == Kind::Antigravity {
+        executable(Kind::Antigravity)?;
+    } else if !connected(&directory, kind, &folder)? {
+        return Err(failure(409, "provider_profile_mismatch"));
+    }
+    if reference(kind, &folder, profile)? != selected {
         return Err(failure(409, "provider_profile_mismatch"));
     }
     Ok(ProviderPaths {
@@ -212,12 +235,28 @@ pub(in crate::console) fn connected_paths(
 ) -> Result<ProviderPaths, ProviderError> {
     let directory = directory(root, origin, issuer, subject, owner)?;
     let (home, folder) = homes(kind)?;
-    if !connected(&directory, kind, &folder)? {
+    if kind == Kind::Antigravity {
+        executable(Kind::Antigravity)?;
+    } else if !connected(&directory, kind, &folder)? {
         return Err(failure(409, "provider_profile_mismatch"));
     }
     Ok(ProviderPaths {
         home,
         credential_ref: reference(kind, &folder, None)?,
+        codex_home: folder,
+        shared: true,
+    })
+}
+/// Auto-detected local Google Gemini Antigravity installation for shared pools.
+/// Local pools are parallel to local Agents: when `agy` is installed on this
+/// computer, it is discovered directly without requiring a prior Local Agents
+/// connection file. Pool creation itself enforces explicit native confirmation.
+pub(in crate::console) fn antigravity_pool_paths() -> Result<ProviderPaths, ProviderError> {
+    executable(Kind::Antigravity)?;
+    let (home, folder) = homes(Kind::Antigravity)?;
+    Ok(ProviderPaths {
+        home,
+        credential_ref: reference(Kind::Antigravity, &folder, None)?,
         codex_home: folder,
         shared: true,
     })
@@ -356,38 +395,34 @@ pub(crate) async fn call(
     let (home, folder) = homes(kind)?;
     let binary = executable(kind)?;
     let selected = reference(kind, &folder, None)?;
-    let models = match kind {
-        Kind::Claude => vec![
-            model(
-                "sonnet",
-                "sonnet",
-                "Claude Sonnet",
-                "Claude Code local model alias",
-                &selected,
-                &["medium", "low", "high"],
-            ),
-            model(
-                "opus",
-                "opus",
-                "Claude Opus",
-                "Claude Code local model alias",
-                &selected,
-                &["medium", "low", "high", "max"],
-            ),
-            model(
-                "haiku",
-                "haiku",
-                "Claude Haiku",
-                "Claude Code local model alias",
-                &selected,
-                &["low", "medium", "high"],
-            ),
-        ],
-        Kind::Octos => octos_models(&folder)?,
-        _ => unreachable!(),
-    };
-    let signed_in = match kind {
+    let (models, signed_in) = match kind {
         Kind::Claude => {
+            let models = vec![
+                model(
+                    "sonnet",
+                    "sonnet",
+                    "Claude Sonnet",
+                    "Claude Code local model alias",
+                    &selected,
+                    &["medium", "low", "high"],
+                ),
+                model(
+                    "opus",
+                    "opus",
+                    "Claude Opus",
+                    "Claude Code local model alias",
+                    &selected,
+                    &["medium", "low", "high", "max"],
+                ),
+                model(
+                    "haiku",
+                    "haiku",
+                    "Claude Haiku",
+                    "Claude Code local model alias",
+                    &selected,
+                    &["low", "medium", "high"],
+                ),
+            ];
             let observation = tasks
                 .checked()
                 .map_err(|_| failure(409, "provider_closing"))?;
@@ -395,10 +430,71 @@ pub(crate) async fn call(
                 .await
                 .map_err(|_| failure(503, "claude_account_unavailable"))?;
             observation.complete();
-            result
+            (models, result)
         }
-        Kind::Octos => !models.is_empty(),
-        _ => false,
+        Kind::Octos => {
+            let models = octos_models(&folder)?;
+            let signed_in = !models.is_empty();
+            (models, signed_in)
+        }
+        Kind::Antigravity => {
+            let observation = tasks
+                .checked()
+                .map_err(|_| failure(409, "provider_closing"))?;
+            let config_opt = if hagency_agent_local::runtime::antigravity_uses_default_config(
+                &home, &folder,
+            ) {
+                None
+            } else {
+                Some(folder.as_path())
+            };
+            let probe = hagency_agent_local::runtime::antigravity_probe(
+                &binary,
+                &home,
+                config_opt,
+            )
+            .await
+            .map_err(|err| match err {
+                hagency_agent_local::codex::Error::Protocol(
+                    hagency_agent_local::runtime::ANTIGRAVITY_VERSION_REQUIRED,
+                ) => failure(409, "antigravity_version_unsupported"),
+                _ => failure(503, "antigravity_account_unavailable"),
+            })?;
+            observation.complete();
+            let any_default = probe.models.iter().any(|m| m.is_default);
+            let models = probe
+                .models
+                .into_iter()
+                .take(64)
+                .enumerate()
+                .map(|(index, m)| {
+                    let effort_list: Vec<&str> = if m.efforts.is_empty() {
+                        vec!["none"]
+                    } else {
+                        m.efforts.iter().map(String::as_str).collect()
+                    };
+                    let default_effort = m
+                        .default_effort
+                        .as_deref()
+                        .unwrap_or(effort_list[0]);
+                    json!({
+                        "id": m.id,
+                        "model": m.id,
+                        "displayName": m.label,
+                        "description": "Google Gemini Antigravity (ACP v1)",
+                        "isDefault": m.is_default || (!any_default && index == 0),
+                        "credentialRef": selected,
+                        "defaultReasoningEffort": default_effort,
+                        "supportedReasoningEfforts": effort_list
+                            .iter()
+                            .map(|e| json!({"reasoningEffort": e, "description": ""}))
+                            .collect::<Vec<_>>(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            (models, probe.authenticated)
+        }
+        _ => unreachable!(),
     };
     match operation {
         Operation::Status | Operation::Models => {}
@@ -434,13 +530,17 @@ pub(crate) async fn call(
     device
         .bearer()
         .map_err(|_| failure(401, "owner_authorization_required"))?;
-    let authenticated = signed_in && connected(&directory, kind, &folder)?;
+    let authenticated = if kind == Kind::Antigravity {
+        signed_in
+    } else {
+        signed_in && connected(&directory, kind, &folder)?
+    };
     let default = models
         .first()
         .and_then(|m| m["model"].as_str())
         .unwrap_or("");
     Ok(
-        json!({"runtime":runtime,"state":if authenticated{"ready"}else{"disconnected"},"authenticated":authenticated,"credentialRef":selected,"credentialSource":format!("local_{runtime}"),"shared":true,"strictTokenCap":false,"nativeTools":true,"models":models,"defaultModel":default,"authUrl":null,"accountVerified":kind==Kind::Claude}),
+        json!({"runtime":runtime,"state":if authenticated{"ready"}else{"disconnected"},"authenticated":authenticated,"credentialRef":selected,"credentialSource":format!("local_{runtime}"),"shared":true,"strictTokenCap":false,"nativeTools":true,"models":models,"defaultModel":default,"authUrl":null,"accountVerified":matches!(kind, Kind::Claude | Kind::Antigravity)}),
     )
 }
 

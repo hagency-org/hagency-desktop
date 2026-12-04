@@ -30,16 +30,16 @@ struct Entry {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Enrollments {
+pub(super) struct Enrollments {
     version: u32,
     identity: Identity,
     entries: Vec<Entry>,
 }
 impl Enrollments {
-    fn marker(path: &Path) -> PathBuf {
+    pub(super) fn marker(path: &Path) -> PathBuf {
         path.with_file_name("management-enrollments-v1.identity")
     }
-    fn load(path: &Path, identity: &Identity) -> Result<Self, NativeError> {
+    pub(super) fn load(path: &Path, identity: &Identity) -> Result<Self, NativeError> {
         let marker = Self::marker(path);
         match (path.exists(), marker.exists()) {
             (false, false) => {
@@ -117,6 +117,87 @@ impl Enrollments {
     }
 }
 
+pub(super) fn archive_enrollment_pair_locked(
+    path: &Path,
+    marker: &Path,
+    old: &Identity,
+    marker_bytes: &[u8],
+    new_device: &str,
+) -> Result<(), NativeError> {
+    let enrollments = Enrollments::load(path, old)?;
+    let data_bytes = crate::console::server_login::read_private_json(path, 256 * 1024)
+        .map_err(|_| history_error())?;
+    let owner_dir = path.parent().ok_or_else(history_error)?;
+    let archive_root = owner_dir.join("reauthorized-devices");
+    let archive_dir = reauthorized_archive_dir(owner_dir, &old.device);
+    hagency_store::private::directory(&archive_root).map_err(|_| history_error())?;
+    hagency_store::private::directory(&archive_dir).map_err(|_| history_error())?;
+    let archive_marker = archive_dir.join("management-enrollments-v1.identity");
+    let archive_data = archive_dir.join("management-enrollments-v1.json");
+    write_or_match_archive(&archive_marker, marker_bytes, 8192)?;
+    write_or_match_archive(&archive_data, &data_bytes, 256 * 1024)?;
+    let _ = Enrollments::load(&archive_data, old)?;
+    remove_archived_active(path)?;
+    remove_archived_active(marker)?;
+    tracing::info!(
+        old_device = %old.device,
+        new_device = %new_device,
+        entries = enrollments.entries.len(),
+        "Archived previous device management enrollment journal after device re-authorization"
+    );
+    Ok(())
+}
+
+pub(super) fn archive_reauthorized_enrollments(
+    state: &Path,
+    path: &Path,
+    current: &Identity,
+) -> Result<bool, NativeError> {
+    let _guard = REAUTHORIZE_ARCHIVE_LOCK
+        .lock()
+        .map_err(|_| history_error())?;
+    if !device_reauthorization_authorized(state, current)? {
+        return Ok(false);
+    }
+    let marker = Enrollments::marker(path);
+    match (path.exists(), marker.exists()) {
+        (false, false) => return Ok(false),
+        (true, false) => return Err(history_error()),
+        (false, true) => {
+            let (marker_bytes, old) = read_identity_marker(&marker)?;
+            if old == *current || !old.same_profile(current) || old.device == current.device {
+                return Err(history_error());
+            }
+            let owner_dir = path.parent().ok_or_else(history_error)?;
+            let archive_dir = reauthorized_archive_dir(owner_dir, &old.device);
+            let archive_data = archive_dir.join("management-enrollments-v1.json");
+            let archive_marker = archive_dir.join("management-enrollments-v1.identity");
+            if !archive_data.exists() || !archive_marker.exists() {
+                return Err(history_error());
+            }
+            let archived_marker_bytes =
+                crate::console::server_login::read_private_json(&archive_marker, 8192)
+                    .map_err(|_| history_error())?;
+            if archived_marker_bytes != marker_bytes {
+                return Err(history_error());
+            }
+            let _ = Enrollments::load(&archive_data, &old)?;
+            remove_archived_active(&marker)?;
+            return Ok(true);
+        }
+        (true, true) => {}
+    }
+    let (marker_bytes, old) = read_identity_marker(&marker)?;
+    if old == *current {
+        return Ok(false);
+    }
+    if !old.same_profile(current) || old.device == current.device {
+        return Err(history_error());
+    }
+    archive_enrollment_pair_locked(path, &marker, &old, &marker_bytes, &current.device)?;
+    Ok(true)
+}
+
 fn prior_intent(error: hagency_store::Error) -> NativeError {
     if matches!(error, hagency_store::Error::Conflict) {
         failure(409, "owner_grant_prior_intent_required")
@@ -162,6 +243,7 @@ pub(super) fn validate_admission(
     match c.runtime.as_str() {
         "codex" => Ok(ManagementRuntime::Codex),
         "claude" => Ok(ManagementRuntime::Claude),
+        "antigravity" => Ok(ManagementRuntime::Antigravity),
         // Only macOS runs a pooled Octos launch.
         "octos" if cfg!(target_os = "macos") => Ok(ManagementRuntime::Octos),
         "octos" => Err(failure(409, "octos_pool_platform_unsupported")),
@@ -176,10 +258,7 @@ pub(super) fn check_grant_enrollment(
     binding: &Binding,
     reply: &ConnectionReply,
 ) -> Result<(), NativeError> {
-    let history = Enrollments::load(
-        &io.path.with_file_name("management-enrollments-v1.json"),
-        &io.identity,
-    )?;
+    let history = io.load_enrollments()?;
     let c = &reply.admission.contribution;
     let original = history.entries.iter().find(|entry| {
         entry.binding.contribution_id == binding.contribution_id && entry.enrollment_id == binding.enrollment_id
@@ -295,7 +374,7 @@ impl OwnerGrantIntents {
         prior: Vec<String>,
     ) -> Result<Vec<String>, NativeError> {
         io.check().await?;
-        let mut grants = History::load(&io.path, io.identity.clone())?;
+        let mut grants = io.load_history()?;
         for index in 0..grants.data.records.len() {
             if grants.data.records[index].original.binding.contribution_id != contribution { continue }
             let progress = self.recovered(io, registry, &mut grants, index).await?;
@@ -430,7 +509,7 @@ impl OwnerGrantIntents {
             executor_generation: c.executor_generation,
         };
         let path = io.path.with_file_name("management-enrollments-v1.json");
-        let mut history = Enrollments::load(&path, &io.identity)?;
+        let mut history = io.load_enrollments()?;
         let enrollment_id = if let Some(entry) = history
             .entries
             .iter()
@@ -475,7 +554,7 @@ impl OwnerGrantIntents {
             io.check().await?;
             // The separate grant journal can retain an original identity even
             // when no canonical hold was committed. Never mint its replacement.
-            let grants = History::load(&io.path, io.identity.clone())?;
+            let grants = io.load_history()?;
             if !earlier && grants
                 .data
                 .records
@@ -554,7 +633,7 @@ impl OwnerGrantIntents {
                     .verify_claude_launch_resource(io.profile.clone(), resource_id, provider)
                     .await
             }
-            ("codex", ResourceWitness::Account(provider)) => {
+            ("codex" | "antigravity", ResourceWitness::Account(provider)) => {
                 registry
                     .verify_provider_resource(io.profile.clone(), resource_id, provider)
                     .await

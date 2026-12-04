@@ -32,8 +32,8 @@ assert(sent.len() == 0)
 A.submit_resource_name()
 assert(sent.len() == 1 && sent[0].service == "hagency.resources.rename")
 assert(sent[0].args.resourceId == "resource_original" && sent[0].args.expectedNameRevision == 3 && sent[0].args.name == "写作资源")
-// A pool without a saved face keeps the one it wears.
-assert(sent[0].args.avatar == A.pool_avatar_keys()[A.resource_face(H.resource_detail.resource)])
+// A rename carries the name and nothing else.
+assert(A.recipient_optional(sent[0].args,"avatar") == nil)
 assert(H.resource_detail.to_json() == original)
 assert(A.resource_title(H.resource_detail.resource) == "Local original")
 ''',
@@ -66,29 +66,6 @@ host.request=fn(service,args,done){done({is_ok:false error:"management_resource_
 A.retry_command()
 assert(H.command == nil && acks.len() == 1 && acks[0] == "original_command")
 ''',
-'rename_changes_face': '''
-let start=A.resource_face(H.resource_detail.resource)
-A.edit_resource_name()
-assert(H.resource_name_draft.avatar == start)
-assert(A.resource_name_shown(H.resource_name_draft,H.resource_detail.resource) == "Local original")
-A.resource_name_face(13)
-assert(H.resource_name_draft.avatar == 13 && A.pool_avatar_names()[13] == A.t("Owl","猫头鹰"))
-A.review_resource_name()
-A.submit_resource_name()
-assert(sent.len() == 1 && sent[0].args.avatar == "owl" && sent[0].args.name == "Local original")
-// The saved face is the one the pool wears from then on, and a rename starts from it.
-H.resource_detail.resource.localName={name:"Local original" revision:4 avatar:"owl"}
-assert(A.resource_face(H.resource_detail.resource) == 13)
-H.resource_name_mode="" H.resource_name_draft=nil
-A.edit_resource_name()
-assert(H.resource_name_draft.avatar == 13)
-// The name shown follows what is typed, and the model's when it is empty.
-H.resource_name_draft.name="  "
-assert(A.resource_name_shown(H.resource_name_draft,H.resource_detail.resource) == "Exact model")
-H.busy=true
-A.resource_name_face(2)
-assert(H.resource_name_draft.avatar == 13)
-''',
 'original_receipt_reads_latest_name': '''
 let reads=[]
 let acks=[]
@@ -115,13 +92,12 @@ def main():
   'H.resource_detail.resource.framework="codex" H.resource_detail.resource.reasoning=nil H.resource_detail.resource.capabilities=["coding"] H.resource_detail.resource.published=true',
   'H.resource_detail.resource.budget={remainingTokens:100 pool:{ceiling:100 committed:0 period:"monthly"}}',
   'H.resource_detail.resource.usage={spent:nil spend_period_key:nil}',
-  # Name and Avatar, Done and Cancel sit in the bar; the page holds the name and its face.
-  'let ids=[] let visit=fn(node){if !node.is_object(){return} for i key child in node {let k=key.to_string() if k == "resource_name_input" || k == "resource_name_face" {ids.push(k)} visit(child)}}',
+  # Rename, Done and Cancel sit in the bar; the page holds the name.
+  'let ids=[] let visit=fn(node){if !node.is_object(){return} for i key child in node {let k=key.to_string() if k == "resource_name_input" {ids.push(k)} visit(child)}}',
   'let root=View{'+section+'} visit(root) assert(ids.len() == 0)',
-  # Renaming shows the name and all twenty faces, each with its name.
-  'A.edit_resource_name() ids=[] root=View{'+section+'} visit(root) assert(ids.len() == 21)',
-  'A.resource_name_face(4) ids=[] root=View{'+section+'} visit(root) assert(ids.len() == 21 && H.resource_name_draft.avatar == 4)',
-  'A.review_resource_name() ids=[] root=View{'+section+'} visit(root) assert(ids.len() == 21)',
+  # Renaming shows the name, and nothing to pick a face with.
+  'A.edit_resource_name() ids=[] root=View{'+section+'} visit(root) assert(ids.len() == 1 && A.recipient_optional(H.resource_name_draft,"avatar") == nil)',
+  'A.review_resource_name() ids=[] root=View{'+section+'} visit(root) assert(ids.len() == 1)',
   'H.resource_name_mode="" H.resource_name_draft=nil H.resource_detail.resource.localName=nil ids=[] root=View{'+section+'} visit(root) assert(ids.len() == 0)',
  ])
  for lang in ['en','zh-CN']:

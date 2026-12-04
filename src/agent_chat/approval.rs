@@ -342,7 +342,7 @@ pub fn parse_approval_request(content: &serde_json::Value) -> Option<ApprovalReq
         || !is_lowercase_hex(request_suffix, 40)
         || upstream_request_id.is_empty()
         || !is_lowercase_hex(input_digest, 64)
-        || !matches!(runtime, "claude" | "codex" | "octos")
+        || !matches!(runtime, "claude" | "codex" | "octos" | "antigravity")
         || tool_name.is_empty()
         || expires_at_millis == 0
     {

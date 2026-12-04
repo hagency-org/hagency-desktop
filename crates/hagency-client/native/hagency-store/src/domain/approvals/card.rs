@@ -139,15 +139,18 @@ impl DomainRepository {
         // Octos request its tool and what Octos says it does; a Codex request
         // shows its method and params, unchanged.
         let claude = request.method == policy::CLAUDE_TOOL_METHOD;
+        let antigravity = request.method == policy::ANTIGRAVITY_TOOL_METHOD;
         let octos = request.method == policy::OCTOS_APPROVAL_METHOD;
         let runtime = if claude {
             "claude"
+        } else if antigravity {
+            "antigravity"
         } else if octos {
             "octos"
         } else {
             "codex"
         };
-        let tool = if claude || octos {
+        let tool = if claude || antigravity || octos {
             request.params["toolName"]
                 .as_str()
                 .filter(|tool| !tool.is_empty())
@@ -155,7 +158,7 @@ impl DomainRepository {
         } else {
             request.method.as_str()
         };
-        let preview = if claude {
+        let preview = if claude || antigravity {
             serde_json::to_string(&request.params["input"])?
         } else if octos {
             // What Octos says the request does, as lines a person reads: its

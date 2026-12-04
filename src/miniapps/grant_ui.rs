@@ -2768,7 +2768,19 @@ impl MiniAppsPanel {
             changed = true;
         }
         if changed {
+            let finished_submission = self.grant_confirmation.as_ref().is_some_and(|prompt| {
+                prompt.submit_publication && matches!(prompt.phase, Phase::PublicationProgress(_))
+            });
             self.continue_grant_publication();
+            if finished_submission
+                && self.grant_confirmation.as_ref().is_some_and(|prompt| {
+                    let view = grant_view(&prompt.state(), now_ms());
+                    view.tone == SheetTone::Done && view.primary_closes
+                })
+            {
+                self.close_grant_confirmation(cx);
+                return;
+            }
             self.present_grant_confirmation(cx);
             if focus_add {
                 let field = self.view.text_input(cx, ids!(grant_confirmation.sheet_scroll.people.list.add.add_name)).area();
@@ -3023,6 +3035,7 @@ impl MiniAppsPanel {
             prompt.flow.succession_supported() == Some(true),
             now_ms(),
         );
+        if let Some(h) = &self.hagency { h.invalidate_read_cache(); }
         splash_host_respond(
             cx,
             prompt.reply.0,

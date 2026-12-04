@@ -8,6 +8,9 @@ impl NativeManagement {
         if input.account_id == super::claude_account::ACCOUNT {
             return self.claude_account_models(input).await;
         }
+        if input.account_id == super::antigravity_account::ACCOUNT {
+            return self.antigravity_account_models(input).await;
+        }
         if input.account_id == super::codex_account::ACCOUNT {
             return self.codex_account_models(input).await;
         }

@@ -604,7 +604,7 @@ pub fn describe(row: &Value) -> (String, String) {
             }
             format("{agent} wants to change files", &[agent()])
         }
-        Some(method @ ("claude/can_use_tool" | "octos/can_use_tool")) => {
+        Some(method @ ("claude/can_use_tool" | "octos/can_use_tool" | "antigravity/can_use_tool")) => {
             let tool = params["toolName"].as_str().unwrap_or("tool");
             lines.push(tool_target(method, tool, &params["input"]));
             format("{agent} wants to use {tool}", &[agent(), ("tool", tool.to_owned())])

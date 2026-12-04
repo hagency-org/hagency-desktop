@@ -657,7 +657,7 @@ impl SharedPermissionNotice {
             else if !open {String::new()}
             else if row["encryptedPending"]==true {tr("Approval becomes available after the encrypted details arrive.").to_owned()}
             else if row["canDecide"]!=true {format("Waiting for resource owner {owner}",&[("owner",a["ownerMxid"].as_str().unwrap_or("").to_owned())])}
-            else if matches!(a["request"]["method"].as_str(),Some("claude/can_use_tool"|"octos/can_use_tool")) {tr("Each approval covers this one tool call.").to_owned()}
+            else if matches!(a["request"]["method"].as_str(),Some("claude/can_use_tool"|"octos/can_use_tool"|"antigravity/can_use_tool")) {tr("Each approval covers this one tool call.").to_owned()}
             else {tr("Session approval covers this Codex session only. It ends when this run stops.").to_owned()};
         Display {
             visible:true,

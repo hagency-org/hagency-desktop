@@ -52,6 +52,25 @@ impl VerifiedOwnerResourceBinding {
         }
         Ok(observation)
     }
+    /// Qualify an isolated `agy acp --stdio` process against this verified
+    /// Antigravity provider binding.
+    pub fn qualify_antigravity_process(
+        &self,
+        process: &mut hagency_runtime::owned::OwnedAntigravitySession,
+    ) -> Result<hagency_runtime::owned::SharedTextProcessObservation, Error> {
+        self.check()?;
+        if self.runtime != "antigravity" {
+            return Err(Error::LocalAuthority);
+        }
+        let observation = process
+            .qualify_shared_account(&self.provider_digest)
+            .map_err(|_| Error::LocalAuthority)?;
+        if self.check().is_err() {
+            process.stop();
+            return Err(Error::LocalAuthority);
+        }
+        Ok(observation)
+    }
     /// A private journal commitment, never a serialized authority proof.
     pub fn binding_digest(&self) -> Result<String, Error> {
         self.check()?;

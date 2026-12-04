@@ -238,6 +238,59 @@
         "model": "gpt-5.6-luna",
         "family": "gpt",
         "reasoning": "max"
+      },
+      {
+        "framework": "antigravity",
+        "provider": "google",
+        "model": "gemini-4-neon",
+        "family": "gemini",
+        "reasoning": "high"
+      },
+      {
+        "framework": "antigravity",
+        "provider": "google",
+        "model": "gemini-4-neon",
+        "family": "gemini",
+        "reasoning": "xhigh"
+      },
+      {
+        "framework": "antigravity",
+        "provider": "google",
+        "model": "gemini-4-carbon",
+        "family": "gemini",
+        "reasoning": "high"
+      },
+      {
+        "framework": "antigravity",
+        "provider": "google",
+        "model": "gemini-4-hydrogen",
+        "family": "gemini",
+        "reasoning": "high"
+      },
+      {
+        "framework": "antigravity",
+        "provider": "google",
+        "model": "gemini-4-hydrogen",
+        "family": "gemini",
+        "reasoning": "xhigh"
+      },
+      {
+        "framework": "antigravity",
+        "provider": "google",
+        "model": "gemini-pro-orchestrator-neon",
+        "family": "gemini"
+      },
+      {
+        "framework": "antigravity",
+        "provider": "google",
+        "model": "gemini-pro-orchestrator",
+        "family": "gemini"
+      },
+      {
+        "framework": "antigravity",
+        "provider": "google",
+        "model": "gemini-pro-orchestrator-argon",
+        "family": "gemini"
       }
     ],
     "medium": [
@@ -307,6 +360,27 @@
         "model": "gpt-5.6-luna",
         "family": "gpt",
         "reasoning": "medium"
+      },
+      {
+        "framework": "antigravity",
+        "provider": "google",
+        "model": "gemini-4-neon",
+        "family": "gemini",
+        "reasoning": "medium"
+      },
+      {
+        "framework": "antigravity",
+        "provider": "google",
+        "model": "gemini-4-carbon",
+        "family": "gemini",
+        "reasoning": "medium"
+      },
+      {
+        "framework": "antigravity",
+        "provider": "google",
+        "model": "gemini-4-hydrogen",
+        "family": "gemini",
+        "reasoning": "medium"
       }
     ],
     "lightweight": [
@@ -369,6 +443,27 @@
         "provider": "openai",
         "model": "gpt-5.6-luna",
         "family": "gpt",
+        "reasoning": "low"
+      },
+      {
+        "framework": "antigravity",
+        "provider": "google",
+        "model": "gemini-4-neon",
+        "family": "gemini",
+        "reasoning": "low"
+      },
+      {
+        "framework": "antigravity",
+        "provider": "google",
+        "model": "gemini-4-carbon",
+        "family": "gemini",
+        "reasoning": "low"
+      },
+      {
+        "framework": "antigravity",
+        "provider": "google",
+        "model": "gemini-4-hydrogen",
+        "family": "gemini",
         "reasoning": "low"
       }
     ]

@@ -119,6 +119,13 @@ pub fn capabilities() -> Vec<RuntimeCapability> {
             detail: "the managed pool launcher does not execute Octos",
         },
         RuntimeCapability {
+            runtime: Runtime::Antigravity,
+            path: ManagedRental,
+            usage: Collected,
+            quota: Unsupported,
+            detail: "normalized ACP v1 prompt usage from each isolated pooled Antigravity call once recorded in custody",
+        },
+        RuntimeCapability {
             runtime: Runtime::Codex,
             path: Personal,
             usage: Collected,
@@ -138,6 +145,13 @@ pub fn capabilities() -> Vec<RuntimeCapability> {
             usage: Collected,
             quota: Unsupported,
             detail: "verified personal Octos terminal usage with persisted cumulative baselines; historical missing cache-write categories remain unknown",
+        },
+        RuntimeCapability {
+            runtime: Runtime::Antigravity,
+            path: Personal,
+            usage: Collected,
+            quota: Unsupported,
+            detail: "verified personal Antigravity ACP v1 terminal usage including cache reads/writes and thought tokens",
         },
     ]
 }

@@ -22,12 +22,13 @@ impl OwnerTelemetry {
             mode: CountMode::Delta,
             scope: CountScope::Own,
             counts: TokenCounts { input, cache_read, cache_write, output },
-            reasoning_output: if binding.runtime == Runtime::Codex { output.map(|_| usage.reasoning_output) } else { None },
+            reasoning_output: if matches!(binding.runtime, Runtime::Codex | Runtime::Antigravity) { output.map(|_| usage.reasoning_output) } else { None },
             complete: [input, cache_read, cache_write, output].iter().all(Option::is_some),
             source: match binding.runtime {
                 Runtime::Codex => UsageSource::CodexRuntime,
                 Runtime::Claude => UsageSource::ClaudeRuntime,
                 Runtime::Octos => UsageSource::OctosRuntime,
+                Runtime::Antigravity => UsageSource::AntigravityRuntime,
             },
         };
         let mut inner = self.lock()?;

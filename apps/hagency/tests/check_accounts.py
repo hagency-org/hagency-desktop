@@ -21,11 +21,7 @@ mod.widgets.RINX_FIELD=1
 mod.widgets.RINX_INFO_BG=1 mod.widgets.RINX_INFO_FG=1
 mod.widgets.HagencyList=base mod.widgets.HagencyFitRow=base mod.widgets.HagencyRowBody=base mod.widgets.HagencyRowIcon=base
 mod.widgets.HagencyRowGlyph=base mod.widgets.HagencyListText=base mod.widgets.HagencyWrapTitle=base mod.widgets.HagencyWrapSubtitle=base
-mod.widgets.HagencyChevron=base mod.widgets.HagencyRowCover=base mod.widgets.HagencyCapsule=base mod.rinx_icons.refresh=1 mod.rinx_icons.add=1 mod.rinx_icons.robot=1
-mod.widgets.HagencyFace=base mod.widgets.HagencyFaceTile=base mod.widgets.HagencyFaceLarge=base mod.widgets.HagencyFaceMedium=base mod.widgets.HagencyFacePull=base
-mod.widgets.HagencyFaceSheet=base mod.widgets.HagencyFaceSheetRow=base mod.widgets.HagencyFaceSheetGap=base mod.widgets.HagencyFaceChoice=base mod.widgets.HagencyFaceChoiceBody=base
-mod.widgets.HagencyFacePick=base mod.widgets.HagencyFacePickRing=base mod.widgets.HagencyFaceName=base mod.widgets.HagencyFaceChoiceTap=base mod.widgets.HagencyFaceHero=base mod.widgets.HagencyFaceHeroRing=base
-mod.rinx_avatars=[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]
+mod.widgets.HagencyChevron=base mod.widgets.HagencyRowCover=base mod.widgets.HagencyCapsule=base mod.rinx_icons.refresh=1 mod.rinx_icons.add=1 mod.rinx_icons.robot=1 mod.rinx_icons.folder=1
 let Inset={} let Align={}
 mod.widgets.HagencyColumn=base mod.widgets.HagencyLargeTitle=base mod.widgets.HagencyListNote=base mod.widgets.HagencyListLabel=base
 mod.widgets.HagencyListRow=base mod.widgets.HagencyListBody=base mod.widgets.HagencyListValue=base mod.widgets.HagencyListDivider=base
@@ -34,7 +30,7 @@ mod.widgets.HagencyListTall=base mod.widgets.HagencyListSubtitle=base mod.widget
 mod.widgets.HagencyPreset=base mod.widgets.HagencyPresetOn=base mod.widgets.HagencyInputWaiting=base mod.widgets.HagencyNumberInputWaiting=base mod.widgets.HagencyPresetWaiting=base mod.widgets.HagencyTermTitle=base
 mod.widgets.HagencyPullValue=base mod.widgets.HagencyPullText=base mod.widgets.HagencyPullHint=base mod.widgets.HagencyPullArrow=base
 mod.widgets.HagencyMark=base mod.widgets.HagencyMarkText=base mod.widgets.HagencyMarkTile=base mod.widgets.HagencyMarkGlyph=base
-mod.widgets.HagencyMenu=base mod.widgets.HagencyMenuBody=base mod.widgets.HagencyMenuDivider=base mod.widgets.HagencySpinner=base
+mod.widgets.HagencyPullDown=base mod.widgets.HagencyMenuPanel=base mod.widgets.HagencyMenuBody=base mod.widgets.HagencyMenuDivider=base mod.widgets.HagencySpinner=base
 mod.widgets.RINX_SPACING=1 mod.widgets.RINX_TEXT_SCALE=1 mod.widgets.RINX_DANGER_FG=1 mod.rinx_icons.connection=1 mod.rinx_icons.close=1 mod.rinx_icons.cpu=1 mod.rinx_icons.chevron_back=1
 H.ux.accountId="" H.ux.resourceJourney=false
 H.owner={accountId:"" accountLabel:"" setupOpen:false}
@@ -60,6 +56,7 @@ let claude={id:"account_claude_code" kind:"local_configuration" runtime:"claude"
 let codex={id:"account_codex" kind:"local_configuration" runtime:"codex" state:"active" revision:"revision_codex" readiness:"unknown" resourceCount:1}
 let octos={id:"account_octos_coding" kind:"local_configuration" runtime:"octos" state:"active" revision:"revision_octos" profile:"coding" readiness:"unknown" resourceCount:0}
 let octos_eval={id:"account_octos_eval" kind:"local_configuration" runtime:"octos" state:"active" revision:"revision_octos_eval" profile:"eval-kimi" readiness:"unknown" resourceCount:1}
+let antigravity={id:"account_antigravity" kind:"local_configuration" runtime:"antigravity" state:"active" revision:"revision_antigravity" readiness:"subscription" resourceCount:0}
 A.open_personal_agents=fn(after,page){H.page="personal_agents"}
 H.pool_create=nil H.pool_create_seq=0 H.glossary_open=""
 '''
@@ -73,24 +70,23 @@ H.pool_create=nil H.pool_create_seq=0 H.glossary_open=""
       'enrollment_back':('H.page="account_enrollment" H.enrollment_draft={account:{accountId:row.id expectedRevision:row.revision} model:{label:"Coding" model:"gpt-5.6-sol" sharedReasoning:["medium"]} reasoning:"medium" tokens:"1000"}', 'button("enrollment_back").on_click()\nassert(H.page=="provider_account" && H.calls.len()==1 && H.calls[0].service=="hagency.accounts.get")'),
       'enrollment_pending':('H.page="account_enrollment" H.command={service:"original"} H.enrollment_draft={account:{accountId:row.id expectedRevision:row.revision} model:{label:"Coding" model:"gpt-5.6-sol" sharedReasoning:["medium"]} reasoning:"medium" tokens:"1000"}', 'assert(!button("enrollment_review").enabled)\nbutton("enrollment_review").on_click()\nassert(H.calls.len()==0)'),
       # New Pool once: its menus choose Codex, Claude Code or Octos, so the page lists none of them.
-      'tools_in_menus':('A.open_accounts()\nH.host_callback({is_ok:true data:{accounts:[codex,claude,octos]}})','assert(!has("CODEX") && !has("CLAUDE CODE") && !has("OCTOS") && !has(A.t("SIGN-INS","登录")) && !has(A.t("OTHER RECORDS","其他记录")) && !has(A.t("DEVICE","设备")))\nassert(!has(A.t("Connect a Codex Account","接入 Codex 账号")) && !has(A.t("Unconfirmed records","待确认记录")) && !has(A.t("MY CODING AGENTS","我的编码智能体")) && has(A.t("Coding Agents","编码智能体")))\nassert(button("account_prepare_review")==nil && button("account_open")==nil && button("account_pending_toggle")==nil && button("account_local_pool")==nil && button("account_codex_pool")==nil && button("octos_new_pool")==nil && button("octos_view_pool")==nil)\nassert(button("agents_new_pool")==nil && button("agents_pool_open")==nil && button("owner_setup")==nil && button("pool_menu_tool")!=nil && button("pool_create_tool")!=nil)\nassert(button("pool_create_tab_submit")==nil)'),
+      'tools_in_menus':('A.open_accounts()\nH.host_callback({is_ok:true data:{accounts:[codex,claude,octos]}})','assert(!has("CODEX") && !has("CLAUDE CODE") && !has("OCTOS") && !has(A.t("SIGN-INS","登录")) && !has(A.t("OTHER RECORDS","其他记录")) && !has(A.t("DEVICE","设备")))\nassert(!has(A.t("Connect a Codex Account","接入 Codex 账号")) && !has(A.t("Unconfirmed records","待确认记录")) && !has(A.t("MY CODING AGENTS","我的编码智能体")) && has(A.t("Coding Agents","编码智能体")))\nassert(button("account_prepare_review")==nil && button("account_open")==nil && button("account_pending_toggle")==nil && button("account_local_pool")==nil && button("account_codex_pool")==nil && button("octos_new_pool")==nil && button("octos_view_pool")==nil)\nassert(button("agents_new_pool")==nil && button("agents_pool_open")==nil && button("owner_setup")==nil && button("pool_menu_tool")!=nil && button("pool_create_tool")==nil)\nbutton("pool_menu_tool").on_click()\nassert(A.pool_menu_is("tool"))\nassert(button("pool_create_tab_submit")==nil)'),
       # Claude Code as this computer has it set up is a coding agent of its own, not a record to confirm; New Pool's menu offers it.
       'claude_code_in_menu':('','A.open_accounts()\nassert(H.page=="pool_create" && H.pool_create.account==nil && H.calls.len()==1 && H.calls[0].service=="hagency.accounts.list")\nH.host_callback({is_ok:true data:{accounts:[row,codex,claude]}})\nlet tools=A.pool_tools(H.pool_create.accounts)\nassert(H.pool_create.account==nil && tools.len()==2 && tools[0].runtime=="codex" && tools[0].accounts.len()==1 && tools[0].accounts[0].id==codex.id && tools[1].runtime=="claude" && H.calls.len()==1 && A.pool_create_tab())'),
       # Coding Agents is the New Pool form under the tabs: its own title, no Cancel, and Create at its foot.
       'agents_is_new_pool':('','A.open_accounts()\nassert(H.page=="pool_create" && A.pool_create_tab() && !H.busy && H.calls.len()==1 && H.calls[0].service=="hagency.accounts.list")\nH.host_callback({is_ok:true data:{accounts:[codex,claude]}})\nassert(H.pool_create.accounts.len()==2 && H.pool_create.account==nil)\nA.pool_create_open()\nassert(H.page=="pool_create" && !A.pool_create_tab())\nA.open_accounts()\nassert(A.pool_create_tab())'),
-      'agents_tab_title':('A.open_accounts()\nH.host_callback({is_ok:true data:{accounts:[codex,claude]}})','assert(has(A.t("Coding Agents","编码智能体")) && has(A.t("Share Codex, Claude Code or Octos on this computer as a pool, with its own model, reasoning and face.","把这台电脑上的 Codex、Claude Code 或 Octos 共享成资源池，并给它选好模型、推理强度和头像。")))\nassert(!has(A.t("A pool shares one coding agent and model with Agents, up to a monthly maximum.","资源池把一个编码智能体和模型分享给 Agent，每月不超过你设定的上限。")) && button("pool_create_tab_submit")==nil)'),
-      'agents_sheet_keeps_its_note':('A.pool_create_open()\nH.host_callback({is_ok:true data:{accounts:[codex,claude]}})','assert(has(A.t("A pool shares one coding agent and model with Agents, up to a monthly maximum.","资源池把一个编码智能体和模型分享给 Agent，每月不超过你设定的上限。")))\nassert(!has(A.t("Share Codex, Claude Code or Octos on this computer as a pool, with its own model, reasoning and face.","把这台电脑上的 Codex、Claude Code 或 Octos 共享成资源池，并给它选好模型、推理强度和头像。")) && button("pool_create_tab_submit")==nil)'),
+      'agents_tab_title':('A.open_accounts()\nH.host_callback({is_ok:true data:{accounts:[codex,claude]}})','assert(has(A.t("Coding Agents","编码智能体")) && has(A.t("Share Codex, Claude Code, Octos or Antigravity on this computer as a pool, with its own model and reasoning.","把这台电脑上的 Codex、Claude Code、Octos 或 Antigravity 共享成资源池，并给它选好模型和推理强度。")))\nassert(!has(A.t("A pool shares one coding agent and model with Agents, up to a monthly maximum.","资源池把一个编码智能体和模型分享给 Agent，每月不超过你设定的上限。")) && button("pool_create_tab_submit")==nil)'),
+      'agents_sheet_keeps_its_note':('A.pool_create_open()\nH.host_callback({is_ok:true data:{accounts:[codex,claude]}})','assert(has(A.t("A pool shares one coding agent and model with Agents, up to a monthly maximum.","资源池把一个编码智能体和模型分享给 Agent，每月不超过你设定的上限。")))\nassert(!has(A.t("Share Codex, Claude Code, Octos or Antigravity on this computer as a pool, with its own model and reasoning.","把这台电脑上的 Codex、Claude Code、Octos 或 Antigravity 共享成资源池，并给它选好模型和推理强度。")) && button("pool_create_tab_submit")==nil)'),
       # No coding agent on this computer yet: how to bring one, and a way to look again.
-      'agents_getting_started':('A.open_accounts()\nH.host_callback({is_ok:true data:{accounts:[row]}})','assert(H.pool_create.accounts.len()==0 && has(A.t("GETTING STARTED","上手步骤")))\nassert(has(A.t("Sign in with its own app","用它自己的应用登录")) && has(A.t("Hagency keeps no sign-in of its own.","Hagency 不另存登录。")) && has(A.t("Connect it under My Agents","在「我的 Agent」中接入")) && has(A.t("Codex and Claude Code only; Octos uses this computer’s own profiles.","只有 Codex 和 Claude Code 需要；Octos 直接使用这台电脑上的配置。")))\nassert(has(A.t("Check Again","重新检查")) && has(A.t("Then pick its model, reasoning and face here.","然后在这里选模型、推理强度和头像。")))\nassert(has(A.t("CODING AGENTS YOU CAN SHARE","可以共享的编码智能体")) && has("Codex") && has("Claude Code") && has("Octos") && has(A.t("Run “codex login” in a terminal.","在终端运行“codex login”。")) && has(A.t("Sign in to Claude Code, or set an API key or an endpoint token in its settings.","登录 Claude Code，或在它的配置里设置 API 密钥或端点凭据。")) && has(A.t("Add a profile in Octos.","在 Octos 中添加配置。")))\nassert(button("pool_menu_tool")==nil && button("pool_create_tab_submit")==nil && button("pool_create_tools")==nil)\nbutton("pool_create_recheck").on_click()\nassert(H.calls.len()==2 && H.calls[1].service=="hagency.accounts.list")'),
+      'agents_getting_started':('A.open_accounts()\nH.host_callback({is_ok:true data:{accounts:[row]}})','assert(H.pool_create.accounts.len()==0 && has(A.t("GETTING STARTED","上手步骤")))\nassert(has(A.t("Sign in with its own app","用它自己的应用登录")) && has(A.t("Hagency keeps no sign-in of its own.","Hagency 不另存登录。")) && has(A.t("Connect it under My Agents","在「我的 Agent」中接入")) && has(A.t("Codex, Claude Code and Antigravity only; Octos uses this computer’s own profiles.","Codex、Claude Code 和 Antigravity 需要；Octos 直接使用这台电脑上的配置。")))\nassert(has(A.t("Check Again","重新检查")) && has(A.t("Then pick its model and reasoning here.","然后在这里选模型和推理强度。")))\nassert(has(A.t("CODING AGENTS YOU CAN SHARE","可以共享的编码智能体")) && has("Codex") && has("Claude Code") && has("Octos") && has("Antigravity") && has(A.t("Run “codex login” in a terminal.","在终端运行“codex login”。")) && has(A.t("Sign in to Claude Code, or set an API key or an endpoint token in its settings.","登录 Claude Code，或在它的配置里设置 API 密钥或端点凭据。")) && has(A.t("Add a profile in Octos.","在 Octos 中添加配置。")))\nassert(button("pool_menu_tool")==nil && button("pool_create_tab_submit")==nil && button("pool_create_tools")==nil)\nbutton("pool_create_recheck").on_click()\nassert(H.calls.len()==2 && H.calls[1].service=="hagency.accounts.list")'),
+      'antigravity_in_menu':('','A.open_accounts()\nH.host_callback({is_ok:true data:{accounts:[codex,claude,antigravity]}})\nlet tools=A.pool_tools(H.pool_create.accounts)\nassert(tools.len()==3 && tools[2].runtime=="antigravity" && A.pool_tool_name("antigravity")=="Antigravity" && A.pool_account_name(antigravity,false)=="Antigravity")'),
       # Once a coding agent is chosen, Create follows the settings, enabled only when they are complete.
       'agents_tab_create_follows_choice':('H.page="pool_create" H.pool_create={epoch:1 tab:true account:octos accounts:[octos] error:"" models:{enrollmentReady:true provider:{models:[{id:"coding" model:"local-model" label:"coding · local-model" sharedReasoning:[nil] sharedDefaultReasoning:nil}]}} modelsError:"" loadingModels:false}\nH.enrollment_draft={account:{accountId:octos.id expectedRevision:octos.revision} model:H.pool_create.models.provider.models[0] reasoning:nil tokens:"1000000" name:"coding"}','assert(A.pool_create_tab() && A.pool_create_valid() && button("pool_create_tab_submit")!=nil && button("pool_create_tab_submit").enabled)\nbutton("pool_create_tab_submit").on_click()\nassert(H.calls.len()==1 && H.calls[0].service=="hagency.accounts.enroll" && H.calls[0].args.monthlyTokens==1000000)'),
       'agents_tab_create_waits_for_valid':('H.page="pool_create" H.pool_create={epoch:1 tab:true account:octos accounts:[octos] error:"" models:{enrollmentReady:true provider:{models:[{id:"coding" model:"local-model" label:"coding · local-model" sharedReasoning:[nil] sharedDefaultReasoning:nil}]}} modelsError:"" loadingModels:false}\nH.enrollment_draft={account:{accountId:octos.id expectedRevision:octos.revision} model:H.pool_create.models.provider.models[0] reasoning:nil tokens:"" name:"coding"}','assert(!A.pool_create_valid() && button("pool_create_tab_submit")!=nil && !button("pool_create_tab_submit").enabled)\nbutton("pool_create_tab_submit").on_click()\nassert(H.calls.len()==0)'),
       # New on Pools goes to Coding Agents.
       'pools_new_opens_agents':('','A.owner_new_pool()\nassert(A.pool_create_tab() && !H.busy && H.calls.len()==1 && H.calls[0].service=="hagency.accounts.list")'),
-      # A saved face is kept by its key; a pool without one wears the face its ID picks.
-      'agents_pool_faces':('','let keys=A.pool_avatar_keys()\nassert(keys.len()==20 && keys[0]=="cat" && keys[2]=="fox" && keys[19]=="dino")\nassert(A.resource_face({id:"x" localName:{name:"" revision:1 avatar:"fox"}})==2 && A.resource_face({id:"a"})==97%20 && A.resource_face({id:"ab" localName:{name:"n" revision:1}})==(97+98)%20)\nassert(A.resource_face({id:"a" localName:{name:"" revision:1 avatar:"unicorn"}})==97%20 && A.resource_face({id:"资源"})<20)'),
-      # A new pool keeps the name and face chosen in its form, saved once the pool exists.
-      'new_pool_saves_name_and_face':('A.local_name=fn(row){let {localName=nil}=row return localName} H.pool_result=nil H.pool_name_note=nil','H.pool_name_after={rid:"resource_new" name:"" avatar:"dog"}\nA.pool_name_apply({resource:{id:"resource_new" model:"m" localName:{name:"" revision:0}}})\nassert(H.calls.len()==1 && H.calls[0].service=="hagency.resources.rename" && H.calls[0].args.resourceId=="resource_new" && H.calls[0].args.expectedNameRevision==0 && H.calls[0].args.name=="" && H.calls[0].args.avatar=="dog" && H.pool_name_after==nil)\nH.pool_name_after={rid:"resource_new" name:"Research" avatar:"dog"}\nA.pool_name_apply({resource:{id:"resource_new" model:"m" localName:{name:"Research" revision:1 avatar:"dog"}}})\nassert(H.calls.len()==1 && H.pool_name_after==nil)\nH.pool_name_after={rid:"resource_new" name:"Research" avatar:nil}\nA.pool_name_apply({resource:{id:"resource_new" model:"m" localName:{name:"" revision:1}}})\nassert(H.calls.len()==2 && H.calls[1].args.name=="Research" && A.recipient_optional(H.calls[1].args,"avatar")==nil)\nH.pool_name_after={rid:"resource_other" name:"" avatar:"fox"}\nA.pool_name_apply({resource:{id:"resource_new" model:"m" localName:{name:"" revision:2}}})\nassert(H.calls.len()==2 && H.pool_name_after.rid=="resource_other")'),
+      # A new pool keeps the name chosen in its form, saved once the pool exists.
+      'new_pool_saves_name':('A.local_name=fn(row){let {localName=nil}=row return localName} H.pool_result=nil H.pool_name_note=nil','H.pool_name_after={rid:"resource_new" name:""}\nA.pool_name_apply({resource:{id:"resource_new" model:"m" localName:{name:"" revision:0}}})\nassert(H.calls.len()==0 && H.pool_name_after==nil)\nH.pool_name_after={rid:"resource_new" name:"Research"}\nA.pool_name_apply({resource:{id:"resource_new" model:"m" localName:{name:"" revision:1}}})\nassert(H.calls.len()==1 && H.calls[0].service=="hagency.resources.rename" && H.calls[0].args.resourceId=="resource_new" && H.calls[0].args.expectedNameRevision==1 && H.calls[0].args.name=="Research" && A.recipient_optional(H.calls[0].args,"avatar")==nil && H.pool_name_after==nil)\nH.pool_name_after={rid:"resource_new" name:"Research"}\nA.pool_name_apply({resource:{id:"resource_new" model:"m" localName:{name:"Research" revision:2}}})\nassert(H.calls.len()==1 && H.pool_name_after==nil)\nH.pool_name_after={rid:"resource_other" name:"Writing"}\nA.pool_name_apply({resource:{id:"resource_new" model:"m" localName:{name:"" revision:2}}})\nassert(H.calls.len()==1 && H.pool_name_after.rid=="resource_other")'),
       'new_pool_pending':('H.command={service:"original"}','A.open_accounts()\nassert(A.pool_create_tab() && H.calls.len()==1 && H.calls[0].service=="hagency.accounts.list")\nH.host_callback({is_ok:true data:{accounts:[codex]}})\nassert(H.pool_create.account==nil && H.calls.len()==1)'),
       # With one coding agent and one sign-in, New Pool picks both.
       'new_pool_one_tool_picks_it':('','A.open_accounts()\nH.host_callback({is_ok:true data:{accounts:[row,codex]}})\nassert(H.pool_create.account.id==codex.id && H.calls.len()==2 && H.calls[1].service=="hagency.accounts.get" && H.calls[1].args.id==codex.id)'),
@@ -148,8 +144,14 @@ let root=View{'''+pool_page+'''}
 collect(root)
 assert(A.pool_create_duplicate() && !A.pool_create_ready() && !A.pool_create_valid())
 assert(has(A.t("All configured models already have pools. Add another model in Octos to share it.","已为所有已配置模型创建资源池。请先在 Octos 中添加模型，再共享它。")))
-assert(has(A.t("None available","没有可用的模型")) && has(A.t("Already has a pool","已有资源池")))
-assert(!button("pool_menu_model").enabled && !button("pool_create_model").enabled && button("pool_create_setup")==nil)
+assert(has(A.t("None available","没有可用的模型")) && !has(A.t("Already has a pool","已有资源池")))
+// The model's menu still opens, to say which pool has each model; none can be chosen.
+assert(button("pool_menu_model").enabled && button("pool_create_model")==nil && button("pool_create_setup")==nil)
+button("pool_menu_model").on_click()
+assert(A.pool_menu_is("model"))
+let menu_root=View{'''+pool_page+'''}
+collect(menu_root)
+assert(has(A.t("Already has a pool","已有资源池")) && !button("pool_create_model").enabled)
 ''')
         run('octos_add_second_model_shared_limit-'+lang,base+'''
 octos.resourceCount=1 H.account_inventory=inventory inventory.accounts=[octos]
@@ -210,8 +212,8 @@ let root=View{'''+pool_page+'''}
 collect(root)
 assert(has(A.t("Each Agent of this pool runs in its own container and sees only its own folders. Until containers are ready on this computer its Agents do not start; they never fall back to the sandbox. You can change this later on the Hosting dashboard.","此资源池的每个 Agent 都在自己的容器中运行，只能看到自己的文件夹。这台电脑的容器就绪之前，Agent 不会启动，也不会改用沙盒。之后可在托管控制台更改。")))
 ''')
-        # The tool, model and reasoning are rows whose values open menus under
-        # them: one at a time, closed by a second tap or a choice.
+        # The tool, model and reasoning are rows whose values open menus that
+        # float under them: one at a time, closed by a second tap or a choice.
         run('pool_menus_open_one_at_a_time-'+lang,claude_pool+'''
 let root=View{'''+pool_page+'''}
 collect(root)
@@ -240,44 +242,33 @@ H.command={service:"hagency.accounts.enroll"}
 button("pool_menu_tool").on_click()
 assert(A.pool_menu_is(""))
 ''')
-        # The avatar is a row like the others: its menu shows all twenty
-        # faces, and a tap picks one and closes it. Until one is picked, a new
-        # pool wears the face as many along as there are pools.
-        run('pool_avatar_menu-'+lang,claude_pool+'''
+        # The form names the pool and nothing more: a pool wears no face.
+        run('pool_name_only-'+lang,claude_pool+'''
 let root=View{'''+pool_page+'''}
 collect(root)
-assert(has(A.t("NAME AND AVATAR","名称和头像")) && button("pool_menu_avatar").enabled && button("pool_create_avatar")==nil)
-let order=[] for five in A.pool_avatar_groups() {assert(five.len()==5) for face in five {order.push(face)}}
-let k=0 while k<20 {assert(order[k]==k) k+=1}
-assert(order.len()==20 && A.pool_avatar(H.pool_create)==1 && A.pool_avatar(nil)==0)
-button("pool_menu_avatar").on_click()
-assert(A.pool_menu_is("avatar"))
-let faces=View{'''+pool_page+'''}
-collect(faces)
-assert(button("pool_create_avatar")!=nil && button("pool_create_avatar").enabled)
-// button() finds the last face: the twentieth.
-button("pool_create_avatar").on_click()
-assert(H.pool_create.avatar==19 && A.pool_avatar(H.pool_create)==19 && A.pool_menu_is(""))
-button("pool_menu_model").on_click()
-assert(A.pool_menu_is("model") && H.pool_create.avatar==19)
-H.command={service:"hagency.accounts.enroll"} A.pool_menu_close() button("pool_menu_avatar").on_click()
-assert(A.pool_menu_is(""))
-A.pool_menu_avatar(3)
-assert(H.pool_create.avatar==19)
+assert(has(A.t("NAME","名称")) && !has(A.t("NAME AND AVATAR","名称和头像")) && button("pool_menu_avatar")==nil && button("pool_create_avatar")==nil)
 ''')
-        run('pool_tool_menu_open_until_a_tool_is_chosen-'+lang,claude_pool+'''
+        # With no tool chosen the tool's value says Choose, and its menu
+        # opens on a tap like any other.
+        run('pool_tool_menu_opens_from_choose-'+lang,claude_pool+'''
 H.pool_create.account=nil H.pool_create.accounts=[claude,octos] H.pool_create.models=nil H.enrollment_draft=nil
 let root=View{'''+pool_page+'''}
 collect(root)
-assert(has(A.t("Choose","请选择")) && has("Claude Code") && has("Octos") && !has("Octos · coding"))
-assert(!button("pool_menu_tool").enabled && button("pool_menu_model")==nil && button("pool_create_tool")!=nil && button("pool_create_account")==nil)
+assert(has(A.t("Choose","请选择")) && A.pool_menu_is(""))
+assert(button("pool_menu_tool").enabled && button("pool_menu_model")==nil && button("pool_create_tool")==nil && button("pool_create_account")==nil)
 // The rest of the sheet shows from the start and waits for a tool.
-assert(has(A.t("Choose a coding agent first","先选编码智能体")) && has(A.t("NAME AND AVATAR","名称和头像")) && has(A.t("MONTHLY MAXIMUM","每月上限")))
-assert(button("pool_create_name")==nil && button("pool_create_tokens")==nil && !button("pool_create_preset").enabled && button("pool_menu_avatar").enabled)
+assert(has(A.t("Choose a coding agent first","先选编码智能体")) && has(A.t("NAME","名称")) && has(A.t("MONTHLY MAXIMUM","每月上限")))
+assert(button("pool_create_name")==nil && button("pool_create_tokens")==nil && !button("pool_create_preset").enabled && button("pool_menu_avatar")==nil)
 assert(has(A.t("WHAT THESE WORDS MEAN","这些词是什么意思")) && has(A.t("Monthly maximum","每月上限")) && has("1 M") && has(A.t("Publish","发布")))
+button("pool_menu_tool").on_click()
+assert(A.pool_menu_is("tool"))
+let tools=View{'''+pool_page+'''}
+collect(tools)
+assert(has("Claude Code") && has("Octos") && !has("Octos · coding") && button("pool_create_tool")!=nil)
 // button() finds the last word's row: Publish.
 button("pool_create_glossary_row").on_click()
 assert(H.glossary_open=="publish")
+// button() finds the last tool: Octos.
 button("pool_create_tool").on_click()
 assert(H.pool_create.account.id==octos.id && A.pool_menu_is("") && H.calls.len()==1 && H.calls[0].service=="hagency.accounts.get")
 ''')
@@ -287,16 +278,27 @@ assert(H.pool_create.account.id==octos.id && A.pool_menu_is("") && H.calls.len()
 H.pool_create.account=nil H.pool_create.runtime=nil H.pool_create.accounts=[claude,octos,octos_eval] H.pool_create.models=nil H.enrollment_draft=nil
 let root=View{'''+pool_page+'''}
 collect(root)
+assert(button("pool_menu_profile")==nil && button("pool_create_account")==nil && button("pool_create_tool")==nil)
+button("pool_menu_tool").on_click()
+let tools=View{'''+pool_page+'''}
+collect(tools)
 assert(has("Claude Code") && has("Octos") && !has("Octos · coding") && !has("eval-kimi"))
 assert(has("2"+A.t(" profiles"," 个配置")+A.t(" · pools: "," · 已有 ")+1+A.t(""," 个资源池")))
-assert(button("pool_menu_profile")==nil && button("pool_create_account")==nil)
+// button() finds the last tool: Octos.
 button("pool_create_tool").on_click()
-assert(H.pool_create.runtime=="octos" && H.pool_create.account==nil && H.calls.len()==0)
+assert(H.pool_create.runtime=="octos" && H.pool_create.account==nil && H.calls.len()==0 && A.pool_menu_is(""))
 let profiles=View{'''+pool_page+'''}
 collect(profiles)
-assert(has(A.t("Profile","配置")) && has("coding") && has("eval-kimi") && has(A.t("Choose a profile first","先选配置")))
+assert(has(A.t("Profile","配置")) && has(A.t("Choose a profile first","先选配置")))
+assert(button("pool_menu_profile").enabled && button("pool_create_account")==nil)
+button("pool_menu_profile").on_click()
+assert(A.pool_menu_is("profile"))
+let menu=View{'''+pool_page+'''}
+collect(menu)
+assert(has("coding") && has("eval-kimi"))
 assert(has(A.t("Pools: ","已有 ")+1+A.t(""," 个资源池")) && has(A.t("No pools yet","还没有资源池")))
-assert(!button("pool_menu_profile").enabled && button("pool_create_account")!=nil)
+assert(button("pool_create_account")!=nil)
+// button() finds the last profile: eval-kimi.
 button("pool_create_account").on_click()
 assert(H.pool_create.account.id==octos_eval.id && A.pool_menu_is("") && H.calls.len()==1 && H.calls[0].service=="hagency.accounts.get" && H.calls[0].args.id==octos_eval.id)
 H.host_callback({is_ok:false error:"management_not_found"})

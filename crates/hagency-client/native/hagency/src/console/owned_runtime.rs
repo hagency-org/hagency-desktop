@@ -364,11 +364,14 @@ impl RuntimeStatus {
         status.native_tools = !config.shared_workspace
             && matches!(
                 runtime::kind(&config.credential_ref),
-                runtime::Kind::Codex | runtime::Kind::Claude
+                runtime::Kind::Codex | runtime::Kind::Claude | runtime::Kind::Antigravity
             );
         status.network_tools = status.native_tools;
         status.web_search = config.profile.web_search
-            && runtime::kind(&config.credential_ref) == runtime::Kind::Codex;
+            && matches!(
+                runtime::kind(&config.credential_ref),
+                runtime::Kind::Codex | runtime::Kind::Antigravity
+            );
         status
     }
     fn with_host_files(mut self, enabled: bool) -> Self {
@@ -1686,6 +1689,9 @@ fn version_failure(error: &codex::Error) -> Option<RuntimeError> {
         codex::Error::Protocol(hagency_agent_local::runtime::CLAUDE_VERSION_REQUIRED) => {
             Some(RuntimeError::Execution("claude_version_unsupported"))
         }
+        codex::Error::Protocol(hagency_agent_local::runtime::ANTIGRAVITY_VERSION_REQUIRED) => {
+            Some(RuntimeError::Execution("antigravity_version_unsupported"))
+        }
         _ => None,
     }
 }
@@ -1707,6 +1713,9 @@ fn provider_failure(stage: &'static str, error: &codex::Error) -> RuntimeError {
         }
         codex::Error::Protocol(hagency_agent_local::runtime::CLAUDE_VERSION_REQUIRED) => {
             RuntimeError::Execution("claude_version_unsupported")
+        }
+        codex::Error::Protocol(hagency_agent_local::runtime::ANTIGRAVITY_VERSION_REQUIRED) => {
+            RuntimeError::Execution("antigravity_version_unsupported")
         }
         codex::Error::Protocol(_) | codex::Error::EventScope { .. } | codex::Error::Json(_) => {
             RuntimeError::Execution("codex_protocol_mismatch")
@@ -2875,7 +2884,7 @@ async fn space_project<T: Transport>(
         || config.host_files
         || !matches!(
             runtime::kind(&config.credential_ref),
-            runtime::Kind::Codex | runtime::Kind::Claude
+            runtime::Kind::Codex | runtime::Kind::Claude | runtime::Kind::Antigravity
         )
     {
         return None;
@@ -3172,6 +3181,7 @@ async fn run_turn<T: Transport>(
             runtime::Kind::Codex => hagency_metering::dashboard::ledger::Runtime::Codex,
             runtime::Kind::Claude => hagency_metering::dashboard::ledger::Runtime::Claude,
             runtime::Kind::Octos => hagency_metering::dashboard::ledger::Runtime::Octos,
+            runtime::Kind::Antigravity => hagency_metering::dashboard::ledger::Runtime::Antigravity,
         },
         runtime_version: None,
         model: Some(profile.model.clone()),
@@ -6622,6 +6632,8 @@ for raw in sys.stdin:
         let codex = codex::Error::Protocol(hagency_runtime::codex::version::REQUIRED);
         let claude =
             codex::Error::Protocol(hagency_agent_local::runtime::CLAUDE_VERSION_REQUIRED);
+        let antigravity =
+            codex::Error::Protocol(hagency_agent_local::runtime::ANTIGRAVITY_VERSION_REQUIRED);
         assert!(matches!(
             startup_check_failure(&codex),
             RuntimeError::Execution("codex_version_unsupported")
@@ -6633,6 +6645,14 @@ for raw in sys.stdin:
         assert!(matches!(
             provider_failure("turn", &claude),
             RuntimeError::Execution("claude_version_unsupported")
+        ));
+        assert!(matches!(
+            startup_check_failure(&antigravity),
+            RuntimeError::Execution("antigravity_version_unsupported")
+        ));
+        assert!(matches!(
+            provider_failure("turn", &antigravity),
+            RuntimeError::Execution("antigravity_version_unsupported")
         ));
         assert!(matches!(
             startup_check_failure(&codex::Error::Protocol("Claude initialize")),

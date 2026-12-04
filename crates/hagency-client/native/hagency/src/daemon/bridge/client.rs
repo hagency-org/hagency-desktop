@@ -16,6 +16,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(unix)]
+const IPC_MAX_CONCURRENT: usize = 6;
+#[cfg(unix)]
+const IPC_REUSE_LIMIT: u8 = 28;
+#[cfg(unix)]
+const IPC_IDLE_MAX: Duration = Duration::from_secs(45);
+
+#[cfg(unix)]
+struct PooledDaemonClient {
+    client: super::super::DaemonClient,
+    remaining: u8,
+    last_used: Instant,
+}
+
 pub struct ControllerClient {
     home: PathBuf,
     owner: String,
@@ -25,6 +39,10 @@ pub struct ControllerClient {
     retired: AtomicBool,
     pending: Mutex<Option<Arc<Journal>>>,
     runtime: Option<tokio::runtime::Handle>,
+    #[cfg(unix)]
+    ipc_permits: Arc<tokio::sync::Semaphore>,
+    #[cfg(unix)]
+    ipc_pool: Mutex<Vec<PooledDaemonClient>>,
 }
 impl ControllerClient {
     pub fn new(home: PathBuf, owner: String, origin: String, epoch: u64) -> Arc<Self> {
@@ -37,6 +55,10 @@ impl ControllerClient {
             retired: AtomicBool::new(false),
             pending: Mutex::new(None),
             runtime: tokio::runtime::Handle::try_current().ok(),
+            #[cfg(unix)]
+            ipc_permits: Arc::new(tokio::sync::Semaphore::new(IPC_MAX_CONCURRENT)),
+            #[cfg(unix)]
+            ipc_pool: Mutex::new(Vec::new()),
         })
     }
     fn spawn(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
@@ -56,18 +78,77 @@ impl ControllerClient {
         }
     }
     async fn send(&self, id:String, call:Call) -> Result<Value,NativeError> {
-        self.send_receipt(id,call).await.0
+        self.send_receipt(id,call,false).await.0
     }
     #[cfg(not(unix))]
-    async fn send_receipt(&self,_id:String,_call:Call)->(Result<Value,NativeError>,bool) {
+    async fn send_receipt(&self,_id:String,_call:Call,_mutation:bool)->(Result<Value,NativeError>,bool) {
         (Err(error(503,"owner_daemon_platform_unsupported")),false)
     }
     #[cfg(unix)]
-    async fn send_receipt(&self,id:String,call:Call)->(Result<Value,NativeError>,bool) {
+    fn take_pooled_client(&self) -> Option<PooledDaemonClient> {
+        let mut pool = self.ipc_pool.lock().ok()?;
+        let now = Instant::now();
+        while let Some(entry) = pool.pop() {
+            if entry.remaining > 0 && now.saturating_duration_since(entry.last_used) < IPC_IDLE_MAX {
+                return Some(entry);
+            }
+        }
+        None
+    }
+    #[cfg(unix)]
+    fn return_pooled_client(&self, client: super::super::DaemonClient, remaining: u8) {
+        if remaining == 0 || self.retired.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut pool) = self.ipc_pool.lock()
+            && pool.len() < IPC_MAX_CONCURRENT
+        {
+            pool.push(PooledDaemonClient {
+                client,
+                remaining,
+                last_used: Instant::now(),
+            });
+        }
+    }
+    #[cfg(unix)]
+    async fn send_receipt(&self,id:String,call:Call,mutation:bool)->(Result<Value,NativeError>,bool) {
         let response:Result<Result<Value,Failure>,NativeError>=async {
-            let mut client=super::super::DaemonClient::connect(&self.home).await.map_err(|_|error(503,"owner_daemon_unavailable"))?;
+            let _permit = self
+                .ipc_permits
+                .acquire()
+                .await
+                .map_err(|_| error(503, "owner_daemon_unavailable"))?;
             let request=super::super::Request::new(id,Some(self.owner.clone()),super::super::Command::Bridge{call});
-            let reply=client.call(&request).await.map_err(|_|error(503,"daemon_command_pending"))?;
+            let (mut client, mut remaining, reused) = if !mutation
+                && let Some(pooled) = self.take_pooled_client()
+            {
+                (pooled.client, pooled.remaining, true)
+            } else {
+                let c = super::super::DaemonClient::connect(&self.home)
+                    .await
+                    .map_err(|_| error(503, "owner_daemon_unavailable"))?;
+                (c, IPC_REUSE_LIMIT, false)
+            };
+            let reply = match client.call(&request).await {
+                Ok(reply) => reply,
+                Err(_) if !mutation && reused => {
+                    let mut fresh = super::super::DaemonClient::connect(&self.home)
+                        .await
+                        .map_err(|_| error(503, "owner_daemon_unavailable"))?;
+                    remaining = IPC_REUSE_LIMIT;
+                    let r = fresh
+                        .call(&request)
+                        .await
+                        .map_err(|_| error(503, "daemon_command_pending"))?;
+                    client = fresh;
+                    r
+                }
+                Err(_) => return Err(error(503, "daemon_command_pending")),
+            };
+            let next_remaining = remaining.saturating_sub(1);
+            if !mutation && reply.error.is_none() {
+                self.return_pooled_client(client, next_remaining);
+            }
             if let Some(error_body)=reply.error {return Err(error(503,&error_body.code));}
             decode(reply.result.ok_or_else(||error(503,"daemon_bridge_invalid_reply"))?)
         }.await;
@@ -106,6 +187,10 @@ impl ControllerClient {
             slot.take();
         }
     }
+    #[cfg(feature = "resource-adoption")]
+    pub(super) async fn clear_lease(&self) {
+        self.lease.lock().await.take();
+    }
     fn journal(&self) -> Result<Arc<Journal>, NativeError> {
         let mut slot = self
             .pending
@@ -142,7 +227,7 @@ impl ControllerClient {
         } else {
             (super::super::new_request_id(), None)
         };
-        let (result, recorded) = self.send_receipt(id.clone(), call).await;
+        let (result, recorded) = self.send_receipt(id.clone(), call, mutation).await;
         // An outer gate or unrecognized error cannot settle an earlier
         // attempt. Only an authoritative receipt releases its logical ID.
         let pending = !recorded || result.as_ref().is_err_and(|error| error.code == "daemon_bridge_result_too_large");
@@ -310,6 +395,10 @@ impl ControllerClient {
     pub fn retire(self: &Arc<Self>) {
         if self.retired.swap(true, Ordering::AcqRel) {
             return;
+        }
+        #[cfg(unix)]
+        if let Ok(mut pool) = self.ipc_pool.lock() {
+            pool.clear();
         }
         let this = self.clone();
         self.spawn(async move {

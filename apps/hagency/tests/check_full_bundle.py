@@ -36,8 +36,6 @@ let uniform=fn(value){return value}
 let theme={corner_radius:4 font_bold:{} font_regular:{} font_code:{}}
 mod.widgets={}
 mod.rinx_icons={}
-// The twenty faces a coding agent can wear, as design.rs registers them.
-mod.rinx_avatars=[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]
 mod.rinx_theme={reloading:fn(){return false}}
 '''
  prefix+='mod.rinx_i18n={language:fn(){return '+json.dumps(language)+'}}\n'

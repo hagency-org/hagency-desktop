@@ -13,6 +13,14 @@ struct Identity {
     installation: String,
     device: String,
 }
+impl Identity {
+    pub(super) fn same_profile(&self, other: &Self) -> bool {
+        self.origin == other.origin
+            && self.owner == other.owner
+            && self.issuer == other.issuer
+            && self.subject == other.subject
+    }
+}
 impl From<super::project_setup::Identity> for Identity {
     fn from(value: super::project_setup::Identity) -> Self {
         Self {
@@ -288,4 +296,286 @@ impl History {
             .peekable();
         recorded.peek().is_some() && recorded.all(|r| r.original.period.end_ms <= now)
     }
+    pub(super) fn all_terminal(&self) -> bool {
+        self.data.records.iter().all(|r| match r.state {
+            State::Declined => true,
+            State::Recorded => r.publication.as_ref().is_none_or(|p| p.confirmed),
+            State::Review | State::Applying => false,
+        })
+    }
+}
+
+static REAUTHORIZE_ARCHIVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(super) fn reauthorized_archive_dir(owner_dir: &Path, old_device: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = format!("{:x}", Sha256::digest(old_device.as_bytes()));
+    owner_dir.join("reauthorized-devices").join(digest)
+}
+
+pub(super) fn write_or_match_archive(
+    path: &Path,
+    bytes: &[u8],
+    limit: u64,
+) -> Result<(), NativeError> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            hagency_store::private::write_new(path, bytes).map_err(|_| history_error())
+        }
+        Ok(_) => {
+            let existing = crate::console::server_login::read_private_json(path, limit)
+                .map_err(|_| history_error())?;
+            if existing == bytes {
+                Ok(())
+            } else {
+                Err(history_error())
+            }
+        }
+        Err(_) => Err(history_error()),
+    }
+}
+
+pub(super) fn read_identity_marker(marker: &Path) -> Result<(Vec<u8>, Identity), NativeError> {
+    let bytes = crate::console::server_login::read_private_json(marker, 8192)
+        .map_err(|_| history_error())?;
+    let identity: Identity = serde_json::from_slice(&bytes).map_err(|_| history_error())?;
+    Ok((bytes, identity))
+}
+
+pub(super) fn remove_archived_active(path: &Path) -> Result<(), NativeError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(history_error()),
+    }
+}
+
+#[cfg(feature = "resource-adoption")]
+pub(super) fn device_reauthorization_authorized(
+    state: &Path,
+    identity: &Identity,
+) -> Result<bool, NativeError> {
+    let profile = profile_digest(identity)?;
+    Ok(super::current_profile::device_authorized(
+        state,
+        &identity.origin,
+        &identity.owner,
+        &profile,
+        &identity.device,
+    ))
+}
+
+#[cfg(not(feature = "resource-adoption"))]
+pub(super) fn device_reauthorization_authorized(
+    _state: &Path,
+    _identity: &Identity,
+) -> Result<bool, NativeError> {
+    Ok(false)
+}
+
+fn archive_grant_pair_locked(
+    path: &Path,
+    marker: &Path,
+    old: &Identity,
+    marker_bytes: &[u8],
+    new_device: &str,
+) -> Result<(), NativeError> {
+    let old_history = History::load(path, old.clone())?;
+    if !old_history.all_terminal() {
+        return Err(history_error());
+    }
+    let data_bytes = crate::console::server_login::read_private_json(path, MAX_BYTES as u64)
+        .map_err(|_| history_error())?;
+    let owner_dir = path.parent().ok_or_else(history_error)?;
+    let archive_root = owner_dir.join("reauthorized-devices");
+    let archive_dir = reauthorized_archive_dir(owner_dir, &old.device);
+    hagency_store::private::directory(&archive_root).map_err(|_| history_error())?;
+    hagency_store::private::directory(&archive_dir).map_err(|_| history_error())?;
+    let archive_marker = archive_dir.join("owner-grant-intents-v1.identity");
+    let archive_data = archive_dir.join("owner-grant-intents-v1.json");
+    write_or_match_archive(&archive_marker, marker_bytes, 8192)?;
+    write_or_match_archive(&archive_data, &data_bytes, MAX_BYTES as u64)?;
+    let verified = History::load(&archive_data, old.clone())?;
+    if !verified.all_terminal() {
+        return Err(history_error());
+    }
+    remove_archived_active(path)?;
+    remove_archived_active(marker)?;
+    tracing::info!(
+        old_device = %old.device,
+        new_device = %new_device,
+        records = old_history.data.records.len(),
+        "Archived previous device owner grant journal after device re-authorization"
+    );
+    Ok(())
+}
+
+/// Archives a verified, all-terminal grant journal belonging to a previous
+/// device of the exact same owner profile once `adopted-management-initializer-v1.json`
+/// authorizes `current.device`.
+fn archive_reauthorized_grant_history(
+    state: &Path,
+    path: &Path,
+    current: &Identity,
+) -> Result<bool, NativeError> {
+    let _guard = REAUTHORIZE_ARCHIVE_LOCK
+        .lock()
+        .map_err(|_| history_error())?;
+    if !device_reauthorization_authorized(state, current)? {
+        return Ok(false);
+    }
+    let marker = History::marker(path);
+    match (path.exists(), marker.exists()) {
+        (false, false) => return Ok(false),
+        (true, false) => return Err(history_error()),
+        (false, true) => {
+            let (marker_bytes, old) = read_identity_marker(&marker)?;
+            if old == *current || !old.same_profile(current) || old.device == current.device {
+                return Err(history_error());
+            }
+            let owner_dir = path.parent().ok_or_else(history_error)?;
+            let archive_dir = reauthorized_archive_dir(owner_dir, &old.device);
+            let archive_data = archive_dir.join("owner-grant-intents-v1.json");
+            let archive_marker = archive_dir.join("owner-grant-intents-v1.identity");
+            if !archive_data.exists() || !archive_marker.exists() {
+                return Err(history_error());
+            }
+            let archived_marker_bytes =
+                crate::console::server_login::read_private_json(&archive_marker, 8192)
+                    .map_err(|_| history_error())?;
+            if archived_marker_bytes != marker_bytes {
+                return Err(history_error());
+            }
+            let archived = History::load(&archive_data, old)?;
+            if !archived.all_terminal() {
+                return Err(history_error());
+            }
+            remove_archived_active(&marker)?;
+            return Ok(true);
+        }
+        (true, true) => {}
+    }
+    let (marker_bytes, old) = read_identity_marker(&marker)?;
+    if old == *current {
+        return Ok(false);
+    }
+    if !old.same_profile(current) || old.device == current.device {
+        return Err(history_error());
+    }
+    archive_grant_pair_locked(path, &marker, &old, &marker_bytes, &current.device)?;
+    Ok(true)
+}
+
+#[cfg(feature = "resource-adoption")]
+pub(super) fn check_reauthorizable_journals(
+    state: &Path,
+    profile: &str,
+    origin: &str,
+    owner: &str,
+    new_device: &str,
+) -> Result<(), NativeError> {
+    let _guard = REAUTHORIZE_ARCHIVE_LOCK
+        .lock()
+        .map_err(|_| history_error())?;
+    let owner_dir = state
+        .join("owned-agent-owners")
+        .join(format!("owner_{profile}"));
+    let grant_path = owner_dir.join("owner-grant-intents-v1.json");
+    let grant_marker = History::marker(&grant_path);
+    match (grant_path.exists(), grant_marker.exists()) {
+        (false, false) => {}
+        (true, true) => {
+            let (_, old) = read_identity_marker(&grant_marker)?;
+            if old.origin != origin
+                || old.owner != owner
+                || profile_digest(&old)? != profile
+                || old.device == new_device
+            {
+                return Err(history_error());
+            }
+            let history = History::load(&grant_path, old)?;
+            if !history.all_terminal() {
+                return Err(history_error());
+            }
+        }
+        _ => return Err(history_error()),
+    }
+    let enroll_path = owner_dir.join("management-enrollments-v1.json");
+    let enroll_marker = enrollment::Enrollments::marker(&enroll_path);
+    match (enroll_path.exists(), enroll_marker.exists()) {
+        (false, false) => {}
+        (true, true) => {
+            let (_, old) = read_identity_marker(&enroll_marker)?;
+            if old.origin != origin
+                || old.owner != owner
+                || profile_digest(&old)? != profile
+                || old.device == new_device
+            {
+                return Err(history_error());
+            }
+            let _ = enrollment::Enrollments::load(&enroll_path, &old)?;
+        }
+        _ => return Err(history_error()),
+    }
+    Ok(())
+}
+
+#[cfg(feature = "resource-adoption")]
+pub(super) fn archive_reauthorized_device_journals(
+    state: &Path,
+    profile: &str,
+    origin: &str,
+    owner: &str,
+    new_device: &str,
+) -> Result<(), NativeError> {
+    let _guard = REAUTHORIZE_ARCHIVE_LOCK
+        .lock()
+        .map_err(|_| history_error())?;
+    if !super::current_profile::device_authorized(state, origin, owner, profile, new_device) {
+        return Err(history_error());
+    }
+    let owner_dir = state
+        .join("owned-agent-owners")
+        .join(format!("owner_{profile}"));
+    let grant_path = owner_dir.join("owner-grant-intents-v1.json");
+    let grant_marker = History::marker(&grant_path);
+    match (grant_path.exists(), grant_marker.exists()) {
+        (false, false) => {}
+        (true, true) => {
+            let (marker_bytes, old) = read_identity_marker(&grant_marker)?;
+            if old.origin != origin
+                || old.owner != owner
+                || profile_digest(&old)? != profile
+                || old.device == new_device
+            {
+                return Err(history_error());
+            }
+            archive_grant_pair_locked(&grant_path, &grant_marker, &old, &marker_bytes, new_device)?;
+        }
+        _ => return Err(history_error()),
+    }
+    let enroll_path = owner_dir.join("management-enrollments-v1.json");
+    let enroll_marker = enrollment::Enrollments::marker(&enroll_path);
+    match (enroll_path.exists(), enroll_marker.exists()) {
+        (false, false) => {}
+        (true, true) => {
+            let (marker_bytes, old) = read_identity_marker(&enroll_marker)?;
+            if old.origin != origin
+                || old.owner != owner
+                || profile_digest(&old)? != profile
+                || old.device == new_device
+            {
+                return Err(history_error());
+            }
+            enrollment::archive_enrollment_pair_locked(
+                &enroll_path,
+                &enroll_marker,
+                &old,
+                &marker_bytes,
+                new_device,
+            )?;
+        }
+        _ => return Err(history_error()),
+    }
+    Ok(())
 }

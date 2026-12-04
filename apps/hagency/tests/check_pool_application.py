@@ -54,9 +54,9 @@ pool.calendar={cadence:"weekly" timeZone:"America/Los_Angeles"} pool.renewalMode
 pool.periodResetLabel="Monday" H.pool_draft.tokens="1000"
 H.pool_draft.renewalMode="owner"
 render()
-assert(button("pool_review").enabled && button("pool_renew_automatic")==nil && button("pool_renew_owner")==nil)
+assert(button("pool_submit").enabled && button("pool_review")==nil && button("pool_renew_automatic")==nil && button("pool_renew_owner")==nil)
 H.pool_draft.roomCommand="original-room" H.pool_draft.roomId="!room:test"
-A.pool_review() A.pool_send_verified()
+A.pool_send_verified()
 assert(H.calls[0].service=="hagency.pools.agents.request" && H.calls[0].args.request.renewalMode=="automatic")
 assert(A.recipient_optional(H.calls[0].args.request,"calendar")==nil)
 ''',
@@ -105,12 +105,12 @@ A.pool_begin(terra) render()
 assert(H.pool_draft.pool.id=="terra" && A.pool_limit(H.pool_draft.pool)==5000000)
 assert(H.pool_draft.name=="小蓝" && H.pool_draft.description=="Assistant" && H.pool_draft.tokens=="4000000")
 assert(H.pool_draft.capability=="review" && !H.pool_draft.review && H.calls.len()==0)
-assert(button("pool_limit").text.search("5 M")>=0 && button("pool_review").enabled)
+assert(button("pool_limit").text.search("5 M")>=0 && button("pool_submit").enabled)
 assert(H.persisted.parse_json().pool.id=="terra")
 // Switching back keeps the typed amount and explains the smaller limit.
 A.pool_begin(pool) render()
 assert(H.pool_draft.pool.id=="pool" && H.pool_draft.tokens=="4000000")
-assert(!button("pool_review").enabled && button("pool_validation").text!="")
+assert(!button("pool_submit").enabled && button("pool_validation").text!="")
 ''',
     "old_lookup_cannot_overwrite_new_selection": '''
 A.pool_refresh() let old_reply=H.callback
@@ -133,17 +133,17 @@ assert(H.pool_draft.to_json()==original && H.calls.len()==0)
 ''',
     "missing_name_and_capability_have_visible_reasons": '''
 H.pool_draft.tokens="1000" H.pool_draft.name="  " render()
-assert(!button("pool_review").enabled && button("pool_validation").visible)
+assert(!button("pool_submit").enabled && button("pool_validation").visible)
 assert(button("pool_validation").text==A.t("Enter an Agent name to continue.","请填写 Agent 名称后继续。"))
 H.pool_draft.name="Terra helper" H.pool_draft.capability="invalid" render()
-assert(!button("pool_review").enabled && button("pool_validation").text.search(A.t("capability","能力"))>=0)
+assert(!button("pool_submit").enabled && button("pool_validation").text.search(A.t("capability","能力"))>=0)
 H.pool_draft.capability="coding" render()
-assert(button("pool_review").enabled && !button("pool_validation").visible)
+assert(button("pool_submit").enabled && !button("pool_validation").visible)
 ''',
     "over_limit_blocks_before_room": '''
 render()
-assert(!button("pool_review").enabled && button("pool_amount_error").text!="")
-A.pool_review() A.pool_send()
+assert(!button("pool_submit").enabled && button("pool_amount_error").text!="")
+A.pool_send()
 assert(H.calls.len()==0 && !H.pool_draft.review && H.pool_draft.roomCommand=="")
 assert(H.pool_draft.tokens=="8000000")
 ''',
@@ -152,29 +152,28 @@ A.pool_ratio(0.25) assert(H.pool_draft.tokens=="250000")
 A.pool_ratio(2) assert(H.pool_draft.tokens=="1000000")
 A.pool_ratio(-1) assert(H.pool_draft.tokens=="1")
 A.pool_tokens("123456") render() assert(button("pool_tokens").text=="123456")
-assert(abs(button("pool_slider").value-0.123456)<0.000001 && button("pool_review").enabled)
-A.pool_review() assert(H.pool_draft.review && H.calls.len()==0)
+assert(abs(button("pool_slider").value-0.123456)<0.000001 && button("pool_submit").enabled)
 ''',
     "invalid_and_unknown_limits": '''
 for value in ["0","-1","abc","1.5","9007199254740992",""] {
  A.pool_tokens(value) assert(!A.pool_valid(H.pool_draft))
- A.pool_review() A.pool_send() assert(H.calls.len()==0)
+ A.pool_send() assert(H.calls.len()==0)
 }
 A.pool_tokens("100") pool.publishedTokens=nil render()
-assert(!button("pool_slider").enabled && !button("pool_review").enabled)
+assert(!button("pool_slider").enabled && !button("pool_submit").enabled)
 pool.publishedTokens=1000000 pool.nativeAvailableTokens=0 render()
-assert(!button("pool_slider").enabled && !button("pool_review").enabled)
+assert(!button("pool_slider").enabled && !button("pool_submit").enabled)
 pool.nativeAvailableTokens=50 assert(A.pool_limit(pool)==50)
 assert(!A.pool_valid(H.pool_draft))
 ''',
     "fresh_limit_before_any_effect": '''
-A.pool_tokens("1000000") A.pool_review() A.pool_send()
+A.pool_tokens("1000000") A.pool_send()
 assert(H.calls.len()==1 && H.calls[0].service=="hagency.pools.list")
 let changed=pool.to_json().parse_json() changed.publishedTokens=500000 changed.grantRevision=2
 H.callback({items:[changed] nextAfter:nil})
 assert(H.calls.len()==1 && !H.pool_draft.review && H.pool_draft.roomCommand=="")
 assert(H.pool_draft.tokens=="1000000" && A.pool_limit(H.pool_draft.pool)==500000)
-render() assert(!button("pool_review").enabled)
+render() assert(!button("pool_submit").enabled)
 ''',
     "paginated_refresh_keeps_draft": '''
 H.pool_draft.roomCommand="room-original" H.pool_draft.roomId="!room:test"
@@ -191,8 +190,8 @@ assert(H.command==nil && H.ack=="rejected-original" && !H.pool_draft.review)
 assert(H.pool_draft.failure=="pool_agent_resource_mismatch" && H.persisted!="")
 assert(A.pool_editable() && H.pool_draft.roomCommand=="room-original" && H.pool_draft.roomId=="!room:test")
 A.pool_refresh() H.callback({items:[pool] nextAfter:nil})
-A.pool_tokens("1000") A.pool_review() render()
-assert(button("pool_edit").enabled && button("pool_submit").enabled)
+A.pool_tokens("1000") render()
+assert(button("pool_submit").enabled)
 A.pool_send() H.callback({items:[pool] nextAfter:nil})
 let call=H.calls[H.calls.len()-1]
 assert(call.service=="hagency.pools.agents.request" && call.args.request.roomId=="!room:test")
@@ -210,7 +209,7 @@ A.retry_command() assert(H.calls[1].args.commandId=="unknown-original")
 ''',
     "saved_unresolved_request_blocks_new_request": '''
 H.saved_commands=[{operation:"pool_agent_request" reply:nil commandId:"saved"}]
-A.pool_tokens("1000") A.pool_review() A.pool_send()
+A.pool_tokens("1000") A.pool_send()
 assert(!A.pool_editable() && H.calls.len()==0 && H.pool_draft.tokens=="8000000")
 ''',
 }

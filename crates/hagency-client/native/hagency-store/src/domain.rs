@@ -106,7 +106,7 @@ pub struct DomainRepository {
     _legacy_writer: Option<hagency_platform::legacy_writer::LegacyWriterAdmission>,
 }
 /// Current domain schema version (the last sequential migration).
-pub const DOMAIN_SCHEMA_VERSION: i32 = 118;
+pub const DOMAIN_SCHEMA_VERSION: i32 = 119;
 /// A domain migration by its version and its file in `migrations/`. A store
 /// records both the name and its SQL's digest, and refuses another build's
 /// migration of a number it ran.
@@ -304,6 +304,7 @@ const DOMAIN_MIGRATIONS: &[database::Migration] = &[
     migration!(116, "118-owner-shared-start-refusals.sql"),
     migration!(117, "119-owner-shared-demand-work-release.sql"),
     migration!(118, "120-owner-resource-display-avatars.sql"),
+    migration!(119, "121-antigravity-usage-sources.sql"),
 ];
 
 impl DomainRepository {

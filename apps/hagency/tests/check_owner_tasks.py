@@ -26,13 +26,24 @@ assert(H.pool_create.error==expected && H.pool_create.accounts==nil)
 """,
 'current_device_setup_requires_uninitialized_state': '''
 let fresh=A.pool_device_state({state:"uninitialized" canReview:true grantReviewAvailable:false grantIntents:[]},"ready")
-assert(fresh.fix && fresh.detail==A.t("Set up resource management for this account before connecting a coding agent and creating a pool.","先为当前账号完成资源管理初始化，再接入编码智能体、创建资源池。"))
+assert(fresh.fix && !fresh.reauthorize && fresh.detail==A.t("Set up resource management for this account before connecting a coding agent and creating a pool.","先为当前账号完成资源管理初始化，再接入编码智能体、创建资源池。"))
 let ready=A.pool_device_state({state:"active" canReview:false grantReviewAvailable:true grantIntents:[]},"ready")
-assert(ready.key=="ready" && !ready.fix)
+assert(ready.key=="ready" && !ready.fix && !ready.reauthorize)
+let reauth=A.pool_device_state({state:"active" canReview:false grantReviewAvailable:false deviceReauthorizationRequired:true grantIntents:[]},"ready")
+assert(reauth.key=="attention" && !reauth.fix && reauth.reauthorize)
 for state in ["active","unavailable","untrusted"] {
  let blocked=A.pool_device_state({state:state canReview:true grantReviewAvailable:false grantIntents:[]},"ready")
- assert(!blocked.fix)
+ assert(!blocked.fix && !blocked.reauthorize)
 }
+''',
+'device_reauthorization_runs_native_review_and_reports_restored_status': '''
+A.pool_device_load=fn(){}
+A.pool_call=fn(service,args,done){H.calls.push({service:service args:args}) H.callbacks.push(done)}
+A.dev_setup("hub")
+reply(0,{state:"active" canReview:false grantReviewAvailable:false deviceReauthorizationRequired:true grantIntents:[]})
+assert(H.calls.len()==2 && H.calls[1].service=="hagency.onboarding.review")
+reply(1,{state:"active"})
+assert(H.dev.result.tone=="running" && H.dev.result.text==A.t("Re-authorized. This computer can publish pools now.","重新授权完成。这台电脑现在可以发布资源池。"))
 ''',
 'device_setup_preserves_specific_blocker_without_resubmitting': '''
 A.pool_device_load=fn(){}
@@ -267,13 +278,20 @@ A.enrollment_model_pick("forged") assert(H.enrollment_draft.model.model=="gpt-6-
 ''',
 'approval_exact_revision_and_owner_only': '''
 H.pool_detail={id:"request_original" revision:17 resourceOwnerMxid:"@owner:test" managerMxid:"@manager:test" canDecide:true canCancel:false canStopSupply:false}
-H.pool_confirm="approve"
 A.submit=fn(service,args){H.submitted={service:service args:args}}
-A.pool_decide()
+A.pool_approve_now()
 assert(H.submitted.service=="hagency.pools.agents.decide" && H.submitted.args.requestId=="request_original" && H.submitted.args.expectedRevision==17 && H.submitted.args.approve)
-H.submitted=nil H.entry_role="manager" A.pool_decide() assert(H.submitted==nil)
-H.entry_role="owner" H.pool_detail.canDecide=false A.pool_decide() assert(H.submitted==nil)
-H.pool_detail.canDecide=true H.pool_detail.resourceOwnerMxid="@other:test" A.pool_decide() assert(H.submitted==nil)
+H.submitted=nil H.entry_role="manager" A.pool_approve_now() assert(H.submitted==nil)
+H.entry_role="owner" H.pool_detail.canDecide=false A.pool_approve_now() assert(H.submitted==nil)
+H.pool_detail.canDecide=true H.pool_detail.resourceOwnerMxid="@other:test" A.pool_approve_now() assert(H.submitted==nil)
+H.pool_detail.resourceOwnerMxid="@owner:test"
+H.submitted=nil A.reqs_approve(H.pool_detail)
+assert(H.submitted.service=="hagency.pools.agents.decide" && H.submitted.args.requestId=="request_original" && H.submitted.args.expectedRevision==17 && H.submitted.args.approve)
+assert(H.reqs.confirm==nil)
+H.page="action" H.entry_role="owner" H.selected={contribution:{id:"pool"} request:{id:"req" revision:1 canDecide:true}}
+H.confirm="reject" assert(A.alert_kind()=="server_reject")
+H.confirm="revoke" assert(A.alert_kind()=="server_revoke")
+H.confirm="approve" assert(A.alert_kind()=="")
 ''',
 'role_and_navigation_preserve_pending_work': '''
 H.pool_draft={name:"Draft" tokens:"123456"} H.command={service:"hagency.accounts.enroll" args:{commandId:"original"}}

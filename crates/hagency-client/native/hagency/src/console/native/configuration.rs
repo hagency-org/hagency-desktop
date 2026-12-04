@@ -574,7 +574,7 @@ fn validate_result(op: &str, v: &Value, agent: &str) -> Result<(), NativeError> 
             exact(v, &["providers", "configuration"])?;
             let p = v["providers"]
                 .as_array()
-                .filter(|p| p.len() == 3)
+                .filter(|p| (3..=4).contains(&p.len()))
                 .ok_or_else(invalid)?;
             let mut runtimes = std::collections::BTreeSet::new();
             for p in p {
@@ -746,7 +746,7 @@ async fn apply(
     let value = match w.operation.as_str() {
         "environment" => {
             let mut providers = Vec::new();
-            for runtime in ["codex", "claude", "octos"] {
+            for runtime in ["codex", "claude", "octos", "antigravity"] {
                 providers.push(match provider(native,runtime,ProviderAction::Models).await{Ok(p)=>p,Err(_)=>{let (installed,version)=installation(runtime).await;json!({"runtime":runtime,"installed":installed,"version":version,"versionSupported":false,"state":"unavailable","authenticated":false,"accountVerified":false,"credentialRef":null,"credentialSource":"unavailable","shared":false,"strictTokenCap":false,"nativeTools":false,"models":null,"defaultModel":null})}});
             }
             json!({"providers":providers,"configuration":native.execute_locked(configuration()).await?})

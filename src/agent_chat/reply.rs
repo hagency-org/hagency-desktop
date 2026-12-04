@@ -50,10 +50,10 @@ pub fn event_is_live(event: &EventTimelineItem) -> bool {
 }
 
 #[derive(Default)]
-struct ExpandedReplies(HashSet<String>);
+struct CollapsedReplies(HashSet<String>);
 
 pub fn clear_session(cx: &mut Cx) {
-    cx.global::<ExpandedReplies>().0.clear();
+    cx.global::<CollapsedReplies>().0.clear();
 }
 
 pub fn event_is_fresh(event: &EventTimelineItem) -> bool {
@@ -190,8 +190,8 @@ impl AgentReply {
         let preview = (!active)
             .then(|| fold_preview(&self.reveal.target))
             .flatten();
-        let expanded = cx.global::<ExpandedReplies>().0.contains(&self.identity);
-        let folded = preview.is_some() && !expanded;
+        let collapsed = cx.global::<CollapsedReplies>().0.contains(&self.identity);
+        let folded = preview.is_some() && collapsed;
         let body = if active {
             &self.reveal.target[..self.reveal.visible_bytes]
         } else if folded {
@@ -276,12 +276,12 @@ impl Widget for AgentReply {
                     button.visible() && button.clicked(actions)
                 })
             {
-                let expanded = &mut cx.global::<ExpandedReplies>().0;
-                if !expanded.remove(&self.identity) {
-                    if expanded.len() >= 2048 {
-                        expanded.clear();
+                let collapsed = &mut cx.global::<CollapsedReplies>().0;
+                if !collapsed.remove(&self.identity) {
+                    if collapsed.len() >= 2048 {
+                        collapsed.clear();
                     }
-                    expanded.insert(self.identity.clone());
+                    collapsed.insert(self.identity.clone());
                 }
                 self.render(cx);
                 self.redraw(cx);
@@ -421,16 +421,17 @@ mod tests {
         let rich=super::super::presentation::markdown_body(&body).unwrap();
         reply.populate(&mut cx,"fixture".into(),&body,Some(&rich),false,false);
         let mut inner=reply.borrow_mut().unwrap();
-        assert!(inner.view.navigation_bar_button(&mut cx,ids!(agent_reply_expand)).visible());
+        assert!(inner.view.navigation_bar_button(&mut cx,ids!(agent_reply_collapse)).visible());
+        assert!(!inner.view.navigation_bar_button(&mut cx,ids!(agent_reply_expand)).visible());
         assert!(inner.view.view(&mut cx,ids!(agent_reply_body.html_view)).visible());
         assert!(!inner.view.view(&mut cx,ids!(agent_reply_body.plaintext_view)).visible());
-        for (path, expanded) in [(ids!(agent_reply_expand), true), (ids!(agent_reply_collapse), false)] {
+        for (path, collapsed) in [(ids!(agent_reply_collapse), true), (ids!(agent_reply_expand), false)] {
             let uid = inner.view.navigation_bar_button(&mut cx, path).widget_uid();
             let actions = cx.capture_actions(|cx| cx.widget_action(uid, crate::shared::navigation_bar_button::NavigationBarButtonAction::Clicked));
             inner.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
-            assert_eq!(cx.global::<ExpandedReplies>().0.contains("fixture"), expanded);
-            assert_eq!(inner.view.navigation_bar_button(&mut cx, ids!(agent_reply_expand)).visible(), !expanded);
-            assert_eq!(inner.view.navigation_bar_button(&mut cx, ids!(agent_reply_collapse)).visible(), expanded);
+            assert_eq!(cx.global::<CollapsedReplies>().0.contains("fixture"), collapsed);
+            assert_eq!(inner.view.navigation_bar_button(&mut cx, ids!(agent_reply_expand)).visible(), collapsed);
+            assert_eq!(inner.view.navigation_bar_button(&mut cx, ids!(agent_reply_collapse)).visible(), !collapsed);
             assert!(inner.view.view(&mut cx,ids!(agent_reply_body.html_view)).visible());
             assert_eq!(inner.reveal.target,body);
         }

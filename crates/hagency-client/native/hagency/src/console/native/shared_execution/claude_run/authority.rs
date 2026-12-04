@@ -321,6 +321,34 @@ impl Live {
     }
 }
 impl Active {
+    pub async fn new_antigravity(
+        io: Io,
+        r: OwnerResourceRegistry,
+        authority: Arc<Authority>,
+        process: &mut hagency_runtime::owned::OwnedAntigravitySession,
+        lease: SharedActivityLease,
+        observed: (u64, Instant),
+    ) -> Result<Self, NativeError> {
+        let b = io.bound_running().await?;
+        let state = Lease::new(&authority, lease, observed.0, observed.1, &b)?;
+        process
+            .install_renewable_shared_activity(state.lease.authority.epoch, state.until)
+            .map_err(|_| invalid())?;
+        let control = process.shared_activity_control().map_err(|_| invalid())?;
+        let (send, lease) = watch::channel(state);
+        Ok(Self {
+            live: Live {
+                io,
+                registry: r,
+                authority,
+                lease,
+                renewing: Arc::default(),
+            },
+            control,
+            send,
+            renewal: None,
+        })
+    }
     pub async fn new_octos(
         io: Io,
         r: OwnerResourceRegistry,

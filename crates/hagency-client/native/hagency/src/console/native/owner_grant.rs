@@ -178,6 +178,29 @@ impl NativeIo<'_> {
             && binding.owner_mxid == self.identity.owner
             && binding.executor_device_id == self.identity.device
     }
+    fn load_history(&self) -> Result<History, NativeError> {
+        self.manager
+            .owner
+            .0
+            .host
+            .check_state_lock()
+            .map_err(|_| history_error())?;
+        let state = self.manager.owner.0.host.state_directory();
+        let _ = archive_reauthorized_grant_history(state, &self.path, &self.identity)?;
+        History::load(&self.path, self.identity.clone())
+    }
+    fn load_enrollments(&self) -> Result<enrollment::Enrollments, NativeError> {
+        self.manager
+            .owner
+            .0
+            .host
+            .check_state_lock()
+            .map_err(|_| history_error())?;
+        let state = self.manager.owner.0.host.state_directory();
+        let path = self.path.with_file_name("management-enrollments-v1.json");
+        let _ = enrollment::archive_reauthorized_enrollments(state, &path, &self.identity)?;
+        enrollment::Enrollments::load(&path, &self.identity)
+    }
 }
 
 impl<'a> NativeIo<'a> {
@@ -471,7 +494,7 @@ impl OwnerGrantIntents {
         // An empty local journal and an empty canonical ledger establish that
         // there are no predecessor grants to reconcile. The eventual writer
         // still checks the contribution and admission in its own transaction.
-        let history = History::load(&io.path, io.identity.clone())?;
+        let history = io.load_history()?;
         let new_pool = !history.data.records.iter().any(|record| {
             record.original.binding.contribution_id == binding.contribution_id
         }) && !registry.has_capacity_grant_for_contribution(
@@ -546,7 +569,7 @@ impl OwnerGrantIntents {
         }
         io.check().await?;
         let (consent, context) = self.review_context(&io, registry, consent).await?;
-        let mut history = History::load(&io.path, io.identity.clone())?;
+        let mut history = io.load_history()?;
         history.insert_after(original.clone(), &prior, regrant, &void)?;
         io.check().await?;
         consent.binding().map_err(storage)?;
@@ -582,7 +605,7 @@ impl OwnerGrantIntents {
         let io = self.io(&cookie, Permission::ReadResources).await?;
         let _lane = self.manager.owner.0.management.mutations.lock().await;
         io.check().await?;
-        let mut history = History::load(&io.path, io.identity.clone())?;
+        let mut history = io.load_history()?;
         let index = history.index(&intent_id)?;
         self.recovered(&io, registry, &mut history, index).await
     }
@@ -597,7 +620,7 @@ impl OwnerGrantIntents {
         let io = self.io(&cookie, Permission::ReadResources).await?;
         let _lane = self.manager.owner.0.management.mutations.lock().await;
         io.check().await?;
-        let history = History::load(&io.path, io.identity.clone())?;
+        let history = io.load_history()?;
         let mut summaries = Vec::with_capacity(history.data.records.len());
         for record in history.data.records {
             if !io.accepts(&record.original.binding, registry) {
@@ -647,7 +670,7 @@ impl OwnerGrantIntents {
     ) -> Result<OwnerGrantReviewResult, NativeError> {
         let _lane = self.manager.owner.0.management.mutations.lock().await;
         io.check().await?;
-        let mut history = History::load(&io.path, io.identity.clone())?;
+        let mut history = io.load_history()?;
         let index = history.index(&intent_id)?;
         let progress = self.recovered(&io, registry, &mut history, index).await?;
         if !matches!(progress.state, OwnerGrantState::ReviewRequired) {
@@ -775,7 +798,7 @@ impl OwnerGrantIntents {
         if io.identity != review.identity {
             return Err(failure(401, "owner_grant_review_changed"));
         }
-        let mut history = History::load(&io.path, io.identity.clone())?;
+        let mut history = io.load_history()?;
         let index = history.index(&review.original.intent_id)?;
         if history.data.records[index].original != review.original {
             return Err(history_error());
@@ -889,7 +912,7 @@ impl OwnerGrantIntents {
         if io.identity != review.identity {
             return Err(failure(401, "owner_grant_review_changed"));
         }
-        let mut history = History::load(&io.path, io.identity.clone())?;
+        let mut history = io.load_history()?;
         let index = history.index(&review.original.intent_id)?;
         let record = &mut history.data.records[index];
         if record.original != review.original || record.state != State::Review {
@@ -1022,7 +1045,7 @@ impl OwnerGrantAccess {
         }
         let cookie = service.cookie().await?;
         let io = service.io(&cookie, Permission::ConsentGrants).await?;
-        let history = History::load(&io.path, io.identity.clone())?;
+        let history = io.load_history()?;
         let original = history.data.records[history.index(&id)?].original.clone();
         let facts = service.root_review_facts(&io, original).await?;
         let (proof, _, current) = Box::pin(service.observe_enrollment(

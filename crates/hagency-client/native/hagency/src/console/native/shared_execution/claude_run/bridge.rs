@@ -442,6 +442,7 @@ impl Matrix {
         card.runtime = match live.authority.root().runtime().map_err(store)? {
             "claude" => "claude",
             "octos" => "octos",
+            "antigravity" => "antigravity",
             _ => return Err(invalid()),
         }.into();
         card.validate().map_err(|_| invalid())?;

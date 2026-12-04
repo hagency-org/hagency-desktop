@@ -208,7 +208,7 @@ fn folded_and_expanded_agent_answers_both_support_drag_selection() {
         false,
         false,
     );
-    for path in [ids!(agent_reply_expand), ids!(agent_reply_collapse)] {
+    for path in [ids!(agent_reply_collapse), ids!(agent_reply_expand)] {
         draw(&mut cx, &message);
         drag(&mut cx, &message);
         let button = reply.widget(&mut cx, path);

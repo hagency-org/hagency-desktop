@@ -730,6 +730,9 @@ impl NativeManagement {
         if query.id.as_deref() == Some(super::claude_account::ACCOUNT) {
             return self.claude_account_detail(&context, &session, query.after).await;
         }
+        if query.id.as_deref() == Some(super::antigravity_account::ACCOUNT) {
+            return self.antigravity_account_detail(&context, &session, query.after).await;
+        }
         if query.id.as_deref() == Some(super::codex_account::ACCOUNT) {
             return self.codex_account_detail(&context, &session, query.after).await;
         }
@@ -760,10 +763,30 @@ impl NativeManagement {
             if let Some(next)=next {cursor=Some(next);} else {cursor=None;break;}
         }
         if cursor.is_some() {return Err(failure(503,"management_capacity"));}
+        let mut claude_page=service::AccountInventory {protocol:service::PROTOCOL,observed_at_ms:observed_at_ms.unwrap_or_default(),accounts:Vec::new(),account:None,resources:Vec::new(),next_after:None};
+        let mut codex_page=service::AccountInventory {protocol:service::PROTOCOL,observed_at_ms:observed_at_ms.unwrap_or_default(),accounts:Vec::new(),account:None,resources:Vec::new(),next_after:None};
+        let mut antigravity_page=service::AccountInventory {protocol:service::PROTOCOL,observed_at_ms:observed_at_ms.unwrap_or_default(),accounts:Vec::new(),account:None,resources:Vec::new(),next_after:None};
+        let (_, _, _, octos) = tokio::join!(
+            self.add_claude_account(&context,&session,&mut claude_page,true),
+            self.add_codex_account(&context,&session,&mut codex_page),
+            self.add_antigravity_account(&context,&session,&mut antigravity_page,true),
+            self.octos_accounts(&context,&session),
+        );
+        let octos = octos?;
         let mut page=service::AccountInventory {protocol:service::PROTOCOL,observed_at_ms:observed_at_ms.unwrap_or_default(),accounts:all,account:None,resources:Vec::new(),next_after:None};
-        self.add_claude_account(&context,&session,&mut page,true).await;
-        self.add_codex_account(&context,&session,&mut page).await;
-        page.accounts.extend(self.octos_accounts(&context,&session).await?);
+        if !claude_page.accounts.is_empty() {
+            page.accounts.extend(claude_page.accounts);
+            page.accounts.retain(|row| !(row.kind == "resource_binding" && row.runtime == "claude"));
+        }
+        if !codex_page.accounts.is_empty() {
+            page.accounts.extend(codex_page.accounts);
+            page.accounts.retain(|row| !(row.kind == "resource_binding" && row.runtime == "codex"));
+        }
+        if !antigravity_page.accounts.is_empty() {
+            page.accounts.extend(antigravity_page.accounts);
+            page.accounts.retain(|row| !(row.kind == "resource_binding" && row.runtime == "antigravity"));
+        }
+        page.accounts.extend(octos);
         paginate_accounts(&mut page,after.as_deref())?;
         let (fresh, live) = self.authorized().await?;
         if fresh != context {return Err(failure(401, "management_scope_changed"));}
