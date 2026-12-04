@@ -7,7 +7,7 @@ Android: python3 tools/package-octos.py android --sdk <makepad-sdk> -- \
 
 Desktop output uses cargo-packager's external-binary naming convention.
 Android commands receive MAKEPAD_ANDROID_EXTRA_LIBS=liboctos.so=<binary>.
-The checkout and build outputs stay under this repository's target directory.
+The pinned checkout lives in .sources/octos and build outputs in target/octos-runtime/build.
 No installed kernel, provider settings, or app data is read or modified.
 """
 import argparse
@@ -60,16 +60,24 @@ def matches_revision(version, revision):
     return bool(match and revision.startswith(match[1]))
 
 
-def prepare_source(lock, work, offline=False):
-    source = work / "src"
+def prepare_source(lock, root, offline=False):
+    # rust-cache prunes files under target before saving the build cache.
+    source = root / ".sources/octos"
     if not (source / ".git").exists():
         source.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "init", "--quiet", str(source)], check=True)
     def git(*args, **kwargs):
         return subprocess.run(["git", "-C", str(source), *args], **kwargs)
+    # An incomplete .git directory lets Git discover the enclosing Desktop repository.
+    top = git("rev-parse", "--show-toplevel", capture_output=True)
+    if top.returncode:
+        raise RuntimeError(f"Cannot resolve kernel repository root at {source}: {os.fsdecode(top.stderr).rstrip()}")
+    actual = Path(os.fsdecode(top.stdout).rstrip("\r\n")).resolve()
+    if actual != source.resolve():
+        raise RuntimeError(f"Unexpected kernel repository root: expected {source.resolve()}, found {actual}")
     dirty = git("status", "--porcelain", capture_output=True, text=True, check=True).stdout
     if dirty:
-        raise RuntimeError("Preserving modified kernel checkout: " + str(source))
+        raise RuntimeError(f"Preserving modified kernel checkout: {source}\n{dirty.rstrip()}")
     have = git("cat-file", "-e", lock["revision"] + "^{commit}", capture_output=True)
     if have.returncode:
         if offline:
@@ -201,7 +209,7 @@ def main(argv=None):
         parser.error("Android packages currently target aarch64-linux-android")
     lock = read_lock()
     work = ROOT / "target/octos-runtime"
-    source = prepare_source(lock, work, args.offline)
+    source = prepare_source(lock, ROOT, args.offline)
     if args.kernel:
         if target != host_target():
             parser.error("Prebuilt reuse is limited to the native target; cross builds must use the pinned source")
