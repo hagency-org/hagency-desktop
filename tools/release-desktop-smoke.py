@@ -49,7 +49,10 @@ class RemoteNotReady(Exception):
 tool = remote_tool()
 assert tool.is_file(), f'No makepad-remote tool at {tool}'
 
-with tempfile.TemporaryDirectory(prefix='hagency-release-smoke-') as temporary:
+with tempfile.TemporaryDirectory(
+    prefix='hagency-release-smoke-',
+    ignore_cleanup_errors=(sys.platform == 'win32'),
+) as temporary:
     temporary = Path(temporary)
     if sys.platform == 'darwin':
         if package.suffix.lower() == '.dmg':
@@ -209,3 +212,8 @@ with tempfile.TemporaryDirectory(prefix='hagency-release-smoke-') as temporary:
             try: process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 process.kill(); process.wait(timeout=5)
+        if sys.platform == 'win32':
+            # Windows may hold hagency.exe briefly after termination or via child helpers.
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(process.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            time.sleep(1.0)

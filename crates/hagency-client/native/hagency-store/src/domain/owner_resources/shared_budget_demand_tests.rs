@@ -584,7 +584,7 @@ async fn budget_execution_v3_schema116_keeps_every_place_given_back(){
     drop(db);
     let mut f=f;f.registry=OwnerResourceRegistry::open_root(&f._temp.path().join("owner")).unwrap();
     let db=Connection::open(&path).unwrap();
-    assert_eq!(db.pragma_query_value::<u64,_>(None,"user_version",|r|r.get(0)).unwrap(),118);
+    assert_eq!(db.pragma_query_value::<u64,_>(None,"user_version",|r|r.get(0)).unwrap(),119);
     let parent:String=db.query_row("SELECT \"table\" FROM pragma_foreign_key_list('owner_shared_start_releases') WHERE \"from\"='demand_id'",[],|r|r.get(0)).unwrap();
     assert_eq!(parent,"owner_shared_demands","a release names its message");
     assert_eq!(schema116_record(&db),schema116_expected(),"the upgrade records this build's step");
@@ -613,10 +613,10 @@ fn budget_execution_v3_schema116_is_recorded_by_name_and_digest(){
     for _ in 0..2 {
         let repo=crate::DomainRepository::open(&state).unwrap();
         assert_eq!(repo.db.total_changes(),0,"reopening writes nothing");
-        assert_eq!(repo.db.pragma_query_value::<i32,_>(None,"user_version",|r|r.get(0)).unwrap(),118);
+        assert_eq!(repo.db.pragma_query_value::<i32,_>(None,"user_version",|r|r.get(0)).unwrap(),119);
         assert_eq!(schema116_record(&repo.db),schema116_expected());
         let count:i64=repo.db.query_row("SELECT count(*) FROM hagency_store_migrations",[],|r|r.get(0)).unwrap();
-        assert_eq!(count,117,"one record for each of versions 2 to 118");
+        assert_eq!(count,118,"one record for each of versions 2 to 119");
     }
 }
 
@@ -665,7 +665,7 @@ async fn budget_execution_v3_schema115_gives_back_the_place_an_ended_message_hel
     drop(db);
     f.registry=OwnerResourceRegistry::open_root(&f._temp.path().join("owner")).unwrap();
     let db=Connection::open(&path).unwrap();
-    assert_eq!(db.pragma_query_value::<u64,_>(None,"user_version",|r|r.get(0)).unwrap(),118);
+    assert_eq!(db.pragma_query_value::<u64,_>(None,"user_version",|r|r.get(0)).unwrap(),119);
     assert!(!unique_pair(&db),"the place is the trigger's now");
     let decisions:u64=db.query_row("SELECT count(*) FROM owner_shared_budget_demand_decisions d JOIN owner_shared_budget_start_intents i ON i.id=d.start_intent_id",[],|r|r.get(0)).unwrap();
     assert_eq!(decisions,1,"the rebuilt table keeps the start its decision names");

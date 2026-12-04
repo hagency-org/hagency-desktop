@@ -800,15 +800,10 @@ async fn desktop_activation_waiter_cancellation_and_logout_keep_original_drain()
 #[tokio::test]
 async fn owner_confirmed_device_reauthorization_rebinds_descriptor_and_restores_publishing() {
     use ::hagency::native_owner::{CurrentProfileSelection, ManagementPackage, ManagementPermission};
-    let _installation = if ::hagency::native_owner::resource_activation_fixture_root().is_none() {
-        let dir = Directory::new();
-        ::hagency::native_owner::initialize_resource_activation_fixture(
-            &dir.0.join("installation"),
-        )
-        .unwrap();
-        Some(dir)
-    } else {
-        None
+    let Some(_installation) = current_profile_process(
+        "hagency::backend::retirement_tests::owner_confirmed_device_reauthorization_rebinds_descriptor_and_restores_publishing",
+    ) else {
+        return;
     };
     let f = Fixture::new().await;
     let package = || ManagementPackage {

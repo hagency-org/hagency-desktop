@@ -4,7 +4,7 @@ const MAX_RECORDS: usize = 128;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Identity {
+pub(super) struct Identity {
     origin: String,
     owner: String,
     issuer: String,

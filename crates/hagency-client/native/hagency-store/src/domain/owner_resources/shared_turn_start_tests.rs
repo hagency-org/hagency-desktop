@@ -84,6 +84,7 @@ const SENDS: &[(&str, &str, usize, &str)] = &[
     (host!("budget_run.rs"), "history.prompt(text)", 1, "adds the room's history to the turn's text and sends nothing"),
     (host!("claude_run.rs"), "reader.prompt(text)", 1, "adds the room's history to the turn's text and sends nothing"),
     (host!("octos_run.rs"), "reader.prompt(text)", 1, "adds the room's history to the turn's text and sends nothing"),
+    (host!("antigravity_run.rs"), "reader.prompt(text)", 1, "adds the room's history to the turn's text and sends nothing"),
 ];
 
 /// What a request for the start of shared work is spelled like.
