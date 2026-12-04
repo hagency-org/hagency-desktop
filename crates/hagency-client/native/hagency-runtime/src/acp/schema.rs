@@ -127,21 +127,110 @@ pub struct AgentAuthCapabilities {
     pub logout: Option<Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentCapabilities {
-    #[serde(default, alias = "load_session")]
+    #[serde(default)]
     pub load_session: bool,
-    #[serde(default, alias = "prompt_capabilities")]
+    #[serde(default)]
     pub prompt_capabilities: PromptCapabilities,
-    #[serde(default, alias = "mcp_capabilities")]
+    #[serde(default)]
     pub mcp_capabilities: McpCapabilities,
-    #[serde(default, alias = "session_capabilities")]
+    #[serde(default)]
     pub session_capabilities: SessionCapabilities,
     #[serde(default)]
     pub auth: AgentAuthCapabilities,
     #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<Map<String, Value>>,
+}
+
+impl<'de> Deserialize<'de> for AgentCapabilities {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Real ACP servers (including `agy acp` 1.5.x) emit BOTH camelCase and
+        // snake_case aliases (`loadSession` + `load_session`, `sessionCapabilities`
+        // + `session_capabilities`) in the same JSON object for compatibility.
+        // Derived `#[serde(alias = "...")]` rejects duplicate fields, so parse via
+        // a map and merge both spellings cleanly.
+        let map = Map::<String, Value>::deserialize(deserializer)?;
+        let load_session = map
+            .get("loadSession")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || map
+                .get("load_session")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let prompt_capabilities = map
+            .get("promptCapabilities")
+            .or_else(|| map.get("prompt_capabilities"))
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(serde::de::Error::custom)?
+            .unwrap_or_default();
+        let mcp_capabilities = map
+            .get("mcpCapabilities")
+            .or_else(|| map.get("mcp_capabilities"))
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(serde::de::Error::custom)?
+            .unwrap_or_default();
+        let mut session_capabilities: SessionCapabilities = map
+            .get("sessionCapabilities")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(serde::de::Error::custom)?
+            .unwrap_or_default();
+        if let Some(snake) = map.get("session_capabilities").cloned() {
+            let alt: SessionCapabilities =
+                serde_json::from_value(snake).map_err(serde::de::Error::custom)?;
+            if session_capabilities.list.is_none() {
+                session_capabilities.list = alt.list;
+            }
+            if session_capabilities.load.is_none() {
+                session_capabilities.load = alt.load;
+            }
+            if session_capabilities.resume.is_none() {
+                session_capabilities.resume = alt.resume;
+            }
+            if session_capabilities.close.is_none() {
+                session_capabilities.close = alt.close;
+            }
+            if session_capabilities.delete.is_none() {
+                session_capabilities.delete = alt.delete;
+            }
+            if session_capabilities.fork.is_none() {
+                session_capabilities.fork = alt.fork;
+            }
+            if session_capabilities.additional_directories.is_none() {
+                session_capabilities.additional_directories = alt.additional_directories;
+            }
+        }
+        let auth = map
+            .get("auth")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(serde::de::Error::custom)?
+            .unwrap_or_default();
+        let meta = match map.get("_meta") {
+            Some(Value::Object(m)) => Some(m.clone()),
+            _ => None,
+        };
+        Ok(Self {
+            load_session,
+            prompt_capabilities,
+            mcp_capabilities,
+            session_capabilities,
+            auth,
+            meta,
+        })
+    }
 }
 
 impl AgentCapabilities {

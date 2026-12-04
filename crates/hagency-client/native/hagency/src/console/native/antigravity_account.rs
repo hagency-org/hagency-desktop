@@ -237,14 +237,24 @@ impl NativeManagement {
             .await;
             let readiness = match probed {
                 Ok(Ok((true, readiness, _))) => readiness,
-                _ => "unknown",
+                Ok(Ok((false, _, _))) => "unknown",
+                Ok(Err(error)) => {
+                    tracing::warn!(code = %error.code, "Antigravity status probe failed");
+                    "unknown"
+                }
+                Err(_) => {
+                    tracing::warn!(code = "antigravity_probe_timeout", "Antigravity status probe timed out");
+                    "unknown"
+                }
             };
-            self.owner
-                .0
-                .provider_probe_cache
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .put_antigravity_readiness(cache_key, readiness, Instant::now());
+            if readiness != "unknown" {
+                self.owner
+                    .0
+                    .provider_probe_cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .put_antigravity_readiness(cache_key, readiness, Instant::now());
+            }
             readiness
         };
         let count = self

@@ -12397,7 +12397,7 @@ A.render_page = fn(){
             }}
             // The pool words this sheet uses, as on the glossary page: a tap shows
             // what one means.
-            if c.accounts!=nil && c.accounts.len()>0 {View{width:Fill height:Fit flow:Down
+            if c.accounts!=nil && c.accounts.len()>0 {View{width:Fill height:Fit flow:Down spacing:6
                 mod.widgets.HagencyListLabel{padding:Inset{left:7 right:7 top:9 bottom:0} text:A.t("WHAT THESE WORDS MEAN","这些词是什么意思")}
                 mod.widgets.HagencyList{for index entry in A.pool_create_glossary() {let item=entry View{width:Fill height:Fit flow:Down
                     if index>0 {mod.widgets.HagencyListDivider{margin:Inset{left:14}}}

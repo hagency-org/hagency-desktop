@@ -560,4 +560,185 @@ mod tests {
             HostToolDecision::Deny
         );
     }
+
+    #[test]
+    fn parses_real_agy_1_5_23_initialize_with_dual_camel_and_snake_capabilities() {
+        let raw = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "load_session": true,
+                "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true },
+                "sessionCapabilities": { "resume": {}, "close": {}, "load": {}, "list": {}, "additionalDirectories": {}, "fork": {} },
+                "session_capabilities": { "resume": {}, "close": {}, "load": {}, "list": {}, "additionalDirectories": {}, "fork": {} },
+                "auth": { "logout": {} },
+                "_meta": { "antigravity": { "tier": true, "systemPrompt": { "append": true } } }
+            },
+            "agentInfo": { "name": "Antigravity ACP Server", "version": "1.5.23" },
+            "authMethods": [{ "id": "oauth-personal", "name": "Log in with Google" }]
+        });
+        let parsed: crate::acp::schema::InitializeResponse =
+            serde_json::from_value(raw).expect("dual camelCase+snake_case keys must parse");
+        assert_eq!(parsed.protocol_version, 1);
+        assert!(parsed.agent_capabilities.supports_load());
+        assert!(parsed.agent_capabilities.supports_resume());
+        assert!(parsed.agent_capabilities.supports_close());
+        assert!(parsed.agent_capabilities.supports_antigravity_system_prompt_append());
+        assert_eq!(
+            check_version(parsed.agent_info.as_ref().map(|i| i.version.as_str())).unwrap(),
+            (1, 5, 23)
+        );
+    }
+
+    #[tokio::test]
+    async fn live_agy_acp_e2e_turn_and_tool_permission() {
+        if std::env::var("HAGENCY_LIVE_AGY_TEST").as_deref() != Ok("1") {
+            return;
+        }
+        use crate::acp::{
+            schema::{
+                ContentBlock, ImplementationInfo, NewSessionRequest, RequestPermissionOutcome,
+                SessionUpdate, StopReason,
+            },
+            session::{ClientHostHandlers, Limits, SessionDriver, SessionEvent},
+        };
+        let binary = std::env::var_os("HAGENCY_AGY_BINARY")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/bin/agy")
+            });
+        assert!(binary.is_file(), "agy binary missing at {}", binary.display());
+        let workspace = tempfile::tempdir().unwrap();
+        let gdir = tempfile::tempdir().unwrap();
+        let policy = SharedAntigravityPolicy::Standard { web: false };
+        write_isolated_settings(gdir.path(), policy).unwrap();
+        let args = SharedAntigravityPolicy::acp_arguments(Some(gdir.path()));
+        let mut child = tokio::process::Command::new(&binary)
+            .args(&args)
+            .current_dir(workspace.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let mut driver = SessionDriver::new(
+            stdout,
+            stdin,
+            stderr,
+            Limits::default(),
+            ClientHostHandlers::default(),
+        )
+        .unwrap();
+
+        let init = driver
+            .initialize(ImplementationInfo {
+                name: "hagency-live-test".into(),
+                title: Some("Hagency Live Test".into()),
+                version: "0.1.0".into(),
+            })
+            .await
+            .expect("live agy initialize must succeed");
+        check_version(init.agent_info.as_ref().map(|i| i.version.as_str())).unwrap();
+
+        let cwd = workspace
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let sess = driver
+            .session_new(NewSessionRequest {
+                cwd: cwd.clone(),
+                additional_directories: Vec::new(),
+                mcp_servers: Vec::new(),
+                system_prompt: None,
+                meta: None,
+            })
+            .await
+            .expect("live agy session/new must succeed");
+        let models = discover_models_from_session(&sess);
+        assert!(!models.is_empty(), "live agy must advertise models");
+
+        driver
+            .session_set_model("gemini-4-carbon-medium")
+            .await
+            .expect("live agy session/set_model must succeed");
+
+        // Turn 1: pure text reply + normalized token usage
+        driver
+            .start_prompt(vec![ContentBlock::text(
+                "Reply with exactly: RUST_ACP_LIVE_OK",
+            )])
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        let completed = loop {
+            match driver.next_event().await.unwrap() {
+                SessionEvent::Update {
+                    update: SessionUpdate::AgentMessageChunk { content, .. },
+                    ..
+                } => {
+                    if let Some(chunk) = content.as_text() {
+                        reply.push_str(chunk);
+                    }
+                }
+                SessionEvent::PromptCompleted(resp) => break resp,
+                _ => {}
+            }
+        };
+        assert_eq!(completed.stop_reason, StopReason::EndTurn);
+        assert!(
+            reply.contains("RUST_ACP_LIVE_OK"),
+            "unexpected reply: {reply:?}"
+        );
+        let usage = completed
+            .usage
+            .expect("live agy must return usage")
+            .normalize()
+            .expect("usage must normalize cleanly");
+        assert!(usage.total > 0 && usage.output > 0);
+
+        // Turn 2: workspace file write gated by real session/request_permission
+        driver
+            .start_prompt(vec![ContentBlock::text(
+                "Create a file named live_test.txt in the workspace containing RUST_TOOL_OK, then reply DONE.",
+            )])
+            .await
+            .unwrap();
+        let mut saw_permission = false;
+        let completed2 = loop {
+            match driver.next_event().await.unwrap() {
+                SessionEvent::PermissionRequest {
+                    request_id,
+                    request,
+                } => {
+                    saw_permission = true;
+                    assert_eq!(
+                        evaluate_shared_tool(policy, workspace.path(), &request.tool_call),
+                        HostToolDecision::AskRequester
+                    );
+                    let opt = request.pick_allow_option().expect("allow option");
+                    driver
+                        .respond_permission(
+                            &request_id,
+                            RequestPermissionOutcome::Selected { option_id: opt },
+                        )
+                        .await
+                        .unwrap();
+                }
+                SessionEvent::PromptCompleted(resp) => break resp,
+                _ => {}
+            }
+        };
+        assert_eq!(completed2.stop_reason, StopReason::EndTurn);
+        assert!(saw_permission, "expected live session/request_permission");
+        let written = std::fs::read_to_string(workspace.path().join("live_test.txt")).unwrap();
+        assert!(written.contains("RUST_TOOL_OK"), "got: {written:?}");
+
+        let _ = child.start_kill();
+    }
 }
