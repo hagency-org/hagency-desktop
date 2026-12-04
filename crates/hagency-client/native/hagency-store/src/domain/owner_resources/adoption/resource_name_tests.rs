@@ -468,7 +468,7 @@ async fn local_resource_avatars_schema118_keeps_the_names_saved_before_it() {
     assert_eq!(
         db.pragma_query_value::<u64, _>(None, "user_version", |r| r.get(0))
             .unwrap(),
-        118
+        119
     );
     let record: (String, String) = db
         .query_row(

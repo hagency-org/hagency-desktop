@@ -1570,7 +1570,7 @@ async fn shared_demand_v2_schema114_gives_back_the_place_an_ended_event_held() {
     drop(db);
     f.registry = OwnerResourceRegistry::open_root(&f._temp.path().join("owner")).unwrap();
     let db = Connection::open(&path).unwrap();
-    assert_eq!(db.pragma_query_value::<u64, _>(None, "user_version", |r| r.get(0)).unwrap(), 118);
+    assert_eq!(db.pragma_query_value::<u64, _>(None, "user_version", |r| r.get(0)).unwrap(), 119);
     drop(db);
     assert_eq!(released(&f).await, vec![held], "the upgrade gives the place back");
     let mut next = offer(&c, "next_message", 1);
@@ -2210,10 +2210,10 @@ fn shared_demand_v2_schema117_is_recorded_by_name_and_digest() {
     for _ in 0..2 {
         let repo = crate::DomainRepository::open(&state).unwrap();
         assert_eq!(repo.db.total_changes(), 0, "reopening writes nothing");
-        assert_eq!(repo.db.pragma_query_value::<i32, _>(None, "user_version", |r| r.get(0)).unwrap(), 118);
+        assert_eq!(repo.db.pragma_query_value::<i32, _>(None, "user_version", |r| r.get(0)).unwrap(), 119);
         assert_eq!(schema117_record(&repo.db), schema117_expected());
         let count: i64 = repo.db.query_row("SELECT count(*) FROM hagency_store_migrations", [], |r| r.get(0)).unwrap();
-        assert_eq!(count, 117, "one record for each of versions 2 to 118");
+        assert_eq!(count, 118, "one record for each of versions 2 to 119");
     }
 }
 
@@ -2232,7 +2232,7 @@ async fn shared_demand_v2_release_migration_keeps_bindings_of_the_previous_schem
     drop(db);
     f.registry = OwnerResourceRegistry::open_root(&f._temp.path().join("owner")).unwrap();
     let db = Connection::open(&path).unwrap();
-    assert_eq!(db.pragma_query_value::<u64, _>(None, "user_version", |r| r.get(0)).unwrap(), 118);
+    assert_eq!(db.pragma_query_value::<u64, _>(None, "user_version", |r| r.get(0)).unwrap(), 119);
     assert_eq!(schema117_record(&db), schema117_expected(), "the upgrade records this build's step");
     drop(db);
     assert_eq!(count(&f, "owner_shared_demand_bindings").await, 1);

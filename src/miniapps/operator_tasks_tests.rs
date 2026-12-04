@@ -111,15 +111,20 @@ fn draw_card(cx: &mut Cx, card: &SplashRef) {
     let pass = DrawPass::new(cx);
     pass.set_size(cx, dvec2(1000., 800.));
     let mut list = DrawList2d::new(cx);
+    let overlay = Overlay {
+        draw_list: DrawList::new(cx),
+    };
     let event = DrawEvent::default();
     let mut draw = CxDraw::new(cx, &event);
     let mut cx2d = Cx2d::new(&mut draw);
     cx2d.begin_pass(&pass, None);
     list.begin_always(&mut cx2d);
+    overlay.begin(&mut cx2d);
     cx2d.begin_root_turtle(dvec2(1000., 800.), Layout::flow_overlay());
     card.borrow_mut()
         .unwrap()
         .draw_all(&mut cx2d, &mut Scope::empty());
+    overlay.end(&mut cx2d);
     cx2d.end_pass_sized_turtle();
     list.end(&mut cx2d);
     cx2d.end_pass(&pass);
