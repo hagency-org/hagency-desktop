@@ -116,7 +116,7 @@ script_mod! {
                 popup_menu: RobrixSettingsPopupMenu {width: 256 menu_item: RobrixSettingsPopupMenuItem {height: 36}}}
             View {width: Fill height: 36 flow: Right spacing: 8
                 configure_service := RobrixNeutralIconButton {text: #(crate::i18n::tr("Open Service")) i18n_text: "Open Service" height: 36 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} width: Fill icon_walk: Walk{width: 0 height: 0}}
-                refresh_services := RobrixNeutralIconButton {text: #(crate::i18n::tr("Refresh")) height: 36 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} icon_walk: Walk{width: 0 height: 0}}
+                refresh_services := RobrixNeutralIconButton {text: #(crate::i18n::tr("Refresh")) i18n_text: "Refresh" height: 36 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} icon_walk: Walk{width: 0 height: 0}}
             }
         }
         information_list := View {width: Fill height: Fill
@@ -173,13 +173,14 @@ script_mod! {
         }
         agent_picker_modal := Modal {
             content := SmallModal {
+                width: Fill { max: 480 }
                 title := ModalTitle {text: #(crate::i18n::tr("Add agent")) i18n_text: "Add agent"}
                 agent_room := ModalBody {margin: Inset{bottom: 12}}
                 my_agents := RobrixSettingsDropDown {width: Fill height: 40 margin: 0 labels: ["Choose my Agent"]
                     draw_bg.border_radius: 4
                     popup_menu_position: PopupMenuPosition.BelowInput
                     draw_text.text_style: theme.font_regular{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}
-                    popup_menu: RobrixSettingsPopupMenu {width: 310 menu_item: RobrixSettingsPopupMenuItem {height: 36}}}
+                    popup_menu: RobrixSettingsPopupMenu {width: 400 menu_item: RobrixSettingsPopupMenuItem {height: 36}}}
                 ModalBody {margin: Inset{top: 12}
                     text: #(crate::i18n::tr("Only available Agents are listed. If a pool Agent is missing, check its resource authorization in Agent → My Agents."))
                     i18n_text: "Only available Agents are listed. If a pool Agent is missing, check its resource authorization in Agent → My Agents."

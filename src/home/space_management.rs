@@ -947,7 +947,7 @@ script_mod! {
                     wizard_next := Primary {text: #(crate::i18n::tr("Next step")) i18n_text: "Next step"}
                 }
                 detail_actions := View {visible: false width: Fill height: Fit spacing: 12 align: Align{y: 0.5}
-                    wizard_back := Quiet {width: 76 text: #(crate::i18n::tr("Back")) i18n_text: "Back"}
+                    wizard_back := Quiet {width: Fit{min: FitBound.Abs(76.0)} text: #(crate::i18n::tr("Back")) i18n_text: "Back"}
                     create := Primary {text: #(crate::i18n::tr("Create")) i18n_text: "Create"}
                 }
                 done_actions := View {visible: false width: Fill height: Fit flow: Down spacing: 8

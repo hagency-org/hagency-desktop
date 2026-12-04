@@ -944,7 +944,7 @@ script_mod! {
                                         room_status := Text {draw_text.color: mod.widgets.RINX_MUTED}
                                     }
                                     open_room_chat := Action {text: #(crate::i18n::tr("Open chat")) i18n_text: "Open chat"}
-                                    room_toggle := RobrixNeutralIconButton {height: 40 text: "Pause" spacing: 6 padding: Inset{left: 12 right: 12 top: 0 bottom: 0} icon_walk: Walk{width: 16 height: 16} draw_icon.svg: ICON_SERVICE_PAUSE}
+                                    room_toggle := RobrixNeutralIconButton {height: 40 text: #(crate::i18n::tr("Pause")) i18n_text: "Pause" spacing: 6 padding: Inset{left: 12 right: 12 top: 0 bottom: 0} icon_walk: Walk{width: 16 height: 16} draw_icon.svg: ICON_SERVICE_PAUSE}
                                 }
                                 Empty := View {width: Fill height: 48 Text {text: #(crate::i18n::tr("No connected Rooms yet.")) i18n_text: "No connected Rooms yet."}}
                                 Filler := View {width: Fill height: 32}
@@ -4970,7 +4970,7 @@ impl Widget for HagencyPanel {
                     string(value, "displayName")
                 };
                 row.label(cx, ids!(title))
-                    .set_text(cx, if title.is_empty() { "Untitled" } else { title });
+                    .set_text(cx, if title.is_empty() { crate::i18n::tr("Untitled") } else { title });
                 let summary = if self.page == Page::Projects {
                     let mut description = crate::i18n::tr("Connected Matrix Space").to_owned();
                     if let Some(count) = value["roomCount"].as_u64() {

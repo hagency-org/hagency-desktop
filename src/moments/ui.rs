@@ -173,7 +173,7 @@ script_mod! {
                 moments_refresh := ActionButton {text: #(crate::i18n::tr("Refresh")) i18n_text: "Refresh"}
                 moments_invites := ActionButton {text: #(crate::i18n::tr("Invitations")) i18n_text: "Invitations"}
                 moments_audience := ActionButton {text: #(crate::i18n::tr("Audience")) i18n_text: "Audience"}
-                moments_compose := RobrixPositiveIconButton {text: #(crate::i18n::tr("Post")) i18n_text: "Post" width: 60 height: 36 spacing: 0 icon_walk: Walk{width: 0 height: 0}}
+                moments_compose := RobrixPositiveIconButton {text: #(crate::i18n::tr("Post")) i18n_text: "Post" width: Fit{min: FitBound.Abs(60.0)} height: 36 padding: Inset{left: 14 right: 14 top: 0 bottom: 0} spacing: 0 icon_walk: Walk{width: 0 height: 0}}
             }
             moments_feed := PortalList {width: Fill height: Fill
                 Cover := SolidView {width: Fill height: 158 flow: Down padding: 22 align: Align{y: 1.0} spacing: 8
@@ -263,7 +263,7 @@ script_mod! {
             editor_hint := Hint {visible: false margin: Inset{left: 16 right: 16}}
             View {width: Fill height: 54 flow: Right padding: 8 spacing: 8
                 moments_comment := TextInput {width: Fill height: Fill empty_text: #(crate::i18n::tr("Comment")) i18n_empty_text: "Comment"}
-                moments_comment_send := RobrixPositiveIconButton {text: #(crate::i18n::tr("Send")) i18n_text: "Send" width: 60 height: Fill spacing: 0 icon_walk: Walk{width: 0 height: 0}}
+                moments_comment_send := RobrixPositiveIconButton {text: #(crate::i18n::tr("Send")) i18n_text: "Send" width: Fit{min: FitBound.Abs(60.0)} height: Fill padding: Inset{left: 14 right: 14 top: 0 bottom: 0} spacing: 0 icon_walk: Walk{width: 0 height: 0}}
             }
         }
         audience_page := View {visible: false width: Fill height: Fill flow: Down padding: 16 spacing: 12
@@ -303,7 +303,7 @@ script_mod! {
             }
             audience_invite_controls := View {width: Fill height: 40 flow: Right spacing: 8
                 audience_user := TextInput {width: Fill height: Fill empty_text: #(crate::i18n::tr("@friend:homeserver")) i18n_empty_text: "@friend:homeserver" autocapitalize: None}
-                audience_invite := ActionButton {text: #(crate::i18n::tr("Invite")) i18n_text: "Invite" width: 65}
+                audience_invite := ActionButton {text: #(crate::i18n::tr("Invite")) i18n_text: "Invite" width: Fit{min: FitBound.Abs(65.0)} padding: Inset{left: 14 right: 14 top: 0 bottom: 0}}
             }
             audience_review := ActionButton {text: #(crate::i18n::tr("Confirm audience for saved retry")) i18n_text: "Confirm audience for saved retry"}
         }

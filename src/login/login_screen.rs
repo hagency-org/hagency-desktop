@@ -177,8 +177,8 @@ script_mod! {
                                     text: #(crate::i18n::tr("Selected server")) i18n_text: "Selected server"
                                 }
                                 edit_server_button := RobrixNeutralIconButton {
-                                    width: 52, height: 26
-                                    padding: 3, spacing: 0
+                                    width: Fit{min: FitBound.Abs(52.0)}, height: 26
+                                    padding: Inset{left: 10, right: 10, top: 3, bottom: 3}, spacing: 0
                                     icon_walk: Walk{width: 0, height: 0}
                                     align: Align{x: 0.5, y: 0.5}
                                     draw_bg +: {

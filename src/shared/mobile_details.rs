@@ -54,7 +54,7 @@ script_mod! {
             }
             View {width: Fill height: 1}
             save := RobrixPositiveIconButton {
-                visible: false text: #(crate::i18n::tr("Save")) i18n_text: "Save" width: 58 height: 30 margin: Inset{right: 12} padding: 0
+                visible: false text: #(crate::i18n::tr("Save")) i18n_text: "Save" width: Fit{min: FitBound.Abs(58.0)} height: 30 margin: Inset{right: 12} padding: Inset{left: 12 right: 12 top: 0 bottom: 0}
                 align: Align{x: 0.5 y: 0.5}
                 icon_walk: Walk{width: 0 height: 0} spacing: 0
                 draw_bg +: {color: mod.widgets.RINX_ACCENT border_size: 0 border_radius: 4}

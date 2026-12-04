@@ -1296,9 +1296,9 @@ impl Widget for SpaceLobbyScreen {
                 else if entry_count == 0 && item_id == 0 {
                     let item = list.item(cx, item_id, id!(status_label));
                     let msg = if self.filter_keywords.is_empty() {
-                        "No rooms or spaces found."
+                        crate::i18n::tr("No rooms or spaces found.")
                     } else {
-                        "No matching rooms or spaces."
+                        crate::i18n::tr("No matching rooms or spaces.")
                     };
                     item.child_by_path(ids!(label)).as_label().set_text(cx, msg);
                     item.child_by_path(ids!(loading_spinner)).set_visible(cx, false);

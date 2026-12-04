@@ -49,7 +49,6 @@ pub(super) struct GrantPrompt {
 #[derive(Default)]
 struct PeopleSearch {
     query: String,
-    selected: Option<String>,
     receiver: Option<Receiver<Result<crate::host::hagency::grant_people::People, String>>>,
     result: Option<crate::host::hagency::grant_people::People>,
     error: Option<String>,
@@ -2327,9 +2326,8 @@ impl MiniAppsPanel {
     /// the app was restarted (Escape with the account list open did this).
     /// Close them whenever a sheet goes away; closing a closed one is a no-op.
     pub(super) fn close_sheet_dropdowns(&mut self, cx: &mut Cx) {
-        let paths: [&[LiveId]; 3] = [
-            ids!(grant_confirmation.scroll.people.list.add.directory.candidates),
-            ids!(grant_confirmation.scroll.calendar.zones),
+        let paths: [&[LiveId]; 2] = [
+            ids!(grant_confirmation.sheet_scroll.calendar.zones),
             ids!(project_room_picker.rooms),
         ];
         for path in paths {
@@ -2528,8 +2526,10 @@ impl MiniAppsPanel {
         self.present_grant_confirmation(cx);
     }
     /// Search the actual homeserver. The field is never directly added to
-    /// the whitelist; the owner selects a returned account instead.
+    /// the whitelist; the owner picks a returned account right below the field.
     pub(super) fn grant_add_person(&mut self, cx: &mut Cx) {
+        cx.stop_timer(self.people_search_timer);
+        self.people_search_timer = Timer::empty();
         self.capture_grant_choices(cx);
         let input = self.view.text_input(cx, ids!(grant_confirmation.sheet_scroll.people.list.add.add_name));
         let query = input.text().trim().to_owned();
@@ -2549,7 +2549,8 @@ impl MiniAppsPanel {
         });
         self.present_grant_confirmation(cx);
     }
-    pub(super) fn grant_select_person(&mut self, cx: &mut Cx, index: usize) {
+    /// Add one verified search candidate directly from the inline list below the search field.
+    pub(super) fn grant_add_candidate(&mut self, cx: &mut Cx, index: usize) {
         self.capture_grant_choices(cx);
         let query = self.view.text_input(cx, ids!(grant_confirmation.sheet_scroll.people.list.add.add_name)).text();
         let Some(prompt) = &mut self.grant_confirmation else { return };
@@ -2557,30 +2558,18 @@ impl MiniAppsPanel {
             || prompt.people_search.query != query.trim() || prompt.people_search.receiver.is_some() {
             return;
         }
-        let managers = managers_of(&prompt.draft.managers);
-        let candidates = prompt.people_search.candidates(&managers);
-        prompt.people_search.selected = index.checked_sub(1).and_then(|i| candidates.get(i)).map(|person| person.id.clone());
-        self.present_grant_people(cx);
-        self.request_confirmation_redraw(cx);
-    }
-    pub(super) fn grant_add_selected_person(&mut self, cx: &mut Cx) {
-        self.capture_grant_choices(cx);
-        let query = self.view.text_input(cx, ids!(grant_confirmation.sheet_scroll.people.list.add.add_name)).text();
-        let Some(prompt) = &mut self.grant_confirmation else { return };
-        if !matches!(prompt.phase, Phase::Choose) || !prompt.actionable()
-            || prompt.people_search.query != query.trim() || prompt.people_search.receiver.is_some() {
-            return;
-        }
-        let Some(selected) = prompt.people_search.selected.take() else { return };
         let mut managers = managers_of(&prompt.draft.managers);
         let candidates = prompt.people_search.candidates(&managers);
-        let Some(person) = candidates.iter().find(|person| person.id == selected) else { return };
+        let Some(person) = candidates.get(index).cloned() else { return };
         // The picked account is the server's own answer: commit it unchanged.
         match applicant_from_account(&person.id, prompt.flow.account(), &managers) {
             Ok(id) => {
                 managers.push(id);
                 prompt.draft.managers = managers_of(&managers.join(" ")).join(" ");
                 prompt.add_error.clear();
+                self.view.text_input(cx, ids!(grant_confirmation.sheet_scroll.people.list.add.add_name)).set_text(cx, "");
+                self.grant_add_person(cx);
+                return;
             }
             Err(reason) => prompt.add_error = reason,
         }
@@ -2593,26 +2582,27 @@ impl MiniAppsPanel {
         let tr = crate::i18n::tr;
         let status = if picker.receiver.is_some() { tr("Searching server accounts…") }
             else if picker.error.is_some() { tr("Couldn’t load accounts. Press Search to try again.") }
-            else if picker.result.is_none() { tr("Press Search to find matching accounts.") }
+            else if picker.result.is_none() { tr("Searching server accounts…") }
             else if candidates.is_empty() { tr("No additional local accounts found. Try an exact username.") }
             else if picker.limited(&managers_of(&prompt.draft.managers)) { tr("More accounts are available. Search by name to narrow the list.") }
             else { tr("Choose a verified account to add. Already selected people are hidden.") };
         let searching = picker.receiver.is_some();
-        let selected = picker.selected.as_ref().and_then(|id| candidates.iter().position(|p| &p.id == id)).map_or(0, |i| i + 1);
-        self.apply_grant_people(cx, &candidates, selected, status, searching);
+        self.apply_grant_people(cx, &candidates, status, searching);
     }
-    fn apply_grant_people(&mut self, cx: &mut Cx, candidates: &[crate::host::hagency::grant_people::Person], selected: usize, status: &str, searching: bool) {
+    fn apply_grant_people(&mut self, cx: &mut Cx, candidates: &[crate::host::hagency::grant_people::Person], status: &str, searching: bool) {
         let tr = crate::i18n::tr;
-        let dropdown = self.view.drop_down(cx, ids!(grant_confirmation.sheet_scroll.people.list.add.directory.candidates));
-        dropdown.set_labels(cx, std::iter::once(tr("Select a person to add").to_owned())
-            .chain(candidates.iter().map(|p| p.label())).collect());
-        dropdown.set_selected_item(cx, selected);
-        dropdown.set_visible(cx, !candidates.is_empty());
-        let add = self.view.button(cx, ids!(grant_confirmation.sheet_scroll.people.list.add.directory.add_selected));
-        add.set_visible(cx, !candidates.is_empty());
-        add.set_enabled(cx, selected > 0 && !searching);
-        let identity = selected.checked_sub(1).and_then(|i| candidates.get(i)).map(|p| p.label());
-        self.view.label(cx, ids!(grant_confirmation.sheet_scroll.people.list.add.directory.status)).set_text(cx, identity.as_deref().unwrap_or(status));
+        for (index, slot) in super::sheet_ui::CANDIDATES.iter().enumerate() {
+            let candidate = candidates.get(index);
+            let row = super::sheet_ui::sheet_path(id!(grant_confirmation), &[id!(sheet_scroll), id!(people), id!(list), id!(add), id!(directory), *slot]);
+            self.view.widget(cx, &row).set_visible(cx, candidate.is_some());
+            if let Some(person) = candidate {
+                let name = super::sheet_ui::sheet_path(id!(grant_confirmation), &[id!(sheet_scroll), id!(people), id!(list), id!(add), id!(directory), *slot, id!(body), id!(name)]);
+                self.view.label(cx, &name).set_text(cx, &person.label());
+                let add = super::sheet_ui::sheet_path(id!(grant_confirmation), &[id!(sheet_scroll), id!(people), id!(list), id!(add), id!(directory), *slot, id!(body), id!(add_person)]);
+                self.view.button(cx, &add).set_enabled(cx, !searching);
+            }
+        }
+        self.view.label(cx, ids!(grant_confirmation.sheet_scroll.people.list.add.directory.status)).set_text(cx, status);
         self.view.view(cx, ids!(grant_confirmation.sheet_scroll.people.list.add.directory)).set_visible(cx, true);
         self.view.text_input(cx, ids!(grant_confirmation.sheet_scroll.people.list.add.add_name))
             .set_empty_text(cx, tr("Search by name or username").to_owned());
@@ -2637,13 +2627,16 @@ impl MiniAppsPanel {
         prompt.add_error.clear();
         self.present_grant_confirmation(cx);
     }
-    /// Typing in the add field clears the reason shown for the last attempt.
+    /// Typing in the add field clears any prior error and schedules a debounced search
+    /// so matching accounts appear directly below the cursor without opening a dropdown.
     pub(super) fn grant_add_typing(&mut self, cx: &mut Cx) {
         let Some(prompt) = &mut self.grant_confirmation else {
             return;
         };
         prompt.add_error.clear();
         prompt.people_search = PeopleSearch::default();
+        cx.stop_timer(self.people_search_timer);
+        self.people_search_timer = cx.start_timeout(0.2);
         let view = grant_view(&prompt.state(), now_ms());
         self.apply_grant_view(cx, &view, None);
         self.present_grant_people(cx);
@@ -3022,6 +3015,8 @@ impl MiniAppsPanel {
         self.present_grant_confirmation(cx);
     }
     pub(super) fn close_grant_confirmation(&mut self, cx: &mut Cx) {
+        cx.stop_timer(self.people_search_timer);
+        self.people_search_timer = Timer::empty();
         let Some(prompt) = self.grant_confirmation.take() else {
             return;
         };
@@ -3069,9 +3064,18 @@ impl MiniAppsPanel {
         let sharing = area(self, cx, ids!(grant_confirmation.sheet_scroll.sharing.sharing_row.sharing_toggle));
         let open_add = area(self, cx, ids!(grant_confirmation.sheet_scroll.people.list.open_add.open_add_button));
         let add = area(self, cx, ids!(grant_confirmation.sheet_scroll.people.list.add.add_button));
-        let add_selected = area(self, cx, ids!(grant_confirmation.sheet_scroll.people.list.add.directory.add_selected));
         let people_toggle = area(self, cx, ids!(grant_confirmation.sheet_scroll.people.list.people_toggle_row.people_toggle));
         let folded = view.people_collapsible && !view.people_open;
+        let candidate_count = prompt.people_search.candidates(&managers_of(&prompt.draft.managers)).len().min(super::sheet_ui::CANDIDATE_ROWS);
+        let candidate_adds: Vec<(usize, Area)> = (0..candidate_count)
+            .map(|index| {
+                let path = super::sheet_ui::sheet_path(
+                    id!(grant_confirmation),
+                    &[id!(sheet_scroll), id!(people), id!(list), id!(add), id!(directory), super::sheet_ui::CANDIDATES[index], id!(body), id!(add_person)],
+                );
+                (index, self.view.button(cx, &path).area())
+            })
+            .collect();
         let presets = [
             (ids!(grant_confirmation.sheet_scroll.sharing.period.expiry_presets.day), Some(1)),
             (ids!(grant_confirmation.sheet_scroll.sharing.period.expiry_presets.week), Some(7)),
@@ -3103,11 +3107,7 @@ impl MiniAppsPanel {
             if view.people_editable && !folded {
                 targets.push(self.view.text_input(cx, ids!(grant_confirmation.sheet_scroll.people.list.add.add_name)).area());
                 targets.push(add);
-                let candidates = self.view.drop_down(cx, ids!(grant_confirmation.sheet_scroll.people.list.add.directory.candidates)).area();
-                if !prompt.people_search.candidates(&managers_of(&prompt.draft.managers)).is_empty() {
-                    targets.push(candidates);
-                    if prompt.people_search.selected.is_some() { targets.push(add_selected); }
-                }
+                targets.extend(candidate_adds.iter().map(|(_, area)| *area));
             }
             if view.renewal_mode.is_some() {
                 targets.push(self.view.widget(cx,ids!(grant_confirmation.sheet_scroll.pool_renewal.choices.automatic)).area());
@@ -3202,9 +3202,13 @@ impl MiniAppsPanel {
                 }
             }
             if view.choosing {
-                if view.people_editable && !folded && cx.has_key_focus(add_selected) {
-                    self.grant_add_selected_person(cx);
-                    return true;
+                if view.people_editable && !folded {
+                    for (index, target) in &candidate_adds {
+                        if cx.has_key_focus(*target) {
+                            self.grant_add_candidate(cx, *index);
+                            return true;
+                        }
+                    }
                 }
                 if view.sharing_visible && view.sharing_open {
                     for (id, days) in presets {
@@ -3530,7 +3534,7 @@ impl MiniAppsPanel {
                 id: person["id"].as_str()?.to_owned(),
                 display_name: person["name"].as_str().map(str::to_owned),
             })).collect();
-        self.apply_grant_people(cx, &candidates, fixture["selected"].as_u64().unwrap_or(0) as usize, crate::i18n::tr("Choose a verified account to add. Already selected people are hidden."), false);
+        self.apply_grant_people(cx, &candidates, crate::i18n::tr("Choose a verified account to add. Already selected people are hidden."), false);
         GRANT_PREVIEW.with(|cell| *cell.borrow_mut() = Some(preview));
         Ok(())
     }
@@ -5036,6 +5040,73 @@ mod layout_tests {
                 }
             }
         }
+    }
+    #[test]
+    fn searched_pool_users_appear_directly_below_search_input_without_dropdown() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut panel = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::i18n::install(vm);
+            makepad_code_editor::script_mod(vm);
+            crate::shared::script_mod(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            crate::miniapps::script_mod(vm);
+            let value = vm.eval(script! {use mod.prelude.widgets.* use mod.widgets.* MiniAppsPanel{}});
+            let panel = MiniAppsPanel::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "native sheet script errors: {errors:?}");
+            panel
+        });
+        for id in [ids!(import_form), ids!(app_content), ids!(notice), ids!(approval)] {
+            panel.view.widget(&cx, id).set_visible(&mut cx, false);
+        }
+        panel.view.widget(&cx, ids!(grant_confirmation)).set_visible(&mut cx, true);
+        let view = GrantView {
+            facts: Vec::new(),
+            caution: String::new(),
+            lead: String::new(),
+            people_visible: true,
+            people_editable: true,
+            choosing: true,
+            ..long_view(false, true)
+        };
+        panel.apply_grant_view(&mut cx, &view, None);
+        let candidates = vec![
+            crate::host::hagency::grant_people::Person { id: "@edward:example.org".into(), display_name: Some("Edward".into()) },
+            crate::host::hagency::grant_people::Person { id: "@lisi:example.org".into(), display_name: Some("Li Si".into()) },
+        ];
+        panel.apply_grant_people(&mut cx, &candidates, "Choose a verified account to add. Already selected people are hidden.", false);
+        {
+            let pass = DrawPass::new(&mut cx);
+            pass.set_size(&mut cx, dvec2(840.0, 700.0));
+            let mut list = DrawList2d::new(&mut cx);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(dvec2(840.0, 700.0), Layout::flow_overlay());
+            panel.draw_all(&mut cx2d, &mut Scope::empty());
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        }
+        let search_rect = panel.view.text_input(&mut cx, ids!(grant_confirmation.sheet_scroll.people.list.add.add_name)).area().rect(&cx);
+        let c0_rect = panel.view.widget(&mut cx, ids!(grant_confirmation.sheet_scroll.people.list.add.directory.c0)).area().rect(&cx);
+        let c0_add_rect = panel.view.button(&mut cx, ids!(grant_confirmation.sheet_scroll.people.list.add.directory.c0.body.add_person)).area().rect(&cx);
+        let p0_rect = panel.view.widget(&mut cx, ids!(grant_confirmation.sheet_scroll.people.list.p0)).area().rect(&cx);
+        assert!(c0_rect.size.x > 0.0 && c0_rect.size.y > 0.0, "first candidate row must render visibly: {c0_rect:?}");
+        assert!(c0_add_rect.size.x > 0.0 && c0_add_rect.size.y > 0.0, "first candidate Add button must render visibly: {c0_add_rect:?}");
+        let gap = c0_rect.pos.y - (search_rect.pos.y + search_rect.size.y);
+        assert!(
+            gap >= 0.0 && gap <= 20.0,
+            "first searched candidate must appear immediately below search input (gap={gap}): search={search_rect:?}, c0={c0_rect:?}"
+        );
+        assert!(
+            search_rect.pos.y < p0_rect.pos.y,
+            "search input must appear above existing people so results stay in view: search={search_rect:?}, p0={p0_rect:?}"
+        );
+        assert!(!panel.view.widget(&mut cx, ids!(grant_confirmation.sheet_scroll.people.list.add.directory.c2)).visible());
     }
 }
 

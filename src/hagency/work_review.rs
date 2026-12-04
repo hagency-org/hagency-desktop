@@ -207,11 +207,15 @@ struct ReadResult {
     query: Query,
     result: Result<Page, String>,
 }
+const CAPTION_PADDING: f64 = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
+
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
     mod.widgets.WorkReview = #(WorkReview::register_widget(vm)) {
-        width: Fill {max: 680} height: Fill {max: 680} flow: Down padding: 16 spacing: 12
+        width: Fill {max: 680} height: Fill {max: 680} flow: Down
+        margin: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(CAPTION_PADDING) + 12 left: 20 right: 20 bottom: 20}
+        padding: 16 spacing: 12
         show_bg: true draw_bg.color: mod.widgets.RINX_SURFACE
         View {width: Fill height: Fit flow: Right spacing: 12
             Label {width: Fill height: Fit flow: Flow.Right{wrap:true} text:#(crate::i18n::tr("Review original task records")) i18n_text:"Review original task records" draw_text.color:mod.widgets.RINX_INK}

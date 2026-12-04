@@ -295,7 +295,7 @@ script_mod! {
             width: Fill height: Fill flow: Down spacing: 8
             search_bar := View {width: Fill height: 40 flow: Right margin: Inset{left: 12 right: 12} spacing: 8
                 history_query := TextInput {width: Fill height: Fill empty_text: #(crate::i18n::tr("Search messages or file names")) i18n_empty_text: "Search messages or file names"}
-                search_history := RobrixNeutralIconButton {text: #(crate::i18n::tr("Search")) i18n_text: "Search" width: 64 height: Fill spacing: 0 icon_walk: Walk{width: 0 height: 0}}
+                search_history := RobrixNeutralIconButton {text: #(crate::i18n::tr("Search")) i18n_text: "Search" width: Fit{min: FitBound.Abs(64.0)} height: Fill padding: Inset{left: 14 right: 14 top: 0 bottom: 0} spacing: 0 icon_walk: Walk{width: 0 height: 0}}
             }
             filters := View {width: Fill height: 36 flow: Right margin: Inset{left: 12 right: 12} spacing: 4
                 all_filter := RobrixNeutralIconButton {text: #(crate::i18n::tr("All")) i18n_text: "All" width: Fill height: Fill spacing: 0 icon_walk: Walk{width: 0 height: 0}}

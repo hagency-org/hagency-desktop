@@ -792,7 +792,7 @@ impl AppSettings {
 
     fn update_send_shortcut_description(cx: &mut Cx, view: &View, send_on_enter: bool) {
         let text = if send_on_enter {
-            "<ul><li>Currently: 'Enter' to send, 'Shift + Enter' for a new line</li></ul>"
+            "<ul><li>Current setting: 'Enter' to send, 'Shift + Enter' for a new line</li></ul>"
         } else {
             SEND_SHORTCUT_DESC_CMD
         };
