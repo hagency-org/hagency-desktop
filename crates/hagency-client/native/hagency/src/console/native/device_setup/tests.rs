@@ -255,6 +255,7 @@ async fn device_reauthorization_requires_live_confirmation_and_restores_grant_an
     );
     updated.check_executor_owner(&f.owner).await.unwrap();
     let access = updated.grant_access(&f.owner, package()).await.unwrap();
+    assert!(access.list_existing().await.unwrap().is_empty());
     access.retire();
     drop(access);
     drop(updated);

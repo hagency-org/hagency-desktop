@@ -38,7 +38,7 @@ impl OwnerGrantIntents {
         let io = self.io(&cookie, Permission::ConsentGrants).await?;
         let _lane = self.manager.owner.0.management.mutations.lock().await;
         io.check().await?;
-        let mut history = History::load(&io.path, io.identity.clone())?;
+        let mut history = io.load_history()?;
         let index = history.index(&intent_id)?;
         let progress = self.recovered(&io, registry, &mut history, index).await?;
         if !matches!(progress.state, OwnerGrantState::ReviewRequired | OwnerGrantState::ReviewExpired) {
@@ -68,7 +68,7 @@ impl OwnerGrantIntents {
         if io.identity != review.identity || review.expired() {
             return Err(failure(401, "owner_grant_review_changed"));
         }
-        let mut history = History::load(&io.path, io.identity.clone())?;
+        let mut history = io.load_history()?;
         let index = history.index(&review.original.intent_id)?;
         if history.data.records[index].original != review.original {
             return Err(history_error());

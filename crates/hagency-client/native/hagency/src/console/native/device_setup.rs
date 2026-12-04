@@ -318,6 +318,13 @@ impl NativeOwner {
             if !gate() || Instant::now() >= review.expires {
                 return Err(error("management_outcome_unknown"));
             }
+            owner_grant::check_reauthorizable_journals(
+                self.0.host.state_directory(),
+                &previous.profile,
+                &self.0.expected_origin,
+                &self.0.expected_owner,
+                device.device_id(),
+            )?;
             let selected = CurrentProfileSelection::completed(
                 self,
                 previous.registry.clone(),
@@ -326,6 +333,13 @@ impl NativeOwner {
                 device.device_id().into(),
             );
             selected.persist_reauthorized(self, &previous.device)?;
+            owner_grant::archive_reauthorized_device_journals(
+                self.0.host.state_directory(),
+                &previous.profile,
+                &self.0.expected_origin,
+                &self.0.expected_owner,
+                device.device_id(),
+            )?;
             return Ok(selected);
         }
         let manager = self.management(package).await?;

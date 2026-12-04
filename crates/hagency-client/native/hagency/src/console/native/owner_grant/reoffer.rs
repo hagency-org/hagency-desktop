@@ -38,7 +38,7 @@ pub(super) async fn check_originals(
             } else { storage(error) }
         })?;
     io.check().await?;
-    let mut history = History::load(&io.path, io.identity.clone())?;
+    let mut history = io.load_history()?;
     for index in 0..history.data.records.len() {
         if history.data.records[index].original.binding.contribution_id != contribution { continue }
         let progress = recover_record(io, registry, &mut history, index).await?;

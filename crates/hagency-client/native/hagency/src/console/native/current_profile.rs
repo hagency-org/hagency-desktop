@@ -63,6 +63,25 @@ fn read_descriptor(state: &Path) -> Result<Option<Descriptor>, NativeError> {
     }
     Ok(Some(value))
 }
+/// Returns `true` only when the owner root's `adopted-management-initializer-v1.json`
+/// is a valid current-profile (v4) descriptor that authorizes `device` for this
+/// exact `(origin, owner, profile)` identity.
+pub(super) fn device_authorized(
+    state: &Path,
+    origin: &str,
+    owner: &str,
+    profile: &str,
+    device: &str,
+) -> bool {
+    matches!(
+        read_descriptor(state),
+        Ok(Some(d))
+            if d.origin == origin
+                && d.owner == owner
+                && d.profile == profile
+                && d.original_device == device
+    )
+}
 #[derive(Clone)]
 pub struct CurrentProfileSelection {
     pub(super) registry: OwnerResourceRegistry,
