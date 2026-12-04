@@ -1255,6 +1255,23 @@ async fn dispatch(req: &mut Request, depot: &Depot, res: &mut Response) {
 }
 
 #[cfg(test)]
+pub(crate) fn record_disconnected(
+    root: &Path,
+    origin: &str,
+    issuer: &str,
+    subject: &str,
+    owner: &str,
+) {
+    let directory = journal_profile_directory(root, origin, issuer, subject, owner).unwrap();
+    private_directory(&directory).unwrap();
+    hagency_store::private::replace(
+        &directory.join("provider-choice.json"),
+        &serde_json::to_vec(&json!({"version":1,"disconnected":true})).unwrap(),
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn local_configuration_logs_stage_os_code_and_field_without_private_bodies() {
@@ -1516,21 +1533,6 @@ mod tests {
         process.child.kill().await.unwrap();
     }
     use super::*;
-    fn record_disconnected(
-        root: &Path,
-        origin: &str,
-        issuer: &str,
-        subject: &str,
-        owner: &str,
-    ) {
-        let directory = journal_profile_directory(root, origin, issuer, subject, owner).unwrap();
-        private_directory(&directory).unwrap();
-        hagency_store::private::replace(
-            &directory.join("provider-choice.json"),
-            &serde_json::to_vec(&json!({"version":1,"disconnected":true})).unwrap(),
-        )
-        .unwrap();
-    }
     #[test]
     fn dedicated_provider_paths_are_private_canonical_and_owner_scoped() {
         let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
