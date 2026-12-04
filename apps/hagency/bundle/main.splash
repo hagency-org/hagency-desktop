@@ -49,8 +49,8 @@ H.pool_no_succession=pool_no_succession H.pool_offer=pool_offer H.pool_no_applic
 // Round 7: publish-ahead asks first; a maximum suggested by an alert; the new pool's banner; the glossary row open.
 let {shared_done=[],workspace_files=nil}=H
 H.shared_done=shared_done H.workspace_files=workspace_files
-let {pool_renew_ask=false,pool_raise=nil,pool_created=nil,glossary_open=""}=H
-H.pool_renew_ask=pool_renew_ask H.pool_raise=pool_raise H.pool_created=pool_created H.glossary_open=glossary_open
+let {pool_raise=nil,pool_created=nil,glossary_open=""}=H
+H.pool_raise=pool_raise H.pool_created=pool_created H.glossary_open=glossary_open
 // Round 8: a fix started from a request or an alert comes back there; the per-request floor a
 // refusal proved; reads that back, the tabs and refresh may leave behind.
 let {detour=nil,detour_note=nil,nav_forward=false,pool_floor_proof=nil,reading=false,read_epoch=0,pool_name_after=nil,pool_name_note=nil}=H
@@ -636,7 +636,7 @@ A.open_resource = fn(id){
     if H.resource_id!=id {H.ux.resourceTools=false}
     if H.busy {return}
     if H.resource_id!=id {H.resource_detail=nil H.bar_past=false}
-    H.page="resource_detail" H.resource_id=id H.notice="" H.resource_name_mode="" H.resource_name_draft=nil H.web.publicationReview=false H.pool_renew_ask=false H.pool_result=A.pool_take_saved(id)
+    H.page="resource_detail" H.resource_id=id H.notice="" H.resource_name_mode="" H.resource_name_draft=nil H.web.publicationReview=false H.pool_result=A.pool_take_saved(id)
     if H.pool_raise!=nil && H.pool_raise.rid!=id {H.pool_raise=nil}
     A.request("hagency.resources.get", {id:id}, fn(data){
         if data.protocol != "hagency-management-v1" || data.resource.id != H.resource_id {H.notice=A.t("The resource response did not match this page. Refresh to check again.", "资源响应与当前页面不匹配，请刷新后重新检查。") return}
@@ -2163,6 +2163,12 @@ A.reqs_ask=fn(q,kind){
     H.detour_note=nil
     H.reqs.confirm={row:q kind:kind} H.reqs.result=nil A.redraw()
 }
+A.reqs_approve=fn(q){
+    if H.busy || H.command!=nil || !A.reqs_decidable(q) || A.reqs_blocked(q)!="" {return}
+    H.detour_note=nil H.reqs.result=nil H.reqs.confirm=nil
+    H.reqs.deciding=q.id
+    A.submit("hagency.pools.agents.decide",{requestId:q.id expectedRevision:q.revision approve:true})
+}
 // An approved Agent of your pool that you can stop from the list.
 A.reqs_stoppable=fn(q){let {canStopSupply=false,resourceOwnerMxid=nil}=q return canStopSupply==true && H.entry_role=="owner" && H.session!=nil && resourceOwnerMxid==H.session.account}
 A.reqs_using=fn(rows){let out=[] for q in rows {if A.reqs_stoppable(q) {out.push(q)}} return out}
@@ -2432,14 +2438,15 @@ A.publication_first=fn(){
     for feature in features {if feature=="pool-publication-first-v1" {return true}}
     return false
 }
-A.publication_draft=fn(c){return c!=nil && c.state=="draft" && A.recipient_optional(c,"publicationFirst")==true}
+A.publication_draft=fn(c){return c!=nil && A.recipient_optional(c,"state")=="draft" && A.recipient_optional(c,"publicationFirst")==true}
 // Native confirmation submits capacity and the admission request together.
 // A cancelled form leaves only a private, resumable draft.
 A.publish_offer=fn(c){
     if H.busy || H.command!=nil || !A.publication_draft(c) {return}
     A.request("hagency.grants.review",{contributionId:c.id applicants:[H.session.account]},fn(v){
         A.pool_keep_summary(c.id,v)
-        A.open_connection(c.id)
+        if H.page=="resource_detail" && H.resource_id==c.resourceId {A.open_resource(c.resourceId)}
+        else {A.open_connection(c.id)}
     })
 }
 A.publish_steps_text=fn(step){
@@ -4880,6 +4887,12 @@ A.review_topup=fn(){
     if A.can_owner_fund(b){H.budget_confirmation.args.ownerFunded=true H.budget_confirmation.args.approveImmediately=true H.budget_confirmation.title=A.t("Fund this Agent with additional capacity?","为此 Agent 追加专用容量？")}
     H.budget_mode="review" H.notice="" A.redraw()
 }
+A.approve_topup=fn(){
+    if !A.budget_idle() || H.budget_topup==nil{return} let t=H.budget_topup.topUp
+    if !t.canDecide{return}
+    H.budget_confirmation=nil
+    A.submit("hagency.agents.topups.decide",{topUpId:t.id expectedRevision:t.revision expectedAuthorityRevision:t.authorityRevision approve:true})
+}
 A.review_topup_action=fn(action){
     if !A.budget_idle() || H.budget_topup==nil{return} let t=H.budget_topup.topUp
     if action=="cancel" && t.canCancel{H.budget_confirmation={service:"hagency.agents.topups.cancel" args:{topUpId:t.id expectedRevision:t.revision} title:A.t("Cancel this top-up?","取消此额度追加？")}}
@@ -6346,22 +6359,18 @@ A.pool_renew_line=fn(v){
     if v.renewal!=nil {return A.t("Per-request limit "+A.tokens(A.recipient_optional(v.renewal,"publishedTokens"))+" · from "+A.pool_next_month(v.now),"每次申请上限 "+A.tokens(A.recipient_optional(v.renewal,"publishedTokens"))+" · "+A.pool_next_month(v.now)+"起")}
     return A.t("Same limits and list · from "+A.pool_next_month(v.now),"上限和名单沿用本月 · "+A.pool_next_month(v.now)+"起")
 }
-// What publishing ahead freezes, said once in the alert before the confirmation window.
-A.pool_renew_warning=fn(){return A.t("Once published ahead, this month’s per-request limit and list can’t change any more, and it can’t be withdrawn.","提前发布后，本月的每次申请上限和名单都不能再改，也不能撤回。")}
 A.pool_renew_open=fn(){
     if H.busy || H.command!=nil || H.resource_detail==nil {return}
     let v=A.pool_view(H.resource_detail)
     if !v.renewOpen || v.publishedTokens==nil {return}
     A.pool_renew()
 }
-A.pool_renew_cancel=fn(){H.pool_renew_ask=false A.redraw()}
 A.pool_reallocate=fn(){
     let r=H.pool_detail let mode=A.recipient_optional(r,"renewalMode")
     if r==nil || H.busy || H.command!=nil || H.pool_confirm!="reallocate" || H.entry_role!="owner" || r.resourceOwnerMxid!=H.session.account || A.recipient_optional(r,"canReallocate")!=true || A.recipient_optional(r,"currentGrantRevision")==nil || (mode!="automatic" && mode!="owner"){return}
     A.submit("hagency.pools.agents.reallocate",{requestId:r.id expectedRevision:r.revision expectedGrantRevision:r.currentGrantRevision renewalMode:mode})
 }
 A.pool_renew=fn(){
-    H.pool_renew_ask=false
     if H.busy || H.command!=nil || H.resource_detail==nil {A.redraw() return}
     let v=A.pool_view(H.resource_detail)
     if !v.renewOpen || v.publishedTokens==nil {A.redraw() return}
@@ -8941,7 +8950,12 @@ A.retry_command = fn(){
             if command.service == "hagency.personal_agents.policy.save" {A.personal_saved(r.data)}
             if command.service == "hagency.personal_agents.observe" {A.personal_observation_received(r.data)}
             if command.service=="hagency.accounts.enroll" {H.enrollment_draft=nil H.pool_create=nil H.page="resource_detail" H.resource_id=r.data.resourceId H.resource_detail=nil H.pool_saved=A.pool_created_note(r.data.resourceId,A.pool_created_name(A.recipient_optional(command.args,"model")),A.recipient_optional(command.args,"monthlyTokens")) A.pool_containers_noted(r.data)}
-            if command.service == "hagency.connections.create" {H.wizard.admission = r.data.admission H.wizard.step = 4 H.page = "wizard"}
+            if command.service == "hagency.connections.create" {
+                H.wizard.admission = r.data.admission
+                if !(A.publication_draft(r.data.admission.contribution) && A.recipient_optional(H.wizard,"direct")==true) {
+                    H.wizard.step = 4 H.page = "wizard"
+                }
+            }
             if command.service=="hagency.connections.reoffer" {H.reoffer_draft=nil}
             if command.service == "hagency.inbox.decide" || command.service == "hagency.connections.revoke" || command.service=="hagency.connections.reoffer" {H.selected = r.data.admission H.confirm = "" H.page = "action"}
             if command.service=="hagency.pools.agents.decide" {A.reqs_decided(command.args,r.data.request)}
@@ -9103,7 +9117,7 @@ A.resource_connection=fn(row){
 A.find_resource_connection=fn(row,after,seen){
     A.request("hagency.connections.list",{after:after},fn(v){
         A.connections_received(v)
-        for connection in v.items {if connection.resourceId==row.id && connection.ownerMxid==H.session.account && connection.executorDeviceId==H.session.device {A.open_connection(connection.id) return}}
+        for connection in v.items {if connection.resourceId==row.id && connection.ownerMxid==H.session.account && connection.executorDeviceId==H.session.device {if A.publication_draft(connection) {A.publish_offer(connection)} else {A.open_connection(connection.id)} return}}
         if v.nextAfter!=nil {
             let repeated=false for cursor in seen {if cursor==v.nextAfter{repeated=true}}
             if repeated || seen.len()>=32 {H.notice=A.t("Connection lookup is incomplete. Refresh before connecting this resource.","连接查询尚未完成，请刷新后再连接此资源。") return}
@@ -9115,7 +9129,15 @@ A.find_resource_connection=fn(row,after,seen){
 A.connect_existing = fn(row){
     if H.busy || H.command != nil {return}
     for connection in H.connections {
-        if connection.resourceId == row.id && connection.ownerMxid == H.session.account && connection.executorDeviceId == H.session.device { H.page = "action" A.open_connection(connection.id) return }
+        if connection.resourceId == row.id && connection.ownerMxid == H.session.account && connection.executorDeviceId == H.session.device {
+            if A.publication_draft(connection) {A.publish_offer(connection) return}
+            H.page = "action" A.open_connection(connection.id) return
+        }
+    }
+    let label = A.resource_title(row).trim()
+    if A.publication_first() && label != "" {
+        H.wizard = {step: 3 runtime: row.framework model: nil reasoning: row.reasoning tokens: "" label: label coordinator: "" resource: {resourceId: row.id revision: row.revision} admission: nil direct: true}
+        A.save() A.contribute() return
     }
     H.wizard = {step: 3 runtime: row.framework model: nil reasoning: row.reasoning tokens: "" label: A.resource_title(row) coordinator: "" resource: {resourceId: row.id revision: row.revision} admission: nil}
     H.page = "wizard" A.save() A.redraw()
@@ -9483,10 +9505,9 @@ A.alert_kind=fn(){
     if A.reqs_page() && H.reqs.confirm!=nil {return "pool_"+H.reqs.confirm.kind}
     if H.page=="default_policy" && H.dpol.ask!=nil && H.command==nil {return "default_policy"}
     if (H.page=="resource_create" || H.page=="resource_edit") && H.create_trust_ask!="" && H.command==nil {return "create_trust"}
-    if H.page=="action" && H.entry_role=="owner" && H.selected!=nil && (H.confirm=="revoke" || H.confirm=="approve" || H.confirm=="reject") {return "server_"+H.confirm}
+    if H.page=="action" && H.entry_role=="owner" && H.selected!=nil && (H.confirm=="revoke" || H.confirm=="reject") {return "server_"+H.confirm}
     if (H.page=="resource_detail" || H.page=="pool_advanced") && H.resource_detail!=nil && H.web.publicationReview {return "resource_publish"}
     if H.page=="resource_detail" && H.local_discard=="pool" {return "pool"}
-    if H.page=="resource_detail" && H.pool_renew_ask && H.resource_detail!=nil && H.command==nil {return "renew"}
     if H.page=="execution_policy" && H.policy_detail!=nil && H.policy_draft!=nil && (H.policy_mode=="edit" || H.policy_mode=="review") && H.command==nil {return "policy_change"}
     if H.page=="tool_grant_review" && H.tool_draft!=nil && H.command==nil {return "tool_revoke"}
     if H.page=="approval_binding_review" && H.binding_draft!=nil && H.binding_confirm && H.command==nil {return "binding_remove"}
@@ -10382,7 +10403,7 @@ A.pool_valid=fn(d){return d!=nil && A.pool_form_error(d)==""}
 A.pool_sync_validation=fn(){
     let error=A.pool_form_error(H.pool_draft)
     ui.pool_validation.set_text(error) ui.pool_validation.set_visible(error!="")
-    ui.pool_review.set_enabled(A.pool_valid(H.pool_draft))
+    ui.pool_submit.set_enabled(A.pool_valid(H.pool_draft))
 }
 A.pool_refresh=fn(){A.pool_lookup(fn(){if !A.pool_valid(H.pool_draft){H.pool_draft.review=false A.save()}})}
 A.pool_lookup=fn(done){
@@ -10419,7 +10440,8 @@ A.pool_review=fn(){
 A.pool_send=fn(){
     if !A.pool_editable() || H.pool_draft==nil{return}
     let d=H.pool_draft let original=d.pool
-    if !d.review || !A.pool_valid(d){d.review=false A.save() A.redraw() return}
+    if !A.pool_valid(d){d.review=false H.notice=A.t("Check the highlighted fields before continuing.","请修改表单中标出的内容后继续。") A.save() A.redraw() return}
+    d.failure=nil
     A.pool_lookup(fn(){
         if H.pool_draft!=d{return}
         if original.revision!=d.pool.revision || original.grantRevision!=d.pool.grantRevision || A.pool_limit(original)!=A.pool_limit(d.pool) || !A.pool_valid(d){
@@ -10431,7 +10453,7 @@ A.pool_send=fn(){
 A.pool_send_verified=fn(){
     if !A.pool_editable() || H.pool_draft==nil{return}
     let d=H.pool_draft
-    if !d.review || !A.pool_valid(d){d.review=false H.notice=A.t("Application not submitted. Check the amount and resource limit.","申请未提交，请核对额度和资源池限额。") A.save() A.redraw() return}
+    if !A.pool_valid(d){d.review=false H.notice=A.t("Application not submitted. Check the amount and resource limit.","申请未提交，请核对额度和资源池限额。") A.save() A.redraw() return}
     if d.roomCommand==""{
         A.request("hagency.intent.new",{},fn(v){d.roomCommand=v.commandId if A.save(){A.pool_send()}}) return
     }
@@ -10444,6 +10466,12 @@ A.pool_send_verified=fn(){
     let request={roomId:d.roomId expectedPoolRevision:d.pool.revision expectedGrantRevision:d.pool.grantRevision definition:{name:d.name.trim() description:d.description capability:d.capability toolMode:"none"} requestedTokens:d.tokens.trim().to_f64()}
     if A.pool_calendar(d.pool)!=nil {request.renewalMode=if A.recipient_optional(d.pool,"renewalMode")==nil {"owner"} else {d.pool.renewalMode}}
     A.submit("hagency.pools.agents.request",{poolId:d.pool.id request:request})
+}
+A.pool_approve_now=fn(){
+    let r=H.pool_detail if r==nil || H.busy || H.command!=nil{return}
+    if H.entry_role!="owner" || r.resourceOwnerMxid!=H.session.account || !r.canDecide || A.reqs_blocked(r)!="" {return}
+    H.detour_note=nil H.pool_confirm=""
+    A.submit("hagency.pools.agents.decide",{requestId:r.id expectedRevision:r.revision approve:true})
 }
 A.pool_decide=fn(){
     let r=H.pool_detail if r==nil || H.busy || H.command!=nil{return}
@@ -10837,7 +10865,7 @@ A.render_page = fn(){
                     // Decline's outline starts where the text above it does (its first stroke, a point in).
                     View{width:Fill height:Fit flow:Right spacing:8 padding:Inset{left:(49+7*mod.widgets.RINX_TEXT_SCALE) right:14 top:2 bottom:12}
                         request_reject := mod.widgets.HagencyPillDangerLine{text:A.t("Decline","拒绝") enabled:can on_click: || A.reqs_ask(q,"reject")}
-                        request_approve := mod.widgets.HagencyPillPrimary{text:A.t("Approve","批准") enabled:can && blocked=="" on_click: || A.reqs_ask(q,"approve")}
+                        request_approve := mod.widgets.HagencyPillPrimary{text:A.t("Approve","批准") enabled:can && blocked=="" on_click: || A.reqs_approve(q)}
                     }
                 }
             }}}
@@ -11340,12 +11368,8 @@ A.render_page = fn(){
             pool_room_hint := mod.widgets.HagencyHint{visible:d.roomId!="" text:A.t("The existing conversation will be reused for this application.","此申请将继续使用已创建的聊天房间。")}
             pool_validation := mod.widgets.HagencyCopy{visible:A.pool_form_error(d)!="" text:A.pool_form_error(d) draw_text.color:mod.widgets.RINX_DANGER_FG}
             pool_actions := mod.widgets.HagencyActions{
-
-                pool_review := mod.widgets.RinxKeyPrimaryButton{visible:!d.review text:A.t("Review request","核对申请") enabled:editable && A.pool_valid(d) on_click:||A.pool_review()}
-                pool_edit := mod.widgets.HagencyButton{visible:d.review text:A.t("Edit","修改") enabled:editable on_click:||A.pool_edit()}
-                pool_submit := mod.widgets.RinxKeyPrimaryButton{visible:d.review text:A.t("Submit to resource owner","提交给资源 owner") enabled:editable && A.pool_valid(d) on_click:||A.pool_send()}
+                pool_submit := mod.widgets.RinxKeyPrimaryButton{text:A.t("Submit to resource owner","提交给资源 owner") enabled:editable && A.pool_valid(d) on_click:||A.pool_send()}
                 pool_discard := mod.widgets.HagencyButton{visible:d.roomCommand=="" text:A.t("Discard draft","放弃草稿") enabled:editable on_click:||{if A.pool_editable(){H.pool_draft=nil A.save() A.navigate("pools")}}}
-
             }
         }
     }
@@ -11483,7 +11507,7 @@ A.render_page = fn(){
             }}}
             if decide {View{width:Fill height:Fit flow:Right spacing:8 padding:Inset{top:4 bottom:4}
                 owner_reject := mod.widgets.HagencyPillDanger{text:A.t("Decline","拒绝") enabled:!H.busy && !alert on_click: || {H.pool_confirm="reject" A.redraw()}}
-                owner_approve := mod.widgets.HagencyPillPrimary{text:A.t("Approve","批准") enabled:!H.busy && !alert && blocked=="" on_click: || {H.pool_confirm="approve" A.redraw()}}
+                owner_approve := mod.widgets.HagencyPillPrimary{text:A.t("Approve","批准") enabled:!H.busy && !alert && blocked=="" on_click: || A.pool_approve_now()}
             }}
             if decide && blocked=="" && A.reqs_after(r)!="" {owner_after := mod.widgets.HagencyListNote{align:Align{x:0.5} text:A.reqs_after(r).trim()}}
             if budget || control {mod.widgets.HagencyList{
@@ -17497,7 +17521,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                 }
                 if r.blockingReason != nil {mod.widgets.HagencyHint{text:A.agent_reason(r.blockingReason)}}
                 if H.command == nil && H.agent_confirmation == "" && (r.canApprove || r.canReject || r.canCancel) {mod.widgets.HagencyActions{
-                    if r.canApprove {View{width:Fit height:Fit agent_approve := mod.widgets.RinxKeyPrimaryButton{enabled:!H.busy text:A.t("Approve request", "批准申请") on_click: || {H.agent_confirmation="approve" A.redraw()}}}}
+                    if r.canApprove {View{width:Fit height:Fit agent_approve := mod.widgets.RinxKeyPrimaryButton{enabled:!H.busy text:A.t("Approve request", "批准申请") on_click: || A.decide_agent(true)}}}
                     if r.canReject {View{width:Fit height:Fit agent_reject := mod.widgets.HagencyButton{enabled:!H.busy text:A.t("Reject request", "拒绝申请") on_click: || {H.agent_confirmation="reject" A.redraw()}}}}
                     if r.canCancel {View{width:Fit height:Fit agent_cancel := mod.widgets.HagencyButton{enabled:!H.busy text:A.t("Cancel request", "取消申请") on_click: || {H.agent_confirmation="cancel" A.redraw()}}}}
                 }}
@@ -17656,7 +17680,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                 mod.widgets.HagencyCopy{text:t.purpose}
                 mod.widgets.HagencyHint{text:A.topup_application_hint(t.nativeState)}
                 if H.budget_confirmation==nil && A.budget_idle() && (t.canDecide || t.canCancel) {mod.widgets.HagencyActions{
-                    if t.canDecide {View{width:Fit height:Fit topup_approve := mod.widgets.RinxKeyPrimaryButton{text:A.t("Approve", "批准") on_click: || A.review_topup_action("approve")}}}
+                    if t.canDecide {View{width:Fit height:Fit topup_approve := mod.widgets.RinxKeyPrimaryButton{text:A.t("Approve", "批准") on_click: || A.approve_topup()}}}
                     if t.canDecide {View{width:Fit height:Fit topup_reject := mod.widgets.HagencyButton{text:A.t("Reject", "拒绝") on_click: || A.review_topup_action("reject")}}}
                     if t.canCancel {View{width:Fit height:Fit topup_cancel := mod.widgets.HagencyButton{text:A.t("Cancel request", "取消申请") on_click: || A.review_topup_action("cancel")}}}
                 }}
@@ -17947,7 +17971,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                 }}
                 if H.allocation_confirmation == "" && H.command == nil && (row.canDecide || row.canRelease) {mod.widgets.HagencyActions{
                     if row.canDecide && detail.request.canDecide {View{width:Fit height:Fit allocation_reject := mod.widgets.HagencyButton{enabled:!H.busy text:A.t("Decline allocation", "拒绝分配") on_click: || {H.allocation_confirmation="reject" A.redraw()}}}}
-                    if row.canDecide && detail.request.canDecide {View{width:Fit height:Fit allocation_approve := mod.widgets.RinxKeyPrimaryButton{enabled:!H.busy text:A.t("Approve reservation", "批准预留") on_click: || {H.allocation_confirmation="approve" A.redraw()}}}}
+                    if row.canDecide && detail.request.canDecide {View{width:Fit height:Fit allocation_approve := mod.widgets.RinxKeyPrimaryButton{enabled:!H.busy text:A.t("Approve reservation", "批准预留") on_click: || A.allocation_decide(true)}}}
                     if row.canRelease {View{width:Fit height:Fit allocation_release := mod.widgets.HagencyButton{enabled:!H.busy text:A.t("Request release", "申请释放") on_click: || {H.allocation_confirmation="release" A.redraw()}}}}
                 }}
                 if row.blockingReason != nil {mod.widgets.HagencyHint{text:A.allocation_reason(row.blockingReason)}}
@@ -18104,7 +18128,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                     mod.widgets.HagencyHint{text:A.t("This decision approves the project plan. It does not allocate the resource or start an agent.", "此决定批准项目计划，不会分配资源或启动 Agent。")}
                     mod.widgets.HagencyActions{
                         project_reject := mod.widgets.HagencyButton{text:A.t("Decline", "拒绝") on_click: || {H.confirm="project_reject" A.redraw()}}
-                        project_approve := mod.widgets.RinxKeyPrimaryButton{text:A.t("Approve project", "批准项目") on_click: || {H.confirm="project_approve" A.redraw()}}
+                        project_approve := mod.widgets.RinxKeyPrimaryButton{text:A.t("Approve project", "批准项目") on_click: || A.decide_project(true)}
                     }
                 }
                 if H.confirm == "project_approve" || H.confirm == "project_reject" || H.confirm == "project_revoke" {
@@ -18736,7 +18760,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                         mod.widgets.HagencyWrapTitle{text:A.t("Allow this pool to join your server? It doesn’t give it capacity or start an Agent.","允许这个资源池加入服务器吗？这不会分配额度，也不会启动 Agent。")}
                         View{width:Fill height:Fit flow:Right spacing:8
                             reject := mod.widgets.HagencyPillDanger{text:A.t("Decline","拒绝") enabled:can on_click: || {H.confirm="reject" A.redraw()}}
-                            approve := mod.widgets.HagencyPillPrimary{text:A.t("Approve","批准") enabled:can on_click: || {H.confirm="approve" A.redraw()}}
+                            approve := mod.widgets.HagencyPillPrimary{text:A.t("Approve","批准") enabled:can on_click: || A.decide(true)}
                         }
                     }}
                 }}
@@ -18910,7 +18934,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                 mod.widgets.HagencyHint{text:A.t("Approval admits the association. It does not allocate capacity or start an agent.", "此操作批准资源关联，不会分配容量或启动 Agent。")}
                 View{width:Fill height:Fit spacing:8
                     reject := mod.widgets.HagencyButton{text:A.t("Decline", "拒绝") on_click: || {H.confirm="reject" A.redraw()}}
-                    approve := mod.widgets.RinxKeyPrimaryButton{text:A.t("Approve admission", "批准加入") on_click: || {H.confirm="approve" A.redraw()}}
+                    approve := mod.widgets.RinxKeyPrimaryButton{text:A.t("Approve admission", "批准加入") on_click: || A.decide(true)}
                 }
             }
             mod.widgets.HagencyDivider{}
@@ -19506,19 +19530,6 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
             mod.widgets.HagencyDivider{}
             local_retire_cancel := mod.widgets.HagencyAlertBold{text:A.t("Cancel","取消") on_click: || {H.local_confirm="" A.redraw()}}
         }}
-        // Publishing next month ahead: what carries over, and the one thing it freezes.
-        if kind=="renew" {View{width:Fill height:Fit flow:Down
-            let rv=A.pool_view(H.resource_detail)
-            mod.widgets.HagencyAlertTitle{text:A.pool_renew_title(rv)+A.t("?","？")}
-            mod.widgets.HagencyAlertMessage{padding:Inset{left:16 right:16 top:6 bottom:4} text:A.pool_renew_text(rv)+A.t(".","。")}
-            pool_renew_warning := mod.widgets.HagencyAlertMessage{text:A.pool_renew_warning() draw_text.color:mod.widgets.RINX_WARNING_FG}
-            mod.widgets.HagencyDivider{}
-            View{width:Fill height:44 flow:Right
-                pool_renew_cancel := mod.widgets.HagencyAlertButton{text:A.t("Cancel","取消") enabled:!H.busy on_click:||A.pool_renew_cancel()}
-                mod.widgets.HagencyVDivider{}
-                pool_renew_confirm := mod.widgets.HagencyAlertBold{text:A.t("Publish Ahead","提前发布") enabled:!H.busy && H.command==nil on_click:||A.pool_renew()}
-            }
-        }}
         if kind=="resource_publish" {View{width:Fill height:Fit flow:Down
             let listed=H.resource_detail.resource.published
             mod.widgets.HagencyAlertTitle{text:if listed {A.t("Stop Showing to Applicants?","不再公开介绍？")} else {A.t("Show to Applicants?","公开介绍？")}}
@@ -19630,19 +19641,16 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
                 binding_remove := mod.widgets.HagencyAlertDanger{text:A.t("Remove","移除") enabled:!H.busy && H.command==nil on_click: || A.submit_binding()}
             }
         }}
-        if kind=="server_revoke" || kind=="server_approve" || kind=="server_reject" {View{width:Fill height:Fit flow:Down
-            let danger=kind!="server_approve"
-            mod.widgets.HagencyAlertTitle{text:if kind=="server_revoke" {A.t("Close the Server Connection?","关闭服务器连接？")} else if kind=="server_approve" {A.t("Let This Pool Join?","批准这个资源池加入？")} else {A.t("Decline This Pool?","拒绝这个资源池加入？")}}
-            mod.widgets.HagencyAlertMessage{padding:Inset{left:16 right:16 top:6 bottom:0} text:if kind=="server_revoke" {A.t("Agents can no longer request this pool.","Agent 将不能再申请这个资源池。")} else if kind=="server_approve" {A.t("This only lets it join.","这只批准它加入服务器。")} else {A.t("It won’t join the server.","它不会加入服务器。")}}
-            mod.widgets.HagencyAlertMessage{text:if kind=="server_revoke" {A.t("You can ask to join again later.","以后可以重新申请加入。")} else if kind=="server_approve" {A.t("It gives no capacity and starts no Agent.","不会分配额度，也不会启动 Agent。")} else {A.t("Its owner can ask again later.","它的所有者以后可以重新申请。")}}
+        if kind=="server_revoke" || kind=="server_reject" {View{width:Fill height:Fit flow:Down
+            mod.widgets.HagencyAlertTitle{text:if kind=="server_revoke" {A.t("Close the Server Connection?","关闭服务器连接？")} else {A.t("Decline This Pool?","拒绝这个资源池加入？")}}
+            mod.widgets.HagencyAlertMessage{padding:Inset{left:16 right:16 top:6 bottom:0} text:if kind=="server_revoke" {A.t("Agents can no longer request this pool.","Agent 将不能再申请这个资源池。")} else {A.t("It won’t join the server.","它不会加入服务器。")}}
+            mod.widgets.HagencyAlertMessage{text:if kind=="server_revoke" {A.t("You can ask to join again later.","以后可以重新申请加入。")} else {A.t("Its owner can ask again later.","它的所有者以后可以重新申请。")}}
             mod.widgets.HagencyDivider{}
             View{width:Fill height:44 flow:Right
-                if danger {server_cancel := mod.widgets.HagencyAlertBold{text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.confirm="" A.redraw()}}}
-                if !danger {server_cancel := mod.widgets.HagencyAlertButton{text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.confirm="" A.redraw()}}}
+                server_cancel := mod.widgets.HagencyAlertBold{text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.confirm="" A.redraw()}}
                 mod.widgets.HagencyVDivider{}
                 if kind=="server_revoke" {server_confirm := mod.widgets.HagencyAlertDanger{text:A.t("Close","关闭连接") enabled:!H.busy && H.command==nil on_click: || A.revoke()}}
                 if kind=="server_reject" {server_confirm := mod.widgets.HagencyAlertDanger{text:A.t("Decline","拒绝") enabled:!H.busy && H.command==nil on_click: || A.decide(false)}}
-                if kind=="server_approve" {server_confirm := mod.widgets.HagencyAlertBold{text:A.t("Approve","批准") enabled:!H.busy && H.command==nil on_click: || A.decide(true)}}
             }
         }}
         if kind=="create_trust" {View{width:Fill height:Fit flow:Down

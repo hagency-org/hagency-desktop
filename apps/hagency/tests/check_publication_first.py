@@ -80,6 +80,22 @@ for code in ["invalid_management_payload","shared_antigravity_server_unsupported
 }
 assert(acked.len()==2 && acked[0]=="cmd_invalid_management_payload" && acked[1]=="cmd_shared_antigravity_server_unsupported")
 ''',
+    "direct_publish_skips_wizard_and_refreshes_resource_detail": r'''
+H.page="resource_detail" H.resource_id="resource" H.connections=[]
+let submitted=[] let opened=[]
+A.submit=fn(service,args){submitted.push({service:service args:args})}
+A.open_resource=fn(id){opened.push(id)}
+A.connect_existing({id:"resource" revision:"revision" framework:"antigravity" model:"gemini-4-neon" reasoning:"medium" localName:{name:"Agy Neon"}})
+assert(H.page=="resource_detail" && submitted.len()==1)
+assert(submitted[0].service=="hagency.connections.create" && submitted[0].args.publicationFirst && submitted[0].args.label=="Agy Neon")
+assert(H.wizard.direct==true)
+H.calls=[] A.pool_keep_summary=fn(id,v){H.kept=id}
+A.request=fn(service,args,done){H.calls.push({service:service args:args}) H.done=done}
+A.publish_offer(c)
+assert(H.calls.len()==1 && H.calls[0].service=="hagency.grants.review")
+H.done({state:"server_observed" serverState:"active"})
+assert(opened.len()==1 && opened[0]=="resource" && H.kept=="pool")
+''',
     "pool_create_tokens_updates_matching_submit_button": r'''
 let model={id:"gemini-4-neon" model:"gemini-4-neon" label:"Gemini 4 Neon" sharedReasoning:["medium","high"] sharedDefaultReasoning:"medium"}
 let account={id:"acc_agy" runtime:"antigravity" revision:1}
