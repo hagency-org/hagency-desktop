@@ -64,6 +64,36 @@ H.calls=0 A.request=fn(service,args,done){H.calls+=1}
 A.publish_offer(c)
 assert(H.calls==0)
 ''',
+    "server_payload_and_antigravity_unsupported_clear_saved_command": r'''
+let acked=[]
+A.acknowledge=fn(id){acked.push(id)}
+let generic=A.error_text("some_unknown_error")
+for code in ["invalid_management_payload","shared_antigravity_server_unsupported"] {
+    let reply_fn=nil
+    host={request:fn(service,args,done){reply_fn=done}}
+    H.command={service:"hagency.connections.create" args:{commandId:"cmd_"+code resourceId:"resource" expectedRevision:"revision" label:"Gemini 4 Neon" coordinatorMxid:"@owner:test" publicationFirst:true}}
+    A.retry_command()
+    reply_fn({is_ok:false error:code})
+    assert(H.command==nil)
+    assert(H.notice!=generic)
+    assert(A.reoffer_not_applied(code))
+}
+assert(acked.len()==2 && acked[0]=="cmd_invalid_management_payload" && acked[1]=="cmd_shared_antigravity_server_unsupported")
+''',
+    "pool_create_tokens_updates_matching_submit_button": r'''
+let model={id:"gemini-4-neon" model:"gemini-4-neon" label:"Gemini 4 Neon" sharedReasoning:["medium","high"] sharedDefaultReasoning:"medium"}
+let account={id:"acc_agy" runtime:"antigravity" revision:1}
+let tab_state=nil let bar_state=nil
+ui={pool_create_tab_submit:{set_enabled:fn(v){tab_state=v}} pool_create_submit:{set_enabled:fn(v){bar_state=v}}}
+H.page="pool_create"
+H.pool_create={epoch:1 tab:true account:account accounts:[account] error:"" models:{enrollmentReady:true provider:{models:[model]}} modelsError:"" loadingModels:false}
+H.enrollment_draft={account:{accountId:account.id expectedRevision:account.revision} model:model reasoning:"medium" tokens:"" name:"Gemini 4 Neon"}
+A.pool_create_tokens("1500000")
+assert(tab_state==true && bar_state==nil)
+H.pool_create.tab=false
+A.pool_create_tokens("2000000")
+assert(bar_state==true)
+''',
 }
 
 def main():
@@ -71,7 +101,7 @@ def main():
     a.output.mkdir(parents=True,exist_ok=True);source=(APP/"bundle/main.splash").read_text();results=[]
     for language in ("en","zh-CN"):
         for name,case in CASES.items():
-            path=a.output/(language+"-"+name+".splash");path.write_text(fixture(source+SETUP+case,language))
+            path=a.output/(language+"-"+name+".splash");path.write_text(fixture("let ui={}\n"+source+SETUP+case,language))
             r=subprocess.run([str(a.vm.resolve()),"root",str(path)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
             path.with_suffix(".log").write_text(r.stdout);results.append({"case":name,"language":language,"passed":r.returncode==0})
     (a.output/"report.json").write_text(json.dumps(results,indent=2)+"\n")

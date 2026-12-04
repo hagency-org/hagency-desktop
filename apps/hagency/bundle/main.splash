@@ -276,6 +276,8 @@ A.error_text = fn(code){
     if code == "contribution_executor_current" {return A.t("This device is already reconnected. Refresh to see its latest status.", "此设备已重新连接，请刷新查看最新状态。")}
     if code == "contribution_executor_required" {return A.t("Verify this connection from the original owner's enrolled device.", "请使用资源主人原先登记的设备验证此连接。")}
     if code == "pool_grant_already_published" {return A.t("This pool's capacity is already published for its current admission. The server accepts one grant per admission, so the per-request limit was not changed.","这个资源池加入服务器后已经发布过额度。服务器每次加入只接受一次发布，所以每次申请上限没有改变。")}
+    if code == "shared_antigravity_server_unsupported" { return A.t("This server does not support publishing Antigravity pools yet. Upgrade the server first, then try again.", "当前服务器暂不支持发布 Antigravity 资源池。请先升级服务器后再试。") }
+    if code == "invalid_management_payload" { return A.t("This server rejected the request format. If you are publishing a newer provider such as Antigravity, upgrade the server first.", "服务器拒收了这个请求格式。如果你在发布 Antigravity 等新支持的模型服务，请先升级服务器后再试。") }
     if code == "management_outcome_unknown" { return A.t("The reply was interrupted. Your original request is saved; retry it to recover the recorded result.", "响应中断，原请求已保存。请重试原请求以恢复已记录的结果。") }
     if code == "management_permission_required" || code == "management_scope_changed" || code == "management_access_required" { return A.t("Authorization changed. Reopen Hagency from your signed-in account.", "授权已变化，请使用已登录的账号重新打开 Hagency。") }
     return A.t("The operation could not finish. Your saved request is retained. Check the connection and retry.", "操作未完成，已保存的请求会保留。请检查连接后重试。")
@@ -380,7 +382,7 @@ A.readmission_error = fn(code){
     return A.error_text(code)
 }
 A.reoffer_not_applied = fn(code){
-    return code=="owner_grant_prior_intent_required" || code=="contribution_native_fence_required" || code=="contribution_projects_open" || code=="contribution_withdrawal_required" || code=="contribution_history_capacity" || code=="management_revision_changed" || code=="management_revision_conflict" || code=="contribution_resource_changed" || code=="contribution_executor_required" || code=="invalid_resource_offer" || code=="invalid_management_user" || code=="invalid_management_arguments" || code=="invalid_management_revision"
+    return code=="owner_grant_prior_intent_required" || code=="contribution_native_fence_required" || code=="contribution_projects_open" || code=="contribution_withdrawal_required" || code=="contribution_history_capacity" || code=="management_revision_changed" || code=="management_revision_conflict" || code=="contribution_resource_changed" || code=="contribution_executor_required" || code=="invalid_resource_offer" || code=="invalid_management_user" || code=="invalid_management_arguments" || code=="invalid_management_revision" || code=="invalid_management_payload" || code=="shared_antigravity_server_unsupported"
 }
 A.history_received = fn(data){
     if data.protocol!="hagency-management-v1" || (!data.items.is_array() && !data.items.is_object()) || data.items.len()>32 {H.notice=A.readmission_error("invalid_history_reply") return}
@@ -550,7 +552,7 @@ A.resource_edit_error = fn(code){
     if code=="management_ceiling_clear_refused" || code=="management_ceiling_unchanged" || code=="management_ceiling_below_commitments" || code=="management_ceiling_usage_unsettled" {return A.ceiling_refusal(code,nil)}
     return A.error_text(code)
 }
-A.resource_edit_not_applied = fn(code){return code=="management_resource_edit_changed" || code=="management_resource_edit_not_available" || code=="management_model_unqualified" || code=="provider_model_changed" || code=="new_pool_required" || code=="provider_connection_required" || code=="invalid_management_arguments" || code=="management_ceiling_amendment_not_available" || code=="management_ceiling_clear_refused" || code=="management_ceiling_unchanged" || code=="management_ceiling_below_commitments" || code=="management_ceiling_usage_unsettled"}
+A.resource_edit_not_applied = fn(code){return code=="management_resource_edit_changed" || code=="management_resource_edit_not_available" || code=="management_model_unqualified" || code=="provider_model_changed" || code=="new_pool_required" || code=="provider_connection_required" || code=="invalid_management_arguments" || code=="invalid_management_payload" || code=="management_ceiling_amendment_not_available" || code=="management_ceiling_clear_refused" || code=="management_ceiling_unchanged" || code=="management_ceiling_below_commitments" || code=="management_ceiling_usage_unsettled"}
 A.submit_resource_configuration = fn(){
     if H.busy || H.command!=nil || H.resource_edit_draft==nil || H.resource_detail==nil {return}
     let d=H.resource_edit_draft let detail=H.resource_detail let row=detail.resource
@@ -603,7 +605,7 @@ A.resource_create_error = fn(code){
     if code=="invalid_management_arguments" {return A.resource_edit_error(code)}
     return A.error_text(code)
 }
-A.resource_create_not_applied = fn(code){return code=="management_resource_source_changed" || code=="management_model_unqualified" || code=="invalid_management_arguments"}
+A.resource_create_not_applied = fn(code){return code=="management_resource_source_changed" || code=="management_model_unqualified" || code=="invalid_management_arguments" || code=="invalid_management_payload"}
 A.submit_resource_creation = fn(){
     if H.busy || H.command!=nil || H.resource_create_draft==nil || H.resource_detail==nil {return}
     let d=H.resource_create_draft let detail=H.resource_detail let row=detail.resource
@@ -8384,7 +8386,7 @@ A.pool_list_unknown=fn(){
     for row in H.resources {if A.pool_row(row).unknown {return true}}
     return false
 }
-A.pool_create_tokens=fn(text){if H.enrollment_draft==nil || H.busy || H.command!=nil {return} H.enrollment_draft.tokens=text ui.pool_create_submit.set_enabled(A.pool_create_valid())}
+A.pool_create_tokens=fn(text){if H.enrollment_draft==nil || H.busy || H.command!=nil {return} H.enrollment_draft.tokens=text if A.pool_create_tab() {ui.pool_create_tab_submit.set_enabled(A.pool_create_valid())} else {ui.pool_create_submit.set_enabled(A.pool_create_valid())}}
 A.pool_create_preset=fn(amount){if H.enrollment_draft==nil || H.busy || H.command!=nil {return} H.enrollment_draft.tokens=""+amount A.redraw()}
 A.pool_model_enrolled=fn(model){let {enrolled=false}=model return enrolled==true}
 A.pool_create_duplicate=fn(){
@@ -9077,7 +9079,7 @@ A.retry_command = fn(){
             }
             if allocation_service {H.allocation_detail=nil H.allocation_confirmation=""}
             if agent_service {H.removal=nil H.removal_confirmation="" H.agent_readiness=nil H.agent_selected=nil H.agent_confirmation="" H.agent_review=false}
-            if (command.service == "hagency.agents.settlement.request" && (r.error == "agent_settlement_changed" || r.error == "agent_settlement_not_ready")) || (command.service=="hagency.alerts.triage" && (r.error=="management_not_found" || r.error=="management_revision_conflict" || r.error=="invalid_management_arguments")) || A.topup_not_applied(command.service,r.error) || A.name_not_applied(command.service,r.error) || (personal_service && A.personal_not_applied(command.service,r.error)) || (!topup_service && !name_service && !personal_service && (A.allocation_not_applied(command.service,r.error) || A.agent_not_applied(command.service,r.error) || A.project_not_applied(command.service, r.error) || r.error == "management_model_unqualified" || r.error == "invalid_management_arguments" || r.error == "invalid_resource_selection" || r.error == "provider_model_changed" || r.error == "provider_connection_required" || r.error == "invalid_management_user" || r.error == "invalid_resource_offer" || r.error == "management_revision_changed" || r.error == "management_revision_conflict" || r.error == "management_action_closed" || r.error == "contribution_already_exists" || r.error == "management_executor_changed" || r.error == "contribution_resource_changed" || r.error == "provider_account_verification_required" || r.error == "contribution_not_admitted" || r.error == "contribution_executor_required" || r.error == "contribution_executor_current" || r.error == "contribution_executor_changed")) {
+            if (command.service == "hagency.agents.settlement.request" && (r.error == "agent_settlement_changed" || r.error == "agent_settlement_not_ready")) || (command.service=="hagency.alerts.triage" && (r.error=="management_not_found" || r.error=="management_revision_conflict" || r.error=="invalid_management_arguments")) || A.topup_not_applied(command.service,r.error) || A.name_not_applied(command.service,r.error) || (personal_service && A.personal_not_applied(command.service,r.error)) || (!topup_service && !name_service && !personal_service && (A.allocation_not_applied(command.service,r.error) || A.agent_not_applied(command.service,r.error) || A.project_not_applied(command.service, r.error) || r.error == "management_model_unqualified" || r.error == "invalid_management_arguments" || r.error == "invalid_management_payload" || r.error == "shared_antigravity_server_unsupported" || r.error == "invalid_resource_selection" || r.error == "provider_model_changed" || r.error == "provider_connection_required" || r.error == "invalid_management_user" || r.error == "invalid_resource_offer" || r.error == "management_revision_changed" || r.error == "management_revision_conflict" || r.error == "management_action_closed" || r.error == "contribution_already_exists" || r.error == "management_executor_changed" || r.error == "contribution_resource_changed" || r.error == "provider_account_verification_required" || r.error == "contribution_not_admitted" || r.error == "contribution_executor_required" || r.error == "contribution_executor_current" || r.error == "contribution_executor_changed")) {
                 H.command = nil
                 if command.service == "hagency.agents.settlement.request" {H.page="agent_removal" H.removal_id=r.data.requested.requestId H.removal=nil H.settlement=nil}
             if A.save() {A.acknowledge(command.args.commandId)}

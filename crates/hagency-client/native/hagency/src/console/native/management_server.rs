@@ -364,6 +364,8 @@ pub(in crate::console) struct ServerOperation {
 }
 /// The capability of a server that reads the provider account an offer names.
 const CONTRIBUTION_ACCOUNT: &str = "contribution-account-v1";
+/// The capability of a server that accepts shared Antigravity resource pools.
+const SHARED_ANTIGRAVITY_EXECUTION: &str = "shared-antigravity-execution-v1";
 #[derive(Deserialize)]
 struct Discovery {
     capabilities: Vec<String>,
@@ -877,6 +879,23 @@ impl NativeManagement {
             .await
             .map_err(crate::console::proof_refused(failure, 401, "owner_authorization_required"))?;
         let pin = DeviceIdentity::from(&device);
+        let mut discovery_capabilities: Option<Vec<String>> = None;
+        if matches!(
+            &command,
+            ManagementCommand::Contribute { .. } | ManagementCommand::Reoffer { .. }
+        ) && resource
+            .as_ref()
+            .is_some_and(|r| r.framework == "antigravity")
+        {
+            let capabilities = self.server_capabilities(&pin).await?;
+            if !capabilities
+                .iter()
+                .any(|c| c == SHARED_ANTIGRAVITY_EXECUTION)
+            {
+                return Err(failure(400, "shared_antigravity_server_unsupported"));
+            }
+            discovery_capabilities = Some(capabilities);
+        }
         if let ManagementCommand::Contribute { resource_id, .. } = &command {
             // The offer names the provider account its resource runs on, and
             // the server refuses it while a pool of that account is offered
@@ -889,7 +908,11 @@ impl NativeManagement {
                 .await
                 .map_err(super::management::store_error)?;
             if let Some(account) = account {
-                if self.reads_contribution_account(&pin).await? {
+                let reads_account = match &discovery_capabilities {
+                    Some(capabilities) => capabilities.iter().any(|c| c == CONTRIBUTION_ACCOUNT),
+                    None => self.reads_contribution_account(&pin).await?,
+                };
+                if reads_account {
                     operation.name_account(account);
                 }
             }
@@ -985,9 +1008,9 @@ impl NativeManagement {
         let value = agent_budget::project_reply(&command, value)?;
         agent_settlement::project_reply(&command, value)
     }
-    /// Whether the server reads the provider account an offer names, asked
-    /// of the device the offer is sent from before anything of it is sent.
-    async fn reads_contribution_account(&self, pin: &DeviceIdentity) -> Result<bool, NativeError> {
+    /// Capabilities advertised by the server's discovery document, read through
+    /// the pinned device identity before mutating local fences or sending offers.
+    async fn server_capabilities(&self, pin: &DeviceIdentity) -> Result<Vec<String>, NativeError> {
         let reply = self
             .owner
             .0
@@ -1003,7 +1026,13 @@ impl NativeManagement {
         {
             return Err(failure(502, "management_discovery_invalid"));
         }
-        Ok(discovery.capabilities.iter().any(|c| c == CONTRIBUTION_ACCOUNT))
+        Ok(discovery.capabilities)
+    }
+    /// Whether the server reads the provider account an offer names, asked
+    /// of the device the offer is sent from before anything of it is sent.
+    async fn reads_contribution_account(&self, pin: &DeviceIdentity) -> Result<bool, NativeError> {
+        let capabilities = self.server_capabilities(pin).await?;
+        Ok(capabilities.iter().any(|c| c == CONTRIBUTION_ACCOUNT))
     }
     /// Isolated tests replace only the external provider observation. Canonical
     /// storage, native authority, HTTP and original command journals stay real.
