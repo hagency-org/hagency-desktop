@@ -225,7 +225,7 @@ pub(in crate::console) async fn verify_runtime(
         .ok_or(failure(503, "provider_directory_unavailable"))?;
     let select = || match runtime {
         Kind::Codex => paths(&root, &reply.origin, &reply.issuer, &reply.subject, &reply.owner),
-        Kind::Claude | Kind::Antigravity => super::external::connected_paths(
+        Kind::Claude => super::external::connected_paths(
             &root,
             &reply.origin,
             &reply.issuer,
@@ -233,6 +233,7 @@ pub(in crate::console) async fn verify_runtime(
             &reply.owner,
             runtime,
         ),
+        Kind::Antigravity => super::external::antigravity_pool_paths(),
         _ => Err(unavailable()),
     };
     let paths = select()?;

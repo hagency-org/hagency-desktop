@@ -165,20 +165,8 @@ impl NativeManagement {
                 .bearer()
                 .map_err(|_| failure(401, "owner_authorization_required"))?;
             self.check_observation_device(context, &device)?;
-            let root = console
-                .0
-                .server_login
-                .state_directory()
-                .ok_or_else(|| failure(503, "provider_directory_unavailable"))?;
-            owner_provider::external::connected_paths(
-                &root,
-                device.origin(),
-                device.issuer(),
-                device.subject(),
-                device.owner_mxid(),
-                hagency_agent_local::runtime::Kind::Antigravity,
-            )
-            .map_err(|error| failure(error.status, error.code))
+            owner_provider::external::antigravity_pool_paths()
+                .map_err(|error| failure(error.status, error.code))
         }
     }
 

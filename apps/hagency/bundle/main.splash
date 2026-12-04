@@ -8445,7 +8445,6 @@ A.pool_tools=fn(accounts){
     }
     return out
 }
-A.pool_local_ok=fn(){if H.session==nil {return true} let {localAgentsHere=true}=H.session return localAgentsHere!=false}
 A.pool_tool_name=fn(runtime){return if runtime=="codex" {"Codex"} else if runtime=="claude" {"Claude Code"} else if runtime=="octos" {"Octos"} else if runtime=="antigravity" {"Antigravity"} else {runtime}}
 A.has_reasoning_choices=fn(model){if model==nil {return false} for effort in model.sharedReasoning {if effort!=nil {return true}} return false}
 // The chosen tool, from its chosen sign-in or profile once there is one.
@@ -12147,18 +12146,6 @@ A.render_page = fn(){
                                     if tool!=nil && tool.runtime==entry.runtime {mod.widgets.HagencyCheck{}}
                                 }
                                 pool_create_tool := mod.widgets.HagencyRowCover{enabled:!H.busy && H.command==nil on_click:||A.pool_menu_tool(entry)}
-                            }}
-                            if A.pool_tools(c.accounts).len()<4 && A.pool_local_ok() {View{width:Fill height:Fit flow:Down
-                                mod.widgets.HagencyMenuDivider{}
-                                mod.widgets.HagencyFitRow{
-                                    mod.widgets.HagencyMenuBody{
-                                        mod.widgets.HagencyListText{
-                                            mod.widgets.HagencyAccentText{text:A.t("Connect another coding agent…","接入其他编码智能体…")}
-                                            mod.widgets.HagencyWrapSubtitle{text:A.t("Connect Antigravity, Codex, Claude Code or Octos under Local Agents","在「本地 Agent」中接入 Antigravity、Codex、Claude Code 或 Octos")}
-                                        }
-                                    }
-                                    pool_connect_more := mod.widgets.HagencyRowCover{enabled:!H.busy && H.command==nil on_click:||{A.pool_menu_close() host.request("hagency.navigation.open",{destination:"local_agents"},fn(v){})}}
-                                }
                             }}
                         }}
                     }

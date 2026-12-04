@@ -189,7 +189,12 @@ pub(crate) fn paths_for_reference(
     };
     let directory = directory(root, origin, issuer, subject, owner)?;
     let (home, folder) = homes(kind)?;
-    if !connected(&directory, kind, &folder)? || reference(kind, &folder, profile)? != selected {
+    if kind == Kind::Antigravity {
+        executable(Kind::Antigravity)?;
+    } else if !connected(&directory, kind, &folder)? {
+        return Err(failure(409, "provider_profile_mismatch"));
+    }
+    if reference(kind, &folder, profile)? != selected {
         return Err(failure(409, "provider_profile_mismatch"));
     }
     Ok(ProviderPaths {
@@ -230,12 +235,28 @@ pub(in crate::console) fn connected_paths(
 ) -> Result<ProviderPaths, ProviderError> {
     let directory = directory(root, origin, issuer, subject, owner)?;
     let (home, folder) = homes(kind)?;
-    if !connected(&directory, kind, &folder)? {
+    if kind == Kind::Antigravity {
+        executable(Kind::Antigravity)?;
+    } else if !connected(&directory, kind, &folder)? {
         return Err(failure(409, "provider_profile_mismatch"));
     }
     Ok(ProviderPaths {
         home,
         credential_ref: reference(kind, &folder, None)?,
+        codex_home: folder,
+        shared: true,
+    })
+}
+/// Auto-detected local Google Gemini Antigravity installation for shared pools.
+/// Local pools are parallel to local Agents: when `agy` is installed on this
+/// computer, it is discovered directly without requiring a prior Local Agents
+/// connection file. Pool creation itself enforces explicit native confirmation.
+pub(in crate::console) fn antigravity_pool_paths() -> Result<ProviderPaths, ProviderError> {
+    executable(Kind::Antigravity)?;
+    let (home, folder) = homes(Kind::Antigravity)?;
+    Ok(ProviderPaths {
+        home,
+        credential_ref: reference(Kind::Antigravity, &folder, None)?,
         codex_home: folder,
         shared: true,
     })
@@ -509,7 +530,11 @@ pub(crate) async fn call(
     device
         .bearer()
         .map_err(|_| failure(401, "owner_authorization_required"))?;
-    let authenticated = signed_in && connected(&directory, kind, &folder)?;
+    let authenticated = if kind == Kind::Antigravity {
+        signed_in
+    } else {
+        signed_in && connected(&directory, kind, &folder)?
+    };
     let default = models
         .first()
         .and_then(|m| m["model"].as_str())
