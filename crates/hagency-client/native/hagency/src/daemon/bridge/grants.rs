@@ -304,6 +304,7 @@ impl ControllerClient {
         )?;
         match state.as_str() {
             "active" => Ok("active"),
+            "reauthorization_required" => Ok("reauthorization_required"),
             "uninitialized" => Ok("uninitialized"),
             _ => Err(error(503, "daemon_bridge_invalid_reply")),
         }
@@ -333,6 +334,10 @@ impl ControllerClient {
             encode(handle)?,
         )
         .await?;
+        // ConfirmDeviceSetup restarts the daemon owner and revokes existing
+        // controller leases; drop the cached lease so the next attach gets a
+        // fresh lease against the newly opened generation immediately.
+        self.clear_lease().await;
         Ok(CurrentSelection::Remote)
     }
 }

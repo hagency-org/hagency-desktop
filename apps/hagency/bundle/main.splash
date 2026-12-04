@@ -313,6 +313,7 @@ A.onboarding_result_text = fn(data){
     return A.onboarding_state(state)
 }
 A.onboarding_reason_code = fn(data){let {reason=nil}=data return reason}
+A.onboarding_reauth_required = fn(data){let {deviceReauthorizationRequired=false}=data return deviceReauthorizationRequired==true}
 A.onboarding_intent_label = fn(intent){
     let {resourceId=nil}=intent
     for row in H.resources {if row.id==resourceId {return A.resource_title(row)}}
@@ -328,11 +329,11 @@ A.more_onboarding_connections = fn(){
     A.request("hagency.connections.list",{after:after},A.onboarding_connections_received)
 }
 A.onboarding_received = fn(data){
-    let {state=nil,canReview=nil,grantReviewAvailable=false,grantIntents=[]}=data
-    if !state.is_string() || (state != "uninitialized" && state != "active" && state != "unavailable") || (canReview != true && canReview != false) || (grantReviewAvailable != true && grantReviewAvailable != false) || (!grantIntents.is_array() && !grantIntents.is_object()) || (canReview && state!="uninitialized") || (grantReviewAvailable && state!="active") {
+    let {state=nil,canReview=nil,grantReviewAvailable=false,grantIntents=[],deviceReauthorizationRequired=false}=data
+    if !state.is_string() || (state != "uninitialized" && state != "active" && state != "unavailable") || (canReview != true && canReview != false) || (grantReviewAvailable != true && grantReviewAvailable != false) || (deviceReauthorizationRequired != true && deviceReauthorizationRequired != false) || (!grantIntents.is_array() && !grantIntents.is_object()) || (canReview && state!="uninitialized") || (grantReviewAvailable && state!="active") || (deviceReauthorizationRequired && (state!="active" || grantReviewAvailable)) {
         H.onboarding=nil H.notice=A.onboarding_reason("invalid_reply") return
     }
-    H.onboarding=data H.onboarding.grantReviewAvailable=grantReviewAvailable H.onboarding.grantIntents=grantIntents
+    H.onboarding=data H.onboarding.grantReviewAvailable=grantReviewAvailable H.onboarding.grantIntents=grantIntents H.onboarding.deviceReauthorizationRequired=deviceReauthorizationRequired
     if state == "active" && grantReviewAvailable {A.request("hagency.connections.list",{},A.onboarding_connections_received)}
 }
 A.open_onboarding = fn(){
@@ -341,7 +342,11 @@ A.open_onboarding = fn(){
     A.request("hagency.onboarding.status",{},A.onboarding_received)
 }
 A.review_onboarding = fn(){
-    if H.busy || H.onboarding == nil || H.onboarding.state!="uninitialized" || !H.onboarding.canReview {return}
+    if H.busy || H.onboarding == nil {return}
+    let {deviceReauthorizationRequired=false}=H.onboarding
+    let can_setup = H.onboarding.state=="uninitialized" && H.onboarding.canReview
+    let can_reauth = H.onboarding.state=="active" && !H.onboarding.grantReviewAvailable && deviceReauthorizationRequired==true
+    if !can_setup && !can_reauth {return}
     H.onboarding_result=nil
     A.request("hagency.onboarding.review",{},fn(data){H.onboarding_result=data A.open_onboarding()})
 }
@@ -5604,7 +5609,7 @@ A.pool_todo=fn(){
     let out=[]
     let m=H.pool_meta
     let device=A.pool_list_device()
-    if device.key=="attention" {out.push({kind:"device" count:1 rid:"" row:nil fix:device.fix})}
+    if device.key=="attention" {out.push({kind:"device" count:1 rid:"" row:nil fix:device.fix reauthorize:device.reauthorize})}
     if H.enrollment_draft!=nil && H.command==nil {out.push({kind:"draft" count:0 rid:"" row:nil fix:false})}
     let pending=A.pool_pending_total()
     if pending>0 {out.push({kind:"requests" count:pending rid:"" row:nil fix:false})}
@@ -5639,7 +5644,7 @@ A.pool_todo_groups=fn(items){
 }
 A.pool_todo_title=fn(item){
     let n=item.count
-    if item.kind=="device" {return if item.fix {A.t("This computer isn’t set up yet","这台电脑还没设置完")} else {A.t("This computer can’t publish pools now","这台电脑现在不能发布资源池")}}
+    if item.kind=="device" {return if item.fix {A.t("This computer isn’t set up yet","这台电脑还没设置完")} else if A.recipient_optional(item,"reauthorize")==true {A.t("Re-authorize this computer to publish pools","重新授权这台电脑即可发布资源池")} else {A.t("This computer can’t publish pools now","这台电脑现在不能发布资源池")}}
     if item.kind=="draft" {return A.t("Finish creating a pool","继续创建资源池")}
     if item.kind=="requests" {return A.pool_requests_text(n)}
     if item.kind=="publish" {return A.t("Publish · ","发布额度 · ")+A.resource_title(item.row)}
@@ -5651,7 +5656,7 @@ A.pool_todo_title=fn(item){
     return A.t(""+n+(if n==1 {" workspace"} else {" workspaces"})+" to check",""+n+" 个工作区要检查")
 }
 A.pool_todo_line=fn(item){
-    if item.kind=="device" {return if item.fix {A.t("Until it is, Agents can’t get new capacity.","设置好之前，Agent 拿不到新的额度。")} else {A.t("Agents can’t get new capacity. See why and what to do.","Agent 拿不到新的额度。看看原因和办法。")}}
+    if item.kind=="device" {return if item.fix {A.t("Until it is, Agents can’t get new capacity.","设置好之前，Agent 拿不到新的额度。")} else if A.recipient_optional(item,"reauthorize")==true {A.t("Signed in with a new device session. Tap to confirm and restore publishing.","重新登录后换了新的设备会话。点此确认即可恢复发布。")} else {A.t("Agents can’t get new capacity. See why and what to do.","Agent 拿不到新的额度。看看原因和办法。")}}
     if item.kind=="draft" {return H.enrollment_draft.model.label}
     if item.kind=="requests" {return A.t("Review them under Agent Requests","在「Agent 申请」里审批")}
     if item.kind=="publish" {return if A.pool_calendar(A.pool_row(item.row).grant)==nil {A.t("No current authorization · choose the period when publishing","当前没有有效授权 · 发布时设置周期")} else {A.t("No current authorization · confirm on this computer","当前没有有效授权 · 在这台电脑上确认")}}
@@ -6869,7 +6874,7 @@ A.pool_banner=fn(v){
     if v.conn.state!="admitted" {return {kind:"closed" title:A.t("Server connection closed","服务器连接已关闭") text:A.t("Request admission again before publishing.","重新连接服务器后才能发布。") step:1 action:A.t("Server and Publishing","服务器与发布")}}
     if v.grantState=="loading" || v.published {return none}
     if v.grantState!="ready" {return {kind:"error" title:A.t("Couldn’t confirm what is published","暂时无法确认发布状态") text:A.t("Try again before changing the limit.","请重试后再修改额度。") step:0 action:A.t("Try Again","重试")}}
-    if v.boardState=="ready" && !v.deviceReady {let dev=A.pool_device_state(v.board,"ready") return {kind:"device" title:if dev.fix {A.t("This computer isn’t set up yet","这台电脑还没设置完")} else {A.t("This computer can’t publish now","这台电脑现在不能发布")} text:if dev.fix {A.t("Finish setting it up, then publish capacity here.","设置好之后，就能在这里发布额度。")} else {dev.detail} step:0 action:if dev.fix {A.t("Continue Setting Up This Computer","继续设置这台电脑")} else {A.t("See Why","查看原因")}}}
+    if v.boardState=="ready" && !v.deviceReady {let dev=A.pool_device_state(v.board,"ready") return {kind:"device" title:if dev.fix {A.t("This computer isn’t set up yet","这台电脑还没设置完")} else if dev.reauthorize {A.t("Re-authorize this computer to publish","重新授权这台电脑即可发布")} else {A.t("This computer can’t publish now","这台电脑现在不能发布")} text:if dev.fix {A.t("Finish setting it up, then publish capacity here.","设置好之后，就能在这里发布额度。")} else {dev.detail} step:0 action:if dev.fix {A.t("Continue Setting Up This Computer","继续设置这台电脑")} else if dev.reauthorize {A.t("Re-authorize This Computer","重新授权这台电脑")} else {A.t("See Why","查看原因")}}}
     return {kind:"month" title:A.t("Not published","未发布") text:A.t("Choose an authorization period and confirm the limit when publishing; then Agents can request it.","发布时选择授权周期并确认额度，Agent 就能申请。") step:3 action:""}
 }
 A.pool_banner_action=fn(kind){
@@ -6926,16 +6931,18 @@ A.pool_attention_text=fn(s){
 // This computer: it publishes pools only when its setup is active and it holds the grant record.
 // fix is true when the native setup review can run now ("Continue Setting Up").
 A.pool_device_state=fn(board,load){
-    let s={key:"loading" text:A.t("Checking…","正在检查…") tone:"" detail:A.t("Checking whether this computer can publish pools.","正在检查这台电脑能否发布资源池。") open:0 fix:false}
+    let s={key:"loading" text:A.t("Checking…","正在检查…") tone:"" detail:A.t("Checking whether this computer can publish pools.","正在检查这台电脑能否发布资源池。") open:0 fix:false reauthorize:false}
     if load=="error" {s.key="error" s.text=A.t("Unavailable","无法读取") s.detail=A.t("This computer’s status couldn’t be read. Try again.","暂时无法读取这台电脑的状态，请重试。") return s}
     if load!="ready" || board==nil {return s}
-    let {state=nil,grantReviewAvailable=false,grantIntents=[],canReview=false}=board
+    let {state=nil,grantReviewAvailable=false,grantIntents=[],canReview=false,deviceReauthorizationRequired=false}=board
     s.open=grantIntents.len()
     if state=="active" && grantReviewAvailable==true {s.key="ready" s.text=A.t("Ready to publish","可发布") s.tone="running" s.detail=A.t("This computer can publish pools and run their Agents’ tasks.","这台电脑可以发布资源池额度，并运行它们的 Agent 任务。") return s}
     s.key="attention" s.tone="waiting"
     s.fix=canReview==true && state=="uninitialized"
-    s.text=if s.fix {A.t("Setup needed","待初始化")} else {A.t("View only","仅查看 · 不可发布")}
+    s.reauthorize=deviceReauthorizationRequired==true && state=="active" && !grantReviewAvailable
+    s.text=if s.fix {A.t("Setup needed","待初始化")} else if s.reauthorize {A.t("Re-authorization needed","需要重新授权")} else {A.t("View only","仅查看 · 不可发布")}
     s.detail=A.t("You can view pools and manage settings here, but publishing new capacity requires the original device session that initialized this account’s pools. Reopen Hagency to check again, or publish from the original computer.","当前设备可以查看资源池和管理设置，但发布新额度需要使用当初初始化资源池的原设备登录会话。可重开 Hagency 再检查，或在原发布电脑上操作。")
+    if s.reauthorize {s.detail=A.t("This computer signed in with a new device session, so publishing is paused. Re-authorize this computer to publish pools and run their Agents again.","这台电脑重新登录后换了新的设备会话，所以目前暂时不能发布。重新授权这台电脑后，就能继续发布资源池并运行 Agent。")}
     if state=="uninitialized" {s.detail=A.t("Set up resource management for this account before connecting a coding agent and creating a pool.","先为当前账号完成资源管理初始化，再接入编码智能体、创建资源池。")}
     if state=="unavailable" {s.detail=A.t("This version can’t set up pools on this computer.","此版本还不能在这台电脑上设置资源池。")}
     return s
@@ -6943,6 +6950,7 @@ A.pool_device_state=fn(board,load){
 A.pool_device_card_hint=fn(device){
     if device.key=="ready" {return A.t("Publishes your pools and runs their Agents · check status or recover stopped tasks","负责发布资源池并运行 Agent 任务 · 查看状态或接回中断任务")}
     if device.key=="attention" && device.fix {return A.t("Finish one-time setup here before publishing pools and running Agents","需先在此完成本机初始化，才能发布资源池并运行 Agent 任务")}
+    if device.key=="attention" && device.reauthorize {return A.t("Re-authorize this computer after signing in again to publish pools · tap to confirm","重新登录后需重新授权这台电脑，即可继续发布资源池 · 点此授权")}
     if device.key=="attention" {return A.t("You can view pools here; publishing capacity must be done on the original computer · tap for details","当前设备可查看资源池，但发布额度需在原发布电脑上操作 · 点此查看原因")}
     return A.t("Publishes your pools and runs their Agents’ tasks","负责发布你的资源池，并运行 Agent 的任务")
 }
@@ -7018,15 +7026,16 @@ A.dev_setup=fn(origin){
         H.pool_device.board=r.data H.pool_device.state="ready"
         let s=A.pool_device_state(r.data,"ready")
         if s.key=="ready" {say("running",A.t("This computer is set up and can publish pools.","这台电脑已经设置好，可以发布资源池。")) return}
-        if !s.fix {if origin=="hub" {say("waiting",s.detail)} else {A.dev_open("pool_device",origin)} return}
+        if !s.fix && !s.reauthorize {if origin=="hub" {say("waiting",s.detail)} else {A.dev_open("pool_device",origin)} return}
+        let reauth=s.reauthorize
         A.pool_call("hagency.onboarding.review",{},fn(g){
             if !g.is_ok {say("attention",A.dev_setup_error(g.error)) return}
             let {state=nil,reason=nil}=g.data
-            if state=="active" {say("running",A.t("Set up. This computer can publish pools now.","设置完成。这台电脑现在可以发布资源池。")) return}
+            if state=="active" {say("running",if reauth {A.t("Re-authorized. This computer can publish pools now.","重新授权完成。这台电脑现在可以发布资源池。")} else {A.t("Set up. This computer can publish pools now.","设置完成。这台电脑现在可以发布资源池。")}) return}
             if state=="review_closed" {say("waiting",A.t("The confirmation window was closed; nothing changed.","已关闭确认窗口，没有改动任何东西。")) return}
             if state=="outcome_unknown" && reason!=nil {say("attention",A.dev_setup_error(reason)) return}
-            if state=="outcome_unknown" {say("waiting",A.t("It isn’t known yet whether setup finished. Tap Continue Setting Up again in a moment; it won’t run twice.","暂时不知道设置是否完成。稍后再点「继续设置这台电脑」查看，不会重复设置。")) return}
-            say("waiting",A.t("Setup isn’t finished yet. Tap Continue Setting Up to go on.","设置还没完成，点「继续设置这台电脑」接着做。"))
+            if state=="outcome_unknown" {say("waiting",if reauth {A.t("It isn’t known yet whether re-authorization finished. Tap Re-authorize This Computer again in a moment.","暂时不知道重新授权是否完成。稍后再点「重新授权这台电脑」检查。")} else {A.t("It isn’t known yet whether setup finished. Tap Continue Setting Up again in a moment; it won’t run twice.","暂时不知道设置是否完成。稍后再点「继续设置这台电脑」查看，不会重复设置。")}) return}
+            say("waiting",if reauth {A.t("Re-authorization isn’t finished yet. Tap Re-authorize This Computer to go on.","重新授权还没完成，点「重新授权这台电脑」继续。")} else {A.t("Setup isn’t finished yet. Tap Continue Setting Up to go on.","设置还没完成，点「继续设置这台电脑」接着做。")})
         })
     })
 }
@@ -7039,7 +7048,7 @@ A.dev_setup_error=fn(code){
 // The banners' "Continue Setting Up": run the review when it can run, else show why on the hub.
 A.dev_fix=fn(origin,board){
     let s=A.pool_device_state(board,if board==nil {"loading"} else {"ready"})
-    if s.fix {A.dev_setup(origin) return}
+    if s.fix || s.reauthorize {A.dev_setup(origin) return}
     A.dev_open("pool_device",origin)
 }
 // The setup steps, from what this page and the pool list already read.
@@ -7067,7 +7076,7 @@ A.dev_step_pill=fn(done,text){return {text:text tone:if done {"running"} else {"
 A.dev_setup_summary=fn(){
     let s=A.dev_steps()
     if s.device.key=="loading" || s.device.key=="error" {return {text:s.device.text tone:s.device.tone line:A.t("Coding agent, joining a server, publishing","接入编码智能体、连接服务器、发布")}}
-    if s.device.key!="ready" {return {text:s.device.text tone:"waiting" line:if s.device.fix {A.t("This computer isn’t set up yet","这台电脑还没设置好")} else {A.t("This computer can’t publish pools now","这台电脑现在不能发布资源池")}}}
+    if s.device.key!="ready" {return {text:s.device.text tone:"waiting" line:if s.device.fix {A.t("This computer isn’t set up yet","这台电脑还没设置好")} else if s.device.reauthorize {A.t("Re-authorize this computer to publish pools","重新授权这台电脑即可发布资源池")} else {A.t("This computer can’t publish pools now","这台电脑现在不能发布资源池")}}}
     if s.loading {return {text:A.t("Reading…","正在读取…") tone:"" line:A.t("This computer is set up · reading your pools…","这台电脑已设置好 · 正在读取资源池…")}}
     let pools=max(0,s.pending)+max(0,s.unpublished)
     if s.pools==0 {return {text:A.t("Create a pool","新建资源池") tone:"waiting" line:A.t("This computer is set up · no pool yet","这台电脑已设置好 · 还没有资源池")}}
@@ -13050,6 +13059,9 @@ A.render_page = fn(){
                     if p.state == "uninitialized" && p.canReview {mod.widgets.HagencyActions{
                         onboarding_review := mod.widgets.RinxKeyPrimaryButton{enabled:!H.busy text:A.t("Set up this device", "设置此设备") icon_walk:Walk{width:16 height:16} draw_icon.svg:mod.rinx_icons.connection on_click: || A.review_onboarding()}
                     }}
+                    if p.state == "active" && !p.grantReviewAvailable && A.onboarding_reauth_required(p) {mod.widgets.HagencyActions{
+                        onboarding_reauthorize := mod.widgets.RinxKeyPrimaryButton{enabled:!H.busy text:A.t("Re-authorize this device", "重新授权此设备") icon_walk:Walk{width:16 height:16} draw_icon.svg:mod.rinx_icons.connection on_click: || A.review_onboarding()}
+                    }}
                 }
                 if p.state=="active" {mod.widgets.HagencySection{
                     mod.widgets.HagencySectionTitle{text:A.t("Add an account and register a resource", "添加账号并登记资源")}
@@ -15972,7 +15984,14 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                 if device.fix {View{width:Fill height:Fit padding:Inset{left:14 right:14 top:0 bottom:14}
                     pool_device_fix := mod.widgets.HagencyWideButton{text:A.t("Continue Setting Up","继续设置这台电脑") enabled:!H.busy && H.command==nil on_click:||A.dev_setup("hub")}
                 }}
-                if device.key=="attention" && !device.fix {View{width:Fill height:Fit flow:Down spacing:8 padding:Inset{left:14 right:14 top:0 bottom:14}
+                if device.reauthorize {View{width:Fill height:Fit flow:Down spacing:8 padding:Inset{left:14 right:14 top:0 bottom:14}
+                    pool_device_reauthorize := mod.widgets.HagencyWideButton{text:A.t("Re-authorize This Computer","重新授权这台电脑") enabled:!H.busy && H.command==nil on_click:||A.dev_setup("hub")}
+                    View{width:Fill height:Fit flow:Right spacing:12
+                        pool_device_recheck := mod.widgets.HagencyWideTinted{text:A.t("Check Again","再检查一次") enabled:!H.busy on_click:||A.pool_device_load()}
+                        pool_device_elsewhere := mod.widgets.HagencyWideTinted{text:A.t("Use Another Computer","换台电脑发布") enabled:!H.busy on_click:||A.pool_device_migrate()}
+                    }
+                }}
+                if device.key=="attention" && !device.fix && !device.reauthorize {View{width:Fill height:Fit flow:Down spacing:8 padding:Inset{left:14 right:14 top:0 bottom:14}
                     mod.widgets.HagencyWrapSubtitle{text:A.t("What you can do: keep publishing from the computer that published before, or check again after Hagency updates.","你可以：继续在原来发布的电脑上发布；或者等 Hagency 更新后再检查一次。")}
                     View{width:Fill height:Fit flow:Right spacing:12
                         pool_device_recheck := mod.widgets.HagencyWideTinted{text:A.t("Check Again","再检查一次") enabled:!H.busy on_click:||A.pool_device_load()}
@@ -16072,6 +16091,9 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                 }}
                 if device.fix {View{width:Fill height:Fit padding:Inset{left:(48+7*mod.widgets.RINX_TEXT_SCALE) right:16 top:0 bottom:12}
                     pool_device_setup_fix := mod.widgets.HagencyGetButton{text:A.t("Continue Setting Up","继续设置这台电脑") enabled:!H.busy && H.command==nil on_click:||A.dev_setup("hub")}
+                }}
+                if device.reauthorize {View{width:Fill height:Fit padding:Inset{left:(48+7*mod.widgets.RINX_TEXT_SCALE) right:16 top:0 bottom:12}
+                    pool_device_setup_reauthorize := mod.widgets.HagencyGetButton{text:A.t("Re-authorize This Computer","重新授权这台电脑") enabled:!H.busy && H.command==nil on_click:||A.dev_setup("hub")}
                 }}
                 mod.widgets.HagencyListDivider{}
                 mod.widgets.HagencyFitRow{

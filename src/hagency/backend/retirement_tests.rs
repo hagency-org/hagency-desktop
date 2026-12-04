@@ -795,3 +795,155 @@ async fn desktop_activation_waiter_cancellation_and_logout_keep_original_drain()
     assert_eq!(pending, json!([]));
     f.stop().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn owner_confirmed_device_reauthorization_rebinds_descriptor_and_restores_publishing() {
+    use ::hagency::native_owner::{CurrentProfileSelection, ManagementPackage, ManagementPermission};
+    let _installation = if ::hagency::native_owner::resource_activation_fixture_root().is_none() {
+        let dir = Directory::new();
+        ::hagency::native_owner::initialize_resource_activation_fixture(
+            &dir.0.join("installation"),
+        )
+        .unwrap();
+        Some(dir)
+    } else {
+        None
+    };
+    let f = Fixture::new().await;
+    let package = || ManagementPackage {
+        digest: "e".repeat(64),
+        instance: 1,
+        account_epoch: 1,
+        permissions: vec![
+            ManagementPermission::ReadResources,
+            ManagementPermission::PrepareSourceQuiescence,
+        ],
+    };
+
+    // First initialize the profile normally on the current device.
+    let owner = f.open_current_profile().await;
+    let root = f.service.root().unwrap().to_path_buf();
+    let descriptor_path = root.join("adopted-management-initializer-v1.json");
+    let before: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&descriptor_path).unwrap()).unwrap();
+    let current_device = before["originalDevice"].as_str().unwrap().to_owned();
+    let initial_id = before["migrationId"].as_str().unwrap().to_owned();
+    owner.suspend().await.unwrap();
+    f.service.0.native_retirement.lock().unwrap().take();
+    drop(owner);
+
+    // Simulate a previous device session recorded on disk for the same owner.
+    let mut stale_raw = before.clone();
+    stale_raw["originalDevice"] = json!("dev_previous_session");
+    std::fs::write(&descriptor_path, serde_json::to_vec(&stale_raw).unwrap()).unwrap();
+
+    let stale = CurrentProfileSelection::load_for_host(&root, &f.service.0.origin, &f.service.0.owner)
+        .await
+        .unwrap()
+        .unwrap();
+    let source = Source::normal(&f.service);
+    let owner = stale
+        .open_with_matrix_guarded(
+            &root,
+            &f.service.0.origin,
+            &f.service.0.owner,
+            source,
+            |owner| {
+                f.service
+                    .register_native_owner(owner)
+                    .map_err(|code| source_error(&code))
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        stale.device_setup_phase(&owner).await.unwrap(),
+        "reauthorization_required"
+    );
+    assert_eq!(
+        stale
+            .grant_access(&owner, package())
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "current_grant_device_reauthorization_required"
+    );
+    assert_eq!(
+        stale
+            .allocation_executor(&owner, package(), Arc::new(|| true))
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "current_executor_device_reauthorization_required"
+    );
+
+    // Cancelled confirmation must leave the previous device binding intact.
+    let review = owner
+        .review_device_setup(package(), Some(stale.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        review.context().replacing_device.as_deref(),
+        Some("dev_previous_session")
+    );
+    assert_eq!(
+        review.context().current_device.as_deref(),
+        Some(current_device.as_str())
+    );
+    assert!(
+        owner
+            .confirm_device_setup(review, package(), || false)
+            .await
+            .is_err()
+    );
+    let still_stale: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&descriptor_path).unwrap()).unwrap();
+    assert_eq!(
+        still_stale["originalDevice"].as_str(),
+        Some("dev_previous_session")
+    );
+
+    // Confirmed re-authorization atomically rebinds only originalDevice and
+    // restores both grant publishing and allocation execution.
+    let review = owner
+        .review_device_setup(package(), Some(stale.clone()))
+        .await
+        .unwrap();
+    let updated = owner
+        .confirm_device_setup(review, package(), || true)
+        .await
+        .unwrap();
+    let after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&descriptor_path).unwrap()).unwrap();
+    assert_eq!(after["originalDevice"].as_str(), Some(current_device.as_str()));
+    assert_eq!(after["migrationId"].as_str(), Some(initial_id.as_str()));
+    assert_eq!(after["profile"], before["profile"]);
+    assert_eq!(updated.device_setup_phase(&owner).await.unwrap(), "active");
+    assert_eq!(
+        owner
+            .review_device_setup(package(), Some(updated.clone()))
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "current_profile_already_active"
+    );
+    let access = updated.grant_access(&owner, package()).await.unwrap();
+    access.retire();
+    drop(access);
+    let executor = updated
+        .allocation_executor(&owner, package(), Arc::new(|| true))
+        .await
+        .unwrap();
+    executor.retire();
+    drop(executor);
+
+    owner.suspend().await.unwrap();
+    f.service.0.native_retirement.lock().unwrap().take();
+    drop(owner);
+    f.stop().await;
+}

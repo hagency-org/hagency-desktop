@@ -45,7 +45,7 @@ impl CurrentProfileSelection {
         })
     }
 
-    pub(super) async fn check_executor_owner(&self, owner: &NativeOwner) -> Result<(), NativeError> {
+    pub(in crate::console::native) async fn check_executor_owner(&self, owner: &NativeOwner) -> Result<(), NativeError> {
         self.check_owner(owner).await?;
         let device = owner
             .0

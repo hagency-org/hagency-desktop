@@ -187,6 +187,10 @@ impl ControllerClient {
             slot.take();
         }
     }
+    #[cfg(feature = "resource-adoption")]
+    pub(super) async fn clear_lease(&self) {
+        self.lease.lock().await.take();
+    }
     fn journal(&self) -> Result<Arc<Journal>, NativeError> {
         let mut slot = self
             .pending

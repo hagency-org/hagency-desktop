@@ -13,11 +13,16 @@ pub struct DeviceSetupContext {
     pub server: String,
     pub account: String,
     pub initialization_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacing_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_device: Option<String>,
 }
 pub struct DeviceSetupReview {
     owner: NativeOwner,
     context: DeviceSetupContext,
     device: String,
+    replacing: Option<CurrentProfileSelection>,
     expires: Instant,
     generation: u64,
 }
@@ -200,6 +205,14 @@ impl CurrentProfileSelection {
         owner
             .validate_current_profile(&self.registry, &self.initialization_id)
             .await?;
+        let device = source(owner).await?;
+        if device.device_id() != self.device {
+            self.check_owner(owner).await?;
+            let device = source(owner).await?;
+            if device.device_id() != self.device {
+                return Ok("reauthorization_required");
+            }
+        }
         Ok("active")
     }
 }
@@ -210,20 +223,31 @@ impl NativeOwner {
         selection: Option<&CurrentProfileSelection>,
     ) -> Result<DeviceSetupContext, NativeError> {
         require_package(&package)?;
-        let id = if let Some(selected) = selection {
-            selected.device_setup_phase(self).await?;
-            Some(selected.initialization_id.clone())
+        let (id, replacing_device, current_device) = if let Some(selected) = selection {
+            let phase = selected.device_setup_phase(self).await?;
+            if phase == "reauthorization_required" {
+                let device = source(self).await?;
+                (
+                    Some(selected.initialization_id.clone()),
+                    Some(selected.device.clone()),
+                    Some(device.device_id().into()),
+                )
+            } else {
+                (Some(selected.initialization_id.clone()), None, None)
+            }
         } else {
             source(self).await?;
             let manager = self.management(package).await?;
             manager.current_setup_journal().await?;
             manager.retire();
-            None
+            (None, None, None)
         };
         Ok(DeviceSetupContext {
             server: self.0.expected_origin.clone(),
             account: self.0.expected_owner.clone(),
             initialization_id: id,
+            replacing_device,
+            current_device,
         })
     }
     pub async fn review_device_setup(
@@ -231,17 +255,35 @@ impl NativeOwner {
         package: ManagementPackage,
         selection: Option<CurrentProfileSelection>,
     ) -> Result<DeviceSetupReview, NativeError> {
-        let context = self
+        let mut context = self
             .device_setup_context(package_copy(&package), selection.as_ref())
             .await?;
-        if selection.is_some() {
-            return Err(error("current_profile_already_active"));
+        if let Some(selected) = selection {
+            if context.replacing_device.is_none() {
+                return Err(error("current_profile_already_active"));
+            }
+            selected.check_owner(self).await?;
+            let device = source(self).await?;
+            if device.device_id() == selected.device {
+                return Err(error("current_profile_already_active"));
+            }
+            context.replacing_device = Some(selected.device.clone());
+            context.current_device = Some(device.device_id().into());
+            return Ok(DeviceSetupReview {
+                owner: self.clone(),
+                context,
+                device: device.device_id().into(),
+                replacing: Some(selected),
+                expires: Instant::now() + Duration::from_secs(120),
+                generation: device.generation(),
+            });
         }
         let device = source(self).await?;
         Ok(DeviceSetupReview {
             owner: self.clone(),
             context,
             device: device.device_id().into(),
+            replacing: None,
             expires: Instant::now() + Duration::from_secs(120),
             generation: device.generation(),
         })
@@ -264,6 +306,27 @@ impl NativeOwner {
         let device = source(self).await?;
         if device.device_id() != review.device || device.generation() != review.generation {
             return Err(error("management_scope_changed"));
+        }
+        if let Some(previous) = review.replacing {
+            previous.check_owner(self).await?;
+            self.validate_current_profile(&previous.registry, &previous.initialization_id)
+                .await?;
+            if profile(&device)? != previous.profile || device.device_id() == previous.device {
+                return Err(error("current_profile_review_changed"));
+            }
+            same_device(self, &device).await?;
+            if !gate() || Instant::now() >= review.expires {
+                return Err(error("management_outcome_unknown"));
+            }
+            let selected = CurrentProfileSelection::completed(
+                self,
+                previous.registry.clone(),
+                previous.initialization_id.clone(),
+                previous.profile.clone(),
+                device.device_id().into(),
+            );
+            selected.persist_reauthorized(self, &previous.device)?;
+            return Ok(selected);
         }
         let manager = self.management(package).await?;
         let journal = manager.current_setup_journal().await?;

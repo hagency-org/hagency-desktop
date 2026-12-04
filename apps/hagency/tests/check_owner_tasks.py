@@ -26,13 +26,24 @@ assert(H.pool_create.error==expected && H.pool_create.accounts==nil)
 """,
 'current_device_setup_requires_uninitialized_state': '''
 let fresh=A.pool_device_state({state:"uninitialized" canReview:true grantReviewAvailable:false grantIntents:[]},"ready")
-assert(fresh.fix && fresh.detail==A.t("Set up resource management for this account before connecting a coding agent and creating a pool.","先为当前账号完成资源管理初始化，再接入编码智能体、创建资源池。"))
+assert(fresh.fix && !fresh.reauthorize && fresh.detail==A.t("Set up resource management for this account before connecting a coding agent and creating a pool.","先为当前账号完成资源管理初始化，再接入编码智能体、创建资源池。"))
 let ready=A.pool_device_state({state:"active" canReview:false grantReviewAvailable:true grantIntents:[]},"ready")
-assert(ready.key=="ready" && !ready.fix)
+assert(ready.key=="ready" && !ready.fix && !ready.reauthorize)
+let reauth=A.pool_device_state({state:"active" canReview:false grantReviewAvailable:false deviceReauthorizationRequired:true grantIntents:[]},"ready")
+assert(reauth.key=="attention" && !reauth.fix && reauth.reauthorize)
 for state in ["active","unavailable","untrusted"] {
  let blocked=A.pool_device_state({state:state canReview:true grantReviewAvailable:false grantIntents:[]},"ready")
- assert(!blocked.fix)
+ assert(!blocked.fix && !blocked.reauthorize)
 }
+''',
+'device_reauthorization_runs_native_review_and_reports_restored_status': '''
+A.pool_device_load=fn(){}
+A.pool_call=fn(service,args,done){H.calls.push({service:service args:args}) H.callbacks.push(done)}
+A.dev_setup("hub")
+reply(0,{state:"active" canReview:false grantReviewAvailable:false deviceReauthorizationRequired:true grantIntents:[]})
+assert(H.calls.len()==2 && H.calls[1].service=="hagency.onboarding.review")
+reply(1,{state:"active"})
+assert(H.dev.result.tone=="running" && H.dev.result.text==A.t("Re-authorized. This computer can publish pools now.","重新授权完成。这台电脑现在可以发布资源池。"))
 ''',
 'device_setup_preserves_specific_blocker_without_resubmitting': '''
 A.pool_device_load=fn(){}

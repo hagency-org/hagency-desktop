@@ -3460,5 +3460,15 @@
   "Runs on another device.": "Runs on another device.",
   "Open details to assign this device.": "Open details to assign this device.",
   "No local Agents on this device yet. Create one or switch the filter above.": "No local Agents on this device yet. Create one or switch the filter above.",
-  "No local Agents on other devices.": "No local Agents on other devices."
+  "No local Agents on other devices.": "No local Agents on other devices.",
+  "Previous device session": "Previous device session",
+  "Current device session": "Current device session",
+  "Re-authorize this computer as the active publisher and pool executor for this Matrix account. Existing pools and ledgers are kept; the previous device session will no longer publish from this computer.": "Re-authorize this computer as the active publisher and pool executor for this Matrix account. Existing pools and ledgers are kept; the previous device session will no longer publish from this computer.",
+  "No new resource or shared quota is created in this step.": "No new resource or shared quota is created in this step.",
+  "Device re-authorized": "Device re-authorized",
+  "Review device re-authorization": "Review device re-authorization",
+  "Re-authorize this device": "Re-authorize this device",
+  "Re-authorizing this device…": "Re-authorizing this device…",
+  "This computer signed in with a new device session. Confirm below to restore publishing and running pool Agents here.": "This computer signed in with a new device session. Confirm below to restore publishing and running pool Agents here.",
+  "This device is now authorized to publish resource pools and run their Agents again.": "This device is now authorized to publish resource pools and run their Agents again."
 }

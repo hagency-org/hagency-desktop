@@ -17,7 +17,7 @@ mod shared_executor;
 pub use shared_executor::CurrentSharedExecutor;
 
 const INITIALIZER_FILE: &str = "adopted-management-initializer-v1.json";
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Descriptor {
     version: u8,
@@ -105,6 +105,23 @@ impl CurrentProfileSelection {
             return Err(descriptor_error());
         }
         persistence::persist_new(&self.state, &bytes)
+    }
+    pub(super) fn persist_reauthorized(
+        &self,
+        owner: &NativeOwner,
+        previous_device: &str,
+    ) -> Result<(), NativeError> {
+        owner
+            .0
+            .host
+            .check_state_lock()
+            .map_err(|_| failure(409, "current_profile_root_changed"))?;
+        let replacement = self.descriptor();
+        let expected = Descriptor {
+            original_device: previous_device.into(),
+            ..replacement.clone()
+        };
+        persistence::persist_reauthorized(&self.state, &expected, &replacement)
     }
     fn loaded(
         state: &Path,
@@ -202,7 +219,7 @@ impl CurrentProfileSelection {
             && self.origin == origin
             && self.owner == owner
     }
-    async fn check_owner(&self, owner: &NativeOwner) -> Result<(), NativeError> {
+    pub(super) async fn check_owner(&self, owner: &NativeOwner) -> Result<(), NativeError> {
         if !self.matches_host(
             owner.0.host.state_directory(),
             &owner.0.expected_origin,

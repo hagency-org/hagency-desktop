@@ -583,6 +583,7 @@ impl Inner {
             if lock(&self.registered).is_some() {return Err(OpenError::Terminal("native_owner_drain_required".into()));}
         }
         self.set_phase(Phase::Starting, None);
+        *lock(&self.health) = None;
         let custody = SdkCustody::restore(&self.home.join(super::MATRIX), &enrollment.origin, &enrollment.owner)
             .await
             .map_err(|e| match e {
@@ -831,6 +832,7 @@ impl Inner {
         }
         match result {
             Ok(()) => {
+                *lock(&self.health) = None;
                 self.set_phase(Phase::Stopped, None);
                 self.event(ActivityState::Succeeded, "Hosting stopped", "Workers drained and the owner root was released.");
             }

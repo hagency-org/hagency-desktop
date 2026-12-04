@@ -267,8 +267,14 @@ impl Host {
         lease.authorize(&account, STATUS, None)?;
         self.evict_retired_setup_caches()?;
         let service = crate::hagency::backend::Service::for_current()?;
-        let state = service.activation_state().await?;
+        let raw_state = service.activation_state().await?;
         self.check(lease)?;
+        let device_reauthorization_required = raw_state == "reauthorization_required";
+        let state = if device_reauthorization_required {
+            "active"
+        } else {
+            raw_state
+        };
         let can_review = state != "active";
         let mut available = false;
         let mut intents = Vec::new();
@@ -289,7 +295,13 @@ impl Host {
         }
         self.check(lease)?;
         rinx_miniapp_core::bounded_reply(
-            json!({"state":state,"canReview":can_review,"grantReviewAvailable":available,"grantIntents":intents}),
+            json!({
+                "state": state,
+                "canReview": can_review,
+                "grantReviewAvailable": available,
+                "grantIntents": intents,
+                "deviceReauthorizationRequired": device_reauthorization_required && !available,
+            }),
         )
     }
 }

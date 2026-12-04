@@ -3460,5 +3460,15 @@
   "Runs on another device.": "在其他设备上运行。",
   "Open details to assign this device.": "打开详情以分配到本机。",
   "No local Agents on this device yet. Create one or switch the filter above.": "本机还没有本地 Agent，可以新建一个或切换上方筛选。",
-  "No local Agents on other devices.": "其他设备上没有本地 Agent。"
+  "No local Agents on other devices.": "其他设备上没有本地 Agent。",
+  "Previous device session": "原设备会话",
+  "Current device session": "当前设备会话",
+  "Re-authorize this computer as the active publisher and pool executor for this Matrix account. Existing pools and ledgers are kept; the previous device session will no longer publish from this computer.": "重新授权这台电脑作为当前 Matrix 账号的发布和资源池执行设备。现有资源池和账本都会保留，旧设备会话将不再能从这台电脑发布。",
+  "No new resource or shared quota is created in this step.": "此步骤不会创建新的资源池或共享额度。",
+  "Device re-authorized": "本机已重新授权",
+  "Review device re-authorization": "核对本机重新授权",
+  "Re-authorize this device": "重新授权此设备",
+  "Re-authorizing this device…": "正在重新授权此设备…",
+  "This computer signed in with a new device session. Confirm below to restore publishing and running pool Agents here.": "这台电脑重新登录后换了新的设备会话。确认后即可恢复在这台电脑上发布资源池并运行 Agent。",
+  "This device is now authorized to publish resource pools and run their Agents again.": "此设备已恢复授权，现在可以发布资源池并运行其 Agent。"
 }
