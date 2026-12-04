@@ -3470,5 +3470,21 @@
   "Re-authorize this device": "Re-authorize this device",
   "Re-authorizing this device…": "Re-authorizing this device…",
   "This computer signed in with a new device session. Confirm below to restore publishing and running pool Agents here.": "This computer signed in with a new device session. Confirm below to restore publishing and running pool Agents here.",
-  "This device is now authorized to publish resource pools and run their Agents again.": "This device is now authorized to publish resource pools and run their Agents again."
+  "This device is now authorized to publish resource pools and run their Agents again.": "This device is now authorized to publish resource pools and run their Agents again.",
+  "Turn on end-to-end encryption": "Turn on end-to-end encryption",
+  "End-to-end encrypted": "End-to-end encrypted",
+  "Your private chat with this Agent is ready. End-to-end encryption is optional and cannot be turned off once enabled.": "Your private chat with this Agent is ready. End-to-end encryption is optional and cannot be turned off once enabled.",
+  "Retire / remove Agent": "Retire / remove Agent",
+  "Permanently stops this Agent in all Rooms and removes it from your active list. Its Matrix ID stays reserved for history.": "Permanently stops this Agent in all Rooms and removes it from your active list. Its Matrix ID stays reserved for history.",
+  "Starting Agent…": "Starting Agent…",
+  "Retiring Agent…": "Retiring Agent…",
+  "Agent retired and removed from your active list.": "Agent retired and removed from your active list.",
+  "{count} retired": "{count} retired",
+  "No active local Agents on this device yet. Create one or switch the filter above.": "No active local Agents on this device yet. Create one or switch the filter above.",
+  "No active local Agents. Switch the filter to Retired to view retired Agents.": "No active local Agents. Switch the filter to Retired to view retired Agents.",
+  "No active local Agents on other devices.": "No active local Agents on other devices.",
+  "No retired Agents.": "No retired Agents.",
+  "Retiring…": "Retiring…",
+  "Retired (permanently stopped)": "Retired (permanently stopped)",
+  "Runs on another device under your account. Open details to move it here.": "Runs on another device under your account. Open details to move it here."
 }

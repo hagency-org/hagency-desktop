@@ -3470,5 +3470,21 @@
   "Re-authorize this device": "重新授权此设备",
   "Re-authorizing this device…": "正在重新授权此设备…",
   "This computer signed in with a new device session. Confirm below to restore publishing and running pool Agents here.": "这台电脑重新登录后换了新的设备会话。确认后即可恢复在这台电脑上发布资源池并运行 Agent。",
-  "This device is now authorized to publish resource pools and run their Agents again.": "此设备已恢复授权，现在可以发布资源池并运行其 Agent。"
+  "This device is now authorized to publish resource pools and run their Agents again.": "此设备已恢复授权，现在可以发布资源池并运行其 Agent。",
+  "Turn on end-to-end encryption": "开启端到端加密",
+  "End-to-end encrypted": "已开启端到端加密",
+  "Your private chat with this Agent is ready. End-to-end encryption is optional and cannot be turned off once enabled.": "你与此 Agent 的私聊已准备好。端到端加密为可选项，开启后不可关闭。",
+  "Retire / remove Agent": "停用 / 移除 Agent",
+  "Permanently stops this Agent in all Rooms and removes it from your active list. Its Matrix ID stays reserved for history.": "永久停止此 Agent 在所有房间中的服务，并从活跃列表中移除（Matrix 身份会保留作历史审计）。",
+  "Starting Agent…": "正在启动 Agent…",
+  "Retiring Agent…": "正在停用 Agent…",
+  "Agent retired and removed from your active list.": "Agent 已永久停用，并已从活跃列表中移除。",
+  "{count} retired": "已停用 {count} 个",
+  "No active local Agents on this device yet. Create one or switch the filter above.": "本机还没有活跃的本地 Agent，可以新建一个或切换上方筛选。",
+  "No active local Agents. Switch the filter to Retired to view retired Agents.": "当前没有活跃的本地 Agent，可切换上方筛选到“已停用”查看历史 Agent。",
+  "No active local Agents on other devices.": "其他设备上没有活跃的本地 Agent。",
+  "No retired Agents.": "没有已停用的 Agent。",
+  "Retiring…": "正在停用…",
+  "Retired (permanently stopped)": "已停用（已永久停止）",
+  "Runs on another device under your account. Open details to move it here.": "运行在你账号的另一台设备上，可在详情页切换为本机运行。"
 }

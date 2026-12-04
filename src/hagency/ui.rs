@@ -76,6 +76,7 @@ enum Target {
     CreateWorkspacePrepared,
     CreatePolicyLoaded,
     CreateModelSaved,
+    CreateServiceStarted,
     ConfigurationStatus,
     ExecutionEnvironment,
     WorkspacePrepared,
@@ -93,6 +94,7 @@ enum Target {
     RoomAdopted,
     AgentCreated,
     AgentBound,
+    AgentRetired,
 }
 #[derive(Clone, Debug)]
 struct PendingCreateModel {
@@ -116,6 +118,9 @@ fn dedup_models(models: Vec<Value>) -> Vec<Value> {
         }
     }
     out
+}
+fn agent_is_retired(agent: &Value) -> bool {
+    matches!(string(agent, "state"), "retired" | "retiring")
 }
 fn dedup_and_order_agents(
     agents: Vec<Value>,
@@ -515,7 +520,7 @@ fn member_summary(member: &Value) -> String {
 fn mutation_refresh(target: Target) -> Option<Command> {
     match target {
         Target::ProjectAdopted | Target::RoomAdopted => Some(Command::Projects),
-        Target::AgentCreated | Target::AgentBound => Some(Command::Agents),
+        Target::AgentCreated | Target::AgentBound | Target::AgentRetired => Some(Command::Agents),
         _ => None,
     }
 }
@@ -656,7 +661,7 @@ script_mod! {
                 }
             agent_filter_bar := View {visible: false width: Fill height: 40 flow: Right spacing: 10 align: Align{y: 0.5}
                 agent_filter_summary := Text {draw_text.color: mod.widgets.RINX_MUTED}
-                agent_device_filter := Select {width: 180 labels: [#(crate::i18n::tr("All devices")) #(crate::i18n::tr("This device")) #(crate::i18n::tr("Other devices"))] i18n_labels: ["All devices" "This device" "Other devices"]}
+                agent_device_filter := Select {width: 180 labels: [#(crate::i18n::tr("This device")) #(crate::i18n::tr("All devices")) #(crate::i18n::tr("Other devices")) #(crate::i18n::tr("Retired"))] i18n_labels: ["This device" "All devices" "Other devices" "Retired"]}
             }
             project_list_holder := View {width: Fill height: Fill project_list := Cards {}}
             agent_list_holder := View {visible: false width: Fill height: Fill agent_list := Cards {}}
@@ -797,11 +802,15 @@ script_mod! {
                         Text {text: #(crate::i18n::tr("Execution device")) i18n_text: "Execution device"}
                         execution_badge := DeviceBadge {}
                         owner_direct_status := Text {}
-                        View {width: Fill height: 40 spacing: 8
+                        View {width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
                             ensure_owner_direct := Action {text: #(crate::i18n::tr("Set up / retry private chat")) i18n_text: "Set up / retry private chat"}
-                            open_owner_direct := Action {text: #(crate::i18n::tr("Open private chat")) i18n_text: "Open private chat" enabled: false}
+                            open_owner_direct := Action {visible: false text: #(crate::i18n::tr("Open private chat")) i18n_text: "Open private chat" enabled: false}
+                            enable_owner_direct_encryption := Action {visible: false text: #(crate::i18n::tr("Turn on end-to-end encryption")) i18n_text: "Turn on end-to-end encryption"}
+                            owner_direct_encrypted_badge := DeviceBadge {visible: false
+                                draw_bg +: {color: mod.widgets.RINX_SUCCESS_BG}
+                                device_label +: {text: #(crate::i18n::tr("End-to-end encrypted")) i18n_text: "End-to-end encrypted" draw_text +: {color: mod.widgets.RINX_SUCCESS_FG}}
+                            }
                         }
-                        encrypt_owner_direct := ToggleFlat {active: false text: #(crate::i18n::tr("End-to-end encryption")) i18n_text: "End-to-end encryption"}
                     }
                     View {width: Fill height: 40 spacing: 8
                         pause_agent := Action {text: #(crate::i18n::tr("Pause Agent")) i18n_text: "Pause Agent"}
@@ -810,7 +819,8 @@ script_mod! {
                     }
                     }
                     retirement_section := Section {visible: false width: Fill height: Fit padding: 12 spacing: 6
-                    Text {text: #(crate::i18n::tr("Dangerous actions")) i18n_text: "Dangerous actions" draw_text.color: mod.widgets.RINX_MUTED}
+                    Text {text: #(crate::i18n::tr("Retire / remove Agent")) i18n_text: "Retire / remove Agent" draw_text.text_style: theme.font_bold{font_size: (13 * mod.widgets.RINX_TEXT_SCALE)}}
+                    Text {text: #(crate::i18n::tr("Permanently stops this Agent in all Rooms and removes it from your active list. Its Matrix ID stays reserved for history.")) i18n_text: "Permanently stops this Agent in all Rooms and removes it from your active list. Its Matrix ID stays reserved for history." draw_text.color: mod.widgets.RINX_MUTED}
                     retire_confirm := CheckBox {text: #(crate::i18n::tr("I confirm retirement stops every Room; this identity remains mine")) i18n_text: "I confirm retirement stops every Room; this identity remains mine"}
                     retire_agent := Danger {text: #(crate::i18n::tr("Retire Agent permanently")) i18n_text: "Retire Agent permanently"}
                     }
@@ -1060,6 +1070,8 @@ pub struct HagencyPanel {
     #[rust]
     agent_device_filter: usize,
     #[rust]
+    agent_filter_user_selected: bool,
+    #[rust]
     create_credential_ref: String,
     #[rust]
     create_provider_models: Vec<Value>,
@@ -1199,7 +1211,7 @@ impl HagencyPanel {
         if self.runtime_list_loading || !self.active || self.page!=Page::Agents || !self.view.view(cx,ids!(agent_list_holder)).visible() {return;}
         let Ok(service)=Service::for_current() else {return;};
         if service.identity()!=self.identity {return;}
-        let agents=self.agents.iter().filter(|a| agent_device_state(a,&self.current_device_id,&self.execution_devices,self.devices_loaded)==AgentDeviceState::Here).map(|a|string(a,"id").to_owned()).collect::<Vec<_>>();
+        let agents=self.agents.iter().filter(|a| !agent_is_retired(a) && agent_device_state(a,&self.current_device_id,&self.execution_devices,self.devices_loaded)==AgentDeviceState::Here).map(|a|string(a,"id").to_owned()).collect::<Vec<_>>();
         self.runtime_list_request=nonce(); let request=self.runtime_list_request; let identity=self.identity.clone();
         self.runtime_list_loading=true;self.view.redraw(cx);
         cx.stop_timer(self.runtime_list_timer);
@@ -1558,6 +1570,7 @@ impl HagencyPanel {
             .iter()
             .enumerate()
             .filter_map(|(index, agent)| {
+                let retired = agent_is_retired(agent);
                 let here = agent_device_state(
                     agent,
                     &self.current_device_id,
@@ -1565,9 +1578,11 @@ impl HagencyPanel {
                     self.devices_loaded,
                 ) == AgentDeviceState::Here;
                 let keep = match self.agent_device_filter {
-                    1 => here,
-                    2 => !here,
-                    _ => true,
+                    0 => !retired && (!self.devices_loaded || here),
+                    1 => !retired,
+                    2 => !retired && self.devices_loaded && !here,
+                    3 => retired,
+                    _ => !retired,
                 };
                 keep.then_some(index)
             })
@@ -1890,20 +1905,32 @@ impl HagencyPanel {
         let exact=self.agent(cx).is_some_and(|a|a == self.direct_agent);
         let state=if exact {string(&self.direct_state,"state")} else {""};
         let room=string(&self.direct_state,"roomId");
-        let encrypted=state == "active" && (self.direct_encrypted.contains(room) || matrix_sdk::ruma::OwnedRoomId::try_from(room).ok()
+        let ready=exact && state == "active" && !room.is_empty();
+        let encrypted=ready && (self.direct_encrypted.contains(room) || matrix_sdk::ruma::OwnedRoomId::try_from(room).ok()
             .and_then(|id|crate::sliding_sync::get_client()?.get_room(&id))
             .is_some_and(|room|room.encryption_state().is_encrypted()));
         let encrypting=!room.is_empty() && self.direct_encrypting.as_deref()==Some(room);
         self.view.label(cx,ids!(owner_direct_status)).set_text(cx,crate::i18n::tr(match state {
             "active" if encrypted=>"Your private chat with this Agent is ready and end-to-end encrypted. Matrix cannot turn encryption off again.",
-            "active"=>"Your private chat with this Agent is ready.",
+            "active"=>"Your private chat with this Agent is ready. End-to-end encryption is optional and cannot be turned off once enabled.",
             "pending"=>"Your Agent exists. Private chat setup is still pending; retry its original setup when connected.",
             _=>"Set up a private chat with this Agent. Retrying preserves the original setup request.",
         }));
-        self.view.button(cx,ids!(open_owner_direct)).set_enabled(cx,exact && state == "active" && !string(&self.direct_state,"roomId").is_empty() && !self.busy);
-        // Matrix has no way to turn a room's encryption off: on stays on.
-        self.view.check_box(cx,ids!(encrypt_owner_direct)).set_active(cx,encrypted || encrypting,Animate::No);
-        self.view.widget(cx,ids!(encrypt_owner_direct)).set_disabled(cx,!(exact && state == "active" && !encrypted && !encrypting && !room.is_empty() && !self.busy));
+        self.view.button(cx,ids!(ensure_owner_direct)).set_visible(cx,!ready);
+        self.view.button(cx,ids!(ensure_owner_direct)).set_enabled(cx,!self.busy);
+        self.view.button(cx,ids!(open_owner_direct)).set_visible(cx,ready);
+        self.view.button(cx,ids!(open_owner_direct)).set_enabled(cx,ready && !self.busy);
+        // Matrix has no way to turn a room's encryption off: show a one-way button before
+        // encryption is enabled, and a clear read-only status badge once enabled.
+        let encrypt_button = self.view.button(cx,ids!(enable_owner_direct_encryption));
+        encrypt_button.set_visible(cx,ready && !encrypted);
+        encrypt_button.set_enabled(cx,ready && !encrypted && !encrypting && !self.busy);
+        encrypt_button.set_text(cx,crate::i18n::tr(if encrypting {
+            "Turning on end-to-end encryption…"
+        } else {
+            "Turn on end-to-end encryption"
+        }));
+        self.view.view(cx,ids!(owner_direct_encrypted_badge)).set_visible(cx,ready && encrypted);
     }
     fn project_section(&self, cx: &mut Cx, selected: &[LiveId]) {
         for id in [
@@ -2139,7 +2166,8 @@ impl HagencyPanel {
         self.view.label(cx, ids!(runtime_chat_target)).set_text(cx, crate::i18n::tr("Automatically serves all connected Rooms, including Rooms added later."));
         let room_scoped = self.view.view(cx, ids!(setup_section)).visible();
         let setup_visible = self.view.view(cx, ids!(setup_section)).visible();
-        self.view.view(cx, ids!(retirement_section)).set_visible(cx, setup_visible);
+        let selected_retired = selected_agent.as_ref().is_some_and(agent_is_retired);
+        self.view.view(cx, ids!(retirement_section)).set_visible(cx, setup_visible && !selected_retired);
         self.view.view(cx, ids!(room_service_actions)).set_visible(cx, setup_visible);
         for id in [ids!(room_danger_heading), ids!(leave_confirm), ids!(leave_binding), ids!(pause_binding), ids!(resume_binding)] {
             self.view.widget(cx, id).set_visible(cx, setup_visible);
@@ -2189,25 +2217,41 @@ impl HagencyPanel {
         let show_agent_filter = !detail && self.page == Page::Agents && !self.agents.is_empty();
         self.view.view(cx, ids!(agent_filter_bar)).set_visible(cx, show_agent_filter);
         if show_agent_filter {
-            let here_count = self
-                .agents
-                .iter()
-                .filter(|a| {
-                    agent_device_state(a, &self.current_device_id, &self.execution_devices, self.devices_loaded)
-                        == AgentDeviceState::Here
-                })
-                .count();
-            let other_count = self.agents.len().saturating_sub(here_count);
-            let summary = if other_count == 0 {
-                crate::i18n::format("{count} on this device", &[("count", here_count.to_string())])
-            } else if here_count == 0 {
-                crate::i18n::format("{count} on other devices", &[("count", other_count.to_string())])
-            } else {
+            let mut here_count = 0usize;
+            let mut other_count = 0usize;
+            let mut retired_count = 0usize;
+            for a in &self.agents {
+                if agent_is_retired(a) {
+                    retired_count += 1;
+                } else if agent_device_state(a, &self.current_device_id, &self.execution_devices, self.devices_loaded)
+                    == AgentDeviceState::Here
+                {
+                    here_count += 1;
+                } else {
+                    other_count += 1;
+                }
+            }
+            let mut summary = if here_count > 0 && other_count > 0 {
                 crate::i18n::format(
                     "{here} on this device · {other} on other devices",
                     &[("here", here_count.to_string()), ("other", other_count.to_string())],
                 )
+            } else if here_count > 0 {
+                crate::i18n::format("{count} on this device", &[("count", here_count.to_string())])
+            } else if other_count > 0 {
+                crate::i18n::format("{count} on other devices", &[("count", other_count.to_string())])
+            } else {
+                String::new()
             };
+            if retired_count > 0 {
+                let retired_part = crate::i18n::format("{count} retired", &[("count", retired_count.to_string())]);
+                if summary.is_empty() {
+                    summary = retired_part;
+                } else {
+                    summary.push_str(" · ");
+                    summary.push_str(&retired_part);
+                }
+            }
             self.view.label(cx, ids!(agent_filter_summary)).set_text(cx, &summary);
         }
         self.view.view(cx,ids!(lists_pane)).set_visible(cx,!detail && !self.display_blocked);
@@ -2455,6 +2499,7 @@ impl HagencyPanel {
                 | Target::CreateWorkspacePrepared
                 | Target::CreatePolicyLoaded
                 | Target::CreateModelSaved
+                | Target::CreateServiceStarted
         );
         let list_control = matches!(target,Target::ListService) && matches!(&command,Command::Local {agent_id,action:LocalAction::StartAgentService | LocalAction::StopAgentService,binding_id:None,requester:None,..} if self.agents.iter().any(|a|string(a,"id")==agent_id && agent_device_state(a,&self.current_device_id,&self.execution_devices,self.devices_loaded)==AgentDeviceState::Here));
         let remote = self.remote_agent(cx);
@@ -2512,6 +2557,8 @@ impl HagencyPanel {
                 Target::Policy if remote && configuration_digest.is_some() => "Applying settings on the execution device…",
                 Target::Changed => "Saving changes…",
                 Target::AgentCreated => "Creating Agent…",
+                Target::CreateServiceStarted => "Starting Agent…",
+                Target::AgentRetired => "Retiring Agent…",
                 Target::AgentBound | Target::ProjectAdopted | Target::RoomAdopted => "Connecting…",
                 Target::Creation => "Checking creation…",
                 _ => "Loading…",
@@ -2789,6 +2836,22 @@ impl HagencyPanel {
                     &self.execution_devices,
                     self.devices_loaded,
                 );
+                if !self.agent_filter_user_selected {
+                    let here_active = self.agents.iter().any(|a| {
+                        !agent_is_retired(a)
+                            && agent_device_state(a, &self.current_device_id, &self.execution_devices, self.devices_loaded)
+                                == AgentDeviceState::Here
+                    });
+                    let other_active = self.agents.iter().any(|a| {
+                        !agent_is_retired(a)
+                            && agent_device_state(a, &self.current_device_id, &self.execution_devices, self.devices_loaded)
+                                != AgentDeviceState::Here
+                    });
+                    self.agent_device_filter = if here_active || !other_active { 0 } else { 1 };
+                    self.view
+                        .drop_down(cx, ids!(agent_device_filter))
+                        .set_selected_item(cx, self.agent_device_filter);
+                }
                 self.projects = projects_with_names(value);
                 self.refresh_runtime_list(cx);
                 self.labels(cx, ids!(agents), "Select my Agent", &self.agents, "id");
@@ -3266,6 +3329,27 @@ impl HagencyPanel {
                 self.run(cx, Target::AgentJournal, Command::AgentCommands);
             }
             Target::CreateModelSaved => {
+                if let Some(pending) = self.pending_create_model.as_ref()
+                    && !pending.agent_id.is_empty()
+                {
+                    let input = runtime_start_input(false, pending.effort.clone(), None);
+                    self.run(
+                        cx,
+                        Target::CreateServiceStarted,
+                        Command::Local {
+                            agent_id: pending.agent_id.clone(),
+                            action: LocalAction::StartAgentService,
+                            input: Some(input),
+                            binding_id: None,
+                            requester: None,
+                        },
+                    );
+                } else {
+                    self.pending_create_model = None;
+                    self.run(cx, Target::AgentJournal, Command::AgentCommands);
+                }
+            }
+            Target::CreateServiceStarted => {
                 let agent_id = self
                     .pending_create_model
                     .take()
@@ -3368,6 +3452,18 @@ impl HagencyPanel {
                     },
                     query,
                 );
+            }
+            Target::AgentRetired => {
+                cx.action(crate::home::project_tree::ProjectTreeChanged {
+                    identity: self.identity.clone(),
+                });
+                self.view
+                    .check_box(cx, ids!(retire_confirm))
+                    .set_active(cx, false, Animate::No);
+                self.wanted_agent = None;
+                self.list_page(cx);
+                self.status(cx, "Agent retired and removed from your active list.");
+                self.run(cx, Target::Agents, Command::Agents);
             }
             Target::Changed => {
                 cx.action(crate::home::project_tree::ProjectTreeChanged {
@@ -3737,7 +3833,7 @@ impl Widget for HagencyPanel {
                     }
                     Err(error) => {
                         if done.configuration_fence.is_some() {self.sync_navigation(cx);}
-                        if matches!(done.target, Target::CreateWorkspacePrepared | Target::CreatePolicyLoaded | Target::CreateModelSaved) {
+                        if matches!(done.target, Target::CreateWorkspacePrepared | Target::CreatePolicyLoaded | Target::CreateModelSaved | Target::CreateServiceStarted) {
                             let agent_id = self
                                 .pending_create_model
                                 .take()
@@ -3872,11 +3968,12 @@ impl Widget for HagencyPanel {
             return;
         }
         if self.view.drop_down(cx, ids!(agent_device_filter)).selected(actions).is_some() {
+            self.agent_filter_user_selected = true;
             self.agent_device_filter = self
                 .view
                 .drop_down(cx, ids!(agent_device_filter))
                 .selected_item()
-                .min(2);
+                .min(3);
             self.view.redraw(cx);
             return;
         }
@@ -4445,7 +4542,7 @@ impl Widget for HagencyPanel {
             if let Some(agent_id) = self.agent(cx) {
                 self.run(
                     cx,
-                    Target::Changed,
+                    Target::AgentRetired,
                     Command::Agent {
                         agent_id,
                         action: AgentAction::Retire,
@@ -4694,14 +4791,13 @@ impl Widget for HagencyPanel {
         }
         // The Agent's own device on its execution host reads and answers the
         // encrypted private chat; the server only routes ciphertext.
-        if let Some(on)=self.view.check_box(cx,ids!(encrypt_owner_direct)).changed(actions) {
-            if on && self.direct_encrypting.is_none() && self.agent(cx).as_deref()==Some(self.direct_agent.as_str()) && self.direct_state["state"] == "active" && Service::for_current().is_ok_and(|s|s.identity()==self.identity)
+        if self.view.button(cx,ids!(enable_owner_direct_encryption)).clicked(actions) {
+            if self.direct_encrypting.is_none() && self.agent(cx).as_deref()==Some(self.direct_agent.as_str()) && self.direct_state["state"] == "active" && Service::for_current().is_ok_and(|s|s.identity()==self.identity)
                 && let Ok(room_id)=matrix_sdk::ruma::OwnedRoomId::try_from(string(&self.direct_state,"roomId")) {
                 self.direct_encrypting=Some(room_id.to_string());
                 self.status(cx,"Turning on end-to-end encryption…");
                 crate::sliding_sync::submit_async_request(crate::sliding_sync::MatrixRequest::EnableEncryption {room_id});
             }
-            // Always show the real state; a refused change snaps back.
             self.render_owner_direct(cx);
             return;
         }
@@ -4851,10 +4947,14 @@ impl Widget for HagencyPanel {
                             cx,
                             crate::i18n::tr(if self.page == Page::Projects {
                                 "No Agent spaces yet. Choose Agent space in the creation wizard to get started."
+                            } else if !self.agents.is_empty() && self.agent_device_filter == 0 {
+                                "No active local Agents on this device yet. Create one or switch the filter above."
                             } else if !self.agents.is_empty() && self.agent_device_filter == 1 {
-                                "No local Agents on this device yet. Create one or switch the filter above."
+                                "No active local Agents. Switch the filter to Retired to view retired Agents."
                             } else if !self.agents.is_empty() && self.agent_device_filter == 2 {
-                                "No local Agents on other devices."
+                                "No active local Agents on other devices."
+                            } else if !self.agents.is_empty() && self.agent_device_filter == 3 {
+                                "No retired Agents."
                             } else {
                                 agent_empty_message(self.agents_loaded, self.agents_loading)
                             }),
@@ -4881,29 +4981,36 @@ impl Widget for HagencyPanel {
                         description.push_str(&format!("\n{topic}"));
                     }
                     description
+                } else if string(value, "state") == "suspended" {
+                    crate::i18n::tr("Paused").to_owned()
+                } else if string(value, "state") == "retiring" {
+                    crate::i18n::tr("Retiring…").to_owned()
+                } else if string(value, "state") == "retired" {
+                    crate::i18n::tr("Retired (permanently stopped)").to_owned()
                 } else if string(value, "state") != "active" {
                     crate::i18n::tr("Setting up…").to_owned()
                 } else {
                     match agent_device_state(value,&self.current_device_id,&self.execution_devices,self.devices_loaded) {
                         AgentDeviceState::Here=>runtime_service_description(self.runtime_list.get(string(value,"id")),string(value,"id")),
-                        AgentDeviceState::Other=>crate::i18n::tr("Runs on another device.").to_owned(),
+                        AgentDeviceState::Other=>crate::i18n::tr("Runs on another device under your account. Open details to move it here.").to_owned(),
                         AgentDeviceState::Checking=>crate::i18n::tr("Checking execution device…").to_owned(),
                         _=>crate::i18n::tr("Open details to assign this device.").to_owned(),
                     }
                 };
+                let retired = self.page == Page::Agents && agent_is_retired(value);
                 row.view(cx, ids!(device_badge)).set_visible(cx, self.page == Page::Agents);
                 if self.page == Page::Agents {
                     let badge = row.widget(cx, ids!(device_badge));
                     let state=agent_device_state(value, &self.current_device_id, &self.execution_devices, self.devices_loaded);
                     render_device_badge(cx, &badge, state, &self.device_badge(value));
-                    let runtime=row.view(cx,ids!(runtime_badge));runtime.set_visible(cx,state==AgentDeviceState::Here);
+                    let runtime=row.view(cx,ids!(runtime_badge));runtime.set_visible(cx,state==AgentDeviceState::Here && !retired);
                     let label=runtime_list_label(self.runtime_list.get(string(value,"id")),string(value,"id"));
                     let badge=if label.starts_with("Not running") {"Not running"} else if label.starts_with("Running") || label.starts_with("Processing") {"Running"} else if label.starts_with("Service enabled") {"Enabled"} else if label.starts_with("Starting") {"Starting…"} else if label.starts_with("Checking") {"Checking…"} else if label=="Waiting for the previous runtime lease to be released…" {"Waiting for lease"} else {"Needs attention"};
                     runtime.label(cx,ids!(device_label)).set_text(cx,crate::i18n::tr(badge));
                 }
                 self.agent_card_targets.insert(row.widget_uid(),string(value,"id").into());
                 let control=row.button(cx,ids!(service_control));
-                let here=self.page==Page::Agents && agent_device_state(value,&self.current_device_id,&self.execution_devices,self.devices_loaded)==AgentDeviceState::Here;
+                let here=self.page==Page::Agents && !retired && agent_device_state(value,&self.current_device_id,&self.execution_devices,self.devices_loaded)==AgentDeviceState::Here;
                 control.set_visible(cx,here);
                 let status=self.runtime_list.get(string(value,"id")).and_then(|r|r.as_ref().ok());
                 let enabled=status.is_some_and(|v|service_enabled(v));
@@ -4965,6 +5072,7 @@ impl HagencyPanelRef {
             panel.direct_agent.clear();panel.direct_state=Value::Null;panel.wanted_agent=None;
             panel.provider_models.clear();panel.runtime_efforts.clear();panel.provider_authenticated=false;panel.runtime_resources_loading=false;panel.runtime_resources_checked=false;
             panel.agent_device_filter = 0;
+            panel.agent_filter_user_selected = false;
             panel.view.drop_down(cx, ids!(agent_device_filter)).set_selected_item(cx, 0);
             panel.create_credential_ref.clear();
             panel.create_provider_models.clear();
@@ -6064,14 +6172,17 @@ mod tests {
         panel.apply(&mut cx,Target::Bindings,&bindings);
         assert_eq!(panel.direct_agent,"agent-a");
         assert_eq!(panel.direct_state["roomId"],"!private:server");
+        assert!(panel.view.button(&mut cx,ids!(open_owner_direct)).visible());
         assert!(panel.view.button(&mut cx,ids!(open_owner_direct)).borrow().unwrap().enabled());
-        assert!(!panel.view.widget(&mut cx,ids!(encrypt_owner_direct)).disabled(&cx));
-        assert!(!panel.view.check_box(&mut cx,ids!(encrypt_owner_direct)).active(&mut cx));
-        // Once encrypted, the switch stays on and cannot be turned off.
+        assert!(!panel.view.button(&mut cx,ids!(ensure_owner_direct)).visible());
+        assert!(panel.view.button(&mut cx,ids!(enable_owner_direct_encryption)).visible());
+        assert!(panel.view.button(&mut cx,ids!(enable_owner_direct_encryption)).borrow().unwrap().enabled());
+        assert!(!panel.view.view(&mut cx,ids!(owner_direct_encrypted_badge)).visible());
+        // Once encrypted, the one-way enable button disappears and the read-only badge appears.
         panel.direct_encrypted.insert("!private:server".into());
         panel.render_owner_direct(&mut cx);
-        assert!(panel.view.check_box(&mut cx,ids!(encrypt_owner_direct)).active(&mut cx));
-        assert!(panel.view.widget(&mut cx,ids!(encrypt_owner_direct)).disabled(&cx));
+        assert!(!panel.view.button(&mut cx,ids!(enable_owner_direct_encryption)).visible());
+        assert!(panel.view.view(&mut cx,ids!(owner_direct_encrypted_badge)).visible());
         panel.direct_encrypted.clear();
         // A setup retry in flight keeps its own state.
         panel.direct_state=json!({"state":"pending"});
@@ -6083,7 +6194,10 @@ mod tests {
         panel.view.drop_down(&mut cx,ids!(agents)).set_selected_item(&mut cx,2);
         panel.apply(&mut cx,Target::Bindings,&bindings);
         panel.render_owner_direct(&mut cx);
-        assert!(panel.view.widget(&mut cx,ids!(encrypt_owner_direct)).disabled(&cx));
+        assert!(panel.view.button(&mut cx,ids!(ensure_owner_direct)).visible());
+        assert!(!panel.view.button(&mut cx,ids!(open_owner_direct)).visible());
+        assert!(!panel.view.button(&mut cx,ids!(enable_owner_direct_encryption)).visible());
+        assert!(!panel.view.view(&mut cx,ids!(owner_direct_encrypted_badge)).visible());
     }
     #[test]
     fn entering_run_reads_saved_resources_without_reauth_and_uses_their_actual_model_choices() {
@@ -6393,6 +6507,10 @@ mod tests {
         ));
         assert!(matches!(
             mutation_refresh(Target::AgentBound),
+            Some(Command::Agents)
+        ));
+        assert!(matches!(
+            mutation_refresh(Target::AgentRetired),
             Some(Command::Agents)
         ));
         assert!(matches!(
@@ -6718,23 +6836,83 @@ mod tests {
                 "agents": [
                     {"id": "a-old", "displayName": "Codex Live", "state": "active", "generation": 1, "executionDeviceId": "dev-old"},
                     {"id": "a-old", "displayName": "Codex Live", "state": "active", "generation": 1, "executionDeviceId": "dev-old"},
-                    {"id": "a-here", "displayName": "Antigravity Local", "state": "active", "generation": 1, "executionDeviceId": "dev-here"}
+                    {"id": "a-here", "displayName": "Antigravity Local", "state": "active", "generation": 1, "executionDeviceId": "dev-here"},
+                    {"id": "a-retired", "displayName": "Retired Agent", "state": "retired", "generation": 1, "executionDeviceId": "dev-here"}
                 ],
                 "projects": []
             }),
         );
         // Deduplicated and ordered with this-device agents first.
-        assert_eq!(panel.agents.len(), 2);
+        assert_eq!(panel.agents.len(), 3);
         assert_eq!(string(&panel.agents[0], "id"), "a-here");
-        assert_eq!(string(&panel.agents[1], "id"), "a-old");
+        assert_eq!(string(&panel.agents[1], "id"), "a-retired");
+        assert_eq!(string(&panel.agents[2], "id"), "a-old");
         panel.list_page(&mut cx);
         panel.sync_navigation(&mut cx);
         // Giant intro box is hidden when local agents can run here.
         assert!(!panel.view.view(&mut cx, ids!(list_intro)).visible());
         assert!(panel.view.view(&mut cx, ids!(agent_filter_bar)).visible());
-        // Device filter narrows to this device cleanly.
-        panel.agent_device_filter = 1;
+        // Defaults to This device (0) and excludes retired agents from active views.
+        assert_eq!(panel.agent_device_filter, 0);
         assert_eq!(panel.filtered_agent_indices(), vec![0]);
+        // All devices (1) shows active agents across devices without retired agents.
+        panel.agent_device_filter = 1;
+        assert_eq!(panel.filtered_agent_indices(), vec![0, 2]);
+        // Other devices (2) shows only active other-device agents.
+        panel.agent_device_filter = 2;
+        assert_eq!(panel.filtered_agent_indices(), vec![2]);
+        // Retired (3) shows retired agents.
+        panel.agent_device_filter = 3;
+        assert_eq!(panel.filtered_agent_indices(), vec![1]);
+        // When no active agents exist on this device, default filter automatically selects All devices.
+        panel.agent_filter_user_selected = false;
+        panel.apply(
+            &mut cx,
+            Target::Agents,
+            &json!({
+                "currentDeviceId": "dev-here",
+                "devices": [
+                    {"id": "dev-here", "name": "This Mac", "revoked": false},
+                    {"id": "dev-old", "name": "Old Mac", "revoked": false}
+                ],
+                "agents": [
+                    {"id": "a-old", "displayName": "Codex Live", "state": "active", "generation": 1, "executionDeviceId": "dev-old"},
+                    {"id": "a-retired", "displayName": "Retired Agent", "state": "retired", "generation": 1, "executionDeviceId": "dev-here"}
+                ],
+                "projects": []
+            }),
+        );
+        assert_eq!(panel.agent_device_filter, 1);
+        assert_eq!(panel.filtered_agent_indices(), vec![1]);
+        // Retiring returns to the list page and clears the confirmation checkbox.
+        panel.view.view(&mut cx, ids!(agent_detail)).set_visible(&mut cx, true);
+        panel.view.check_box(&mut cx, ids!(retire_confirm)).set_active(&mut cx, true, Animate::No);
+        panel.apply(&mut cx, Target::AgentRetired, &Value::Null);
+        assert!(!panel.view.view(&mut cx, ids!(agent_detail)).visible());
+        assert!(!panel.view.check_box(&mut cx, ids!(retire_confirm)).active(&mut cx));
+        // Already-retired agents hide the retirement danger card.
+        panel.view.drop_down(&mut cx, ids!(agents)).set_selected_item(&mut cx, 1);
+        panel.section(&mut cx, ids!(setup_section));
+        panel.sync_navigation(&mut cx);
+        assert!(!panel.view.view(&mut cx, ids!(retirement_section)).visible());
+        // CreateModelSaved preserves pending_create_model for auto-start, and CreateServiceStarted hands off to private chat setup.
+        panel.pending_create_model = Some(PendingCreateModel {
+            agent_id: "agent-new".into(),
+            model: "gemini-4-neon".into(),
+            credential_ref: "antigravity-managed:shared-home:abc".into(),
+            effort: "medium".into(),
+            web_search: true,
+            workspace_root: "/tmp/ws".into(),
+        });
+        panel.apply(&mut cx, Target::CreateModelSaved, &Value::Null);
+        assert_eq!(
+            panel.pending_create_model.as_ref().map(|p| p.agent_id.as_str()),
+            Some("agent-new")
+        );
+        panel.apply(&mut cx, Target::CreateServiceStarted, &Value::Null);
+        assert!(panel.pending_create_model.is_none());
+        assert_eq!(panel.wanted_agent.as_deref(), Some("agent-new"));
+        assert_eq!(panel.direct_agent, "agent-new");
         // Create form allows selecting Antigravity (index 3), deduplicates models, and shows inline connect.
         panel.open_agent_create(&mut cx, false);
         panel.view.drop_down(&mut cx, ids!(create_runtime_kind)).set_selected_item(&mut cx, 3);
