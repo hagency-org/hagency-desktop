@@ -485,6 +485,7 @@
   "Remove the username or password from the web address.": "请移除网页地址中的用户名或密码。",
   "Remove this chat and clear its existing history from Rinx on this device? You stay in the conversation. Messages remain on the server and other devices.": "从此设备的 Rinx 中移除此聊天并清除现有记录？你仍会留在聊天中，服务器和其他设备上的消息将保留。",
   "Remove viewer": "移除成员",
+  "Replies": "回复",
   "Reply": "回复",
   "Reply In Thread": "在话题中回复",
   "Replying to:": "回复：",
