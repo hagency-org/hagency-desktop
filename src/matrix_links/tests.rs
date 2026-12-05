@@ -150,6 +150,8 @@ fn fixture() -> Server {
                 Some((200, event("$ancient", None)))
             } else if path.contains("/event/%24wrong") || path.contains("/event/$wrong") {
                 Some((200, event("$substitute", None)))
+            } else if path.contains("/event/%24missing") || path.contains("/event/$missing") {
+                Some((404, serde_json::json!({"errcode":"M_NOT_FOUND","error":"event not found"})))
             } else if path.contains("/event/%24denied") || path.contains("/event/$denied") {
                 Some((
                     403,
@@ -688,6 +690,8 @@ async fn aliases_events_and_threads_use_the_actual_sdk_identity() {
             thread
         );
     }
+    let missing = conversation(&room, Some("$missing".try_into().unwrap()), ticket.clone()).await;
+    assert!(matches!(missing, Err(message) if message.contains("M_NOT_FOUND")));
     for id in ["$wrong", "$denied"] {
         assert!(
             conversation(&room, Some(id.try_into().unwrap()), ticket.clone())
