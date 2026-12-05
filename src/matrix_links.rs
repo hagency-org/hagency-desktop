@@ -137,7 +137,7 @@ pub(crate) fn publish_error(epoch: u64, message: String) {
         epoch,
         message,
         crate::shared::popup_list::PopupKind::Error,
-        Some(10.0),
+        None,
     );
 }
 
@@ -599,7 +599,13 @@ async fn verified_thread(
             event.clone(),
         ))
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            if error.client_api_error_kind() == Some(&matrix_sdk::ruma::api::error::ErrorKind::NotFound) {
+                crate::i18n::tr("Your homeserver could not find this message for your account (M_NOT_FOUND).").to_owned()
+            } else {
+                error.to_string()
+            }
+        })?;
     ticket.check()?;
     if response.event.json().get().len() > MAX_EVENT_BYTES {
         return Err(crate::i18n::tr("The linked event is too large to inspect.").into());

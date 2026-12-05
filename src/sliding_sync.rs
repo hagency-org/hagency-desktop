@@ -6333,14 +6333,12 @@ async fn resolve_receipt_target(
 async fn fetch_thread_summary_details(
     room: &Room,
     thread_root_event_id: &EventId,
-) -> (u32, Option<matrix_sdk::deserialized_responses::TimelineEvent>) {
-    let mut num_replies = 0;
+) -> (Option<u32>, Option<matrix_sdk::deserialized_responses::TimelineEvent>) {
     let mut latest_reply_event = None;
 
     if let Ok(thread_root_event) = room.load_or_fetch_event(thread_root_event_id, None).await
         && let Some(thread_summary) = thread_root_event.thread_summary()
     {
-        num_replies = thread_summary.num_replies;
         if let Some(latest_reply_event_id) = thread_summary.latest_reply.as_ref()
             && let Ok(latest_reply) = room.load_or_fetch_event(latest_reply_event_id, None).await
         {
@@ -6366,10 +6364,7 @@ async fn fetch_thread_summary_details(
     if let Some(event) = fetched_latest_reply_opt {
         latest_reply_event = Some(event);
     }
-    if let Some(count) = reply_count_opt {
-        num_replies = count;
-    }
-    (num_replies, latest_reply_event)
+    (reply_count_opt, latest_reply_event)
 }
 
 /// Fetches the latest reply event in the thread rooted at `thread_root_event_id`.

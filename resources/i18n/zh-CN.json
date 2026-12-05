@@ -2934,6 +2934,7 @@
   "The encrypted thread relationship could not be authenticated. Navigation was stopped.": "无法验证加密消息的线程关系，已停止跳转。",
   "The homeserver joined a different room. Navigation was stopped.": "服务器返回了不同的已加入房间，已停止跳转。",
   "The linked event is invalid.": "链接指向的事件无效。",
+  "Your homeserver could not find this message for your account (M_NOT_FOUND).": "你的服务器找不到此账号可读取的这条消息（M_NOT_FOUND）。",
   "The linked event is too large to inspect.": "链接指向的事件过大，无法检查。",
   "The linked message was removed.": "链接指向的消息已被移除。",
   "The message cannot be its own thread reply.": "消息不能是自身的线程回复。",

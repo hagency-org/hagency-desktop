@@ -2934,6 +2934,7 @@
   "The encrypted thread relationship could not be authenticated. Navigation was stopped.": "The encrypted thread relationship could not be authenticated. Navigation was stopped.",
   "The homeserver joined a different room. Navigation was stopped.": "The homeserver joined a different room. Navigation was stopped.",
   "The linked event is invalid.": "The linked event is invalid.",
+  "Your homeserver could not find this message for your account (M_NOT_FOUND).": "Your homeserver could not find this message for your account (M_NOT_FOUND).",
   "The linked event is too large to inspect.": "The linked event is too large to inspect.",
   "The linked message was removed.": "The linked message was removed.",
   "The message cannot be its own thread reply.": "The message cannot be its own thread reply.",

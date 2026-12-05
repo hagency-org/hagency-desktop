@@ -58,6 +58,7 @@ pub enum RoomHistoryAction {
 struct HistoryMessage {
     id: OwnedEventId,
     sender: OwnedUserId,
+    thread_reply: bool,
     name: String,
     timestamp: u64,
     content: MessageType,
@@ -226,6 +227,7 @@ impl HistoryIndex {
                 .unwrap_or_else(|| sender.to_string()),
             sender,
             timestamp,
+            thread_reply: matches!(content.relates_to, Some(ruma::events::room::message::Relation::Thread(_))),
             content: content.msgtype,
         };
         if let Some(target) = replacement {
@@ -706,8 +708,14 @@ impl Widget for RoomHistoryPanel {
                     }
                 }
                 if self.button(cx, ids!(view_in_chat)).clicked(actions) {
-                    if let (Some(room), Some(event)) = (self.room.clone(), self.detail.as_ref().map(|message| message.id.clone())) {
-                        cx.action(RoomHistoryAction::Jump {room, event});
+                    if let (Some(room), Some(message)) = (self.room.clone(), self.detail.as_ref()) {
+                        let event = message.id.clone();
+                        if message.thread_reply {
+                            // Resolve the authenticated thread root just as a conversation permalink does.
+                            crate::matrix_links::open(&room.room_id().matrix_to_event_uri(event).to_string());
+                        } else {
+                            cx.action(RoomHistoryAction::Jump {room, event});
+                        }
                         self.request_close(cx);
                     }
                 }
@@ -964,6 +972,26 @@ mod tests {
     fn insert(index: &mut HistoryIndex, value: serde_json::Value) {
         index.insert_value(value, &BTreeMap::new(), false);
     }
+    #[test]
+    fn history_result_keeps_thread_navigation_after_an_edit() {
+        let mut index = HistoryIndex::default();
+        let mut reply = message("$reply", "original", 1);
+        reply["content"]["m.relates_to"] = serde_json::json!({
+            "rel_type":"m.thread", "event_id":"$root",
+            "is_falling_back":true, "m.in_reply_to":{"event_id":"$root"}
+        });
+        let mut edit = message("$edit", "* changed", 2);
+        edit["content"]["m.relates_to"] = serde_json::json!({"rel_type":"m.replace","event_id":"$reply"});
+        edit["content"]["m.new_content"] = serde_json::json!({"msgtype":"m.text","body":"changed"});
+        for event in [edit, reply, message("$root", "top level", 0)] {
+            index.insert_value(event, &BTreeMap::new(), false);
+        }
+        let replies = index.results("changed", HistoryFilter::Messages, None);
+        assert_eq!(replies[0].id.as_str(), "$reply");
+        assert!(replies[0].thread_reply);
+        assert!(!index.results("top level", HistoryFilter::Messages, None)[0].thread_reply);
+    }
+
     #[test]
     fn backwards_pages_apply_latest_authorized_edit_and_deduplicate() {
         let mut index = HistoryIndex::default();
