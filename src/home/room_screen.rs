@@ -2441,12 +2441,45 @@ impl RoomScreen {
                 TimelineUpdate::NewItems { new_items, changed_indices, is_append, clear_cache } => {
                     // Membership events arrive after the initial information panel fetch.
                     // Refresh only for newly observed changes, retaining invitation state.
-                    let membership_changed = new_items.iter().any(|item| {
-                        item.as_event().is_some_and(|event| {
-                            matches!(event.content(), TimelineItemContent::MembershipChange(_) | TimelineItemContent::ProfileChange(_))
-                                && !tl.items.iter().any(|old| old.as_event().is_some_and(|prior| prior.event_id() == event.event_id()))
-                        })
-                    });
+                    let scan = if clear_cache {
+                        0..new_items.len()
+                    } else {
+                        changed_indices.start.min(new_items.len())..changed_indices.end.min(new_items.len())
+                    };
+                    let mut prior_membership_ids: Option<std::collections::HashSet<&matrix_sdk::ruma::EventId>> = None;
+                    let membership_changed = new_items
+                        .iter()
+                        .skip(scan.start)
+                        .take(scan.len())
+                        .any(|item| {
+                            item.as_event().is_some_and(|event| {
+                                matches!(
+                                    event.content(),
+                                    TimelineItemContent::MembershipChange(_) | TimelineItemContent::ProfileChange(_)
+                                ) && {
+                                    let ids = prior_membership_ids.get_or_insert_with(|| {
+                                        tl.items
+                                            .iter()
+                                            .filter_map(|old| old.as_event())
+                                            .filter(|prior| {
+                                                matches!(
+                                                    prior.content(),
+                                                    TimelineItemContent::MembershipChange(_)
+                                                        | TimelineItemContent::ProfileChange(_)
+                                                )
+                                            })
+                                            .filter_map(|prior| prior.event_id())
+                                            .collect()
+                                    });
+                                    match event.event_id() {
+                                        Some(id) => !ids.contains(id),
+                                        None => !tl.items.iter().any(|old| {
+                                            old.as_event().is_some_and(|prior| prior.event_id().is_none())
+                                        }),
+                                    }
+                                }
+                            })
+                        });
                     if membership_changed {
                         // The composer keeps its own member snapshot. Refresh it
                         // along with the information sidebar when people join,

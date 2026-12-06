@@ -6987,12 +6987,14 @@ async fn timeline_subscriber_handler(
             let is_progress_only = num_progress_updates == num_updates;
 
             if num_updates > 0 {
-                #[cfg(feature = "agent_chat")]
-                if !is_progress_only {for event in timeline_items.iter().filter_map(|item| item.as_event()) {crate::agent_chat::approval_runtime::ingest(&timeline.room().client(), &room_id, event);}}
                 // The messages that arrived or changed, and every one when the
                 // whole timeline may have changed.
                 if !is_progress_only {
                     let first = if clear_cache { 0 } else { index_of_first_change };
+                    #[cfg(feature = "agent_chat")]
+                    for event in timeline_items.iter().skip(first).filter_map(|item| item.as_event()) {
+                        crate::agent_chat::approval_runtime::ingest(&timeline.room().client(), &room_id, event);
+                    }
                     // The card on that message and the notice drop the offer,
                     // and show what they say of a message that this timeline
                     // has now read whom it is for.

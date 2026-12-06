@@ -199,18 +199,49 @@ impl Sender {
                         ..
                     }
                 );
-                let update = match update {
-                    TimelineUpdate::NewItems {
-                        new_items,
-                        is_append,
-                        ..
-                    } => TimelineUpdate::NewItems {
+                let update = match (previous, update) {
+                    (
+                        TimelineUpdate::NewItems {
+                            new_items: prev_items,
+                            changed_indices: prev_changed,
+                            ..
+                        },
+                        TimelineUpdate::NewItems {
+                            new_items,
+                            changed_indices: next_changed,
+                            is_append,
+                            ..
+                        },
+                    ) => {
+                        let same_prefix = !clear_cache
+                            && (new_items.len() == prev_items.len()
+                                || (is_append && new_items.len() >= prev_items.len()));
+                        let changed_indices = if same_prefix {
+                            merge_changed_indices(prev_changed, next_changed, new_items.len())
+                        } else {
+                            0..new_items.len()
+                        };
+                        TimelineUpdate::NewItems {
+                            changed_indices,
+                            new_items,
+                            clear_cache,
+                            is_append: was_append || is_append,
+                        }
+                    }
+                    (
+                        _,
+                        TimelineUpdate::NewItems {
+                            new_items,
+                            is_append,
+                            ..
+                        },
+                    ) => TimelineUpdate::NewItems {
                         changed_indices: 0..new_items.len(),
                         new_items,
                         clear_cache,
                         is_append: was_append || is_append,
                     },
-                    TimelineUpdate::LocalEchoProgress { new_items } => TimelineUpdate::NewItems {
+                    (_, TimelineUpdate::LocalEchoProgress { new_items }) => TimelineUpdate::NewItems {
                         changed_indices: 0..new_items.len(),
                         new_items,
                         clear_cache,
@@ -226,6 +257,22 @@ impl Sender {
         }
     }
 }
+fn merge_changed_indices(
+    prev: std::ops::Range<usize>,
+    next: std::ops::Range<usize>,
+    len: usize,
+) -> std::ops::Range<usize> {
+    let prev = prev.start.min(len)..prev.end.min(len);
+    let next = next.start.min(len)..next.end.min(len);
+    if prev.is_empty() {
+        next
+    } else if next.is_empty() {
+        prev
+    } else {
+        prev.start.min(next.start)..prev.end.max(next.end)
+    }
+}
+
 impl Receiver {
     pub(crate) fn identity(&self) -> usize {
         self.0.lock().unwrap().identity
@@ -290,6 +337,15 @@ mod tests {
             is_append: append,
         }
     }
+    #[test]
+    fn merged_changed_indices_preserve_incremental_bounds_without_shrinking_or_prepending() {
+        assert_eq!(merge_changed_indices(10..11, 11..12, 12), 10..12);
+        assert_eq!(merge_changed_indices(10..11, 10..11, 11), 10..11);
+        assert_eq!(merge_changed_indices(0..0, 5..6, 6), 5..6);
+        assert_eq!(merge_changed_indices(5..6, 0..0, 6), 5..6);
+        assert_eq!(merge_changed_indices(8..15, 9..12, 10), 8..10);
+    }
+
     #[test]
     fn content_bursts_keep_one_snapshot_and_append_semantics() {
         let (tx, rx) = channel();
