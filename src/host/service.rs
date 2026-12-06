@@ -426,6 +426,7 @@ mod tests {
 
     /// Exercise real SDK session restoration and broker account gates without
     /// starting a kernel, contacting a homeserver or writing a user profile.
+    #[cfg(any(feature = "octos-local", feature = "octos-remote"))]
     #[tokio::test]
     async fn matrix_login_restore_switch_and_logout_bind_and_revoke_assistant_contexts() {
         use octosense_app_peers::{broker::{BoxFuture, Broker, BrokerConfig, Connector, Link}, ContextSpec};
