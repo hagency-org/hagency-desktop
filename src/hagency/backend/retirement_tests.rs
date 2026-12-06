@@ -91,13 +91,9 @@ impl Fixture {
             native: tokio::sync::Mutex::new(None),
             remote: Mutex::new(None),
             native_retirement: Mutex::new(None),
-            #[cfg(feature = "resource-adoption")]
             current_initialization: Mutex::new(None),
-            #[cfg(feature = "resource-adoption")]
             setup_pending: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(feature = "resource-adoption")]
             activation: Default::default(),
-            #[cfg(feature = "resource-adoption")]
             allocations: Default::default(),
             #[cfg(feature = "shared-execution")]
             shared: Default::default(),
