@@ -802,11 +802,16 @@ impl Progress {
         }
     }
 }
+const MAX_COMMAND_WEIGHT: usize = 64 * 1024;
+
 struct ByteCount(usize);
 
 impl std::io::Write for ByteCount {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.0 = self.0.saturating_add(bytes.len());
+        if self.0 > MAX_COMMAND_WEIGHT {
+            return Err(std::io::Error::other("domain command exceeds 64 KiB"));
+        }
         Ok(bytes.len())
     }
 
@@ -817,23 +822,42 @@ impl std::io::Write for ByteCount {
 
 fn weight(value: &impl Serialize) -> Result<u32, Error> {
     let mut count = ByteCount(0);
-    serde_json::to_writer(&mut count, value)?;
-    let len = count.0;
-    if len > 64 * 1024 {
-        return Err(hagency_core::InvalidInput("domain command exceeds 64 KiB").into());
+    if let Err(error) = serde_json::to_writer(&mut count, value) {
+        if count.0 > MAX_COMMAND_WEIGHT {
+            return Err(hagency_core::InvalidInput("domain command exceeds 64 KiB").into());
+        }
+        return Err(error.into());
     }
-    Ok(len.max(1) as u32)
+    Ok(count.0.max(1) as u32)
 }
 #[test]
 fn command_weight_counts_encoded_bytes_up_to_the_queue_limit() {
+    struct UnreachedAfterLimit;
+    impl Serialize for UnreachedAfterLimit {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            panic!("oversized command must short-circuit before serializing trailing fields");
+        }
+    }
+    struct FailingSerialize;
+    impl Serialize for FailingSerialize {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("broken payload"))
+        }
+    }
+
     let value = ("引号", "\n", vec![1, 23]);
     assert_eq!(
         weight(&value).unwrap() as usize,
         serde_json::to_vec(&value).unwrap().len()
     );
-    let limit = 64 * 1024;
+    let limit = MAX_COMMAND_WEIGHT;
     assert_eq!(weight(&"a".repeat(limit - 2)).unwrap() as usize, limit);
-    assert!(weight(&"a".repeat(limit - 1)).is_err());
+    assert!(matches!(weight(&"a".repeat(limit - 1)), Err(Error::Invalid(_))));
+    assert!(matches!(
+        weight(&("a".repeat(limit), UnreachedAfterLimit)),
+        Err(Error::Invalid(_))
+    ));
+    assert!(!matches!(weight(&FailingSerialize), Err(Error::Invalid(_))));
 }
 
 fn writer_time() -> Result<u64, Error> {
