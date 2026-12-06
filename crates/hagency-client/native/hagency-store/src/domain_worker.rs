@@ -802,13 +802,40 @@ impl Progress {
         }
     }
 }
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn weight(value: &impl Serialize) -> Result<u32, Error> {
-    let len = serde_json::to_vec(value)?.len();
+    let mut count = ByteCount(0);
+    serde_json::to_writer(&mut count, value)?;
+    let len = count.0;
     if len > 64 * 1024 {
         return Err(hagency_core::InvalidInput("domain command exceeds 64 KiB").into());
     }
     Ok(len.max(1) as u32)
 }
+#[test]
+fn command_weight_counts_encoded_bytes_up_to_the_queue_limit() {
+    let value = ("引号", "\n", vec![1, 23]);
+    assert_eq!(
+        weight(&value).unwrap() as usize,
+        serde_json::to_vec(&value).unwrap().len()
+    );
+    let limit = 64 * 1024;
+    assert_eq!(weight(&"a".repeat(limit - 2)).unwrap() as usize, limit);
+    assert!(weight(&"a".repeat(limit - 1)).is_err());
+}
+
 fn writer_time() -> Result<u64, Error> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
