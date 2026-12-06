@@ -186,7 +186,6 @@ pub(super) enum ActivationTask {
     Empty,
     #[cfg_attr(not(any(test, feature = "resource-adoption")), allow(dead_code))]
     Running(tokio::task::JoinHandle<Result<CurrentProfileSelection, String>>),
-    #[cfg_attr(not(any(test, feature = "resource-adoption")), allow(dead_code))]
     Complete(Result<CurrentProfileSelection, String>),
 }
 impl Service {
@@ -325,7 +324,6 @@ impl Service {
         }
         result
     }
-    #[cfg(any(test, feature = "resource-adoption"))]
     pub(super) async fn await_activation(
         task: &mut ActivationTask,
     ) -> Result<CurrentProfileSelection, String> {
