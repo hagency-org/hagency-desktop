@@ -272,6 +272,10 @@ fn nonce() -> u64 {
 fn string<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or("")
 }
+// Additional pool rooms support owner inspection and departure only.
+fn supports_owner_pause(binding_id: &str) -> bool {
+    !binding_id.is_empty() && !binding_id.starts_with("srb_")
+}
 fn current_completion(active: bool, identity: &str, request: u64, done: &Completed) -> bool {
     active && done.identity == identity && done.request == request
 }
@@ -2122,6 +2126,7 @@ impl HagencyPanel {
             .set_enabled(cx, can_retire && !self.busy);
         let selected_binding = self.selected(cx, ids!(bindings), &self.bindings);
         let state = selected_binding.as_ref().map(|b| string(b, "state"));
+        let can_pause_binding = selected_binding.as_ref().is_some_and(|b| supports_owner_pause(string(b, "id")));
         self.view.button(cx,ids!(open_binding_chat)).set_enabled(cx,selected_binding.as_ref().is_some_and(|b|string(b,"state")=="active" && !string(b,"roomId").is_empty()) && !self.busy);
         let project_binding = selected_binding.as_ref().is_some_and(|b| b["projectId"].as_str().is_some_and(|id| !id.is_empty()) && string(b,"scopeKind") != "owner_direct");
         self.view.view(cx, ids!(reply_policy)).set_visible(cx, project_binding);
@@ -2133,8 +2138,8 @@ impl HagencyPanel {
             self.view.label(cx, ids!(room_roster)).set_text(cx, crate::i18n::tr("This is your private chat with the Agent. Open its chat information to view members."));
         }
         for (id, enabled) in [
-            (ids!(pause_binding), state == Some("active")),
-            (ids!(resume_binding), state == Some("suspended")),
+            (ids!(pause_binding), can_pause_binding && state == Some("active")),
+            (ids!(resume_binding), can_pause_binding && state == Some("suspended")),
             (
                 ids!(leave_binding),
                 state.is_some_and(|s| s != "left" && s != "leaving")
@@ -2176,8 +2181,11 @@ impl HagencyPanel {
         let selected_retired = selected_agent.as_ref().is_some_and(agent_is_retired);
         self.view.view(cx, ids!(retirement_section)).set_visible(cx, setup_visible && !selected_retired);
         self.view.view(cx, ids!(room_service_actions)).set_visible(cx, setup_visible);
-        for id in [ids!(room_danger_heading), ids!(leave_confirm), ids!(leave_binding), ids!(pause_binding), ids!(resume_binding)] {
+        for id in [ids!(room_danger_heading), ids!(leave_confirm), ids!(leave_binding)] {
             self.view.widget(cx, id).set_visible(cx, setup_visible);
+        }
+        for id in [ids!(pause_binding), ids!(resume_binding)] {
+            self.view.widget(cx, id).set_visible(cx, setup_visible && can_pause_binding);
         }
         self.view.view(cx, ids!(policy_room_holder)).set_visible(cx, policy_visible && layer != 0);
         let binding_index = self.view.drop_down(cx, ids!(bindings)).selected_item();
@@ -4020,7 +4028,7 @@ impl Widget for HagencyPanel {
                 }
                 if row.button(cx,ids!(room_toggle)).clicked(actions) && let Some(agent_id)=self.agent(cx) {
                     let paused=binding["ownerServicePaused"] == true;
-                    if !paused && binding["state"] != "active" {return;}
+                    if !supports_owner_pause(binding_id) || (!paused && binding["state"] != "active") {return;}
                     self.run(cx,Target::ServiceRoomChanged,Command::Binding{agent_id,binding_id:string(binding,"id").into(),action:if paused {BindingAction::Resume} else {BindingAction::Pause}});
                     return;
                 }
@@ -4776,6 +4784,9 @@ impl Widget for HagencyPanel {
                     return;
                 }
                 if let (Some(agent_id), Some(binding_id)) = (self.agent(cx), self.binding(cx)) {
+                    if !matches!(action, BindingAction::Leave) && !supports_owner_pause(&binding_id) {
+                        return;
+                    }
                     self.run(
                         cx,
                         Target::BindingChanged,
@@ -4966,10 +4977,12 @@ impl Widget for HagencyPanel {
                     let name=self.binding_label(cx,binding);
                     row.label(cx,ids!(room_name)).set_text(cx,&name);
                     let paused=binding["ownerServicePaused"] == true;
-                    let status=if paused {"Paused · requests receive a pause notice"} else if binding["state"] == "pending" {"Joining…"} else if binding["state"] != "active" {"Unavailable · check membership and permissions"} else if !self.runtime_room_active {"Service stopped on this device"} else if array(&self.agent_service_state["service"],"problems").iter().any(|p|string(p,"bindingId")==string(binding,"id")) {"Waiting to retry · check service status"} else {"Enabled · limits and permissions apply"};
+                    let status=if paused {"Paused · requests receive a pause notice"} else if matches!(binding["state"].as_str(), Some("pending" | "joining")) {"Joining…"} else if binding["state"] != "active" {"Unavailable · check membership and permissions"} else if !self.runtime_room_active {"Service stopped on this device"} else if array(&self.agent_service_state["service"],"problems").iter().any(|p|string(p,"bindingId")==string(binding,"id")) {"Waiting to retry · check service status"} else {"Enabled · limits and permissions apply"};
                     row.label(cx,ids!(room_status)).set_text(cx,crate::i18n::tr(status));
                     row.button(cx,ids!(room_toggle)).set_text(cx,crate::i18n::tr(if paused {"Resume"} else {"Pause"}));
-                    row.button(cx,ids!(room_toggle)).set_enabled(cx,!self.busy && (paused || binding["state"] == "active"));
+                    let can_pause = supports_owner_pause(string(binding, "id"));
+                    row.button(cx,ids!(room_toggle)).set_visible(cx,can_pause);
+                    row.button(cx,ids!(room_toggle)).set_enabled(cx,can_pause && !self.busy && (paused || binding["state"] == "active"));
                     let mut button=row.button(cx,ids!(room_toggle));
                     if paused {script_apply_eval!(cx,button,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_PLAY}});} else {script_apply_eval!(cx,button,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_PAUSE}});}
                     row.draw_all(cx,scope);
@@ -6179,6 +6192,14 @@ mod tests {
         panel.view.drop_down(&mut cx,ids!(bindings)).set_selected_item(&mut cx,2);
         panel.sync_navigation(&mut cx);
         assert!(panel.view.button(&mut cx,ids!(room_roster_check)).visible());
+        panel.bindings[1]["id"] = "srb_extra".into();
+        panel.view.check_box(&mut cx, ids!(leave_confirm)).set_active(&mut cx, true, Animate::No);
+        panel.sync_navigation(&mut cx);
+        assert!(!panel.view.button(&mut cx,ids!(pause_binding)).visible());
+        assert!(!panel.view.button(&mut cx,ids!(pause_binding)).borrow().unwrap().enabled());
+        assert!(!panel.view.button(&mut cx,ids!(resume_binding)).visible());
+        assert!(panel.view.button(&mut cx,ids!(leave_binding)).borrow().unwrap().enabled());
+        assert!(panel.view.button(&mut cx,ids!(open_binding_chat)).borrow().unwrap().enabled());
 
     }
     #[test]
