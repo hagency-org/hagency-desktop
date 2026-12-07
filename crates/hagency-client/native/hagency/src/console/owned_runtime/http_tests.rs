@@ -34,6 +34,8 @@ struct WireState {
     epoch: i64,
     restore_scope: bool,
     binding_states: BTreeMap<String, String>,
+    /// The owner retired the Agent: the server reads its state as "retired".
+    agent_retired: bool,
     no_messages: bool,
     device_generation: i64,
     restart_busy_remaining: usize,
@@ -76,7 +78,7 @@ impl WireState {
             ),
             "/hagency/api/v1/agents/agent-a" if self.restore_scope => (
                 200,
-                json!({"agent":{"id":"agent-a","ownerUserId":"uid","puppetMxid":"@agent:test","displayName":"Fixture","state":"active","generation":1,"executionDeviceId":"device-a","ownerDirectRoomId":"!room-a:test"}}),
+                json!({"agent":{"id":"agent-a","ownerUserId":"uid","puppetMxid":"@agent:test","displayName":"Fixture","state":if self.agent_retired {"retired"} else {"active"},"generation":1,"executionDeviceId":"device-a","ownerDirectRoomId":"!room-a:test"}}),
             ),
             "/hagency/api/v1/agents/agent-a/bindings" if self.restore_scope => (
                 200,
@@ -1383,6 +1385,75 @@ async fn typed_http_runtime_intent_positive_restore_child() {
             .is_empty()
     );
     drop(options_lock);
+    // A retired Agent never runs again: its service ends by itself without a
+    // Stop, its intent is gone so a restart does not start it, and a start is
+    // refused. It used to be asked about every 2 seconds for as long as the
+    // device ran.
+    stopped
+        .execute(Command::Local {
+            agent_id: "agent-a".into(),
+            action: LocalAction::StartAgentService,
+            input: Some(json!({})),
+            binding_id: None,
+            requester: None,
+        })
+        .await
+        .unwrap();
+    wait_binding(&stopped, &state, "binding-a", true).await;
+    state.lock().unwrap().agent_retired = true;
+    let mut status = Value::Null;
+    let ended = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            status = stopped
+                .execute(Command::Local {
+                    agent_id: "agent-a".into(),
+                    action: LocalAction::AgentServiceStatus,
+                    input: None,
+                    binding_id: None,
+                    requester: None,
+                })
+                .await
+                .unwrap();
+            if status["service"]["enabled"] == false && status["service"]["watcherRunning"] == false {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the retired Agent's service did not end: {status}");
+    wait_binding(&stopped, &state, "binding-a", false).await;
+    let agent_reads = |state: &Arc<StdMutex<WireState>>| {
+        state
+            .lock()
+            .unwrap()
+            .paths
+            .iter()
+            .filter(|path| path.split('?').next() == Some("/hagency/api/v1/agents/agent-a"))
+            .count()
+    };
+    let reads_after_end = agent_reads(&state);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(agent_reads(&state), reads_after_end, "an ended service asks the server nothing more");
+    assert!(
+        stopped.restore_runtime_intents().await.unwrap()["recoveries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        stopped
+            .execute(Command::Local {
+                agent_id: "agent-a".into(),
+                action: LocalAction::StartAgentService,
+                input: Some(json!({})),
+                binding_id: None,
+                requester: None,
+            })
+            .await
+            .is_err(),
+        "a retired Agent is not started again"
+    );
     stopped.shutdown().await;
     server.abort();
     let _ = server.await;
