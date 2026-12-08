@@ -213,10 +213,12 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
     mod.widgets.WorkReview = #(WorkReview::register_widget(vm)) {
+        ..mod.widgets.RoundedView
         width: Fill {max: 680} height: Fill {max: 680} flow: Down
         margin: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(CAPTION_PADDING) + 12 left: 20 right: 20 bottom: 20}
         padding: 16 spacing: 12
-        show_bg: true draw_bg.color: mod.widgets.RINX_SURFACE
+        show_bg: true
+        draw_bg +: {color: mod.widgets.RINX_SURFACE border_radius: 6.0 border_size: 0.0}
         View {width: Fill height: Fit flow: Right spacing: 12
             Label {width: Fill height: Fit flow: Flow.Right{wrap:true} text:#(crate::i18n::tr("Review original task records")) i18n_text:"Review original task records" draw_text.color:mod.widgets.RINX_INK}
             close := Button {text:#(crate::i18n::tr("Close")) i18n_text:"Close"}
