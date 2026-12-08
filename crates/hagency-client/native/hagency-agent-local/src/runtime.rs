@@ -5,8 +5,9 @@ use crate::{Ledger, RequestPolicy, Reservation, Scope, ToolPolicy, ToolProposal,
 use hagency_runtime::{acp, antigravity, claude, octos};
 use serde_json::Value;
 use std::{
-    path::Path,
-    time::{Duration, Instant},
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime},
 };
 pub mod antigravity_turn;
 mod claude_controls;
@@ -1016,7 +1017,7 @@ impl Session {
                         meta,
                     })
                     .await
-                    .map_err(|_| Error::Protocol("Antigravity session open"))?;
+                    .map_err(|error| antigravity_session_open_error(error, profile))?;
                 }
                 antigravity_apply_model_and_effort(wire, profile).await?;
                 *bound = Some(scope.clone());
@@ -1709,9 +1710,72 @@ pub struct AntigravityProbe {
     pub models: Vec<antigravity::DiscoveredModel>,
 }
 
+/// Where probes keep their app data, relative to the Gemini directory (`agy`
+/// refuses an absolute `--app-data-dir`). Each probe gets its own directory
+/// inside, removed once the probe's process has ended.
+const ANTIGRAVITY_PROBE_DATA: &str = "hagency-probe";
+/// A probe ends within 15 s; a directory this old was left by a probe whose
+/// process was killed before it could clean up, and the next probe removes it.
+const ANTIGRAVITY_PROBE_STALE: Duration = Duration::from_secs(600);
+
+/// The app-data directory of one probe. `agy acp` keeps every `session/new` as a
+/// saved conversation and 1.5.x offers no `session/delete`, so a probe run in the
+/// user's own app data left an empty "(untitled)" conversation in
+/// `agy conversations list` each time. In its own directory the conversation,
+/// logs and caches go away with the directory.
+struct AntigravityProbeData {
+    relative: String,
+    path: PathBuf,
+    parent: PathBuf,
+}
+
+impl AntigravityProbeData {
+    fn new(gemini: &Path) -> Result<Self> {
+        let parent = gemini.join(ANTIGRAVITY_PROBE_DATA);
+        remove_stale_probe_data(&parent, SystemTime::now());
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).map_err(|_| Error::Unknown)?;
+        let name: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        Ok(Self {
+            relative: format!("{ANTIGRAVITY_PROBE_DATA}/{name}"),
+            path: parent.join(name),
+            parent,
+        })
+    }
+}
+
+impl Drop for AntigravityProbeData {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+        // Only succeeds once no other probe is using it.
+        let _ = std::fs::remove_dir(&self.parent);
+    }
+}
+
+fn remove_stale_probe_data(parent: &Path, now: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= ANTIGRAVITY_PROBE_STALE);
+        if stale {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Probe `agy acp --stdio --sandbox --disable-telemetry` via ACP v1 `initialize` +
 /// `session/new` (and best-effort `session/close` + `session/delete`) to verify
-/// authentication readiness and discover the live model/effort catalog.
+/// authentication readiness and discover the live model/effort catalog. The probe
+/// runs in its own app-data directory, so it leaves no conversation behind.
 pub async fn antigravity_probe(
     binary: &Path,
     home: &Path,
@@ -1727,11 +1791,16 @@ pub async fn antigravity_probe(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    if let Some(config) = config {
-        if !antigravity_uses_default_config(home, config) {
+    let gemini = match config {
+        Some(config) if !antigravity_uses_default_config(home, config) => {
             command.arg("--gemini-dir").arg(config);
+            config.to_path_buf()
         }
-    }
+        _ => home.join(".gemini"),
+    };
+    // Dropped after the process has been ended below, or on any early return.
+    let probe_data = AntigravityProbeData::new(&gemini)?;
+    command.arg("--app-data-dir").arg(&probe_data.relative);
     for name in [
         "USER",
         "PATH",
@@ -1837,19 +1906,78 @@ pub async fn antigravity_probe(
         .and_then(|r| r);
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    drop(probe_data);
     result
+}
+
+/// Every turn, wake-up and service start checks the Antigravity sign-in, and each
+/// check starts its own `agy acp`. A confirmed sign-in is reused for this long. A
+/// missing one is never kept, so signing in counts at the next check; signing out
+/// shows at the latest when the session itself is refused.
+const ANTIGRAVITY_SIGN_IN_REUSE: Duration = Duration::from_secs(300);
+
+/// Confirmed sign-ins by CLI, home and config directory.
+#[derive(Default)]
+struct SignIns(Vec<((PathBuf, PathBuf, PathBuf), Instant)>);
+
+impl SignIns {
+    fn confirmed(&mut self, key: &(PathBuf, PathBuf, PathBuf), now: Instant) -> bool {
+        self.0.retain(|(_, at)| now.saturating_duration_since(*at) < ANTIGRAVITY_SIGN_IN_REUSE);
+        self.0.iter().any(|(known, _)| known == key)
+    }
+    fn record(&mut self, key: (PathBuf, PathBuf, PathBuf), authenticated: bool, now: Instant) {
+        self.0.retain(|(known, _)| *known != key);
+        if authenticated {
+            self.0.push((key, now));
+        }
+    }
+}
+
+static ANTIGRAVITY_SIGN_INS: Mutex<SignIns> = Mutex::new(SignIns(Vec::new()));
+
+/// A session refused for a missing sign-in reads as the sign-in check would have
+/// put it, and ends any sign-in `antigravity_account` was still reusing.
+fn antigravity_session_open_error(error: acp::Error, profile: &Profile) -> Error {
+    match error {
+        acp::Error::Rpc {
+            code: acp::error_code::AUTHENTICATION_REQUIRED,
+            ..
+        } => {
+            if let Ok(mut known) = ANTIGRAVITY_SIGN_INS.lock() {
+                let key = (
+                    profile.executable.clone(),
+                    profile.home.clone(),
+                    profile.codex_home.clone(),
+                );
+                known.record(key, false, Instant::now());
+            }
+            Error::Profile("dedicated owner provider login required")
+        }
+        _ => Error::Protocol("Antigravity session open"),
+    }
 }
 
 /// Public auth readiness check for a local Antigravity CLI installation.
 pub async fn antigravity_account(binary: &Path, home: &Path, config: &Path) -> Result<bool> {
+    let key = (binary.to_path_buf(), home.to_path_buf(), config.to_path_buf());
+    if ANTIGRAVITY_SIGN_INS
+        .lock()
+        .is_ok_and(|mut known| known.confirmed(&key, Instant::now()))
+    {
+        return Ok(true);
+    }
     let config_opt = if antigravity_uses_default_config(home, config) {
         None
     } else {
         Some(config)
     };
-    antigravity_probe(binary, home, config_opt)
-        .await
-        .map(|probe| probe.authenticated)
+    let authenticated = antigravity_probe(binary, home, config_opt)
+        .await?
+        .authenticated;
+    if let Ok(mut known) = ANTIGRAVITY_SIGN_INS.lock() {
+        known.record(key, authenticated, Instant::now());
+    }
+    Ok(authenticated)
 }
 fn claude_initialize_error(error: claude::session::Error) -> Error {
     match error {
@@ -3170,5 +3298,126 @@ read rest"#,
         ] {
             assert!(managed_reference(&reference).is_none());
         }
+    }
+    /// Stands in for `agy acp`: like 1.5.24 it saves every new session as a
+    /// conversation under its app data and offers no `session/delete`.
+    #[cfg(unix)]
+    const SAVING_AGY: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+def flag(name):
+    return args[args.index(name) + 1] if name in args else None
+data = flag('--app-data-dir') or 'antigravity-cli'
+if os.path.isabs(data):
+    sys.exit(7)
+gemini = flag('--gemini-dir') or os.path.join(os.environ['HOME'], '.gemini')
+saved = os.path.join(gemini, data, 'conversations')
+os.makedirs(saved, exist_ok=True)
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message.get('method')
+    if method == 'initialize':
+        result = {'protocolVersion': 1, 'agentCapabilities': {'sessionCapabilities': {'close': {}}},
+                  'agentInfo': {'name': 'antigravity', 'version': '1.5.24'}}
+    elif method == 'session/new':
+        session = 'probe-%d' % os.getpid()
+        open(os.path.join(saved, session + '.db'), 'w').close()
+        result = {'sessionId': session, 'models': {'availableModels': [
+            {'modelId': 'gemini-4-neon-high', 'name': 'Gemini 4 Neon (High)'}]}}
+    elif method == 'session/close':
+        result = {}
+    else:
+        continue
+    print(json.dumps({'jsonrpc': '2.0', 'id': message.get('id'), 'result': result}), flush=True)
+"#;
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_probes_leave_no_conversation_behind() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let mine = home.join(".gemini/antigravity-cli/conversations");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::write(mine.join("mine.db"), "").unwrap();
+        let agy = root.path().join("agy");
+        std::fs::write(&agy, SAVING_AGY).unwrap();
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = root.path().join("config");
+        std::fs::create_dir(&config).unwrap();
+        for config in [None, Some(config.as_path())] {
+            for _ in 0..3 {
+                let probe = antigravity_probe(&agy, &home, config).await.unwrap();
+                assert!(probe.authenticated);
+                assert_eq!(probe.models.len(), 1);
+            }
+        }
+        // The user's own conversations are untouched, and no probe data stays.
+        let left: Vec<_> = std::fs::read_dir(&mine).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["mine.db"]);
+        assert!(!home.join(".gemini").join(ANTIGRAVITY_PROBE_DATA).exists());
+        assert!(!config.join(ANTIGRAVITY_PROBE_DATA).exists());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn only_old_probe_directories_are_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join(ANTIGRAVITY_PROBE_DATA);
+        std::fs::create_dir_all(parent.join("left/conversations")).unwrap();
+        std::fs::write(parent.join("left/conversations/a.db"), "").unwrap();
+        std::fs::write(parent.join("note"), "").unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep"), "").unwrap();
+        std::os::unix::fs::symlink(&outside, parent.join("link")).unwrap();
+        // A probe still running keeps its directory.
+        remove_stale_probe_data(&parent, SystemTime::now());
+        assert!(parent.join("left/conversations/a.db").exists());
+        // Once old, it goes; files and links in the folder are not followed.
+        remove_stale_probe_data(&parent, SystemTime::now() + ANTIGRAVITY_PROBE_STALE);
+        assert!(!parent.join("left").exists());
+        assert!(parent.join("note").exists());
+        assert!(outside.join("keep").exists());
+        // A missing folder is nothing to do.
+        remove_stale_probe_data(&root.path().join("missing"), SystemTime::now());
+    }
+    #[test]
+    fn a_sign_in_is_reused_for_a_while_and_a_missing_one_never() {
+        let key = |name: &str| (PathBuf::from(name), PathBuf::from("/home"), PathBuf::from("/config"));
+        let mut known = SignIns::default();
+        let now = Instant::now();
+        assert!(!known.confirmed(&key("agy"), now));
+        known.record(key("agy"), true, now);
+        assert!(known.confirmed(&key("agy"), now + ANTIGRAVITY_SIGN_IN_REUSE - Duration::from_secs(1)));
+        assert!(!known.confirmed(&key("other"), now));
+        assert!(!known.confirmed(&key("agy"), now + ANTIGRAVITY_SIGN_IN_REUSE));
+        known.record(key("agy"), true, now);
+        known.record(key("agy"), false, now);
+        assert!(!known.confirmed(&key("agy"), now));
+    }
+    #[test]
+    fn a_session_refused_for_sign_in_asks_for_the_sign_in() {
+        let profile = Profile {
+            executable: PathBuf::from("/refused/agy"),
+            home: PathBuf::from("/refused/home"),
+            codex_home: PathBuf::from("/refused/config"),
+            cwd: PathBuf::from("/refused"),
+            model: String::new(),
+            effort: String::new(),
+            shared_auth: true,
+            web_search: false,
+        };
+        let key = (profile.executable.clone(), profile.home.clone(), profile.codex_home.clone());
+        ANTIGRAVITY_SIGN_INS.lock().unwrap().record(key.clone(), true, Instant::now());
+        let refused = acp::Error::Rpc { code: acp::error_code::AUTHENTICATION_REQUIRED, message: String::new() };
+        assert!(matches!(
+            antigravity_session_open_error(refused, &profile),
+            Error::Profile("dedicated owner provider login required")
+        ));
+        assert!(!ANTIGRAVITY_SIGN_INS.lock().unwrap().confirmed(&key, Instant::now()));
+        let other = acp::Error::Rpc { code: -32603, message: String::new() };
+        assert!(matches!(
+            antigravity_session_open_error(other, &profile),
+            Error::Protocol("Antigravity session open")
+        ));
     }
 }
