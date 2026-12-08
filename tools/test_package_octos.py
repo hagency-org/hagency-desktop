@@ -4,12 +4,55 @@ import importlib.util
 import json
 from pathlib import Path
 import struct
+import subprocess
 import tempfile
 import unittest
 
 spec = importlib.util.spec_from_file_location("package_octos", Path(__file__).with_name("package-octos.py"))
 package = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(package)
+
+
+class CheckoutTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.source = self.root / ".sources/octos"
+        subprocess.run(["git", "init", "--quiet", str(self.root)], check=True)
+        (self.root / "stamp").write_text("outer working tree change\n")
+
+    def test_partial_git_directory_cannot_fall_back_to_outer_repository(self):
+        (self.source / ".git/objects").mkdir(parents=True)
+        with self.assertRaisesRegex(RuntimeError, "repository root") as error:
+            package.prepare_source(package.read_lock(), self.root, offline=True)
+        self.assertIn(f"expected {self.source}", str(error.exception))
+        self.assertIn(f"found {self.root}", str(error.exception))
+
+    def test_dirty_kernel_reports_and_preserves_untracked_files(self):
+        subprocess.run(["git", "init", "--quiet", str(self.source)], check=True)
+        local = self.source / "local-change"
+        local.write_text("keep me\n")
+        with self.assertRaisesRegex(RuntimeError, r"\?\? local-change"):
+            package.prepare_source(package.read_lock(), self.root, offline=True)
+        self.assertEqual(local.read_text(), "keep me\n")
+
+    def test_pinned_checkout_ignores_old_target_and_can_be_reused_offline(self):
+        old = self.root / "target/octos-runtime/src"
+        (old / ".git").mkdir(parents=True)
+        upstream = self.root / "upstream"
+        subprocess.run(["git", "init", "--quiet", str(upstream)], check=True)
+        (upstream / "LICENSE").write_bytes(b"Test license\n")
+        subprocess.run(["git", "-C", str(upstream), "add", "LICENSE"], check=True)
+        subprocess.run(["git", "-C", str(upstream), "-c", "user.name=Test", "-c",
+                        "user.email=test@example.org", "-c", "commit.gpgsign=false",
+                        "commit", "--quiet", "-m", "Kernel fixture"], check=True)
+        revision = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
+        lock = {"url": upstream.as_uri(), "revision": revision}
+        self.assertEqual(package.prepare_source(lock, self.root), self.source)
+        self.assertEqual((self.source / "LICENSE").read_text(), "Test license\n")
+        self.assertEqual(package.prepare_source(lock, self.root, offline=True), self.source)
+        self.assertFalse((old / ".git/HEAD").exists())
 
 
 class PackagingTests(unittest.TestCase):
