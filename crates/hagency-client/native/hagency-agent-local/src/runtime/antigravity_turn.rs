@@ -699,7 +699,11 @@ async fn serve_mcp(
             "serverInfo": { "name": MCP_SERVER_NAME, "version": "1" }
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tools.definitions() })),
+        "tools/list" => {
+            let definitions = tools.definitions();
+            tracing::info!(count = definitions.len(), "Antigravity listed room tools");
+            Ok(json!({ "tools": definitions }))
+        }
         "resources/list" => Ok(json!({ "resources": [] })),
         "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
         "tools/call" => Ok(call_room_tool(&state, tools, &value["params"]).await),
@@ -731,6 +735,8 @@ async fn call_room_tool(
     let Ok(operation) = tools.parse(name, &params["arguments"]) else {
         return text_result(RoomReply::unavailable());
     };
+    let tool = operation.name();
+    tracing::info!(tool, "Antigravity requested a room operation");
     let admission = {
         let locked = state.lock().unwrap_or_else(|e| e.into_inner());
         locked.as_ref().map(|active| {
@@ -746,7 +752,10 @@ async fn call_room_tool(
     };
     tokio::select! { biased;
         _ = cancel.changed() => text_result(RoomReply::unavailable()),
-        reply = queue.call(operation, call_id, Instant::now() + MCP_CALL_WAIT) => text_result(reply),
+        reply = queue.call(operation, call_id, Instant::now() + MCP_CALL_WAIT) => {
+            tracing::info!(tool, failed = reply.is_error(), "Antigravity room operation finished");
+            text_result(reply)
+        },
     }
 }
 

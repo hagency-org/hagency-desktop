@@ -334,7 +334,11 @@ impl antigravity_turn::Capture for SharedAntigravityCapture {
             .ok_or(codex::Error::Unknown)?
             .finish_antigravity(process, stop_reason, evidence, text)
             .await
-            .map_err(|_| codex::Error::Unknown)?;
+            .map_err(|error| {
+                tracing::warn!(code = %store(error).code, ?stop_reason, reply_bytes = text.len(),
+                    "Could not record the Antigravity terminal result");
+                codex::Error::Unknown
+            })?;
         self.receipt = Some(receipt);
         Ok(())
     }
@@ -582,6 +586,8 @@ async fn work(
             .await
         })
         .await?;
+    tracing::info!(room_history = history.is_some(), room_files = files.is_some(),
+        http = process.agent_capabilities().mcp_capabilities.http, "Preparing Antigravity room tools");
     let room_tools = history.as_ref().map(|_| {
         if files.is_some() {
             hagency_runtime::room_tools::RoomTools::history_and_files()
