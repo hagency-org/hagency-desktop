@@ -780,7 +780,11 @@ async fn work(
             "Native messages remain in encrypted local custody"
         );
     }
-    matrix.finish(&result);
+    if result.is_ok() && matches!(&receipt, Ok(Some(r)) if r.state == "unknown") {
+        matrix.finish(&Err(failure(409, "shared_execution_reply_unknown")));
+    } else {
+        matrix.finish(&result);
+    }
     if let Ok(done) = &result {
         let binding = hagency_metering::dashboard::ledger::ExecutionBinding {
             execution_id: call_id,
