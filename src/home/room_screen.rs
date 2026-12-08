@@ -4845,7 +4845,7 @@ pub enum TimelineUpdate {
     ThreadSummaryDetailsFetched {
         thread_root_event_id: OwnedEventId,
         timeline_item_index: usize,
-        num_replies: u32,
+        num_replies: Option<u32>,
         latest_reply_preview_text: Option<String>,
     },
     /// The result of a request to edit a message in this timeline.
@@ -5389,7 +5389,7 @@ struct ItemDrawnStatus {
 
 #[derive(Clone, Debug)]
 struct FetchedThreadSummary {
-    num_replies: u32,
+    num_replies: Option<u32>,
     latest_reply_preview_text: Option<String>,
 }
 impl ItemDrawnStatus {
@@ -7256,7 +7256,7 @@ fn populate_thread_root_summary(
         .as_ref()
         .and_then(|root_id| fetched_thread_summaries.get(root_id));
     let replies_count = fetched_summary
-        .map(|f| f.num_replies)
+        .and_then(|f| f.num_replies)
         .unwrap_or(local_num_replies);
 
     let latest_preview: Cow<str> = match &thread_summary.latest_event {
@@ -7279,10 +7279,9 @@ fn populate_thread_root_summary(
                 Cow::Owned(replaced) => Cow::Owned(replaced),
             }
         }
-        td @ TimelineDetails::Pending | td @ TimelineDetails::Unavailable => {
+        TimelineDetails::Pending | TimelineDetails::Unavailable => {
             fully_drawn = true;
-            if td.is_unavailable()
-                && let Some(thread_root_event_id) = thread_root_event_id.clone()
+            if let Some(thread_root_event_id) = thread_root_event_id.clone()
             {
                 if fetched_summary.is_none()
                     && pending_thread_summary_fetches.insert(thread_root_event_id.clone())
@@ -7294,9 +7293,14 @@ fn populate_thread_root_summary(
                     });
                 }
             }
-            fetched_summary.and_then(|fs| fs.latest_reply_preview_text.as_deref())
-                .unwrap_or("<i>Loading latest reply...</i>")
-                .into()
+            match fetched_summary {
+                None => "<i>Loading latest reply...</i>",
+                Some(summary) => match summary.latest_reply_preview_text.as_deref() {
+                    Some(preview) => preview,
+                    None if summary.num_replies == Some(0) => "",
+                    None => "<i>Unable to load latest reply</i>",
+                },
+            }.into()
         }
         TimelineDetails::Error(_) => {
             fully_drawn = true; // consider this fully drawn since there's no point retrying.
@@ -7305,6 +7309,9 @@ fn populate_thread_root_summary(
     };
 
     let replies_count_text = match replies_count {
+        0 if fetched_summary.is_some_and(|summary| summary.num_replies.is_none()) => {
+            Cow::Borrowed(crate::i18n::tr("Replies"))
+        }
         1 => Cow::Borrowed(crate::i18n::tr("1 reply")),
         n => Cow::Owned(crate::i18n::format("{n} replies", &[("n", (n).to_string())]))
     };

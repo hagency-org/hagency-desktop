@@ -304,6 +304,7 @@ def main():
         ("recovery-room-resume", "crypto_recovery_resume_tests"),
         ("recovery-settings-resume", "recovery_closing_settings"),
         ("matrix-link-navigation", "matrix_links::tests"),
+        ("room-history-results", "home::room_history::tests"),
         ("link-preview", "link_preview"),
         ("linkify", "linkify"),
         ("activity", "shared_permission_notice"),
