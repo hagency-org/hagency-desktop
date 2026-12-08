@@ -16,8 +16,12 @@ npm run verify    # astro check + astro build + tests
 To build for a custom origin or sub-path (for example GitHub Pages):
 
 ```sh
-SITE_URL=https://hagency-org.github.io/hagency-desktop/ npm run build
+SITE_URL=https://hagency-org.github.io/hagency-desktop/ npm run verify
 ```
+
+## GitHub Pages deployment
+
+[`.github/workflows/book-pages.yml`](../.github/workflows/book-pages.yml) verifies `book/` on PRs and deploys `book/dist` to this repository's isolated GitHub Pages sub-path (`https://hagency-org.github.io/hagency-desktop/`, with no `CNAME`, so it never collides with `https://hagency.org/` or sibling repos) on push to `main` or manual `workflow_dispatch`. Set the optional repository variable `BOOK_SITE_URL` only if you later point a dedicated custom subdomain to this repo.
 
 ## Structure
 

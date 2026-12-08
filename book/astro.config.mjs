@@ -1,11 +1,12 @@
 import { defineConfig } from 'astro/config';
 import react from '@astrojs/react';
 
-const site = new URL(process.env.SITE_URL || 'http://localhost:4330');
+const site = new URL(process.env.SITE_URL || 'http://localhost:4330/');
+const base = site.pathname.endsWith('/') ? site.pathname : `${site.pathname}/`;
 
 export default defineConfig({
   site: site.origin,
-  base: site.pathname,
+  base,
   output: 'static',
   integrations: [react()],
   trailingSlash: 'always',

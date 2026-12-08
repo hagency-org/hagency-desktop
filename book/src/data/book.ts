@@ -5,8 +5,12 @@ export type Text = Record<Locale, string>;
 export const b = (en: string, zh: string): Text => ({ en, 'zh-cn': zh });
 export const t = (text: Text, lang: Locale): string => text[lang];
 
-export const asset = (path: string): string =>
-  `${import.meta.env.BASE_URL}${path.replace(/^\/+/, '')}`;
+export const asset = (path: string): string => {
+  const base = import.meta.env.BASE_URL.endsWith('/')
+    ? import.meta.env.BASE_URL
+    : `${import.meta.env.BASE_URL}/`;
+  return `${base}${path.replace(/^\/+/, '')}`;
+};
 
 export const url = (lang: Locale, slug = ''): string =>
   asset(`${lang}/${slug ? `${slug.replace(/^\/+|\/+$/g, '')}/` : ''}`);

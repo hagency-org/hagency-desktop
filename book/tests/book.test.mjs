@@ -107,6 +107,9 @@ test('Deployment + Usage cover tracks, interactive ReactFlow islands, visible pr
 });
 
 test('every local internal href and asset src resolves inside dist', () => {
+  const site = new URL(process.env.SITE_URL || 'http://localhost:4330/');
+  const basePath = site.pathname.endsWith('/') ? site.pathname : `${site.pathname}/`;
+
   const htmlFiles = [];
   function walk(dir) {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -135,9 +138,21 @@ test('every local internal href and asset src resolves inside dist', () => {
       }
       const clean = raw.split('#')[0].split('?')[0];
       if (!clean) continue;
-      const resolved = clean.startsWith('/')
-        ? path.join(distDir, clean.slice(1))
-        : path.resolve(path.dirname(file), clean);
+
+      let resolved;
+      if (clean.startsWith('/')) {
+        if (basePath !== '/') {
+          assert.ok(
+            clean.startsWith(basePath),
+            `Root-absolute path "${raw}" in ${path.relative(distDir, file)} does not include basePath "${basePath}"`,
+          );
+        }
+        const stripped = clean.slice(basePath.length);
+        resolved = path.join(distDir, stripped);
+      } else {
+        resolved = path.resolve(path.dirname(file), clean);
+      }
+
       const exists =
         fs.existsSync(resolved) ||
         fs.existsSync(path.join(resolved, 'index.html'));
