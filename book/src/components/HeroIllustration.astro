@@ -1,0 +1,156 @@
+---
+import { b, t, type Locale } from '@/data/book';
+
+interface Props {
+  lang: Locale;
+}
+
+const { lang } = Astro.props;
+const isZh = lang === 'zh-cn';
+---
+<figure
+  class="hero-diagram"
+  aria-label={t(
+    b(
+      'Diagram of Hagency: Team Matrix rooms connect through Hagency Server to Desktop and local coding CLIs running on your own computer without uploading API keys.',
+      'Hagency 架构插图：团队在加密 Matrix 房间内协作，经由 Hagency Server 连接你本机的 Hagency Desktop 与四大编程 CLI，凭据永不上传。',
+    ),
+    lang,
+  )}
+>
+  <svg
+    viewBox="0 0 548 218"
+    width="548"
+    height="218"
+    role="img"
+    aria-hidden="true"
+  >
+    <defs>
+      <radialGradient id="hero-glow-teal" cx="78%" cy="45%" r="48%">
+        <stop offset="0%" stop-color="var(--teal)" stop-opacity="0.16" />
+        <stop offset="100%" stop-color="var(--teal)" stop-opacity="0" />
+      </radialGradient>
+      <radialGradient id="hero-glow-blue" cx="18%" cy="50%" r="42%">
+        <stop offset="0%" stop-color="var(--blue)" stop-opacity="0.12" />
+        <stop offset="100%" stop-color="var(--blue)" stop-opacity="0" />
+      </radialGradient>
+      <marker id="arr-teal" viewBox="0 0 8 8" refX="6.5" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M1 1.5L6.5 4L1 6.5" fill="none" stroke="var(--teal)" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+      </marker>
+      <marker id="arr-blue" viewBox="0 0 8 8" refX="6.5" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M1 1.5L6.5 4L1 6.5" fill="none" stroke="var(--blue)" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+      </marker>
+    </defs>
+
+    <!-- Subtle ambient glows -->
+    <rect x="0" y="0" width="548" height="218" rx="8" fill="url(#hero-glow-teal)" />
+    <rect x="0" y="0" width="548" height="218" rx="8" fill="url(#hero-glow-blue)" />
+
+    <!-- Subtle dotted background grid -->
+    <pattern id="hero-dots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="0.9" fill="var(--line)" opacity="0.6" />
+    </pattern>
+    <rect x="1" y="1" width="546" height="216" rx="7" fill="url(#hero-dots)" />
+
+    <!-- COLUMN 1: Team & Matrix Rooms -->
+    <g>
+      <rect x="12" y="22" width="142" height="174" rx="7" fill="var(--surface)" stroke="var(--line)" />
+      <rect x="12" y="22" width="142" height="3" rx="1.5" fill="var(--blue)" />
+      <circle cx="25" cy="39" r="3" fill="var(--blue)" />
+      <text x="33" y="42" fill="var(--blue)" font-family="var(--mono)" font-size="8.5" letter-spacing="0.06em">MATRIX · E2EE</text>
+      <text x="23" y="61" fill="var(--text)" font-family="var(--font)" font-size="12.5" font-weight="550">
+        {isZh ? '人类与 Agent 协作房' : 'Team & Agent Rooms'}
+      </text>
+
+      <!-- Mini room rows -->
+      <rect x="22" y="74" width="122" height="24" rx="4" fill="var(--bg-2)" stroke="var(--line-soft)" />
+      <circle cx="32" cy="86" r="2.5" fill="var(--teal)" />
+      <text x="40" y="89" fill="var(--text)" font-family="var(--mono)" font-size="8.5">#backend</text>
+      <text x="136" y="89" text-anchor="end" fill="var(--muted)" font-family="var(--mono)" font-size="8">@Codex</text>
+
+      <rect x="22" y="104" width="122" height="24" rx="4" fill="var(--bg-2)" stroke="var(--line-soft)" />
+      <circle cx="32" cy="116" r="2.5" fill="var(--amber)" />
+      <text x="40" y="119" fill="var(--text)" font-family="var(--mono)" font-size="8.5">#qa-release</text>
+      <text x="136" y="119" text-anchor="end" fill="var(--muted)" font-family="var(--mono)" font-size="8">@Claude</text>
+
+      <rect x="22" y="134" width="122" height="24" rx="4" fill="var(--bg-2)" stroke="var(--line-soft)" />
+      <circle cx="32" cy="146" r="2.5" fill="var(--blue)" />
+      <text x="40" y="149" fill="var(--text)" font-family="var(--mono)" font-size="8.5">#frontend</text>
+      <text x="136" y="149" text-anchor="end" fill="var(--muted)" font-family="var(--mono)" font-size="8">@agy</text>
+
+      <text x="83" y="182" text-anchor="middle" fill="var(--muted)" font-family="var(--font)" font-size="9.5">
+        {isZh ? '人类掌舵 · 卡片审批' : 'Human direction · Approvals'}
+      </text>
+    </g>
+
+    <!-- Connector 1: Rooms <-> Server -->
+    <g>
+      <line x1="158" y1="109" x2="196" y2="109" stroke="var(--blue)" stroke-width="1.5" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)" />
+      <text x="177" y="98" text-anchor="middle" fill="var(--muted)" font-family="var(--mono)" font-size="8">E2EE</text>
+    </g>
+
+    <!-- COLUMN 2: Hagency Server -->
+    <g>
+      <rect x="200" y="46" width="132" height="126" rx="7" fill="var(--surface)" stroke="var(--line)" />
+      <rect x="200" y="46" width="132" height="3" rx="1.5" fill="var(--amber)" />
+      <circle cx="213" cy="63" r="3" fill="var(--amber)" />
+      <text x="221" y="66" fill="var(--amber)" font-family="var(--mono)" font-size="8.5" letter-spacing="0.06em">SERVER</text>
+      <text x="211" y="85" fill="var(--text)" font-family="var(--font)" font-size="12.5" font-weight="550">Hagency Server</text>
+
+      <rect x="210" y="96" width="112" height="22" rx="4" fill="var(--amber-soft)" />
+      <text x="266" y="110" text-anchor="middle" fill="var(--amber)" font-family="var(--mono)" font-size="8.5">Palpo + Pasion</text>
+
+      <text x="266" y="136" text-anchor="middle" fill="var(--muted)" font-family="var(--font)" font-size="9.5">
+        {isZh ? '身份认证 · 空间路由' : 'Auth · Space routing'}
+      </text>
+      <text x="266" y="153" text-anchor="middle" fill="var(--muted)" font-family="var(--font)" font-size="9.5">
+        {isZh ? '额度治理 · 资源池准入' : 'Quotas · Pool admission'}
+      </text>
+    </g>
+
+    <!-- Connector 2: Server <-> Local Computer -->
+    <g>
+      <line x1="336" y1="109" x2="374" y2="109" stroke="var(--teal)" stroke-width="1.5" marker-start="url(#arr-teal)" marker-end="url(#arr-teal)" />
+      <text x="355" y="98" text-anchor="middle" fill="var(--teal)" font-family="var(--mono)" font-size="8">
+        {isZh ? '租约' : 'Leases'}
+      </text>
+    </g>
+
+    <!-- COLUMN 3: Local Computer Boundary -->
+    <g>
+      <rect x="378" y="12" width="158" height="194" rx="8" fill="var(--teal-soft)" stroke="var(--teal)" stroke-dasharray="4 3" stroke-width="1.2" />
+      <text x="457" y="29" text-anchor="middle" fill="var(--teal)" font-family="var(--mono)" font-size="8.5" font-weight="550" letter-spacing="0.04em">
+        {isZh ? '你的电脑 · 零密钥上传' : 'YOUR DEVICE · NO KEY UPLOAD'}
+      </text>
+
+      <!-- Desktop + Daemon -->
+      <rect x="389" y="39" width="136" height="54" rx="6" fill="var(--surface)" stroke="var(--line)" />
+      <text x="399" y="57" fill="var(--text)" font-family="var(--font)" font-size="11.5" font-weight="550">Hagency Desktop</text>
+      <text x="399" y="73" fill="var(--muted)" font-family="var(--mono)" font-size="8.5">Owner Daemon</text>
+      <text x="399" y="85" fill="var(--teal)" font-family="var(--font)" font-size="8.5">
+        {isZh ? '本地账本 · 后台常驻托管' : 'Local ledger · Local hosting'}
+      </text>
+
+      <!-- Down arrow -->
+      <line x1="457" y1="95" x2="457" y2="112" stroke="var(--teal)" stroke-width="1.4" marker-end="url(#arr-teal)" />
+
+      <!-- 4 Local CLIs -->
+      <rect x="389" y="116" width="136" height="79" rx="6" fill="var(--surface)" stroke="var(--line)" />
+      <text x="399" y="133" fill="var(--text)" font-family="var(--font)" font-size="10.5" font-weight="550">
+        {isZh ? '4 大本地编程 CLI' : '4 Local Coding CLIs'}
+      </text>
+
+      <rect x="399" y="142" width="55" height="20" rx="3.5" fill="var(--bg-2)" stroke="var(--line-soft)" />
+      <text x="426.5" y="155" text-anchor="middle" fill="var(--teal)" font-family="var(--mono)" font-size="8.5">Codex</text>
+
+      <rect x="460" y="142" width="55" height="20" rx="3.5" fill="var(--bg-2)" stroke="var(--line-soft)" />
+      <text x="487.5" y="155" text-anchor="middle" fill="var(--teal)" font-family="var(--mono)" font-size="8.5">Claude</text>
+
+      <rect x="399" y="167" width="55" height="20" rx="3.5" fill="var(--bg-2)" stroke="var(--line-soft)" />
+      <text x="426.5" y="180" text-anchor="middle" fill="var(--blue)" font-family="var(--mono)" font-size="8.5">Octos</text>
+
+      <rect x="460" y="167" width="55" height="20" rx="3.5" fill="var(--bg-2)" stroke="var(--line-soft)" />
+      <text x="487.5" y="180" text-anchor="middle" fill="var(--amber)" font-family="var(--mono)" font-size="8.5">agy</text>
+    </g>
+  </svg>
+</figure>

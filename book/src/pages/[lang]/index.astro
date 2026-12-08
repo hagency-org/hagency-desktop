@@ -1,0 +1,141 @@
+---
+import { getCollection } from 'astro:content';
+import {
+  bookMeta,
+  docTracks,
+  locales,
+  parts,
+  t,
+  ui,
+  url,
+  type Locale,
+} from '@/data/book';
+import { coverFlows } from '@/data/flows';
+import BookLayout from '@/layouts/BookLayout.astro';
+import BookSidebar from '@/components/BookSidebar.astro';
+import HeroIllustration from '@/components/HeroIllustration.astro';
+import ScenarioFlow from '@/components/ScenarioFlow';
+import Icon from '@/components/Icon.astro';
+
+export function getStaticPaths() {
+  return locales.map(lang => ({ params: { lang } }));
+}
+
+const lang = Astro.params.lang as Locale;
+const chapters = (await getCollection('book', entry => entry.data.lang === lang)).sort(
+  (a, bEntry) => a.data.chapter - bEntry.data.chapter,
+);
+
+const grouped = parts.map(part => ({
+  part,
+  chapters: chapters.filter(ch => ch.data.part === part.id),
+}));
+---
+<BookLayout
+  lang={lang}
+  slug=""
+  title={t(bookMeta.title, lang)}
+  description={t(bookMeta.heroDescription, lang)}
+>
+  <div class="book-shell book-shell-cover">
+    <BookSidebar lang={lang} activeSlug="" chapters={chapters} />
+
+    <div class="cover-main">
+      <!-- Top Visual Hero: What is Hagency? -->
+      <section class="docs-hero" aria-label={t(bookMeta.heroTitle, lang)}>
+        <div class="docs-hero-copy">
+          <span class="eyebrow">
+            <span class="status-dot"></span>
+            {t(bookMeta.eyebrow, lang)}
+          </span>
+          <h1>{t(bookMeta.heroTitle, lang)}</h1>
+          <p class="docs-hero-desc">{t(bookMeta.heroSubtitle, lang)}</p>
+          <div class="docs-hero-tags">
+            {bookMeta.heroTags.map(tag => <span>{t(tag, lang)}</span>)}
+          </div>
+        </div>
+        <div class="docs-hero-visual">
+          <HeroIllustration lang={lang} />
+        </div>
+      </section>
+
+      <!-- Compact Side-by-Side Entry Cards: Deployment Docs (Left) + Usage Docs (Right) -->
+      <section class="docs-tracks" aria-label={lang === 'zh-cn' ? '部署文档与使用文档入口' : 'Deployment and Usage tracks'}>
+        {docTracks.map(track => (
+          <div class:list={['doc-track-card', track.accent]}>
+            <div class="doc-track-top">
+              <div class="doc-track-heading">
+                <span class="doc-track-badge">{t(track.badge, lang)}</span>
+                <h2>
+                  <a href={url(lang, track.entrySlug)}>{t(track.title, lang)}</a>
+                </h2>
+              </div>
+              <a class="doc-track-cta" href={url(lang, track.entrySlug)}>
+                <span>{t(track.cta, lang)}</span>
+                <Icon name="arrow" size={13} />
+              </a>
+            </div>
+            <p class="doc-track-summary">{t(track.summary, lang)}</p>
+            <div class="doc-track-pills">
+              {track.links.map(item => (
+                <a class="doc-track-pill" href={url(lang, item.slug)}>
+                  {t(item.label, lang)}
+                </a>
+              ))}
+            </div>
+          </div>
+        ))}
+      </section>
+
+      <!-- Master Interactive Flowchart -->
+      <section id="master-flow" class="cover-flow-section" aria-label={t(ui.masterFlowTitle, lang)}>
+        <div class="cover-strip-head">
+          <span class="eyebrow">{t(ui.masterFlowTitle, lang)}</span>
+        </div>
+        <ScenarioFlow lang={lang} views={coverFlows} flowId="cover" client:only="react">
+          <div slot="fallback" class="flow-fallback" data-flow-fallback="cover">
+            <p>{t(ui.flowFallbackNote, lang)}</p>
+            <ol>
+              {coverFlows[0].nodes.map(node => (
+                <li>
+                  <strong>{t(node.title, lang)}</strong> — {t(node.hint, lang)}
+                </li>
+              ))}
+            </ol>
+          </div>
+        </ScenarioFlow>
+      </section>
+
+      <!-- Complete 4-Part Documentation Directory -->
+      <section id="toc" class="cover-strip-section" aria-label={t(ui.partsTitle, lang)}>
+        <div class="cover-strip-head">
+          <span class="eyebrow">{t(ui.partsTitle, lang)}</span>
+        </div>
+
+        <div class="chapter-strip-grid">
+          {grouped.map(({ part, chapters: partChapters }) => (
+            <div class:list={['strip-part', part.color]}>
+              <div class="strip-part-head">
+                <span class="strip-part-num">PART {part.number}</span>
+                <span>{t(part.title, lang)}</span>
+              </div>
+              <p class="strip-part-desc">{t(part.description, lang)}</p>
+              <ol class="strip-list">
+                {partChapters.map(ch => (
+                  <li>
+                    <a class="strip-link" href={url(lang, ch.data.chapterSlug)}>
+                      <span class="strip-link-num">{String(ch.data.chapter).padStart(2, '0')}</span>
+                      <span class="strip-link-title">{ch.data.title}</span>
+                      <span class="strip-link-time">{ch.data.readingMinutes} {t(ui.readingTime, lang)}</span>
+                      <span class="strip-link-arrow" aria-hidden="true">→</span>
+                    </a>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          ))}
+        </div>
+      </section>
+    </div>
+  </div>
+</BookLayout>

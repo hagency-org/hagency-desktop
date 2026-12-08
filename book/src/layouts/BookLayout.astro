@@ -1,0 +1,286 @@
+---
+import { getCollection } from 'astro:content';
+import {
+  asset,
+  b,
+  bookMeta,
+  formatChapter,
+  links,
+  parts,
+  t,
+  ui,
+  url,
+  type Locale,
+} from '@/data/book';
+import Icon from '@/components/Icon.astro';
+import Mark from '@/components/Mark.astro';
+import ScreenshotViewer from '@/components/ScreenshotViewer.astro';
+import '@xyflow/react/dist/style.css';
+import '@/styles/book.css';
+
+interface Props {
+  lang: Locale;
+  slug?: string;
+  title: string;
+  description: string;
+}
+
+const { lang, slug = '', title, description } = Astro.props;
+const other: Locale = lang === 'zh-cn' ? 'en' : 'zh-cn';
+const origin = Astro.site ?? new URL('http://localhost:4330');
+const production = origin.protocol === 'https:';
+
+const allChapters = (await getCollection('book', entry => entry.data.lang === lang)).sort(
+  (a, bEntry) => a.data.chapter - bEntry.data.chapter,
+);
+
+const searchItems = [
+  {
+    title: t(bookMeta.title, lang),
+    description: t(bookMeta.heroSubtitle, lang),
+    href: url(lang),
+    type: t(ui.cover, lang),
+    keywords: 'home index toc overview handbook 首页 目录 概览',
+  },
+  ...allChapters.map(ch => ({
+    title: `${String(ch.data.chapter).padStart(2, '0')} · ${ch.data.title}`,
+    description: ch.data.description,
+    href: url(lang, ch.data.chapterSlug),
+    type: formatChapter(ch.data.chapter, lang),
+    keywords: `${ch.data.subtitle} ${ch.data.tags.join(' ')} ${(ch.body ?? '').slice(0, 900)}`,
+  })),
+];
+
+const chaptersByPart = parts.map(part => ({
+  part,
+  chapters: allChapters.filter(ch => ch.data.part === part.id),
+}));
+
+const fontRegularUrl = asset('fonts/GeistVF.woff2');
+const fontMonoUrl = asset('fonts/GeistMonoVF.woff2');
+---
+<!doctype html>
+<html lang={lang === 'zh-cn' ? 'zh-CN' : 'en'} data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{slug ? `${title} — ${t(bookMeta.title, lang)}` : t(bookMeta.title, lang)}</title>
+    <meta name="description" content={description} />
+    <meta name="theme-color" content="#0a0a0f" />
+    <meta name="color-scheme" content="dark light" />
+    {!production && <meta name="robots" content="noindex, nofollow" />}
+    <link rel="icon" type="image/svg+xml" href={asset('brand/hagency-mark.svg')} />
+    <link rel="canonical" href={new URL(url(lang, slug), origin).href} />
+    <link rel="alternate" hreflang="zh-CN" href={new URL(url('zh-cn', slug), origin).href} />
+    <link rel="alternate" hreflang="en" href={new URL(url('en', slug), origin).href} />
+    <link rel="preload" href={fontRegularUrl} as="font" type="font/woff2" crossorigin />
+    <style
+      is:inline
+      set:html={`
+        @font-face{font-family:Geist;src:url('${fontRegularUrl}') format('woff2');font-weight:100 900;font-display:swap}
+        @font-face{font-family:'Geist Mono';src:url('${fontMonoUrl}') format('woff2');font-weight:100 900;font-display:swap}
+      `}
+    />
+    <script is:inline>
+      try {
+        const selected = localStorage.getItem('hagency-theme');
+        document.documentElement.dataset.theme =
+          selected === 'light' || selected === 'dark'
+            ? selected
+            : matchMedia('(prefers-color-scheme: light)').matches
+              ? 'light'
+              : 'dark';
+      } catch {
+        document.documentElement.dataset.theme = 'dark';
+      }
+    </script>
+  </head>
+  <body>
+    <a href="#main" class="skip-link">{t(ui.skip, lang)}</a>
+
+    <header class="site-header">
+      <div class="brand-group">
+        <a
+          class="brand"
+          href={url(lang)}
+          aria-label={t(b('Hagency Desktop Handbook cover', 'Hagency Desktop 手册概览'), lang)}
+        >
+          <Mark size={26} />
+          <span>hagency<span class="brand-period">.</span></span>
+        </a>
+        <span class="brand-slash" aria-hidden="true">/</span>
+        <a class="brand-sub" href={url(lang)}>{t(ui.bookBadge, lang)}</a>
+      </div>
+
+      <div class="header-right">
+        <button
+          class="header-search search-open"
+          type="button"
+          aria-label={t(ui.searchTitle, lang)}
+        >
+          <Icon name="search" size={14} />
+          <span>{t(ui.search, lang)}</span>
+          <kbd>⌘K</kbd>
+        </button>
+
+        <nav class="desktop-nav" aria-label={t(b('Handbook navigation', '文档导航'), lang)}>
+          <a
+            class:list={{ current: slug === '02-deploy-server' }}
+            href={url(lang, '02-deploy-server')}
+          >
+            {t(ui.deployGuide, lang)}
+          </a>
+          <a
+            class:list={{ current: slug === '05-create-first-agent' }}
+            href={url(lang, '05-create-first-agent')}
+          >
+            {t(ui.usageGuide, lang)}
+          </a>
+          <a
+            class:list={{ current: slug === '12-quick-reference' }}
+            href={url(lang, '12-quick-reference')}
+          >
+            {t(ui.quickRef, lang)}
+          </a>
+          <a class="nav-external" href={links.website} target="_blank" rel="noopener noreferrer">
+            <span>{t(ui.website, lang)}</span>
+            <Icon name="external" size={12} />
+          </a>
+          <a class="nav-external" href={links.desktopRepo} target="_blank" rel="noopener noreferrer">
+            <span>GitHub</span>
+            <Icon name="external" size={12} />
+          </a>
+        </nav>
+
+        <span class="header-divider"></span>
+
+        <a
+          data-language-switch
+          class="language-switch"
+          href={url(other, slug)}
+          lang={other === 'zh-cn' ? 'zh-CN' : 'en'}
+          aria-label={t(ui.language, lang)}
+        >
+          {lang === 'zh-cn' ? 'EN' : '中文'}
+        </a>
+
+        <button
+          class="icon-button theme-toggle"
+          type="button"
+          aria-label={t(ui.theme, lang)}
+        >
+          <Icon name="sun" size={17} class="theme-sun" />
+          <Icon name="moon" size={17} class="theme-moon" />
+        </button>
+
+        <button
+          class="icon-button mobile-toggle"
+          type="button"
+          aria-controls="mobile-drawer"
+          aria-expanded="false"
+          aria-label={t(ui.menu, lang)}
+        >
+          <Icon name="menu" size={19} />
+        </button>
+      </div>
+    </header>
+
+    <nav
+      id="mobile-drawer"
+      class="mobile-drawer"
+      hidden
+      aria-label={t(b('Chapters navigation', '章节目录'), lang)}
+    >
+      <div class="mobile-drawer-nav">
+        <a href={url(lang)}>{t(ui.cover, lang)}</a>
+        <a href={url(lang, '02-deploy-server')}>{t(ui.deployGuide, lang)}</a>
+        <a href={url(lang, '05-create-first-agent')}>{t(ui.usageGuide, lang)}</a>
+        <a href={url(lang, '12-quick-reference')}>{t(ui.quickRef, lang)}</a>
+        <a href={links.website} target="_blank" rel="noopener noreferrer">{t(ui.website, lang)} ↗</a>
+        <a href={links.desktopRepo} target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+      </div>
+      {chaptersByPart.map(({ part, chapters }) => (
+        <div class:list={['sidebar-part', part.color]}>
+          <div class="sidebar-part-title">
+            <span class="sidebar-part-dot"></span>
+            <span>{part.number} · {t(part.title, lang)}</span>
+          </div>
+          <ul class="sidebar-list">
+            {chapters.map(ch => (
+              <li>
+                <a
+                  class:list={['sidebar-link', { active: slug === ch.data.chapterSlug }]}
+                  href={url(lang, ch.data.chapterSlug)}
+                >
+                  <span class="sidebar-num">{String(ch.data.chapter).padStart(2, '0')}</span>
+                  <span>{ch.data.title}</span>
+                </a>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+    </nav>
+
+    <main id="main">
+      <slot />
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-shell">
+        <div class="footer-inner">
+          <div class="footer-brand">
+            <a class="brand" href={url(lang)}>
+              <Mark size={24} />
+              <span>hagency<span class="brand-period">.</span></span>
+            </a>
+            <p>{t(ui.footerTagline, lang)}</p>
+          </div>
+          <div class="footer-links">
+            <a href={url(lang)}>{t(ui.cover, lang)}</a>
+            <a href={url(lang, '02-deploy-server')}>{t(ui.deployGuide, lang)}</a>
+            <a href={url(lang, '05-create-first-agent')}>{t(ui.usageGuide, lang)}</a>
+            <a href={url(lang, '12-quick-reference')}>{t(ui.quickRef, lang)}</a>
+            <a href={links.website} target="_blank" rel="noopener noreferrer">hagency.org ↗</a>
+            <a href={links.desktopRepo} target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+          </div>
+        </div>
+        <div class="footer-bottom">
+          <span>{t(ui.footerNote, lang)}</span>
+          <span>{bookMeta.version} · {bookMeta.updated}</span>
+        </div>
+      </div>
+    </footer>
+
+    <dialog
+      class="search-dialog"
+      aria-labelledby="search-title"
+      data-search-index={JSON.stringify(searchItems)}
+      data-empty={t(ui.noResults, lang)}
+    >
+      <div class="search-dialog-top">
+        <h2 id="search-title">{t(ui.searchTitle, lang)}</h2>
+        <button class="icon-button search-close" type="button" aria-label={t(ui.close, lang)}>
+          <Icon name="close" size={18} />
+        </button>
+      </div>
+      <label class="search-input-wrap">
+        <Icon name="search" size={18} />
+        <span class="sr-only">{t(ui.searchTitle, lang)}</span>
+        <input type="search" placeholder={t(ui.searchPlaceholder, lang)} autocomplete="off" />
+      </label>
+      <p class="search-hint">{t(ui.searchHint, lang)}</p>
+      <div class="search-results" aria-live="polite"></div>
+      <div class="search-bottom">
+        <kbd>ESC</kbd>
+        <span>{t(ui.close, lang)}</span>
+        <span>⌘ / Ctrl + K</span>
+      </div>
+    </dialog>
+
+    <ScreenshotViewer lang={lang} />
+    <script>
+      import '@/scripts/book';
+    </script>
+  </body>
+</html>
