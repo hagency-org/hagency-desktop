@@ -415,29 +415,37 @@ async fn work(
             .await?;
         if let Some(work) = found {
             work.validate().map_err(store)?;
-            // A renewal can complete while a network poll is in flight. Take
-            // the proof for the local writers after that poll, and keep its
-            // epoch through the demand binding and inbox commit.
-            active.accept_work(cancel, async {
-                let live = &live;
-                let (b, proof, state) = live.proof().await?;
-                if cfg!(feature = "shared-intake") {
-                    let (registry, root) = (&live.registry, live.authority.root());
-                    let work = &work;
-                    let (b, proof, binding) = live.io.asked_again(
-                        state.until,
-                        (b, proof),
-                        || async { live.proof().await.map(|(b, proof, _)| (b, proof)) },
-                        |(b, proof)| async move {
+            let item = &work;
+            let binding = if cfg!(feature = "shared-intake") {
+                active.wait(cancel, async {
+                    let live = &live;
+                    let first = live.proof().await?;
+                    live.io.asked_again_renewed(
+                        first.2.until,
+                        first,
+                        |held| held.2.lease.authority.epoch,
+                        || live.renewing(),
+                        || live.proof(),
+                        |(b, _, state)| async move {
                             #[cfg(feature = "shared-budget-execution")]
                             if live.authority.is_budget() {
-                                let binding = super::demands::budget_binding(&b, work, state.until).await?;
-                                return Ok((b, proof, binding));
+                                return super::demands::budget_binding(&b, item, state.until).await;
                             }
-                            let binding = super::demands::binding(&b, work, state.until).await?;
-                            Ok((b, proof, binding))
+                            super::demands::binding(&b, item, state.until).await
                         },
-                    ).await?;
+                    ).await
+                }).await?
+            } else {
+                None
+            };
+            // A renewal can complete during either exchange above. Take
+            // the proof for the local writers now and keep its epoch through
+            // the demand binding and inbox commit.
+            active.accept_work(cancel, async {
+                let (b, proof, _) = live.proof().await?;
+                if cfg!(feature = "shared-intake") {
+                    let (registry, root) = (&live.registry, live.authority.root());
+                    let work = item;
                     #[cfg(feature = "shared-budget-execution")]
                     if live.authority.is_budget() {
                         super::demands::bind_budget_work(&b, registry, root, work, proof, binding).await?;
@@ -453,7 +461,6 @@ async fn work(
                 }
                 Ok(())
             }).await.inspect_err(|error| io::ended_before_its_turn("accept_work", error))?;
-            let item = &work;
             active.wait(cancel, async {
                 let live = &live;
                 let first = live.proof().await?;
