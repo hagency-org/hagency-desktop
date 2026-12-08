@@ -400,108 +400,80 @@ async fn work(
             .wait(cancel, async {
                 let live = &live;
                 let first = live.proof().await?;
-                let (b, proof, state, reply) = live
-                    .io
-                    .asked_again_renewed(
-                        first.2.until,
-                        first,
-                        |held| held.2.lease.authority.epoch,
-                        || live.renewing(),
-                        || live.proof(),
-                        |(b, proof, state)| async move {
-                            let reply: Timed<io::WorkReply> = b
-                                .upload(
-                                    live.authority.work_poll(state.lease.authority.clone()),
-                                    state.until,
-                                )
-                                .await?;
-                            Ok((b, proof, state, reply))
-                        },
-                    )
-                    .await?;
-                let Some(w) = reply.value.work else {
-                    return Ok(None);
-                };
-                w.validate().map_err(store)?;
-                let (b, state) = if cfg!(feature = "shared-intake") {
-                    let work = &w;
-                    let (b, proof, state, binding) = live
-                        .io
-                        .asked_again_renewed(
-                            state.until,
-                            (b, proof, state),
-                            |held| held.2.lease.authority.epoch,
-                            || live.renewing(),
-                            || live.proof(),
-                            |(b, proof, state)| async move {
-                                #[cfg(feature = "shared-budget-execution")]
-                                if live.authority.is_budget() {
-                                    let binding =
-                                        super::demands::budget_binding(&b, work, state.until)
-                                            .await?;
-                                    return Ok((b, proof, state, binding));
-                                }
-                                let binding =
-                                    super::demands::binding(&b, work, state.until).await?;
-                                Ok((b, proof, state, binding))
-                            },
-                        )
-                        .await?;
+                let reply: Timed<io::WorkReply> = live.io.asked_again_renewed(
+                    first.2.until,
+                    first,
+                    |held| held.2.lease.authority.epoch,
+                    || live.renewing(),
+                    || live.proof(),
+                    |(b, _, state)| async move {
+                        b.upload(live.authority.work_poll(state.lease.authority), state.until).await
+                    },
+                ).await?;
+                Ok(reply.value.work)
+            })
+            .await?;
+        if let Some(work) = found {
+            work.validate().map_err(store)?;
+            // A renewal can complete while a network poll is in flight. Take
+            // the proof for the local writers after that poll, and keep its
+            // epoch through the demand binding and inbox commit.
+            active.accept_work(cancel, async {
+                let live = &live;
+                let (b, proof, state) = live.proof().await?;
+                if cfg!(feature = "shared-intake") {
                     let (registry, root) = (&live.registry, live.authority.root());
+                    let work = &work;
+                    let (b, proof, binding) = live.io.asked_again(
+                        state.until,
+                        (b, proof),
+                        || async { live.proof().await.map(|(b, proof, _)| (b, proof)) },
+                        |(b, proof)| async move {
+                            #[cfg(feature = "shared-budget-execution")]
+                            if live.authority.is_budget() {
+                                let binding = super::demands::budget_binding(&b, work, state.until).await?;
+                                return Ok((b, proof, binding));
+                            }
+                            let binding = super::demands::binding(&b, work, state.until).await?;
+                            Ok((b, proof, binding))
+                        },
+                    ).await?;
                     #[cfg(feature = "shared-budget-execution")]
                     if live.authority.is_budget() {
-                        super::demands::bind_budget_work(&b, registry, root, work, proof, binding)
-                            .await?;
+                        super::demands::bind_budget_work(&b, registry, root, work, proof, binding).await?;
                     } else {
                         super::demands::bind_work(&b, registry, root, work, proof, binding).await?;
                     }
                     #[cfg(not(feature = "shared-budget-execution"))]
                     super::demands::bind_work(&b, registry, root, work, proof, binding).await?;
                     let (_, fresh, _) = live.proof().await?;
-                    live.registry
-                        .receive_shared_work(fresh, w.clone())
-                        .await
-                        .map_err(store)?;
-                    (b, state)
+                    registry.receive_shared_work(fresh, work.clone()).await.map_err(store)?;
                 } else {
-                    live.registry
-                        .receive_shared_work(proof, w.clone())
-                        .await
-                        .map_err(store)?;
-                    (b, state)
-                };
-                let (work_id, work_digest) = (w.id.clone(), digest(&w)?);
-                let ack: Timed<io::AckReply> = live
-                    .io
-                    .asked_again_renewed(
-                        state.until,
-                        (b, state),
-                        |held| held.1.lease.authority.epoch,
-                        || live.renewing(),
-                        || async { live.proof().await.map(|(b, _, state)| (b, state)) },
-                        |(b, state)| {
-                            let (work_id, work_digest) = (work_id.clone(), work_digest.clone());
-                            async move {
-                                b.upload(
-                                    live.authority.work_ack(SharedWorkInput {
-                                        authority: state.lease.authority,
-                                        work_id,
-                                        work_digest,
-                                    }),
-                                    state.until,
-                                )
-                                .await
-                            }
-                        },
-                    )
-                    .await?;
-                if !ack.value.acknowledged {
-                    return Err(invalid());
+                    live.registry.receive_shared_work(proof, work.clone()).await.map_err(store)?;
                 }
-                Ok(Some(w))
-            })
-            .await?;
-        if let Some(work) = found {
+                Ok(())
+            }).await.inspect_err(|error| io::ended_before_its_turn("accept_work", error))?;
+            let item = &work;
+            active.wait(cancel, async {
+                let live = &live;
+                let first = live.proof().await?;
+                let ack: Timed<io::AckReply> = live.io.asked_again_renewed(
+                    first.2.until,
+                    first,
+                    |held| held.2.lease.authority.epoch,
+                    || live.renewing(),
+                    || live.proof(),
+                    |(b, _, state)| async move {
+                        b.upload(live.authority.work_ack(SharedWorkInput {
+                            authority: state.lease.authority,
+                            work_id: item.id.clone(),
+                            work_digest: digest(item)?,
+                        }), state.until).await
+                    },
+                ).await?;
+                if !ack.value.acknowledged { return Err(invalid()); }
+                Ok(())
+            }).await?;
             break (work, turn);
         }
         drop(turn);

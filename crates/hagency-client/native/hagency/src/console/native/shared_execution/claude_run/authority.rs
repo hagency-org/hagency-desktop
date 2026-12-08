@@ -463,6 +463,16 @@ impl Active {
     ) -> Result<T, NativeError> {
         wait(self, cancel, future).await
     }
+    /// The local demand binding and work inbox must commit under one live
+    /// epoch. Renew before entering when needed; stop and expiry still cancel
+    /// the operation, and no proof from a preceding network poll is reused.
+    pub async fn accept_work<T>(
+        &mut self,
+        cancel: &mut watch::Receiver<bool>,
+        future: impl std::future::Future<Output = Result<T, NativeError>>,
+    ) -> Result<T, NativeError> {
+        accept_work(self, cancel, future).await
+    }
     /// The start of a turn and the issue of its call, as the Claude and
     /// Octos drivers make them.
     ///
@@ -783,6 +793,22 @@ mod tests {
             self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
+    }
+    #[tokio::test]
+    async fn work_intake_gets_a_fresh_epoch_and_keeps_it_through_commit() {
+        use std::sync::atomic::Ordering;
+        let mut driver = Driver::new();
+        let epoch = driver.epoch.clone();
+        let polled_epoch = epoch.load(Ordering::SeqCst);
+        let (_send, mut cancel) = watch::channel(false);
+        accept_work(&mut driver, &mut cancel, async {
+            let proof_epoch = epoch.load(Ordering::SeqCst);
+            assert!(proof_epoch > polled_epoch);
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            assert_eq!(proof_epoch, epoch.load(Ordering::SeqCst));
+            Ok(())
+        }).await.unwrap();
+        assert_eq!(driver.calls, 1);
     }
     #[tokio::test]
     async fn canceled_admission_does_not_poll_or_start_native_work() {
@@ -1208,6 +1234,14 @@ async fn renew_if_due(
             Err(error) => return Err(error),
         }
     }
+}
+async fn accept_work<T>(
+    driver: &mut impl LeaseDriver,
+    cancel: &mut watch::Receiver<bool>,
+    future: impl std::future::Future<Output = Result<T, NativeError>>,
+) -> Result<T, NativeError> {
+    renew_if_due(driver, cancel).await?;
+    unrenewed(driver, cancel, future).await
 }
 async fn start_unrenewed<B, T, BF, SF>(
     driver: &mut impl LeaseDriver,
