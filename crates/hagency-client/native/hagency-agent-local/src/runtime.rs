@@ -1556,6 +1556,7 @@ struct PersonalAntigravityHost<'a> {
     dispatch: &'a str,
     queue: &'a ApprovalQueue,
     web_search: bool,
+    tool_denied: bool,
 }
 
 impl antigravity_turn::Host for PersonalAntigravityHost<'_> {
@@ -1620,9 +1621,10 @@ impl antigravity_turn::Host for PersonalAntigravityHost<'_> {
                 "antigravity.search_web" | "antigravity.read_url" | "antigravity.fetch"
             )
         {
+            self.tool_denied = true;
             return claude_turn::ToolAnswer::Deny;
         }
-        permission(
+        let answer = permission(
             self.ledger,
             self.owner,
             self.scope,
@@ -1632,7 +1634,9 @@ impl antigravity_turn::Host for PersonalAntigravityHost<'_> {
             directory,
             self.queue,
         )
-        .await
+        .await;
+        self.tool_denied |= answer == claude_turn::ToolAnswer::Deny;
+        answer
     }
 }
 
@@ -1684,8 +1688,9 @@ async fn run_antigravity(
         dispatch,
         queue,
         web_search: profile.web_search,
+        tool_denied: false,
     };
-    antigravity_turn::run(
+    let mut turn = antigravity_turn::run(
         wire,
         profile,
         scope,
@@ -1699,7 +1704,11 @@ async fn run_antigravity(
         room_bridge,
         session_replaced,
     )
-    .await
+    .await?;
+    if host.tool_denied && turn.status == TurnStatus::Completed && turn.text.trim().is_empty() {
+        turn.text = "工具请求被拒绝，本轮没有文字回复。".into();
+    }
+    Ok(turn)
 }
 
 /// Public read-only result of probing a local `agy acp` installation (no prompt sent,
