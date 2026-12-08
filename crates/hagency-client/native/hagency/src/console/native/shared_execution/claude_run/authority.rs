@@ -312,7 +312,7 @@ impl Live {
             .await
     }
     pub async fn proof(&self) -> Result<(Bound, VerifiedSharedActivity, Lease), NativeError> {
-        current_lease_proof(self.lease.clone(), async |state| {
+        current_lease_proof(self.lease.clone(), |state| async move {
             let (bound, proof) = self.authority.proof(&self.io, &self.registry, &state).await?;
             Ok((bound, proof, state))
         }).await
@@ -321,10 +321,13 @@ impl Live {
 
 // The read-only proof may retry against its epoch until its deadline. Once our
 // renewal replaces that epoch the process source will reject every such retry.
-async fn current_lease_proof<L: Clone, T>(
+async fn current_lease_proof<L: Clone, T, F>(
     mut lease: watch::Receiver<L>,
-    mut check: impl AsyncFnMut(L) -> Result<T, NativeError>,
-) -> Result<T, NativeError> {
+    mut check: impl FnMut(L) -> F,
+) -> Result<T, NativeError>
+where
+    F: std::future::Future<Output = Result<T, NativeError>>,
+{
     loop {
         let current = lease.borrow_and_update().clone();
         tokio::select! { biased;
@@ -345,13 +348,20 @@ mod current_proof_tests {
         for allowed in [true, false] {
             let (renew, lease) = watch::channel(1u64);
             let mut checked = Vec::new();
-            let result = current_lease_proof(lease, async |epoch| {
+            let result = current_lease_proof(lease, |epoch| {
                 checked.push(epoch);
-                if epoch == 1 {
-                    renew.send_replace(2);
-                    return std::future::pending().await;
+                let renew = &renew;
+                async move {
+                    if epoch == 1 {
+                        renew.send_replace(2);
+                        return std::future::pending().await;
+                    }
+                    if allowed {
+                        Ok(epoch)
+                    } else {
+                        Err(failure(401, "management_access_required"))
+                    }
                 }
-                if allowed { Ok(epoch) } else { Err(failure(401, "management_access_required")) }
             }).await;
             assert_eq!(checked, [1, 2]);
             if allowed {
