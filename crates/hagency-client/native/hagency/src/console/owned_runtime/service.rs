@@ -74,6 +74,35 @@ fn next_pass(result: &Result<(), RuntimeError>, failures: &mut u8) -> NextPass {
     }
 }
 
+/// How long a service that served waits before it looks again. While a Room
+/// starts, stops, waits for a retry or the Rooms change, it looks again in 2
+/// seconds, so a new or paused Room is seen at once. With nothing to do it
+/// slows down step by step to one look every 10 seconds: each look reads the
+/// Agent and its bindings from the server, and a device with a dozen quiet
+/// Agents asked about every one of them every 2 seconds (2026-12-07), adding
+/// to the server's load exactly when it was failing.
+fn serving_delay(busy: bool, quiet: &mut u8) -> Duration {
+    if busy {
+        *quiet = 0;
+        return Duration::from_secs(2);
+    }
+    *quiet = quiet.saturating_add(1);
+    Duration::from_secs(match *quiet {
+        0 | 1 => 2,
+        2 => 4,
+        3 => 8,
+        _ => 10,
+    })
+}
+
+/// The server's word on the Agent. "retired" is final: the Agent never runs
+/// again on any device, so its service ends and its intent goes with it. A
+/// retired Agent was asked about every 2 seconds for as long as the device ran,
+/// and was started again after every restart (2026-12-07).
+fn agent_retired(value: &serde_json::Value) -> bool {
+    value["agent"]["state"].as_str() == Some("retired")
+}
+
 impl ServiceEntry {
     pub(super) fn profile_matches(&self, pin: &DevicePin) -> bool {
         self.pin.origin == pin.origin
@@ -323,6 +352,13 @@ impl OwnedRuntime {
             )
             .await
             .map_err(owner_error)?;
+        if agent_retired(&assigned.value) {
+            // Recovery of an intent saved before the Agent was retired: drop
+            // it so the next restart does not ask again.
+            let (path, profile_id) = intent_location(&console, &device)?;
+            let _ = remove_agent_intents(&path, &profile_id, &config.agent_id);
+            return Err(RuntimeError::Execution("agent_retired"));
+        }
         verify_execution_device(&assigned.value, &config.agent_id, device.device_id())?;
         if assigned.owner != device.owner_mxid()
             || assigned.value["agent"]["ownerUserId"] != device.user_id()
@@ -413,6 +449,8 @@ impl OwnedRuntime {
             let mut retries: BTreeMap<String, RetryState> = BTreeMap::new();
             let mut takeover_consumed = false;
             let mut discovery_failures = 0u8;
+            let mut quiet_passes = 0u8;
+            let mut known_rooms: BTreeSet<String> = BTreeSet::new();
             let mut last_failure: Option<&'static str> = None;
             // Why a pass returned a stop, for the line logged when the service ends.
             let mut stop_reason = "stopped";
@@ -431,11 +469,24 @@ impl OwnedRuntime {
                         if DevicePin::from(&current) != task_pin { stop_reason = "device_identity_changed"; return Err(RuntimeError::Stopped); }
                         let assigned = host.owner_api_pinned(&task_pin, OwnerOperation::Agent { agent: intent.agent_id.clone() })
                             .await.map_err(assignment_error)?;
+                        if agent_retired(&assigned.value) {
+                            if remove_agent_intents(&path, &profile_id, &intent.agent_id).is_err() {
+                                tracing::warn!(stage = "agent_service", agent = %intent.agent_id, "The intent of a retired Agent could not be removed; a restart refuses it");
+                            }
+                            stop_reason = "agent_retired";
+                            return Err(RuntimeError::Stopped);
+                        }
                         verify_execution_device(&assigned.value, &intent.agent_id, &intent.device_id)?;
                         let reply = host.owner_api_pinned(&task_pin, OwnerOperation::Bindings { agent: intent.agent_id.clone() })
                             .await.map_err(assignment_error)?;
                         let bindings: Vec<Binding> = serde_json::from_value(reply.value["bindings"].clone()).map_err(|_| RuntimeError::Profile)?;
                         let active = active_binding_ids(&bindings, &intent.agent_id);
+                        // Work in progress keeps the next look at 2 seconds
+                        // (`serving_delay`): Rooms that changed, a Room starting
+                        // or stopping, a retry coming due.
+                        let mut busy = active != known_rooms;
+                        known_rooms = active.clone();
+                        let mut online = BTreeSet::new();
                         // A paused/removed Room must terminate its worker. No local
                         // room intent is allowed to resurrect it on recovery.
                         let snapshot = manager.status(&host, &intent.agent_id).await?;
@@ -443,14 +494,20 @@ impl OwnedRuntime {
                             let Some(binding) = child.binding_id.as_ref() else {continue;};
                             if !active.contains(binding) {
                                 manager.stop(&host, &intent.agent_id, binding).await?;
+                                busy = true;
                             } else if child.phase == "stopped" && attempted.remove(binding) {
                                 schedule_retry(&mut retries,binding,child.last_error.unwrap_or("room_worker_stopped"),Instant::now());
                             } else if matches!(child.phase, "online_chat_only" | "online") {
                                 retries.remove(binding);
+                                online.insert(binding.clone());
+                            } else if child.phase.starts_with("executing_") {
+                                online.insert(binding.clone());
                             }
                         }
                         attempted.retain(|binding| active.contains(binding));
                         retries.retain(|binding,_| active.contains(binding));
+                        let soon = Instant::now() + Duration::from_secs(10);
+                        busy |= active.iter().any(|binding| !online.contains(binding) && !retries.get(binding).is_some_and(|retry| retry.next > soon));
                         for binding in active {
                             if attempted.contains(&binding) || retries.get(&binding).is_some_and(|retry| retry.next > Instant::now()) { continue; }
                             let mut child = config.clone(); child.binding_id = binding.clone();
@@ -466,6 +523,7 @@ impl OwnedRuntime {
                                 schedule_retry(&mut retries,&binding,code,Instant::now());
                                 continue;
                             }
+                            busy = true;
                             match manager.start(host.clone(), "", child).await {
                                 Ok(_) => { attempted.insert(binding); takeover_consumed = true; }
                                 Err(RuntimeError::AlreadyActive) => {
@@ -498,9 +556,14 @@ impl OwnedRuntime {
                         }
                         health.send_replace(ServiceHealth {phase:if retries.is_empty(){"serving"}else{"retrying"},last_error:None,
                             problems:retries.iter().map(|(binding,retry)|serde_json::json!({"bindingId":binding,"error":retry.error,"retryInSeconds":retry.next.saturating_duration_since(Instant::now()).as_secs()})).collect()});
-                        Ok(())
+                        // A retry further away than the slowest look does not
+                        // need a look every 2 seconds until then.
+                        busy |= retries.values().any(|retry| retry.next <= soon);
+                        Ok(busy)
                     } => result
                 };
+                let busy = matches!(result, Ok(true));
+                let result = result.map(|_| ());
                 let code = failure_code(&result);
                 if result.is_err() {
                     health.send_replace(ServiceHealth {
@@ -511,7 +574,11 @@ impl OwnedRuntime {
                 }
                 let delay = match next_pass(&result, &mut discovery_failures) {
                     NextPass::End => break code.unwrap_or(stop_reason),
-                    NextPass::After(delay) => delay,
+                    NextPass::After(_) if result.is_ok() => serving_delay(busy, &mut quiet_passes),
+                    NextPass::After(delay) => {
+                        quiet_passes = 0;
+                        delay
+                    }
                 };
                 // One line when a pass starts failing or fails differently,
                 // one when the service is serving again.
@@ -536,7 +603,7 @@ impl OwnedRuntime {
             };
             // The owner's own stop or a closing runtime is routine; any other
             // end means this device no longer serves the Agent.
-            if matches!(reason, "cancelled" | "service_turned_off" | "runtime_closing") {
+            if matches!(reason, "cancelled" | "service_turned_off" | "runtime_closing" | "agent_retired") {
                 tracing::info!(stage = "agent_service", agent = %intent.agent_id, reason, "Agent service ended");
             } else {
                 tracing::warn!(stage = "agent_service", agent = %intent.agent_id, reason, "Agent service ended");
@@ -1007,6 +1074,33 @@ mod tests {
             let mut failures = 3;
             assert_eq!(next_pass(&Err(end), &mut failures), NextPass::End);
         }
+    }
+    /// A service with nothing to do looks less often, up to every 10 seconds;
+    /// any work in progress brings it back to every 2 seconds at once.
+    #[test]
+    fn a_quiet_service_slows_down_and_work_brings_it_back() {
+        let mut quiet = 0;
+        let quiet_delays: Vec<_> = (0..6)
+            .map(|_| serving_delay(false, &mut quiet).as_secs())
+            .collect();
+        assert_eq!(quiet_delays, [2, 4, 8, 10, 10, 10]);
+        assert_eq!(serving_delay(true, &mut quiet), Duration::from_secs(2));
+        assert_eq!(quiet, 0, "work in progress starts the slow-down again");
+        assert_eq!(serving_delay(false, &mut quiet), Duration::from_secs(2));
+        quiet = u8::MAX;
+        assert_eq!(serving_delay(false, &mut quiet), Duration::from_secs(10));
+    }
+    /// Only "retired" is final; a paused, retiring or active Agent, or an answer
+    /// without a state, keeps its service.
+    #[test]
+    fn only_a_retired_agent_ends_its_service() {
+        let agent = |state: serde_json::Value| serde_json::json!({ "agent": { "id": "a", "state": state } });
+        assert!(agent_retired(&agent("retired".into())));
+        for state in ["active", "suspended", "retiring", "provisioning", ""] {
+            assert!(!agent_retired(&agent(state.into())), "{state}");
+        }
+        assert!(!agent_retired(&agent(serde_json::Value::Null)));
+        assert!(!agent_retired(&serde_json::json!({})));
     }
     /// The server's 404 for the Agent is final (no longer this owner's
     /// personal Agent); its 401 after a sleep and other refusals are not.
