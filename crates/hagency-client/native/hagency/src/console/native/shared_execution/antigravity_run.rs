@@ -777,7 +777,7 @@ async fn work(
         );
     }
     if result.is_ok() && matches!(&receipt, Ok(Some(r)) if r.state == "unknown") {
-        matrix.finish(&Err(failure(409, "shared_execution_reply_unknown")));
+        matrix.finish(&Err(failure(409, "shared_execution_event_unknown")));
     } else {
         matrix.finish(&result);
     }
