@@ -25,6 +25,32 @@ use crate::{
 };
 
 const CACHE_ENTRY_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_CACHED_ROOM_PREVIEWS: usize = 256;
+
+fn trim_cache(cache: &mut HashMap<OwnedRoomOrAliasId, CacheEntry>) {
+    if cache.len() <= MAX_CACHED_ROOM_PREVIEWS {
+        return;
+    }
+    cache.retain(|_, entry| {
+        !matches!(entry.state, CacheEntryState::Loaded { .. })
+            || entry.loaded_at.elapsed() < CACHE_ENTRY_LIFETIME
+    });
+    if cache.len() <= MAX_CACHED_ROOM_PREVIEWS {
+        return;
+    }
+    let excess = cache.len() - MAX_CACHED_ROOM_PREVIEWS;
+    let mut loaded: Vec<(OwnedRoomOrAliasId, Instant)> = cache
+        .iter()
+        .filter_map(|(key, entry)| {
+            matches!(entry.state, CacheEntryState::Loaded { .. })
+                .then(|| (key.clone(), entry.loaded_at))
+        })
+        .collect();
+    loaded.sort_by_key(|(_, loaded_at)| *loaded_at);
+    for (key, _) in loaded.into_iter().take(excess) {
+        cache.remove(&key);
+    }
+}
 
 thread_local! {
     /// A cache of resolved room previews, indexed by room-or-alias ID.
@@ -100,6 +126,7 @@ pub fn process_room_preview_updates(_cx: &mut Cx) {
                 },
             );
         }
+        trim_cache(cache);
     });
 }
 
@@ -198,4 +225,46 @@ pub fn clear_all_pending_requests() {
 pub fn clear_room_preview_cache(_cx: &mut Cx) {
     while PENDING_ROOM_PREVIEW_UPDATES.pop().is_some() {}
     ROOM_PREVIEW_CACHE.with_borrow_mut(|cache| cache.clear());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_cache_evicts_oldest_loaded_entries_and_keeps_in_flight_requests() {
+        let mut cache = HashMap::new();
+        let now = Instant::now();
+        let requested_id = OwnedRoomOrAliasId::try_from("!requested:example.org").unwrap();
+        cache.insert(
+            requested_id.clone(),
+            CacheEntry {
+                state: CacheEntryState::Requested,
+                loaded_at: now - Duration::from_secs(10_000),
+            },
+        );
+        for i in 0..(MAX_CACHED_ROOM_PREVIEWS + 5) {
+            let raw = format!("!room{i}:example.org");
+            let id = OwnedRoomOrAliasId::try_from(raw.as_str()).unwrap();
+            let room_id = ruma::OwnedRoomId::try_from(raw.as_str()).unwrap();
+            cache.insert(
+                id,
+                CacheEntry {
+                    state: CacheEntryState::Loaded {
+                        room_name_id: RoomNameId::empty(room_id),
+                        room_avatar: AvatarState::Known(None),
+                    },
+                    loaded_at: now - Duration::from_secs((MAX_CACHED_ROOM_PREVIEWS + 10 - i) as u64),
+                },
+            );
+        }
+        trim_cache(&mut cache);
+        assert_eq!(cache.len(), MAX_CACHED_ROOM_PREVIEWS);
+        assert!(cache.contains_key(&requested_id));
+        let oldest = OwnedRoomOrAliasId::try_from("!room0:example.org").unwrap();
+        let newest_raw = format!("!room{}:example.org", MAX_CACHED_ROOM_PREVIEWS + 4);
+        let newest = OwnedRoomOrAliasId::try_from(newest_raw.as_str()).unwrap();
+        assert!(!cache.contains_key(&oldest));
+        assert!(cache.contains_key(&newest));
+    }
 }
