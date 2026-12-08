@@ -39,7 +39,9 @@ test('root redirect and all bilingual cover & 12 chapter routes are built', () =
 
 test('all built HTML pages exclude private test hostnames, local user paths and internal defect IDs', () => {
   const forbidden = [
-    /tyreseluo/i,
+    /\/Users\/[a-zA-Z0-9._-]+\//,
+    /\/home\/[a-zA-Z0-9._-]+\//,
+    /C:\\Users\\[a-zA-Z0-9._-]+\\/i,
     /river\.ominix\.io/i,
     /qa1205/i,
     /QA-1205/,
