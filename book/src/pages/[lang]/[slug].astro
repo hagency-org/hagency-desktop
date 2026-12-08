@@ -1,0 +1,176 @@
+---
+import { getCollection, render } from 'astro:content';
+import {
+  bookMeta,
+  formatChapter,
+  links,
+  parts,
+  t,
+  ui,
+  url,
+  type Locale,
+} from '@/data/book';
+import { chapterFlows } from '@/data/flows';
+import BookLayout from '@/layouts/BookLayout.astro';
+import BookSidebar from '@/components/BookSidebar.astro';
+import ScenarioFlow from '@/components/ScenarioFlow';
+import ScreenshotGrid from '@/components/ScreenshotGrid.astro';
+import Icon from '@/components/Icon.astro';
+
+export async function getStaticPaths() {
+  const entries = await getCollection('book');
+  return entries.map(entry => ({
+    params: { lang: entry.data.lang, slug: entry.data.chapterSlug },
+    props: { entry },
+  }));
+}
+
+const { entry } = Astro.props;
+const lang = entry.data.lang as Locale;
+const { Content, headings } = await render(entry);
+
+const allChapters = (await getCollection('book', e => e.data.lang === lang)).sort(
+  (a, bEntry) => a.data.chapter - bEntry.data.chapter,
+);
+const currentIndex = allChapters.findIndex(e => e.data.chapterSlug === entry.data.chapterSlug);
+const prevChapter = currentIndex > 0 ? allChapters[currentIndex - 1] : null;
+const nextChapter = currentIndex < allChapters.length - 1 ? allChapters[currentIndex + 1] : null;
+
+const currentPart = parts.find(p => p.id === entry.data.part)!;
+const hasScreenshots = entry.data.screenshots.length > 0;
+const flowViews = chapterFlows[entry.data.chapterSlug];
+
+const tocHeadings = [
+  ...(flowViews ? [{ depth: 2, slug: 'flow-overview', text: t(ui.flowOverview, lang) }] : []),
+  ...headings.filter(h => h.depth === 2 || h.depth === 3),
+  ...(hasScreenshots
+    ? [{ depth: 2, slug: 'interface-previews', text: t(ui.screenshotsHeading, lang) }]
+    : []),
+];
+---
+<BookLayout
+  lang={lang}
+  slug={entry.data.chapterSlug}
+  title={`${String(entry.data.chapter).padStart(2, '0')} · ${entry.data.title}`}
+  description={entry.data.description}
+>
+  <div class="book-shell book-shell-doc">
+    <BookSidebar lang={lang} activeSlug={entry.data.chapterSlug} chapters={allChapters} />
+
+    <article class="book-main">
+      <header class:list={['chapter-doc-header', currentPart.color]}>
+        <div class="breadcrumb">
+          <a href={url(lang)}>{t(bookMeta.shortTitle, lang)}</a>
+          <span>/</span>
+          <span style="color: var(--accent)">
+            PART {currentPart.number} · {t(currentPart.title, lang)} · {formatChapter(entry.data.chapter, lang)}
+          </span>
+        </div>
+        <h1>{entry.data.title}</h1>
+        <p class="chapter-lead">{entry.data.subtitle}</p>
+        <div class="chapter-meta">
+          <span>{entry.data.readingMinutes} {t(ui.readingTime, lang)}</span>
+          <span>·</span>
+          <span>{bookMeta.version}</span>
+          {entry.data.tags.map(tag => <span class="tag-chip">{tag}</span>)}
+        </div>
+      </header>
+
+      {flowViews && (
+        <section id="flow-overview" class="chapter-flow-section">
+          <div class="chapter-flow-bar">
+            <span class="eyebrow">{t(ui.flowOverview, lang)}</span>
+            <span class="chapter-flow-note">{t(ui.flowOverviewSub, lang)}</span>
+          </div>
+          <ScenarioFlow
+            lang={lang}
+            views={flowViews}
+            flowId={entry.data.chapterSlug}
+            client:only="react"
+          >
+            <div slot="fallback" class="flow-fallback" data-flow-fallback={entry.data.chapterSlug}>
+              <p>{t(ui.flowFallbackNote, lang)}</p>
+              <ol>
+                {flowViews[0].nodes.map(node => (
+                  <li>
+                    <strong>{t(node.title, lang)}</strong> — {t(node.hint, lang)}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          </ScenarioFlow>
+        </section>
+      )}
+
+      <div
+        class="prose chapter-prose"
+        data-copy={t(ui.copy, lang)}
+        data-copied={t(ui.copied, lang)}
+      >
+        <Content />
+      </div>
+
+      {hasScreenshots && (
+        <section id="interface-previews" class="chapter-visual-section">
+          <h2 class="chapter-visual-heading">{t(ui.screenshotsHeading, lang)}</h2>
+          <ScreenshotGrid lang={lang} ids={entry.data.screenshots} />
+        </section>
+      )}
+
+      <div class="chapter-source-bar">
+        <a class="text-link" href={url(lang)}>
+          <Icon name="arrowLeft" size={14} />
+          {t(ui.backToCover, lang)}
+        </a>
+        <a
+          class="text-link"
+          href={`${links.desktopRepo}/blob/main/book/src/content/book/${lang}/${entry.data.chapterSlug}.md`}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          {t(ui.editOnGithub, lang)}
+          <Icon name="external" size={13} />
+        </a>
+      </div>
+
+      <nav class="chapter-pager" aria-label={lang === 'zh-cn' ? '章节翻页' : 'Chapter pagination'}>
+        {prevChapter ? (
+          <a class="pager-card prev" href={url(lang, prevChapter.data.chapterSlug)}>
+            <span>← {t(ui.previousChapter, lang)}</span>
+            <strong>
+              {String(prevChapter.data.chapter).padStart(2, '0')} · {prevChapter.data.title}
+            </strong>
+          </a>
+        ) : (
+          <div></div>
+        )}
+
+        {nextChapter ? (
+          <a class="pager-card next" href={url(lang, nextChapter.data.chapterSlug)}>
+            <span>{t(ui.nextChapter, lang)} →</span>
+            <strong>
+              {String(nextChapter.data.chapter).padStart(2, '0')} · {nextChapter.data.title}
+            </strong>
+          </a>
+        ) : (
+          <div></div>
+        )}
+      </nav>
+    </article>
+
+    {tocHeadings.length > 0 && (
+      <aside class="book-toc" aria-label={t(ui.onThisPage, lang)}>
+        <span class="eyebrow">{t(ui.onThisPage, lang)}</span>
+        <ul class="toc-list">
+          {tocHeadings.map(h => (
+            <li>
+              <a class:list={['toc-link', `depth-${h.depth}`]} href={`#${h.slug}`}>
+                {h.text}
+              </a>
+            </li>
+          ))}
+        </ul>
+      </aside>
+    )}
+  </div>
+</BookLayout>

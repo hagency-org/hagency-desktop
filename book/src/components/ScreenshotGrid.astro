@@ -1,0 +1,75 @@
+---
+import { asset, t, ui, type Locale } from '@/data/book';
+import { screenshots } from '@/data/screenshots';
+import Icon from './Icon.astro';
+
+interface Props {
+  lang: Locale;
+  ids: string[];
+}
+const { lang, ids } = Astro.props;
+const list = ids.map(id => screenshots[id]).filter(Boolean);
+---
+{list.length > 0 && (
+  <div class:list={['shot-grid', { 'cols-2': list.length > 1 }]}>
+    {list.map(shot => (
+      <figure class="project-screenshot">
+        <a
+          class="screenshot-open"
+          href={asset(shot.src)}
+          data-screenshot
+          data-title={t(shot.title, lang)}
+          data-description={t(shot.caption, lang)}
+          data-metadata={`${t(shot.application, lang)} · ${t(shot.tag, lang)}`}
+          data-alt={t(shot.alt, lang)}
+          data-width={shot.width}
+          data-height={shot.height}
+        >
+          <span class="screenshot-frame-heading">
+            <span class="screenshot-dot"></span>
+            <span>{t(shot.tag, lang)}</span>
+            <Icon name="zoom" size={14} />
+          </span>
+          <span class:list={['screenshot-viewport', { 'is-light-capture': shot.isLightCapture }]}>
+            {shot.lightSrc ? (
+              <>
+                <img
+                  class="shot-dark"
+                  src={asset(shot.src)}
+                  alt={t(shot.alt, lang)}
+                  width={shot.width}
+                  height={shot.height}
+                  loading="lazy"
+                />
+                <img
+                  class="shot-light"
+                  src={asset(shot.lightSrc)}
+                  alt={t(shot.alt, lang)}
+                  width={shot.width}
+                  height={shot.height}
+                  loading="lazy"
+                />
+              </>
+            ) : (
+              <img
+                src={asset(shot.src)}
+                alt={t(shot.alt, lang)}
+                width={shot.width}
+                height={shot.height}
+                loading="lazy"
+              />
+            )}
+          </span>
+          <span class="screenshot-frame-footer">
+            <span>{t(shot.application, lang)}</span>
+            <span>{t(ui.openImage, lang)} →</span>
+          </span>
+        </a>
+        <figcaption>
+          <h4>{t(shot.title, lang)}</h4>
+          <p>{t(shot.caption, lang)}</p>
+        </figcaption>
+      </figure>
+    ))}
+  </div>
+)}

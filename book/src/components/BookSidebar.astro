@@ -1,0 +1,52 @@
+---
+import { parts, t, ui, url, type Locale } from '@/data/book';
+import type { CollectionEntry } from 'astro:content';
+
+interface Props {
+  lang: Locale;
+  activeSlug?: string;
+  chapters: CollectionEntry<'book'>[];
+}
+
+const { lang, activeSlug = '', chapters } = Astro.props;
+
+const groups = parts.map(part => ({
+  part,
+  items: chapters.filter(ch => ch.data.part === part.id),
+}));
+---
+<aside class="book-sidebar" aria-label={t(ui.chaptersLabel, lang)}>
+  <div class="sidebar-home">
+    <a
+      class:list={['sidebar-link sidebar-home-link', { active: activeSlug === '' }]}
+      href={url(lang)}
+      aria-current={activeSlug === '' ? 'page' : undefined}
+    >
+      <span class="sidebar-num">00</span>
+      <span>{t(ui.cover, lang)}</span>
+    </a>
+  </div>
+
+  {groups.map(({ part, items }) => (
+    <div class:list={['sidebar-part', part.color]}>
+      <div class="sidebar-part-title">
+        <span class="sidebar-part-dot"></span>
+        <span>{part.number} · {t(part.title, lang)}</span>
+      </div>
+      <ul class="sidebar-list">
+        {items.map(ch => (
+          <li>
+            <a
+              class:list={['sidebar-link', { active: ch.data.chapterSlug === activeSlug }]}
+              href={url(lang, ch.data.chapterSlug)}
+              aria-current={ch.data.chapterSlug === activeSlug ? 'page' : undefined}
+            >
+              <span class="sidebar-num">{String(ch.data.chapter).padStart(2, '0')}</span>
+              <span>{ch.data.title}</span>
+            </a>
+          </li>
+        ))}
+      </ul>
+    </div>
+  ))}
+</aside>

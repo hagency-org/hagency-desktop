@@ -1,0 +1,21 @@
+---
+interface Props {
+  size?: number;
+}
+const { size = 28 } = Astro.props;
+---
+<svg
+  width={size}
+  height={size}
+  viewBox="0 0 40 40"
+  fill="none"
+  aria-hidden="true"
+  class="brand-mark"
+>
+  <path d="M9 9v22M31 9v22M9 20h22M9 9l22 22M31 9 9 31" stroke="currentColor" stroke-width="1.2" />
+  <circle cx="9" cy="9" r="3" fill="currentColor" />
+  <circle cx="31" cy="9" r="3" fill="currentColor" />
+  <circle cx="9" cy="31" r="3" fill="currentColor" />
+  <circle cx="31" cy="31" r="3" fill="currentColor" />
+  <circle cx="20" cy="20" r="4" fill="var(--bg)" stroke="var(--amber)" stroke-width="1.5" />
+</svg>

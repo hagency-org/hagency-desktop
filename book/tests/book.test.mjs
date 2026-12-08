@@ -1,0 +1,170 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+
+const distDir = path.resolve(import.meta.dirname, '..', 'dist');
+const chapters = [
+  '01-overview',
+  '02-deploy-server',
+  '03-install-and-signin',
+  '04-local-hosting-and-clis',
+  '05-create-first-agent',
+  '06-projects-spaces-rooms',
+  '07-quotas-permissions-approvals',
+  '08-daily-agent-collaboration',
+  '09-multi-agent-team-scenario',
+  '10-resource-pools',
+  '11-lifecycle-recovery-troubleshooting',
+  '12-quick-reference',
+];
+
+const locales = ['zh-cn', 'en'];
+
+function readPage(relPath) {
+  const full = path.join(distDir, relPath);
+  assert.ok(fs.existsSync(full), `Expected built page to exist: ${relPath}`);
+  return fs.readFileSync(full, 'utf8');
+}
+
+test('root redirect and all bilingual cover & 12 chapter routes are built', () => {
+  readPage('index.html');
+  for (const lang of locales) {
+    readPage(path.join(lang, 'index.html'));
+    for (const slug of chapters) {
+      readPage(path.join(lang, slug, 'index.html'));
+    }
+  }
+});
+
+test('all built HTML pages exclude private test hostnames, local user paths and internal defect IDs', () => {
+  const forbidden = [
+    /\/Users\/[a-zA-Z0-9._-]+\//,
+    /\/home\/[a-zA-Z0-9._-]+\//,
+    /C:\\Users\\[a-zA-Z0-9._-]+\\/i,
+    /river\.ominix\.io/i,
+    /qa1205/i,
+    /QA-1205/,
+    /\bD-(?:3[4-9]|4\d|5\d|60)\b/,
+  ];
+
+  const htmlFiles = [];
+  function walk(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith('.html')) htmlFiles.push(full);
+    }
+  }
+  walk(distDir);
+  assert.ok(htmlFiles.length >= 27, `Expected at least 27 HTML pages, got ${htmlFiles.length}`);
+
+  for (const file of htmlFiles) {
+    const content = fs.readFileSync(file, 'utf8');
+    for (const pattern of forbidden) {
+      assert.equal(
+        pattern.test(content),
+        false,
+        `Forbidden internal/private pattern ${pattern} found in ${path.relative(distDir, file)}`,
+      );
+    }
+  }
+});
+
+test('4 Hagency modes, clickable 12-module architecture map, interactive ReactFlow islands, visible prose docs, and screenshots render cleanly', () => {
+  for (const lang of locales) {
+    const cover = readPage(path.join(lang, 'index.html'));
+    assert.ok(cover.includes('data-search-index='), `${lang} cover missing search index`);
+    assert.ok(cover.includes('modes-grid'), `${lang} cover missing 4 Hagency modes strip`);
+    assert.ok(cover.includes('data-arch-hub'), `${lang} cover missing clickable overall architecture map`);
+    const archNodeCount = (cover.match(/data-arch-node="/g) ?? []).length;
+    assert.equal(archNodeCount, 12, `${lang} cover expected 12 clickable architecture nodes, got ${archNodeCount}`);
+    assert.ok(cover.includes('data-flow-fallback="cover"'), `${lang} cover missing ScenarioFlow island`);
+    assert.ok(cover.includes('ScenarioFlow'), `${lang} cover missing ScenarioFlow client bundle`);
+    assert.ok(cover.includes('GeistVF.woff2'), `${lang} cover missing Geist font`);
+    assert.ok(cover.includes('data-language-switch'), `${lang} cover missing language switcher`);
+
+    for (const slug of chapters) {
+      const page = readPage(path.join(lang, slug, 'index.html'));
+      assert.ok(
+        page.includes(`data-flow-fallback="${slug}"`),
+        `${lang}/${slug} missing ScenarioFlow island`,
+      );
+      assert.ok(
+        page.includes('chapter-prose'),
+        `${lang}/${slug} missing directly visible documentation prose`,
+      );
+      assert.ok(
+        page.includes('book-toc'),
+        `${lang}/${slug} missing right-hand On-This-Page TOC`,
+      );
+    }
+
+    const ch1 = readPage(path.join(lang, '01-overview', 'index.html'));
+    assert.ok(ch1.includes('data-screenshot'), `${lang} ch01 missing screenshot viewer link`);
+
+    const ch2 = readPage(path.join(lang, '02-deploy-server', 'index.html'));
+    assert.ok(ch2.includes('just init-docker'), `${lang} ch02 missing Server Docker bootstrap command`);
+
+    const ch10 = readPage(path.join(lang, '10-resource-pools', 'index.html'));
+    assert.ok(ch10.includes('coding-agents-dark.png'), `${lang} ch10 missing pool screenshot`);
+  }
+});
+
+test('every local internal href and asset src resolves inside dist', () => {
+  const site = new URL(process.env.SITE_URL || 'http://localhost:4330/');
+  const basePath = site.pathname.endsWith('/') ? site.pathname : `${site.pathname}/`;
+
+  const htmlFiles = [];
+  function walk(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith('.html')) htmlFiles.push(full);
+    }
+  }
+  walk(distDir);
+
+  const attrPattern = /(?:href|src)="([^"]+)"/g;
+  for (const file of htmlFiles) {
+    const html = fs.readFileSync(file, 'utf8');
+    let match;
+    while ((match = attrPattern.exec(html)) !== null) {
+      const raw = match[1];
+      if (
+        !raw ||
+        raw.startsWith('#') ||
+        raw.startsWith('http://') ||
+        raw.startsWith('https://') ||
+        raw.startsWith('mailto:') ||
+        raw.startsWith('data:')
+      ) {
+        continue;
+      }
+      const clean = raw.split('#')[0].split('?')[0];
+      if (!clean) continue;
+
+      let resolved;
+      if (clean.startsWith('/')) {
+        if (basePath !== '/') {
+          assert.ok(
+            clean.startsWith(basePath),
+            `Root-absolute path "${raw}" in ${path.relative(distDir, file)} does not include basePath "${basePath}"`,
+          );
+        }
+        const stripped = clean.slice(basePath.length);
+        resolved = path.join(distDir, stripped);
+      } else {
+        resolved = path.resolve(path.dirname(file), clean);
+      }
+
+      const exists =
+        fs.existsSync(resolved) ||
+        fs.existsSync(path.join(resolved, 'index.html'));
+      assert.ok(
+        exists,
+        `Broken internal link "${raw}" in ${path.relative(distDir, file)} -> ${resolved}`,
+      );
+    }
+  }
+});

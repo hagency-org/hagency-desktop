@@ -1,0 +1,30 @@
+{
+  "name": "hagency-desktop-book",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "astro dev --host 127.0.0.1 --port 4330",
+    "build": "astro build",
+    "preview": "astro preview --host 127.0.0.1 --port 4330",
+    "check": "astro check",
+    "test": "node --test tests/book.test.mjs",
+    "verify": "npm run check && npm run build && npm test"
+  },
+  "dependencies": {
+    "@astrojs/react": "6.0.5",
+    "@xyflow/react": "12.11.6",
+    "astro": "7.3.2",
+    "react": "19.2.8",
+    "react-dom": "19.2.8"
+  },
+  "devDependencies": {
+    "@astrojs/check": "0.9.10",
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.7",
+    "typescript": "^5.9.3"
+  }
+}
