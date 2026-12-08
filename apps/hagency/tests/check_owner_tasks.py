@@ -12,15 +12,38 @@ let reply=fn(index,data){H.callbacks[index]({is_ok:true data:data})}
 let connection={id:"pool_original" label:"Pool A" ownerMxid:"@owner:test" executorDeviceId:"device" state:"admitted"}
 '''
 CASES={
+'resource_inventory_explains_device_setup': """
+let expected=A.t("Open This Computer and finish device setup for this account.", "请打开「这台电脑」，为当前账号完成设备设置。")
+H.page="resources" A.owner_load_pools()
+assert(H.calls[0].service=="hagency.resources.list")
+H.callbacks[0]({is_ok:false error:"device_setup_required"})
+assert(H.notice==expected && H.ux.errorCode=="device_setup_required" && !H.owner.poolsReady)
+H.page="pool_create" H.pool_create={epoch:1 accounts:nil error:""}
+A.pool_create_accounts()
+assert(H.calls.len()==2 && H.calls[1].service=="hagency.accounts.list" && !H.busy)
+H.callbacks[1]({is_ok:false error:"device_setup_required"})
+assert(H.pool_create.error==expected && H.pool_create.accounts==nil)
+""",
 'current_device_setup_requires_uninitialized_state': '''
 let fresh=A.pool_device_state({state:"uninitialized" canReview:true grantReviewAvailable:false grantIntents:[]},"ready")
-assert(fresh.fix && fresh.detail==A.t("Set up resource management for this account before connecting a coding tool and creating a pool.","先为当前账号完成资源管理初始化，再接入编码工具、创建资源池。"))
+assert(fresh.fix && !fresh.reauthorize && fresh.detail==A.t("Set up resource management for this account before connecting a coding agent and creating a pool.","先为当前账号完成资源管理初始化，再接入编码智能体、创建资源池。"))
 let ready=A.pool_device_state({state:"active" canReview:false grantReviewAvailable:true grantIntents:[]},"ready")
-assert(ready.key=="ready" && !ready.fix)
+assert(ready.key=="ready" && !ready.fix && !ready.reauthorize)
+let reauth=A.pool_device_state({state:"active" canReview:false grantReviewAvailable:false deviceReauthorizationRequired:true grantIntents:[]},"ready")
+assert(reauth.key=="attention" && !reauth.fix && reauth.reauthorize)
 for state in ["active","unavailable","untrusted"] {
  let blocked=A.pool_device_state({state:state canReview:true grantReviewAvailable:false grantIntents:[]},"ready")
- assert(!blocked.fix)
+ assert(!blocked.fix && !blocked.reauthorize)
 }
+''',
+'device_reauthorization_runs_native_review_and_reports_restored_status': '''
+A.pool_device_load=fn(){}
+A.pool_call=fn(service,args,done){H.calls.push({service:service args:args}) H.callbacks.push(done)}
+A.dev_setup("hub")
+reply(0,{state:"active" canReview:false grantReviewAvailable:false deviceReauthorizationRequired:true grantIntents:[]})
+assert(H.calls.len()==2 && H.calls[1].service=="hagency.onboarding.review")
+reply(1,{state:"active"})
+assert(H.dev.result.tone=="running" && H.dev.result.text==A.t("Re-authorized. This computer can publish pools now.","重新授权完成。这台电脑现在可以发布资源池。"))
 ''',
 'device_setup_preserves_specific_blocker_without_resubmitting': '''
 A.pool_device_load=fn(){}
@@ -76,8 +99,8 @@ H.enrollment_draft={account:{accountId:"login_a" expectedRevision:"original"} mo
 let saved=H.enrollment_draft.to_json()
 H.page="resources" A.owner_continue_pool()
 assert(H.page=="account_enrollment" && H.enrollment_draft.to_json()==saved && H.calls.len()==0)
-H.owner.creatingPool=true A.open_account("login_a",nil)
-assert(H.owner.accountTab=="pools" && !H.owner.creatingPool && H.enrollment_draft.to_json()==saved)
+A.open_account("login_a",nil)
+assert(H.page=="provider_account" && H.enrollment_draft.to_json()==saved)
 ''',
 
 'automatic_reads_keep_task_context': '''
@@ -104,11 +127,10 @@ H.page="resources" H.owner.accountId="login_a" H.ux.resourceCursor=nil
 A.owner_load_pools()
 assert(H.calls[0].service=="hagency.accounts.get" && H.calls[0].args.id=="login_a")
 reply(0,{protocol:"hagency-management-v1" account:{id:"login_a"} resources:[{id:"resource_a"}] nextAfter:"cursor_a"})
-assert(H.owner.poolsReady && H.resources[0].id=="resource_a" && H.resource_after=="cursor_a")
-A.more()
-assert(H.calls[1].args.id=="login_a" && H.calls[1].args.after=="cursor_a")
+// Every page is read before the list shows, so its search and lists cover every pool.
+assert(!H.owner.poolsReady && H.calls[1].args.id=="login_a" && H.calls[1].args.after=="cursor_a")
 reply(1,{protocol:"hagency-management-v1" account:{id:"login_a"} resources:[{id:"resource_b"}] nextAfter:nil})
-assert(H.resources[0].id=="resource_b" && H.resource_after==nil)
+assert(H.owner.poolsReady && H.resources.len()==2 && H.resources[0].id=="resource_a" && H.resources[1].id=="resource_b" && H.resource_after==nil)
 ''',
 'stale_or_mismatched_pool_reply': '''
 H.page="resources" H.owner.accountId="login_a" A.owner_load_pools()
@@ -125,17 +147,19 @@ assert(H.calls[0].service=="hagency.resources.list" && H.calls[0].args.after=="c
 reply(0,{resources:[{id:"native"}] nextAfter:nil})
 assert(H.owner.poolsReady && H.resources[0].id=="native")
 ''',
-'pool_request_filter_sent_to_server_and_retained': '''
+'pool_requests_read_every_page_and_lists_are_chosen_here': '''
 A.refresh=fn(){A.refresh_page()}
 A.owner_requests(connection)
-assert(H.page=="inbox" && H.owner.poolId=="pool_original")
-assert(H.calls[0].service=="hagency.pools.agents.list" && H.calls[0].args.poolId=="pool_original" && H.calls[0].args.needsMyAction)
+assert(H.page=="inbox" && H.owner.poolId=="pool_original" && H.reqs.filter=="pending")
+assert(H.calls[0].service=="hagency.pools.agents.list" && H.calls[0].args.poolId=="pool_original" && !H.calls[0].args.needsMyAction)
 reply(0,{items:[] nextAfter:"page_2"})
-A.reqs_load(H.reqs.next)
-assert(H.calls[1].args.poolId=="pool_original" && H.calls[1].args.after=="page_2")
+// The next page is read at once; the pool stays the same.
+assert(H.calls[1].args.poolId=="pool_original" && H.calls[1].args.after=="page_2" && H.reqs.items==nil)
 reply(1,{items:[] nextAfter:nil})
+assert(H.reqs.items.len()==0 && H.reqs.next==nil && H.reqs.state=="ready")
+// Choosing another list reads nothing again.
 A.inbox_filter(false)
-assert(H.calls[2].args.poolId=="pool_original" && !H.calls[2].args.needsMyAction)
+assert(H.calls.len()==2 && H.reqs.filter=="all")
 ''',
 'manager_requests_never_inherit_owner_filter': '''
 // The manager also loads personal agents, independent of this pool query.
@@ -239,53 +263,38 @@ assert(A.connection_status(connection)==A.t("Resource pool published","资源池
 assert(H.calls.len()==0)
 ''',
 
-'existing_account_creates_pool_without_redeclaring_shared_limit': '''
-let model={model:"gpt-6-astra" label:"Astra" sharedReasoning:["medium","high"] sharedDefaultReasoning:"medium"}
-let row={id:"account_original" revision:"account_revision" resourceCount:1}
-H.account_detail={account:row resources:[{id:"source_resource" revision:"source_revision"}]}
-H.account_models={accountId:row.id revision:row.revision enrollmentReady:true provider:{models:[model]}}
-A.choose_account_model(row,model)
-assert(H.calls[0].service=="hagency.resources.get" && H.calls[0].args.id=="source_resource")
-reply(0,{protocol:"hagency-management-v1" resource:{id:"source_resource" revision:"fresh_source_revision"} choices:[{model:model.model reasoning:"medium"}] editing:{reason:nil}})
-H.enrollment_draft.tokens="20000000"
-A.submit=fn(service,args){H.submitted={service:service args:args}}
-A.enroll_account()
-assert(H.submitted.service=="hagency.resources.create")
-assert(H.submitted.args.sourceResourceId=="source_resource" && H.submitted.args.expectedRevision=="fresh_source_revision")
-assert(H.submitted.args.ceiling.tokens==20000000 && H.submitted.args.profile.model==model.model)
-assert(H.calls.len()==1)
-''',
-'model_selection_is_independent_and_keeps_pool_amount_and_source': '''
+'model_selection_is_independent_and_keeps_pool_amount': '''
 let astra={model:"gpt-6-astra" label:"Astra" sharedReasoning:["medium","high"] sharedDefaultReasoning:"medium"}
 let terra={model:"gpt-6.1-terra" label:"Terra" sharedReasoning:["low","high"] sharedDefaultReasoning:"low"}
 let luna={model:"gpt-6-luna" label:"Luna" sharedReasoning:["medium","high"] sharedDefaultReasoning:"medium"}
-H.enrollment_draft={account:{accountId:"original" expectedRevision:"revision"} model:astra models:[astra,terra,luna] reasoning:"medium" tokens:"20000000" sourceRequired:true source:{id:"source" revision:"source_revision"}}
-let original=H.enrollment_draft.account.to_json() let source=H.enrollment_draft.source.to_json()
+H.enrollment_draft={account:{accountId:"original" expectedRevision:"revision"} model:astra models:[astra,terra,luna] reasoning:"medium" tokens:"20000000"}
+let original=H.enrollment_draft.account.to_json()
 A.enrollment_model_pick("gpt-6.1-terra")
 assert(H.enrollment_draft.model.model=="gpt-6.1-terra" && H.enrollment_draft.reasoning=="low")
 A.enrollment_model_pick("gpt-6-luna")
 assert(H.enrollment_draft.model.model=="gpt-6-luna" && H.enrollment_draft.reasoning=="medium")
-assert(H.enrollment_draft.account.to_json()==original && H.enrollment_draft.source.to_json()==source && H.enrollment_draft.tokens=="20000000")
+assert(H.enrollment_draft.account.to_json()==original && H.enrollment_draft.tokens=="20000000")
 A.enrollment_model_pick("forged") assert(H.enrollment_draft.model.model=="gpt-6-luna" && H.calls.len()==0)
-''',
-'failed_source_read_cannot_fall_back_to_first_enrollment': '''
-H.enrollment_draft={account:{accountId:"original" expectedRevision:"revision"} model:{model:"chosen" sharedReasoning:["medium"]} reasoning:"medium" tokens:"20000000" sourceRequired:true source:nil}
-A.submit=fn(service,args){H.submitted={service:service args:args}}
-H.submitted=nil A.enroll_account()
-assert(H.submitted==nil && H.notice!="")
 ''',
 'approval_exact_revision_and_owner_only': '''
 H.pool_detail={id:"request_original" revision:17 resourceOwnerMxid:"@owner:test" managerMxid:"@manager:test" canDecide:true canCancel:false canStopSupply:false}
-H.pool_confirm="approve"
 A.submit=fn(service,args){H.submitted={service:service args:args}}
-A.pool_decide()
+A.pool_approve_now()
 assert(H.submitted.service=="hagency.pools.agents.decide" && H.submitted.args.requestId=="request_original" && H.submitted.args.expectedRevision==17 && H.submitted.args.approve)
-H.submitted=nil H.entry_role="manager" A.pool_decide() assert(H.submitted==nil)
-H.entry_role="owner" H.pool_detail.canDecide=false A.pool_decide() assert(H.submitted==nil)
-H.pool_detail.canDecide=true H.pool_detail.resourceOwnerMxid="@other:test" A.pool_decide() assert(H.submitted==nil)
+H.submitted=nil H.entry_role="manager" A.pool_approve_now() assert(H.submitted==nil)
+H.entry_role="owner" H.pool_detail.canDecide=false A.pool_approve_now() assert(H.submitted==nil)
+H.pool_detail.canDecide=true H.pool_detail.resourceOwnerMxid="@other:test" A.pool_approve_now() assert(H.submitted==nil)
+H.pool_detail.resourceOwnerMxid="@owner:test"
+H.submitted=nil A.reqs_approve(H.pool_detail)
+assert(H.submitted.service=="hagency.pools.agents.decide" && H.submitted.args.requestId=="request_original" && H.submitted.args.expectedRevision==17 && H.submitted.args.approve)
+assert(H.reqs.confirm==nil)
+H.page="action" H.entry_role="owner" H.selected={contribution:{id:"pool"} request:{id:"req" revision:1 canDecide:true}}
+H.confirm="reject" assert(A.alert_kind()=="server_reject")
+H.confirm="revoke" assert(A.alert_kind()=="server_revoke")
+H.confirm="approve" assert(A.alert_kind()=="")
 ''',
 'role_and_navigation_preserve_pending_work': '''
-H.pool_draft={name:"Draft" tokens:"123456"} H.command={service:"hagency.accounts.login" args:{commandId:"original"}}
+H.pool_draft={name:"Draft" tokens:"123456"} H.command={service:"hagency.accounts.enroll" args:{commandId:"original"}}
 let draft=H.pool_draft.to_json() let command=H.command.to_json()
 A.entry_choose("owner") A.entry_switch() A.entry_choose("manager")
 assert(H.pool_draft.to_json()==draft && H.command.to_json()==command && H.calls.len()==0)

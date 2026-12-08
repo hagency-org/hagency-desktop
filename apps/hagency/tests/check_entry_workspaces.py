@@ -38,13 +38,14 @@ H.busy=true A.entry_choose("admin") A.entry_switch() assert(H.entry_role=="manag
 H.pool_agents=[{id:"managed" managerMxid:"@me:test" resourceOwnerMxid:"@other:test"},{id:"owned" managerMxid:"@other:test" resourceOwnerMxid:"@me:test"},{id:"both" managerMxid:"@me:test" resourceOwnerMxid:"@me:test"}]
 H.entry_role="manager" assert(A.pool_agent_rows().len()==2 && A.pool_agent_rows()[0].id=="managed")
 H.entry_role="owner" assert(A.pool_agent_rows().len()==2 && A.pool_agent_rows()[0].id=="owned")
-// Owner requests use the scoped sub-page reader; changing the active filter
-// fetches once, while selecting it again preserves the current page.
+// Owner requests use the scoped sub-page reader and read every request; choosing
+// a list is done in the app, without reading again.
 A.sub_read=fn(service,args,done,failed){H.calls.push({service:service args:args}) H.callback=done return true}
-H.page="inbox" H.reqs.filter="all" A.inbox_filter(true)
-assert(H.calls[0].service=="hagency.pools.agents.list" && H.calls[0].args.needsMyAction)
+H.page="inbox" H.reqs.filter="all" A.reqs_load(nil)
+assert(H.calls.len()==1 && H.calls[0].service=="hagency.pools.agents.list" && !H.calls[0].args.needsMyAction)
+A.inbox_filter(true) assert(H.calls.len()==1 && H.reqs.filter=="pending")
 A.inbox_filter(true) assert(H.calls.len()==1)
-A.inbox_filter(false) assert(!H.calls[1].args.needsMyAction)
+A.inbox_filter(false) assert(H.calls.len()==1 && H.reqs.filter=="all")
 ''',
     "admin_inbox_has_only_admission": '''
 H.entry_role="admin" H.page="inbox"
@@ -53,6 +54,14 @@ A.load_inbox()
 assert(H.calls.len()==1 && H.calls[0].service=="hagency.inbox.list")
 assert(!H.calls[0].args.includeProjects && !H.calls[0].args.includeAllocations)
 H.callback({items:[] nextAfter:nil}) assert(H.ux.inboxReady && H.calls.len()==1)
+''',
+    # The owner starts on Coding Agents: the New Pool form as a tab of its own,
+    # read without holding the app busy, with no Cancel or Create bar above it.
+    "owner_lands_on_coding_agents": '''
+A.entry_choose("owner")
+assert(H.page=="pool_create" && A.pool_create_tab() && !H.busy && A.entry_parent()=="accounts" && !A.page_bar_visible())
+A.pool_create_open()
+assert(H.page=="pool_create" && !A.pool_create_tab() && A.page_bar_visible())
 ''',
     "navigation_matches_task": '''
 H.entry_role="owner" H.page="pool_agent" assert(A.entry_parent()=="inbox")

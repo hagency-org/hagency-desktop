@@ -38,6 +38,10 @@ struct WireState {
     device_generation: i64,
     restart_busy_remaining: usize,
     renewal_failures: usize,
+    /// Answers every renewal with a lease that, read with this computer's
+    /// clock as an undated answer is, ends later than any that was asked: what
+    /// a computer whose clock is behind the server's sees.
+    renewal_reads_long: bool,
     events: Vec<Value>,
     paths: Vec<String>,
     replies: usize,
@@ -157,6 +161,8 @@ impl WireState {
                 if self.renewal_failures > 0 {
                     self.renewal_failures -= 1;
                     (503, json!({"code":"server_unavailable"}))
+                } else if self.renewal_reads_long {
+                    (200, json!({"lease":{"agentId":"agent-a","ownerUserId":"uid","deviceId":"device-a","deviceGeneration":generation,"epoch":self.epoch,"expiresAtMs":wall_ms() + 200_000}}))
                 } else {
                     (200, lease(self.epoch))
                 }
@@ -461,7 +467,12 @@ async fn host_round(
                             .count()
                             >= baseline_polls + 2
                 } else if unknown {
+                    // The host records a reply on its own disk after the
+                    // server has taken it. Stopping in between leaves the
+                    // record one step behind what is asserted afterwards.
                     s.events.len() == 2 && s.events[1]["state"] == "replied"
+                        && Ledger::open_scoped(&local_path, OWNER, &device_profile).unwrap()
+                            .inbox_record(OWNER, "dispatch-b").is_ok_and(|r| r.state == State::Replied)
                 } else if s.continuous {
                     s.events.len() == 3 && s.events.iter().all(|d| d["state"] == "replied")
                         && Ledger::open_scoped(&local_path, OWNER, &device_profile).unwrap()
@@ -724,6 +735,10 @@ async fn fixture_modes(unknown: bool, budget: u64, processing_failure: u8, conti
             s.processing,
             if continuous { 4 } else if unknown {
                 3
+            } else if budget > 0 && processing_failure == 1 {
+                // A 404 with the server's code decides the notice (`said()`),
+                // so it is not asked again; a timeout is.
+                1
             } else if budget > 0 {
                 2
             } else {
@@ -1373,6 +1388,133 @@ async fn typed_http_runtime_intent_positive_restore_child() {
     let _ = server.await;
 }
 
+/// An undated renewal answer that reads a lease longer than asked, as on a
+/// computer whose clock is behind the server's, is held to what was asked
+/// from its request, and the heartbeat goes on renewing. It used to stop the
+/// runtime as `execution_clock_behind` at the first such answer, though the
+/// lease it held could not outlast the server's.
+#[tokio::test]
+async fn heartbeat_goes_on_when_an_undated_renewal_reads_long() {
+    let (origin, state, server) = server(false, 0).await;
+    let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+    let native =
+        NativeOwner::open_with_matrix(&root.path().join("state"), &origin, OWNER, Arc::new(Source))
+            .await
+            .unwrap();
+    let console = native.test_console().clone();
+    let device = console.authorized_device().await.unwrap();
+    {
+        let mut wire = state.lock().unwrap();
+        wire.epoch = 1;
+        wire.renewal_reads_long = true;
+    }
+    let lease = Lease {
+        agent_id: "agent-a".into(),
+        owner_user_id: "uid".into(),
+        device_id: "device-a".into(),
+        device_generation: 1,
+        epoch: 1,
+        expires_at_ms: wall_ms() + 20_000,
+        held_until: None,
+        wall_until_ms: None,
+    };
+    let (stop, receiver) = watch::channel(false);
+    let failed = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let task = tokio::spawn(heartbeat(
+        console,
+        device,
+        lease,
+        stop.clone(),
+        receiver,
+        failed.clone(),
+    ));
+    let renewals = || {
+        state
+            .lock()
+            .unwrap()
+            .paths
+            .iter()
+            .filter(|p| p.ends_with("/leases/renew"))
+            .count()
+    };
+    // The first renewal goes out 5 s into the 20 s lease, and the next one
+    // no more than 5 s after the first.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while renewals() < 2 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("an undated lease that reads long is renewed again");
+    assert!(!task.is_finished(), "the heartbeat goes on");
+    assert!(!*stop.borrow());
+    assert_eq!(failed.load(std::sync::atomic::Ordering::Acquire), 0);
+    stop.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("a stopped heartbeat returns")
+        .unwrap();
+    assert_eq!(failed.load(std::sync::atomic::Ordering::Acquire), 0);
+    native.shutdown().await;
+    server.abort();
+}
+/// A lease that a sleep ran past: by the wall clock it is over, while its
+/// count, kept on a clock that stops in sleep, still runs. The heartbeat stops
+/// and names it; it used to report a transport failure, though nothing failed
+/// to reach the server.
+#[tokio::test]
+async fn heartbeat_names_a_lease_that_a_sleep_ran_past() {
+    let (origin, state, server) = server(false, 0).await;
+    let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+    let native =
+        NativeOwner::open_with_matrix(&root.path().join("state"), &origin, OWNER, Arc::new(Source))
+            .await
+            .unwrap();
+    let console = native.test_console().clone();
+    let device = console.authorized_device().await.unwrap();
+    state.lock().unwrap().epoch = 1;
+    let lease = Lease {
+        agent_id: "agent-a".into(),
+        owner_user_id: "uid".into(),
+        device_id: "device-a".into(),
+        device_generation: 1,
+        epoch: 1,
+        expires_at_ms: wall_ms() - 1_000,
+        held_until: Some(Instant::now() + Duration::from_secs(20)),
+        wall_until_ms: None,
+    };
+    let (stop, receiver) = watch::channel(false);
+    let failed = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let task = tokio::spawn(heartbeat(
+        console,
+        device,
+        lease,
+        stop.clone(),
+        receiver,
+        failed.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("a lease the wall clock ended must stop the heartbeat at once")
+        .unwrap();
+    assert!(*stop.borrow());
+    let failed = failed.load(std::sync::atomic::Ordering::Acquire);
+    assert_eq!(failed, 5);
+    assert_eq!(
+        failure_code(&heartbeat_result(failed, Ok(()))),
+        Some("execution_lease_elapsed")
+    );
+    let renewals = state
+        .lock()
+        .unwrap()
+        .paths
+        .iter()
+        .filter(|p| p.ends_with("/leases/renew"))
+        .count();
+    assert_eq!(renewals, 0, "a lease that is over is not renewed");
+    native.shutdown().await;
+    server.abort();
+}
 #[tokio::test]
 async fn heartbeat_retries_transport_failure_but_never_extends_unconfirmed_lease() {
     for recover in [true, false] {
@@ -1400,6 +1542,8 @@ async fn heartbeat_retries_transport_failure_but_never_extends_unconfirmed_lease
             device_generation: 1,
             epoch: 1,
             expires_at_ms: wall_ms() + 6_000,
+            held_until: None,
+            wall_until_ms: None,
         };
         let (stop, receiver) = watch::channel(false);
         let failed = Arc::new(std::sync::atomic::AtomicU8::new(0));

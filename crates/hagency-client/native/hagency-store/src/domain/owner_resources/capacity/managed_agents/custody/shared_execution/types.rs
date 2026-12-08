@@ -24,6 +24,8 @@ pub const SHARED_CLAUDE_CAPABILITY: &str = "hagency.managed_agents.execution.v4"
 pub const SHARED_CLAUDE_POLICY: &str = "claude_text_v1";
 pub const SHARED_OCTOS_CAPABILITY: &str = "hagency.managed_agents.execution.v5";
 pub const SHARED_OCTOS_POLICY: &str = "octos_text_v1";
+pub const SHARED_ANTIGRAVITY_CAPABILITY: &str = "hagency.managed_agents.execution.v6";
+pub const SHARED_ANTIGRAVITY_POLICY: &str = "antigravity_text_v1";
 pub const MAX_SHARED_TEXT: usize = 4096;
 pub const MAX_SHARED_REPLY: usize = 32 * 1024;
 fn exact(n: u64) -> bool {
@@ -58,6 +60,7 @@ impl SharedRuntimeCommand {
             (1, SHARED_EXECUTION_CAPABILITY, SHARED_TEXT_POLICY) => Ok("codex"),
             (4, SHARED_CLAUDE_CAPABILITY, SHARED_CLAUDE_POLICY) => Ok("claude"),
             (5, SHARED_OCTOS_CAPABILITY, SHARED_OCTOS_POLICY) => Ok("octos"),
+            (6, SHARED_ANTIGRAVITY_CAPABILITY, SHARED_ANTIGRAVITY_POLICY) => Ok("antigravity"),
             _ => Err(invalid()),
         }
     }
@@ -68,6 +71,9 @@ impl SharedRuntimeCommand {
                 .name(),
             "codex" => hagency_runtime::owned::shared_execution_policy(web, mode),
             "octos" => hagency_runtime::owned::SharedOctosPolicy::from_options(web, mode)
+                .map_err(|_| invalid())?
+                .name(),
+            "antigravity" => hagency_runtime::owned::SharedAntigravityPolicy::from_options(web, mode)
                 .map_err(|_| invalid())?
                 .name(),
             _ => return Err(invalid()),
@@ -200,6 +206,11 @@ pub struct SharedActivityLease {
     pub authority: SharedActivityRef,
     pub command_digest: String,
     pub process_digest: String,
+    /// The lease's end on the wall clock. The server states it on its own
+    /// clock; the host, once it has read the answer, replaces it with the end
+    /// in this computer's terms (`hagency_core::wall_end`), which a clock
+    /// behind the server's does not read late. The store reads it as given
+    /// and saves none of it.
     pub expires_at_ms: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

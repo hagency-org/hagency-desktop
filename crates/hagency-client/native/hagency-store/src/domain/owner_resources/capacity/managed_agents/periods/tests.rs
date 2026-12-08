@@ -15,6 +15,9 @@ fn recurring_native_period_wire_matches_canonical_vector() {
 
 struct Fixture {
     _temp: tempfile::TempDir,
+    /// The test's clock, kept for as long as the fixture: the store reads it
+    /// only while someone holds it.
+    _clock: Option<Arc<std::sync::atomic::AtomicU64>>,
     registry: OwnerResourceRegistry,
     profile: ProfileAuthority,
     grant: NativeGrantReceipt,
@@ -53,8 +56,41 @@ fn assignment(f: &Fixture) -> ManagedAssignmentAuthority {
 fn call(f: &Fixture, id: &str, tokens: u64) -> ManagedCallAuthority {
     ManagedCallAuthority::fixture(assignment(f), id.into(), "c".repeat(64), tokens)
 }
+/// The zone and cadence of these tests' periods.
+fn la_days() -> Calendar {
+    Calendar {
+        cadence: Cadence::Daily,
+        time_zone: "America/Los_Angeles".into(),
+    }
+}
+/// Where these tests start their clock, from `now`: the middle of the day in
+/// Los Angeles that holds `now`, or of the next day once that middle has
+/// passed. It is never before `now`, and at least eleven hours from either
+/// end of its period, whatever the time of day. The tests move their clock
+/// on from there, by minutes or to a period's end. Started at `now` itself,
+/// a test that started in the last minutes of a day in Los Angeles moved its
+/// clock past the end of the period it was granted.
+fn inside_a_day(now: u64) -> u64 {
+    let middle = |p: &Period| p.start_ms + (p.end_ms - p.start_ms) / 2;
+    let today = la_days().period_at(now).unwrap();
+    if middle(&today) >= now {
+        middle(&today)
+    } else {
+        middle(&la_days().period_at(today.end_ms).unwrap())
+    }
+}
+/// A test clock started inside a day (`inside_a_day`) from the real time.
+fn clock_inside_a_day() -> Arc<std::sync::atomic::AtomicU64> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    Arc::new(std::sync::atomic::AtomicU64::new(inside_a_day(now)))
+}
 async fn fixture(mode: RenewalMode) -> Fixture {
-    fixture_kind(mode, true, None).await
+    let clock = clock_inside_a_day();
+    graphs::install_test_clock(&clock);
+    fixture_kind(mode, true, Some(clock)).await
 }
 async fn fixture_kind(
     mode: RenewalMode,
@@ -63,6 +99,7 @@ async fn fixture_kind(
 ) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let registry = OwnerResourceRegistry::open_root(&temp.path().join("owner")).unwrap();
+    let kept = clock.clone();
     if let Some(clock) = clock {
         registry
             .0
@@ -120,10 +157,7 @@ async fn fixture_kind(
     .unwrap()
     .with_admission_request("period_admission".into())
     .unwrap();
-    let calendar = Calendar {
-        cadence: Cadence::Daily,
-        time_zone: "America/Los_Angeles".into(),
-    };
+    let calendar = la_days();
     let now = graphs::now_ms().unwrap();
     let grant = registry
         .prepare_capacity_grant(
@@ -169,6 +203,7 @@ async fn fixture_kind(
     command.expires_at_ms = grant.period_end_ms;
     let mut f = Fixture {
         _temp: temp,
+        _clock: kept,
         registry,
         profile,
         grant,
@@ -696,9 +731,35 @@ async fn recurring_native_recovery_appends_generation_preserving_old_fence() {
 #[path = "runtime_tests.rs"]
 mod runtime;
 
+#[test]
+fn a_test_clock_starts_well_inside_a_day_at_any_time_of_day() {
+    let hour = 3_600_000;
+    // Midnight in Los Angeles on 2026-11-29 (UTC-8), and on the days the
+    // clocks changed there in 2026 (2026-03-08, a 23-hour day, and
+    // 2026-11-01, a 25-hour one).
+    for midnight in [1_795_939_200_000u64, 1_772_956_800_000, 1_793_516_400_000] {
+        assert_eq!(la_days().period_at(midnight).unwrap().start_ms, midnight);
+        for now in [
+            midnight - 230_000,
+            midnight - 1,
+            midnight,
+            midnight + 1,
+            midnight + 230_000,
+            midnight + 12 * hour,
+            midnight + 22 * hour,
+        ] {
+            let at = inside_a_day(now);
+            let period = la_days().period_at(at).unwrap();
+            assert!(at >= now, "{now}");
+            assert!(at - period.start_ms >= 11 * hour && period.end_ms - at >= 11 * hour, "{now}");
+            assert!(at - now <= 25 * hour, "{now}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn recurring_native_pending_renewal_survives_same_period_parent_amendment() {
-    let clock = Arc::new(std::sync::atomic::AtomicU64::new(graphs::now_ms().unwrap()));
+    let clock = clock_inside_a_day();
     graphs::install_test_clock(&clock);
     let f = fixture_kind(RenewalMode::Automatic, true, Some(clock.clone())).await;
     clock.store(
@@ -777,7 +838,7 @@ async fn recurring_native_pending_renewal_survives_same_period_parent_amendment(
 
 #[tokio::test]
 async fn recurring_native_regrant_uses_resource_calendar_and_unknown_provision_keeps_old_credit() {
-    let clock = Arc::new(std::sync::atomic::AtomicU64::new(graphs::now_ms().unwrap()));
+    let clock = clock_inside_a_day();
     graphs::install_test_clock(&clock);
     let f = fixture_kind(RenewalMode::Automatic, false, Some(clock.clone())).await;
     let read = || {
@@ -839,7 +900,7 @@ async fn recurring_native_regrant_uses_resource_calendar_and_unknown_provision_k
 
 #[tokio::test]
 async fn recurring_native_dashboard_lists_direct_pool_and_separates_old_uncertainty(){
-    let clock=Arc::new(std::sync::atomic::AtomicU64::new(graphs::now_ms().unwrap()));graphs::install_test_clock(&clock);
+    let clock=clock_inside_a_day();graphs::install_test_clock(&clock);
     let f=fixture_kind(RenewalMode::Automatic,true,Some(clock.clone())).await;
     f.registry.prepare_managed_call(call(&f,"dashboard_spent",50)).await.unwrap();
     let ManagedCallClaim::Issued(spent)=f.registry.issue_managed_call(call(&f,"dashboard_spent",50)).await.unwrap() else {panic!("call")};
@@ -864,7 +925,7 @@ async fn recurring_native_dashboard_lists_direct_pool_and_separates_old_uncertai
 #[tokio::test]
 async fn recurring_native_unstarted_agent_renews_before_first_process_claim(){
     use shared_execution::*;
-    let clock=Arc::new(std::sync::atomic::AtomicU64::new(graphs::now_ms().unwrap()));graphs::install_test_clock(&clock);
+    let clock=clock_inside_a_day();graphs::install_test_clock(&clock);
     let f=fixture_kind(RenewalMode::Automatic,false,Some(clock.clone())).await;
     let child=f.child.clone();f.registry.0.store.call(1024,move|db|{assert!(!db.db.query_row("SELECT EXISTS(SELECT 1 FROM owner_managed_assignment_pins WHERE child_id=?1)",[child],|r|r.get::<_,bool>(0))?);Ok(())}).await.unwrap();
     let saved=f.registry.recover_managed_agent_reservation(f.profile.clone(),f.grant.executor_device_id.clone(),f.command.command_id.clone(),digest(&f.command)).await.unwrap().unwrap();
@@ -891,7 +952,7 @@ async fn recurring_native_unstarted_agent_renews_before_first_process_claim(){
 async fn recurring_native_claimed_runtime_without_process_stops_after_grace(){
     use shared_execution::*;
     use std::sync::atomic::Ordering::SeqCst;
-    let clock=Arc::new(std::sync::atomic::AtomicU64::new(graphs::now_ms().unwrap()));graphs::install_test_clock(&clock);
+    let clock=clock_inside_a_day();graphs::install_test_clock(&clock);
     let f=fixture_kind(RenewalMode::Automatic,false,Some(clock.clone())).await;
     let saved=f.registry.recover_managed_agent_reservation(f.profile.clone(),f.grant.executor_device_id.clone(),f.command.command_id.clone(),digest(&f.command)).await.unwrap().unwrap();
     let now=graphs::now_ms().unwrap();
@@ -926,7 +987,7 @@ async fn recurring_native_claimed_runtime_without_process_stops_after_grace(){
 async fn recurring_native_claim_after_a_declined_original_still_stops_after_grace(){
     use shared_execution::*;
     use std::sync::atomic::Ordering::SeqCst;
-    let clock=Arc::new(std::sync::atomic::AtomicU64::new(graphs::now_ms().unwrap()));graphs::install_test_clock(&clock);
+    let clock=clock_inside_a_day();graphs::install_test_clock(&clock);
     let f=fixture_kind(RenewalMode::Automatic,false,Some(clock.clone())).await;
     let saved=f.registry.recover_managed_agent_reservation(f.profile.clone(),f.grant.executor_device_id.clone(),f.command.command_id.clone(),digest(&f.command)).await.unwrap().unwrap();
     let cleanup=||ManagedCleanupAuthority::fixture(enrollment(&f),f.child.clone(),Instant::now()+Duration::from_secs(20));
@@ -956,7 +1017,7 @@ async fn recurring_native_claim_after_a_declined_original_still_stops_after_grac
 async fn recurring_native_claimed_runtime_with_process_evidence_is_not_timed_out(){
     use shared_execution::*;
     use std::sync::atomic::Ordering::SeqCst;
-    let clock=Arc::new(std::sync::atomic::AtomicU64::new(graphs::now_ms().unwrap()));graphs::install_test_clock(&clock);
+    let clock=clock_inside_a_day();graphs::install_test_clock(&clock);
     let f=fixture_kind(RenewalMode::Automatic,false,Some(clock.clone())).await;
     let saved=f.registry.recover_managed_agent_reservation(f.profile.clone(),f.grant.executor_device_id.clone(),f.command.command_id.clone(),digest(&f.command)).await.unwrap().unwrap();
     let now=graphs::now_ms().unwrap();
@@ -973,4 +1034,22 @@ async fn recurring_native_claimed_runtime_with_process_evidence_is_not_timed_out
     drop(custody);
     clock.store(runtime.expires_at_ms+30_000+UNCERTAIN_GRACE_MS,SeqCst);
     assert!(f.registry.record_shared_runtime_timeout(ManagedCleanupAuthority::fixture(enrollment(&f),f.child.clone(),Instant::now()+Duration::from_secs(20)),runtime).await.unwrap().is_none());
+}
+#[tokio::test]
+async fn recurring_native_renewal_issued_ahead_of_this_clock_is_taken() {
+    let f = fixture(RenewalMode::Automatic).await;
+    let next = next_grant(&f, f.grant.clone(), f.grant.period_end_ms + 1, "period_behind").await;
+    // The period itself starts on this computer's clock.
+    let early = renewal(&f, next.clone(), "renew_behind");
+    assert!(matches!(
+        apply_at(&f, early, next.period_start_ms - 1).await,
+        Err(Error::LocalAuthority)
+    ));
+    // Issued by the server 30 seconds into the new period; this computer's
+    // clock reads 20 seconds less, inside the period too.
+    let mut c = renewal(&f, next.clone(), "renew_behind");
+    c.issued_at_ms = next.period_start_ms + 30_000;
+    let saved = apply_at(&f, c.clone(), next.period_start_ms + 10_000).await.unwrap();
+    saved.validate_for(&c).unwrap();
+    assert_eq!((saved.state.as_str(), saved.reason), ("authorized", None));
 }

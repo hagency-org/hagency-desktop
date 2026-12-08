@@ -224,7 +224,7 @@ impl Resource {
         }
     }
     pub fn provisionable(&self) -> bool {
-        matches!(self.framework.as_str(), "claude" | "codex")
+        matches!(self.framework.as_str(), "claude" | "codex" | "antigravity")
             || (self.framework == "octos" && self.octos_profile.is_some())
     }
     pub fn eligible_roles(&self) -> Vec<String> {

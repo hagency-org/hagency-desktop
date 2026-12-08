@@ -205,10 +205,14 @@ impl VerifiedSharedAttemptDelivery {
         {
             return Err(Error::LocalAuthority);
         }
-        let expires = expires.min(enrollment.expires).min(
-            Instant::now()
-                + Duration::from_millis(command.expires_at_ms.saturating_sub(graphs::now_ms()?)),
-        );
+        let now = Instant::now();
+        let wall_ms = graphs::now_ms()?;
+        let command_until = now + Duration::from_millis(command.expires_at_ms.saturating_sub(wall_ms));
+        let remaining_ms = |until: Instant| until.saturating_duration_since(now).as_millis() as u64;
+        tracing::info!(command_id = %command.command_id, mac_wall_ms = wall_ms,
+            lease_left_ms = remaining_ms(expires), enrollment_left_ms = remaining_ms(enrollment.expires),
+            command_left_ms = remaining_ms(command_until), "Shared attempt deadlines");
+        let expires = expires.min(enrollment.expires).min(command_until);
         let result = Self {
             enrollment,
             command,
@@ -221,8 +225,9 @@ impl VerifiedSharedAttemptDelivery {
     fn check(&self) -> Result<(), Error> {
         self.enrollment.check()?;
         let now = graphs::now_ms()?;
+        // Only the command's end is read on this clock: its issue time is the
+        // server's, and a clock behind refuses none (ADR 0016, rule 4).
         if Instant::now() >= self.expires
-            || now < self.command.issued_at_ms
             || now >= self.command.expires_at_ms
             || self.enrollment.executor_generation
                 != self
@@ -311,9 +316,10 @@ impl OwnerResourceRegistry {
     /// No process right is reconstructed, even after a generation change.
     pub async fn shared_successor_history(
         &self,
-        authority: ManagedCleanupAuthority,
+        authority: impl Into<Arc<ManagedCleanupAuthority>>,
         command: SharedAttemptCommand,
     ) -> Result<Option<SharedAttemptHistory>, Error> {
+        let authority = authority.into();
         authority.check(&self.0)?;
         command.validate(&authority.enrollment.profile.account)?;
         if authority.child != command.agent_reservation_id {

@@ -11,24 +11,29 @@ pub(crate) fn executable(kind: Kind) -> Result<PathBuf, ProviderError> {
     if kind == Kind::Codex {
         return super::executable();
     }
-    let name = kind.name();
-    let variable = format!("HAGENCY_{}_BINARY", name.to_ascii_uppercase());
-    let mut candidates = if let Some(path) = std::env::var_os(variable) {
+    let binary_name = match kind {
+        Kind::Antigravity => "agy",
+        _ => kind.name(),
+    };
+    let variable = format!("HAGENCY_{}_BINARY", kind.name().to_ascii_uppercase());
+    let mut candidates = if let Some(path) = std::env::var_os(&variable).or_else(|| {
+        (kind == Kind::Antigravity)
+            .then(|| std::env::var_os("HAGENCY_AGY_BINARY"))
+            .flatten()
+    }) {
         vec![PathBuf::from(path)]
     } else {
-        let mut values = Vec::new();
-        if let Some(home) = std::env::var_os("HOME") {
-            for part in [".local/bin", ".cargo/bin"] {
-                values.push(PathBuf::from(&home).join(part).join(name));
-            }
-        }
-        for part in ["/opt/homebrew/bin", "/usr/local/bin"] {
-            values.push(PathBuf::from(part).join(name));
-        }
-        if let Some(path) = std::env::var_os("PATH") {
-            values.extend(std::env::split_paths(&path).map(|p| p.join(name)));
-        }
-        values
+        #[cfg(target_os = "macos")]
+        let extra: Vec<PathBuf> = if kind == Kind::Antigravity {
+            vec![PathBuf::from(
+                "/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
+            )]
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let extra: Vec<PathBuf> = Vec::new();
+        super::search_binary_candidates(binary_name, &extra)
     };
     for candidate in candidates.drain(..) {
         if candidate.is_absolute()
@@ -46,6 +51,7 @@ pub(crate) fn executable(kind: Kind) -> Result<PathBuf, ProviderError> {
         match kind {
             Kind::Claude => "claude_binary_unavailable",
             Kind::Octos => "octos_binary_unavailable",
+            Kind::Antigravity => "antigravity_binary_unavailable",
             _ => "codex_binary_unavailable",
         },
     ))
@@ -79,8 +85,7 @@ fn native_octos(path: &Path) -> Option<PathBuf> {
     })
 }
 fn homes(kind: Kind) -> Result<(PathBuf, PathBuf), ProviderError> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
+    let home = super::user_home_dir()
         .and_then(|p| p.canonicalize().ok())
         .filter(|p| p.is_dir())
         .ok_or(failure(503, "local_provider_home_unavailable"))?;
@@ -91,6 +96,16 @@ fn homes(kind: Kind) -> Result<(PathBuf, PathBuf), ProviderError> {
         Kind::Octos => std::env::var_os("OCTOS_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".octos")),
+        Kind::Antigravity => std::env::var_os("ANTIGRAVITY_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let primary = home.join(".gemini").join("antigravity-cli");
+                if primary.is_dir() {
+                    primary
+                } else {
+                    home.join(".gemini")
+                }
+            }),
         _ => return Err(failure(400, "invalid_arguments")),
     };
     let folder = folder
@@ -142,10 +157,27 @@ fn directory(
 fn consent_path(directory: &Path, kind: Kind) -> PathBuf {
     directory.join(format!("{}-connection.json", kind.name()))
 }
-fn connected(directory: &Path, kind: Kind, home: &Path) -> Result<bool, ProviderError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectionState {
+    /// No explicit connection or disconnect marker recorded yet: auto-discover
+    /// when both the local CLI binary and configuration directory exist.
+    Auto,
+    /// Explicitly connected to this exact local home directory.
+    Connected,
+    /// Explicitly disconnected by the owner for this profile.
+    Disconnected,
+}
+
+fn connection_state(
+    directory: &Path,
+    kind: Kind,
+    home: &Path,
+) -> Result<ConnectionState, ProviderError> {
     let path = consent_path(directory, kind);
-    if !path.exists() {
-        return Ok(false);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ConnectionState::Auto),
+        Err(_) => return Err(failure(503, "provider_choice_unavailable")),
+        Ok(_) => {}
     }
     use std::io::Read;
     let file = hagency_store::private::open(&path, false)
@@ -154,10 +186,29 @@ fn connected(directory: &Path, kind: Kind, home: &Path) -> Result<bool, Provider
     file.take(8193)
         .read_to_end(&mut bytes)
         .map_err(|_| failure(503, "provider_choice_unavailable"))?;
+    if bytes.len() > 8192 {
+        return Err(failure(503, "provider_choice_unavailable"));
+    }
     let value: Value =
         serde_json::from_slice(&bytes).map_err(|_| failure(503, "provider_choice_unavailable"))?;
-    Ok(value == json!({"version":1,"runtime":kind.name(),"home":home}))
+    if value == json!({"version":1,"runtime":kind.name(),"disconnected":true}) {
+        Ok(ConnectionState::Disconnected)
+    } else if value == json!({"version":1,"runtime":kind.name(),"home":home}) {
+        Ok(ConnectionState::Connected)
+    } else {
+        Err(failure(409, "provider_profile_mismatch"))
+    }
 }
+
+fn write_disconnected(directory: &Path, kind: Kind) -> Result<(), ProviderError> {
+    hagency_store::private::replace(
+        &consent_path(directory, kind),
+        &serde_json::to_vec(&json!({"version":1,"runtime":kind.name(),"disconnected":true}))
+            .map_err(|_| failure(503, "provider_choice_unavailable"))?,
+    )
+    .map_err(|_| failure(503, "provider_choice_unavailable"))
+}
+
 pub(crate) fn paths_for_reference(
     root: &Path,
     origin: &str,
@@ -171,7 +222,14 @@ pub(crate) fn paths_for_reference(
     };
     let directory = directory(root, origin, issuer, subject, owner)?;
     let (home, folder) = homes(kind)?;
-    if !connected(&directory, kind, &folder)? || reference(kind, &folder, profile)? != selected {
+    match connection_state(&directory, kind, &folder)? {
+        ConnectionState::Disconnected => return Err(failure(409, "provider_profile_mismatch")),
+        ConnectionState::Auto => {
+            executable(kind)?;
+        }
+        ConnectionState::Connected => {}
+    }
+    if reference(kind, &folder, profile)? != selected {
         return Err(failure(409, "provider_profile_mismatch"));
     }
     Ok(ProviderPaths {
@@ -200,8 +258,22 @@ pub(crate) fn record_connection(
     )
     .map_err(|_| failure(503, "provider_choice_unavailable"))
 }
-/// The original owner-selected local provider, without accepting a path or
-/// credential reference from a resource command.
+/// What "disconnect" records, for tests of the code that reads it.
+#[cfg(test)]
+pub(crate) fn record_disconnection(
+    root: &Path,
+    origin: &str,
+    issuer: &str,
+    subject: &str,
+    owner: &str,
+    kind: Kind,
+) -> Result<(), ProviderError> {
+    let directory = directory(root, origin, issuer, subject, owner)?;
+    write_disconnected(&directory, kind)
+}
+/// The owner's local provider installation (auto-discovered when installed and
+/// not explicitly disconnected, or explicitly connected), without accepting a
+/// path or credential reference from a resource command.
 pub(in crate::console) fn connected_paths(
     root: &Path,
     origin: &str,
@@ -212,8 +284,12 @@ pub(in crate::console) fn connected_paths(
 ) -> Result<ProviderPaths, ProviderError> {
     let directory = directory(root, origin, issuer, subject, owner)?;
     let (home, folder) = homes(kind)?;
-    if !connected(&directory, kind, &folder)? {
-        return Err(failure(409, "provider_profile_mismatch"));
+    match connection_state(&directory, kind, &folder)? {
+        ConnectionState::Disconnected => return Err(failure(409, "provider_profile_mismatch")),
+        ConnectionState::Auto => {
+            executable(kind)?;
+        }
+        ConnectionState::Connected => {}
     }
     Ok(ProviderPaths {
         home,
@@ -312,7 +388,7 @@ pub(crate) async fn call(
     let device = console
         .authorized_device()
         .await
-        .map_err(|_| failure(401, "owner_authorization_required"))?;
+        .map_err(crate::console::proof_refused(failure, 401, "owner_authorization_required"))?;
     if device.origin() != reply.origin
         || device.issuer() != reply.issuer
         || device.subject() != reply.subject
@@ -342,10 +418,7 @@ pub(crate) async fn call(
             .stop_profile(&device)
             .await
             .map_err(|_| failure(401, "owner_authorization_required"))?;
-        let path = consent_path(&directory, kind);
-        if path.exists() {
-            std::fs::remove_file(path).map_err(|_| failure(503, "provider_choice_unavailable"))?;
-        }
+        write_disconnected(&directory, kind)?;
         device
             .bearer()
             .map_err(|_| failure(401, "owner_authorization_required"))?;
@@ -356,38 +429,34 @@ pub(crate) async fn call(
     let (home, folder) = homes(kind)?;
     let binary = executable(kind)?;
     let selected = reference(kind, &folder, None)?;
-    let models = match kind {
-        Kind::Claude => vec![
-            model(
-                "sonnet",
-                "sonnet",
-                "Claude Sonnet",
-                "Claude Code local model alias",
-                &selected,
-                &["medium", "low", "high"],
-            ),
-            model(
-                "opus",
-                "opus",
-                "Claude Opus",
-                "Claude Code local model alias",
-                &selected,
-                &["medium", "low", "high", "max"],
-            ),
-            model(
-                "haiku",
-                "haiku",
-                "Claude Haiku",
-                "Claude Code local model alias",
-                &selected,
-                &["low", "medium", "high"],
-            ),
-        ],
-        Kind::Octos => octos_models(&folder)?,
-        _ => unreachable!(),
-    };
-    let signed_in = match kind {
+    let (models, signed_in) = match kind {
         Kind::Claude => {
+            let models = vec![
+                model(
+                    "sonnet",
+                    "sonnet",
+                    "Claude Sonnet",
+                    "Claude Code local model alias",
+                    &selected,
+                    &["medium", "low", "high"],
+                ),
+                model(
+                    "opus",
+                    "opus",
+                    "Claude Opus",
+                    "Claude Code local model alias",
+                    &selected,
+                    &["medium", "low", "high", "max"],
+                ),
+                model(
+                    "haiku",
+                    "haiku",
+                    "Claude Haiku",
+                    "Claude Code local model alias",
+                    &selected,
+                    &["low", "medium", "high"],
+                ),
+            ];
             let observation = tasks
                 .checked()
                 .map_err(|_| failure(409, "provider_closing"))?;
@@ -395,10 +464,71 @@ pub(crate) async fn call(
                 .await
                 .map_err(|_| failure(503, "claude_account_unavailable"))?;
             observation.complete();
-            result
+            (models, result)
         }
-        Kind::Octos => !models.is_empty(),
-        _ => false,
+        Kind::Octos => {
+            let models = octos_models(&folder)?;
+            let signed_in = !models.is_empty();
+            (models, signed_in)
+        }
+        Kind::Antigravity => {
+            let observation = tasks
+                .checked()
+                .map_err(|_| failure(409, "provider_closing"))?;
+            let config_opt = if hagency_agent_local::runtime::antigravity_uses_default_config(
+                &home, &folder,
+            ) {
+                None
+            } else {
+                Some(folder.as_path())
+            };
+            let probe = hagency_agent_local::runtime::antigravity_probe(
+                &binary,
+                &home,
+                config_opt,
+            )
+            .await
+            .map_err(|err| match err {
+                hagency_agent_local::codex::Error::Protocol(
+                    hagency_agent_local::runtime::ANTIGRAVITY_VERSION_REQUIRED,
+                ) => failure(409, "antigravity_version_unsupported"),
+                _ => failure(503, "antigravity_account_unavailable"),
+            })?;
+            observation.complete();
+            let any_default = probe.models.iter().any(|m| m.is_default);
+            let models = probe
+                .models
+                .into_iter()
+                .take(64)
+                .enumerate()
+                .map(|(index, m)| {
+                    let effort_list: Vec<&str> = if m.efforts.is_empty() {
+                        vec!["none"]
+                    } else {
+                        m.efforts.iter().map(String::as_str).collect()
+                    };
+                    let default_effort = m
+                        .default_effort
+                        .as_deref()
+                        .unwrap_or(effort_list[0]);
+                    json!({
+                        "id": m.id,
+                        "model": m.id,
+                        "displayName": m.label,
+                        "description": "Google Gemini Antigravity (ACP v1)",
+                        "isDefault": m.is_default || (!any_default && index == 0),
+                        "credentialRef": selected,
+                        "defaultReasoningEffort": default_effort,
+                        "supportedReasoningEfforts": effort_list
+                            .iter()
+                            .map(|e| json!({"reasoningEffort": e, "description": ""}))
+                            .collect::<Vec<_>>(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            (models, probe.authenticated)
+        }
+        _ => unreachable!(),
     };
     match operation {
         Operation::Status | Operation::Models => {}
@@ -423,24 +553,21 @@ pub(crate) async fn call(
                 .stop_profile(&device)
                 .await
                 .map_err(|_| failure(401, "owner_authorization_required"))?;
-            let path = consent_path(&directory, kind);
-            if path.exists() {
-                std::fs::remove_file(path)
-                    .map_err(|_| failure(503, "provider_choice_unavailable"))?;
-            }
+            write_disconnected(&directory, kind)?;
         }
         _ => return Err(failure(409, "local_provider_login_managed_locally")),
     }
     device
         .bearer()
         .map_err(|_| failure(401, "owner_authorization_required"))?;
-    let authenticated = signed_in && connected(&directory, kind, &folder)?;
+    let state = connection_state(&directory, kind, &folder)?;
+    let authenticated = signed_in && !matches!(state, ConnectionState::Disconnected);
     let default = models
         .first()
         .and_then(|m| m["model"].as_str())
         .unwrap_or("");
     Ok(
-        json!({"runtime":runtime,"state":if authenticated{"ready"}else{"disconnected"},"authenticated":authenticated,"credentialRef":selected,"credentialSource":format!("local_{runtime}"),"shared":true,"strictTokenCap":false,"nativeTools":true,"models":models,"defaultModel":default,"authUrl":null,"accountVerified":kind==Kind::Claude}),
+        json!({"runtime":runtime,"state":if authenticated{"ready"}else{"disconnected"},"authenticated":authenticated,"credentialRef":selected,"credentialSource":format!("local_{runtime}"),"shared":true,"strictTokenCap":false,"nativeTools":true,"models":models,"defaultModel":default,"authUrl":null,"accountVerified":matches!(kind, Kind::Claude | Kind::Antigravity)}),
     )
 }
 
@@ -474,6 +601,57 @@ mod tests {
             !serde_json::to_string(&models)
                 .unwrap()
                 .contains("secret-not-exported")
+        );
+    }
+
+    #[test]
+    fn external_connection_state_auto_discovers_and_respects_disconnect_and_reconnect() {
+        let temp = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("claude-home");
+        let other = root.join("other-home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let dir = private_directory(&root.join("owner-dir")).unwrap();
+
+        // Fresh profile with no marker file: Auto-discovered.
+        assert_eq!(
+            connection_state(&dir, Kind::Claude, &home).unwrap(),
+            ConnectionState::Auto
+        );
+        assert_eq!(
+            connection_state(&dir, Kind::Octos, &home).unwrap(),
+            ConnectionState::Auto
+        );
+        assert_eq!(
+            connection_state(&dir, Kind::Antigravity, &home).unwrap(),
+            ConnectionState::Auto
+        );
+
+        // Explicit disconnect suppresses auto-discovery for that runtime only.
+        write_disconnected(&dir, Kind::Claude).unwrap();
+        assert_eq!(
+            connection_state(&dir, Kind::Claude, &home).unwrap(),
+            ConnectionState::Disconnected
+        );
+        assert_eq!(
+            connection_state(&dir, Kind::Antigravity, &home).unwrap(),
+            ConnectionState::Auto
+        );
+
+        // Explicit reconnect binds to that exact home and rejects a mismatched home.
+        hagency_store::private::replace(
+            &consent_path(&dir, Kind::Claude),
+            &serde_json::to_vec(&json!({"version":1,"runtime":"claude","home":home})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            connection_state(&dir, Kind::Claude, &home).unwrap(),
+            ConnectionState::Connected
+        );
+        assert_eq!(
+            connection_state(&dir, Kind::Claude, &other).unwrap_err().code,
+            "provider_profile_mismatch"
         );
     }
 }

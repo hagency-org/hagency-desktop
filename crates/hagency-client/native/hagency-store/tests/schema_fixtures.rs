@@ -110,9 +110,13 @@ fn native_account_schema22() {
     let before = snapshot(&sql);
     drop(sql);
     let domain = hagency_store::DomainRepository::open(&state).unwrap();
-    assert!(domain.account_choices().unwrap().is_empty());
     drop(domain);
     let sql = rusqlite::Connection::open(state.join("domain.sqlite3")).unwrap();
+    assert_eq!(
+        sql.query_row("SELECT COUNT(*) FROM managed_accounts", [], |r| r.get::<_, u64>(0))
+            .unwrap(),
+        0
+    );
     assert_eq!(
         sql.query_row("PRAGMA user_version", [], |r| r.get::<_, u64>(0))
             .unwrap(),

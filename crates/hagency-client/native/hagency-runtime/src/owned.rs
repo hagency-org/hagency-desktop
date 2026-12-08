@@ -7,7 +7,8 @@ mod managed;
 mod shared_text;
 pub use shared_text::{
     SHARED_WEB_INSTRUCTIONS, SHARED_WEB_INSTRUCTIONS_FILE, shared_text_policy,
-    SHARED_TEXT_INSTRUCTIONS, SHARED_TEXT_INSTRUCTIONS_FILE, SharedTextActivityControl,
+    LONGEST_ACTIVITY_LEASE, SHARED_TEXT_INSTRUCTIONS, SHARED_TEXT_INSTRUCTIONS_FILE,
+    SharedTextActivityControl,
     SharedTextEvent, SharedTextProcessObservation, SharedTextProcessSource,
 };
 mod session;
@@ -19,12 +20,24 @@ pub use managed::{
     ManagedPolicyOverrides, ManagedProcessObservation, ManagedProcessSource, ManagedProcessState,
 };
 pub use session::OwnedSession;
+mod antigravity;
+pub use antigravity::{
+    AntigravityObservationSource, AntigravityUsageEvidence, OwnedAntigravitySession,
+};
+pub use crate::antigravity::SharedAntigravityPolicy;
 mod octos;
 pub use octos::{OwnedOctosSession, SharedOctosPolicy, SharedOctosShell};
 mod claude;
 mod claude_shared;
-pub use claude_shared::SharedClaudePolicy;
+pub use claude_shared::{SharedClaudeIsolation, SharedClaudePolicy};
 pub use claude::OwnedClaudeSession;
+/// Pool Agents' Claude in a Docker-compatible container.
+pub mod container {
+    pub use super::claude_shared::container::{
+        ContainerIsolation, DOCKERFILE, IMAGE_TAG_PREFIX, ProbeError, current_endpoint, find_client,
+        image_tag, prepare_image,
+    };
+}
 
 /// Exact platform observations, deliberately distinct from upstream completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

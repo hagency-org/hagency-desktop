@@ -45,7 +45,7 @@ impl CurrentProfileSelection {
         })
     }
 
-    pub(super) async fn check_executor_owner(&self, owner: &NativeOwner) -> Result<(), NativeError> {
+    pub(in crate::console::native) async fn check_executor_owner(&self, owner: &NativeOwner) -> Result<(), NativeError> {
         self.check_owner(owner).await?;
         let device = owner
             .0
@@ -53,7 +53,7 @@ impl CurrentProfileSelection {
             .console
             .authorized_device()
             .await
-            .map_err(|_| failure(401, "owner_authorization_required"))?;
+            .map_err(crate::console::proof_refused(failure, 401, "owner_authorization_required"))?;
         if device.device_id() != self.device {
             return Err(failure(
                 409,

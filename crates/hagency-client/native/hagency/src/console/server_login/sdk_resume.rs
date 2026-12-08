@@ -357,6 +357,8 @@ impl ServerLogin {
                 .ok_or("native_resume_unavailable")?,
             user_id: record.user_id.clone(),
             valid_until: now,
+            valid_until_ms: 0,
+            clock_allowance: std::time::Duration::ZERO,
             revoked: std::sync::Arc::new(AtomicBool::new(false)),
             stopped: self.stopped.clone(),
         };
@@ -369,6 +371,14 @@ impl ServerLogin {
             refresh_token: None,
             oauth_expires: now,
             authorized_until: now,
+            authorized_until_ms: 0,
+            last_read: None,
+            clock_allowance: std::time::Duration::ZERO,
+            full_window: std::time::Duration::ZERO,
+            sdk_refreshed: None,
+            // No answer made this session.
+            server_clock: ServerClock::of(false),
+            time_read: None,
             invalidated: false,
             binding: record.binding.clone(),
             checked: now,
@@ -376,10 +386,14 @@ impl ServerLogin {
         };
         renew(&mut session).await.map_err(|e| match e {
             Error::Unauthorized => "sign_in_required",
+            // Named as at every other step. Nothing was refused: the saved
+            // credential is kept, and the restore is asked again.
+            Error::ClockAhead => proof_clock::CLOCK_AHEAD,
             _ => "native_resume_unavailable",
         })?;
         let client = http()?;
         let server = origin(expected_origin)?;
+        let sent = Sent::now();
         let response = client
             .get(server.join("/hagency/api/v1/devices/current").unwrap())
             .bearer_auth(&d.token)
@@ -396,7 +410,7 @@ impl ServerLogin {
                 .map_err(|_| "local_state_unavailable")?;
             return Err("sign_in_required");
         }
-        let value = super::response(response).await.map_err(|code| match code {
+        let (value, clock) = proof_response(sent, response, false).await.map_err(|code| match code {
             "sign_in_required" | "authorization_expired" | "authentication_required" => {
                 "sign_in_required"
             }
@@ -418,9 +432,17 @@ impl ServerLogin {
         // the answer was slow, not that the owner signed out. Renewal treats
         // the same miss as unavailable; so does this restore.
         session.authorized_until = session.authorized_until.min(
-            deadline(&json!({"validUntilMs":proof.valid_until_ms}))
-                .map_err(|_| "native_resume_unavailable")?,
+            clock.deadline_ms(proof.valid_until_ms).map_err(|code| {
+                if code == proof_clock::CLOCK_AHEAD {
+                    code
+                } else {
+                    "native_resume_unavailable"
+                }
+            })?,
         );
+        session.authorized_until_ms = session
+            .authorized_until_ms
+            .min(wall_end(proof.valid_until_ms, sent, session.authorized_until));
         let after = source
             .access_token()
             .await

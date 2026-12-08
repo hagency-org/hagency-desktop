@@ -1,5 +1,6 @@
 use super::launch::Launch;
 use super::io::{AckReply, ActivityReply, TicketReply, WorkReply};
+use super::context_io::StartLease;
 use super::*;
 use crate::console::lifecycle::DrainFailure;
 use hagency_runtime::owned::{ManagedProcessState, OwnedSession, SharedTextActivityControl};
@@ -7,6 +8,11 @@ use tokio::sync::{oneshot, watch};
 struct Activity {
     lease: SharedActivityLease,
     until: Instant,
+    /// See `io::renewal_moment`.
+    renew_at: Instant,
+    /// This lease for the steps beside the turn (`io::Held`). A renewal
+    /// keeps the handle and moves its ends.
+    held: io::Held,
 }
 pub(super) async fn upload_process(
     b: &Bound,
@@ -42,7 +48,7 @@ pub(super) async fn upload_process(
 }
 fn activity(
     sink: &SharedProcessSink,
-    lease: SharedActivityLease,
+    mut lease: SharedActivityLease,
     observed: u64,
     started: Instant,
     b: &Bound,
@@ -54,19 +60,17 @@ fn activity(
     {
         return Err(invalid());
     }
-    let until = io::window(
-        &lease.authority.token,
-        lease.expires_at_ms,
-        observed,
-        started,
-        &b.scope,
-    )?;
+    // From here on the lease's `expires_at_ms` is its end in this computer's
+    // terms (`io::lease_end`).
+    let until = io::lease_end(&mut lease, observed, started, b.scope.authority_end)?;
     if Instant::now() >= until {
         return Err(failure(409, "shared_execution_expired"));
     }
     Ok(Activity {
+        held: io::Held::new(until, lease.expires_at_ms),
         lease,
         until,
+        renew_at: io::renewal_moment(started, until),
     })
 }
 async fn proof(
@@ -75,17 +79,8 @@ async fn proof(
     sink: &Arc<SharedProcessSink>,
     a: &Activity,
 ) -> Result<(Bound, VerifiedSharedActivity), NativeError> {
-    // Read-only until it answers: a scope, the enrollment under it and a local
-    // comparison. Around a credential refresh the boundary refuses for a
-    // moment; that is waited out while the lease lasts instead of ending the
-    // turn, as the Claude driver does. A real revocation is not retried.
-    io.settled(a.until, || async {
-        let b = io.bound().await?;
-        let e = b.enrollment(r, sink.command(), true).await?;
-        let verified = sink
-            .authorize_activity(e, &a.lease, a.until.min(b.scope.deadline))
-            .map_err(store)?;
-        Ok((b, verified))
+    io.lease_proof(r, sink.command(), &a.lease, a.until, |e, expires| {
+        sink.authorize_activity(e, &a.lease, expires)
     })
     .await
 }
@@ -125,7 +120,12 @@ async fn renew(
         renewal_id: id,
     };
     let (b, reply): (Bound, Timed<ActivityReply>) = io
-        .upload_renewal(b, || Action::Renew(renewal.clone()), a.until)
+        .upload_renewal(
+            b,
+            || Action::Renew(renewal.clone()),
+            a.until,
+            a.lease.expires_at_ms,
+        )
         .await?;
     let next = activity(
         sink,
@@ -140,7 +140,8 @@ async fn renew(
     control
         .renew_lease(next.lease.authority.epoch, next.until)
         .map_err(|_| failure(409, "shared_execution_expired"))?;
-    *a = next;
+    a.held.renewed(next.until, next.lease.expires_at_ms);
+    *a = Activity { held: a.held.clone(), ..next };
     Ok(())
 }
 async fn maybe_renew(
@@ -150,12 +151,33 @@ async fn maybe_renew(
     control: &SharedTextActivityControl,
     a: &mut Activity,
 ) -> Result<(), NativeError> {
-    if a.until.saturating_duration_since(Instant::now()) <= Duration::from_secs(20) {
+    if Instant::now() >= a.renew_at {
         renew(io, r, sink, control, a).await.inspect_err(|error| {
             tracing::warn!(code = %error.code, "Shared activity renewal failed");
         })?
     }
     Ok(())
+}
+/// This driver's lease, as the steps before the start of a turn renew it and
+/// take its proof (`before_start::begin_start`).
+struct LeaseForStart<'a> {
+    io: &'a Io,
+    r: &'a OwnerResourceRegistry,
+    sink: &'a Arc<SharedProcessSink>,
+    control: &'a SharedTextActivityControl,
+    a: &'a mut Activity,
+}
+impl super::before_start::BeforeStart for LeaseForStart<'_> {
+    type Proof = (Bound, VerifiedSharedActivity);
+    fn times(&self) -> (Instant, Instant) {
+        (self.a.until, self.a.renew_at)
+    }
+    async fn renew(&mut self) -> Result<(), NativeError> {
+        renew(self.io, self.r, self.sink, self.control, self.a).await
+    }
+    async fn proof(&self) -> Result<Self::Proof, NativeError> {
+        proof(self.io, self.r, self.sink, &*self.a).await
+    }
 }
 // Matrix recovery and provider thread setup can outlive the first 30-second
 // lease. Keep the SAME future and process alive; refresh the proof only after
@@ -172,10 +194,7 @@ async fn prepare_while_active<T>(
 ) -> Result<T, NativeError> {
     tokio::pin!(preparation);
     loop {
-        let wake = a
-            .until
-            .checked_sub(Duration::from_secs(20))
-            .unwrap_or_else(Instant::now);
+        let wake = a.renew_at;
         tokio::select! { biased;
             _ = cancel.changed() => return Err(failure(409, "shared_execution_closed")),
             _ = tokio::time::sleep_until(a.until.into()) => return Err(failure(409, "shared_execution_expired")),
@@ -217,10 +236,7 @@ async fn start_while_active(
     }
     tokio::pin!(start);
     loop {
-        let wake = a
-            .until
-            .checked_sub(Duration::from_secs(20))
-            .unwrap_or_else(Instant::now);
+        let wake = a.renew_at;
         let error = tokio::select! { biased;
             _ = cancel.changed() => failure(409, "shared_execution_closed"),
             _ = tokio::time::sleep_until(a.until.into()) => failure(409, "shared_execution_expired"),
@@ -273,6 +289,19 @@ pub(super) async fn run(
         Launch::Octos(launch) => {
             return super::octos_run::run(r, super::claude_run::Claimed::Root(Box::new((custody, d))), launch, io, until, cancel, sender).await;
         }
+        Launch::Antigravity(launch) => {
+            return super::antigravity_run::run(
+                r,
+                super::claude_run::Claimed::Root(Box::new((custody, d))),
+                launch,
+                io,
+                until,
+                cancel,
+                sender,
+                telemetry,
+            )
+            .await;
+        }
         Launch::Claude(launch) => {
             return super::claude_run::run(
                 r,
@@ -317,9 +346,18 @@ pub(super) async fn run(
             .await
             .map_err(|_| failure(409, "shared_execution_identity_failed"))?;
         let receipt = sink.record(observation).await.map_err(store)?;
-        let b = io.bound().await?;
-        io::binding(&b.scope, &d.command, true)?;
-        let (ack, at, sent) = upload_process(&b, &d, until, &receipt).await?;
+        // Nothing has started yet, and the server answers an exact replay of
+        // this receipt with the lease it already made. So a boundary check
+        // that could not be made, or a lost reply, sends the same receipt
+        // again under a fresh scope instead of ending a run that never began.
+        let (b, (ack, at, sent)) = io
+            .settled(until, || async {
+                let b = io.bound().await?;
+                io::binding(&b.scope, &d.command, true)?;
+                let sent = upload_process(&b, &d, until, &receipt).await?;
+                Ok((b, sent))
+            })
+            .await?;
         let lease = ack
             .activity
             .ok_or_else(|| failure(409, "shared_execution_activity_missing"))?;
@@ -421,33 +459,79 @@ async fn work_loop(
             .await?;
             continue;
         };
-        let (b, verified) = guarded(cancel, a.until, || proof(io, r, sink, a)).await?;
-        let reply: Timed<WorkReply> = guarded(cancel, a.until, || {
-            b.upload(Action::WorkPoll(a.lease.authority.clone()), a.until)
-        })
-        .await?;
+        // The poll, the binding and the acknowledgement are asked again when
+        // they get no answer (`Io::asked_again`).
+        let (b, verified, reply) = {
+            let held: &Activity = a;
+            let first = guarded(cancel, held.until, || proof(io, r, sink, held)).await?;
+            guarded(cancel, held.until, || {
+                io.asked_again(
+                    held.until,
+                    first,
+                    || proof(io, r, sink, held),
+                    |(b, verified)| async move {
+                        let reply: Timed<WorkReply> = b.upload(Action::WorkPoll(held.lease.authority.clone()), held.until).await?;
+                        Ok((b, verified, reply))
+                    },
+                )
+            })
+            .await?
+        };
         if let Some(w) = reply.value.work {
             w.validate().map_err(store)?;
-            if cfg!(feature = "shared-intake") {
-                super::demands::bind_work(&b, r, sink.command(), &w, verified, a.until).await?;
+            let b = if cfg!(feature = "shared-intake") {
+                // Only the exchange is asked again (`Io::asked_again`); this
+                // host's record of the binding is made once, so a refusal of
+                // its own decides.
+                let (b, verified, binding) = {
+                    let held: &Activity = a;
+                    let work = &w;
+                    guarded(cancel, held.until, || {
+                        io.asked_again(
+                            held.until,
+                            (b, verified),
+                            || proof(io, r, sink, held),
+                            |(b, verified)| async move {
+                                let binding =
+                                    super::demands::binding(&b, work, held.until).await?;
+                                Ok((b, verified, binding))
+                            },
+                        )
+                    })
+                    .await?
+                };
+                super::demands::bind_work(&b, r, sink.command(), &w, verified, binding).await?;
                 let (_, fresh) = guarded(cancel, a.until, || proof(io, r, sink, a)).await?;
                 r.receive_shared_work(fresh, w.clone())
                     .await
                     .map_err(store)?;
+                b
             } else {
                 r.receive_shared_work(verified, w.clone())
                     .await
                     .map_err(store)?;
-            }
+                b
+            };
             let input = SharedWorkInput {
                 authority: a.lease.authority.clone(),
                 work_id: w.id.clone(),
                 work_digest: digest(&w)?,
             };
-            let ack: Timed<AckReply> = guarded(cancel, a.until, || {
-                b.upload(Action::WorkAck(input), a.until)
-            })
-            .await?;
+            let ack: Timed<AckReply> = {
+                let held: &Activity = a;
+                guarded(cancel, held.until, || {
+                    io.asked_again(
+                        held.until,
+                        b,
+                        || async { proof(io, r, sink, held).await.map(|(b, _)| b) },
+                        |b| {
+                            let input = input.clone();
+                            async move { b.upload(Action::WorkAck(input), held.until).await }
+                        },
+                    )
+                })
+                .await?
+            };
             if !ack.value.acknowledged {
                 return Err(invalid());
             }
@@ -464,8 +548,31 @@ async fn work_loop(
     let (b, p) = guarded(cancel, a.until, || proof(io, r, sink, a)).await?;
     // Pin the exact V3 plaintext input before selecting the retained native session.
     let plaintext_input = if !work.encrypted {
-        Some(guarded(cancel, a.until, || super::context_io::prepare(
-            io, &b, r, p, &work, a.lease.authority.clone(), a.until)).await?)
+        // Only the exchanges are asked again (`Io::asked_again`); this host's
+        // record of the input is made once, so a refusal of its own decides:
+        // a context for another thread is refused at once.
+        let held: &Activity = a;
+        let item = &work;
+        let (p, context) = guarded(cancel, held.until, || {
+            io.asked_again(
+                held.until,
+                (b, p),
+                || proof(io, r, sink, held),
+                |(b, p)| async move {
+                    let context =
+                        super::context_io::context(&b, item, held.lease.authority.clone(), held.until)
+                            .await?;
+                    Ok((p, context))
+                },
+            )
+        })
+        .await?;
+        Some(
+            guarded(cancel, held.until, || {
+                super::context_io::prepare(r, p, item, context)
+            })
+            .await?,
+        )
     } else { None };
     let (_, p) = guarded(cancel, a.until, || proof(io, r, sink, a)).await?;
     let mut native_session = prepare_while_active(io, r, sink, control, a, cancel, async {
@@ -484,8 +591,9 @@ async fn work_loop(
     .await?;
     // Opening a provider thread does not run the model. Finish it before
     // recording call admission, so startup failure cannot reserve the budget.
+    let held = a.held.clone();
     prepare_while_active(io, r, sink, control, a, cancel, async {
-        io.check_running(sink.command()).await?;
+        io.check_under(sink.command(), &held).await?;
         if history.is_some() {
             process
                 .enable_shared_room_history()
@@ -513,7 +621,7 @@ async fn work_loop(
                 );
                 failure(409, "shared_execution_thread_unknown")
             })?;
-        io.check_running(sink.command()).await
+        io.check_under(sink.command(), &held).await
     })
     .await?;
     let input = if work.encrypted {
@@ -560,22 +668,55 @@ async fn work_loop(
         .await.map_err(store)?;
     let call_id = call.call_id.clone();
     let message_root = super::e2ee::message_root(io, &b, &work.assignment_id)?;
-    let mut run_controls = Some(super::run_controls::Controls::new(&work, &call_id, &message_root)?);
-    let (b, p) = guarded(cancel, a.until, || proof(io, r, sink, a)).await?;
-    let attempt = r.begin_shared_input_start(p, work.clone(), call.call_id, input.clone())
-        .await.map_err(store)?;
+    let mut run_controls = Some(super::run_controls::Controls::new(&work, &call_id, &message_root, a.held.clone())?);
+    // A renewal that falls due within the start's asks is made before the
+    // proof the start is begun under.
+    let begun = (work.clone(), call.call_id, input.clone());
+    let (b, attempt) = super::before_start::begin_start(
+        cancel,
+        &mut LeaseForStart {
+            io,
+            r,
+            sink,
+            control,
+            a: &mut *a,
+        },
+        move |(b, p)| async move {
+            let (work, call_id, input) = begun;
+            let attempt = r
+                .begin_shared_input_start(p, work, call_id, input)
+                .await
+                .map_err(store)?;
+            Ok::<_, NativeError>((b, attempt))
+        },
+    )
+    .await?;
+    // Each ask of the start takes its own proof of the lease. The lease is
+    // renewed only between steps, so the start is not asked again past the
+    // latest moment of its renewal (`StartLease::between_renewals`).
+    let activity: &Activity = a;
     let issued = guarded(cancel, a.until, || {
         super::context_io::start(
-            &b,
+            io,
+            b,
             r,
             attempt,
             &work,
             &input,
-            a.lease.authority.clone(),
-            a.until,
+            StartLease::between_renewals(a.lease.authority.clone(), a.until, a.renew_at),
+            move || async move {
+                let (b, p) = proof(io, r, sink, activity).await?;
+                let lease = StartLease::between_renewals(
+                    activity.lease.authority.clone(),
+                    activity.until,
+                    activity.renew_at,
+                );
+                Ok::<_, NativeError>((b, p, lease))
+            },
         )
     })
-    .await?;
+    .await
+    .inspect_err(|error| io::ended_before_its_turn("issue", error))?;
     // Central admission and the original custody already checked current
     // authority. Do not insert another network round trip before the effect
     // boundary; start_turn checks that exact proof synchronously before send.
@@ -650,7 +791,7 @@ async fn work_loop(
             loop {
                 // Anchor renewal to the lease, not to the latest stream event.
                 // A ready event must not starve an already-due renewal.
-                let wake = a.until.checked_sub(Duration::from_secs(20)).unwrap_or_else(Instant::now);
+                let wake = a.renew_at;
                 let event = tokio::select! {biased;
                     _ = cancel.changed()=>break read.as_mut().await.map_err(|_|failure(409,"shared_execution_event_unknown")),
                     _ = tokio::time::sleep_until(a.until.into())=>break Err(failure(409,"shared_execution_expired")),
@@ -680,7 +821,7 @@ async fn work_loop(
                 let ready=room_wait!(questions.collect(io))?;
                 for response in ready {
                     let id = response.request_id().clone();
-                    let delivered = guarded(cancel,a.until,||async{ super::questions::answer(process,response).await }).await;
+                    let delivered = guarded(cancel,a.until,||async{ io::wall_held("question",a.until,a.lease.expires_at_ms)?; super::questions::answer(process,response).await }).await;
                     questions.delivered(&id, delivered.as_ref().is_ok_and(|accepted| *accepted));
                     delivered?;
                 }
@@ -718,25 +859,26 @@ async fn work_loop(
         if let Some(call)=file_call && process.room_file_admissible(&call) {
             let reader=history.as_ref().ok_or_else(invalid)?;
             let files=files.as_mut().ok_or_else(invalid)?;
-            guarded(cancel,a.until,|| io.check_running(sink.command())).await?;
+            guarded(cancel,a.until,|| io.check_held(sink.command(),a.until,a.lease.expires_at_ms)).await?;
             let content=room_wait!(|process: &OwnedSession| process.room_file_admissible(&call), files.handle(&call.operation,reader));
-            guarded(cancel,a.until,|| io.check_running(sink.command())).await?;
+            guarded(cancel,a.until,|| io.check_held(sink.command(),a.until,a.lease.expires_at_ms)).await?;
             guarded(cancel,a.until,||async { process.respond_shared_room_file(&call,content).await.map_err(|_|failure(409,"shared_file_response_failed")) }).await?;
         }
         if let Some(call)=history_call && process.room_history_admissible(&call) {
             let reader=history.as_mut().ok_or_else(invalid)?;
-            guarded(cancel,a.until,|| io.check_running(sink.command())).await?;
+            guarded(cancel,a.until,|| io.check_held(sink.command(),a.until,a.lease.expires_at_ms)).await?;
             let content=room_wait!(|process: &OwnedSession| process.room_history_admissible(&call),reader.read_call(&call))
                 .unwrap_or_else(|error| serde_json::json!({"complete":false,"error":error.code}).to_string());
-            guarded(cancel,a.until,|| io.check_running(sink.command())).await?;
+            guarded(cancel,a.until,|| io.check_held(sink.command(),a.until,a.lease.expires_at_ms)).await?;
             guarded(cancel,a.until,||async{ process.respond_shared_room_history(&call,content).await.map_err(|_|failure(409,"shared_history_response_failed")) }).await?;
         }
         if let Some(id)=withdrawn { questions.withdrawn(&id); }
         if let Some(request)=question {
             // The card goes to the room; the model waits for its answer.
             let question_scope = request.clone();
+            io::wall_held("question",a.until,a.lease.expires_at_ms)?;
             if let Some(response)=room_wait!(|process: &OwnedSession| process.user_input_waiting(&question_scope), questions.ask(io,&work,request))? {
-                guarded(cancel,a.until,||async{ super::questions::answer(process,response).await }).await?;
+                guarded(cancel,a.until,||async{ io::wall_held("question",a.until,a.lease.expires_at_ms)?; super::questions::answer(process,response).await }).await?;
             }
         }
       };
@@ -807,18 +949,7 @@ async fn work_loop(
             // A lost acknowledgement is not a reason to fence a reply that the
             // central transaction may still deliver. Retry only saved evidence,
             // under this same live process; never repeat the model turn.
-            Err(error)
-                if matches!(
-                    error.code.as_str(),
-                    "server_unavailable"
-                        | "shared_message_delivery_pending"
-                        | "server_request_failed"
-                        | "management_outcome_unknown"
-                        | "allocation_ticket_expired"
-                ) =>
-            {
-                None
-            }
+            Err(error) if guarded::retry_reply_report(&error) => None,
             Err(error) => return Err(error),
         };
         if reply_settled(status.as_ref().map(|s| s.as_deref()), &terminal.state) {

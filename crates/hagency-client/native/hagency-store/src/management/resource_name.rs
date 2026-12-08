@@ -6,6 +6,10 @@ use super::*;
 pub struct ResourceLocalName {
     pub name: String,
     pub revision: u64,
+    /// The face this resource's coding agent wears on this device, saved with
+    /// its name; `None` until one is saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -15,6 +19,9 @@ pub struct RenameResource {
     pub resource_id: String,
     pub expected_name_revision: u64,
     pub name: String,
+    /// A face to save with the name; `None` keeps the one already saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
 }
 impl RenameResource {
     pub fn validate(&self) -> Result<(), Error> {
@@ -30,6 +37,17 @@ impl RenameResource {
                 .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
         {
             return Err(hagency_core::InvalidInput("invalid local resource name").into());
+        }
+        // A short key the app chooses, such as "fox": lowercase letters, digits
+        // and hyphens, as the store's own check allows.
+        if self.avatar.as_deref().is_some_and(|avatar| {
+            avatar.is_empty()
+                || avatar.len() > 32
+                || !avatar
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        }) {
+            return Err(hagency_core::InvalidInput("invalid local resource avatar").into());
         }
         Ok(())
     }

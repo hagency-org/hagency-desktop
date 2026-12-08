@@ -9,7 +9,7 @@ from native_account_identity import Accounts, row, page
 from native_widget_families import CASES, SESSION, MODEL
 from native_pool_application import ROOT
 
-ACCOUNT=row('login_original','identity_original',1,'subscription')
+ACCOUNT=row('account_codex',1,'subscription')
 RESOURCE=dict(id='resource_original',revision='resource-revision',model='coding-model',framework='codex',reasoning='medium',published=False,capabilities=['coding','documentation'],localName=dict(name='Research · 研究资源池',revision=1),budget=dict(remainingTokens=750000,reserved=250000,pool=dict(ceiling=1000000,committed=250000,period='monthly')),usage=dict(spent=180000,spend_period_key='2026-10'))
 CONNECTION=dict(id='pool_original',label='Research · 研究资源池',resourceId=RESOURCE['id'],ownerMxid=SESSION['account'],coordinatorMxid=SESSION['account'],executorDeviceId=SESSION['device'],executorGeneration=SESSION['deviceGeneration'],state='admitted',runtime='codex',capabilities=['coding'],verification=None)
 REQUEST=dict(id='request_original',revision=17,poolId=CONNECTION['id'],poolLabel=CONNECTION['label'],resourceOwnerMxid=SESSION['account'],managerMxid='@applicant:example.test',definition=dict(name='小蓝 · Research assistant',description='Research with references / 研究并提供引用',capability='coding'),requestedTokens=100000,state='pending_approval',reservationReason=None,blockingReason=None,assignmentId=None,membershipState=None,runtimeState=None,reservationState=None,canDecide=True,canCancel=False,canStopSupply=False)

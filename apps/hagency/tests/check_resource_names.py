@@ -32,6 +32,8 @@ assert(sent.len() == 0)
 A.submit_resource_name()
 assert(sent.len() == 1 && sent[0].service == "hagency.resources.rename")
 assert(sent[0].args.resourceId == "resource_original" && sent[0].args.expectedNameRevision == 3 && sent[0].args.name == "写作资源")
+// A rename carries the name and nothing else.
+assert(A.recipient_optional(sent[0].args,"avatar") == nil)
 assert(H.resource_detail.to_json() == original)
 assert(A.resource_title(H.resource_detail.resource) == "Local original")
 ''',
@@ -82,18 +84,20 @@ assert(acks.len() == 1 && acks[0] == "original_command")
 def main():
  p=argparse.ArgumentParser();p.add_argument('vm',type=Path);p.add_argument('--bundle',type=Path,default=APP/'bundle/main.splash');p.add_argument('--output',type=Path,required=True);a=p.parse_args();a.output.mkdir(parents=True,exist_ok=True)
  source=a.bundle.read_text();results=[]
- start=source.index('        if H.page == "resource_detail" {mod.widgets.HagencyDetailCard{')
+ start=source.index('        if H.page == "resource_detail" {View{')
  end=source.index('\n        if H.page ==',start)
  section=source[start:end]
  CASES['actual_detail_controls']='\n'.join([
-  'H.page="resource_detail"',
+  'H.page="resource_detail" H.resource_detail.choices=[]',
   'H.resource_detail.resource.framework="codex" H.resource_detail.resource.reasoning=nil H.resource_detail.resource.capabilities=["coding"] H.resource_detail.resource.published=true',
   'H.resource_detail.resource.budget={remainingTokens:100 pool:{ceiling:100 committed:0 period:"monthly"}}',
   'H.resource_detail.resource.usage={spent:nil spend_period_key:nil}',
-  'let ids=[] let visit=fn(node){if !node.is_object(){return} for i key child in node {if key.to_string() == "resource_name_edit" || key.to_string() == "resource_name_input" || key.to_string() == "resource_name_cancel" || key.to_string() == "resource_name_review" || key.to_string() == "resource_name_save" {ids.push(key.to_string())} visit(child)}}',
-  'let root=View{'+section+'} visit(root) assert(ids.len() == 1 && ids[0] == "resource_name_edit")',
-  'A.edit_resource_name() ids=[] root=View{'+section+'} visit(root) assert(ids.len() == 3)',
-  'A.review_resource_name() ids=[] root=View{'+section+'} visit(root) assert(ids.len() == 2)',
+  # Rename, Done and Cancel sit in the bar; the page holds the name.
+  'let ids=[] let visit=fn(node){if !node.is_object(){return} for i key child in node {let k=key.to_string() if k == "resource_name_input" {ids.push(k)} visit(child)}}',
+  'let root=View{'+section+'} visit(root) assert(ids.len() == 0)',
+  # Renaming shows the name, and nothing to pick a face with.
+  'A.edit_resource_name() ids=[] root=View{'+section+'} visit(root) assert(ids.len() == 1 && A.recipient_optional(H.resource_name_draft,"avatar") == nil)',
+  'A.review_resource_name() ids=[] root=View{'+section+'} visit(root) assert(ids.len() == 1)',
   'H.resource_name_mode="" H.resource_name_draft=nil H.resource_detail.resource.localName=nil ids=[] root=View{'+section+'} visit(root) assert(ids.len() == 0)',
  ])
  for lang in ['en','zh-CN']:

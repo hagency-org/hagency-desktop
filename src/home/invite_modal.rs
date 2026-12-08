@@ -17,6 +17,7 @@ script_mod! {
 
     mod.widgets.InviteModal = set_type_default() do #(InviteModal::register_widget(vm)) {
         ..mod.widgets.SmallModal
+        width: Fill { max: 480 }
 
         title := ModalTitle {}
 
@@ -38,23 +39,30 @@ script_mod! {
                 text: #(crate::i18n::tr("People you know")) i18n_text: "People you know"
                 draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}
             }
-            people_list := PortalList {
-                width: Fill height: 176 flow: Down auto_tail: false
-                Empty := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} padding: 10
-                    text: #(crate::i18n::tr("Search by name or enter a Matrix ID.")) i18n_text: "Search by name or enter a Matrix ID."
-                    draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}
-                }
-                Person := NavigationBarButton {
-                    width: Fill height: Fit{min: FitBound.Abs(56.0)} flow: Down spacing: 3
-                    padding: Inset{left: 10 right: 14 top: 8 bottom: 8}
-                    align: Align{x: 0.0 y: 0.5}
-                    draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_SELECTED border_radius: 8}
-                    person_name := Label {width: Fill height: Fit padding: 0 max_lines: 1 text_overflow: Ellipsis
-                        draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}
+            empty_hint := Label {
+                visible: true
+                width: Fill height: Fit flow: Flow.Right{wrap: true} padding: 10
+                text: #(crate::i18n::tr("Search by name or enter a Matrix ID.")) i18n_text: "Search by name or enter a Matrix ID."
+                draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}
+            }
+            people_list_holder := View {
+                visible: false
+                width: Fill height: 176
+                people_list := PortalList {
+                    width: Fill height: Fill flow: Down auto_tail: false
+                    Person := NavigationBarButton {
+                        width: Fill height: Fit{min: FitBound.Abs(56.0)} flow: Down spacing: 3
+                        padding: Inset{left: 10 right: 14 top: 8 bottom: 8}
+                        align: Align{x: 0.0 y: 0.5}
+                        draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_SELECTED border_radius: 8}
+                        person_name := Label {width: Fill height: Fit padding: 0 max_lines: 1 text_overflow: Ellipsis
+                            draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}
+                        }
+                        person_id := Label {width: Fill height: Fit padding: 0 max_lines: 1 text_overflow: Ellipsis
+                            draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (9 * mod.widgets.RINX_TEXT_SCALE)}}
+                        }
                     }
-                    person_id := Label {width: Fill height: Fit padding: 0 max_lines: 1 text_overflow: Ellipsis
-                        draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (9 * mod.widgets.RINX_TEXT_SCALE)}}
-                    }
+                    Filler := View {width: Fill height: 56}
                 }
             }
         }
@@ -210,13 +218,12 @@ impl Widget for InviteModal {
         let selected = self.view.text_input(cx, ids!(user_id_input)).text();
         while let Some(item) = self.view.draw_walk(cx, scope, walk).step() {
             if let Some(mut list) = item.borrow_mut::<PortalList>() {
-                list.set_item_range(cx, 0, self.offered.len().max(1));
+                list.set_item_range(cx, 0, self.offered.len());
                 while let Some(index) = list.next_visible_item(cx) {
-                    if self.offered.is_empty() {
-                        list.item(cx, index, id!(Empty)).draw_all(cx, scope);
+                    let Some((id, name)) = self.offered.get(index) else {
+                        list.item(cx, index, id!(Filler)).draw_all(cx, scope);
                         continue;
-                    }
-                    let Some((id, name)) = self.offered.get(index) else {continue;};
+                    };
                     let row = list.item(cx, index, id!(Person));
                     row.label(cx, ids!(person_name)).set_text(cx, name.as_deref().filter(|n| !n.is_empty()).unwrap_or(id.localpart()));
                     row.label(cx, ids!(person_id)).set_text(cx, id.as_str());
@@ -376,7 +383,7 @@ impl InviteModal {
     fn finish_invite(&mut self, cx: &mut Cx, result: &InviteResultAction) {
         let (room, user, epoch) = match result {
             InviteResultAction::Agent {room_id,user_id,epoch,..} | InviteResultAction::Waiting {room_id,user_id,epoch} => (room_id,user_id,*epoch),
-            InviteResultAction::Sent {room_id,user_id} | InviteResultAction::Failed {room_id,user_id,..} => (room_id,user_id,self.epoch),
+            InviteResultAction::Sent {room_id,user_id,..} | InviteResultAction::Failed {room_id,user_id,..} => (room_id,user_id,self.epoch),
         };
         if self.epoch != crate::account_session::epoch() || epoch != self.epoch
             || self.room_name_id.as_ref().is_none_or(|r| r.room_id() != room)
@@ -389,7 +396,8 @@ impl InviteModal {
             InviteResultAction::Agent {result:Ok(true),..} => (crate::i18n::tr("Agent joined this room. In group chats, @ the Agent to ask it to reply.").to_owned(),false,true,false),
             InviteResultAction::Agent {result:Ok(false),..} => (crate::i18n::tr("The request is saved. The Agent is still joining. You can close this panel or check its status.").to_owned(),false,false,true),
             InviteResultAction::Agent {result:Err(code),..} => (crate::i18n::tr(super::mobile_chat_info::agent_binding_error(code)).to_owned(),true,false,false),
-            InviteResultAction::Sent {..} => (crate::i18n::tr("Invitation sent. Waiting for them to join.").to_owned(),false,true,false),
+            InviteResultAction::Sent {history_not_shared: None, ..} => (crate::i18n::tr("Invitation sent. Waiting for them to join.").to_owned(),false,true,false),
+            InviteResultAction::Sent {history_not_shared: Some(_), ..} => (crate::i18n::tr("Invitation sent. Waiting for them to join. This device could not share the room's earlier encrypted messages (it may not be verified), so they may not see messages from before they join.").to_owned(),false,true,false),
             InviteResultAction::Failed {error,..} => (crate::i18n::format("Failed to send invite.\n\nError: {error}", &[("error", error.to_string())]),true,false,false),
         };
         self.status(cx, &text, error);
@@ -407,12 +415,21 @@ impl InviteModal {
         self.view.text_input(cx,ids!(user_id_input)).set_is_read_only(cx,false);
         self.view.redraw(cx);
     }
+    fn sync_people_visibility(&self, cx: &mut Cx) {
+        let empty = self.offered.is_empty();
+        self.view.label(cx, ids!(empty_hint)).set_visible(cx, empty);
+        self.view.view(cx, ids!(people_list_holder)).set_visible(cx, !empty);
+    }
     /// Keep results inside a bounded, scrollable part of the dialog. An overlay
     /// menu cannot fit a large directory or long federated IDs on compact screens.
     fn offer(&mut self, cx: &mut Cx, people: &[Person]) {
-        if self.offered == people {return;}
+        if self.offered == people {
+            self.sync_people_visibility(cx);
+            return;
+        }
         self.offered = people.to_vec();
         self.rendered_people.clear();
+        self.sync_people_visibility(cx);
         self.view.portal_list(cx, ids!(people_list)).set_first_id_and_scroll(0, 0.0);
         self.view.redraw(cx);
     }
@@ -495,11 +512,16 @@ impl InviteModal {
         spawn_async_task(async move {
             let me = client.user_id().map(ToOwned::to_owned);
             let present: Vec<OwnedUserId> = match client.get_room(&room) {
-                Some(target) => target
-                    .members_no_sync(matrix_sdk::RoomMemberships::JOIN | matrix_sdk::RoomMemberships::INVITE)
-                    .await
-                    .map(|members| members.iter().map(|m| m.user_id().to_owned()).collect())
-                    .unwrap_or_default(),
+                Some(target) => {
+                    // A person removed from the room must be offered again, so the
+                    // stored list is not taken as it is.
+                    crate::room_members::reload(&target).await;
+                    target
+                        .members_no_sync(matrix_sdk::RoomMemberships::JOIN | matrix_sdk::RoomMemberships::INVITE)
+                        .await
+                        .map(|members| members.iter().map(|m| m.user_id().to_owned()).collect())
+                        .unwrap_or_default()
+                }
                 None => Vec::new(),
             };
             let mut people: Vec<Person> = Vec::new();
@@ -512,7 +534,11 @@ impl InviteModal {
                 };
                 for member in members {
                     let id = member.user_id().to_owned();
-                    if Some(&id) == me.as_ref() || present.contains(&id) || people.iter().any(|(p, _)| p == &id) {
+                    if Some(&id) == me.as_ref()
+                        || present.contains(&id)
+                        || crate::utils::is_hagency_infrastructure(&id)
+                        || people.iter().any(|(p, _)| p == &id)
+                    {
                         continue;
                     }
                     people.push((id, member.display_name().map(str::to_owned)));
@@ -543,6 +569,7 @@ impl InviteModal {
             .collect();
         let known = self.known.clone();
         self.offer(cx, &known);
+        self.sync_people_visibility(cx);
         self.load_known(room_name_id.room_id().clone());
         self.state = InviteModalState::WaitingForUserInput;
         self.room_name_id = Some(room_name_id);
@@ -612,7 +639,7 @@ impl InviteModalRef {
         let epoch=inner.epoch;
         let result=match scenario {
             "slow" => InviteResultAction::Waiting {room_id,user_id,epoch},
-            "human" => InviteResultAction::Sent {room_id,user_id},
+            "human" => InviteResultAction::Sent {room_id,user_id,history_not_shared:None},
             "stale" => InviteResultAction::Agent {room_id,user_id,epoch:epoch.wrapping_add(1),result:Ok(true)},
             "other-room" => InviteResultAction::Agent {room_id:"!other:example.invalid".try_into().unwrap(),user_id,epoch,result:Ok(true)},
             _ => InviteResultAction::Agent {room_id,user_id,epoch,result:match scenario {"success"=>Ok(true),"pending"=>Ok(false),code=>Err(code.into())}},
@@ -622,5 +649,36 @@ impl InviteModalRef {
     pub fn show(&self, cx: &mut Cx, room_name_id: RoomNameId) {
         let Some(mut inner) = self.borrow_mut() else { return };
         inner.show(cx, room_name_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_hint_is_shown_once_outside_portal_list_and_hides_when_people_are_offered() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut modal = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, { mod.widgets.InviteModal {} });
+            let modal = InviteModal::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            modal
+        });
+        modal.offer(&mut cx, &[]);
+        assert!(modal.view.label(&mut cx, ids!(empty_hint)).visible());
+        assert!(!modal.view.view(&mut cx, ids!(people_list_holder)).visible());
+
+        let alice: OwnedUserId = "@alice:example.org".try_into().unwrap();
+        modal.offer(&mut cx, &[(alice, Some("Alice".into()))]);
+        assert!(!modal.view.label(&mut cx, ids!(empty_hint)).visible());
+        assert!(modal.view.view(&mut cx, ids!(people_list_holder)).visible());
+
+        modal.offer(&mut cx, &[]);
+        assert!(modal.view.label(&mut cx, ids!(empty_hint)).visible());
+        assert!(!modal.view.view(&mut cx, ids!(people_list_holder)).visible());
     }
 }

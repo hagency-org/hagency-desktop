@@ -9,14 +9,17 @@ pub(super) struct State {
     contexts: BTreeMap<String, SharedContextRecord>,
     deliveries: BTreeMap<String, SharedDeliveryRecord>,
     starts: usize,
+    /// Every ask of a context start makes its record and loses its answer.
     lose_start: bool,
+    /// Contexts the server freezes and whose answer is lost.
+    pub lost_freezes: u32,
     wrong_thread: bool,
     rich: bool,
 }
 impl Default for State {
     fn default() -> Self {
         Self { active: true, v3: true, plain_mode: false, works: BTreeMap::new(), contexts: BTreeMap::new(),
-            deliveries: BTreeMap::new(), starts: 0, lose_start: false, wrong_thread: false, rich: false }
+            deliveries: BTreeMap::new(), starts: 0, lose_start: false, lost_freezes: 0, wrong_thread: false, rich: false }
     }
 }
 fn hash_text(v: &str) -> String {
@@ -73,6 +76,10 @@ pub(super) fn management(
                 context: c,
             };
             s.shared.contexts.contexts.insert(w.id.clone(), record);
+            if s.shared.contexts.lost_freezes > 0 {
+                s.shared.contexts.lost_freezes -= 1;
+                return Some(Some(json!({"fixtureStatus":503,"error":"fixture_unavailable"})));
+            }
         }
         let mut c = s.shared.contexts.contexts[&w.id].clone();
         if s.shared.contexts.wrong_thread {
@@ -88,9 +95,11 @@ pub(super) fn management(
         assert_eq!(body["inputDigest"], c.input_digest);
         s.shared.starts += 1;
         s.shared.contexts.starts += 1;
+        s.shared.start_epochs.push(s.shared.activity_epoch);
         let newly_started = s.shared.work_starts.insert(w.id.clone());
-        if std::mem::take(&mut s.shared.contexts.lose_start)
-            || std::mem::take(&mut s.shared.lose_start)
+        if s.shared.contexts.lose_start
+            || s.shared.lose_start
+            || std::mem::take(&mut s.shared.lose_one_start)
         {
             return Some(None);
         }
@@ -259,7 +268,11 @@ async fn native_shared_context_lost_start_retains_original_hold_without_model_re
     assert_eq!(rows(&f, "owner_managed_calls"), 1);
     assert_eq!(rows(&f, "owner_shared_context_call_pins"), 1);
     assert_eq!(demands::count_methods(&f, "turn/start"), 0);
-    assert_eq!(f.state.lock().unwrap().shared.contexts.starts, 1);
+    // Asked again within the first process only, at most three more times
+    // (`io::START_ASKED_AGAIN`); the process after the restart is given no
+    // attempt.
+    let starts = f.state.lock().unwrap().shared.contexts.starts;
+    assert!((2..=4).contains(&starts), "{starts}");
     f.stop().await;
 }
 #[tokio::test]

@@ -2,6 +2,8 @@
 //!
 //! See `handle_startup()` for the first code that runs on app startup.
 
+use crate::hagency::work_review::{WorkReviewAction,WorkReviewWidgetRefExt};
+use crate::settings::device_sessions::DeviceSessionsWidgetRefExt;
 use crate::home::reaction_picker::{ReactionPickerAction, ReactionPickerWidgetRefExt};
 use crate::moderation_modal::{ModerationModalAction, ModerationModalWidgetRefExt};
 #[cfg(feature = "agent_chat")]
@@ -58,7 +60,46 @@ mod embedded_content {
         mod.widgets.RinxContent = View {
             width: Fill, height: Fill
             flow: Overlay
-            overlay_container := View {
+            overlay_container := mod.widgets.RinxOverlay {}
+            login_screen_view := View {
+                login_screen := LoginScreen {}
+            }
+            PopupList {}
+            app_tooltip := CalloutTooltip {}
+        }
+    }
+}
+
+mod account_overlay {
+    use makepad_widgets::*;
+    const MODAL_CAPTION_PADDING: f64 = if cfg!(target_os = "macos") { 32.0 } else { 0.0 };
+    #[derive(Script, ScriptHook, Widget)]
+    pub struct AccountOverlay {
+        #[deref] view: View,
+    }
+
+    impl Widget for AccountOverlay {
+        fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+            // Makepad normally forwards actions, signals and keyboard events to
+            // invisible Views. Only teardown may reach the signed-out workspace.
+            let clearing = matches!(event, Event::Actions(actions) if actions.iter().any(|action|
+                matches!(action.downcast_ref(), Some(super::LogoutAction::ClearAppState { .. }))));
+            if self.view.visible() || clearing {
+                self.view.handle_event(cx, event, scope);
+            }
+        }
+
+        fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+            self.view.draw_walk(cx, scope, walk)
+        }
+    }
+
+    script_mod! {
+        use mod.prelude.widgets.*
+        use mod.widgets.*
+
+        mod.widgets.RinxOverlay = #(AccountOverlay::register_widget(vm)) {
+                ..mod.widgets.View
                 width: Fill, height: Fill,
                 flow: Overlay,
 
@@ -69,11 +110,7 @@ mod embedded_content {
                 join_leave_modal := Modal {
                     content := JoinLeaveRoomModal {}
                 }
-                login_screen_view := View {
-                    visible: true
-                    login_screen := LoginScreen {}
-                }
-
+                work_review_modal := Modal {can_dismiss:false content := WorkReview {}}
                 image_viewer_modal := Modal {
                     content := ImageViewer {}
                 }
@@ -128,9 +165,11 @@ mod embedded_content {
                 approval_inbox_modal := Modal {can_dismiss: false content := ApprovalInbox {}}
                 agent_access_modal := Modal {can_dismiss: false content := AgentAccessPanel {}}
                 space_management_modal := Modal {can_dismiss: false content := SpaceManagementPanel {}}
-                hagency_management_modal := Modal {can_dismiss: false content := View {
+                hagency_management_modal := Modal {can_dismiss: false content := SolidView {
                     width: Fill height: Fill flow: Down
-                    close := RinxBackButton {}
+                    padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(MODAL_CAPTION_PADDING) left: 0 right: 0 bottom: 0}
+                    draw_bg.color: mod.widgets.RINX_PAGE
+                    close := RinxBackButton {margin: Inset{left: 16 top: 8}}
                     management := HagencyPanel {}
                 }}
 
@@ -161,7 +200,9 @@ mod embedded_content {
                 }
 
                 article_app_modal := Modal {can_dismiss: false content := ArticlePanel {}}
-                octoscript_apps_modal := Modal {can_dismiss: false content := MiniAppsPanel {}}
+                octoscript_apps_modal := Modal {can_dismiss: false content := MiniAppsPanel {
+                    padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(MODAL_CAPTION_PADDING) + 12 right: 20 bottom: 20 left: 20}
+                }}
                 // The assistant's read and send requests: answered only here.
                 assistant_sheet_modal := Modal {can_dismiss: false content := AssistantSheet {}}
                 mini_app_modal := Modal {
@@ -179,14 +220,6 @@ mod embedded_content {
                     content := RoomHistoryPanel {}
                 }
 
-                PopupList {}
-
-                // Tooltips must be shown in front of all other UI elements,
-                // since they can be shown as a hover atop any other widget.
-                // This tooltip widget handles TooltipActions directly by itself,
-                // so we don't need to call show/hide ourselves.
-                app_tooltip := CalloutTooltip {}
-            }
         }
     }
 }
@@ -245,6 +278,7 @@ app_main!(App);
 pub struct App {
     #[rust] matrix_link_navigation: MatrixLinkController,
     #[live] ui: WidgetRef,
+    #[rust] ui_session: Option<crate::matrix_context::SessionPin>,
     /// Hosted inside OctoSense: `ui` is the window-less `RinxContent`, and the host
     /// owns the window, its geometry and menus.
     #[rust] embedded: bool,
@@ -286,25 +320,53 @@ impl ScriptHook for App {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn native_trace_writer(
+    output: impl std::io::Write + Send + 'static,
+) -> (tracing_appender::non_blocking::NonBlocking, tracing_appender::non_blocking::WorkerGuard) {
+    tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .buffered_lines_limit(1024)
+        .lossy(true)
+        .finish(output)
+}
+
+pub(crate) fn init_tracing() {
+    // only init logging/tracing once.
+    //
+    // We silence a few overly noisy SDK logs:
+    // * `matrix_sdk::latest_events` emits a per-room info log whenever it skips computing a `LatestEventValue`.
+    // * the timeline warns about "No avatar changes to update" on every user's display name change.
+    // Note that this can still be overridden by setting RUST_LOG, e.g. `RUST_LOG=matrix_sdk::latest_events=info`
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(
+            "info,matrix_sdk::latest_events=warn,matrix_sdk_ui::timeline::tasks=error",
+        ));
+    let subscriber = tracing_subscriber::fmt().with_env_filter(filter);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // The global subscriber outlives individual standalone or embedded App widgets.
+        static LOGGER: std::sync::OnceLock<Option<tracing_appender::non_blocking::WorkerGuard>> =
+            std::sync::OnceLock::new();
+        LOGGER.get_or_init(|| {
+            let (writer, guard) = native_trace_writer(std::io::stdout());
+            subscriber.with_writer(writer).try_init().ok().map(|()| guard)
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = subscriber.try_init();
+}
+
 impl MatchEvent for App {
     fn handle_startup(&mut self, cx: &mut Cx) {
         if self.started { return; }
         self.started = true;
         self.approvals_timer = cx.start_interval(crate::hagency::pending_approvals::POLL_SECONDS);
         crate::hagency::owner_dashboard::register_host_accessibility(cx);
-        // only init logging/tracing once.
-        //
-        // We silence a few overly noisy SDK logs:
-        // * `matrix_sdk::latest_events` emits a per-room info log whenever it skips computing a `LatestEventValue`.
-        // * the timeline warns about "No avatar changes to update" on every user's display name change.
-        // Note that this can still be overridden by setting RUST_LOG, e.g. `RUST_LOG=matrix_sdk::latest_events=info`
-        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(
-                "info,matrix_sdk::latest_events=warn,matrix_sdk_ui::timeline::tasks=error",
-            ));
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .try_init();
+        init_tracing();
+        // An update may have left the hosting service at this app's former executable.
+        let _ = std::thread::Builder::new()
+            .name("owner-hosting-service".into())
+            .spawn(crate::hagency::hosting::follow_renamed_executable);
 
         // On iOS (and potentially other devices), there is a very low limit
         // (albeit a soft limit) on max file descriptors, as little as 256.
@@ -356,6 +418,11 @@ impl MatchEvent for App {
     }
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        crate::shared::attachment_download::handle_share_actions(actions);
+        for action in actions {if let Some(review)=action.downcast_ref::<WorkReviewAction>() {
+            let modal=self.ui.modal(cx,ids!(work_review_modal));let view=self.ui.work_review(cx,ids!(work_review_modal.content));
+            match review {WorkReviewAction::Open(context) if context.session.is_current()=>{view.open(cx,context.clone());modal.open(cx);},WorkReviewAction::Close=>{view.clear(cx);modal.close(cx);},_=>{}}
+        }}
         crate::memory_budget::process_completed_decodes(cx, actions);
         for action in actions {
             if let Some(crate::sliding_sync::TimelineCacheEvicted(kind, channel)) = action.downcast_ref() {
@@ -371,10 +438,13 @@ impl MatchEvent for App {
                     self.app_state.app_prefs.keep_hosting_after_quit = *keep;
                     self.app_state.app_prefs.on_hosting_changed(cx);
                 }
-                Some(crate::hagency::owner_dashboard::HostingAction::Resumed { owner, settled }) => {
+                Some(crate::hagency::owner_dashboard::HostingAction::Resumed { origin, owner, settled }) => {
                     self.hosting_resume = false;
-                    if *settled && current_user_id().is_some_and(|id| id.as_str() == owner) {
+                    if *settled && crate::sliding_sync::get_client().is_some_and(|client|
+                        client.user_id().is_some_and(|id| id.as_str() == owner) && client.homeserver().as_str() == origin)
+                    {
                         self.app_state.app_prefs.hosting_paused_on_quit = false;
+                        self.app_state.app_prefs.hosting_paused_origins.remove(origin);
                         self.app_state.app_prefs.on_hosting_changed(cx);
                     }
                 }
@@ -470,6 +540,7 @@ impl MatchEvent for App {
                     };
                     let already_active = target.as_ref().is_some_and(|user| current_user_id().as_ref() == Some(user));
                     if !already_active && (if matches!(action,crate::accounts::AccountAction::Reauthenticate) { crate::sliding_sync::request_reauthenticate() } else { crate::sliding_sync::request_account_change(target) }) {
+                        self.preserve_reader_session(cx);
                         self.app_state.logged_in = false;
                         self.update_login_visibility(cx);
                         cx.action(LoginAction::Status { title: crate::i18n::tr("Switching Account").into(), status: crate::i18n::tr("Finishing the previous session…").into() });
@@ -544,19 +615,20 @@ impl MatchEvent for App {
                     self.ui.redraw(cx);
                     continue;
                 }
-                Some(LogoutAction::ClearAppState { .. }) =>  {
-                    robius_speech::cancel_all();
-                    self.clear_session_ui(cx);
-                    self.update_login_visibility(cx);
-                    self.ui.redraw(cx);
-                    continue;
-                }
                 _ => {}
             }
 
-            if let Some(LoginAction::LoginSuccess) = action.downcast_ref() {
-                log!("Received LoginAction::LoginSuccess, hiding login view.");
+            if let Some(ready) = action.downcast_ref::<SessionReady>() {
+                if !ready.session.is_current() { continue; }
+                self.ui_session = Some(ready.session.clone());
+                self.app_state = ready.app_state.clone();
                 self.app_state.logged_in = true;
+                self.app_state.agent_access.normalize();
+                self.app_state.app_prefs.broadcast_all(cx);
+                cx.action(MainDesktopUiAction::LoadDockFromAppState);
+                crate::shared::recent_emojis::restore_recent_emojis(cx, ready.session.owner(), self.app_state.recent_emojis.clone());
+                cx.action(LoginAction::LoginSuccess);
+                SignalToUI::set_ui_signal();
                 // Restore only previously enabled local Room runtimes after the
                 // SDK has established this account, even when opening Chats.
                 if let Err(code) = crate::hagency::backend::Service::for_current() {
@@ -614,21 +686,15 @@ impl MatchEvent for App {
                 let modal = self.ui.modal(cx, ids!(agent_ops_modal));
                 self.ui.agent_ops_panel(cx, ids!(agent_ops_modal.content)).action(cx, modal, action);
             }
-            // Open, share or close a Matrix web mini-app card.
-            // On desktop, Moments opens in its own window; on mobile, in a full-screen modal.
+            // Desktop Moments is routed by HomeScreen into the chat dock.
+            // Mobile keeps its full-screen navigation surface.
             if let Some(action) = action.downcast_ref::<MomentsAction>() {
                 let modal = self.ui.modal(cx, ids!(moments_modal));
-                let window_host = self.moments_window_host(cx);
                 if matches!(action, MomentsAction::Close) {
                     self.ui.moments_panel(cx, ids!(moments_modal.content)).action(cx, Some(&modal), action);
-                    window_host.close(cx);
+                    self.moments_window_host(cx).close(cx);
                     self.close_hosted_window(cx, HostedWindow::Moments, true);
-                } else if !self.embedded && crate::home::home_screen::effective_is_desktop(cx) {
-                    window_host.action(cx, action);
-                } else if let Some(panel) = self.hosted_window(cx, HostedWindow::Moments) {
-                    use crate::moments::ui::MomentsPanelWidgetRefExt;
-                    panel.as_moments_panel().action(cx, None, action);
-                } else {
+                } else if !crate::home::home_screen::effective_is_desktop(cx) {
                     self.ui.moments_panel(cx, ids!(moments_modal.content)).action(cx, Some(&modal), action);
                 }
             }
@@ -824,7 +890,7 @@ impl MatchEvent for App {
                 let expected_dimensions = new_message_context_menu.show(cx, details, &own_reactions);
                 // Use the overlay container's rect (not the window's) to correctly position
                 // the context menu relative to the body area, which excludes the caption bar.
-                let rect = self.ui.view(cx, ids!(overlay_container)).area().rect(cx);
+                let rect = self.ui.widget(cx, ids!(overlay_container)).area().rect(cx);
                 let margin = menu_position_margin(rect, abs_pos, expected_dimensions);
                 let mut main_content_view = new_message_context_menu.view(cx, ids!(main_content));
                 script_apply_eval!(cx, main_content_view, {
@@ -841,7 +907,7 @@ impl MatchEvent for App {
                 self.ui.callout_tooltip(cx, ids!(app_tooltip)).hide(cx);
                 let account_menu = self.ui.account_menu(cx, ids!(account_menu));
                 let expected_dimensions = account_menu.show(cx);
-                let rect = self.ui.view(cx, ids!(overlay_container)).area().rect(cx);
+                let rect = self.ui.widget(cx, ids!(overlay_container)).area().rect(cx);
                 let pos_x = (pos.x - rect.pos.x).min(rect.size.x - expected_dimensions.x).max(0.0);
                 let pos_y = (pos.y - expected_dimensions.y - rect.pos.y)
                     .min(rect.size.y - expected_dimensions.y)
@@ -857,7 +923,7 @@ impl MatchEvent for App {
 
             if let Some(SidebarMenuAction::Open {kind, pos}) = action.downcast_ref() {
                 self.ui.callout_tooltip(cx, ids!(app_tooltip)).hide(cx);
-                let rect = self.ui.view(cx, ids!(overlay_container)).area().rect(cx);
+                let rect = self.ui.widget(cx, ids!(overlay_container)).area().rect(cx);
                 self.ui.sidebar_action_menu(cx, ids!(sidebar_action_menu)).show(cx, *kind, *pos, rect);
                 self.ui.redraw(cx);
                 continue;
@@ -865,7 +931,7 @@ impl MatchEvent for App {
 
             if let Some(SidebarMenuAction::OpenProject {target, pos}) = action.downcast_ref() {
                 self.ui.callout_tooltip(cx, ids!(app_tooltip)).hide(cx);
-                let rect = self.ui.view(cx, ids!(overlay_container)).area().rect(cx);
+                let rect = self.ui.widget(cx, ids!(overlay_container)).area().rect(cx);
                 self.ui.sidebar_action_menu(cx, ids!(sidebar_action_menu)).show_project(cx, target.clone(), *pos, rect);
                 self.ui.redraw(cx);
                 continue;
@@ -893,7 +959,7 @@ impl MatchEvent for App {
                 let expected_dimensions = room_context_menu.show(cx, details);
                 // Use the overlay container's rect (not the window's) to correctly position
                 // the context menu relative to the body area, which excludes the caption bar.
-                let rect = self.ui.view(cx, ids!(overlay_container)).area().rect(cx);
+                let rect = self.ui.widget(cx, ids!(overlay_container)).area().rect(cx);
                 let margin = menu_position_margin(rect, pos, expected_dimensions);
                 let mut main_content_view = room_context_menu.view(cx, ids!(main_content));
                 script_apply_eval!(cx, main_content_view, {
@@ -973,28 +1039,6 @@ impl MatchEvent for App {
                             }
                         }
                     }
-                    continue;
-                }
-                Some(AppStateAction::RestoreAppStateFromPersistentState { user_id, app_state }) => {
-                    if !should_restore_app_state(
-                        self.app_state.logged_in,
-                        current_user_id().as_deref(),
-                        user_id,
-                    ) {
-                        continue;
-                    }
-                    // Ignore the `logged_in` state that was stored persistently.
-                    let logged_in_actual = self.app_state.logged_in;
-                    self.app_state = app_state.clone();
-                    self.app_state.agent_access.normalize();
-                    self.app_state.logged_in = logged_in_actual;
-                    // Broadcast the restored preferences first so listeners
-                    // (e.g. the Dock's captured `room_screen` template) are
-                    // refreshed before `LoadDockFromAppState` instantiates
-                    // any tabs from them.
-                    self.app_state.app_prefs.broadcast_all(cx);
-                    crate::shared::recent_emojis::restore_recent_emojis(cx, user_id, self.app_state.recent_emojis.clone());
-                    cx.action(MainDesktopUiAction::LoadDockFromAppState);
                     continue;
                 }
                 Some(AppStateAction::NavigateToRoom { room_to_close, destination_room }) => {
@@ -1160,31 +1204,28 @@ impl MatchEvent for App {
                 Some(DirectMessageRoomAction::DidNotExist { user_profile }) => {
                     let user_profile = user_profile.clone();
                     let body_text = match &user_profile.username {
-                        Some(un) if !un.is_empty() => format!(
-                            "You don't have an existing direct message room with {} ({}).\n\n\
-                            Would you like to create one now?",
-                            un,
-                            user_profile.user_id,
+                        Some(un) if !un.is_empty() => crate::i18n::format(
+                            "You don't have an existing direct message room with {name} ({user_id}).\n\nWould you like to create one now?",
+                            &[("name", un.clone()), ("user_id", user_profile.user_id.to_string())],
                         ),
-                        _ => format!(
-                            "You don't have an existing direct message room with {}.\n\n\
-                            Would you like to create one now?",
-                            user_profile.user_id,
+                        _ => crate::i18n::format(
+                            "You don't have an existing direct message room with {user_id}.\n\nWould you like to create one now?",
+                            &[("user_id", user_profile.user_id.to_string())],
                         ),
                     };
                     positive_confirmation_modal_content.show(
                         cx,
                         ConfirmationModalContent {
-                            title_text: "Create New Direct Message".into(),
+                            title_text: crate::i18n::tr("Create New Direct Message").into(),
                             body_text: body_text.into(),
-                            accept_button_text: Some("Create DM".into()),
+                            accept_button_text: Some(crate::i18n::tr("Create DM").into()),
                             on_accept_clicked: Some(Box::new(move |_cx| {
                                 submit_async_request(MatrixRequest::OpenOrCreateDirectMessage {
                                     user_profile,
                                     allow_create: true,
                                 });
                                 enqueue_popup_notification(
-                                    "Sending request to create DM room...\n\nThe room will be shown once it has been created by the homeserver.".to_string(),
+                                    crate::i18n::tr("Sending request to create DM room...\n\nThe room will be shown once it has been created by the homeserver.").to_string(),
                                     PopupKind::Info,
                                     Some(10.0),
                                 );
@@ -1331,6 +1372,11 @@ impl App {
     }
 
     fn clear_session_ui(&mut self, cx: &mut Cx) {
+        self.ui_session = None;
+        self.ui.work_review(cx,ids!(work_review_modal.content)).clear(cx);
+        self.ui.modal(cx,ids!(work_review_modal)).close(cx);
+        self.ui.device_sessions(cx, ids!(device_sessions)).clear(cx);
+        crate::system_notifications::clear();
         self.matrix_link_navigation.cancel();
         {
             use crate::settings::crypto_settings::CryptoSettingsWidgetRefExt;
@@ -1381,6 +1427,34 @@ impl App {
         self.waiting_to_navigate_to_room = None;
         self.app_state.clear_for_session_end();
         self.app_state.app_prefs.broadcast_all(cx);
+        self.replace_session_views(cx);
+    }
+
+    fn replace_session_views(&mut self, cx: &mut Cx) {
+        // Keep the native window (or the host's content root). Retire the entire
+        // session subtree, including lazy pages, inactive dock tabs and popups.
+        let content = if self.embedded {
+            self.ui.as_view()
+        } else {
+            self.ui.view(cx, ids!(main_window.body.content))
+        };
+        let Some(mut root) = content.borrow_mut() else { return };
+        let Some((_, overlay)) = root.children.iter_mut().find(|(id, _)| *id == id!(overlay_container)) else { return };
+        *cx.global::<RoomsListRef>() = Default::default();
+        crate::home::rooms_sidebar::clear_session(cx);
+        *overlay = cx.with_vm(|vm| {
+            crate::shared::cached_widget::clear_session(vm);
+            let value = script_eval!(vm, {mod.widgets.RinxOverlay {}});
+            WidgetRef::script_from_value(vm, value)
+        });
+        let overlay = overlay.clone();
+        let root_uid = root.widget_uid();
+        drop(root);
+        cx.widget_tree_mark_dirty(root_uid);
+        cx.widget_tree_insert_child_deep(root_uid, id!(overlay_container), overlay.clone());
+        crate::shared::mention_popup::set_global_mention_popup(cx, &overlay);
+        cx.set_key_focus(Area::Empty);
+        cx.redraw_all();
     }
 }
 
@@ -1392,6 +1466,8 @@ fn clear_all_app_state(cx: &mut Cx) {
     crate::profile::user_verification_cache::clear_user_verification_cache(cx);
     clear_user_profile_cache(cx);
     clear_all_invited_rooms(cx);
+    crate::home::spaces_bar::clear_pending_updates();
+    crate::home::space_lobby::clear_session();
     clear_timeline_states(cx);
     clear_avatar_cache(cx);
     clear_room_preview_cache(cx);
@@ -1473,6 +1549,7 @@ pub fn register_widgets(vm: &mut ScriptVm) {
     crate::moderation_modal::script_mod(vm);
     crate::verification_modal::script_mod(vm);
     crate::profile::script_mod(vm);
+    crate::hagency::work_review::script_mod(vm);
     crate::hagency::ui::script_mod(vm);
     crate::hagency::owner_dashboard::register(vm);
     // A mini-apps host body, the docked region holding them, and the pop-out window.
@@ -1480,9 +1557,9 @@ pub fn register_widgets(vm: &mut ScriptVm) {
     crate::miniapps::side::script_mod(vm);
     crate::miniapps::window::script_mod(vm);
     crate::home::script_mod(vm);
-    crate::moments::script_mod(vm);
     crate::login::script_mod(vm);
     crate::logout::script_mod(vm);
+    account_overlay::script_mod(vm);
     embedded_content::script_mod(vm);
 }
 
@@ -1503,6 +1580,25 @@ impl AppMain for App {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
+        if let Event::Actions(actions) = event {
+            let barriers: Vec<_> = actions.iter().filter_map(|action| match action.downcast_ref() {
+                Some(LogoutAction::ClearAppState { on_clear_appstate }) => Some(on_clear_appstate),
+                _ => None,
+            }).collect();
+            if let Some(first) = barriers.first() {
+                // Deliver cleanup to the retiring widgets only. A queued navigation
+                // or dock save in the same batch cannot populate the next session.
+                let clear = Event::Actions(vec![Box::new(LogoutAction::ClearAppState {
+                    on_clear_appstate: (*first).clone(),
+                })]);
+                cx.capture_actions(|cx| self.ui.handle_event(cx, &clear, &mut Scope::with_data(&mut self.app_state)));
+                robius_speech::cancel_all();
+                self.clear_session_ui(cx);
+                self.update_login_visibility(cx);
+                for barrier in barriers { barrier.notify_one(); }
+                return;
+            }
+        }
         crate::memory_budget::collect_images(cx);
         // Before anything is asked whether it may scroll.
         if matches!(event, Event::Scroll(_)) { crate::shared::scroll_blocks::release_undrawn(cx); }
@@ -1598,6 +1694,10 @@ impl AppMain for App {
             return;
         }
         if back_unhandled || matches!(event, Event::KeyDown(k) if k.key_code == KeyCode::Escape) {
+            let work=self.ui.modal(cx,ids!(work_review_modal));
+            if work.is_open() && !self.ui.modal(cx,ids!(delete_confirmation_modal)).is_open() && !self.ui.modal(cx,ids!(positive_confirmation_modal)).is_open() {
+                event.back_pressed();self.ui.work_review(cx,ids!(work_review_modal.content)).clear(cx);work.close(cx);return;
+            }
             let management = self.ui.modal(cx, ids!(hagency_management_modal));
             if management.is_open() {
                 event.back_pressed();
@@ -1652,15 +1752,6 @@ impl AppMain for App {
         // Outside-click dismissal happens inside Modal, without a Hide action.
         self.sync_native_browser_overlays(cx);
         owner_dashboard::accessibility::after_event(&self.ui, cx, event);
-        // The backend may restore the next account only after every child has
-        // consumed ClearAppState, including hidden settings/room widgets.
-        if let Event::Actions(actions) = event {
-            for action in actions {
-                if let Some(LogoutAction::ClearAppState { on_clear_appstate }) = action.downcast_ref() {
-                    on_clear_appstate.notify_one();
-                }
-            }
-        }
         crate::theme::packages::after_event(cx, event);
         if matches!(event, Event::LiveEdit) {
             crate::i18n::refresh_ui(cx, &self.ui);
@@ -1948,6 +2039,11 @@ impl App {
 
     fn handle_lifecycle_event(&mut self, cx: &mut Cx, event: &Event) {
         match event {
+            Event::WindowLostFocus(_) | Event::Background => crate::system_notifications::foreground(false),
+            Event::WindowGotFocus(_) | Event::Foreground => crate::system_notifications::foreground(true),
+            _ => {}
+        }
+        match event {
             Event::QuitRequested(e) => {
                 log!("Received quit request: {:?}. Persisting state before allowing quit.", e.reason);
                 self.persist_runtime_state(cx, "quit request");
@@ -2004,7 +2100,7 @@ impl App {
                 crate::sliding_sync::set_sync_service_desired_running(true, "app foreground");
             }
             Event::Shutdown => {
-                crate::attachment_transport::shutdown();
+                crate::temp_storage::shutdown_temp_storage();
                 #[cfg(not(any(target_os = "ios", target_os = "android")))]
                 if !crate::persistence::credential_state::shutdown() { makepad_widgets::warning!("Credential worker shutdown remains unconfirmed"); }
                 robius_speech::cancel_all();
@@ -2024,6 +2120,11 @@ impl App {
         self.ui.widget(cx, ids!(article_window_host)).as_article_window_host()
     }
 
+    fn persistence_owner(&self) -> Option<OwnedUserId> {
+        let session = self.ui_session.as_ref()?;
+        (self.app_state.logged_in && session.is_current()).then(|| session.owner().clone())
+    }
+
     fn persist_runtime_state(&mut self, cx: &mut Cx, reason: &'static str) {
         if !self.embedded {
             let window_ref = self.ui.window(cx, ids!(main_window));
@@ -2032,8 +2133,8 @@ impl App {
             }
         }
 
-        let Some(user_id) = current_user_id() else {
-            log!("Skipping app state persistence during {reason}: no logged-in Matrix user.");
+        let Some(user_id) = self.persistence_owner() else {
+            log!("Skipping app state persistence during {reason}: no active UI session.");
             return;
         };
 
@@ -2065,14 +2166,21 @@ impl App {
     /// Resume hosting that Desktop paused at its last quit, off the UI thread.
     /// A service that is not reachable yet is retried on the next tick.
     fn resume_hosting_paused_at_quit(&mut self) {
-        if !self.app_state.app_prefs.hosting_paused_on_quit || self.hosting_resume || self.lifecycle.shutdown_started {
+        let prefs = &self.app_state.app_prefs;
+        if (prefs.hosting_paused_origins.is_empty() && !prefs.hosting_paused_on_quit)
+            || self.hosting_resume || self.lifecycle.shutdown_started
+        {
             return;
         }
-        let Some(owner) = current_user_id() else { return };
+        let Some(client) = crate::sliding_sync::get_client() else { return };
+        let Some(owner) = client.user_id() else { return };
+        let origin = client.homeserver().to_string();
+        let legacy = !prefs.hosting_paused_origins.contains(&origin);
+        if legacy && !prefs.hosting_paused_on_quit { return; }
         let owner = owner.to_string();
         self.hosting_resume = std::thread::Builder::new().name("owner-hosting-resume".into()).spawn(move || {
-            let settled = crate::hagency::hosting::resume_after_start(&owner);
-            Cx::post_action(crate::hagency::owner_dashboard::HostingAction::Resumed { owner, settled });
+            let settled = crate::hagency::hosting::resume_after_start(&origin, &owner, legacy);
+            Cx::post_action(crate::hagency::owner_dashboard::HostingAction::Resumed { origin, owner, settled });
         }).is_ok();
     }
 
@@ -2087,10 +2195,11 @@ impl App {
         // The owner chose not to keep the resource pool running after Desktop
         // quits: pause hosting now, and resume it at the next start.
         if !self.app_state.app_prefs.keep_hosting_after_quit
-            && let Some(owner) = current_user_id()
-            && crate::hagency::hosting::pause_for_quit(owner.as_str(), Duration::from_secs(10))
+            && let Some(client) = crate::sliding_sync::get_client()
+            && let Some(owner) = client.user_id()
+            && crate::hagency::hosting::pause_for_quit(client.homeserver().as_str(), owner.as_str(), Duration::from_secs(10))
         {
-            self.app_state.app_prefs.hosting_paused_on_quit = true;
+            self.app_state.app_prefs.hosting_paused_origins.insert(client.homeserver().to_string());
         }
 
         self.persist_runtime_state(cx, "shutdown");
@@ -2137,6 +2246,7 @@ impl App {
     fn update_login_visibility(&self, cx: &mut Cx) {
         let show_login = !self.app_state.logged_in;
         if show_login {
+            self.ui.callout_tooltip(cx, ids!(app_tooltip)).hide(cx);
             self.close_web_browser(cx);
         }
         if !show_login {
@@ -2145,6 +2255,7 @@ impl App {
                 .close(cx);
         }
         self.ui.view(cx, ids!(login_screen_view)).set_visible(cx, show_login);
+        self.ui.widget(cx, ids!(overlay_container)).set_visible(cx, !show_login);
         self.ui.view(cx, ids!(home_screen_view)).set_visible(cx, !show_login);
     }
 
@@ -2322,6 +2433,26 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub(crate) fn retain_accessible_rooms(&mut self, membership: impl Fn(&RoomId) -> Option<RoomState>) {
+        self.saved_dock_state_per_space.retain(|id, _| membership(id) == Some(RoomState::Joined));
+        for dock in std::iter::once(&mut self.saved_dock_state_home).chain(self.saved_dock_state_per_space.values_mut()) {
+            let accessible = |room: &SelectedRoom| match membership(room.room_id()) {
+                Some(RoomState::Joined) => true,
+                Some(RoomState::Invited) => matches!(room, SelectedRoom::InvitedRoom { .. }),
+                _ => false,
+            };
+            dock.open_rooms.retain(|_, room| accessible(room));
+            dock.room_order.retain(&accessible);
+            dock.selected_room.take_if(|room| !accessible(room));
+            // Repair can reconstruct tabs from any of the three semantic fields.
+            // Also discard raw tab titles from legacy snapshots without bookkeeping.
+            let known: std::collections::HashSet<_> = dock.open_rooms.values()
+                .chain(&dock.room_order).chain(&dock.selected_room).map(SelectedRoom::tab_id).collect();
+            dock.dock_items.retain(|id, item| !matches!(item, DockItem::Tab { kind, .. }
+                if [id!(room_screen), id!(invite_screen), id!(space_lobby_screen)].contains(kind) && !known.contains(id)));
+        }
+    }
+
     fn clear_for_session_end(&mut self) {
         crate::hagency::pending_approvals::forget_identity();
         crate::hagency::pending_admissions::forget_identity();
@@ -2343,7 +2474,8 @@ pub(crate) fn workspace_navigation(action: &Action) -> bool {
         || matches!(action.downcast_ref::<crate::home::main_desktop_ui::MainDesktopUiAction>(),
             Some(crate::home::main_desktop_ui::MainDesktopUiAction::ShowChats))
         || matches!(action.downcast_ref::<WebBrowserAction>(),
-            Some(WebBrowserAction::Open(_) | WebBrowserAction::OpenMarkdown {..} | WebBrowserAction::ReadArticle {..}))
+            Some(WebBrowserAction::Open(_) | WebBrowserAction::OpenMarkdown {..}
+                | WebBrowserAction::OpenAttachment {..} | WebBrowserAction::ReadArticle {..}))
         || matches!(action.downcast_ref::<MiniAppsAction>(), Some(MiniAppsAction::Open | MiniAppsAction::OpenAgent | MiniAppsAction::OpenReviewed))
         || matches!(action.downcast_ref::<ThemeStudioAction>(), Some(ThemeStudioAction::Open))
         || matches!(action.downcast_ref::<AgentAccessAction>(), Some(AgentAccessAction::Open))
@@ -2384,6 +2516,174 @@ mod session_state_tests {
     }
 
     #[test]
+    fn account_cleanup_replaces_the_desktop_dock_and_cached_sidebar_before_acknowledgement() {
+        use crate::home::rooms_list::RoomsListWidgetRefExt;
+        use crate::shared::mention_popup::{MentionablePopupRef, MentionablePopupWidgetRefExt};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut app = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            register_widgets(vm);
+            let component = App::script_component(vm);
+            let value = script_eval!(vm, {
+                #(component) {ui: mod.widgets.Root {
+                    main_window := mod.widgets.Window {body +: {content := mod.widgets.RinxContent {}}}
+                }}
+            });
+            App::script_from_value(vm, value)
+        });
+        app.app_state.logged_in = true;
+        app.update_login_visibility(&mut cx);
+        let home = app.ui.widget(&cx, ids!(home_screen));
+        let dock = home.page_flip(&cx, ids!(home_screen_page_flip))
+            .set_active_page(&mut cx, id!(home_page)).unwrap().dock(&cx, ids!(dock));
+        let private = SelectedRoom::JoinedRoom {
+            room_name_id: RoomNameId::new(matrix_sdk::RoomDisplayName::Named("Private to A".into()),
+                ruma::owned_room_id!("!private:example.org")),
+        };
+        let old_list = home.rooms_list(&cx, ids!(rooms_list));
+        assert!(!old_list.is_empty());
+        let actions = cx.capture_actions(|cx| {
+            cx.widget_action(old_list.widget_uid(), RoomsListAction::Selected(private.clone()));
+        });
+        home.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::with_data(&mut app.app_state));
+        assert!(!dock.item(private.tab_id()).is_empty());
+        let search = home.text_input(&cx, ids!(room_filter_input_bar.input));
+        search.set_text(&mut cx, "Account A search");
+        let picker = app.ui.widget(&cx, ids!(login_screen));
+        let barrier = std::sync::Arc::new(tokio::sync::Notify::new());
+        let actions = cx.capture_actions(|cx| {
+            cx.action(LogoutAction::ClearAppState { on_clear_appstate: barrier.clone() });
+            cx.action(AppStateAction::RoomFocused(private.clone()));
+        });
+        AppMain::handle_event(&mut app, &mut cx, &Event::Actions(actions));
+        use futures_util::FutureExt;
+        assert!(barrier.notified().now_or_never().is_some());
+        assert!(!app.ui.widget(&cx, ids!(overlay_container)).visible());
+        assert!(app.app_state.selected_room.is_none());
+        assert_eq!(picker, app.ui.widget(&cx, ids!(login_screen)));
+        app.app_state.logged_in = true;
+        app.update_login_visibility(&mut cx);
+        let next = app.ui.widget(&cx, ids!(home_screen));
+        assert_ne!(home.widget_uid(), next.widget_uid());
+        let new_dock = next.page_flip(&cx, ids!(home_screen_page_flip))
+            .set_active_page(&mut cx, id!(home_page)).unwrap().dock(&cx, ids!(dock));
+        let new_list = next.rooms_list(&cx, ids!(rooms_list));
+        assert!(!new_list.is_empty());
+        assert_ne!(old_list.widget_uid(), new_list.widget_uid());
+        assert_eq!(cx.global::<RoomsListRef>().widget_uid(), new_list.widget_uid());
+        assert_eq!(cx.global::<MentionablePopupRef>().widget_uid(),
+            app.ui.mentionable_popup(&cx, ids!(mention_popup)).widget_uid());
+        assert_eq!(next.text_input(&cx, ids!(room_filter_input_bar.input)).text(), "");
+        assert!(new_dock.item(private.tab_id()).is_empty());
+    }
+
+    #[test]
+    fn switching_between_two_sdk_sessions_only_activates_and_saves_the_matching_ui() {
+        use crate::matrix_context::SessionPin;
+        use crate::settings::crypto_settings::test_support::{Server, install_link_client};
+        const TEST: &str = "app::session_state_tests::switching_between_two_sdk_sessions_only_activates_and_saves_the_matching_ui";
+        // The SDK client and action sender are process globals.
+        if std::env::var_os("HAGENCY_UI_SWITCH_TEST").is_none() {
+            let profile = tempfile::tempdir().unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1"])
+                .env("HAGENCY_UI_SWITCH_TEST", "1")
+                .env("HAGENCY_DESKTOP_DATA_DIR", profile.path())
+                .env("HAGENCY_NATIVE_CREDENTIAL_IO", "deny")
+                .output().unwrap();
+            assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        crate::sliding_sync::backend_runtime().block_on(async {
+            let server = Server::with_handler(false, std::sync::Arc::new(|_| None));
+            let alice = server.room().await.client();
+            let bob = matrix_sdk::Client::builder().homeserver_url(alice.homeserver())
+                .server_versions([matrix_sdk::ruma::api::MatrixVersion::V1_0]).build().await.unwrap();
+            bob.matrix_auth().restore_session(serde_json::from_value(serde_json::json!({
+                "access_token": "fixture", "user_id": "@bob:example.org", "device_id": "BOB"
+            })).unwrap(), Default::default()).await.unwrap();
+            let workspace = std::rc::Rc::new(RefCell::new(None::<App>));
+            let picker_ready = std::rc::Rc::new(std::cell::Cell::new(false));
+            let (listener, picker) = (workspace.clone(), picker_ready.clone());
+            let mut cx = Cx::new(Box::new(move |cx, event| {
+                if let Event::Actions(actions) = event {
+                    if actions.iter().any(|a| matches!(a.downcast_ref(), Some(LoginAction::AccountPickerReady))) {
+                        picker.set(true);
+                    }
+                    if let Some(app) = listener.borrow_mut().as_mut() {
+                        AppMain::handle_event(app, cx, event);
+                    }
+                }
+            }));
+            let mut app = super::back_navigation_tests::embedded_app(&mut cx);
+            let mut alice_state = AppState::default();
+            alice_state.app_prefs.send_on_enter = false;
+            let ready = |client: &matrix_sdk::Client, state: &AppState| Box::new(SessionReady {
+                session: SessionPin::capture(client).unwrap(), app_state: state.clone(),
+            }) as Action;
+            install_link_client(Some(alice.clone()));
+            app.handle_actions(&mut cx, &vec![ready(&alice, &alice_state)]);
+            assert_eq!(app.persistence_owner().as_deref(), alice.user_id());
+            assert!(!app.app_state.app_prefs.send_on_enter);
+            *workspace.borrow_mut() = Some(app);
+            crate::sliding_sync::start_matrix_tokio().unwrap();
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while !picker_ready.get() {
+                    {
+                        let mut guard = workspace.borrow_mut();
+                        let app = guard.as_mut().unwrap();
+                        if app.app_state.logged_in {
+                            app.handle_actions(&mut cx, &[Box::new(crate::accounts::AccountAction::Add)]);
+                        }
+                    }
+                    cx.handle_action_receiver();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.expect("Add Account must clear the workspace and return to the picker");
+            let mut app = workspace.borrow_mut().take().unwrap();
+            assert!(!app.app_state.logged_in && app.ui_session.is_none());
+            assert!(!app.ui.widget(&cx, ids!(overlay_container)).visible());
+            let saved_alice = persistence::load_app_state(alice.user_id().unwrap()).await.unwrap().unwrap();
+            assert!(!saved_alice.app_prefs.send_on_enter);
+            install_link_client(Some(bob.clone()));
+            assert!(app.persistence_owner().is_none());
+            app.handle_actions(&mut cx, &vec![ready(&bob, &Default::default()), ready(&alice, &alice_state)]);
+            assert_eq!(app.persistence_owner().as_deref(), bob.user_id());
+            assert!(app.app_state.app_prefs.send_on_enter);
+            install_link_client(Some(alice.clone()));
+            assert!(app.persistence_owner().is_none(), "Bob's UI cannot save into Alice's directory");
+            app.handle_actions(&mut cx, &[ready(&alice, &saved_alice)]);
+            assert!(!app.app_state.app_prefs.send_on_enter);
+            install_link_client(None);
+            let _ = crate::hagency::backend::Service::stop_current().await;
+        });
+    }
+
+    #[test]
+    fn restore_omits_inaccessible_rooms_and_spaces_from_legacy_snapshots() {
+        let private = SelectedRoom::JoinedRoom { room_name_id: RoomNameId::empty(ruma::owned_room_id!("!old:example.org")) };
+        let shared = SelectedRoom::JoinedRoom { room_name_id: RoomNameId::empty(ruma::owned_room_id!("!shared:example.org")) };
+        let mut state = AppState::default();
+        let dock = &mut state.saved_dock_state_home;
+        for room in [&private, &shared] {
+            dock.open_rooms.insert(room.tab_id(), room.clone());
+            dock.room_order.push(room.clone());
+            dock.dock_items.insert(room.tab_id(), DockItem::Tab {
+                name: room.display_name(), template: id!(CloseableTab), kind: room.dock_kind(),
+            });
+        }
+        dock.selected_room = Some(private.clone());
+        state.saved_dock_state_per_space.insert(private.room_id().clone(), dock.clone());
+        state.retain_accessible_rooms(|room| (room == shared.room_id()).then_some(RoomState::Joined));
+        let dock = &state.saved_dock_state_home;
+        assert!(dock.selected_room.is_none() && state.saved_dock_state_per_space.is_empty());
+        assert_eq!(dock.room_order, [shared.clone()]);
+        assert!(dock.open_rooms.contains_key(&shared.tab_id()));
+        assert!(!dock.dock_items.contains_key(&private.tab_id()) && !dock.open_rooms.contains_key(&private.tab_id()));
+    }
+
+    #[test]
     fn expired_session_clears_state_before_another_account_logs_in() {
         let mut state = AppState::default();
         state.logged_in = true;
@@ -2403,27 +2703,11 @@ mod session_state_tests {
     }
 }
 
-fn should_restore_app_state(
-    logged_in: bool,
-    current_user: Option<&matrix_sdk::ruma::UserId>,
-    saved_user: &matrix_sdk::ruma::UserId,
-) -> bool {
-    logged_in && current_user == Some(saved_user)
-}
-
-#[cfg(test)]
-mod restore_owner_tests {
-    use super::*;
-
-    #[test]
-    fn delayed_state_from_previous_account_is_rejected() {
-        let alice = ruma::user_id!("@alice:example.org");
-        let bob = ruma::user_id!("@bob:example.org");
-        assert!(should_restore_app_state(true, Some(alice), alice));
-        assert!(!should_restore_app_state(true, Some(bob), alice));
-        assert!(!should_restore_app_state(false, Some(alice), alice));
-        assert!(!should_restore_app_state(true, None, alice));
-    }
+/// Delivered once the SDK and the matching user's saved state are both ready.
+#[derive(Debug)]
+pub(crate) struct SessionReady {
+    pub session: crate::matrix_context::SessionPin,
+    pub app_state: AppState,
 }
 
 /// A snapshot of the main dock: all state needed to restore the dock tabs/layout.
@@ -2623,9 +2907,6 @@ pub enum AppStateAction {
     ///
     /// This triggers an update to every cached copy of that room/space name.
     RoomNameUpdated(RoomNameId),
-    /// The given app state was loaded from persistent storage
-    /// and is ready to be restored.
-    RestoreAppStateFromPersistentState { user_id: OwnedUserId, app_state: AppState },
     /// The given room was successfully loaded from the homeserver
     /// and is now known to our client.
     ///
@@ -2674,7 +2955,7 @@ mod back_navigation_tests {
     use super::*;
 
     /// Rinx as OctoSense seats it: the window-less `RinxContent`, signed out.
-    fn embedded_app(cx: &mut Cx) -> App {
+    pub(super) fn embedded_app(cx: &mut Cx) -> App {
         let window = WindowHandle::new(cx);
         window.cancel_initial_create(cx);
         cx.with_vm(|vm| {
@@ -2706,6 +2987,15 @@ mod back_navigation_tests {
         let event = Event::BackPressed { handled: std::cell::Cell::new(false) };
         AppMain::handle_event(app, cx, &event);
         matches!(event, Event::BackPressed { handled } if handled.get())
+    }
+
+    #[test]
+    fn back_closes_original_work_review_without_launching_or_replaying_a_task() {
+        let mut cx=Cx::new(Box::new(|_,_|{}));let mut app=embedded_app(&mut cx);
+        let modal=app.ui.modal(&mut cx,ids!(work_review_modal));modal.open(&mut cx);
+        assert!(back(&mut cx,&mut app));assert!(!modal.is_open());
+        modal.open(&mut cx);app.ui.label(&mut cx,ids!(work_review_modal.content.source)).set_text(&mut cx,"old-original-record");
+        app.clear_session_ui(&mut cx);assert!(!modal.is_open());assert!(app.ui.label(&mut cx,ids!(work_review_modal.content.source)).text().is_empty());
     }
 
     #[test]
@@ -2969,5 +3259,99 @@ mod back_navigation_tests {
         assert!(!browser.overlay_occluded());
         assert_eq!(browser.browser_id(), browser_id);
         assert_eq!(browser.session().tabs.len(), 1);
+    }
+
+    #[test]
+    fn fullscreen_and_compact_modals_clear_macos_window_controls() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut app = embedded_app(&mut cx);
+        let draw_at = |cx: &mut Cx, ui: &WidgetRef, size: Vec2d| {
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, size);
+            let mut list = DrawList2d::new(cx);
+            let overlay = Overlay {
+                draw_list: DrawList::new(cx),
+            };
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            overlay.begin(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_overlay());
+            ui.draw_walk_all(&mut cx2d, &mut Scope::empty(), Walk::fixed(size.x, size.y));
+            overlay.end(&mut cx2d);
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        };
+        let cases: &[(&[LiveId], &[LiveId], Vec2d, &str)] = &[
+            (ids!(octoscript_apps_modal), ids!(octoscript_apps_modal.content.header.close), dvec2(900.0, 720.0), "MiniAppsPanel back"),
+            (ids!(hagency_management_modal), ids!(hagency_management_modal.content.close), dvec2(900.0, 720.0), "HagencyPanel modal back"),
+            (ids!(theme_studio_modal), ids!(theme_studio_modal.content.header.studio_close), dvec2(880.0, 720.0), "ThemeStudio close"),
+            (ids!(work_review_modal), ids!(work_review_modal.content.close), dvec2(680.0, 680.0), "WorkReview close"),
+            (ids!(space_management_modal), ids!(space_management_modal.content.navigation.close), dvec2(1000.0, 720.0), "SpaceManagement cancel"),
+            (ids!(approval_inbox_modal), ids!(approval_inbox_modal.content.close), dvec2(900.0, 720.0), "ApprovalInbox back"),
+            (ids!(agent_access_modal), ids!(agent_access_modal.content.close), dvec2(900.0, 720.0), "AgentAccess back"),
+            (ids!(agent_ops_modal), ids!(agent_ops_modal.content.close), dvec2(900.0, 720.0), "AgentOps back"),
+            (ids!(forward_modal), ids!(forward_modal.content.header.controls.back), dvec2(900.0, 720.0), "ForwardPanel back"),
+            (ids!(moments_modal), ids!(moments_modal.content.header.controls.back), dvec2(900.0, 720.0), "MomentsPanel back"),
+            (ids!(mini_app_modal), ids!(mini_app_modal.content.header.mini_close), dvec2(900.0, 720.0), "MiniAppPanel close"),
+        ];
+        for (modal_id, control_id, size, label) in cases {
+            let modal = app.ui.modal(&mut cx, modal_id);
+            modal.open(&mut cx);
+            draw_at(&mut cx, &app.ui, *size);
+            let rect = app.ui.widget(&mut cx, control_id).area().rect(&cx);
+            assert!(
+                rect.size.x > 0.0 && rect.size.y > 0.0,
+                "{label} must have non-zero drawn rect: {rect:?}"
+            );
+            if cfg!(target_os = "macos") {
+                assert!(
+                    rect.pos.y >= 28.0,
+                    "{label} must clear macOS traffic lights: {rect:?}"
+                );
+            }
+            assert!(
+                rect.pos.x + rect.size.x <= size.x + 0.5,
+                "{label} must stay inside viewport width {}: {rect:?}",
+                size.x
+            );
+            modal.close(&mut cx);
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod trace_backpressure_tests {
+    use std::{io::{self, Write}, sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn a_stalled_diagnostic_sink_cannot_park_producers() {
+        struct StalledSink(Option<mpsc::Receiver<()>>);
+        impl Write for StalledSink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if let Some(release) = self.0.take() { let _ = release.recv(); }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+
+        let (release, gate) = mpsc::channel();
+        let (mut writer, _guard) = super::native_trace_writer(StalledSink(Some(gate)));
+        let dropped = writer.error_counter();
+        let (done, finished) = mpsc::channel();
+        let producer = thread::spawn(move || {
+            for _ in 0..4096 { writer.write_all(b"synthetic record\n").unwrap(); }
+            done.send(()).unwrap();
+        });
+
+        let finished_before_release = finished.recv_timeout(Duration::from_secs(5)).is_ok();
+        release.send(()).unwrap();
+        producer.join().unwrap();
+        assert!(finished_before_release);
+        assert!(dropped.dropped_lines() > 0);
     }
 }

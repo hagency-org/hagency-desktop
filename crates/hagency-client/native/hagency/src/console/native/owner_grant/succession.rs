@@ -32,7 +32,7 @@ impl OwnerGrantIntents {
         let pending_successors = {
             let _lane = self.manager.owner.0.management.mutations.lock().await;
             io.check().await?;
-            let mut history = History::load(&io.path, io.identity.clone())?;
+            let mut history = io.load_history()?;
             let mut out = Vec::new();
             for index in 0..history.data.records.len() {
                 if history.data.records[index].original.binding.contribution_id != contribution {
@@ -64,7 +64,7 @@ impl OwnerGrantIntents {
         let (original, summary, receipt) = {
             let _lane = self.manager.owner.0.management.mutations.lock().await;
             io.check().await?;
-            let history = History::load(&io.path, io.identity.clone())?;
+            let history = io.load_history()?;
             let latest = history
                 .data
                 .records
@@ -286,11 +286,12 @@ impl OwnerGrantIntents {
         }
         let (consent, mut context) = self.review_context(&io, registry, consent).await?;
         context.remaining_tokens = facts.max_tokens;
-        let mut history = History::load(&io.path, io.identity.clone())?;
+        let mut history = io.load_history()?;
         history.insert_successor(original.clone())?;
         io.check().await?;
         consent.binding().map_err(storage)?;
         Ok(OwnerGrantReview {
+            native_window: None,
             manager: self.manager.clone(),
             identity: io.identity,
             original,
@@ -309,7 +310,7 @@ impl OwnerGrantIntents {
         registry: &OwnerResourceRegistry,
         contribution: &str,
     ) -> Result<Vec<String>, NativeError> {
-        let history = History::load(&io.path, io.identity.clone())?;
+        let history = io.load_history()?;
         let mut out = Vec::new();
         for record in &history.data.records {
             if record.state != State::Recorded

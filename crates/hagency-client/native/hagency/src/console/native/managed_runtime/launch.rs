@@ -20,10 +20,10 @@ pub(in crate::console::native) struct PreparedLaunch {
     launch: Launch,
     instructions: PathBuf,
     discovery_pending: bool,
+    pub(super) inspect_account: bool,
     web_search: bool,
     tool_mode: Option<String>,
     text_model: Option<(String, String)>,
-    namespace: Option<Arc<ResourceNamespace>>,
     #[cfg(test)]
     fixture_prefix: Vec<std::ffi::OsString>,
 }
@@ -36,56 +36,20 @@ impl PreparedLaunch {
         resource: &hagency_store::management::ResourceSummary,
         shared_text: bool,
     ) -> Result<Self, NativeError> {
-        Self::for_resource_inner(root, device, registry, profile, resource, shared_text, None).await
-    }
-    pub(in crate::console::native) async fn for_resource_inner(
-        root: &Path,
-        device: &AuthorizedDevice,
-        registry: &OwnerResourceRegistry,
-        profile: &ProfileAuthority,
-        resource: &hagency_store::management::ResourceSummary,
-        shared_text: bool,
-        executables: Option<(PathBuf, PathBuf)>,
-    ) -> Result<Self, NativeError> {
         if resource.framework != "codex" {
             return Err(failure(409, "managed_runtime_provider_profile_unavailable"));
         }
-        let namespace = registry
-            .resource_namespace(
+        // A pool bound to a retired separate Codex sign-in folder is refused;
+        // every other pool runs on the owner's own Codex home.
+        registry
+            .check_sign_in(
                 profile.clone(),
                 resource.id.clone(),
                 resource.revision.clone(),
             )
             .await
             .map_err(|_| failure(409, "managed_runtime_provider_profile_unavailable"))?;
-        if let Some(namespace) = namespace {
-            let paths = owner_provider::managed::namespace_paths(namespace.launch())
-                .map_err(|_| failure(409, "managed_runtime_provider_profile_unavailable"))?;
-            let text = shared_text.then(|| {
-                (
-                    resource.model.clone(),
-                    resource
-                        .reasoning
-                        .clone()
-                        .unwrap_or_else(|| "medium".into()),
-                )
-            });
-            let (guardian, provider) = match executables {
-                Some((guardian, provider)) => (guardian, Some(provider)),
-                None => (
-                    hagency_platform::helper_executable()
-                        .map_err(|_| failure(409, "managed_runtime_launch_unavailable"))?,
-                    None,
-                ),
-            };
-            let mut prepared = Self::from_paths_policy_inner(paths, guardian, text, provider)?;
-            namespace
-                .check()
-                .await
-                .map_err(|_| failure(409, "managed_runtime_provider_profile_unavailable"))?;
-            prepared.namespace = Some(Arc::new(namespace));
-            Ok(prepared)
-        } else if shared_text {
+        if shared_text {
             Self::for_shared_text(
                 root,
                 device,
@@ -95,26 +59,6 @@ impl PreparedLaunch {
         } else {
             Self::for_owner(root, device)
         }
-    }
-    pub(in crate::console::native) fn namespace(&self) -> Option<Arc<ResourceNamespace>> {
-        self.namespace.clone()
-    }
-    pub(in crate::console::native) fn guard_metadata(&self, check: LiveCheck) -> LiveCheck {
-        let Some(namespace) = self.namespace() else {
-            return check;
-        };
-        Arc::new(move || {
-            let namespace = namespace.clone();
-            let check = check.clone();
-            Box::pin(async move {
-                check().await?;
-                namespace
-                    .check()
-                    .await
-                    .map_err(|_| failure(409, "managed_runtime_provider_profile_unavailable"))?;
-                check().await
-            })
-        })
     }
     pub(in crate::console::native) fn for_owner(
         root: &Path,
@@ -166,14 +110,6 @@ impl PreparedLaunch {
         paths: owner_provider::ProviderPaths,
         guardian: PathBuf,
         text_model: Option<(String, String)>,
-    ) -> Result<Self, NativeError> {
-        Self::from_paths_policy_inner(paths, guardian, text_model, None)
-    }
-    fn from_paths_policy_inner(
-        paths: owner_provider::ProviderPaths,
-        guardian: PathBuf,
-        text_model: Option<(String, String)>,
-        provider: Option<PathBuf>,
     ) -> Result<Self, NativeError> {
         let (folder, instruction_file, instruction_bytes) = if text_model.is_some() {
             (
@@ -261,11 +197,8 @@ impl PreparedLaunch {
         Ok(Self {
             guardian,
             launch: Launch {
-                executable: match provider {
-                    Some(executable) => executable,
-                    None => owner_provider::executable()
-                        .map_err(|_| failure(409, "managed_runtime_launch_unavailable"))?,
-                },
+                executable: owner_provider::executable()
+                    .map_err(|_| failure(409, "managed_runtime_launch_unavailable"))?,
                 arguments,
                 directory,
                 environment,
@@ -278,12 +211,12 @@ impl PreparedLaunch {
             // An isolated CODEX_HOME still has provider-version defaults and
             // optional feature entries. Discover every restrictive override
             // before final-process qualification, regardless of credential
-            // storage. Namespace isolation does not prove the no-tools policy.
+            // storage. A separate home does not prove the no-tools policy.
             discovery_pending: true,
+            inspect_account: false,
             web_search: false,
             tool_mode: None,
             text_model,
-            namespace: None,
             #[cfg(test)]
             fixture_prefix: Vec::new(),
         })
@@ -306,6 +239,9 @@ impl PreparedLaunch {
         } else {
             process.discover_managed_policy(&self.instructions).await
         }
+    }
+    pub(in crate::console::native) fn inspect_account_before_ticket(&mut self) {
+        self.inspect_account = true;
     }
     pub(super) fn discovery_required(&self) -> bool {
         self.discovery_pending
@@ -474,12 +410,6 @@ impl PreparedLaunch {
         &self,
         deadline: Instant,
     ) -> Result<OwnedSession, NativeError> {
-        if let Some(namespace) = &self.namespace {
-            namespace
-                .launch()
-                .check()
-                .map_err(|_| failure(409, "managed_runtime_provider_profile_unavailable"))?;
-        }
         let remaining = deadline
             .saturating_duration_since(Instant::now())
             .as_millis()
@@ -545,10 +475,10 @@ impl PreparedLaunch {
             guardian: binary.clone(),
             instructions: directory.join(MANAGED_INSTRUCTIONS_FILE),
             discovery_pending: false,
+            inspect_account: false,
             web_search: false,
             tool_mode: None,
             text_model: None,
-            namespace: None,
             fixture_prefix: vec![mode.into(), directory.as_os_str().into()],
             launch: Launch {
                 executable: binary,

@@ -124,6 +124,45 @@ impl CurrentManagementStore {
         self.check(profile)?;
         Ok(result)
     }
+    /// The key of the provider account a resource runs on, which its offer
+    /// names so that the pools of one account are offered from one computer.
+    /// It is a digest of this profile and the verified provider account
+    /// (`owner_resource_accounts.provider_digest`), so it is the same on
+    /// every computer the owner signs in on with the same Claude or Codex
+    /// account. An account mapped by the owner, as an Octos profile is, reads
+    /// differently on each computer and has no key.
+    pub(crate) async fn contribution_account(
+        &self,
+        profile: &ProfileAuthority,
+        id: String,
+    ) -> Result<Option<String>, Error> {
+        self.check(profile)?;
+        let authority = profile.clone();
+        let backing = self.clone();
+        let result = self.registry.0.store.call(4096, move |db| {
+            backing.check(&authority)?;
+            let tx = db.db.unchecked_transaction()?;
+            authorize_resource(&tx, &authority, &id)?;
+            let resource = read_resource(&tx, &id)?;
+            let account = tx.query_row(
+                "SELECT provider_digest FROM owner_resource_accounts WHERE seat_id=?1 AND identity_kind='verified_provider'",
+                [&resource.seat_id],
+                |row| row.get::<_, String>(0),
+            ).optional()?;
+            backing.check(&authority)?;
+            tx.commit()?;
+            account
+                .map(|account| canonical::digest(&json!({
+                    "kind": "hagency-contribution-account-v1",
+                    "profile": authority.digest,
+                    "account": account,
+                })))
+                .transpose()
+                .map_err(Into::into)
+        }).await?;
+        self.check(profile)?;
+        Ok(result)
+    }
     pub(crate) async fn verify_connection(
         &self,
         profile: &ProfileAuthority,
@@ -243,13 +282,12 @@ impl CurrentManagementStore {
     }
 }
 impl CurrentManagementStore {
-    pub(crate) async fn resource_namespace(
+    pub(crate) async fn check_sign_in(
         &self, profile: &ProfileAuthority, id: String, revision: String,
-    ) -> Result<Option<ResourceNamespace>, Error> {
+    ) -> Result<(), Error> {
         self.check(profile)?;
-        let result=self.registry.resource_namespace(profile.clone(),id,revision).await?;
-        self.check(profile)?;
-        Ok(result)
+        self.registry.check_sign_in(profile.clone(),id,revision).await?;
+        self.check(profile)
     }
 }
 

@@ -67,6 +67,61 @@ mod sdk_resume_tests {
     }
 
     #[tokio::test]
+    async fn slow_local_clock_allows_owner_session_and_project_adoption() {
+        use crate::native_owner::{ManagementCommand, ManagementPackage, ManagementPermission};
+        let mode = Arc::new(std::sync::atomic::AtomicU16::new(SERVER_CLOCK_32_SECONDS_AHEAD));
+        let (origin, requests, task) = fixture_controlled("@owner:test", None, mode).await;
+        let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let state = root.path().join("state");
+        let owner = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", source()).await.unwrap();
+        owner.suspend().await.unwrap();
+        drop(owner);
+        let owner = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", source()).await.unwrap();
+        let manager = owner.management(ManagementPackage {
+            digest: "a".repeat(64),
+            instance: 1,
+            account_epoch: 1,
+            permissions: vec![ManagementPermission::ReadConnections],
+        }).await.unwrap();
+        assert_eq!(manager.central(ManagementCommand::Session {}).await.unwrap()["account"], "@owner:test");
+        let project = owner.execute(Command::AdoptProject {
+            space_id: "!space:test".into(),
+            project_folder: None,
+        }).await.unwrap();
+        assert_eq!(project["id"], "project_1");
+        assert_eq!(count(&requests, "/devices"), 1);
+        assert_eq!(count(&requests, "/projects/adopt"), 1);
+        owner.shutdown().await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_restore_on_a_clock_behind_the_servers_holds_its_proof_to_where_the_devices_count_ends() {
+        let mode = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let (origin, requests, task) = fixture_controlled("@owner:test", None, mode.clone()).await;
+        let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let state = root.path().join("state");
+        let owner = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", source()).await.unwrap();
+        owner.suspend().await.unwrap();
+        drop(owner);
+        // This computer's clock is now 32 s behind the server's, which dates
+        // its answers: the end the device's proof states reads 32 s late
+        // here. The restore's renewal is granted two minutes, so the restored
+        // proof ends with the device's. Held to its stated end, a proof that
+        // a sleep soon after the restore ran past would be kept up to 32 s
+        // past the server's end.
+        mode.store(SERVER_CLOCK_32_SECONDS_AHEAD_DEVICE_ENDS_FIRST, Ordering::Release);
+        let renewals = count(&requests, "/renew");
+        let owner = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", source()).await.unwrap();
+        // The end the restore gave, after its own renewal and no other.
+        assert_eq!(count(&requests, "/renew"), renewals + 1);
+        assert_eq!(count(&requests, "/devices/current"), 1);
+        held_to_its_count(held_end_ms(&owner).await, Duration::from_secs(30), "restore");
+        owner.shutdown().await;
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn sdk_successful_authorization_consumes_signin_before_later_remote_revocation() {
         for restore in [false, true] {
             let mode = Arc::new(std::sync::atomic::AtomicU16::new(0));
@@ -274,9 +329,11 @@ mod sdk_resume_tests {
 
     #[tokio::test]
     async fn sdk_resume_unavailable_preserves_exact_credentials_and_never_rotates() {
-        // 12: the device proof lies outside the local clock window. The clocks
-        // disagree; the owner did not sign out.
-        for mode_value in [2, 6, 7, 12] {
+        // A device proof without the server's date that the local clock reads
+        // as longer than the default window (12) is not among them: a restore
+        // reads it as a renewal does (see
+        // `sdk_resume_holds_an_undated_long_device_proof_to_the_default_window`).
+        for mode_value in [2, 6, 7] {
             let mode = Arc::new(std::sync::atomic::AtomicU16::new(0));
             let (origin, records, task) =
                 fixture_controlled("@owner:test", None, mode.clone()).await;
@@ -323,6 +380,143 @@ mod sdk_resume_tests {
             resumed.shutdown().await;
             task.abort();
         }
+    }
+
+    /// Behind a proxy that drops the server's date, a computer whose clock is
+    /// behind reads the device proof of a restore as longer than the default
+    /// window. It is held to that window from its request, as a renewal's
+    /// proof is, and the same device resumes; it used to be refused, and a
+    /// computer more than a second behind could not restore at all.
+    #[tokio::test]
+    async fn sdk_resume_holds_an_undated_long_device_proof_to_the_default_window() {
+        let mode = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let (origin, records, task) = fixture_controlled("@owner:test", None, mode.clone()).await;
+        let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let state = root.path().join("state");
+        let native = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", source())
+            .await
+            .unwrap();
+        native.suspend().await.unwrap();
+        drop(native);
+        let original = std::fs::read(state.join("server-login-sdk-resume.json")).unwrap();
+        // The device proof reads 120 s, without the server's date.
+        mode.store(12, Ordering::Release);
+        let resumed = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", source())
+            .await
+            .unwrap();
+        let device = resumed
+            .test_console()
+            .0
+            .server_login
+            .authorized_device()
+            .await
+            .unwrap();
+        assert_eq!(device.generation(), 1);
+        assert!(device.valid_until() <= Instant::now() + Duration::from_secs(31));
+        assert_eq!(
+            std::fs::read(state.join("server-login-sdk-resume.json")).unwrap(),
+            original
+        );
+        assert_eq!(count(&records, "/devices"), 1);
+        assert_eq!(count(&records, "/sessions/pasion"), 1);
+        resumed.shutdown().await;
+        task.abort();
+    }
+
+    /// Restores a session behind a proxy that drops the date, on a server
+    /// that grants two minutes when asked, renews it once more, and checks
+    /// that each renewal asked for the longer window and that the proof is
+    /// held to 30 s from the later request. The restore's renewal reaches
+    /// the server `restore_ms` late and the one after it `renewal_ms` late,
+    /// or their answers come back that late.
+    async fn undated_restore_keeps_a_proof(restore_ms: u64, renewal_ms: u64, late_answers: bool) {
+        let mode = Arc::new(std::sync::atomic::AtomicU16::new(GRANTED_AS_ASKED_UNDATED));
+        let delays = Arc::new(FixtureDelays::default());
+        delays.late_answers.store(late_answers, Ordering::Release);
+        let (origin, records, task) = fixture_delayed("@owner:test", mode, delays.clone()).await;
+        let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let state = root.path().join("state");
+        let native = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", source())
+            .await
+            .unwrap();
+        native.suspend().await.unwrap();
+        drop(native);
+        delays.renewal_ms.store(restore_ms, Ordering::Release);
+        let resumed = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", source())
+            .await
+            .unwrap();
+        delays.renewal_ms.store(renewal_ms, Ordering::Release);
+        let login = &resumed.test_console().0.server_login;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let sent = Instant::now();
+        login.forget_recent_check().await;
+        let device = login.authorized_device().await.unwrap();
+        assert!(
+            device.valid_until() + STATED_IN_WHOLE_MILLISECONDS >= sent + Duration::from_secs(30),
+            "restore {restore_ms} ms, renewal {renewal_ms} ms, late answers {late_answers}"
+        );
+        assert_eq!(count(&records, "/sessions/pasion"), 1);
+        let windows = renewal_windows(&records);
+        assert!(windows.len() >= 2, "{windows:?}");
+        assert!(windows.iter().all(|window| window == "120000"), "{windows:?}");
+        resumed.shutdown().await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn sdk_resume_without_the_servers_date_asks_for_the_longer_window_and_keeps_a_proof() {
+        // As after a sign-in: once a renewal asked for 120 s, renewals that
+        // asked for less were held to its end while the server kept its own.
+        // A restore whose renewal reached the server late held the renewal
+        // after it short by as much, beyond two seconds.
+        for restore_ms in [0, 500, 2_000, 5_000] {
+            undated_restore_keeps_a_proof(restore_ms, 0, false).await;
+        }
+        undated_restore_keeps_a_proof(5_000, 0, true).await;
+    }
+
+    #[tokio::test]
+    async fn sdk_resume_without_the_servers_date_keeps_a_proof_through_a_slow_renewal() {
+        // A renewal that the caller waits for gets no answer after 8 s: the
+        // longest delay leaves that room for a loaded machine.
+        for renewal_ms in [500, 2_000, 4_000] {
+            undated_restore_keeps_a_proof(0, renewal_ms, false).await;
+        }
+        undated_restore_keeps_a_proof(0, 2_000, true).await;
+    }
+
+    #[tokio::test]
+    async fn sdk_resume_on_a_clock_ahead_by_the_whole_window_names_it_and_keeps_the_saved_credential() {
+        let mode = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let (origin, _records, task) = fixture_controlled("@owner:test", None, mode.clone()).await;
+        let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let state = root.path().join("state");
+        let native = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", source())
+            .await
+            .unwrap();
+        native.suspend().await.unwrap();
+        drop(native);
+        let original = std::fs::read(state.join("server-login-sdk-resume.json")).unwrap();
+        // By the server's date this computer's clock is now forty seconds
+        // ahead. The restore read the server's proof as over, and said only
+        // that it was unavailable.
+        mode.store(SERVER_CLOCK_40_SECONDS_BEHIND, Ordering::Release);
+        let error = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", source())
+            .await
+            .err()
+            .expect("a proof read as over cannot restore the session");
+        assert_eq!((error.status, error.code.as_str()), super::super::super::CLOCK_AHEAD_FAILURE);
+        assert_eq!(
+            std::fs::read(state.join("server-login-sdk-resume.json")).unwrap(),
+            original
+        );
+        // Once the clock is set, the same credential is restored.
+        mode.store(0, Ordering::Release);
+        let resumed = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", source())
+            .await
+            .unwrap();
+        resumed.shutdown().await;
+        task.abort();
     }
 
     #[tokio::test]

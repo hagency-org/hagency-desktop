@@ -184,7 +184,7 @@ pub(super) async fn pin(native: &NativeOwner) -> Result<DeviceIdentity, NativeEr
         .authorized_device()
         .await
         .map(|d| DeviceIdentity::from(&d))
-        .map_err(|_| failure(401, "configuration_authority_changed"))
+        .map_err(crate::console::proof_refused(failure, 401, "configuration_authority_changed"))
 }
 async fn api(
     native: &NativeOwner,
@@ -199,7 +199,7 @@ async fn api(
         .console
         .authorized_device()
         .await
-        .map_err(|_| failure(401, "configuration_authority_changed"))?;
+        .map_err(crate::console::proof_refused(failure, 401, "configuration_authority_changed"))?;
     if DeviceIdentity::from(&device) != *pin {
         return Err(failure(401, "configuration_authority_changed"));
     }
@@ -574,7 +574,7 @@ fn validate_result(op: &str, v: &Value, agent: &str) -> Result<(), NativeError> 
             exact(v, &["providers", "configuration"])?;
             let p = v["providers"]
                 .as_array()
-                .filter(|p| p.len() == 3)
+                .filter(|p| (3..=4).contains(&p.len()))
                 .ok_or_else(invalid)?;
             let mut runtimes = std::collections::BTreeSet::new();
             for p in p {
@@ -746,7 +746,7 @@ async fn apply(
     let value = match w.operation.as_str() {
         "environment" => {
             let mut providers = Vec::new();
-            for runtime in ["codex", "claude", "octos"] {
+            for runtime in ["codex", "claude", "octos", "antigravity"] {
                 providers.push(match provider(native,runtime,ProviderAction::Models).await{Ok(p)=>p,Err(_)=>{let (installed,version)=installation(runtime).await;json!({"runtime":runtime,"installed":installed,"version":version,"versionSupported":false,"state":"unavailable","authenticated":false,"accountVerified":false,"credentialRef":null,"credentialSource":"unavailable","shared":false,"strictTokenCap":false,"nativeTools":false,"models":null,"defaultModel":null})}});
             }
             json!({"providers":providers,"configuration":native.execute_locked(configuration()).await?})
@@ -759,7 +759,11 @@ async fn apply(
                 .console
                 .authorized_device()
                 .await
-                .map_err(|_| failure(401, "configuration_authority_changed"))?;
+                .map_err(crate::console::proof_refused(
+                    failure,
+                    401,
+                    "configuration_authority_changed",
+                ))?;
             if native
                 .0
                 .host
@@ -832,7 +836,11 @@ async fn apply(
                     .console
                     .authorized_device()
                     .await
-                    .map_err(|_| failure(401, "configuration_authority_changed"))?;
+                    .map_err(crate::console::proof_refused(
+                        failure,
+                        401,
+                        "configuration_authority_changed",
+                    ))?;
                 if native
                     .0
                     .host
@@ -1052,7 +1060,11 @@ async fn tick(native: &NativeOwner) -> Result<(), NativeError> {
     }
     let mut completion = match result {
         Ok(v) => json!({"state":"succeeded","result":v,"errorCode":null}),
-        Err(e) => json!({"state":"failed","result":null,"errorCode":stable_error(&e)}),
+        Err(e) => {
+            // The server only learns the stable code; keep the actual one where the owner can find it.
+            tracing::warn!(operation = %w.operation, code = %e.code, reported = stable_error(&e), "execution-device configuration request failed");
+            json!({"state":"failed","result":null,"errorCode":stable_error(&e)})
+        }
     };
     if serde_json::to_vec(&completion)
         .map_err(|_| invalid())?

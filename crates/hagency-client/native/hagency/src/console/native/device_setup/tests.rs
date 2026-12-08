@@ -94,10 +94,7 @@ async fn current_setup_process_child() {
             .await
             .is_err()
     );
-    let mut p = package();
-    p.permissions
-        .extend([Permission::PrepareAccounts, Permission::ReadAccounts]);
-    let manager = f.owner.management(p).await.unwrap();
+    let manager = f.owner.management(package()).await.unwrap();
     assert!(manager.account_enrollment_ready());
     assert!(
         manager
@@ -107,12 +104,6 @@ async fn current_setup_process_child() {
             .resources
             .is_empty()
     );
-    let account = manager
-        .prepare_account(hagency_store::management::PrepareAccount {
-            command_id: "current_account".into(),
-        })
-        .await
-        .unwrap();
     manager.retire();
     drop(manager);
     let f = f.restart_onboarding(selected.clone()).await;
@@ -122,20 +113,8 @@ async fn current_setup_process_child() {
         .await
         .unwrap();
     assert_eq!(again.initialization_id, id);
-    let mut p = package();
-    p.permissions
-        .extend([Permission::PrepareAccounts, Permission::ReadAccounts]);
-    let manager = f.owner.management(p).await.unwrap();
-    assert_eq!(
-        manager
-            .prepare_account(hagency_store::management::PrepareAccount {
-                command_id: "current_account".into()
-            })
-            .await
-            .unwrap()
-            .account_id,
-        account.account_id
-    );
+    let manager = f.owner.management(package()).await.unwrap();
+    assert!(manager.account_enrollment_ready());
     assert!(
         manager
             .resources(Default::default())
@@ -149,6 +128,139 @@ async fn current_setup_process_child() {
     let registry = selected.registry.clone();
     drop(again);
     drop(selected);
+    f.stop().await;
+    registry.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn device_reauthorization_requires_live_confirmation_and_restores_grant_and_executor_access() {
+    let f = Fixture::new().await;
+    let registry =
+        OwnerResourceRegistry::isolated_for_tests(&f.temp.path().join("canonical")).unwrap();
+    let f = f.initialize_current(registry.clone()).await;
+    let initial = f
+        .owner
+        .current_profile_selection(registry.clone())
+        .await
+        .unwrap();
+    let current_device = initial.device.clone();
+    let id = initial.initialization_id.clone();
+
+    // Simulate a profile previously initialized by an older device session of
+    // the exact same owner on this machine.
+    let path = f
+        .owner
+        .0
+        .host
+        .state_directory()
+        .join("adopted-management-initializer-v1.json");
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    raw["originalDevice"] = serde_json::json!("dev_previous_session");
+    hagency_store::private::replace(&path, &serde_json::to_vec(&raw).unwrap()).unwrap();
+    let stale = f
+        .owner
+        .current_profile_selection(registry.clone())
+        .await
+        .unwrap();
+    assert_eq!(stale.device, "dev_previous_session");
+    assert_eq!(
+        stale.device_setup_phase(&f.owner).await.unwrap(),
+        "reauthorization_required"
+    );
+    assert_eq!(
+        stale
+            .grant_access(&f.owner, package())
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "current_grant_device_reauthorization_required"
+    );
+    assert_eq!(
+        stale
+            .check_executor_owner(&f.owner)
+            .await
+            .unwrap_err()
+            .code,
+        "current_executor_device_reauthorization_required"
+    );
+
+    // Cancelled gate or expired review leaves the previous binding untouched.
+    let review = f
+        .owner
+        .review_device_setup(package(), Some(stale.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        review.context().replacing_device.as_deref(),
+        Some("dev_previous_session")
+    );
+    assert_eq!(
+        review.context().current_device.as_deref(),
+        Some(current_device.as_str())
+    );
+    assert!(
+        f.owner
+            .confirm_device_setup(review, package(), || false)
+            .await
+            .is_err()
+    );
+    let mut expired = f
+        .owner
+        .review_device_setup(package(), Some(stale.clone()))
+        .await
+        .unwrap();
+    expired.expires = Instant::now() - Duration::from_secs(1);
+    assert!(
+        f.owner
+            .confirm_device_setup(expired, package(), || true)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        f.owner
+            .current_profile_selection(registry.clone())
+            .await
+            .unwrap()
+            .device,
+        "dev_previous_session"
+    );
+
+    // Owner-confirmed re-authorization atomically rebinds only originalDevice.
+    let review = f
+        .owner
+        .review_device_setup(package(), Some(stale.clone()))
+        .await
+        .unwrap();
+    let updated = f
+        .owner
+        .confirm_device_setup(review, package(), || true)
+        .await
+        .unwrap();
+    assert_eq!(updated.initialization_id, id);
+    assert_eq!(updated.device, current_device);
+    assert_eq!(
+        updated.device_setup_phase(&f.owner).await.unwrap(),
+        "active"
+    );
+    assert_eq!(
+        f.owner
+            .review_device_setup(package(), Some(updated.clone()))
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "current_profile_already_active"
+    );
+    updated.check_executor_owner(&f.owner).await.unwrap();
+    let access = updated.grant_access(&f.owner, package()).await.unwrap();
+    assert!(access.list_existing().await.unwrap().is_empty());
+    access.retire();
+    drop(access);
+    drop(updated);
+    drop(stale);
+    drop(initial);
     f.stop().await;
     registry.shutdown().await.unwrap();
 }

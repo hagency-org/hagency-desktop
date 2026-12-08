@@ -21,9 +21,20 @@ use serde_json::{Value, json};
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ManagementCommand {
-    SharedApprovals {room_id:Option<String>},
+    SharedApprovals {
+        room_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_thread: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_allowance_after: Option<String>,
+    },
     SharedApprovalGet {id:String},
     SharedApprovalDecide {id:String,digest:String,decision:String},
+    /// The user's message `event_id` was sent again to `agents` as the new
+    /// message `copy_event_id` (ADR 0016, rule 6). The server keeps one
+    /// record for a message and an Agent, the first copy's, and every device
+    /// of the sender then reads the message as sent again.
+    SharedSentAgain {room_id:String,event_id:String,copy_event_id:String,agents:Vec<String>},
     Pools { after: Option<String>, capability: Option<String> },
     PoolAgents { after: Option<String>, pool_id: Option<String>, needs_my_action: bool },
     PoolAgent { id: String },
@@ -228,7 +239,7 @@ impl ManagementCommand {
     fn permission(&self) -> Permission {
         match self {
             Self::SharedApprovals{..}|Self::SharedApprovalGet{..}=>Permission::ReadAgentWork,
-            Self::SharedApprovalDecide{..}=>Permission::DecideAgentRequests,
+            Self::SharedApprovalDecide{..}|Self::SharedSentAgain{..}=>Permission::DecideAgentRequests,
             Self::Session {} | Self::Connections { .. } | Self::Connection { .. } | Self::ConnectionHistory { .. } => {
                 Permission::ReadConnections
             }
@@ -310,6 +321,9 @@ impl ManagementCommand {
             Self::Resume { .. } => Permission::ResumeConnections,
         }
     }
+    /// A link of a message sent again (`SharedSentAgain`) is not one: the
+    /// server keeps one record for a message and an Agent however often it
+    /// is sent, so a try whose answer was lost is sent again as a read is.
     pub(crate) fn mutation(&self) -> bool {
         matches!(
             self,
@@ -344,18 +358,38 @@ impl ManagementCommand {
 /// Created only after package authorization. Only this module can construct it.
 pub(in crate::console) struct ServerOperation {
     method: reqwest::Method,
+    /// The route under the management API. Empty only for [`Self::discovery`].
     suffix: String,
     input: Option<Value>,
+}
+/// The capability of a server that reads the provider account an offer names.
+const CONTRIBUTION_ACCOUNT: &str = "contribution-account-v1";
+/// The capability of a server that accepts shared Antigravity resource pools.
+const SHARED_ANTIGRAVITY_EXECUTION: &str = "shared-antigravity-execution-v1";
+#[derive(Deserialize)]
+struct Discovery {
+    capabilities: Vec<String>,
 }
 impl ServerOperation {
     pub(in crate::console) fn request(
         self,
     ) -> Result<(reqwest::Method, String, Option<Value>), OwnerError> {
-        Ok((
-            self.method,
-            format!("/hagency/api/v1/management/{}", self.suffix),
-            self.input,
-        ))
+        let path = if self.suffix.is_empty() {
+            "/hagency/api/v1/discovery".into()
+        } else {
+            format!("/hagency/api/v1/management/{}", self.suffix)
+        };
+        Ok((self.method, path, self.input))
+    }
+    /// The server's discovery document, a plain read.
+    fn discovery() -> Self {
+        Self { method: reqwest::Method::GET, suffix: String::new(), input: None }
+    }
+    /// Names on an offer the provider account its resource runs on.
+    fn name_account(&mut self, account: String) {
+        if let Some(input) = &mut self.input {
+            input["accountKey"] = json!(account);
+        }
     }
     fn prepare(
         command: &ManagementCommand,
@@ -364,14 +398,37 @@ impl ServerOperation {
         use reqwest::Method;
         let key = |value: &str| super::key(value);
         let (method, suffix, input) = match command {
-            ManagementCommand::SharedApprovals{room_id}=>{
+            ManagementCommand::SharedApprovals { room_id, execution_thread, room_allowance_after } => {
                 if room_id.as_ref().is_some_and(|s|s.len()>255||!s.starts_with('!')) {return Err(failure(400,"invalid_room"));}
-                (Method::POST,"shared-execution/approvals/query".into(),Some(json!({"roomId":room_id})))
+                let mut input = json!({"roomId":room_id});
+                if let Some(cursor) = room_allowance_after {
+                    if room_id.is_none() || cursor.len()>255 || cursor.chars().any(char::is_control) {
+                        return Err(failure(400, "invalid_room_allowance_cursor"));
+                    }
+                    input["roomAllowanceAfter"]=json!(cursor);
+                }
+                if let Some(thread) = execution_thread {
+                    if room_id.is_none() || !thread.starts_with('$') || thread.len() < 2 || thread.len() > 255 || thread.chars().any(char::is_control) {
+                        return Err(failure(400, "invalid_execution_thread"));
+                    }
+                    input["executionThread"] = json!(thread);
+                }
+                (Method::POST, "shared-execution/approvals/query".into(), Some(input))
             },
             ManagementCommand::SharedApprovalGet{id}=>{key(id)?;(Method::POST,"shared-execution/approvals/get".into(),Some(json!({"id":id})))},
             ManagementCommand::SharedApprovalDecide{id,digest,decision}=>{
                 key(id)?;if digest.len()!=64 || !digest.bytes().all(|b|b.is_ascii_hexdigit()) || !matches!(decision.as_str(),"approve_once"|"approve_session"|"deny"){return Err(failure(400,"invalid_permission_decision"));}
                 (Method::POST,"shared-execution/approvals/decide".into(),Some(json!({"id":id,"digest":digest,"decision":decision})))
+            },
+            ManagementCommand::SharedSentAgain{room_id,event_id,copy_event_id,agents}=>{
+                if room_id.len()>255 || !room_id.starts_with('!') || room_id.chars().any(char::is_control) {return Err(failure(400,"invalid_room"));}
+                let event=|id:&str| id.starts_with('$') && (2..=255).contains(&id.len()) && !id.chars().any(|c|c.is_control() || c.is_whitespace());
+                if !event(event_id) || !event(copy_event_id) || event_id==copy_event_id {return Err(failure(400,"invalid_event"));}
+                if agents.is_empty() || agents.len()>64
+                    || agents.iter().any(|agent| !agent.starts_with('@') || agent.len()>255 || agent.chars().any(|c|c.is_control() || c.is_whitespace())) {
+                    return Err(failure(400,"invalid_agents"));
+                }
+                (Method::POST,"shared-execution/approvals/sent-again".into(),Some(json!({"roomId":room_id,"eventId":event_id,"copyEventId":copy_event_id,"agents":agents})))
             },
             ManagementCommand::Pools { .. } | ManagementCommand::PoolAgents { .. } | ManagementCommand::PoolAgent { .. }
             | ManagementCommand::PoolAgentRequest { .. } | ManagementCommand::PoolAgentDecide { .. } | ManagementCommand::PoolAgentStop { .. } | ManagementCommand::PoolAgentRenew { .. } | ManagementCommand::PoolAgentReallocate { .. } => return pools::prepare(command),
@@ -809,7 +866,7 @@ impl NativeManagement {
         } else {
             resource
         };
-        let operation = ServerOperation::prepare(&command, resource.as_ref())?;
+        let mut operation = ServerOperation::prepare(&command, resource.as_ref())?;
         if let ManagementCommand::Reoffer { contribution_id, .. } = &command {
             // with_intent already holds the account mutation lane. Reconcile
             // local originals before exposure recording or any mutation HTTP.
@@ -820,8 +877,46 @@ impl NativeManagement {
         let device = console
             .authorized_device()
             .await
-            .map_err(|_| failure(401, "owner_authorization_required"))?;
+            .map_err(crate::console::proof_refused(failure, 401, "owner_authorization_required"))?;
         let pin = DeviceIdentity::from(&device);
+        let mut discovery_capabilities: Option<Vec<String>> = None;
+        if matches!(
+            &command,
+            ManagementCommand::Contribute { .. } | ManagementCommand::Reoffer { .. }
+        ) && resource
+            .as_ref()
+            .is_some_and(|r| r.framework == "antigravity")
+        {
+            let capabilities = self.server_capabilities(&pin).await?;
+            if !capabilities
+                .iter()
+                .any(|c| c == SHARED_ANTIGRAVITY_EXECUTION)
+            {
+                return Err(failure(400, "shared_antigravity_server_unsupported"));
+            }
+            discovery_capabilities = Some(capabilities);
+        }
+        if let ManagementCommand::Contribute { resource_id, .. } = &command {
+            // The offer names the provider account its resource runs on, and
+            // the server refuses it while a pool of that account is offered
+            // from another of the owner's computers. A server without that
+            // capability is sent no account. The server leaves the account
+            // out of the command's replay digest, so an offer first sent
+            // without it is answered with its first receipt when sent again.
+            let account = session
+                .contribution_account(&context, resource_id.clone())
+                .await
+                .map_err(super::management::store_error)?;
+            if let Some(account) = account {
+                let reads_account = match &discovery_capabilities {
+                    Some(capabilities) => capabilities.iter().any(|c| c == CONTRIBUTION_ACCOUNT),
+                    None => self.reads_contribution_account(&pin).await?,
+                };
+                if reads_account {
+                    operation.name_account(account);
+                }
+            }
+        }
         if matches!(
             &command,
             ManagementCommand::Contribute { .. } | ManagementCommand::Reoffer { .. }
@@ -857,13 +952,9 @@ impl NativeManagement {
             .await;
         // A successful write followed by scope loss has an unknown UI outcome;
         // its stable command receipt is recovered after fresh authentication.
-        let (current, current_session) = self.authorized().await.map_err(|error| {
-            if command.mutation() && reply.is_ok() {
-                failure(409, "management_outcome_unknown")
-            } else {
-                error
-            }
-        })?;
+        let (current, current_session) = self
+            .authorized_after(command.mutation() && reply.is_ok())
+            .await?;
         if current != context {
             return Err(failure(
                 409,
@@ -916,6 +1007,32 @@ impl NativeManagement {
         let value = allocations::project_reply(&command, value)?;
         let value = agent_budget::project_reply(&command, value)?;
         agent_settlement::project_reply(&command, value)
+    }
+    /// Capabilities advertised by the server's discovery document, read through
+    /// the pinned device identity before mutating local fences or sending offers.
+    async fn server_capabilities(&self, pin: &DeviceIdentity) -> Result<Vec<String>, NativeError> {
+        let reply = self
+            .owner
+            .0
+            .host
+            .console
+            .owner_api_pinned(pin, OwnerOperation::Management(ServerOperation::discovery()))
+            .await
+            .map_err(|error| failure(error.status, &error.code))?;
+        let discovery: Discovery = serde_json::from_value(reply.value)
+            .map_err(|_| failure(502, "management_discovery_invalid"))?;
+        if discovery.capabilities.len() > 64
+            || discovery.capabilities.iter().any(|c| c.len() > 128)
+        {
+            return Err(failure(502, "management_discovery_invalid"));
+        }
+        Ok(discovery.capabilities)
+    }
+    /// Whether the server reads the provider account an offer names, asked
+    /// of the device the offer is sent from before anything of it is sent.
+    async fn reads_contribution_account(&self, pin: &DeviceIdentity) -> Result<bool, NativeError> {
+        let capabilities = self.server_capabilities(pin).await?;
+        Ok(capabilities.iter().any(|c| c == CONTRIBUTION_ACCOUNT))
     }
     /// Isolated tests replace only the external provider observation. Canonical
     /// storage, native authority, HTTP and original command journals stay real.
@@ -1095,3 +1212,96 @@ mod tests {
 #[cfg(test)]
 #[path = "management_server/resource_offer_tests.rs"]
 mod resource_offer_tests;
+
+#[cfg(test)]
+mod execution_thread_tests {
+    use super::*;
+
+    #[test]
+    fn shared_approval_thread_filter_preserves_legacy_requests() {
+        for thread in [None, Some("$original")] {
+            let op = ServerOperation::prepare(&ManagementCommand::SharedApprovals {
+                room_id: Some("!room".into()), execution_thread: thread.map(str::to_owned),
+                room_allowance_after: None,
+            }, None).unwrap();
+            let input = op.input.unwrap();
+            assert_eq!(input["roomId"], "!room");
+            assert_eq!(input.get("executionThread").and_then(Value::as_str), thread);
+        }
+    }
+
+    #[test]
+    fn a_message_sent_again_is_linked_to_its_copy_as_the_server_takes_it() {
+        let command = |room: &str, event: &str, copy: &str, agents: &[&str]| {
+            ManagementCommand::SharedSentAgain {
+                room_id: room.into(),
+                event_id: event.into(),
+                copy_event_id: copy.into(),
+                agents: agents.iter().map(|agent| (*agent).to_owned()).collect(),
+            }
+        };
+        let link = command("!room:x", "$first", "$copy", &["@agent:x", "@other:x"]);
+        assert_eq!(link.permission(), Permission::DecideAgentRequests);
+        assert!(!link.mutation());
+        assert_eq!(
+            serde_json::to_value(&link).unwrap()["operation"],
+            "shared_sent_again"
+        );
+        let (method, route, body) = ServerOperation::prepare(&link, None)
+            .unwrap()
+            .request()
+            .unwrap();
+        assert_eq!(method, reqwest::Method::POST);
+        assert_eq!(
+            route,
+            "/hagency/api/v1/management/shared-execution/approvals/sent-again"
+        );
+        assert_eq!(
+            body.unwrap(),
+            json!({"roomId":"!room:x","eventId":"$first","copyEventId":"$copy","agents":["@agent:x","@other:x"]})
+        );
+        // What the server refuses is not sent.
+        let long_room = format!("!{}", "r".repeat(255));
+        let many = vec!["@agent:x"; 65];
+        for (bad, code) in [
+            (
+                command("room:x", "$first", "$copy", &["@agent:x"]),
+                "invalid_room",
+            ),
+            (
+                command(&long_room, "$first", "$copy", &["@agent:x"]),
+                "invalid_room",
+            ),
+            (
+                command("!room:x", "first", "$copy", &["@agent:x"]),
+                "invalid_event",
+            ),
+            (
+                command("!room:x", "$first", "$", &["@agent:x"]),
+                "invalid_event",
+            ),
+            (
+                command("!room:x", "$first", "$a copy", &["@agent:x"]),
+                "invalid_event",
+            ),
+            (
+                command("!room:x", "$first", "$first", &["@agent:x"]),
+                "invalid_event",
+            ),
+            (command("!room:x", "$first", "$copy", &[]), "invalid_agents"),
+            (
+                command("!room:x", "$first", "$copy", &["agent:x"]),
+                "invalid_agents",
+            ),
+            (
+                command("!room:x", "$first", "$copy", &many),
+                "invalid_agents",
+            ),
+        ] {
+            let refused = ServerOperation::prepare(&bad, None)
+                .err()
+                .map(|error| (error.status, error.code));
+            assert_eq!(refused, Some((400, code.to_owned())), "{bad:?}");
+        }
+    }
+}

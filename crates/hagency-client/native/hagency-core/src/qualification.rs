@@ -99,7 +99,7 @@ pub struct ConfigurationChoice {
 pub fn configuration_choices(
     profile: &ModelProfile,
 ) -> Result<Vec<ConfigurationChoice>, InvalidInput> {
-    if !matches!(profile.framework.as_str(), "claude" | "codex") {
+    if !matches!(profile.framework.as_str(), "claude" | "codex" | "antigravity") {
         return Ok(Vec::new());
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -152,7 +152,7 @@ pub fn model(profile: &ModelProfile) -> (Option<Tier>, Option<&'static str>) {
     if profile.model.is_empty() {
         return (None, None);
     }
-    if matches!(profile.framework.as_str(), "claude" | "octos")
+    if matches!(profile.framework.as_str(), "claude" | "octos" | "antigravity")
         && profile.provider.as_deref() == Some(OWNER_ENDPOINT) {
         return (Some(OWNER_ENDPOINT_TIER), None);
     }
@@ -175,7 +175,56 @@ pub fn model(profile: &ModelProfile) -> (Option<Tier>, Option<&'static str>) {
             .and_then(|row| row.family.as_deref());
         return (Some(tier), family);
     }
+    if let Some((tier, family)) = antigravity_line(profile) {
+        return (Some(tier), Some(family));
+    }
     (None, None)
+}
+/// A model offered by Antigravity (`agy acp`) that the table has no explicit
+/// row for: newer Gemini releases or Anthropic models routed through
+/// Antigravity keep their line's standing, matching `claude_line`.
+fn antigravity_line(profile: &ModelProfile) -> Option<(Tier, &'static str)> {
+    if profile.framework != "antigravity"
+        || !profile.provider.as_deref().is_none_or(|provider| {
+            provider.is_empty() || matches!(provider, "google" | "anthropic")
+        })
+    {
+        return None;
+    }
+    if let Some(rest) = profile.model.strip_prefix("gemini-") {
+        if !rest.starts_with(|c: char| c.is_ascii_digit()) && !rest.starts_with("pro-") {
+            return None;
+        }
+        if rest.contains("orchestrator") {
+            return Some((Tier::Strong, "gemini"));
+        }
+        if rest.contains("flash") {
+            let tier = match profile.reasoning.as_deref().filter(|s| !s.is_empty()) {
+                Some("high" | "xhigh" | "max") => Tier::Medium,
+                _ => Tier::Lightweight,
+            };
+            return Some((tier, "gemini"));
+        }
+        let tier = match profile.reasoning.as_deref().filter(|s| !s.is_empty()) {
+            Some("high" | "xhigh" | "max") => Tier::Strong,
+            Some("low" | "minimal") => Tier::Lightweight,
+            _ => Tier::Medium,
+        };
+        return Some((tier, "gemini"));
+    }
+    if let Some((line, version)) = profile.model.strip_prefix("claude-").and_then(|s| s.split_once('-')) {
+        if !version.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        let tier = match line {
+            "opus" | "fable" => Tier::Strong,
+            "sonnet" => Tier::Medium,
+            "haiku" => Tier::Lightweight,
+            _ => return None,
+        };
+        return Some((tier, "claude"));
+    }
+    None
 }
 /// A Claude model on Anthropic's own endpoint that the table has no row for:
 /// a release newer than the table, as the owner's CLI names it. Anthropic's
@@ -204,7 +253,7 @@ fn claude_line(profile: &ModelProfile) -> Option<Tier> {
 }
 /// Whether the model's rating comes from its line, not from a row of the table.
 fn rated_by_line(profile: &ModelProfile) -> bool {
-    claude_line(profile).is_some()
+    (claude_line(profile).is_some() || antigravity_line(profile).is_some())
         && !POLICY
             .tier_accepts
             .values()

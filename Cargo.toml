@@ -1,5 +1,6 @@
 [package]
 name = "rinx"
+default-run = "hagency"
 authors = ["OctoSense Contributors", "Kevin Boos <kevinaboos@gmail.com>", "Robius Project Maintainers"]
 description = "Hagency Desktop: Matrix Project workspaces and locally managed AI Agents."
 documentation = "https://github.com/hagency-org/hagency-desktop#readme"
@@ -10,8 +11,17 @@ license = "Apache-2.0"
 readme = "README.md"
 categories = ["gui"]
 repository = "https://github.com/hagency-org/hagency-desktop"
-version = "0.5.0-rc.9"
+version = "0.5.0-rc.22"
 metadata.makepad-auto-version = "zqpv-Yj-K7WNVK2I8h5Okhho46Q="
+
+[package.metadata.cargo-machete]
+ignored = [
+    "arboard", # Used by apps/article-editor/native/ui.rs through a #[path] module.
+    "napi-ohos", # Referenced by the #[napi] expansion for OpenHarmony exports.
+    "robius-use-makepad", # Enables the Android Makepad integration without Rust imports.
+    "toml", # Reads Cargo.lock in build.rs.
+    "winresource", # Embeds Windows application resources in build.rs.
+]
 
 [dependencies]
 hagency-platform = { path = "crates/hagency-client/native/hagency-platform" }
@@ -36,7 +46,7 @@ article-core = { path = "crates/article-core", features = ["l0"] }
 rinx-answer-export = { path = "crates/answer-export" }
 rinx-miniapp-core = { path = "crates/miniapp-core" }
 rinx-miniapp-catalog = { path = "crates/miniapp-catalog" }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 ## The assistant (ADR 0007): the scoped service contract a host injects. The
 ## local-runtime and remote connectors are optional (`octos-local`,
 ## `octos-remote`), so a hosted build links no runtime of its own.
@@ -68,7 +78,7 @@ robius-directories = { git = "https://github.com/project-robius/robius" }
 robius-file-picker = { path = "vendor/robius-file-picker" }
 robius-location    = { git = "https://github.com/project-robius/robius" }
 robius-open        = { git = "https://github.com/project-robius/robius" }
-robius-share       = { git = "https://github.com/project-robius/robius" }
+robius-share       = { path = "vendor/robius-share" }
 robius-speech      = { git = "https://github.com/project-robius/robius", rev = "166991b1b18188ee2d8441f7118721cee2a0c6eb" } # the speech_to_text branch was deleted; this is its last commit (robius PR #25)
 robius-use-makepad = "0.1.1" ## auto-configures all `robius-*` crates to work with Makepad.
 
@@ -174,6 +184,10 @@ hagency-owner-dashboard = { path = "crates/owner-dashboard", features = ["fixtur
 # Native writer fixtures must never acquire the user's installation authority.
 hagency = { path = "crates/hagency-client/native/hagency", features = ["test-support"] }
 
+[[bin]]
+name = "hagency"
+path = "src/main.rs"
+
 # No second `[[bin]]` target here: cargo-packager packages every binary target,
 # `required-features` or not, so a test-only binary breaks every installer
 # (tools/release-assets.py checks this before the release builds start).
@@ -182,7 +196,15 @@ hagency = { path = "crates/hagency-client/native/hagency", features = ["test-sup
 name = "article_editor_review"
 required-features = ["onboarding-test-support"]
 
+[[test]]
+name = "owner_daemon_jit"
+harness = false
+required-features = ["onboarding-test-support"]
+
 ## For OAuth/SSO login on iOS, via `ASWebAuthenticationSession`. Ugh....
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tracing-appender = "0.2.5"
+
 [target.'cfg(target_os = "ios")'.dependencies]
 robius-web-auth-session = { git = "https://github.com/project-robius/robius" }
 
@@ -204,10 +226,15 @@ arboard = { version = "3.4", default-features = false, features = ["image-data"]
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_WinRT", "Data_Xml_Dom", "UI_Notifications"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = "0.3"
+objc2 = { version = "=0.6.4", features = ["exception"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSRunningApplication"] }
+block2 = "=0.6.1"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSBundle", "NSString", "NSError"] }
+objc2-user-notifications = { version = "=0.3.2", default-features = false, features = ["std", "block2", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger", "UNNotificationSettings", "UNUserNotificationCenter"] }
 # The jit line: AppKit calls go through upstream's shared Apple bindings (the fork exposed them
 # as makepad_platform::os::apple::apple_sys and os::apple_util).
 makepad-apple-sys = { path = ".sources/makepad/libs/apple_sys" }
@@ -459,7 +486,8 @@ resources = [
     { src = "./LICENSE-MIT", target = "licenses/LICENSE-MIT" },
     { src = "./NOTICE", target = "licenses/NOTICE" },
     { src = "./dist/runtime/licenses/octos-LICENSE", target = "licenses/octos-LICENSE" },
-    { src = "./dist/resources/rinx", target = "rinx" },
+    # The packaging hook stages by binary name. Makepad loads by crate name.
+    { src = "./dist/resources/hagency", target = "rinx" },
 ]
 
 ## We use the `robius-packaging-commands` tool to build the entire Rinx app project,
@@ -472,8 +500,8 @@ resources = [
 before-each-package-command = """
 robius-packaging-commands before-each-package \
     --force-makepad \
-    --binary-name rinx \
-    --path-to-binary ./target/release/rinx \
+    --binary-name hagency \
+    --path-to-binary ./target/release/hagency \
     --add-deb-dep geoclue-2.0 && \
 python3 tools/package-octos.py desktop"""
 
@@ -658,6 +686,10 @@ name = "rooms_collapse_review"
 required-features = ["onboarding-test-support"]
 
 [[example]]
+name = "moments_chat_pane_review"
+required-features = ["onboarding-test-support"]
+
+[[example]]
 name = "wizard_invite_review"
 required-features = ["onboarding-test-support"]
 
@@ -680,3 +712,6 @@ required-features = ["onboarding-test-support"]
 [[example]]
 name = "message_metadata_review"
 required-features = ["onboarding-test-support"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "=0.10.3", default-features = false, features = ["async-std"] }

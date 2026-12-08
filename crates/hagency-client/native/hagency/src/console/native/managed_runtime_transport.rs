@@ -355,7 +355,6 @@ registry
                             PreparedLaunch::for_resource(&root,&scope.device,registry,&scope.profile,&resource,false).await?
                         }
                     };
-                    let check=prepared.guard_metadata(check);
                     let prepared = self
                         .manager
                         .owner

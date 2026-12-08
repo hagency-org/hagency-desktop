@@ -173,9 +173,12 @@ pub(super) fn sheet_path(root: LiveId, rest: &[LiveId]) -> Vec<LiveId> {
 }
 pub(super) const FACT_ROWS: usize = 6;
 pub(super) const PEOPLE_ROWS: usize = 8;
+pub(super) const CANDIDATE_ROWS: usize = 6;
 const FACTS: [LiveId; FACT_ROWS] = [id!(r0), id!(r1), id!(r2), id!(r3), id!(r4), id!(r5)];
 pub(super) const PEOPLE: [LiveId; PEOPLE_ROWS] =
     [id!(p0), id!(p1), id!(p2), id!(p3), id!(p4), id!(p5), id!(p6), id!(p7)];
+pub(super) const CANDIDATES: [LiveId; CANDIDATE_ROWS] =
+    [id!(c0), id!(c1), id!(c2), id!(c3), id!(c4), id!(c5)];
 /// How many people rows are drawn, the last row giving way to a count.
 pub(super) fn people_shown(count: usize) -> usize {
     if count > PEOPLE_ROWS { PEOPLE_ROWS - 1 } else { count }
@@ -273,7 +276,7 @@ impl MiniAppsPanel {
             let row = [id!(sheet_scroll), id!(people), id!(list), *slot];
             show(self, cx, &row, person.is_some());
             let person = person.cloned().unwrap_or_default();
-            show(self, cx, &[id!(sheet_scroll), id!(people), id!(list), *slot, id!(line)], index > 0 || v.people_collapsible);
+            show(self, cx, &[id!(sheet_scroll), id!(people), id!(list), *slot, id!(line)], index > 0 || v.people_collapsible || v.people_editable);
             self.view.label(cx, &at(&[id!(sheet_scroll), id!(people), id!(list), *slot, id!(body), id!(name)])).set_text(cx, &person.name);
             show(self, cx, &[id!(sheet_scroll), id!(people), id!(list), *slot, id!(body), id!(tag)], person.added);
             self.view
@@ -291,7 +294,7 @@ impl MiniAppsPanel {
         text(self, cx, &[id!(sheet_scroll), id!(people), id!(list), id!(more_people)], &more_text);
         show(self, cx, &[id!(sheet_scroll), id!(people), id!(list), id!(add)], v.people_editable && !folded);
         show(self, cx, &[id!(sheet_scroll), id!(people), id!(list), id!(open_add)], v.people_add_visible && !folded);
-        show(self, cx, &[id!(sheet_scroll), id!(people), id!(list), id!(add), id!(add_line)], !v.people.is_empty() || v.people_collapsible);
+        show(self, cx, &[id!(sheet_scroll), id!(people), id!(list), id!(add), id!(add_line)], v.people_collapsible);
         self.view
             .text_input(cx, &at(&[id!(sheet_scroll), id!(people), id!(list), id!(add), id!(add_name)]))
             .set_empty_text(cx, v.add_placeholder.clone());

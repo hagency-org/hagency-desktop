@@ -13,7 +13,9 @@ struct PublicationFixtureState {
     device_posts: usize,
     #[cfg(feature = "resource-adoption")]
     connections: ConnectionFixtureState,
+    session_reads: usize,
     contribution_reads: usize,
+    contribution_delay: Duration,
     recover_reads: usize,
     lose_reply: bool,
     reject: bool,

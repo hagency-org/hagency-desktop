@@ -14,7 +14,7 @@ impl MiniAppsPanel {
         reply: (usize, u64),
     ) -> Result<(), String> {
         if self.execution_confirmation.is_some() || self.reauthentication.is_some()
-            || self.provider_confirmation.is_some() || self.account_login.is_some()
+            || self.provider_confirmation.is_some()
             || self.grant_confirmation.is_some()
             || self.adoption_confirmation.is_some()
             || self.project_room_reply.is_some()

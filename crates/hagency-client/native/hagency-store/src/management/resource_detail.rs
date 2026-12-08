@@ -91,8 +91,7 @@ pub enum ResourceEditBlocker {
     PreviouslyOffered,
     Published,
     RetainedCommitments,
-    ManagedNamespaceRequired,
-    AccountUnavailable,
+    NewPoolRequired,
     ReadOnly,
 }
 
@@ -113,15 +112,13 @@ impl Session {
             }
         };
         self.check(context, Permission::ReadResources)?;
-        if (result.editing.allowed || result.ceiling_amendment.allowed)
-            && self.check(context, Permission::ConfigureResources).is_err()
-        {
-            if result.editing.allowed {
-                result.editing = ResourceEditing {
-                    allowed: false,
-                    reason: Some(ResourceEditBlocker::ReadOnly),
-                };
-            }
+        if self.check(context, Permission::ConfigureResources).is_err() {
+            // No pool's settings change in place, and a session that cannot
+            // configure cannot create a pool with other settings either.
+            result.editing = ResourceEditing {
+                allowed: false,
+                reason: Some(ResourceEditBlocker::ReadOnly),
+            };
             if result.ceiling_amendment.allowed {
                 result.ceiling_amendment.allowed = false;
                 result.ceiling_amendment.reason = Some(CeilingAmendmentBlocker::ReadOnly);

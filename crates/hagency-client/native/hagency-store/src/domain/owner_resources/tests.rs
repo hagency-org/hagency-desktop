@@ -32,6 +32,8 @@ mod parent;
 mod provenance_history;
 #[path = "readmission_tests.rs"]
 mod readmission;
+#[path = "shared_turn_start_tests.rs"]
+mod shared_turn_start;
 
 /// A database notes that it was created empty, under the name the server
 /// will know it by. Only that database can claim the note, and it stops
@@ -754,18 +756,28 @@ async fn receipts_replay_after_restart_but_conflicting_budget_and_retired_consen
     let registry = OwnerResourceRegistry::open_root(&root).unwrap();
     let a = authority('a');
     let first = enroll(&registry, &a, "stable_enrollment").await;
-    let conflict = registry
-        .prepare_enrollment(
-            a.clone(),
-            "different_ceiling".into(),
-            provider(),
-            "gpt-5.6-sol".into(),
-            Some("medium".into()),
-            2000,
-            Instant::now() + Duration::from_secs(30),
-        )
-        .unwrap();
-    assert!(matches!(conflict.approve().await, Err(Error::Conflict)));
+    // A sign-in without a sign-in folder tells its pools apart by command: another
+    // maximum asked by another command is another pool, and that command asking
+    // again with a third maximum conflicts with the pool it made.
+    let ceiling = |command: &str, tokens| {
+        registry
+            .prepare_enrollment(
+                a.clone(),
+                command.into(),
+                provider(),
+                "gpt-5.6-sol".into(),
+                Some("medium".into()),
+                tokens,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap()
+    };
+    let another = ceiling("different_ceiling", 2000).approve().await.unwrap();
+    assert_ne!(another.resource_id, first.resource_id);
+    assert!(matches!(
+        ceiling("different_ceiling", 3000).approve().await,
+        Err(Error::Conflict)
+    ));
     let retired = authority('b');
     let pending = registry
         .prepare_link(
@@ -1108,6 +1120,62 @@ fn legacy_ledger_is_never_silently_adopted_or_recovered() {
     assert_eq!(read(), before);
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn registry_upgrades_only_a_matching_legacy_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("owner");
+    let registry = OwnerResourceRegistry::open_root(&root).unwrap();
+    let id = registry.id().to_owned();
+    registry.shutdown().await.unwrap();
+    drop(registry);
+
+    let dir = std::fs::File::open(&root).unwrap();
+    let legacy = serde_json::to_value(hagency_platform::directory_identity(&dir).unwrap()).unwrap();
+    let stable =
+        serde_json::to_value(hagency_platform::registry_directory_identity(&dir).unwrap()).unwrap();
+    let db = || rusqlite::Connection::open(root.join("domain.sqlite3")).unwrap();
+    let save = |value: &serde_json::Value| {
+        // Serialize via the production type, preserving its on-disk field order.
+        let identity: hagency_platform::DirectoryIdentity =
+            serde_json::from_value(value.clone()).unwrap();
+        db().execute(
+            "UPDATE owner_resource_identity SET root_identity=?1",
+            [serde_json::to_string(&identity).unwrap()],
+        )
+        .unwrap();
+    };
+    let stored = || {
+        let encoded: String = db()
+            .query_row(
+                "SELECT root_identity FROM owner_resource_identity",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(&encoded).unwrap()
+    };
+
+    save(&legacy);
+    let registry = OwnerResourceRegistry::open_root(&root).unwrap();
+    assert_eq!(registry.id(), id);
+    registry.shutdown().await.unwrap();
+    drop(registry);
+    assert_eq!(stored(), stable);
+
+    for mut foreign in [legacy, stable] {
+        let volume = foreign["volume"].as_str().unwrap();
+        let last = if volume.ends_with('0') { '1' } else { '0' };
+        foreign["volume"] = format!("{}{last}", &volume[..volume.len() - 1]).into();
+        save(&foreign);
+        assert!(matches!(
+            OwnerResourceRegistry::open_root(&root),
+            Err(Error::Private)
+        ));
+        assert_eq!(stored(), foreign);
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn symlink_and_copied_owner_directory_cannot_claim_the_same_authority() {
@@ -1139,4 +1207,59 @@ async fn symlink_and_copied_owner_directory_cannot_claim_the_same_authority() {
         Err(error) => panic!("copied ledger error: {error:?}"),
         Ok(_) => panic!("copied ledger accepted"),
     }
+}
+impl OwnerResourceRegistry {
+    /// Holds this computer's wall clock `offset_ms` away from the real time of
+    /// the call, behind it when negative, on the calling thread and on the
+    /// store's worker, until the returned clock is dropped. A command stamped
+    /// with the real time then comes from a server whose clock is that far off.
+    pub(crate) async fn skew_clock(&self, offset_ms: i64) -> Arc<std::sync::atomic::AtomicU64> {
+        let now = graphs::now_ms().unwrap().checked_add_signed(offset_ms).unwrap();
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(now));
+        graphs::install_test_clock(&clock);
+        let worker = clock.clone();
+        self.0
+            .store
+            .call(1024, move |_| {
+                graphs::install_test_clock(&worker);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        clock
+    }
+}
+#[tokio::test]
+async fn a_project_reservation_issued_ahead_of_this_clock_is_taken() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = OwnerResourceRegistry::open_root(&temp.path().join("owner")).unwrap();
+    let a = authority('a');
+    let resource = enroll(&registry, &a, "enroll").await;
+    let g = grant(&registry, &a, &resource.resource_id, "parent", 700)
+        .await
+        .unwrap();
+    // Issued by the server now; this computer's clock is 20 seconds behind.
+    let c = command(&g, "behind", 300);
+    let _behind = registry.skew_clock(-20_000).await;
+    let receipt = apply(&registry, &a, c).await;
+    assert_eq!((receipt.state.as_str(), receipt.reason), ("reserved", None));
+    registry.shutdown().await.unwrap();
+}
+#[tokio::test]
+async fn a_project_reservation_on_a_clock_behind_its_period_start_is_taken() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = OwnerResourceRegistry::open_root(&temp.path().join("owner")).unwrap();
+    let a = authority('a');
+    let resource = enroll(&registry, &a, "enroll").await;
+    let g = grant(&registry, &a, &resource.resource_id, "parent", 700)
+        .await
+        .unwrap();
+    // The server offered it inside the grant's month; this computer's clock
+    // has since stepped back to 10 seconds before that month.
+    let c = command(&g, "before_month", 300);
+    let clock = registry.skew_clock(0).await;
+    clock.store(g.period_start_ms - 10_000, std::sync::atomic::Ordering::SeqCst);
+    let receipt = apply(&registry, &a, c).await;
+    assert_eq!((receipt.state.as_str(), receipt.reason), ("reserved", None));
+    registry.shutdown().await.unwrap();
 }

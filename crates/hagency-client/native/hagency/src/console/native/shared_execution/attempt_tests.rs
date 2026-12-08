@@ -229,6 +229,55 @@ pub(super) async fn wait_stopped(f: &Fixture) {
 }
 #[tokio::test]
 #[ignore = "requires explicit offline supervised runtime probe"]
+async fn shared_successor_claim_survives_slow_contribution_reads() {
+    let (f, t, c) = Box::pin(predecessor()).await;
+    prepare_lost_start(&f, &t, &c).await;
+    // A 20 s execution ticket leaves 8 s for preparation at the 12 s gate.
+    // Four serial reads take 9.2 s even with an instantaneous provider.
+    f.state.lock().unwrap().contribution_latency = Some(Duration::from_millis(2300));
+    let outcome = t.poll_successor_fixture(&f.registry, launch(&f, "text-usage")).await;
+    f.state.lock().unwrap().contribution_latency = None;
+    let progress = outcome.expect("a fresh lease must reach the normal claim path");
+    assert!(matches!(progress, SharedExecutionProgress::Running { .. }));
+    wait_stopped(&f).await;
+    assert_eq!(rows(&f, "owner_shared_successor_attempts"), 1);
+    f.stop().await;
+}
+
+/// The successor driver asks a poll for work, its acknowledgement and the
+/// freezing of its context again when they get no answer, as the other
+/// drivers do. The turn runs once.
+#[tokio::test]
+#[ignore = "requires explicit offline supervised runtime probe"]
+async fn native_shared_successor_asks_again_when_an_exchange_before_the_turn_gets_no_answer() {
+    let (f, t, c) = Box::pin(predecessor()).await;
+    prepare_lost_start(&f, &t, &c).await;
+    {
+        let mut s = f.state.lock().unwrap();
+        s.shared.unanswered_polls = 2;
+        s.shared.unanswered_acks = 1;
+        s.shared.contexts.lost_freezes = 1;
+    }
+    assert!(matches!(
+        t.poll_successor_fixture(&f.registry, launch(&f, "text-usage"))
+            .await
+            .unwrap(),
+        SharedExecutionProgress::Running { .. }
+    ));
+    wait_stopped(&f).await;
+    {
+        let s = f.state.lock().unwrap();
+        assert_eq!(s.shared.unanswered_polls, 0, "two polls got no answer first");
+        assert_eq!(s.shared.unanswered_acks, 0, "one acknowledgement got no answer first");
+        assert_eq!(s.shared.contexts.lost_freezes, 0, "the answer to one freeze was lost first");
+    }
+    let methods = std::fs::read_to_string(f._root.path().join("shared-probe/methods")).unwrap();
+    assert_eq!(methods.lines().filter(|m| *m == "turn/start").count(), 1);
+    f.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires explicit offline supervised runtime probe"]
 async fn native_shared_successor_lost_start_replays_journal_and_one_exact_model_call() {
     let (f, t, c) = Box::pin(predecessor()).await;
     prepare_lost_start(&f, &t, &c).await;
@@ -290,7 +339,10 @@ async fn native_shared_successor_lost_model_start_keeps_hold_and_never_replays()
     assert!(!methods.contains("turn/start"));
     assert_eq!(rows(&f, "owner_managed_calls"), 1);
     assert_eq!(rows(&f, "owner_shared_work_observations"), 0);
-    assert_eq!(f.state.lock().unwrap().shared.starts, 1);
+    // Asked again within the first process only, at most three more times
+    // (`io::START_ASKED_AGAIN`).
+    let starts = f.state.lock().unwrap().shared.starts;
+    assert!((2..=4).contains(&starts), "{starts}");
     f.stop().await;
 }
 #[tokio::test]

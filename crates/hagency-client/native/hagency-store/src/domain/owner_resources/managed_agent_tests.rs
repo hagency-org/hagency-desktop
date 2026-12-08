@@ -531,7 +531,7 @@ async fn schema75_upgrade_is_atomic_and_old_project_authority_requires_exact_evi
     let db = Connection::open(root.join("domain.sqlite3")).unwrap();
     remove_schema(&db);
     db.execute_batch(
-        "DROP TABLE IF EXISTS owner_octos_model_resources;DROP TABLE IF EXISTS owner_octos_enrollments;DROP TABLE IF EXISTS owner_octos_profiles;DROP TABLE IF EXISTS owner_octos_key;DROP TABLE IF EXISTS owner_shared_native_checkpoints;DROP TABLE IF EXISTS owner_shared_native_turns;DROP TABLE IF EXISTS owner_shared_unstarted_runtimes;DROP TABLE IF EXISTS owner_shared_decrypted_inputs;DROP TRIGGER IF EXISTS owner_resource_amended_ceiling_retained;DROP TABLE IF EXISTS owner_resource_ceiling_amendments;DROP TABLE IF EXISTS owner_shared_unstarted_attempts;DROP TABLE IF EXISTS owner_shared_budget_demand_terminals;DROP TABLE IF EXISTS owner_shared_tool_policies;PRAGMA user_version=74;CREATE TABLE owner_managed_agents(collision INTEGER);",
+        "DROP TABLE IF EXISTS owner_resource_display_avatars;DROP TRIGGER IF EXISTS owner_shared_demand_bindings_released;DROP TRIGGER IF EXISTS owner_shared_demand_bindings_retained;DROP TABLE IF EXISTS owner_shared_stop_routes;DROP TABLE IF EXISTS owner_shared_demand_released_bindings;DROP TABLE IF EXISTS owner_shared_demand_reoffer_lapses;DROP TRIGGER IF EXISTS owner_shared_budget_start_intent_place;DROP VIEW IF EXISTS owner_shared_budget_start_releasable;DROP TABLE IF EXISTS owner_shared_budget_start_releases;DROP TRIGGER IF EXISTS owner_shared_start_intent_place;DROP VIEW IF EXISTS owner_shared_start_releasable;DROP TABLE IF EXISTS owner_shared_demand_second_terminals;DROP TABLE IF EXISTS owner_shared_start_refusals;DROP TABLE IF EXISTS owner_shared_start_releases;DROP TABLE IF EXISTS owner_octos_model_resources;DROP TABLE IF EXISTS owner_octos_enrollments;DROP TABLE IF EXISTS owner_octos_profiles;DROP TABLE IF EXISTS owner_octos_key;DROP TABLE IF EXISTS owner_shared_native_checkpoints;DROP TABLE IF EXISTS owner_shared_native_turns;DROP TABLE IF EXISTS owner_shared_unstarted_runtimes;DROP TABLE IF EXISTS owner_shared_decrypted_inputs;DROP TRIGGER IF EXISTS owner_resource_amended_ceiling_retained;DROP TABLE IF EXISTS owner_resource_ceiling_amendments;DROP TABLE IF EXISTS owner_shared_unstarted_attempts;DROP TABLE IF EXISTS owner_shared_budget_demand_terminals;DROP TABLE IF EXISTS owner_shared_tool_policies;PRAGMA user_version=74;CREATE TABLE owner_managed_agents(collision INTEGER);",
     )
     .unwrap();
     drop(db);
@@ -858,4 +858,37 @@ fn direct_pool_agent_contract_matches_server_and_has_no_project() {
     let mut wrong = command;
     wrong.decision_actor_mxid = "@admin:example.test".into();
     assert!(wrong.validate("@owner:example.test").is_err());
+}
+
+#[test]
+fn v12_reserve_contract_keeps_digest_and_authority_validation() {
+    let fixture:serde_json::Value=serde_json::from_str(include_str!("capacity/managed_agents/pool-agent-v1.json")).unwrap();
+    let mut command:ManagedAgentReserveCommand=serde_json::from_value(fixture["command"].clone()).unwrap();
+    command.room_id="!Nhcu5BS-UMnFX7hBVfVSoXiD7OgH6iRT-xyIuqDnpYQ".into();
+    command.validate("@owner:example.test").unwrap();
+    assert_ne!(canonical::digest(&serde_json::to_value(&command).unwrap()).unwrap(),fixture["commandDigest"]);
+    command.room_id="!broken_hash".into();
+    assert!(command.validate("@owner:example.test").is_err());
+}
+#[tokio::test]
+async fn managed_agent_reservation_issued_ahead_of_this_clock_is_taken() {
+    let f = fixture().await;
+    // Issued by the server now; this computer's clock is 20 seconds behind.
+    let c = agent(&f, "behind", 100);
+    let _behind = f.registry.skew_clock(-20_000).await;
+    let saved = reserve(&f, c).await;
+    assert_eq!((saved.state.as_str(), saved.reason), ("reserved", None));
+    f.registry.shutdown().await.unwrap();
+}
+#[tokio::test]
+async fn managed_agent_reservation_on_a_clock_behind_its_period_start_is_taken() {
+    let f = fixture().await;
+    // The server offered it inside the grant's month; this computer's clock
+    // has since stepped back to 10 seconds before that month.
+    let c = agent(&f, "before_month", 100);
+    let clock = f.registry.skew_clock(0).await;
+    clock.store(f.grant.period_start_ms - 10_000, std::sync::atomic::Ordering::SeqCst);
+    let saved = reserve(&f, c).await;
+    assert_eq!((saved.state.as_str(), saved.reason), ("reserved", None));
+    f.registry.shutdown().await.unwrap();
 }

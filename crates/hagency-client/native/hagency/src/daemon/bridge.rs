@@ -23,9 +23,7 @@ pub use grants::{
     OwnerGrantReview, OwnerGrantReviewResult, OwnerOperation, PreparedSharedSuccessor,
     SuccessorAssessment,
 };
-pub use reviews::{
-    AccountLoginAuthorization, PersonalModelReview, PersonalRulesReview, WebConnectionReview,
-};
+pub use reviews::{PersonalModelReview, PersonalRulesReview, WebConnectionReview};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(any(unix, test))]
@@ -38,8 +36,8 @@ macro_rules! operations {
         pub enum Operation { $($(#[$meta])* $name,)*
             project_setup, review_personal_model, save_personal_model, review_personal_rules, save_personal_rules,
             review_web_connection, review_web_connection_import, review_web_connection_credential,
-            apply_web_connection, download_web_connection_registration, account_login_authorization,
-            retire_account, create_resource_configuration, connect_provider, prepare_personal_workspace,
+            apply_web_connection, download_web_connection_registration,
+            create_resource_configuration, connect_provider, prepare_personal_workspace,
             edit_local_resource, enroll_account_resource,
         }
         impl Operation {
@@ -47,7 +45,7 @@ macro_rules! operations {
                 $($(#[$meta])* Self::$name => $mutation,)*
                 Self::review_personal_model | Self::review_personal_rules | Self::review_web_connection
                 | Self::review_web_connection_import | Self::review_web_connection_credential
-                | Self::download_web_connection_registration | Self::account_login_authorization => false,
+                | Self::download_web_connection_registration => false,
                 _ => true,
             }}
         }
@@ -224,7 +222,7 @@ impl From<crate::native_owner::NativeError> for Failure {
     }
 }
 impl Failure {
-    #[cfg(unix)]
+    #[cfg(any(unix, test))]
     fn native(self) -> crate::native_owner::NativeError {
         crate::native_owner::NativeError {
             status: self.status,
@@ -385,6 +383,10 @@ mod mutation_tests {
         assert!(!Operation::project_setup.mutation_for(&serde_json::json!({"operation":"progress","project":"project"})).unwrap());
         assert!(Operation::project_setup.mutation_for(&serde_json::json!({"operation":"resume","project":"project"})).unwrap());
         assert!(Operation::central.mutation_for(&serde_json::json!([{"operation":"shared_approval_decide","id":"approval","digest":"digest","decision":"deny"}])).unwrap());
+        // The server keeps one link for a message sent again and an Agent: a
+        // retry needs no receipt.
+        assert!(!Operation::central.mutation_for(&serde_json::json!([{"operation":"shared_sent_again","room_id":"!room:x",
+            "event_id":"$first","copy_event_id":"$copy","agents":["@agent:x"]}])).unwrap());
         assert!(Operation::central.mutation_for(&serde_json::json!([{"operation":"future_unknown_operation"}])).is_err());
     }
 }

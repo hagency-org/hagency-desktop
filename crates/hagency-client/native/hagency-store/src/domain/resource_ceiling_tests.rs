@@ -48,11 +48,6 @@ const RAW_READS: &[(&str, usize, &str)] = &[
         "the amendment writer's CeilingChange input",
     ),
     (
-        "hagency-store/src/domain/accounts.rs",
-        1,
-        "builds a new definition from an enrollment command",
-    ),
-    (
         "hagency-store/src/domain/resource_configuration.rs",
         6,
         "legacy configuration writer: its CeilingChange input and the definition it writes",
@@ -93,11 +88,6 @@ const RAW_READS: &[(&str, usize, &str)] = &[
         "hagency-store/src/domain/owner_resources/capacity/managed_agents/custody/budget/writer.rs",
         1,
         "an Agent budget head's own allocation ceiling, not the resource maximum",
-    ),
-    (
-        "hagency/src/console/authority.rs",
-        2,
-        "console configure commands' CeilingChange input",
     ),
     (
         "hagency/src/console/native/owner_grant.rs",

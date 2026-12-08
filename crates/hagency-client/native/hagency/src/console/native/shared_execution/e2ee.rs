@@ -138,7 +138,7 @@ pub(super) async fn send_message(
     }
     let _ = pending;
     let device = device(io, b, &work.assignment_id).await?;
-    outbox.send_next(&device, work.encrypted).await
+    outbox.send_next(&device, work.encrypted, None, None).await
         .map_err(|_| failure(503, "shared_message_delivery_pending"))
 }
 pub(super) fn file_records(io: &Io, b: &Bound, assignment: &str) -> Result<PathBuf, NativeError> {
@@ -328,9 +328,13 @@ impl SharedExecutionTransport {
                         .as_ref()
                         .is_some_and(|m| m.mentions.contains(&scope.puppet_mxid));
                     // The server uses fresh membership to decide whether this
-                    // owner's original conversation is still one-to-one.
-                    let addressed = message.is_some()
-                        && (mentioned || scope.direct && event.sender_mxid == scope.manager_mxid);
+                    // owner's original conversation is still one-to-one. The
+                    // Desktop shows and offers the message by the same rule.
+                    let addressed = message.as_ref().is_some_and(|m| {
+                        crate::encrypted_requests::is_for(&m.mentions, &scope.puppet_mxid, || {
+                            scope.direct && event.sender_mxid == scope.manager_mxid
+                        })
+                    });
                     let thread = message.as_ref().and_then(|m| m.thread_root.clone());
                     let _: Timed<Value> = b
                         .request(
@@ -621,7 +625,11 @@ pub(super) async fn wire_receipt(
                 // The model already ran. Preserve usage even when permission to
                 // publish was revoked; do not claim an uncertain send never ran.
                 Err(e) if matches!(e.status, 401 | 403 | 409) => None,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    tracing::debug!(work_id = %w.id, status = e.status, code = %e.code,
+                        "Final encrypted reply could not obtain send authorization");
+                    return Err(e);
+                }
             };
             let content = crate::console::owned_runtime::e2ee::reply_content(&dispatch(w), body)
                 .map_err(|_| invalid())?;

@@ -1,6 +1,6 @@
 use super::*;
 use crate::management::{
-    HostContext, Permission,  RenameResource, Session,
+    HostContext, Permission, RenameResource, ResourceLocalName, ResourceNameResult, Session,
 };
 
 fn context(f: &Fixture) -> HostContext {
@@ -31,7 +31,17 @@ fn input(f: &Fixture, command: &str, revision: u64, name: &str) -> RenameResourc
         resource_id: f.resource.id(),
         expected_name_revision: revision,
         name: name.into(),
+        avatar: None,
     }
+}
+fn with_face(mut input: RenameResource, avatar: &str) -> RenameResource {
+    input.avatar = Some(avatar.into());
+    input
+}
+async fn faces(f: &Fixture) -> u64 {
+    f.registry.0.store.call(1,|db|Ok(
+        db.db.query_row("SELECT count(*) FROM owner_resource_display_avatars",[],|r|r.get(0))?
+    )).await.unwrap()
 }
 async fn counts(f: &Fixture) -> (u64, u64) {
     f.registry.0.store.call(1,|db|Ok((
@@ -315,6 +325,7 @@ fn local_resource_name_input_is_closed_and_bounded() {
         resource_id: "resource".into(),
         expected_name_revision: 0,
         name: "中文😀".repeat(20),
+        avatar: None,
     };
     assert!(base.validate().is_ok());
     for name in [
@@ -330,6 +341,169 @@ fn local_resource_name_input_is_closed_and_bounded() {
     let mut v = serde_json::to_value(base).unwrap();
     v["profile"] = json!("forged");
     assert!(serde_json::from_value::<RenameResource>(v).is_err());
+}
+
+#[tokio::test]
+async fn local_resource_avatar_is_saved_with_the_name_and_kept_by_a_rename_without_one() {
+    let f = fixture().await;
+    let backing = active(&f).await;
+    let ctx = context(&f);
+    let s = session(backing.clone(), ctx.clone());
+    // A new pool saves its face with the name it starts with, even an empty one.
+    let first = with_face(input(&f, "face_first", 0, ""), "fox");
+    let result = s.rename_resource(&ctx, first.clone()).await.unwrap();
+    assert_eq!(
+        result.local_name,
+        ResourceLocalName { name: String::new(), revision: 1, avatar: Some("fox".into()) }
+    );
+    let saved = s.resource(&ctx, f.resource.id()).await.unwrap().local_name.unwrap();
+    assert_eq!(saved.avatar.as_deref(), Some("fox"));
+    let query = crate::management::ResourceQuery {
+        after: String::new(),
+        limit: 16,
+        framework: None,
+        capability: None,
+        published: None,
+    };
+    let listed = s.resources(&ctx, query).await.unwrap().resources.remove(0);
+    assert_eq!(listed.local_name.unwrap().avatar.as_deref(), Some("fox"));
+    // A rename without a face keeps it; a new face replaces it.
+    let renamed = s
+        .rename_resource(&ctx, input(&f, "face_rename", 1, "Research"))
+        .await
+        .unwrap();
+    assert_eq!(renamed.local_name.avatar.as_deref(), Some("fox"));
+    s.rename_resource(&ctx, with_face(input(&f, "face_owl", 2, "Research"), "owl"))
+        .await
+        .unwrap();
+    let detail = s
+        .resource_detail(
+            &ctx,
+            crate::management::ResourceDetailQuery {
+                id: f.resource.id(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(detail.resource).unwrap()["localName"],
+        json!({"name":"Research","revision":3,"avatar":"owl"})
+    );
+    // A face needs the current revision too, and a lost reply still recovers
+    // its original result without undoing the newer face.
+    assert!(matches!(
+        s.rename_resource(&ctx, with_face(input(&f, "face_stale", 1, "Research"), "cat"))
+            .await,
+        Err(Error::ResourceNameRevisionChanged)
+    ));
+    assert_eq!(s.rename_resource(&ctx, first.clone()).await.unwrap(), result);
+    let mut other = first;
+    other.avatar = Some("cat".into());
+    assert!(matches!(
+        s.rename_resource(&ctx, other).await,
+        Err(Error::Conflict)
+    ));
+    let saved = s.resource(&ctx, f.resource.id()).await.unwrap().local_name.unwrap();
+    assert_eq!(
+        saved,
+        ResourceLocalName { name: "Research".into(), revision: 3, avatar: Some("owl".into()) }
+    );
+    assert_eq!(faces(&f).await, 1);
+    s.retire();
+    drop(s);
+    backing.shutdown().await.unwrap();
+    f.registry.shutdown().await.unwrap();
+}
+#[test]
+fn local_resource_avatar_is_a_short_key_and_requests_without_one_are_unchanged() {
+    let base = RenameResource {
+        command_id: "original".into(),
+        resource_id: "resource".into(),
+        expected_name_revision: 0,
+        name: "Research".into(),
+        avatar: Some("t-rex2".into()),
+    };
+    assert!(base.validate().is_ok());
+    let long = "x".repeat(33);
+    for avatar in ["", "Fox", "fox face", "fox_1", "狐狸", long.as_str()] {
+        let mut input = base.clone();
+        input.avatar = Some(avatar.into());
+        assert!(input.validate().is_err(), "{avatar:?}");
+    }
+    // Without a face, a request and its saved result read and write exactly
+    // as they did before faces existed.
+    let mut plain = base;
+    plain.avatar = None;
+    assert_eq!(
+        serde_json::to_value(&plain).unwrap(),
+        json!({"commandId":"original","resourceId":"resource","expectedNameRevision":0,"name":"Research"})
+    );
+    let before = json!({"resourceId":"resource","localName":{"name":"Research","revision":1}});
+    let result: ResourceNameResult = serde_json::from_value(before.clone()).unwrap();
+    assert_eq!(result.local_name.avatar, None);
+    assert_eq!(serde_json::to_value(&result).unwrap(), before);
+}
+#[tokio::test]
+async fn local_resource_avatars_schema118_keeps_the_names_saved_before_it() {
+    let mut f = fixture().await;
+    let backing = active(&f).await;
+    let ctx = context(&f);
+    let s = session(backing.clone(), ctx.clone());
+    s.rename_resource(&ctx, input(&f, "before_faces", 0, "写作资源"))
+        .await
+        .unwrap();
+    s.retire();
+    drop(s);
+    backing.shutdown().await.unwrap();
+    drop(backing);
+    f.registry.shutdown().await.unwrap();
+    // The store as schema 117 left it: a saved name and no faces.
+    let path = f._root.path().join("owner/domain.sqlite3");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE owner_resource_display_avatars;PRAGMA user_version=117;")
+        .unwrap();
+    drop(db);
+    f.registry = OwnerResourceRegistry::open_root(&f._root.path().join("owner")).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        db.pragma_query_value::<u64, _>(None, "user_version", |r| r.get(0))
+            .unwrap(),
+        119
+    );
+    let record: (String, String) = db
+        .query_row(
+            "SELECT name,sql_sha256 FROM hagency_store_migrations WHERE version=118",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let sql = include_str!("../../../migrations/120-owner-resource-display-avatars.sql");
+    assert_eq!(
+        record,
+        (
+            "120-owner-resource-display-avatars.sql".to_owned(),
+            format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(sql.as_bytes()))
+        )
+    );
+    drop(db);
+    let reopened = current_backing(&f).await;
+    let s = session(reopened.clone(), ctx.clone());
+    assert_eq!(
+        s.resource(&ctx, f.resource.id()).await.unwrap().local_name.unwrap(),
+        ResourceLocalName { name: "写作资源".into(), revision: 1, avatar: None }
+    );
+    let faced = s
+        .rename_resource(&ctx, with_face(input(&f, "first_face", 1, "写作资源"), "panda"))
+        .await
+        .unwrap();
+    assert_eq!(
+        faced.local_name,
+        ResourceLocalName { name: "写作资源".into(), revision: 2, avatar: Some("panda".into()) }
+    );
+    s.retire();
+    drop(s);
+    reopened.shutdown().await.unwrap();
+    f.registry.shutdown().await.unwrap();
 }
 
 

@@ -22,42 +22,29 @@ use serde_json::{Value, json};
 use std::{fs::File, path::Path};
 pub(crate) mod accounts;
 mod management_accounts;
-mod management_account_login;
-mod management_account_models;
-mod activity;
-pub use activity::{ActivityEvent, ActivityUpdate};
 mod agent_fences;
 mod agent_lifecycle;
-mod agent_message_leftovers;
-mod console_feed;
 mod web_catalog;
 pub mod coordinator;
 pub use agent_fences::{AgentFence, FenceReason};
-pub use agent_message_leftovers::{
-    DeliveryEventRow, NewOperatorMessage, OperatorMessage, SuppressOutcome, Suppression, Tombstone,
-};
 mod approvals;
-mod engagement_retention;
 mod engagement_terms;
 pub use approvals::card::PrivateApprovalCard;
 mod attachments;
 mod attempt_events;
-mod catalog_publication;
 pub use attachments::AttachmentTicket;
 pub use attempt_events::{
     AttemptClock, AttemptClockRow, AttemptEvent, AttemptEventRow, AttemptPhase,
     OVER_BUDGET_NOTICE_KIND, OverBudgetNotice, over_budget_notice_body,
 };
-pub use catalog_publication::{PublishedCatalog, publication_fingerprint};
 mod ceiling_alerts;
 pub use ceiling_alerts::{
-    ALERT_KIND_CEILING_OVERRUN, ALERT_KIND_OTHER, ALERT_KINDS, ALERT_STATUSES, AlertListFilter, AlertNote, AlertPatch, AlertStats, AlertTransition,
-    CeilingAlert, MAX_OPEN_CEILING_ALERTS, SweepOutcome, allowed_transitions,
+    ALERT_KIND_CEILING_OVERRUN, ALERT_KIND_OTHER, ALERT_KINDS, ALERT_STATUSES, AlertListFilter,
+    AlertNote, AlertPatch, AlertStats, AlertTransition, CeilingAlert, MAX_OPEN_CEILING_ALERTS,
+    SweepOutcome, allowed_transitions,
 };
-mod command_notices;
 mod conversation_lifecycle;
 mod conversations;
-mod delivery_feedback;
 mod directives;
 pub use directives::{
     SessionOverrides, THREAD_DIRECTIVE_OPERATOR_REFUSAL, ThreadDirective, ThreadMode, confirmation,
@@ -68,7 +55,6 @@ mod execution;
 mod graphs;
 mod matrix_routes;
 mod messages;
-pub use engagement_retention::{ENDED_LIMIT, EngagementPruneOutcome, EngagementRetentionStatus};
 pub use engagement_terms::{AgentDefinition, RoleOffer, WhitelistEntry};
 pub use execution::{
     EXECUTION_RETENTION_BATCH, EXECUTION_RETENTION_DISPATCHES, EXECUTION_RETENTION_ROWS,
@@ -81,24 +67,12 @@ pub use operator_tasks::{
     MAX_TASK_COMMENTS, MAX_TASK_PAGE, OperatorTask, OperatorTaskComment, TASK_GRANULARITIES,
     TASK_PRIORITIES, TASK_STATUSES, TaskFilters, operator_transitions,
 };
-mod invites;
-pub use invites::PendingInvite;
-mod offer_book;
-pub use offer_book::{Contribution, OfferBook, OfferResource, OfferRole, OfferServing, Preview};
 mod outcome_resolution;
-mod owned_completion;
 mod owned_dispatch;
 mod stopped_inspection;
 pub use outcome_resolution::{OutcomeAction, OutcomeResolution};
-pub(crate) mod joined_rooms;
-pub(crate) mod owner_anchors;
-mod provision_runtime;
 mod quota_holds;
-mod reminders;
-mod room_trust;
-pub use reminders::{Reminder, ReminderReceipt, ReminderSweep};
 mod side_registration;
-pub use owned_completion::OwnedCompletion;
 pub use owned_dispatch::{
     OwnedClaimProfile, OwnedClaimRoom, OwnedDispatchScope, OwnedFailure, OwnedObservation,
 };
@@ -106,26 +80,17 @@ pub use peers::{
     PEER_RECEIPT_CEILING, PEER_RETENTION_CEILING, PEER_RETENTION_FLOOR, PeerRetentionStatus,
     PeerSweepOutcome,
 };
-pub use provision_runtime::{OwnedProvisionScope, OwnedRuntimeLease};
 pub use side_registration::{IssueSideRegistration, IssueSideRegistrationRequest, SideCredential};
 pub(crate) mod file_delivery;
 mod peers;
-pub(crate) mod received_files;
 mod replies;
 pub(crate) mod resource_configuration;
 pub(crate) mod resource_publication;
-mod side_budget;
-pub use side_budget::{SideBudget, SideCommitment, UsageTotals};
 mod side_lifecycle;
 pub use side_lifecycle::{Credential, Representative, SideProjectRecord, SideRecord};
 mod task_intents;
-pub(crate) mod uploads;
 mod usage;
-pub use uploads::{UploadAdmission, UploadClaim, UploadIdentity, UploadPreparation, UploadSend};
 mod verified_ingress;
-pub use delivery_feedback::{
-    DeliveryFeedback, DeliveryWarning, DirectTarget, MentionState, MentionTarget,
-};
 pub use usage::{
     CeilingReport, KnownTokens, MAX_ENGAGEMENT_USAGE_PERIODS, MAX_ENGAGEMENT_USAGE_SOURCES,
     MAX_SOURCE_USAGE_RECEIPTS, MAX_USAGE_PERIODS, MAX_USAGE_RECEIPTS, MAX_USAGE_SOURCES,
@@ -136,275 +101,210 @@ pub use verified_ingress::StaleMatrixSessionReceipt;
 
 pub struct DomainRepository {
     db: Connection,
-    accounts: accounts::Registry,
     _ownership: File,
     approval_owner: std::sync::Arc<()>,
-    warm_scopes: std::collections::BTreeMap<String, OwnedProvisionScope>,
     _legacy_writer: Option<hagency_platform::legacy_writer::LegacyWriterAdmission>,
 }
 /// Current domain schema version (the last sequential migration).
-pub const DOMAIN_SCHEMA_VERSION: i32 = 113;
-const DOMAIN_MIGRATIONS: &[(i32, &str)] = &[
-    (2, include_str!("migrations/002-role-publication.sql")),
-    (3, include_str!("migrations/003-task-dispatch.sql")),
-    (4, include_str!("migrations/004-message-inputs.sql")),
-    (5, include_str!("migrations/005-task-intents.sql")),
-    (6, include_str!("migrations/006-internal-conversations.sql")),
-    (7, include_str!("migrations/007-peer-inputs.sql")),
-    (8, include_str!("migrations/008-recovery-reports.sql")),
-    (9, include_str!("migrations/009-conversation-lifecycle.sql")),
-    (10, include_str!("migrations/010-task-graphs.sql")),
-    (11, include_str!("migrations/011-final-replies.sql")),
-    (12, include_str!("migrations/012-verified-ingress.sql")),
-    (13, include_str!("migrations/013-owner-approvals.sql")),
-    (14, include_str!("migrations/014-notice-custody.sql")),
-    (15, include_str!("migrations/015-matrix-transport.sql")),
-    (
-        16,
-        include_str!("migrations/016-owned-task-completions.sql"),
-    ),
-    (17, include_str!("migrations/017-usage-ledger.sql")),
-    (18, include_str!("migrations/018-attachment-visibility.sql")),
-    (19, include_str!("migrations/019-file-uploads.sql")),
-    (20, include_str!("migrations/020-file-deliveries.sql")),
-    (21, include_str!("migrations/021-received-files.sql")),
-    (22, include_str!("migrations/022-approval-responses.sql")),
-    (23, include_str!("migrations/023-managed-accounts.sql")),
-    (24, include_str!("migrations/024-ceiling-alerts.sql")),
-    (25, include_str!("migrations/025-alert-transitions.sql")),
-    (26, include_str!("migrations/026-corpus-retention.sql")),
-    (27, include_str!("migrations/027-peer-corpus-retention.sql")),
-    (
-        28,
-        include_str!("migrations/028-account-login-readiness.sql"),
-    ),
-    (
-        29,
-        include_str!("migrations/029-account-logout-receipt.sql"),
-    ),
-    (30, include_str!("migrations/030-engagement-retention.sql")),
-    (31, include_str!("migrations/031-execution-retention.sql")),
+pub const DOMAIN_SCHEMA_VERSION: i32 = 119;
+/// A domain migration by its version and its file in `migrations/`. A store
+/// records both the name and its SQL's digest, and refuses another build's
+/// migration of a number it ran.
+macro_rules! migration {
+    ($version:literal, $file:literal) => {
+        database::Migration {
+            version: $version,
+            name: $file,
+            sql: include_str!(concat!("migrations/", $file)),
+        }
+    };
+}
+const DOMAIN_MIGRATIONS: &[database::Migration] = &[
+    migration!(2, "002-role-publication.sql"),
+    migration!(3, "003-task-dispatch.sql"),
+    migration!(4, "004-message-inputs.sql"),
+    migration!(5, "005-task-intents.sql"),
+    migration!(6, "006-internal-conversations.sql"),
+    migration!(7, "007-peer-inputs.sql"),
+    migration!(8, "008-recovery-reports.sql"),
+    migration!(9, "009-conversation-lifecycle.sql"),
+    migration!(10, "010-task-graphs.sql"),
+    migration!(11, "011-final-replies.sql"),
+    migration!(12, "012-verified-ingress.sql"),
+    migration!(13, "013-owner-approvals.sql"),
+    migration!(14, "014-notice-custody.sql"),
+    migration!(15, "015-matrix-transport.sql"),
+    migration!(16, "016-owned-task-completions.sql"),
+    migration!(17, "017-usage-ledger.sql"),
+    migration!(18, "018-attachment-visibility.sql"),
+    migration!(19, "019-file-uploads.sql"),
+    migration!(20, "020-file-deliveries.sql"),
+    migration!(21, "021-received-files.sql"),
+    migration!(22, "022-approval-responses.sql"),
+    migration!(23, "023-managed-accounts.sql"),
+    migration!(24, "024-ceiling-alerts.sql"),
+    migration!(25, "025-alert-transitions.sql"),
+    migration!(26, "026-corpus-retention.sql"),
+    migration!(27, "027-peer-corpus-retention.sql"),
+    migration!(28, "028-account-login-readiness.sql"),
+    migration!(29, "029-account-logout-receipt.sql"),
+    migration!(30, "030-engagement-retention.sql"),
+    migration!(31, "031-execution-retention.sql"),
     // The number follows landing order: base head 31 + 1.
     // Integration renumbers again if another slice lands first.
-    (
-        32,
-        include_str!("migrations/032-approval-denial-reason.sql"),
-    ),
+    migration!(32, "032-approval-denial-reason.sql"),
     // PC-C1 landed first and holds 32 (integration 3580f3bb);
     // MA-S2 takes the next free number, 033, by landing order.
-    (33, include_str!("migrations/033-dispatch-park-reason.sql")),
-    (
-        34,
-        include_str!("migrations/034-owned-stop-inspections.sql"),
-    ),
-    (35, include_str!("migrations/035-outcome-resolutions.sql")),
-    (36, include_str!("migrations/036-dispatch-discussion.sql")),
-    (
-        37,
-        include_str!("migrations/037-runner-attempt-evidence.sql"),
-    ),
-    (38, include_str!("migrations/038-agent-fences.sql")),
-    (39, include_str!("migrations/039-attempt-over-budget.sql")),
+    migration!(33, "033-dispatch-park-reason.sql"),
+    migration!(34, "034-owned-stop-inspections.sql"),
+    migration!(35, "035-outcome-resolutions.sql"),
+    migration!(36, "036-dispatch-discussion.sql"),
+    migration!(37, "037-runner-attempt-evidence.sql"),
+    migration!(38, "038-agent-fences.sql"),
+    migration!(39, "039-attempt-over-budget.sql"),
     // Task #13's migration number is 046 (the board's
     // assignment); the walker requires the next sequential
     // list version, so the file keeps 046 and the tuple
     // carries 40. Integration renumbers on merge.
-    (40, include_str!("migrations/046-side-registrations.sql")),
-    (41, include_str!("migrations/040-command-notices.sql")),
+    migration!(40, "046-side-registrations.sql"),
+    migration!(41, "040-command-notices.sql"),
     // Integration of lane/agentctl: its board-assigned number
     // was 049; it lands as the next sequential tuple 42 (file
     // name kept).
-    (42, include_str!("migrations/049-agent-lifecycle.sql")),
+    migration!(42, "049-agent-lifecycle.sql"),
     // Integration of lane/taskmgmt: its board-assigned number
     // was 044; it lands as the next sequential tuple 43 (file
     // name kept).
-    (43, include_str!("migrations/044-operator-tasks.sql")),
+    migration!(43, "044-operator-tasks.sql"),
     // Integration of lane/offers: its board-assigned number
     // was 043; its 040-042 reserved placeholders are deleted
     // (the board instruction) and the real migration lands as
     // the next sequential tuple 44 (file name kept).
-    (
-        44,
-        include_str!("migrations/043-offers-whitelist-agent-definitions.sql"),
-    ),
+    migration!(44, "043-offers-whitelist-agent-definitions.sql"),
     // Integration of lane/alerts: its board-assigned number
     // was 045 (already the next sequential tuple; landing
     // order made them coincide).
-    (45, include_str!("migrations/045-alert-parity.sql")),
+    migration!(45, "045-alert-parity.sql"),
     // Integration of ../nav task/20: its board-assigned number
     // was 061; it lands as the next sequential tuple 46 (file
     // name kept).
-    (46, include_str!("migrations/061-side-allocations.sql")),
+    migration!(46, "061-side-allocations.sql"),
     // Integration of ../firstres task/27: its board-assigned
     // number was 040; it lands as the next sequential tuple 47
     // (file name kept).
-    (
-        47,
-        include_str!("migrations/040-workspace-dirty-release.sql"),
-    ),
+    migration!(47, "040-workspace-dirty-release.sql"),
     // Integration of lane/verdict: its board-assigned number
     // was 047; its 040-046 walker placeholders are deleted
     // (the board instruction) and the real migration lands as
     // the next sequential tuple 48 (file name kept).
-    (
-        48,
-        include_str!("migrations/047-engagement-verdict-audit.sql"),
-    ),
+    migration!(48, "047-engagement-verdict-audit.sql"),
     // Integration of ../regissue task/12: its board-assigned
     // number was 060; it lands as the next sequential tuple 49
     // (file name kept).
-    (49, include_str!("migrations/060-pending-invites.sql")),
+    migration!(49, "060-pending-invites.sql"),
     // Integration of lane/sidelife: the addition notice named
     // migration 042; the branch file carries 040 — it lands as
     // the next sequential tuple 50 (file name kept).
-    (50, include_str!("migrations/040-side-credentials.sql")),
+    migration!(50, "040-side-credentials.sql"),
     // Integration of ../provision task/53: its board-assigned
     // number was 066; it lands as the next sequential tuple 51
     // (file name kept).
-    (51, include_str!("migrations/066-reminders.sql")),
+    migration!(51, "066-reminders.sql"),
     // Integration of lane/activity task/1: its board-assigned
     // number was 040; it lands as the next sequential tuple 52
     // (file name kept).
-    (52, include_str!("migrations/040-dispatch-activity.sql")),
+    migration!(52, "040-dispatch-activity.sql"),
     // Task #80's migration number is 073 (the board's
     // assignment); the walker requires the next sequential
     // list version, so the file keeps 073 and the tuple
     // carries 53.
-    (53, include_str!("migrations/073-room-trust.sql")),
+    migration!(53, "073-room-trust.sql"),
     // Task #73's migration number is 069 (the board's
     // assignment); the walker requires the next sequential
     // list version, so the file keeps 069 and the tuple
     // carries 54.
-    (54, include_str!("migrations/069-thread-directives.sql")),
+    migration!(54, "069-thread-directives.sql"),
     // Board #49's migration number is 067 (the board's
     // assignment); integrated as the next sequential tuple 55.
     // The file keeps its assigned 067 name.
-    (
-        55,
-        include_str!("migrations/067-agent-message-leftovers.sql"),
-    ),
+    migration!(55, "067-agent-message-leftovers.sql"),
     // Task #61's migration number is 065 (the board's
     // assignment); the walker requires the next sequential
     // list version, so the file keeps 065 and the tuple
     // carries 56.
-    (
-        56,
-        include_str!("migrations/065-final-reply-incidental.sql"),
-    ),
+    migration!(56, "065-final-reply-incidental.sql"),
     // ADR-186 §A: no board number; the file carries its list
     // version.
-    (57, include_str!("migrations/057-engagement-allocation.sql")),
+    migration!(57, "057-engagement-allocation.sql"),
     // ADR-186 §B: no board number; the file carries its list
     // version.
-    (58, include_str!("migrations/058-quota-holds.sql")),
+    migration!(58, "058-quota-holds.sql"),
     // ADR-187 §C: owner anchors pinned on first use.
-    (59, include_str!("migrations/059-owner-anchors.sql")),
+    migration!(59, "059-owner-anchors.sql"),
     // ADR-188: rooms an agent joined by invitation.
-    (60, include_str!("migrations/074-joined-rooms.sql")),
-    (
-        61,
-        include_str!("migrations/075-coordinator-engagements.sql"),
-    ),
-    (
-        62,
-        include_str!("migrations/062-coordinator-deliveries.sql"),
-    ),
-    (
-        63,
-        include_str!("migrations/063-coordinator-delegations.sql"),
-    ),
-    (64, include_str!("migrations/064-coordinator-refusals.sql")),
-    (
-        65,
-        include_str!("migrations/065-coordinator-settlements.sql"),
-    ),
-    (
-        66,
-        include_str!("migrations/066-coordinator-agent-profiles.sql"),
-    ),
-    (
-        67,
-        include_str!("migrations/067-coordinator-project-setup.sql"),
-    ),
-    (
-        68,
-        include_str!("migrations/068-coordinator-legacy-adoption.sql"),
-    ),
+    migration!(60, "074-joined-rooms.sql"),
+    migration!(61, "075-coordinator-engagements.sql"),
+    migration!(62, "062-coordinator-deliveries.sql"),
+    migration!(63, "063-coordinator-delegations.sql"),
+    migration!(64, "064-coordinator-refusals.sql"),
+    migration!(65, "065-coordinator-settlements.sql"),
+    migration!(66, "066-coordinator-agent-profiles.sql"),
+    migration!(67, "067-coordinator-project-setup.sql"),
+    migration!(68, "068-coordinator-legacy-adoption.sql"),
     // ADR-193: no board number; the file carries its list
     // version.
-    (69, include_str!("migrations/069-octos-usage-sources.sql")),
-    (70, include_str!("migrations/070-management-commands.sql")),
-    (71, include_str!("migrations/071-management-intents.sql")),
-    (
-        72,
-        include_str!("migrations/072-owner-resource-registry.sql"),
-    ),
-    (
-        73,
-        include_str!("migrations/073-owner-capacity-reservations.sql"),
-    ),
-    (
-        74,
-        include_str!("migrations/076-owner-parent-settlements.sql"),
-    ),
-    (75, include_str!("migrations/077-owner-managed-agents.sql")),
-    (76, include_str!("migrations/078-owner-managed-custody.sql")),
-    (77, include_str!("migrations/079-owner-managed-fences.sql")),
-    (
-        78,
-        include_str!("migrations/080-owner-resource-adoptions.sql"),
-    ),
-    (79, include_str!("migrations/081-owner-managed-runtime.sql")),
-    (
-        80,
-        include_str!("migrations/082-owner-shared-execution.sql"),
-    ),
-    (
-        81,
-        include_str!("migrations/083-owner-shared-successors.sql"),
-    ),
-    (
-        82,
-        include_str!("migrations/084-owner-shared-start-intents.sql"),
-    ),
-    (
-        83,
-        include_str!("migrations/085-owner-resource-display-names.sql"),
-    ),
-    (84, include_str!("migrations/086-owner-operator-tasks.sql")),
-    (85, include_str!("migrations/087-owner-shared-demands.sql")),
-    (
-        86,
-        include_str!("migrations/088-owner-shared-stop-intents.sql"),
-    ),
-    (87,include_str!("migrations/089-owner-shared-context.sql")),
-    (88, include_str!("migrations/090-owner-operator-task-transfer.sql")),
-    (89, include_str!("migrations/091-owner-managed-budget.sql")),
-    (90, include_str!("migrations/092-owner-shared-budget-execution.sql")),
-    (91, include_str!("migrations/093-management-account-profiles.sql")),
-    (92, include_str!("migrations/094-owner-resource-namespaces.sql")),
-    (93, include_str!("migrations/095-owner-resource-provenance.sql")),
-    (94, include_str!("migrations/096-approval-binding-incarnations.sql")),
-    (95, include_str!("migrations/097-owned-dispatch-execution-policy.sql")),
-    (96, include_str!("migrations/098-owner-operator-graph-archives.sql")),
-    (97, include_str!("migrations/099-owner-operator-graph-journal.sql")),
-    (98, include_str!("migrations/100-owner-operator-graph-recipients.sql")),
-    (99, include_str!("migrations/101-owner-web-catalog-settings.sql")),
-    (100, include_str!("migrations/102-owner-pool-agents.sql")),
-    (101, include_str!("migrations/103-owner-shared-tool-policy.sql")),
-    (102, include_str!("migrations/104-owner-unstarted-shared-attempts.sql")),
-    (103, include_str!("migrations/105-owner-shared-long-replies.sql")),
-    (104, include_str!("migrations/106-owner-capacity-grant-succession.sql")),
+    migration!(69, "069-octos-usage-sources.sql"),
+    migration!(70, "070-management-commands.sql"),
+    migration!(71, "071-management-intents.sql"),
+    migration!(72, "072-owner-resource-registry.sql"),
+    migration!(73, "073-owner-capacity-reservations.sql"),
+    migration!(74, "076-owner-parent-settlements.sql"),
+    migration!(75, "077-owner-managed-agents.sql"),
+    migration!(76, "078-owner-managed-custody.sql"),
+    migration!(77, "079-owner-managed-fences.sql"),
+    migration!(78, "080-owner-resource-adoptions.sql"),
+    migration!(79, "081-owner-managed-runtime.sql"),
+    migration!(80, "082-owner-shared-execution.sql"),
+    migration!(81, "083-owner-shared-successors.sql"),
+    migration!(82, "084-owner-shared-start-intents.sql"),
+    migration!(83, "085-owner-resource-display-names.sql"),
+    migration!(84, "086-owner-operator-tasks.sql"),
+    migration!(85, "087-owner-shared-demands.sql"),
+    migration!(86, "088-owner-shared-stop-intents.sql"),
+    migration!(87, "089-owner-shared-context.sql"),
+    migration!(88, "090-owner-operator-task-transfer.sql"),
+    migration!(89, "091-owner-managed-budget.sql"),
+    migration!(90, "092-owner-shared-budget-execution.sql"),
+    migration!(91, "093-management-account-profiles.sql"),
+    migration!(92, "094-owner-resource-namespaces.sql"),
+    migration!(93, "095-owner-resource-provenance.sql"),
+    migration!(94, "096-approval-binding-incarnations.sql"),
+    migration!(95, "097-owned-dispatch-execution-policy.sql"),
+    migration!(96, "098-owner-operator-graph-archives.sql"),
+    migration!(97, "099-owner-operator-graph-journal.sql"),
+    migration!(98, "100-owner-operator-graph-recipients.sql"),
+    migration!(99, "101-owner-web-catalog-settings.sql"),
+    migration!(100, "102-owner-pool-agents.sql"),
+    migration!(101, "103-owner-shared-tool-policy.sql"),
+    migration!(102, "104-owner-unstarted-shared-attempts.sql"),
+    migration!(103, "105-owner-shared-long-replies.sql"),
+    migration!(104, "106-owner-capacity-grant-succession.sql"),
     // Board migration number 107 (track C) lands as the next sequential tuple 105.
-    (105, include_str!("migrations/107-owner-resource-ceiling-amendments.sql")),
-    (106, include_str!("migrations/108-owner-shared-decrypted-inputs.sql")),
-    (107, include_str!("migrations/109-owner-agent-periods.sql")),
-    (108, include_str!("migrations/110-owner-resource-calendars.sql")),
-    (109, include_str!("migrations/111-owner-period-starts.sql")),
-    (110, include_str!("migrations/112-owner-unstarted-runtimes.sql")),
-    (111, include_str!("migrations/113-owner-shared-native-sessions.sql")),
-    (112, include_str!("migrations/114-owner-octos-profiles.sql")),
-    (113, include_str!("migrations/115-owner-octos-model-resources.sql")),
+    migration!(105, "107-owner-resource-ceiling-amendments.sql"),
+    migration!(106, "108-owner-shared-decrypted-inputs.sql"),
+    migration!(107, "109-owner-agent-periods.sql"),
+    migration!(108, "110-owner-resource-calendars.sql"),
+    migration!(109, "111-owner-period-starts.sql"),
+    migration!(110, "112-owner-unstarted-runtimes.sql"),
+    migration!(111, "113-owner-shared-native-sessions.sql"),
+    migration!(112, "114-owner-octos-profiles.sql"),
+    migration!(113, "115-owner-octos-model-resources.sql"),
+    migration!(114, "116-owner-shared-start-releases.sql"),
+    migration!(115, "117-owner-shared-budget-start-releases.sql"),
+    migration!(116, "118-owner-shared-start-refusals.sql"),
+    migration!(117, "119-owner-shared-demand-work-release.sql"),
+    migration!(118, "120-owner-resource-display-avatars.sql"),
+    migration!(119, "121-antigravity-usage-sources.sql"),
 ];
 
 impl DomainRepository {
@@ -415,11 +315,9 @@ impl DomainRepository {
         let Self {
             db,
             _ownership,
-            accounts,
             _legacy_writer,
             ..
         } = self;
-        drop(accounts);
         let close_scope = SqliteCloseScope::install(&db, probe);
         probe.observe_domain_writer();
         probe.mark(Phase::ConnectionDropStarted);
@@ -586,45 +484,6 @@ fn read_resource(db: &Connection, id: &str) -> Result<Resource, Error> {
         .ok_or(Error::NotFound)?;
     Ok(serde_json::from_str(&value)?)
 }
-/// One row of the read-only agent roster (ADR-126, widened by board #22):
-/// one row per AGENT — the TS roster is keyed by agent name
-/// (`backend-v2.js:11696` serializes every record), so the derivation groups
-/// the engagement projections by `agent_name` and every agent the service
-/// knows appears, including one whose engagements all ended. Exactly these
-/// nine scalar keys — no credential home, workspace path, tmux target or
-/// nested object can travel inside one. `online` is REAL worker state: a
-/// live dispatch (`leased`/`started`/`parked`) in one of the agent's
-/// sessions. `last_seen_ms` is the newest `runner_attempts.created_at` the
-/// agent produced — null, never zero, when it never attempted.
-#[derive(Debug, Clone, Serialize)]
-pub struct AgentRosterRow {
-    pub name: String,
-    pub framework: String,
-    pub role: String,
-    pub state: EngagementState,
-    pub engagement_id: String,
-    pub requested_tokens: u64,
-    pub online: bool,
-    pub last_seen_ms: Option<u64>,
-    pub last_activity_ms: Option<u64>,
-    /// The live dispatch's own word, separate from `state` (the engagement
-    /// lifecycle word): `running` (started), `waiting_approval` (parked),
-    /// `starting` (leased). `None` means native's dispatch record shows no
-    /// live dispatch — said as unknown, never guessed as `idle`.
-    pub liveness: Option<String>,
-    /// Tokens the agent's engagements were observed to consume:
-    /// `usage_sources.latest_counts` display volume summed the way the usage
-    /// report sums it. `None` when nothing was measured — unknown, not zero.
-    pub consumed: Option<u64>,
-    /// ADR-186 §B: the engagement holds an open quota hold — its allocation
-    /// is used up, the running turn finishes and nothing new is dispatched.
-    pub quota_paused: bool,
-    /// The operator's durable stop (`agent_lifecycle`, TS's `manualDown`):
-    /// the engagement's newest lifecycle row is stopped-and-not-restarted.
-    /// Roster-internal — it shapes `liveness`, and is deliberately NOT a
-    /// wire key (the console client refuses any key outside its eleven).
-    pub manual_down: bool,
-}
 /// One console engagement row (board #60 item 3). The label the triage list
 /// already rendered, plus the figures TS's `/api/engagements`
 /// (`backend-v2.js:14964-14975`) carries and native was dropping:
@@ -705,48 +564,6 @@ pub struct RuntimeProfileRole {
 pub struct RuntimeProfile {
     pub primary: Option<RuntimeProfileRole>,
     pub supervisor: Option<RuntimeProfileRole>,
-}
-/// One row of the read-only agent detail (board #22, TS `backend-v2.js:12155`
-/// `GET /api/agents/:name`): the agent-keyed identity plus the resource it
-/// works from, the rooms its sessions bind, its current (live) dispatch and
-/// its recent tasks. Scalar keys and two bounded lists of flat objects —
-/// no config payload, credential home or workspace path can travel inside.
-/// `engagements` counts every engagement the agent ever held, so an agent
-/// whose work all ended is still fully described.
-#[derive(Debug, Clone, Serialize)]
-pub struct AgentDetailRoom {
-    pub session_id: String,
-    pub room_id: String,
-    pub dispatch_state: Option<String>,
-    pub dispatch_id: Option<String>,
-}
-/// The read-only agent detail (board #22, TS `backend-v2.js:12155`
-/// `GET /api/agents/:name`): the agent-keyed identity plus the resource it
-/// works from, the rooms its sessions bind, its current (live) dispatch and
-/// its recent tasks. Scalar keys and two bounded lists of flat objects —
-/// no config payload, credential home or workspace path can travel inside.
-/// `engagements` counts every engagement the agent ever held, so an agent
-/// whose work all ended is still fully described.
-#[derive(Debug, Clone, Serialize)]
-pub struct AgentDetail {
-    pub name: String,
-    pub framework: String,
-    pub role: String,
-    pub state: EngagementState,
-    pub engagement_id: String,
-    pub requested_tokens: u64,
-    pub online: bool,
-    pub last_seen_ms: Option<u64>,
-    pub resource_id: String,
-    pub project_id: String,
-    pub engagements: u64,
-    pub rooms: Vec<AgentDetailRoom>,
-    pub dispatch: Option<AgentDetailRoom>,
-    pub tasks: Vec<hagency_core::tasks::Task>,
-    /// Board #53: this agent's self-reminders (every engagement the agent name
-    /// holds), oldest first. The reminder's `msg` is the agent's own text; no
-    /// credential or workspace path travels inside.
-    pub reminders: Vec<Reminder>,
 }
 fn role_available(db: &Connection, role: &str, fleet: Option<&str>) -> Result<bool, Error> {
     qualification::check_role(role)?;
@@ -1398,6 +1215,16 @@ impl DomainRepository {
                     "SELECT id,child_id,profile,device_id,device_generation,event_id,offer_payload,offer_digest,ledger_revision FROM owner_shared_demands LIMIT 0",
                     "SELECT demand_id,disposition,start_intent_id,input_payload,input_digest,budget_payload,ledger_revision FROM owner_shared_demand_decisions LIMIT 0",
                     "SELECT demand_id,work_id,binding_payload,binding_digest,ledger_revision FROM owner_shared_demand_bindings LIMIT 0",
+                    "SELECT start_intent_id,demand_id FROM owner_shared_start_releases LIMIT 0",
+                    "SELECT start_intent_id,demand_id FROM owner_shared_start_releasable LIMIT 0",
+                    "SELECT start_intent_id,demand_id FROM owner_shared_budget_start_releases LIMIT 0",
+                    "SELECT start_intent_id,demand_id FROM owner_shared_budget_start_releasable LIMIT 0",
+                    "SELECT demand_id,payload,digest,ledger_revision FROM owner_shared_demand_second_terminals LIMIT 0",
+                    "SELECT start_intent_id,demand_id,code,input_digest,ledger_revision FROM owner_shared_start_refusals LIMIT 0",
+                    "SELECT work_id,demand_id,binding_payload,binding_digest,ledger_revision,released_revision,released_at_ms FROM owner_shared_demand_released_bindings LIMIT 0",
+                    "SELECT attempt_id,child_id,profile,observation_id,route,demand_id,retry,ledger_revision FROM owner_shared_stop_routes LIMIT 0",
+                    "SELECT demand_id,ledger_revision FROM owner_shared_demand_reoffer_lapses LIMIT 0",
+                    "SELECT profile,resource_id,avatar FROM owner_resource_display_avatars LIMIT 0",
                     "SELECT child_id,command_id,command_payload,command_digest,fence_revision FROM owner_managed_runtime_stops LIMIT 0",
                     "SELECT id,child_id,command_id,payload,digest,ledger_revision FROM owner_managed_runtime_observations LIMIT 0",
                     "SELECT actor_scope,command_id,operation,digest,result FROM management_commands LIMIT 0",
@@ -1509,8 +1336,9 @@ impl DomainRepository {
                 Some(stored) if stored != profile => return Err(Error::LocalAuthority),
                 Some(_) => {}
                 None => {
-                    let tables = tx.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name<>'management_identity'")?
-                        .query_map([], |r| r.get::<_, String>(0))?
+                    // The migration records describe the store, not a profile's data.
+                    let tables = tx.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name<>'management_identity' AND name<>?1")?
+                        .query_map([crate::database::MIGRATION_RECORDS], |r| r.get::<_, String>(0))?
                         .collect::<Result<Vec<_>, _>>()?;
                     for table in tables {
                         let quoted = table.replace('"', "\"\"");
@@ -1549,20 +1377,12 @@ impl DomainRepository {
             approvals::recover(&tx)?;
             tx.execute("UPDATE approval_responses SET state='outcome_unknown' WHERE state IN ('authorized','response_may_send')", [])?;
             tx.execute("UPDATE received_files SET state='outcome_unknown',failure='outcome_unknown' WHERE state IN ('reserved','write_possible')", [])?;
-            tx.execute(
-                "UPDATE managed_accounts SET state='uncertain' WHERE state='preparing'",
-                [],
-            )?;
-            accounts::reconcile_login_attempts(&tx, graphs::now_ms()?)?;
             tx.commit()?;
         }
-        let accounts = accounts::Registry::open(&database.connection, directory)?;
         Ok(Self {
-            accounts,
             db: database.connection,
             _ownership: database.ownership,
             approval_owner: std::sync::Arc::new(()),
-            warm_scopes: std::collections::BTreeMap::new(),
             _legacy_writer: legacy_writer,
         })
     }
@@ -1667,7 +1487,7 @@ impl DomainRepository {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let resource = prepare_resource_write(&tx, resource, Some(false), true)?;
-        self.accounts.check_resource(&tx, &resource)?;
+        accounts::check_resource(&tx, &resource)?;
         write_resource_configuration(&tx, &resource, true)?;
         let catalog = resource_ceiling::catalog_entry(&tx, &resource)?;
         tx.commit()?;
@@ -1682,7 +1502,7 @@ impl DomainRepository {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let resource = prepare_resource_write(&tx, resource, publication, false)?;
-        self.accounts.check_resource(&tx, &resource)?;
+        accounts::check_resource(&tx, &resource)?;
         write_resource_configuration(&tx, &resource, false)?;
         let catalog = resource_ceiling::catalog_entry(&tx, &resource)?;
         tx.commit()?;
@@ -1727,7 +1547,7 @@ impl DomainRepository {
         let mut output = Vec::new();
         for row in rows {
             let resource: Resource = serde_json::from_str(&row?)?;
-            match self.accounts.check_resource(&self.db, &resource) {
+            match accounts::check_resource(&self.db, &resource) {
                 Ok(()) => {}
                 Err(Error::LocalAuthority | Error::Unqualified) => continue,
                 Err(error) => return Err(error),
@@ -2112,265 +1932,6 @@ impl DomainRepository {
     /// (`backend-v2.js:11696`), so the derivation groups the engagement
     /// projections (ANY state, including ended ones) by `agent_name` and an
     /// agent whose engagements all ended still appears. The representative
-    /// engagement is the most-live one (active > reserved > pending > ended),
-    /// newest id among ties, so `engagement_id` targets a live engagement
-    /// whenever the agent has one and the lifecycle routes keep working.
-    /// `online` is REAL worker state: a live dispatch
-    /// (`leased`/`started`/`parked`, mirroring the TS delivery-state's
-    /// started/parked/leased online rule, `backend-v2.js:6854-6855`) in one
-    /// of the agent's sessions. `last_seen_ms` is the newest
-    /// `runner_attempts.created_at` across ALL the agent's engagements —
-    /// null, never zero, when the agent never attempted; `last_activity_ms`
-    /// keeps the representative engagement's own newest attempt clock.
-    /// Bounded to one read of at most 100 agents, ordered by name.
-    pub fn agent_roster(&self) -> Result<Vec<AgentRosterRow>, Error> {
-        let mut query = self.db.prepare(
-            "SELECT e.projection,r.config, \
-             EXISTS(SELECT 1 FROM runner_sessions s JOIN runner_dispatches d ON d.session_id=s.id \
-              JOIN engagements e2 ON e2.id=s.engagement_id \
-              WHERE json_extract(e2.projection,'$.agentName')=json_extract(e.projection,'$.agentName') \
-              AND d.state IN ('leased','started','parked')), \
-             (SELECT MAX(a.created_at) FROM runner_sessions s \
-              JOIN runner_dispatches d ON d.session_id=s.id \
-              JOIN runner_attempts a ON a.dispatch_id=d.id \
-              JOIN engagements e2 ON e2.id=s.engagement_id \
-              WHERE json_extract(e2.projection,'$.agentName')=json_extract(e.projection,'$.agentName')), \
-             (SELECT MAX(a.created_at) FROM runner_sessions s \
-              JOIN runner_dispatches d ON d.session_id=s.id \
-              JOIN runner_attempts a ON a.dispatch_id=d.id WHERE s.engagement_id=e.id), \
-             (SELECT EXISTS(SELECT 1 FROM agent_lifecycle l JOIN engagements e4 ON e4.id=l.engagement_id \
-               WHERE json_extract(e4.projection,'$.agentName')=json_extract(e.projection,'$.agentName') \
-               AND l.stopped_at IS NOT NULL AND l.started_at IS NULL)), \
-             (SELECT d.state FROM runner_sessions s JOIN runner_dispatches d ON d.session_id=s.id \
-               JOIN engagements e2 ON e2.id=s.engagement_id \
-               WHERE json_extract(e2.projection,'$.agentName')=json_extract(e.projection,'$.agentName') \
-               AND d.state IN ('leased','started','parked') \
-               ORDER BY CASE d.state WHEN 'started' THEN 3 WHEN 'parked' THEN 2 ELSE 1 END DESC, d.id LIMIT 1), \
-             (SELECT CASE \
-               WHEN COUNT(*)=0 THEN NULL \
-               WHEN MIN(CASE WHEN json_extract(u.latest_counts,'$.input') IS NULL \
-                              OR json_extract(u.latest_counts,'$.output') IS NULL \
-                              OR json_extract(u.latest_counts,'$.cacheWrite') IS NULL \
-                              OR json_extract(u.latest_counts,'$.cacheRead') IS NULL \
-                             THEN 0 ELSE 1 END)=0 THEN NULL \
-               ELSE SUM(json_extract(u.latest_counts,'$.input') + json_extract(u.latest_counts,'$.output') \
-               + json_extract(u.latest_counts,'$.cacheWrite') + json_extract(u.latest_counts,'$.cacheRead')) END \
-              FROM usage_sources u JOIN engagements e3 ON e3.id=u.engagement_id \
-              WHERE json_extract(e3.projection,'$.agentName')=json_extract(e.projection,'$.agentName')) \
-             FROM engagements e JOIN resources r ON r.id=e.resource_id \
-             WHERE NOT EXISTS (SELECT 1 FROM engagements b \
-              WHERE json_extract(b.projection,'$.agentName')=json_extract(e.projection,'$.agentName') \
-              AND (CASE b.state WHEN 'active' THEN 3 WHEN 'reserved' THEN 2 WHEN 'pending' THEN 1 ELSE 0 END,b.id) \
-               > (CASE e.state WHEN 'active' THEN 3 WHEN 'reserved' THEN 2 WHEN 'pending' THEN 1 ELSE 0 END,e.id)) \
-             ORDER BY json_extract(e.projection,'$.agentName') LIMIT 100",
-        )?;
-        query
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, bool>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                    row.get::<_, Option<i64>>(4)?,
-                    row.get::<_, bool>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<i64>>(7)?,
-                ))
-            })?
-            .map(|row| {
-                let (
-                    projection,
-                    config,
-                    online,
-                    last_seen,
-                    last_activity,
-                    manual_down,
-                    dispatch,
-                    consumed,
-                ) = row?;
-                let engagement: Engagement = serde_json::from_str(&projection)?;
-                let resource: Resource = serde_json::from_str(&config)?;
-                // TS `serializeAgent` (`backend-v2.js:6846-6848`) picks the
-                // agent-machine word: `agent.manualDown ? 'stopped' : ... :
-                // queued ? 'queued' : 'idle'`. Native's durable equivalent of
-                // `manualDown` is the `agent_lifecycle` row
-                // (`agent_lifecycle.rs:134`, read as `started_at IS NULL`),
-                // and the live dispatch supplies the working words. A stopped
-                // agent that still has a live dispatch row is reported
-                // stopped: the operator's decision outranks work the stop is
-                // still fencing.
-                // A deployed, unstopped engagement is SERVING — TS's
-                // `machine.online`, the word the retained roster shows for it
-                // (`workforce/page.jsx:446`). The live run reported exactly
-                // these agents as Unknown (board #106), so the serving case is
-                // named `running` rather than left null; an engagement that is
-                // not `active` (pending/reserved) has no worker yet and stays
-                // unknown — never an invented word.
-                let serving = engagement.state == EngagementState::Active && !manual_down;
-                let liveness = match (manual_down, dispatch.as_deref()) {
-                    (true, _) => Some("stopped".to_owned()),
-                    (false, Some("started")) => Some("running".to_owned()),
-                    (false, Some("parked")) => Some("waiting_approval".to_owned()),
-                    (false, Some("leased")) => Some("starting".to_owned()),
-                    (false, None) if serving => Some("running".to_owned()),
-                    // A live row native has no word for (queued, or an
-                    // outcome the operator still owns), or an engagement with
-                    // no worker at all: said as unknown, never guessed.
-                    (false, _) => None,
-                };
-                // TS `online` is worker liveness, not "a dispatch happens to
-                // be live" (`backend-v2.js:6789,6802`): a serving agent
-                // between dispatches is Online, which is the other half of
-                // what the live run reported (board #106).
-                let online = online || serving;
-                let quota_paused = quota_holds::paused(&self.db, &engagement.id)?;
-                Ok(AgentRosterRow {
-                    name: engagement.agent_name.as_str().to_owned(),
-                    framework: resource.framework,
-                    role: engagement.role,
-                    state: engagement.state,
-                    engagement_id: engagement.id,
-                    requested_tokens: u64::from(engagement.requested_tokens),
-                    online,
-                    last_seen_ms: last_seen.and_then(|v| u64::try_from(v).ok()),
-                    last_activity_ms: last_activity.and_then(|v| u64::try_from(v).ok()),
-                    liveness,
-                    manual_down,
-                    consumed: consumed.and_then(|v| u64::try_from(v).ok()),
-                    quota_paused,
-                })
-            })
-            .collect()
-    }
-    /// The read-only agent detail (board #22, TS `backend-v2.js:12155`):
-    /// `None` when no engagement names the agent (the route's 404), else the
-    /// agent-keyed identity — the same most-live representative engagement
-    /// the roster picks — plus the resource id, project id, the rooms its
-    /// sessions bind (each with its live dispatch state when one exists),
-    /// the current live dispatch across ALL the agent's sessions, and the
-    /// agent's ten most recently touched tasks. Same online/last-seen
-    /// derivation as the roster: one transaction-consistent read, never a
-    /// second arithmetic path.
-    pub fn agent_detail(&self, name: &str) -> Result<Option<AgentDetail>, Error> {
-        let Some(rep) = self
-            .db
-            .query_row(
-                "SELECT e.projection,r.config,e.resource_id,e.project_id FROM engagements e \
-                 JOIN resources r ON r.id=e.resource_id \
-                 WHERE json_extract(e.projection,'$.agentName')=?1 \
-                 ORDER BY CASE e.state WHEN 'active' THEN 3 WHEN 'reserved' THEN 2 \
-                  WHEN 'pending' THEN 1 ELSE 0 END DESC, e.id DESC LIMIT 1",
-                [name],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                },
-            )
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        let (projection, config, resource_id, project_id) = rep;
-        let engagement: Engagement = serde_json::from_str(&projection)?;
-        let resource: Resource = serde_json::from_str(&config)?;
-        let count: i64 = self.db.query_row(
-            "SELECT COUNT(*) FROM engagements WHERE json_extract(projection,'$.agentName')=?1",
-            [name],
-            |row| row.get(0),
-        )?;
-        let online: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runner_sessions s JOIN runner_dispatches d ON d.session_id=s.id \
-             JOIN engagements e ON e.id=s.engagement_id \
-             WHERE json_extract(e.projection,'$.agentName')=?1 AND d.state IN ('leased','started','parked'))",
-            [name],
-            |row| row.get(0),
-        )?;
-        let last_seen_ms: Option<u64> = self
-            .db
-            .query_row(
-                "SELECT MAX(a.created_at) FROM runner_sessions s JOIN runner_dispatches d ON d.session_id=s.id \
-                 JOIN runner_attempts a ON a.dispatch_id=d.id JOIN engagements e ON e.id=s.engagement_id \
-                 WHERE json_extract(e.projection,'$.agentName')=?1",
-                [name],
-                |row| row.get::<_, Option<i64>>(0),
-            )?
-            .and_then(|v| u64::try_from(v).ok());
-        let mut rooms_query = self.db.prepare(
-            "SELECT s.id,json_extract(s.binding,'$.room_id'), \
-             (SELECT d.state FROM runner_dispatches d WHERE d.session_id=s.id \
-              AND d.state IN ('leased','started','parked') LIMIT 1), \
-             (SELECT d.id FROM runner_dispatches d WHERE d.session_id=s.id \
-              AND d.state IN ('leased','started','parked') LIMIT 1) \
-             FROM runner_sessions s JOIN engagements e ON e.id=s.engagement_id \
-             WHERE json_extract(e.projection,'$.agentName')=?1 ORDER BY s.id LIMIT 100",
-        )?;
-        let rooms: Vec<AgentDetailRoom> = rooms_query
-            .query_map([name], |row| {
-                Ok(AgentDetailRoom {
-                    session_id: row.get(0)?,
-                    room_id: row.get(1)?,
-                    dispatch_state: row.get(2)?,
-                    dispatch_id: row.get(3)?,
-                })
-            })?
-            .collect::<Result<_, _>>()?;
-        let dispatch: Option<AgentDetailRoom> = rooms
-            .iter()
-            .find(|room| room.dispatch_state.is_some())
-            .cloned();
-        let mut tasks_query = self.db.prepare(
-            "SELECT t.config FROM canonical_tasks t JOIN runner_sessions s ON s.id=t.session_id \
-             JOIN engagements e ON e.id=s.engagement_id \
-             WHERE json_extract(e.projection,'$.agentName')=?1 \
-             ORDER BY json_extract(t.config,'$.updated_at') DESC, t.id LIMIT 10",
-        )?;
-        let tasks: Vec<hagency_core::tasks::Task> = tasks_query
-            .query_map([name], |row| row.get::<_, String>(0))?
-            .map(|row| Ok(serde_json::from_str(&row?)?))
-            .collect::<Result<_, Error>>()?;
-        // Board #53: the agent's own reminders, oldest first, across every
-        // engagement the agent name holds. Bounded to 100 rows, matching the
-        // rooms list's own bound.
-        let mut reminders_query = self.db.prepare(
-            "SELECT r.id,r.engagement_id,r.session_id,r.msg,r.created_at,r.fire_at,r.fired_at \
-             FROM reminders r JOIN engagements e ON e.id=r.engagement_id \
-             WHERE json_extract(e.projection,'$.agentName')=?1 ORDER BY r.id LIMIT 100",
-        )?;
-        let reminders: Vec<Reminder> = reminders_query
-            .query_map([name], |row| {
-                Ok(Reminder {
-                    id: row.get(0)?,
-                    engagement_id: row.get(1)?,
-                    session_id: row.get(2)?,
-                    msg: row.get(3)?,
-                    created_at: row.get(4)?,
-                    fire_at: row.get(5)?,
-                    fired_at: row.get(6)?,
-                })
-            })?
-            .collect::<Result<_, _>>()?;
-        Ok(Some(AgentDetail {
-            name: engagement.agent_name.as_str().to_owned(),
-            framework: resource.framework,
-            role: engagement.role,
-            state: engagement.state,
-            engagement_id: engagement.id,
-            requested_tokens: u64::from(engagement.requested_tokens),
-            online,
-            last_seen_ms,
-            resource_id,
-            project_id,
-            engagements: u64::try_from(count).unwrap_or_default(),
-            rooms,
-            dispatch,
-            tasks,
-            reminders,
-        }))
-    }
     /// The agent's launch runtime profile (board #49, TS `backend-v2.js:12344`
     /// `GET /api/agents/:name/launch-env`): the profile of the resource the
     /// agent's representative engagement works from, projected into the TS
@@ -2460,7 +2021,7 @@ impl DomainRepository {
         }
         bounded_row(&tx, "engagements", "id", &id, 10_000)?;
         let resource = read_resource(&tx, &request.agent_definition.resource_id)?;
-        self.accounts.check_resource(&tx, &resource)?;
+        accounts::check_resource(&tx, &resource)?;
         if !resource.qualifies(&request.role)
             || !role_available(&tx, &request.role, Some(&request.fleet_id))?
         {
@@ -2654,7 +2215,7 @@ impl DomainRepository {
             return Err(Error::State);
         }
         let resource = read_resource(&tx, &value.resource_id)?;
-        self.accounts.check_resource(&tx, &resource)?;
+        accounts::check_resource(&tx, &resource)?;
         if !resource.qualifies(&value.role)
             || !role_available(&tx, &value.role, Some(&request.fleet_id))?
         {
@@ -2898,100 +2459,6 @@ impl DomainRepository {
             .optional()?
             .and_then(|(owner, room)| owner.zip(room)))
     }
-    /// ADR-187 §C: an owner's pinned anchor, if any (read-only).
-    pub fn owner_anchor(&self, owner: &str) -> Result<Option<owner_anchors::OwnerAnchor>, Error> {
-        owner_anchors::get(&self.db, owner)
-    }
-    pub fn owner_anchors(&self) -> Result<Vec<owner_anchors::OwnerAnchor>, Error> {
-        owner_anchors::list(&self.db)
-    }
-    /// ADR-187 §C: the key the homeserver reports now, against the pin.
-    pub fn observe_owner_anchor(
-        &mut self,
-        owner: &str,
-        key: &str,
-        now: u64,
-    ) -> Result<owner_anchors::OwnerAnchor, Error> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = owner_anchors::observe(&tx, owner, key, now);
-        // A refused key still records the mismatch for the operator.
-        tx.commit()?;
-        result
-    }
-    /// ADR-188: the engagement's joined rooms that are not retired.
-    pub fn joined_rooms(&self, engagement: &str) -> Result<Vec<joined_rooms::JoinedRoom>, Error> {
-        joined_rooms::live(&self.db, engagement)
-    }
-    pub fn joined_room(
-        &self,
-        engagement: &str,
-        room: &str,
-    ) -> Result<Option<joined_rooms::JoinedRoom>, Error> {
-        joined_rooms::get(&self.db, engagement, room)
-    }
-    /// ADR-188 §2: the agent joined `room` by invitation.
-    pub fn record_joined_room(
-        &mut self,
-        engagement: &str,
-        room: &str,
-        now: u64,
-    ) -> Result<joined_rooms::JoinedRoom, Error> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = joined_rooms::record(&tx, engagement, room, now)?;
-        tx.commit()?;
-        Ok(result)
-    }
-    pub fn set_joined_room_state(
-        &mut self,
-        engagement: &str,
-        room: &str,
-        state: joined_rooms::JoinedRoomState,
-        now: u64,
-    ) -> Result<joined_rooms::JoinedRoom, Error> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = joined_rooms::set_state(&tx, engagement, room, state, now)?;
-        tx.commit()?;
-        Ok(result)
-    }
-    /// ADR-188 §3: a repeat of the notice, at most once per gap.
-    pub fn claim_joined_room_renotice(
-        &mut self,
-        engagement: &str,
-        room: &str,
-        now: u64,
-        not_before: u64,
-    ) -> Result<bool, Error> {
-        joined_rooms::claim_renotice(&self.db, engagement, room, now, not_before)
-    }
-    /// ADR-188 §3: true only for the first caller; that caller posts the notice.
-    pub fn claim_joined_room_notice(
-        &mut self,
-        engagement: &str,
-        room: &str,
-        now: u64,
-    ) -> Result<bool, Error> {
-        joined_rooms::claim_notice(&self.db, engagement, room, now)
-    }
-    /// ADR-187 §C: the operator's explicit re-pin.
-    pub fn repin_owner_anchor(
-        &mut self,
-        owner: &str,
-        key: &str,
-        now: u64,
-    ) -> Result<owner_anchors::OwnerAnchor, Error> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = owner_anchors::repin(&tx, owner, key, now)?;
-        tx.commit()?;
-        Ok(result)
-    }
     pub fn pending_unattached_retirements(&self, fleet_id: &str) -> Result<Vec<String>, Error> {
         self.pending_retirements(fleet_id, true)
     }
@@ -3223,7 +2690,7 @@ fn prepare_resource_write(
     create_only: bool,
 ) -> Result<Resource, Error> {
     resource.validate()?;
-    accounts::association(tx, resource)?;
+    accounts::check_resource(tx, resource)?;
     let mut resource = resource.clone();
     bounded_row(tx, "resources", "id", &resource.id(), 2048)?;
     let previous = match read_resource(tx, &resource.id()) {

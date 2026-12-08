@@ -57,25 +57,55 @@ pub(crate) struct State {
     work_starts: std::collections::BTreeSet<String>,
     activity_epoch: u64,
     refuse_renewal: bool,
+    unanswered_renewals: u32,
+    /// Polls for work the server does not serve. Nothing changes on it.
+    unanswered_polls: u32,
+    /// Acknowledgements the server takes and whose answer is lost.
+    unanswered_acks: u32,
+    /// Added to the end of every activity lease this server issues, and to
+    /// nothing else: its start windows, delivery leases and tickets stay as
+    /// they are. Ninety-five seconds is a server whose session follows a
+    /// two-minute window.
+    lease_stretch_ms: u64,
+    /// How far this server's clock is behind the host's, read on the
+    /// activity leases it issues and on the answers that carry them, and on
+    /// nothing else. Twenty seconds of a twenty-five-second lease is a host
+    /// whose clock is ahead by most of a lease.
+    activity_clock_behind_ms: u64,
     delay_renewal_reply: bool,
     delay_start_reply: bool,
+    delay_demand_binding: bool,
+    ack_epoch: Option<u64>,
     delay_run_card_device: bool,
     run_card_device_requested: std::sync::atomic::AtomicBool,
     process_writes: usize,
     work_writes: usize,
+    /// Every ask of a start makes its record and loses its answer.
     lose_start: bool,
+    /// The first ask of a start makes its record and loses its answer.
+    lose_one_start: bool,
+    /// The epoch of the lease in force at each ask of a start.
+    start_epochs: Vec<u64>,
     false_start: bool,
     lose_work_result: bool,
     lose_completed_work_result: bool,
+    refuse_next_reply_authorization: bool,
     work_recover_calls: usize,
     session_routes: usize,
     forged_work: bool,
     lose_stop_before_write: bool,
+    /// The ready receipt is recorded and its lease made, and the answer never
+    /// arrives. An exact replay is answered with that same lease.
+    lose_qualified_reply: bool,
     cleanup: bool,
     reply_pending: bool,
     stopped_before_reply: bool,
 }
 pub(crate) fn idle_boundary_delay(path: &str, s: &State) -> Option<Duration> {
+    if s.delay_demand_binding && (path.ends_with("/work/poll") || path.ends_with("/demand")) {
+        // Each read fits within a fixture lease (25s), but both together do not.
+        return Some(Duration::from_secs(13));
+    }
     if s.delay_run_card_device && path.ends_with("/crypto/device") {
         s.run_card_device_requested.store(true, std::sync::atomic::Ordering::SeqCst);
         return Some(Duration::from_secs(30));
@@ -132,6 +162,9 @@ pub(crate) fn management(path: &str, body: &Value, s: &mut super::State) -> Opti
     }
     if path.ends_with("/crypto/send") {
         assert_eq!(body["workId"], s.shared.work.as_ref().unwrap().id);
+        if std::mem::take(&mut s.shared.refuse_next_reply_authorization) {
+            return Some(json!({"fixtureStatus":503, "code":"domain_writer_busy"}));
+        }
         return Some(json!({"observedAtMs":now()}));
     }
     #[cfg(feature="shared-budget-execution")]
@@ -155,7 +188,7 @@ pub(crate) fn management(path: &str, body: &Value, s: &mut super::State) -> Opti
     let at = now();
     let c = s.shared.command.clone().unwrap();
     let h = digest(&c).unwrap();
-    if path.ends_with("/runtime/poll") || path.ends_with("/runtime/poll-v4") || path.ends_with("/runtime/poll-v5") || path.contains("/runtime/") && path.ends_with("/recover") {
+    if path.ends_with("/runtime/poll") || path.ends_with("/runtime/poll-v4") || path.ends_with("/runtime/poll-v5") || path.ends_with("/runtime/poll-v6") || path.contains("/runtime/") && path.ends_with("/recover") {
         let history = path.ends_with("/recover");
         if history {
             assert_eq!(body["commandDigest"], h);
@@ -195,16 +228,20 @@ pub(crate) fn management(path: &str, body: &Value, s: &mut super::State) -> Opti
                 .processes
                 .insert(r.observation_id.clone(), r.clone());
         }
+        let lease_at = at - s.shared.activity_clock_behind_ms;
         let active = if r.state == "qualified" {
             s.shared.activity_epoch = 1;
             Some(
-                json!({"authority":{"runtimeCommandId":c.command_id,"epoch":1,"token":"c".repeat(64)},"commandDigest":h,"processDigest":r.process_digest,"expiresAtMs":at+25000}),
+                json!({"authority":{"runtimeCommandId":c.command_id,"epoch":1,"token":"c".repeat(64)},"commandDigest":h,"processDigest":r.process_digest,"expiresAtMs":lease_at+25000+s.shared.lease_stretch_ms}),
             )
         } else {
             None
         };
+        if r.state == "qualified" && std::mem::take(&mut s.shared.lose_qualified_reply) {
+            return None;
+        }
         return Some(
-            json!({"observationId":r.observation_id,"receiptDigest":digest(&r).unwrap(),"activity":active,"state":if r.state=="not_started" {"stopped"} else {&r.state},"observedAtMs":at}),
+            json!({"observationId":r.observation_id,"receiptDigest":digest(&r).unwrap(),"activity":active,"state":if r.state=="not_started" {"stopped"} else {&r.state},"observedAtMs":if r.state == "qualified" {lease_at} else {at}}),
         );
     }
     #[cfg(feature = "shared-successors")]
@@ -244,12 +281,23 @@ pub(crate) fn management(path: &str, body: &Value, s: &mut super::State) -> Opti
         (digest(c).unwrap(),c.command_id.clone(),s.shared.budget_attempts.processes.values().find(|r|r.state=="qualified").and_then(|r|r.process_digest.clone()))
     }else{(h,runtime_id,process_digest)};
     if path.ends_with("/activity/renew") {
-        if s.shared.refuse_renewal { return Some(json!({"fixtureStatus":503,"error":"fixture_unavailable"})); }
+        // A refusal, in the server's words: what it answers while its policy
+        // issues nothing. A status of 503 with no decision in it is not one.
+        if s.shared.refuse_renewal { return Some(json!({"fixtureStatus":503,"code":"shared_execution_issuance_unavailable"})); }
+        if s.shared.unanswered_renewals > 0 {
+            s.shared.unanswered_renewals -= 1;
+            return Some(json!({"fixtureStatus":503,"error":"fixture_unavailable"}));
+        }
         assert_eq!(body["authority"]["epoch"], s.shared.activity_epoch);
         s.shared.activity_epoch += 1;
+        let at = at - s.shared.activity_clock_behind_ms;
         return Some(
-            json!({"activity":{"authority":{"runtimeCommandId":runtime_id,"epoch":s.shared.activity_epoch,"token":"c".repeat(64)},"commandDigest":h,"processDigest":process_digest,"expiresAtMs":at+25000},"observedAtMs":at}),
+            json!({"activity":{"authority":{"runtimeCommandId":runtime_id,"epoch":s.shared.activity_epoch,"token":"c".repeat(64)},"commandDigest":h,"processDigest":process_digest,"expiresAtMs":at+25000+s.shared.lease_stretch_ms},"observedAtMs":at}),
         );
+    }
+    if path.ends_with("/work/poll") && s.shared.unanswered_polls > 0 {
+        s.shared.unanswered_polls -= 1;
+        return Some(json!({"fixtureStatus":503,"error":"fixture_unavailable"}));
     }
     if path.ends_with("/work/poll") && s.shared.idle_work {
         return Some(json!({"work":null,"observedAtMs":at}));
@@ -264,14 +312,21 @@ pub(crate) fn management(path: &str, body: &Value, s: &mut super::State) -> Opti
         return Some(json!({"work":w,"observedAtMs":at}));
     }
     if path.ends_with("/work/ack") {
+        assert_eq!(body["authority"]["epoch"], s.shared.activity_epoch);
+        s.shared.ack_epoch = Some(s.shared.activity_epoch);
         assert_eq!(body["workDigest"], wh);
+        if s.shared.unanswered_acks > 0 {
+            s.shared.unanswered_acks -= 1;
+            return Some(json!({"fixtureStatus":503,"error":"fixture_unavailable"}));
+        }
         return Some(json!({"acknowledged":true,"observedAtMs":at}));
     }
     if path.ends_with("/work/start") {
         assert_eq!(body["workDigest"], wh);
         s.shared.starts += 1;
+        s.shared.start_epochs.push(s.shared.activity_epoch);
         let newly_started = s.shared.work_starts.insert(w.id.clone());
-        if std::mem::take(&mut s.shared.lose_start) {
+        if s.shared.lose_start || std::mem::take(&mut s.shared.lose_one_start) {
             return None;
         }
         return Some(
@@ -325,7 +380,7 @@ pub(crate) fn management(path: &str, body: &Value, s: &mut super::State) -> Opti
 }
 async fn fixture() -> (Fixture, SharedExecutionTransport, SharedRuntimeCommand) {
     let _ = tracing_subscriber::fmt()
-        .with_env_filter("hagency::console::native::shared_execution=debug,hagency_runtime::owned=info")
+        .with_env_filter("hagency::console::native::shared_execution=debug,hagency_store::domain::owner_resources::capacity::managed_agents::custody::shared_execution::attempt=info,hagency_runtime::owned=info")
         .with_test_writer()
         .try_init();
     let (f, t, c) =
@@ -333,8 +388,14 @@ async fn fixture() -> (Fixture, SharedExecutionTransport, SharedRuntimeCommand) 
     runtime_fixture(f, t, c).await
 }
 
-#[tokio::test]
-async fn native_shared_recurring_expired_initial_command_uploads_exact_nonissuance_proof() {
+/// As `fixture`, with a delegation and a reservation that last `lifetime_ms`.
+async fn fixture_lifetime(lifetime_ms: u64) -> (Fixture, SharedExecutionTransport, SharedRuntimeCommand) {
+    let f = Fixture::with_provider_budget_lifetime("openai.chatgpt", "fixture_account", 1000, 700, lifetime_ms).await;
+    let (f, t, c) = prepared_with_budget_lifetime(f, 300, 100, lifetime_ms).await;
+    runtime_fixture(f, t, c).await
+}
+
+async fn recurring_fixture() -> (Fixture, SharedExecutionTransport, SharedRuntimeCommand) {
     use hagency_core::recurring_quota::{Cadence, Calendar, RenewalMode};
     let f = Fixture::with_provider_budget_calendar("openai.chatgpt", "fixture_account", 1000, 700, 60000,
         Some(Calendar {cadence:Cadence::Daily,time_zone:"America/Los_Angeles".into()})).await;
@@ -357,7 +418,12 @@ async fn native_shared_recurring_expired_initial_command_uploads_exact_nonissuan
     c.validate("@owner:test").unwrap();
     f.state.lock().unwrap().agent=Some(serde_json::to_value(&c).unwrap());
     let transport = ManagedAgentTransport::new(f.owner.management(package(1)).await.unwrap());
-    let (f,t,mut command)=runtime_fixture(f,transport,c).await;
+    runtime_fixture(f, transport, c).await
+}
+
+#[tokio::test]
+async fn native_shared_recurring_expired_initial_command_uploads_exact_nonissuance_proof() {
+    let (f, t, mut command) = recurring_fixture().await;
     command.issued_at_ms=now()-50;
     command.expires_at_ms=now()-1;
     {
@@ -458,7 +524,7 @@ fn rows(f: &Fixture, table: &str) -> u64 {
     db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
         .unwrap()
 }
-async fn stopped(f: &Fixture) {
+async fn wait_original_stopped(f: &Fixture) {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if f.state
@@ -476,7 +542,75 @@ async fn stopped(f: &Fixture) {
     })
     .await
     .expect("retained process stops with exact receipt");
+}
+async fn stopped(f: &Fixture) {
+    wait_original_stopped(f).await;
     f.owner.0.shared_execution.drain().await.unwrap();
+}
+/// A sleep of the computer through the end of the lease that its process
+/// holds: the wall clock moves five minutes ahead while the monotonic clock
+/// stands still. It stays ahead until the process has stopped, or for fifteen
+/// seconds: past the next renewal of any lease these fixtures issue, which
+/// comes no later than ten seconds after its grant. Then the two clocks agree
+/// again, and a run that only waited the refusal out goes on. Returns how
+/// long after the sleep the server heard that the process stopped.
+async fn sleep_through_the_lease(f: &Fixture) -> Duration {
+    sleep_through_the_lease_until(|| {
+        f.state
+            .lock()
+            .unwrap()
+            .shared
+            .processes
+            .values()
+            .any(|r| r.state == "stopped")
+    })
+    .await
+}
+/// `sleep_through_the_lease`, for a run whose end `ended` tells.
+async fn sleep_through_the_lease_until(ended: impl Fn() -> bool) -> Duration {
+    let slept = Instant::now();
+    {
+        let _ahead = hagency_store::owner_resources::WallClockAhead::by(Duration::from_secs(300));
+        while !ended() && slept.elapsed() < Duration::from_secs(15) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(40), async {
+        while !ended() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the run ends once the wall clock has ended its lease");
+    slept.elapsed()
+}
+/// Whether this host has recorded its process as stopped, whatever the server
+/// has heard of it.
+#[cfg(feature = "shared-intake")]
+fn stopped_here(f: &Fixture) -> bool {
+    let db = rusqlite::Connection::open(f._root.path().join("registry/domain.sqlite3")).unwrap();
+    db.query_row(
+        "SELECT COUNT(*) FROM owner_shared_process_observations WHERE json_extract(payload,'$.state')='stopped'",
+        [],
+        |r| r.get::<_, u64>(0),
+    )
+    .unwrap()
+        > 0
+}
+/// A turn under a two-minute lease, which works until it is interrupted.
+async fn two_minute_turn() -> (Fixture, SharedExecutionTransport) {
+    let (f, t, _) = fixture_lifetime(600_000).await;
+    {
+        let mut state = f.state.lock().unwrap();
+        state.proof_stretch_ms = 90_000;
+        state.shared.lease_stretch_ms = 95_000;
+    }
+    f.owner.test_console().0.server_login.forget_recent_check().await;
+    t.poll_fixture(&f.registry, launch(&f, "text-interrupt-usage"))
+        .await
+        .unwrap();
+    method_seen(&f, "turn/start").await;
+    (f, t)
 }
 #[tokio::test]
 async fn native_shared_execution_history_tamper_and_expiry_never_issue() {
@@ -502,6 +636,31 @@ async fn native_shared_execution_history_tamper_and_expiry_never_issue() {
     }
     assert_eq!(rows(&f, "owner_shared_runtime_lifetimes"), 0);
     assert_eq!(f.state.lock().unwrap().shared.process_writes, 0);
+    f.stop().await;
+}
+/// The answer to the ready receipt is lost. Nothing has started, and the
+/// server answers an exact replay with the lease it already made, so the
+/// receipt is sent again and the turn runs once. Taken as a failure, the lost
+/// answer ended a run that had not begun.
+#[tokio::test]
+#[ignore = "requires explicitly built offline supervised probe"]
+async fn native_shared_execution_sends_the_ready_receipt_again_when_its_answer_is_lost() {
+    let (f, t, _) = fixture().await;
+    f.state.lock().unwrap().shared.lose_qualified_reply = true;
+    assert!(matches!(
+        t.poll_fixture(&f.registry, launch(&f, "text-usage"))
+            .await
+            .unwrap(),
+        SharedExecutionProgress::Running { .. }
+    ));
+    stopped(&f).await;
+    {
+        let state = f.state.lock().unwrap();
+        assert!(!state.shared.lose_qualified_reply, "the answer was lost once");
+        assert_eq!(state.shared.starts, 1);
+        assert_eq!(state.shared.processes.values().filter(|r| r.state == "qualified").count(), 1);
+        assert!(state.shared.receipts.values().any(|receipt| receipt.state == "completed"));
+    }
     f.stop().await;
 }
 #[tokio::test]
@@ -598,11 +757,95 @@ async fn native_shared_execution_uncertain_or_replayed_start_never_runs_model() 
         // Native thread creation prepares context before admission. Only
         // turn/start sends model input and must never happen on uncertainty.
         assert!(!methods.contains("turn/start"));
-        assert_eq!(f.state.lock().unwrap().shared.starts, 1);
+        // A start whose every answer is lost is asked again within its
+        // process, at most three more times (`io::START_ASKED_AGAIN`); a
+        // replayed one is not.
+        let starts = f.state.lock().unwrap().shared.starts;
+        if lost {
+            assert!((2..=4).contains(&starts), "{starts}");
+        } else {
+            assert_eq!(starts, 1);
+        }
         assert_eq!(rows(&f, "owner_managed_calls"), 1);
         assert_eq!(f.state.lock().unwrap().shared.work_writes, 0);
         f.stop().await;
     }
+}
+/// The answer to the first ask of a start is lost after the server made its
+/// record. The same attempt asks again within its process, the server
+/// answers that the record was made before, and that record is this ask's:
+/// the turn runs, once.
+#[tokio::test]
+#[ignore = "requires explicitly built offline supervised probe"]
+async fn native_shared_execution_runs_a_turn_once_when_the_answer_to_its_start_was_lost() {
+    let (f, t, _) = fixture().await;
+    f.state.lock().unwrap().shared.lose_one_start = true;
+    t.poll_fixture(&f.registry, launch(&f, "text-renew"))
+        .await
+        .unwrap();
+    method_seen(&f, "turn/start").await;
+    std::fs::write(f._root.path().join("shared-probe/release-text"), b"release").unwrap();
+    stopped(&f).await;
+    let methods = std::fs::read_to_string(f._root.path().join("shared-probe/methods")).unwrap();
+    assert_eq!(methods.lines().filter(|m| *m == "turn/start").count(), 1);
+    let s = f.state.lock().unwrap();
+    assert!(!s.shared.lose_one_start);
+    assert_eq!(s.shared.starts, 2, "the start was asked again once");
+    assert_eq!(s.shared.receipts.len(), 1);
+    drop(s);
+    f.stop().await;
+}
+/// This fixture's leases last twenty-five seconds, so their renewal is due
+/// five seconds after each grant, and the start's asks stop there
+/// (`io::renewal_due_by`). That renewal always falls due within the start's
+/// asks, and it is made before the start is begun
+/// (`io::start_renewal_moment`): every ask of the start is made under the
+/// epoch it moved to, and none beside them. The answer to the first ask is
+/// lost, the start is asked again before the renewed lease's renewal is due,
+/// and the turn runs once. Begun past its renewal moment without it, the
+/// start was asked once, and its message stayed unknown.
+///
+/// The steps before the start that the three Codex drivers share are
+/// tested without the probe, with a stand-in lease (`before_start`). This
+/// test runs them in a driver, with the probe it needs, and the native
+/// regression gate runs it: `tools/check-hagency-regressions.py`, entry
+/// `native-unanswered-exchange`, whose pattern `again_when` this name
+/// matches.
+#[tokio::test]
+#[ignore = "requires explicitly built offline supervised probe"]
+async fn native_shared_execution_renews_before_the_start_and_asks_it_again_when_its_answer_is_lost() {
+    let (f, t, _) = fixture().await;
+    f.state.lock().unwrap().shared.lose_one_start = true;
+    t.poll_fixture(&f.registry, launch(&f, "text-renew"))
+        .await
+        .unwrap();
+    method_seen(&f, "turn/start").await;
+    std::fs::write(f._root.path().join("shared-probe/release-text"), b"release").unwrap();
+    stopped(&f).await;
+    let methods = std::fs::read_to_string(f._root.path().join("shared-probe/methods")).unwrap();
+    assert_eq!(methods.lines().filter(|m| *m == "turn/start").count(), 1);
+    let s = f.state.lock().unwrap();
+    assert_eq!(s.shared.starts, 2, "the start was asked again once");
+    let acknowledged = s.shared.ack_epoch.expect("the work was acknowledged");
+    let asked = s.shared.start_epochs.clone();
+    assert_eq!(asked.len(), 2);
+    assert!(asked[0] > acknowledged, "renewed before the start: {asked:?} after {acknowledged}");
+    assert_eq!(asked[1], asked[0], "no renewal beside the start");
+    assert_eq!(s.shared.receipts.len(), 1);
+    drop(s);
+    f.stop().await;
+}
+/// Waits until the start of the turn has been asked. This fixture's leases
+/// are renewed before every start (`io::start_renewal_moment`), so a test of
+/// a renewal that fails beside the turn makes it fail from then on.
+async fn start_asked(f: &Fixture) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while f.state.lock().unwrap().shared.starts == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the start was asked");
 }
 
 async fn method_seen(f: &Fixture, method: &str) {
@@ -808,6 +1051,281 @@ async fn native_shared_execution_cleanup_poll_stops_original_running_process() {
     f.stop().await;
 }
 
+/// A process under a server whose session follows a two-minute window holds
+/// a two-minute lease, while everything it is offered (its start window, its
+/// delivery lease, its tickets) lasts thirty seconds as before. The server
+/// then answers no renewal for more than a minute. The lease in hand covers
+/// that: the process is there when the server answers again, and runs its
+/// work once. Under a thirty-second lease, or one cut to the scope of the
+/// request that brought it, the process had ended meanwhile.
+#[tokio::test]
+#[ignore = "requires explicitly built offline supervised probe; waits more than a minute without a renewal"]
+async fn native_shared_execution_holds_a_two_minute_lease_through_a_minute_without_an_answer() {
+    let (f, t, c) = fixture_lifetime(600_000).await;
+    {
+        let mut state = f.state.lock().unwrap();
+        state.proof_stretch_ms = 90_000;
+        state.shared.lease_stretch_ms = 95_000;
+        state.shared.idle_work = true;
+    }
+    f.owner.test_console().0.server_login.forget_recent_check().await;
+    // What is offered keeps thirty seconds.
+    assert!(c.expires_at_ms - c.issued_at_ms <= 30_000);
+    t.poll_fixture(&f.registry, launch(&f, "text-usage"))
+        .await
+        .unwrap();
+    // A two-minute lease is renewed as often as a thirty-second one.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if f.state.lock().unwrap().shared.activity_epoch >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the lease is renewed ten seconds after its grant");
+    let silent = Instant::now();
+    f.state.lock().unwrap().shared.unanswered_renewals = u32::MAX;
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    let epoch = {
+        let mut state = f.state.lock().unwrap();
+        assert!(state.shared.unanswered_renewals < u32::MAX, "no renewal was asked meanwhile");
+        assert!(
+            state.shared.processes.values().all(|r| r.state != "stopped"),
+            "the process ended {} s into a silence its lease covers",
+            silent.elapsed().as_secs()
+        );
+        assert_eq!(state.shared.starts, 0);
+        state.shared.unanswered_renewals = 0;
+        state.shared.activity_epoch
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if f.state.lock().unwrap().shared.activity_epoch > epoch {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the same renewal is answered once the server answers again");
+    f.state.lock().unwrap().shared.idle_work = false;
+    stopped(&f).await;
+    {
+        let state = f.state.lock().unwrap();
+        assert_eq!(state.shared.starts, 1);
+        assert!(state.shared.receipts.values().any(|receipt| receipt.state == "completed"));
+    }
+    f.stop().await;
+}
+
+/// A renewal the server did not serve was not refused. The same renewal is
+/// sent again, and the process that holds the lease works on. Taken as a
+/// refusal, one exchange without an answer ended the run.
+#[tokio::test]
+#[ignore = "requires explicitly built offline supervised probe"]
+async fn native_shared_execution_sends_a_renewal_again_when_it_gets_no_answer() {
+    let (f, t, _) = fixture().await;
+    f.state.lock().unwrap().shared.unanswered_renewals = 2;
+    t.poll_fixture(&f.registry, launch(&f, "text-renew"))
+        .await
+        .unwrap();
+    method_seen(&f, "turn/start").await;
+    tokio::time::timeout(Duration::from_secs(16), async {
+        loop {
+            if f.state.lock().unwrap().shared.activity_epoch >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the renewal is sent again until it is answered");
+    {
+        let s = f.state.lock().unwrap();
+        assert_eq!(s.shared.unanswered_renewals, 0, "two renewals got no answer first");
+        assert!(!s.shared.processes.values().any(|r| r.state == "stopped"));
+    }
+    std::fs::write(f._root.path().join("shared-probe/release-text"), b"release").unwrap();
+    stopped(&f).await;
+    {
+        let s = f.state.lock().unwrap();
+        assert_eq!(s.shared.starts, 1);
+        assert_eq!(s.shared.receipts.len(), 1);
+    }
+    f.stop().await;
+}
+
+/// A computer that sleeps through the end of the two-minute lease its turn
+/// works under. The monotonic clock stands still in a sleep and the wall clock
+/// does not. On waking, the store refuses the turn's next proof on the wall
+/// clock, and the run ends then, as at the lease's counted end: the turn does
+/// not finish and no renewal leaves. Read as a replaced scope, that refusal
+/// was waited out until the other clock's end, and the turn worked on past
+/// the end that the server keeps, for as long as its lease had been left
+/// before the sleep: up to almost two minutes.
+#[tokio::test]
+#[ignore = "requires explicitly built offline supervised probe"]
+async fn native_shared_execution_ends_a_turn_whose_lease_ended_by_the_wall_clock() {
+    let (f, _t) = two_minute_turn().await;
+    let after = sleep_through_the_lease(&f).await;
+    assert!(
+        after < Duration::from_secs(30),
+        "the run ended {} s after the sleep",
+        after.as_secs()
+    );
+    stopped(&f).await;
+    {
+        let s = f.state.lock().unwrap();
+        assert_eq!(s.shared.starts, 1);
+        assert!(
+            !s.shared.receipts.values().any(|r| r.state == "completed"),
+            "the turn did not finish"
+        );
+    }
+    f.stop().await;
+}
+
+/// The same sleep, and on waking the server answers no enrollment, which each
+/// proof asks for. The run ends at its next renewal all the same: the proof
+/// reads the lease on the wall clock before it asks the server anything. Read
+/// by the store alone, after the server's answers, the wall clock was never
+/// reached, and the proof was asked again until the end the other clock
+/// counted: the turn worked on for up to almost two minutes. The end is told
+/// from this host's own record, since the report of the stop asks for the
+/// enrollment too.
+#[cfg(feature = "shared-intake")]
+#[tokio::test]
+#[ignore = "requires explicitly built offline supervised probe"]
+async fn native_shared_execution_ends_a_turn_whose_lease_ended_by_the_wall_clock_without_an_answer() {
+    let (f, _t) = two_minute_turn().await;
+    f.state.lock().unwrap().unavailable_contribution = true;
+    let after = sleep_through_the_lease_until(|| stopped_here(&f)).await;
+    assert!(
+        after < Duration::from_secs(30),
+        "the run ended {} s after the sleep",
+        after.as_secs()
+    );
+    {
+        let s = f.state.lock().unwrap();
+        assert_eq!(s.shared.starts, 1);
+        assert!(
+            !s.shared.receipts.values().any(|r| r.state == "completed"),
+            "the turn did not finish"
+        );
+    }
+    f.stop().await;
+}
+
+/// A renewal that gets no answer is sent again while the lease lasts, and the
+/// computer sleeps between two sends, through the lease's end. The next send
+/// is not made: the wall clock has ended the lease, and the run ends then.
+/// Counted on the other clock alone, the renewal was sent again, and the turn
+/// worked on, for as long as the lease had been left before the sleep.
+#[tokio::test]
+#[ignore = "requires explicitly built offline supervised probe"]
+async fn native_shared_execution_stops_a_renewal_sent_again_whose_lease_ended_by_the_wall_clock() {
+    let (f, _t) = two_minute_turn().await;
+    f.state.lock().unwrap().shared.unanswered_renewals = u32::MAX;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while f.state.lock().unwrap().shared.unanswered_renewals == u32::MAX {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a renewal is sent and gets no answer");
+    let after = sleep_through_the_lease(&f).await;
+    assert!(
+        after < Duration::from_secs(30),
+        "the run ended {} s after the sleep",
+        after.as_secs()
+    );
+    f.state.lock().unwrap().shared.unanswered_renewals = 0;
+    stopped(&f).await;
+    {
+        let s = f.state.lock().unwrap();
+        assert_eq!(s.shared.starts, 1);
+        assert!(
+            !s.shared.receipts.values().any(|r| r.state == "completed"),
+            "the turn did not finish"
+        );
+    }
+    f.stop().await;
+}
+
+/// A computer whose clock is ahead of the server's by most of a lease: the
+/// end its wall clock gives each lease comes before the end counted from the
+/// request, and the lease is renewed before that. The process works on and
+/// runs its turn once. Renewed on the counted end alone, its renewal came
+/// after the store had refused the lease on the wall clock, and the process
+/// ended at its first renewal.
+#[tokio::test]
+#[ignore = "requires explicitly built offline supervised probe"]
+async fn native_shared_execution_keeps_a_lease_by_the_wall_clock_of_a_computer_that_is_ahead() {
+    let (f, t, _) = fixture().await;
+    f.state.lock().unwrap().shared.activity_clock_behind_ms = 20_000;
+    t.poll_fixture(&f.registry, launch(&f, "text-renew"))
+        .await
+        .unwrap();
+    method_seen(&f, "turn/start").await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if f.state.lock().unwrap().shared.activity_epoch >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the lease is renewed before the wall clock ends it");
+    assert!(!f.state.lock().unwrap().shared.processes.values().any(|r| r.state == "stopped"));
+    std::fs::write(f._root.path().join("shared-probe/release-text"), b"release").unwrap();
+    stopped(&f).await;
+    {
+        let s = f.state.lock().unwrap();
+        assert_eq!(s.shared.starts, 1);
+        assert_eq!(s.shared.receipts.len(), 1);
+        assert!(!s.shared.stopped_before_reply);
+    }
+    f.stop().await;
+}
+
+/// A poll for work, its acknowledgement and the freezing of its context that
+/// the server did not serve, or whose answer was lost, were not refused. Each
+/// is asked again, and the process that was given the work runs it once. Taken as refusals, one exchange without an answer
+/// ended the process, and the message the server had bound to it with it.
+#[tokio::test]
+#[ignore = "requires explicitly built offline supervised probe"]
+async fn native_shared_execution_asks_again_when_an_exchange_before_the_turn_gets_no_answer() {
+    let (f, t, _) = fixture().await;
+    {
+        let mut s = f.state.lock().unwrap();
+        s.shared.unanswered_polls = 2;
+        s.shared.unanswered_acks = 1;
+        s.shared.contexts.lost_freezes = 1;
+    }
+    t.poll_fixture(&f.registry, launch(&f, "text-renew"))
+        .await
+        .unwrap();
+    method_seen(&f, "turn/start").await;
+    {
+        let s = f.state.lock().unwrap();
+        assert_eq!(s.shared.unanswered_polls, 0, "two polls got no answer first");
+        assert_eq!(s.shared.unanswered_acks, 0, "one acknowledgement got no answer first");
+        assert_eq!(s.shared.contexts.lost_freezes, 0, "the answer to one freeze was lost first");
+        assert!(!s.shared.processes.values().any(|r| r.state == "stopped"));
+    }
+    std::fs::write(f._root.path().join("shared-probe/release-text"), b"release").unwrap();
+    stopped(&f).await;
+    {
+        let s = f.state.lock().unwrap();
+        assert_eq!(s.shared.starts, 1);
+        assert_eq!(s.shared.receipts.len(), 1);
+    }
+    f.stop().await;
+}
+
 #[tokio::test]
 #[ignore = "requires explicitly built offline supervised probe"]
 async fn native_shared_execution_renews_same_process_while_original_event_read_is_pending() {
@@ -990,8 +1508,9 @@ async fn native_shared_interrupted_call_slow_admission_does_not_strand_unused_bu
 #[ignore = "requires explicit offline supervised runtime probe"]
 async fn native_shared_interrupted_call_failed_renewal_during_start_keeps_ack_and_usage() {
     let (f,t,_)=fixture().await;
-    f.state.lock().unwrap().shared.refuse_renewal=true;
     t.poll_fixture(&f.registry,launch(&f,"text-start-interrupt-usage")).await.unwrap();
+    start_asked(&f).await;
+    f.state.lock().unwrap().shared.refuse_renewal=true;
     stopped(&f).await;
     let state=f.state.lock().unwrap();
     assert_eq!(state.shared.starts,1);
@@ -1007,8 +1526,9 @@ async fn native_shared_interrupted_call_failed_renewal_during_start_keeps_ack_an
 #[ignore = "requires explicit offline supervised runtime probe"]
 async fn native_shared_interrupted_call_unresponsive_renewal_leaves_time_for_final_usage() {
     let (f,t,_)=fixture().await;
-    f.state.lock().unwrap().shared.delay_renewal_reply=true;
     t.poll_fixture(&f.registry,launch(&f,"text-interrupt-usage")).await.unwrap();
+    start_asked(&f).await;
+    f.state.lock().unwrap().shared.delay_renewal_reply=true;
     method_seen(&f,"turn/start").await;
     tokio::time::timeout(Duration::from_secs(35),async {
         loop {

@@ -37,6 +37,20 @@ def check(root=ROOT):
     for name in ['mockup', 'native/hagency/src/main.rs', 'native/hagency/build.rs', 'native/hagency/src/console/assets.rs']:
         if (root / LIBRARY / name).exists():
             raise SystemExit(f'{LIBRARY / name}: retired standalone UI must not ship in Desktop')
+    # Guard retired legacy fleet crates against accidental reintroduction.
+    for name in [
+        'native/hagency-matrix',
+        'native/hagency-execution',
+        'native/hagency-palpo',
+        'native/hagency-media-store',
+        'native/hagency-progress',
+        'native/hagency-progress-runtime',
+        'native/hagency-matrix-format',
+        'native/hagency-permissions',
+        'native/hagency-crypto-proof',
+    ]:
+        if (root / LIBRARY / name).exists():
+            raise SystemExit(f'{LIBRARY / name}: retired fleet crate must not ship in Desktop')
     return {'clientSource': str(LIBRARY), 'checked': checked, 'lockfiles': len(locks)}
 
 

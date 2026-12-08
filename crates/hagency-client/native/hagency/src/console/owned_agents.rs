@@ -38,7 +38,10 @@ fn local_error(error: hagency_agent_local::Error) -> OwnerError {
         Invalid(_) => self::error(400, "invalid_local_policy"),
         Unauthorized => self::error(403, "owner_scope_required"),
         ForeignDatabase => self::error(409, "foreign_local_database"),
-        _ => self::error(503, "local_state_unavailable"),
+        other => {
+            tracing::warn!(error = ?other, "local Agent state unavailable");
+            self::error(503, "local_state_unavailable")
+        }
     }
 }
 fn key(value: &str) -> Result<(), OwnerError> {
@@ -346,7 +349,7 @@ async fn require_execution_device(
         .map_err(|_| error(503, "local_state_unavailable"))?
         .authorized_device()
         .await
-        .map_err(|_| error(401, "owner_authorization_required"))?;
+        .map_err(crate::console::proof_refused(error, 401, "owner_authorization_required"))?;
     if reply.owner != device.owner_mxid()
         || reply.origin != device.origin()
         || reply.issuer != device.issuer()
@@ -658,7 +661,7 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
         let device = host
             .authorized_device()
             .await
-            .map_err(|_| error(401, "owner_authorization_required"))?;
+            .map_err(crate::console::proof_refused(error, 401, "owner_authorization_required"))?;
         if reply.owner != device.owner_mxid()
             || reply.origin != device.origin()
             || reply.subject != device.subject()
@@ -712,7 +715,11 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
                 .map_err(|_| error(503, "local_state_unavailable"))?
                 .authorized_device()
                 .await
-                .map_err(|_| error(401, "owner_authorization_required"))?;
+                .map_err(crate::console::proof_refused(
+                    error,
+                    401,
+                    "owner_authorization_required",
+                ))?;
             for reply in [&agents, &projects, &devices] {
                 if reply.owner != device.owner_mxid()
                     || reply.origin != device.origin()
@@ -932,11 +939,17 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
             recheck(depot).map_err(|_| error(401, "sign_in_required"))?;
             return tokio::task::spawn_blocking(move || {
                 let path = ledger_path(&root, &reply.origin, &reply.issuer, &reply.subject, &reply.owner)
-                    .map_err(|_| error(503, "local_state_unavailable"))?;
+                    .map_err(|e| {
+                        tracing::warn!(error = ?e, "local Agent ledger path unavailable");
+                        error(503, "local_state_unavailable")
+                    })?;
                 let identity = profile_identity(&reply.origin, &reply.issuer, &reply.subject, &reply.owner)
                     .map_err(|_| error(403, "owner_scope_required"))?;
                 let mut ledger = Ledger::open_scoped(&path, &reply.owner, &identity).map_err(local_error)?;
-                hagency_store::private::open(&path, false).map_err(|_| error(503, "local_state_unavailable"))?;
+                hagency_store::private::open(&path, false).map_err(|e| {
+                    tracing::warn!(error = ?e, "local Agent ledger file is not private");
+                    error(503, "local_state_unavailable")
+                })?;
                 if let Some((revision, policy)) = change {
                     ledger.set_agent_policy(&reply.owner, &agent, revision, &policy).map_err(local_error)?;
                 }
@@ -1164,7 +1177,11 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
                 let device = host
                     .authorized_device()
                     .await
-                    .map_err(|_| error(401, "owner_authorization_required"))?;
+                    .map_err(crate::console::proof_refused(
+                        error,
+                        401,
+                        "owner_authorization_required",
+                    ))?;
                 let selected = Selection {
                     binding_id: input.binding_id.clone(),
                     requester: device.owner_mxid().into(),

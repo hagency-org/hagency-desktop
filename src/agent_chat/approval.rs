@@ -342,7 +342,7 @@ pub fn parse_approval_request(content: &serde_json::Value) -> Option<ApprovalReq
         || !is_lowercase_hex(request_suffix, 40)
         || upstream_request_id.is_empty()
         || !is_lowercase_hex(input_digest, 64)
-        || !matches!(runtime, "claude" | "codex" | "octos")
+        || !matches!(runtime, "claude" | "codex" | "octos" | "antigravity")
         || tool_name.is_empty()
         || expires_at_millis == 0
     {
@@ -468,6 +468,10 @@ pub enum ApprovalDecisionState {
     OutcomeUnknown(ApprovalAction),
     Confirmed(String),
     Unavailable,
+    /// Something the reader may do that is not an approval, such as sending
+    /// a message again: the badge says what happened, the buttons are live,
+    /// and the approval hint is not shown.
+    Offered(String),
 }
 
 /// Per-timeline UI state for approval cards: which requests have been

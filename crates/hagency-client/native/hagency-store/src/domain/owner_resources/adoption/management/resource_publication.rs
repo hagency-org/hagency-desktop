@@ -24,7 +24,7 @@ impl CurrentManagementStore {
                 return Ok(result);
             }
             let resource = read_resource(&tx, &input.resource_id)?;
-            db.accounts.check_resource(&tx, &resource)?;
+            crate::domain::accounts::check_resource(&tx, &resource)?;
             if resource.published != input.published {
                 // Publication participates in the immutable resource revision.
                 // Do not invalidate an admitted grant/child or mutate another
@@ -43,7 +43,7 @@ impl CurrentManagementStore {
             backing.check(&authority)?;
             tx.execute("UPDATE resources SET config=?1 WHERE id=?2", params![serde_json::to_string(&resource)?, input.resource_id])?;
             receipt.record(&tx, &result)?;
-            db.accounts.check_resource(&tx, &resource)?;
+            crate::domain::accounts::check_resource(&tx, &resource)?;
             backing.check(&authority)?;
             tx.commit()?;
             Ok(result)

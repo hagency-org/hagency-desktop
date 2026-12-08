@@ -46,6 +46,15 @@ pub enum OwnerOperation {
     ResumeSuccessor,
 }
 impl OwnerOperation {
+    // Preparing can leave a review to reopen, but cannot reserve capacity or
+    // publish. A recorded denial settled that prepare; confirmations and
+    // ambiguous transport failures still require their original receipt.
+    #[cfg(any(unix, test))]
+    pub(super) fn settled_prepare_denial(self, failure: &super::Failure) -> bool {
+        matches!(self, Self::PrepareGrant) && failure.status == 401
+            && matches!(failure.code.as_str(), "management_access_required" | "management_scope_changed")
+    }
+
     pub fn is_mutation(self) -> bool {
         matches!(
             self,
@@ -295,6 +304,7 @@ impl ControllerClient {
         )?;
         match state.as_str() {
             "active" => Ok("active"),
+            "reauthorization_required" => Ok("reauthorization_required"),
             "uninitialized" => Ok("uninitialized"),
             _ => Err(error(503, "daemon_bridge_invalid_reply")),
         }
@@ -324,6 +334,10 @@ impl ControllerClient {
             encode(handle)?,
         )
         .await?;
+        // ConfirmDeviceSetup restarts the daemon owner and revokes existing
+        // controller leases; drop the cached lease so the next attach gets a
+        // fresh lease against the newly opened generation immediately.
+        self.clear_lease().await;
         Ok(CurrentSelection::Remote)
     }
 }

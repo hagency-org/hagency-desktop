@@ -93,15 +93,19 @@ pub struct LoginMethods {
 
 pub(crate) async fn require_hagency(client: &Client) -> Result<()> {
     hagency::server_admission::discover(client.homeserver().as_str())
-        .await.map_err(|e| anyhow::anyhow!("{}", crate::i18n::tr(e.message())))?;
+        .await.map_err(|e| anyhow::Error::new(e).context(crate::i18n::tr(e.message()).to_owned()))?;
     Ok(())
 }
 
 pub async fn login_methods(client: &Client) -> Result<LoginMethods> {
     require_hagency(client).await?;
+    oauth_login_methods(client).await
+}
+
+async fn oauth_login_methods(client: &Client) -> Result<LoginMethods> {
     let metadata = tokio::time::timeout(
         std::time::Duration::from_secs(10), client.oauth().server_metadata(),
-    ).await.map_err(|_| anyhow::anyhow!("Pasion sign-in is temporarily unavailable. Please retry."))??;
+    ).await.map_err(|e| anyhow::Error::new(e).context("Pasion sign-in is temporarily unavailable. Please retry."))??;
     validate_oauth_metadata(&metadata)?;
     if metadata.issuer != client.homeserver().join("auth/")? {
         bail!("This server advertised an unexpected Pasion issuer");
@@ -114,6 +118,49 @@ pub async fn login_methods(client: &Client) -> Result<LoginMethods> {
         ),
         providers: Vec::new(),
     })
+}
+
+pub(crate) fn discovery_unavailable(error: &anyhow::Error) -> bool {
+    use hagency::server_admission::AdmissionError;
+    use matrix_sdk::authentication::oauth::error::OAuthDiscoveryError;
+    error.downcast_ref::<AdmissionError>() == Some(&AdmissionError::Unavailable)
+        || error.is::<tokio::time::error::Elapsed>()
+        || matches!(error.downcast_ref::<OAuthDiscoveryError>(),
+            Some(OAuthDiscoveryError::Http(matrix_sdk::HttpError::Reqwest(e))) if e.is_connect() || e.is_timeout())
+}
+
+/// Retry only the public GET that failed. Neither a rejected server nor an
+/// attempt to install/refresh SDK credentials belongs in this loop.
+async fn retry_saved_discovery<T, F: Future<Output = Result<T>>>(
+    stage: &str,
+    mut probe: impl FnMut() -> F,
+) -> Result<T> {
+    use tokio::time::{Duration, Instant, sleep, timeout_at};
+    let deadline = Instant::now() + Duration::from_secs(35);
+    let mut result = probe().await;
+    for (i, delay_ms) in [500, 1000, 2000, 4000, 8000].into_iter().enumerate() {
+        let Err(error) = &result else { break };
+        if !discovery_unavailable(error) {
+            break;
+        }
+        let delay = Duration::from_millis(delay_ms);
+        if Instant::now() + delay >= deadline {
+            break;
+        }
+        makepad_widgets::log!("Saved account discovery retry stage={} attempt={}", stage, i + 2);
+        sleep(delay).await;
+        match timeout_at(deadline, probe()).await {
+            Ok(next) => result = next,
+            Err(_) => break, // Keep the last concrete failure for the caller.
+        }
+    }
+    result
+}
+
+pub(crate) async fn check_saved_account_server(client: &Client) -> Result<()> {
+    retry_saved_discovery("hagency_discovery", || require_hagency(client)).await?;
+    retry_saved_discovery("oauth_metadata", || oauth_login_methods(client)).await?;
+    Ok(())
 }
 
 pub(crate) fn validate_oauth_origin(origin: &Url) -> Result<()> {
@@ -595,7 +642,14 @@ mod tests {
                     received.lock().unwrap().push((route.clone(), json.clone()));
                     let mut status = "200 OK";
                     let response = if route.contains("/createRoom ") {
-                        serde_json::json!({"room_id":"!plain:localhost"})
+                        // A room created with an encryption state event is the encrypted fixture room.
+                        if json["initial_state"].as_array().is_some_and(|s| s.iter().any(|e| e["type"] == "m.room.encryption")) {
+                            serde_json::json!({"room_id":"!secret:localhost"})
+                        } else {
+                            serde_json::json!({"room_id":"!plain:localhost"})
+                        }
+                    } else if route.contains("/rooms/!secret:localhost/state/m.room.encryption/") {
+                        serde_json::json!({"algorithm":"m.megolm.v1.aes-sha2"})
                     } else if route.contains("/state/m.room.encryption/") {
                         status = "404 Not Found";
                         serde_json::json!({"errcode":"M_NOT_FOUND","error":"No encryption state"})
@@ -682,6 +736,34 @@ mod tests {
             route.starts_with("POST ") && route.contains("/invite ")
                 && body["user_id"] == "@guest:localhost"));
         assert!(!requests.iter().any(|(route, _)| route.contains("/room_keys/")));
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_room_invitation_goes_through_the_history_sharing_invite_once() {
+        // Without a cross-signing identity the SDK skips sharing and invites directly.
+        // The fallback after a failed share is covered in utils::invite_history_tests.
+        use matrix_sdk::ruma::{api::client::room::create_room::v3::Request, events::room::encryption::RoomEncryptionEventContent, serde::Raw, events::InitialStateEvent};
+        let server = Server::new();
+        let client = Client::builder()
+            .homeserver_url(&server.url)
+            .with_enable_share_history_on_invite(true)
+            .request_config(RequestConfig::new().retry_limit(0))
+            .build().await.unwrap();
+        client.matrix_auth().login_username("fixture", "fixture").send().await.unwrap();
+        let mut request = Request::new();
+        request.initial_state = vec![Raw::new(&InitialStateEvent::with_empty_state_key(
+            RoomEncryptionEventContent::with_recommended_defaults(),
+        )).unwrap().cast_unchecked()];
+        let room = client.create_room(request).await.unwrap();
+        let history = crate::utils::invite_room_member(&room, matrix_sdk::ruma::user_id!("@guest:localhost"))
+            .await.unwrap();
+        // Without an identity the SDK skipped sharing; the result says only that the invitation went out.
+        assert_eq!(history, crate::utils::InviteHistory::Sent);
+        let requests = server.requests.lock().unwrap();
+        let invites = requests.iter().filter(|(route, body)|
+            route.starts_with("POST ") && route.contains("!secret:localhost/invite ")
+                && body["user_id"] == "@guest:localhost").count();
+        assert_eq!(invites, 1, "{requests:#?}");
     }
 
     #[tokio::test]

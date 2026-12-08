@@ -84,8 +84,19 @@ for state in ["legacy","recovery_required","untrusted"] {
 }
 A.onboarding_received({state:"active" canReview:true}) assert(H.onboarding==nil)
 A.onboarding_received({state:"uninitialized" canReview:true grantReviewAvailable:true}) assert(H.onboarding==nil)
+A.onboarding_received({state:"uninitialized" canReview:true deviceReauthorizationRequired:true}) assert(H.onboarding==nil)
+A.onboarding_received({state:"active" canReview:false grantReviewAvailable:true deviceReauthorizationRequired:true}) assert(H.onboarding==nil)
 A.onboarding_received({state:"active" canReview:false})
-assert(H.onboarding.state=="active" && !H.onboarding.grantReviewAvailable && H.onboarding.grantIntents.len()==0)
+assert(H.onboarding.state=="active" && !H.onboarding.grantReviewAvailable && !H.onboarding.deviceReauthorizationRequired && H.onboarding.grantIntents.len()==0)
+A.onboarding_received({state:"active" canReview:false grantReviewAvailable:false deviceReauthorizationRequired:true})
+assert(H.onboarding.state=="active" && !H.onboarding.grantReviewAvailable && H.onboarding.deviceReauthorizationRequired)
+'''),
+ 'device_reauthorization_handoff': ('H.onboarding=native native.state="active" native.canReview=false native.grantReviewAvailable=false native.deviceReauthorizationRequired=true', '''
+assert(button("onboarding_review")==nil && button("onboarding_reauthorize")!=nil)
+button("onboarding_reauthorize").on_click()
+assert(H.calls.len()==1 && H.calls[0].service=="hagency.onboarding.review" && H.calls[0].args.to_json()=={}.to_json())
+H.callback({state:"active"})
+assert(H.calls.len()==2 && H.calls[1].service=="hagency.onboarding.status")
 '''),
 }
 
@@ -98,7 +109,7 @@ def main():
     source=(APP/'bundle/main.splash').read_text()
     helpers=source[source.index('A.onboarding_reason = fn('):source.index('A.readmission_enabled = fn(')]
     start=source.index('        if H.page == "onboarding" {')
-    page=source[start:source.index('        if H.page == "provider_accounts" ||',start)]
+    page=source[start:source.index('        if H.page == "provider_account" {',start)]
     results=[]
     for language in ('en','zh-CN'):
         for name,(setup,checks) in CASES.items():

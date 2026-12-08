@@ -35,7 +35,7 @@ impl ScriptHook for MiniAppNumberInput {
             self.view.text_input(cx,ids!(input)).set_is_read_only(cx,self.is_read_only);
             self.view.text_input(cx,ids!(input)).set_empty_text(cx,self.empty_text.clone());
             self.view.label(cx,ids!(unit)).set_visible(cx,self.millions || self.wan);
-            if self.wan {self.view.label(cx,ids!(unit)).set_text(cx,"万 token");}
+            if self.wan {self.view.label(cx,ids!(unit)).set_text(cx,if crate::i18n::language()==crate::i18n::Language::Chinese {"万 token"} else {"10K tokens"});}
             self.sync_steps(cx);
         });
     }
@@ -605,9 +605,105 @@ impl Widget for MiniAppPageScroll {
         ScriptAsyncResult::MethodNotFound
     }
 }
+
+/// A menu or tip that floats over the page, opened by the page's own state.
+/// A page draws from its state on every render, so `open` is that state, and
+/// only a change to it acts: a render that still carries an old `true` cannot
+/// reopen what the operator has just closed. The operator's own closes
+/// (Escape, a press outside, a press on the anchor) come back through
+/// `on_toggle(false)`, for the page to forget the menu too.
+///
+/// While it is open the engine Popover turns every other press away with a
+/// plain sweep lock, which nothing takes back if the widget goes away still
+/// open: a reply that renders the menu's row away, or a move to another page,
+/// would leave the whole window deaf. The adapter holds that lock as a scoped
+/// one, which ends with the adapter, or once the anchor is no longer drawn.
+#[derive(Script, Widget)]
+pub struct MiniAppPullDown {
+    #[source] source: ScriptObjectRef,
+    #[deref] popover: Popover,
+    #[live] open: bool,
+    #[live] on_toggle: Option<ScriptFnRef>,
+    /// The `open` the page last set.
+    #[rust] asked: bool,
+    /// Whether the page knows it open: a change the page did not make is the
+    /// operator's, and is reported.
+    #[rust] shown: bool,
+    /// Asked to open before the anchor was ever drawn: the Popover would lock
+    /// an area that does not exist yet, so it opens in the frame after the
+    /// anchor's first draw.
+    #[rust] pending: bool,
+    #[rust] pending_frame: NextFrame,
+    #[rust] lock: Option<makepad_widgets::makepad_platform::event::SweepLock>,
+}
+impl ScriptHook for MiniAppPullDown {
+    fn on_after_apply(&mut self, vm: &mut ScriptVm, _: &Apply, _: &mut Scope, _: ScriptValue) {
+        if self.open != self.asked {
+            self.asked = self.open;
+            self.follow(vm.cx_mut());
+        }
+    }
+}
+impl MiniAppPullDown {
+    fn follow(&mut self, cx: &mut Cx) {
+        self.pending = false;
+        if !self.asked {
+            self.popover.close(cx);
+        } else if self.popover.area().is_valid(cx) {
+            self.popover.open(cx);
+        } else {
+            self.pending = true;
+            self.popover.redraw(cx);
+        }
+        self.shown = self.popover.is_open();
+        self.settle(cx);
+    }
+    /// Turn the Popover's plain lock into a scoped one while it is open (it
+    /// takes the plain one again around every dispatch to its content), and
+    /// let go once it is closed.
+    fn settle(&mut self, cx: &mut Cx) {
+        if !self.popover.is_open() {
+            self.lock = None;
+            return;
+        }
+        if self.lock.as_ref().is_some_and(|lock| lock.is_active()) {
+            return;
+        }
+        let area = self.popover.area();
+        if cx.sweep_lock_area() == Some(area) {
+            cx.sweep_unlock(area);
+            self.lock = cx.acquire_sweep_lock(area);
+        }
+    }
+}
+impl Widget for MiniAppPullDown {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if self.pending && self.pending_frame.is_event(event).is_some()
+            && self.popover.area().is_valid(cx) {
+            self.follow(cx);
+        }
+        self.popover.handle_event(cx, event, scope);
+        self.settle(cx);
+        let open = self.popover.is_open();
+        if open != self.shown {
+            self.shown = open;
+            if let Some(handler) = self.on_toggle.clone() {
+                cx.widget_to_script_call(self.widget_uid(), NIL, self.source.clone(), handler,
+                    &[ScriptValue::from_bool(open)]);
+            }
+        }
+    }
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let step = self.popover.draw_walk(cx, scope, walk);
+        if self.pending && step.is_done() {
+            self.pending_frame = cx.new_next_frame();
+        }
+        step
+    }
+}
 script_mod! {
         use mod.prelude.widgets.*
-        mod.widgets.RinxAmountSlider = set_type_default() do #(MiniAppAmountSlider::register_widget(vm)) {
+        mod.widgets.RinxAmountSlider =set_type_default() do #(MiniAppAmountSlider::register_widget(vm)) {
             // The whole chain, nearest first; see RinxKeyButton below.
             ..mod.widgets.Slider,
             ..mod.widgets.SliderFlat,
@@ -722,6 +818,68 @@ mod.widgets.RinxProgress = mod.widgets.RinxAmountSlider{height:8 enabled:false
                 page := View {width: Fill height: Fit flow: Down spacing: 16}
             }
         }
+        // A menu or tip over the page, opened by the page's state; see
+        // MiniAppPullDown. The flat popover is its whole chain (see
+        // RinxKeyButton). The panel is exactly as wide as what opens it, the
+        // whole row or bar, so the content's insets are the row's and its text
+        // starts where the page's does. It is the card's colour (one step
+        // lighter in dark mode, as menus are there, on a hairline). Its shadow
+        // falls only below it: the shadow's box is pulled in at the sides by
+        // the blur, so a panel as wide as its card casts nothing beside it,
+        // where a grey edge would stand next to every line it covers. In light
+        // mode that shadow is its edge, with no hairline.
+        //
+        // The engine lays a panel out 48 points in from the corner of an
+        // overlay the window's size, then moves it into place, and the window's
+        // edge, where that overlay cuts, moves with it: a panel wider than the
+        // window less 48 loses its right side, as a full-width row's does in a
+        // narrow window. So the panel's own rect starts 10 points in from its
+        // content (the negative left padding), and its box is drawn from the
+        // content's edge. Placed by its right end, the panel still meets the
+        // row's edges, and the cut falls 10 points further out. A press on
+        // those first 10 points, the row's empty inset, closes it as one
+        // outside it does.
+        mod.widgets.RinxPullDown = set_type_default() do #(MiniAppPullDown::register_widget(vm)) {
+            ..mod.widgets.PopoverFlat,
+            trigger: mod.widgets.Manual
+            placement: mod.widgets.BottomEnd
+            open: false
+            offset: 6
+            match_anchor_width: true
+            panel_padding: Inset{left: -10 right: 0 top: 6 bottom: 6}
+            draw_panel +: {
+                color: if mod.widgets.RINX_DARK {mod.widgets.RINX_FIELD} else {mod.widgets.RINX_SURFACE}
+                border_color: mod.widgets.RINX_BORDER
+                border_size: if mod.widgets.RINX_DARK {1.0} else {0.0}
+                border_radius: 12.0
+                shadow_color: if mod.widgets.RINX_DARK {#x00000099} else {#x0000002e}
+                shadow_radius: 16.0
+                shadow_offset: vec2(0.0, 6.0)
+                pixel: fn() {
+                    let p = self.pos * self.quad_size + self.quad_shift
+                    // How far the content starts left of the rect: the
+                    // padding's left, negated.
+                    let hang = 10.0
+                    let inner = self.rect_size + vec2(hang, 0.0) - vec2(self.border_size * 2.0)
+                    let radius = max(1.0, self.border_radius)
+                    let sdf = Sdf2d.viewport(p)
+                    sdf.box(self.border_size - hang, self.border_size, inner.x, inner.y, radius)
+                    let pull = self.shadow_radius
+                    let shade = Sdf2d.viewport(p - self.shadow_offset)
+                    shade.box(self.border_size - hang + pull, self.border_size, max(inner.x - pull * 2.0, 1.0), inner.y, radius)
+                    if sdf.shape > -1.0 {
+                        let sigma = max(self.shadow_radius * 0.5, 0.001)
+                        let v = 1.0 / (1.0 + exp(clamp(1.702 * (shade.shape - self.border_size) / sigma, -30.0, 30.0)))
+                        sdf.clear(self.shadow_color * v)
+                    }
+                    sdf.fill_keep(self.color)
+                    if self.border_size > 0.0 {
+                        sdf.stroke(self.border_color, self.border_size)
+                    }
+                    return sdf.result
+                }
+            }
+        }
         mod.rinx_icons = {
             hagency: crate_resource("self://resources/icons/hagency-network.svg")
             projects: crate_resource("self://resources/icons/hagency-project.svg")
@@ -767,4 +925,28 @@ mod.widgets.RinxProgress = mod.widgets.RinxAmountSlider{height:8 enabled:false
             pause: crate_resource("self://resources/icons/service_pause.svg")
             wallet: crate_resource("self://resources/icons/add_wallet.svg")
         }
+        // The twenty faces a coding agent can wear, drawn in their own colours.
+        // The Hagency bundle picks one by its place in this list.
+        mod.rinx_avatars = [
+            crate_resource("self://resources/avatars/cat.svg")
+            crate_resource("self://resources/avatars/dog.svg")
+            crate_resource("self://resources/avatars/fox.svg")
+            crate_resource("self://resources/avatars/panda.svg")
+            crate_resource("self://resources/avatars/bear.svg")
+            crate_resource("self://resources/avatars/rabbit.svg")
+            crate_resource("self://resources/avatars/koala.svg")
+            crate_resource("self://resources/avatars/tiger.svg")
+            crate_resource("self://resources/avatars/lion.svg")
+            crate_resource("self://resources/avatars/frog.svg")
+            crate_resource("self://resources/avatars/pig.svg")
+            crate_resource("self://resources/avatars/chick.svg")
+            crate_resource("self://resources/avatars/penguin.svg")
+            crate_resource("self://resources/avatars/owl.svg")
+            crate_resource("self://resources/avatars/monkey.svg")
+            crate_resource("self://resources/avatars/mouse.svg")
+            crate_resource("self://resources/avatars/octopus.svg")
+            crate_resource("self://resources/avatars/whale.svg")
+            crate_resource("self://resources/avatars/robot.svg")
+            crate_resource("self://resources/avatars/dino.svg")
+        ]
 }

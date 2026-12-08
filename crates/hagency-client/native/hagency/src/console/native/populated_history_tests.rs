@@ -17,6 +17,36 @@ fn snapshots(path:&std::path::Path)->Vec<(String,Vec<Vec<String>>)> {
 #[tokio::test]
 async fn native_populated_current_account_history_pagination_owner_guard_and_restart() {
     let (mut f,original)=fixture().await;
+    // Isolate synthetic resource_binding history from any real local coding-agent
+    // CLI auto-discovered on the host machine.
+    #[cfg(feature = "resource-adoption")]
+    {
+        let console = &f.owner.0.host.console;
+        let device = console.authorized_device().await.unwrap();
+        let root = console.0.server_login.state_directory().unwrap();
+        crate::console::owner_provider::record_disconnected(
+            &root,
+            device.origin(),
+            device.issuer(),
+            device.subject(),
+            device.owner_mxid(),
+        );
+        for kind in [
+            hagency_agent_local::runtime::Kind::Claude,
+            hagency_agent_local::runtime::Kind::Octos,
+            hagency_agent_local::runtime::Kind::Antigravity,
+        ] {
+            crate::console::owner_provider::external::record_disconnection(
+                &root,
+                device.origin(),
+                device.issuer(),
+                device.subject(),
+                device.owner_mxid(),
+                kind,
+            )
+            .unwrap();
+        }
+    }
     let database=f._root.path().join("registry/domain.sqlite3");
     let scope=f.transport.scope(Permission::PublishGrants).await.unwrap();
     let id=original.clone();

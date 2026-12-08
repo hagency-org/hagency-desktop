@@ -65,8 +65,12 @@ impl NativeManagement {
         let result = crate::console::owner_provider::identity::verify_runtime(
             &self.owner.0.host.console,
             raw_cookie,
-            if runtime == ManagementRuntime::Claude { hagency_agent_local::runtime::Kind::Claude }
-            else { hagency_agent_local::runtime::Kind::Codex },
+            match runtime {
+                ManagementRuntime::Claude => hagency_agent_local::runtime::Kind::Claude,
+                ManagementRuntime::Antigravity => hagency_agent_local::runtime::Kind::Antigravity,
+                ManagementRuntime::Codex => hagency_agent_local::runtime::Kind::Codex,
+                ManagementRuntime::Octos => hagency_agent_local::runtime::Kind::Octos,
+            },
         )
         .await;
         let (fresh, live) = self.authorized().await?;
@@ -119,29 +123,6 @@ impl NativeManagement {
         }
         result.map(ResourceWitness::Octos)
     }
-    pub(super) async fn namespace_provider(
-        &self,
-        namespace: &hagency_store::owner_resources::ResourceNamespace,
-        deadline: std::time::Instant,
-    ) -> Result<VerifiedProviderAccount, NativeError> {
-        namespace.check().await.map_err(super::management::store_error)?;
-        let (proof, _) = self.observe_account_namespace(namespace.launch(), deadline).await?;
-        namespace.check().await.map_err(super::management::store_error)?;
-        Ok(proof)
-    }
-    pub(super) async fn observe_account_namespace(
-        &self, launch: &hagency_store::ManagedLaunch, deadline: std::time::Instant,
-    ) -> Result<(VerifiedProviderAccount, super::super::owner_provider::ProviderStatus), NativeError> {
-        #[cfg(test)]
-        let fixture=self.owner.0.account_logins.executable.lock().unwrap().clone();
-        #[cfg(test)]
-        let executable=match fixture {Some(p)=>p,None=>super::super::owner_provider::executable().map_err(|e|failure(e.status,e.code))?};
-        #[cfg(not(test))]
-        let executable=super::super::owner_provider::executable().map_err(|e|failure(e.status,e.code))?;
-        super::super::owner_provider::managed::inspect_resource(
-            launch,&self.owner.0.host.console.0.owner_provider,&executable,deadline,
-        ).await.map_err(|e|failure(e.status,e.code))
-    }
     pub(super) async fn verified_resource_provider_account(
         &self,
         registry: &hagency_store::owner_resources::OwnerResourceRegistry,
@@ -150,26 +131,22 @@ impl NativeManagement {
         resource: String,
         revision: String,
     ) -> Result<VerifiedProviderAccount, NativeError> {
-        let namespace=registry.resource_namespace(profile,resource,revision).await.map_err(super::management::store_error)?;
-        let Some(namespace)=namespace else {
-            if runtime!=ManagementRuntime::Claude {return self.verified_provider_account(runtime).await}
-            // A Claude resource has no sign-in folder: it is the owner's
-            // connected configuration, observed as the shared launch does.
-            let _guard=self.owner.0.calls.lock().await;
-            let (context,session)=self.authorized().await?;
-            for p in [Permission::ReadProviders,Permission::ConnectProviders] {session.authorize(&context,p).map_err(super::management::store_error)?;}
-            let result=self.claude_resource_proof(&context,&session).await;
-            let (fresh,live)=self.authorized().await?;
-            if fresh!=context {return Err(failure(401,"management_scope_changed"));}
-            for p in [Permission::ReadProviders,Permission::ConnectProviders] {live.authorize(&context,p).map_err(super::management::store_error)?;}
-            return result;
-        };
-        if runtime!=ManagementRuntime::Codex {return Err(failure(409,"provider_identity_unavailable"));}
+        // A pool bound to a retired separate Codex sign-in folder is refused,
+        // never observed as the owner's own account.
+        registry.check_sign_in(profile,resource,revision).await.map_err(super::management::store_error)?;
+        if !matches!(runtime, ManagementRuntime::Claude | ManagementRuntime::Antigravity) {
+            return self.verified_provider_account(runtime).await;
+        }
+        // Claude and Antigravity resources have no separate sign-in folder:
+        // they use the owner's connected local configuration.
         let _guard=self.owner.0.calls.lock().await;
         let (context,session)=self.authorized().await?;
         for p in [Permission::ReadProviders,Permission::ConnectProviders] {session.authorize(&context,p).map_err(super::management::store_error)?;}
-        let deadline=session.valid_until().min(std::time::Instant::now()+std::time::Duration::from_secs(30));
-        let result=self.namespace_provider(&namespace,deadline).await;
+        let result=if runtime==ManagementRuntime::Antigravity {
+            self.antigravity_resource_proof(&context,&session).await
+        } else {
+            self.claude_resource_proof(&context,&session).await
+        };
         let (fresh,live)=self.authorized().await?;
         if fresh!=context {return Err(failure(401,"management_scope_changed"));}
         for p in [Permission::ReadProviders,Permission::ConnectProviders] {live.authorize(&context,p).map_err(super::management::store_error)?;}
@@ -184,7 +161,7 @@ impl NativeManagement {
         &self, context:&hagency_store::management::HostContext,
     )->Result<super::super::owner_provider::ProviderPaths,NativeError> {
         let device=self.owner.0.host.console.authorized_device().await
-            .map_err(|_|failure(401,"owner_authorization_required"))?;
+            .map_err(crate::console::proof_refused(failure, 401, "owner_authorization_required"))?;
         device.bearer().map_err(|_|failure(401,"owner_authorization_required"))?;
         self.check_observation_device(context,&device)?;
         // Same authenticated original profile and saved provider selection as
@@ -195,8 +172,9 @@ impl NativeManagement {
             .map_err(|e|failure(e.status,e.code))
     }
 
-    /// Daemon-only read observation, bound to the current local resource and
-    /// its original managed account namespace. Never opens an ambient home.
+    /// Daemon-only read observation of the current local resource's quota, on
+    /// the owner's own Codex home that the owner chose to connect. Never opens
+    /// an ambient home.
     #[cfg(any(unix, test))]
     pub(crate) async fn refresh_resource_quota(
         &self, resource:&hagency_store::management::ResourceSummary,
@@ -209,38 +187,32 @@ impl NativeManagement {
             let telemetry=self.owner.telemetry();
             telemetry.forget_current_account(&resource.id);
             // A background read must not hold the global command mutex.
-            // Namespace/session gates are rechecked after the bounded probe;
+            // Sign-in and session gates are rechecked after the bounded probe;
             // provider TaskCustody owns child cleanup during owner shutdown.
             let (context,session)=self.authorized().await?;
             let (registry,profile)=session.resource_observation_registry(&context).map_err(super::management::store_error)?;
-            let namespace=registry.resource_namespace(profile.clone(),resource.id.clone(),resource.revision.clone()).await
+            registry.check_sign_in(profile.clone(),resource.id.clone(),resource.revision.clone()).await
                 .map_err(super::management::store_error)?;
-            let original=if namespace.is_none() {Some(self.original_quota_paths(&context).await?)} else {None};
+            let original=self.original_quota_paths(&context).await?;
             let deadline=session.valid_until().min(std::time::Instant::now()+std::time::Duration::from_secs(30));
             #[cfg(test)]
-            let fixture=self.owner.0.account_logins.executable.lock().unwrap().clone();
+            let fixture=self.owner.0.codex_executable.lock().unwrap().clone();
             #[cfg(test)]
             let executable=match fixture {Some(path)=>path,None=>super::super::owner_provider::executable().map_err(|e|failure(e.status,e.code))?};
             #[cfg(not(test))]
             let executable=super::super::owner_provider::executable().map_err(|e|failure(e.status,e.code))?;
-            let (observation,proof)=match (&namespace,&original) {
-                (Some(namespace),_)=>super::super::owner_provider::managed::inspect_quota(namespace.launch(),&self.owner.0.host.console.0.owner_provider,&executable,deadline).await,
-                (None,Some(paths))=>super::super::owner_provider::managed::inspect_original_quota(paths,&self.owner.0.host.console.0.owner_provider,&executable,deadline).await,
-                _=>return Err(failure(409,"resource_namespace_required")),
-            }.map_err(|e|failure(e.status,e.code))?;
-            if let Some(namespace)=&namespace {namespace.check().await.map_err(super::management::store_error)?;}
+            let (observation,proof)=super::super::owner_provider::managed::inspect_original_quota(&original,&self.owner.0.host.console.0.owner_provider,&executable,deadline).await
+                .map_err(|e|failure(e.status,e.code))?;
             let (fresh,live)=self.authorized().await?;
             if fresh!=context {return Err(failure(401,"management_scope_changed"));}
             for permission in [Permission::ReadResources,Permission::ReadProviders] {live.authorize(&context,permission).map_err(super::management::store_error)?;}
-            if let Some(original)=original {
-                let current=self.original_quota_paths(&context).await?;
-                if original.home!=current.home || original.codex_home!=current.codex_home
-                    || original.shared!=current.shared || original.credential_ref!=current.credential_ref
-                    || registry.resource_namespace(profile.clone(),resource.id.clone(),resource.revision.clone()).await
-                        .map_err(super::management::store_error)?.is_some() {
-                    return Err(failure(409,"provider_account_changed"));
-                }
+            let current=self.original_quota_paths(&context).await?;
+            if original.home!=current.home || original.codex_home!=current.codex_home
+                || original.shared!=current.shared || original.credential_ref!=current.credential_ref {
+                return Err(failure(409,"provider_account_changed"));
             }
+            registry.check_sign_in(profile.clone(),resource.id.clone(),resource.revision.clone()).await
+                .map_err(super::management::store_error)?;
             // Read-only canonical binding rejects a different stable account,
             // revoked access, or changed definition even if the probe itself
             // observed internally consistent provider metadata.

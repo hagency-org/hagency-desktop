@@ -54,11 +54,32 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Codes that resolve without owner action. A root still locked by another
-/// process appears as `native_owner_state_unavailable`.
-pub(crate) fn retryable(code: &str) -> bool {
-    code.ends_with("_unavailable")
-        || matches!(code, "server_unavailable" | "source_root_changed" | "native_owner_drain_required")
+/// Whether a failed opening of the owner is asked again, after a wait that
+/// grows to a minute. A failure is read first by the one table, `said()`:
+/// one that was not asked, or got no answer, is asked again, as a busy store
+/// (`management_capacity`) or a store write whose outcome is not known. One
+/// whose scope was replaced is not: the opening has just taken a fresh scope,
+/// and a step refused under it would be refused again.
+///
+/// Then by the opening's own table, which asks again failures that `said()`
+/// reads as decided, because the step asked again at once gets the same
+/// answer, but that pass with time and no act of the owner's. Only the whole
+/// opening is asked again for them, after its cleanup, never the step that
+/// got one. A code named unavailable, as a root still locked by another
+/// process (`native_owner_state_unavailable`); a source root that changed
+/// during the opening; a drain still running; and a clock ahead of the
+/// server's by the whole window, which needs the owner to set it, but
+/// nothing was refused: the sign-in is asked again and passes once the clock
+/// is set, while the code says to set it. A refusal of the owner's sign-in
+/// (`sign_in_required`, `device_authorization_required`) is in neither.
+pub(crate) fn retryable(error: &NativeError) -> bool {
+    use crate::console::native::Said;
+    matches!(error.said(), Said::NotAsked | Said::NoAnswer)
+        || error.code.ends_with("_unavailable")
+        || matches!(
+            error.code.as_str(),
+            "source_root_changed" | "native_owner_drain_required" | "execution_clock_ahead"
+        )
 }
 
 #[derive(Default)]
@@ -562,6 +583,7 @@ impl Inner {
             if lock(&self.registered).is_some() {return Err(OpenError::Terminal("native_owner_drain_required".into()));}
         }
         self.set_phase(Phase::Starting, None);
+        *lock(&self.health) = None;
         let custody = SdkCustody::restore(&self.home.join(super::MATRIX), &enrollment.origin, &enrollment.owner)
             .await
             .map_err(|e| match e {
@@ -576,7 +598,7 @@ impl Inner {
             Ok(opened) => opened,
             Err(error) => {
                 self.cleanup_registered().await;
-                return Err(if retryable(&error.code) {
+                return Err(if retryable(&error) {
                     OpenError::Retry(error.code)
                 } else {
                     OpenError::Terminal(error.code)
@@ -810,6 +832,7 @@ impl Inner {
         }
         match result {
             Ok(()) => {
+                *lock(&self.health) = None;
                 self.set_phase(Phase::Stopped, None);
                 self.event(ActivityState::Succeeded, "Hosting stopped", "Workers drained and the owner root was released.");
             }
@@ -845,7 +868,6 @@ fn drain_detail(code: &str) -> &'static str {
         "native_provider_drain_unknown" => "native_provider_drain_unknown",
         "native_shared_execution_drain_unknown" => "native_shared_execution_drain_unknown",
         "native_managed_runtime_drain_unknown" => "native_managed_runtime_drain_unknown",
-        "native_account_login_drain_unknown" => "native_account_login_drain_unknown",
         other => static_code(other),
     }
 }
@@ -983,7 +1005,7 @@ async fn read_dashboard(manager: &crate::native_owner::NativeManagement, owner: 
     let requests = pages(manager, |after| C::PoolAgents { after, pool_id: None, needs_my_action: false }).await;
     let decisions = pages(manager, |after| C::PoolAgents { after, pool_id: None, needs_my_action: true }).await;
     let approvals = manager
-        .central(C::SharedApprovals { room_id: None })
+        .central(C::SharedApprovals { room_id: None, execution_thread: None, room_allowance_after: None })
         .await
         .ok()
         .and_then(|v| v["approvals"].as_array().map(|rows| rows.iter().filter(|r| r["canDecide"] == true).count() as u64));
@@ -1075,6 +1097,9 @@ impl Runtime for OwnerRuntime {
             use super::enrollment_rpc::Call;
             if let Call::Status{id}=call{return lock(&self.inner.enrollment_flow).get(&id).map_err(str::to_owned)}
             let Call::Start{origin,owner,display_name}=&call else{unreachable!()};
+            if !super::accounts::accepts(&self.inner.home, origin, owner) {
+                return Err("daemon_owner_scope_mismatch".into());
+            }
             if let Some(current)=lock(&self.inner.enrollment).as_ref()
                 && (!super::same_origin(origin,&current.origin)||owner!=&current.owner) {return Err("daemon_owner_scope_mismatch".into())}
             let (workflow,start)=lock(&self.inner.enrollment_flow).begin(&id,&call).map_err(str::to_owned)?;
@@ -1465,11 +1490,30 @@ mod tests {
 
     #[test]
     fn retry_classification_waits_for_a_busy_root_but_not_for_authority() {
-        assert!(retryable("native_owner_state_unavailable"));
-        assert!(retryable("matrix_authorization_unavailable"));
-        assert!(retryable("server_unavailable"));
-        for code in ["matrix_authorization_required", "matrix_account_mismatch", "current_profile_scope_changed", "native_resume_revoked"] {
-            assert!(!retryable(code), "{code}");
+        let failed = |status: u16, code: &str| NativeError { status, code: code.into() };
+        assert!(retryable(&failed(409, "native_owner_state_unavailable")));
+        assert!(retryable(&failed(503, "matrix_authorization_unavailable")));
+        assert!(retryable(&failed(503, "server_unavailable")));
+        // Until the clock is set; it was `authorization_time_window_unavailable`.
+        assert!(retryable(&failed(409, "execution_clock_ahead")));
+        // What the one table reads as not asked or without an answer is no
+        // refusal at the opening either. A busy store, or a store write whose
+        // outcome is not known, failed hosting until it was started again.
+        assert!(retryable(&failed(503, "management_capacity")));
+        assert!(retryable(&failed(409, "management_outcome_unknown")));
+        assert!(retryable(&failed(401, "server_request_failed")));
+        assert!(retryable(&failed(502, "fixture_gateway_error")));
+        for code in [
+            "management_access_required",
+            "matrix_authorization_required",
+            "matrix_account_mismatch",
+            "current_profile_scope_changed",
+            "native_resume_revoked",
+            "sign_in_required",
+            "device_authorization_required",
+            "daemon_stopping",
+        ] {
+            assert!(!retryable(&failed(401, code)), "{code}");
         }
         assert_eq!(static_code("/Users/x/.codex/auth.json secret"), "native_owner_drain_required");
     }

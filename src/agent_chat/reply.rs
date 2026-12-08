@@ -50,10 +50,10 @@ pub fn event_is_live(event: &EventTimelineItem) -> bool {
 }
 
 #[derive(Default)]
-struct ExpandedReplies(HashSet<String>);
+struct CollapsedReplies(HashSet<String>);
 
 pub fn clear_session(cx: &mut Cx) {
-    cx.global::<ExpandedReplies>().0.clear();
+    cx.global::<CollapsedReplies>().0.clear();
 }
 
 pub fn event_is_fresh(event: &EventTimelineItem) -> bool {
@@ -179,8 +179,9 @@ impl AgentReply {
         for (path, label) in [
             (ids!(answer_actions.answer_copy), "Copy"),
             (ids!(answer_actions.answer_forward), "Forward answer"),
-            (ids!(answer_actions.answer_markdown), "Save Markdown"),
-            (ids!(answer_actions.answer_pdf), "Export PDF"),
+            (ids!(answer_actions.answer_markdown), "View as Markdown"),
+            // Where this computer shows no PDF, the button saves one, as it always did.
+            (ids!(answer_actions.answer_pdf), if crate::shared::attachment_download::DownloadKind::Pdf.can_preview() { "View as PDF" } else { "Export PDF" }),
         ] {
             if let Some(mut button) = self.view.navigation_bar_button(cx, path).borrow_mut() {
                 button.set_tooltip_text(crate::i18n::tr(label));
@@ -189,8 +190,8 @@ impl AgentReply {
         let preview = (!active)
             .then(|| fold_preview(&self.reveal.target))
             .flatten();
-        let expanded = cx.global::<ExpandedReplies>().0.contains(&self.identity);
-        let folded = preview.is_some() && !expanded;
+        let collapsed = cx.global::<CollapsedReplies>().0.contains(&self.identity);
+        let folded = preview.is_some() && collapsed;
         let body = if active {
             &self.reveal.target[..self.reveal.visible_bytes]
         } else if folded {
@@ -236,19 +237,22 @@ impl AgentReply {
             }
         }
         let status = self.view.label(cx, ids!(stream_status));
-        status.set_visible(cx, active || self.reveal.stalled);
-        status.set_text(
-            cx,
-            &if self.reveal.stalled {
-                crate::i18n::tr("Response paused; waiting for an update").to_owned()
-            } else {
-                format!(
-                    "{}{}",
-                    crate::i18n::tr("Receiving response"),
-                    ".".repeat(self.phase % 3 + 1)
-                )
-            },
-        );
+        let show_status = active || self.reveal.stalled;
+        status.set_visible(cx, show_status);
+        if show_status {
+            status.set_text(
+                cx,
+                &if self.reveal.stalled {
+                    crate::i18n::tr("Response paused; waiting for an update").to_owned()
+                } else {
+                    format!(
+                        "{}{}",
+                        crate::i18n::tr("Receiving response"),
+                        ".".repeat(self.phase % 3 + 1)
+                    )
+                },
+            );
+        }
     }
 }
 impl Widget for AgentReply {
@@ -272,12 +276,12 @@ impl Widget for AgentReply {
                     button.visible() && button.clicked(actions)
                 })
             {
-                let expanded = &mut cx.global::<ExpandedReplies>().0;
-                if !expanded.remove(&self.identity) {
-                    if expanded.len() >= 2048 {
-                        expanded.clear();
+                let collapsed = &mut cx.global::<CollapsedReplies>().0;
+                if !collapsed.remove(&self.identity) {
+                    if collapsed.len() >= 2048 {
+                        collapsed.clear();
                     }
-                    expanded.insert(self.identity.clone());
+                    collapsed.insert(self.identity.clone());
                 }
                 self.render(cx);
                 self.redraw(cx);
@@ -342,6 +346,13 @@ impl AgentReplyRef {
     }
     pub fn hide(&self, cx: &mut Cx) {
         if let Some(mut inner) = self.borrow_mut() {
+            if !inner.view.visible()
+                && inner.identity.is_empty()
+                && inner.timer.0 == 0
+                && inner.rendered.is_none()
+            {
+                return;
+            }
             inner.view.html_or_plaintext(cx, ids!(agent_reply_body)).clear_selection(cx);
             cx.stop_timer(inner.timer);
             inner.timer = Timer::empty();
@@ -410,16 +421,17 @@ mod tests {
         let rich=super::super::presentation::markdown_body(&body).unwrap();
         reply.populate(&mut cx,"fixture".into(),&body,Some(&rich),false,false);
         let mut inner=reply.borrow_mut().unwrap();
-        assert!(inner.view.navigation_bar_button(&mut cx,ids!(agent_reply_expand)).visible());
+        assert!(inner.view.navigation_bar_button(&mut cx,ids!(agent_reply_collapse)).visible());
+        assert!(!inner.view.navigation_bar_button(&mut cx,ids!(agent_reply_expand)).visible());
         assert!(inner.view.view(&mut cx,ids!(agent_reply_body.html_view)).visible());
         assert!(!inner.view.view(&mut cx,ids!(agent_reply_body.plaintext_view)).visible());
-        for (path, expanded) in [(ids!(agent_reply_expand), true), (ids!(agent_reply_collapse), false)] {
+        for (path, collapsed) in [(ids!(agent_reply_collapse), true), (ids!(agent_reply_expand), false)] {
             let uid = inner.view.navigation_bar_button(&mut cx, path).widget_uid();
             let actions = cx.capture_actions(|cx| cx.widget_action(uid, crate::shared::navigation_bar_button::NavigationBarButtonAction::Clicked));
             inner.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
-            assert_eq!(cx.global::<ExpandedReplies>().0.contains("fixture"), expanded);
-            assert_eq!(inner.view.navigation_bar_button(&mut cx, ids!(agent_reply_expand)).visible(), !expanded);
-            assert_eq!(inner.view.navigation_bar_button(&mut cx, ids!(agent_reply_collapse)).visible(), expanded);
+            assert_eq!(cx.global::<CollapsedReplies>().0.contains("fixture"), collapsed);
+            assert_eq!(inner.view.navigation_bar_button(&mut cx, ids!(agent_reply_expand)).visible(), collapsed);
+            assert_eq!(inner.view.navigation_bar_button(&mut cx, ids!(agent_reply_collapse)).visible(), !collapsed);
             assert!(inner.view.view(&mut cx,ids!(agent_reply_body.html_view)).visible());
             assert_eq!(inner.reveal.target,body);
         }
@@ -467,5 +479,29 @@ mod tests {
         assert!(!content_is_live(
             &serde_json::json!({"org.matrix.msc4357.live": "invalid"})
         ));
+    }
+    #[test]
+    fn hiding_an_already_hidden_reply_schedules_no_redraw() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let reply = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, {mod.widgets.AgentReply {}});
+            let widget = WidgetRef::script_from_value(vm, value);
+            widget.register_as_ui_root(vm);
+            widget.as_agent_reply()
+        });
+        reply.populate(&mut cx, "account|room|ev1".into(), "hello", None, false, false);
+        reply.hide(&mut cx);
+        cx.new_draw_event = DrawEvent::default();
+        // Repeating hide() on an already-hidden reply (as RoomScreen does for non-agent rows)
+        // must not schedule a follow-up frame.
+        reply.hide(&mut cx);
+        assert!(!cx.new_draw_event.will_redraw());
+        // Clearing selection on an unselected HtmlOrPlaintext must also schedule no redraw.
+        if let Some(inner) = reply.borrow() {
+            inner.view.html_or_plaintext(&mut cx, ids!(agent_reply_body)).clear_selection(&mut cx);
+        }
+        assert!(!cx.new_draw_event.will_redraw());
     }
 }

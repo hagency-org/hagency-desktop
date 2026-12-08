@@ -5,7 +5,7 @@
 //! No path, endpoint, credential or model mapping is accepted from a caller.
 use super::{
     AccountInventory, AccountModelQuery, AccountSummary, NamespaceEnrollment, NativeError,
-    NativeManagement, ResourceQuery, failure, management::store_error,
+    NativeManagement, failure, management::store_error,
 };
 use crate::console::owner_provider::{self, ProviderPaths};
 use hagency_agent_local::runtime::ClaudeModelChoice;
@@ -147,7 +147,11 @@ impl NativeManagement {
             let device = console
                 .authorized_device()
                 .await
-                .map_err(|_| failure(401, "owner_authorization_required"))?;
+                .map_err(crate::console::proof_refused(
+                    failure,
+                    401,
+                    "owner_authorization_required",
+                ))?;
             device
                 .bearer()
                 .map_err(|_| failure(401, "owner_authorization_required"))?;
@@ -231,33 +235,36 @@ impl NativeManagement {
         // Not connected for local Agents: there is no such account to show.
         let paths = self.claude_paths(context).await.ok()?;
         let revision = revision(&paths).ok()?;
-        let sign_in = tokio::time::timeout(
-            Duration::from_secs(8),
-            owner_provider::claude_identity::sign_in(&paths),
-        )
-        .await;
-        let readiness = match sign_in {
-            Ok(Ok(Some(true))) => "api_key",
-            Ok(Ok(Some(false))) => "subscription",
-            _ => "unknown",
+        let cache_key = super::probe_cache::claude_readiness_key(&paths, &revision);
+        let cached = self
+            .owner
+            .0
+            .provider_probe_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_claude_readiness(&cache_key, Instant::now());
+        let readiness = if let Some(readiness) = cached {
+            readiness
+        } else {
+            let sign_in = tokio::time::timeout(
+                Duration::from_secs(8),
+                owner_provider::claude_identity::sign_in(&paths),
+            )
+            .await;
+            let readiness = match sign_in {
+                Ok(Ok(Some(true))) => "api_key",
+                Ok(Ok(Some(false))) => "subscription",
+                _ => "unknown",
+            };
+            self.owner
+                .0
+                .provider_probe_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .put_claude_readiness(cache_key, readiness, Instant::now());
+            readiness
         };
-        let mut count = 0u64;
-        let mut after = String::new();
-        for _ in 0..8 {
-            let query = ResourceQuery {
-                after: after.clone(),
-                framework: Some("claude".into()),
-                ..Default::default()
-            };
-            let Ok(page) = session.resources(context, query).await else {
-                break;
-            };
-            count += page.resources.len() as u64;
-            match page.next_after {
-                Some(next) => after = next,
-                None => break,
-            }
-        }
+        let count = self.framework_resource_count(context, session, "claude").await;
         Some(AccountSummary {
             id: ACCOUNT.into(),
             kind: KIND,
@@ -313,31 +320,8 @@ impl NativeManagement {
             .claude_account(context, session)
             .await
             .ok_or_else(|| failure(404, "management_not_found"))?;
-        let query = ResourceQuery {
-            after: after.unwrap_or_default(),
-            framework: Some("claude".into()),
-            ..Default::default()
-        };
-        // A package that may not read resources still sees the account.
-        let (resources, next_after) = session
-            .resources(context, query)
+        self.framework_account_detail(context, session, account, "claude", after)
             .await
-            .map(|page| (page.resources, page.next_after))
-            .unwrap_or_default();
-        let observed_at_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
-            .ok_or_else(|| failure(503, "management_unavailable"))?;
-        let page = AccountInventory {
-            protocol: hagency_store::management::PROTOCOL,
-            observed_at_ms,
-            accounts: Vec::new(),
-            account: Some(account),
-            resources,
-            next_after,
-        };
-        self.finish(context, Ok(page), false).await
     }
 
     pub(super) async fn claude_account_models(
@@ -350,6 +334,31 @@ impl NativeManagement {
         session
             .authorize(&context, Permission::ReadAccountModels)
             .map_err(store_error)?;
+        let paths = self.claude_paths(&context).await?;
+        if revision(&paths)? != input.expected_revision {
+            return Err(failure(409, "provider_account_changed"));
+        }
+        let executable = owner_provider::external::executable(
+            hagency_agent_local::runtime::Kind::Claude,
+        )
+        .ok();
+        let cache_key = super::probe_cache::claude_models_key(
+            &paths,
+            &input.expected_revision,
+            executable.as_deref(),
+        );
+        let cached = self
+            .owner
+            .0
+            .provider_probe_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_claude_models(&cache_key, Instant::now());
+        if let Some(provider) = cached {
+            return Ok(json!({"protocol":hagency_store::management::PROTOCOL,"accountId":input.account_id,
+                "revision":input.expected_revision,"enrollmentReady":self.account_enrollment_ready(),
+                "provider":provider}));
+        }
         let deadline = session
             .valid_until()
             .min(Instant::now() + Duration::from_secs(30));
@@ -364,6 +373,12 @@ impl NativeManagement {
         live.authorize(&context, Permission::ReadAccountModels)
             .map_err(store_error)?;
         let provider = projected(&observed?, &offered);
+        self.owner
+            .0
+            .provider_probe_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .put_claude_models(cache_key, provider.clone(), Instant::now());
         Ok(json!({"protocol":hagency_store::management::PROTOCOL,"accountId":input.account_id,
             "revision":input.expected_revision,"enrollmentReady":self.account_enrollment_ready(),
             "provider":provider}))

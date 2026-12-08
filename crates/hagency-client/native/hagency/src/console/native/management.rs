@@ -183,6 +183,13 @@ impl Registry {
         sessions.retain(service::WeakManagementAuthority::is_live);
         if sessions.len() >= 16 {
             session.retire();
+            tracing::warn!(
+                origin = "host",
+                live = sessions.len(),
+                limit = 16,
+                code = "management_capacity",
+                "No management session is free"
+            );
             return Err(failure(503, "management_capacity"));
         }
         sessions.push(session.authority().downgrade());
@@ -255,6 +262,55 @@ impl PackageSessions {
             authority.retire();
         }
     }
+    /// The session a new operation runs under: the cached one while it still
+    /// serves, else one that `issue` makes. `bound` is the end of everything
+    /// the session may not outlive: the proof of identity and the package's
+    /// and the controller's deadlines.
+    fn session_until(
+        &mut self,
+        context: &service::HostContext,
+        bound: Instant,
+        now: Instant,
+        issue: impl FnOnce(Instant) -> Result<service::Session, NativeError>,
+    ) -> Result<service::Session, NativeError> {
+        let expires = bound.min(now + SESSION_TERM);
+        if let Some((_, session)) = &self.current
+            && session.is_live()
+            && session_serves(session.valid_until(), expires, bound, now)
+        {
+            return Ok(session.clone());
+        }
+        // A fresh operation uses the current authenticated deadline. Drop only
+        // the cache's strong reference; queued/in-flight copies keep their own
+        // unchanged deadline and remain revocable through the weak handles.
+        self.current.take();
+        let session = issue(expires)?;
+        self.issued.push(session.authority().downgrade());
+        self.current = Some((context.clone(), session.clone()));
+        Ok(session)
+    }
+}
+
+/// The longest a management session lasts, whatever the proof behind it.
+const SESSION_TERM: Duration = Duration::from_secs(60);
+/// How long a session cut to `SESSION_TERM` serves new operations before the
+/// next one is issued.
+const SESSION_REUSE: Duration = Duration::from_secs(30);
+
+/// Whether the cached session serves an operation that may run until
+/// `expires`, the nearer of `bound` and `SESSION_TERM` from `now`.
+///
+/// While `bound` is the nearer end, every call under one proof of identity
+/// computes the same end and shares the session; a new proof gets a new one.
+/// When the term is the nearer end (a proof longer than the term, as under a
+/// two-minute authorization window), the end moves with the clock, no two
+/// calls agree, and each would issue a session of its own until the sixteen
+/// that the registry admits are all alive. Such a session is kept for
+/// `SESSION_REUSE` instead: it ends no later than `bound` allows, and at
+/// least the rest of its term is left to the operation.
+fn session_serves(session_until: Instant, expires: Instant, bound: Instant, now: Instant) -> bool {
+    session_until == expires
+        || (session_until <= bound && session_until + SESSION_REUSE >= now + SESSION_TERM)
 }
 
 pub struct NativeManagement {
@@ -290,7 +346,7 @@ impl NativeOwner {
             .console
             .authorized_device()
             .await
-            .map_err(|_| failure(401, "owner_authorization_required"))?;
+            .map_err(crate::console::proof_refused(failure, 401, "owner_authorization_required"))?;
         device
             .bearer()
             .map_err(|_| failure(401, "owner_authorization_required"))?;
@@ -416,6 +472,26 @@ impl NativeManagement {
         Ok(())
     }
 
+    /// The end of the authority this package acts under: the proof of its
+    /// device, its own deadline and its controller's. A management session
+    /// ends sooner and is taken again for every step.
+    pub(super) fn authority_end(
+        &self,
+        device: &crate::console::AuthorizedDevice,
+    ) -> Result<Instant, NativeError> {
+        let package = self
+            .session
+            .lock()
+            .map_err(|_| failure(503, "management_unavailable"))?
+            .deadline;
+        self.bounded(device.valid_until(), package)
+    }
+    fn bounded(&self, proof: Instant, package: Option<Instant>) -> Result<Instant, NativeError> {
+        let mut bound = proof;
+        if let Some(deadline) = package { bound = bound.min(deadline); }
+        if let Some(deadline) = self.controller_deadline()? { bound = bound.min(deadline); }
+        Ok(bound)
+    }
     fn controller_deadline(&self) -> Result<Option<Instant>, NativeError> {
         let bound = self.controller_lifetime.lock().map_err(|_| failure(503,"management_unavailable"))?;
         match bound.as_ref() {
@@ -489,6 +565,19 @@ impl NativeManagement {
     pub(super) async fn authorized(
         &self,
     ) -> Result<(service::HostContext, service::Session), NativeError> {
+        self.authorized_for_cookie(None).await
+    }
+
+    pub(super) async fn authorized_for_cookie(
+        &self, expected_cookie: Option<&str>,
+    ) -> Result<(service::HostContext, service::Session), NativeError> {
+        let (context, session, _) = self.authorized_device_for_cookie(expected_cookie).await?;
+        Ok((context, session))
+    }
+    /// The permissions and the device credential have the same authenticated origin and deadline.
+    pub(super) async fn authorized_device_for_cookie(
+        &self, expected_cookie: Option<&str>,
+    ) -> Result<(service::HostContext, service::Session, crate::console::AuthorizedDevice), NativeError> {
         if let Some(reason) = self.retired_reason() {
             return Err(authorization_failed(reason, failure(401, "management_access_required")));
         }
@@ -502,6 +591,9 @@ impl NativeManagement {
         let raw = cookie
             .strip_prefix("hagency_console=")
             .ok_or_else(|| failure(401, "owner_authorization_required"))?;
+        if expected_cookie.is_some_and(|expected| expected != raw) {
+            return Err(failure(401, "management_scope_changed"));
+        }
         self.owner
             .0
             .host
@@ -530,7 +622,7 @@ impl NativeManagement {
             .console
             .authorized_device()
             .await
-            .map_err(|_| authorization_failed("device", failure(401, "owner_authorization_required")))?;
+            .map_err(|error| authorization_failed("device", device_failure(error)))?;
         device
             .bearer()
             .map_err(|_| authorization_failed("device_bearer", failure(401, "owner_authorization_required")))?;
@@ -576,33 +668,37 @@ impl NativeManagement {
         current
             .issued
             .retain(service::WeakManagementAuthority::is_live);
-        let mut expires = device
-            .valid_until()
-            .min(Instant::now() + Duration::from_secs(60));
-        if let Some(deadline) = current.deadline { expires = expires.min(deadline); }
-        if let Some(deadline) = self.controller_deadline()? { expires = expires.min(deadline); }
-        if let Some((_, session)) = &current.current
-            && session.is_live()
-            && session.valid_until() == expires
-        {
-            return Ok((context, session.clone()));
+        let bound = self.bounded(device.valid_until(), current.deadline)?;
+        let session = current.session_until(&context, bound, Instant::now(), |expires| {
+            let session = self
+                .store
+                .session(
+                    context.clone(),
+                    self.package.permissions.iter().copied(),
+                    expires,
+                )
+                .map_err(store_error)?;
+            self.owner.0.management.remember(session.clone())?;
+            Ok(session)
+        })?;
+        Ok((context, session, device))
+    }
+    /// The check of the authority a call ran under, made after the call.
+    ///
+    /// When the call's change is made (`committed`), what is left is to
+    /// confirm that this authority still stands. A check that cannot be made
+    /// now is not an answer, so it is made again for a while, and only then
+    /// is the outcome called unknown. A refusal is final at once.
+    pub(super) async fn authorized_after(
+        &self,
+        committed: bool,
+    ) -> Result<(service::HostContext, service::Session), NativeError> {
+        if !committed {
+            return self.authorized().await;
         }
-        // A fresh operation uses the current authenticated deadline. Drop only
-        // the cache's strong reference; queued/in-flight copies keep their own
-        // unchanged deadline and remain revocable through the weak handles.
-        current.current.take();
-        let session = self
-            .store
-            .session(
-                context.clone(),
-                self.package.permissions.iter().copied(),
-                expires,
-            )
-            .map_err(store_error)?;
-        self.owner.0.management.remember(session.clone())?;
-        current.issued.push(session.authority().downgrade());
-        current.current = Some((context.clone(), session.clone()));
-        Ok((context, session))
+        check_after_change(patience_after_change(), || self.authorized())
+            .await
+            .map_err(|_| failure(409, "management_outcome_unknown"))
     }
     pub(super) async fn finish<T>(
         &self,
@@ -610,13 +706,7 @@ impl NativeManagement {
         result: Result<T, hagency_store::Error>,
         mutation: bool,
     ) -> Result<T, NativeError> {
-        let (current, _) = self.authorized().await.map_err(|error| {
-            if mutation && result.is_ok() {
-                failure(409, "management_outcome_unknown")
-            } else {
-                error
-            }
-        })?;
+        let (current, _) = self.authorized_after(mutation && result.is_ok()).await?;
         if current != *original {
             return Err(if mutation && result.is_ok() {
                 failure(409, "management_outcome_unknown")
@@ -639,6 +729,12 @@ impl NativeManagement {
         let (context, session) = self.authorized().await?;
         if query.id.as_deref() == Some(super::claude_account::ACCOUNT) {
             return self.claude_account_detail(&context, &session, query.after).await;
+        }
+        if query.id.as_deref() == Some(super::antigravity_account::ACCOUNT) {
+            return self.antigravity_account_detail(&context, &session, query.after).await;
+        }
+        if query.id.as_deref() == Some(super::codex_account::ACCOUNT) {
+            return self.codex_account_detail(&context, &session, query.after).await;
         }
         if let Some(id)=query.id.as_deref() {
             if super::octos_account::is_octos_account(id) {
@@ -667,9 +763,30 @@ impl NativeManagement {
             if let Some(next)=next {cursor=Some(next);} else {cursor=None;break;}
         }
         if cursor.is_some() {return Err(failure(503,"management_capacity"));}
+        let mut claude_page=service::AccountInventory {protocol:service::PROTOCOL,observed_at_ms:observed_at_ms.unwrap_or_default(),accounts:Vec::new(),account:None,resources:Vec::new(),next_after:None};
+        let mut codex_page=service::AccountInventory {protocol:service::PROTOCOL,observed_at_ms:observed_at_ms.unwrap_or_default(),accounts:Vec::new(),account:None,resources:Vec::new(),next_after:None};
+        let mut antigravity_page=service::AccountInventory {protocol:service::PROTOCOL,observed_at_ms:observed_at_ms.unwrap_or_default(),accounts:Vec::new(),account:None,resources:Vec::new(),next_after:None};
+        let (_, _, _, octos) = tokio::join!(
+            self.add_claude_account(&context,&session,&mut claude_page,true),
+            self.add_codex_account(&context,&session,&mut codex_page),
+            self.add_antigravity_account(&context,&session,&mut antigravity_page,true),
+            self.octos_accounts(&context,&session),
+        );
+        let octos = octos?;
         let mut page=service::AccountInventory {protocol:service::PROTOCOL,observed_at_ms:observed_at_ms.unwrap_or_default(),accounts:all,account:None,resources:Vec::new(),next_after:None};
-        self.add_claude_account(&context,&session,&mut page,true).await;
-        page.accounts.extend(self.octos_accounts(&context,&session).await?);
+        if !claude_page.accounts.is_empty() {
+            page.accounts.extend(claude_page.accounts);
+            page.accounts.retain(|row| !(row.kind == "resource_binding" && row.runtime == "claude"));
+        }
+        if !codex_page.accounts.is_empty() {
+            page.accounts.extend(codex_page.accounts);
+            page.accounts.retain(|row| !(row.kind == "resource_binding" && row.runtime == "codex"));
+        }
+        if !antigravity_page.accounts.is_empty() {
+            page.accounts.extend(antigravity_page.accounts);
+            page.accounts.retain(|row| !(row.kind == "resource_binding" && row.runtime == "antigravity"));
+        }
+        page.accounts.extend(octos);
         paginate_accounts(&mut page,after.as_deref())?;
         let (fresh, live) = self.authorized().await?;
         if fresh != context {return Err(failure(401, "management_scope_changed"));}
@@ -726,6 +843,9 @@ pub(super) fn store_error(error: hagency_store::Error) -> NativeError {
     use hagency_store::Error;
     let (status, code) = match error {
         Error::LocalAuthority => (401, "management_access_required"),
+        // The code of every other end of an activity lease: a decision, and
+        // the run ends as it ends at the lease's counted end.
+        Error::ActivityLeaseEnded => (409, "shared_execution_expired"),
         Error::ResourceSetupRequired => (409, "device_setup_required"),
         Error::Invalid(_) => (400, "invalid_management_arguments"),
         Error::NotFound => (404, "management_not_found"),
@@ -776,7 +896,7 @@ impl NativeManagement {
             .console
             .authorized_device()
             .await
-            .map_err(|_| failure(401, "owner_authorization_required"))?;
+            .map_err(crate::console::proof_refused(failure, 401, "owner_authorization_required"))?;
         let profile = hagency_store::owner_resources::ProfileAuthority::new(
             self.profile.clone(),
             device.owner_mxid().into(),
@@ -827,7 +947,7 @@ impl NativeManagement {
             .console
             .authorized_device()
             .await
-            .map_err(|_| failure(401, "owner_authorization_required"))?;
+            .map_err(crate::console::proof_refused(failure, 401, "owner_authorization_required"))?;
         let profile = hagency_store::owner_resources::ProfileAuthority::new(
             self.profile.clone(),
             device.owner_mxid().into(),
@@ -896,6 +1016,65 @@ mod package_deadline_tests {
     }
 }
 
+/// A device proof that could not be had. One the server could not be asked
+/// for is temporary and says nothing about the sign-in; a clock ahead of the
+/// server's is decided and named, as at every step that needs the proof
+/// (`crate::console::without_proof`); any other is a refusal.
+pub(super) fn device_failure(error: crate::console::Error) -> NativeError {
+    if matches!(error, crate::console::Error::Unavailable) {
+        failure(503, "matrix_authorization_unavailable")
+    } else if matches!(error, crate::console::Error::ClockAhead) {
+        let (status, code) = crate::console::CLOCK_AHEAD_FAILURE;
+        failure(status, code)
+    } else {
+        failure(401, "owner_authorization_required")
+    }
+}
+/// Whether an authority check failed without an answer (`NativeError::said`):
+/// it could not be asked, as without a free session, or it was asked and
+/// nothing came back. Such a check says nothing about the authority. That
+/// the scope was replaced is an answer to this check, as every refusal is.
+pub(super) fn unanswered(error: &NativeError) -> bool {
+    matches!(error.said(), super::Said::NotAsked | super::Said::NoAnswer)
+}
+/// The pause before an unanswered authority check is made again.
+pub(super) const UNANSWERED_CHECK_GAP: Duration = Duration::from_millis(500);
+/// How long a change that is already made waits for an unanswered check of
+/// its authority: the time a running task gives the same check to settle.
+const UNANSWERED_CHECK_PATIENCE: Duration = Duration::from_secs(20);
+/// How long a check made before anything was sent is asked again when it
+/// goes unanswered. It is short: the caller still holds what it came with,
+/// and a longer outage is the caller's to wait out or to report.
+pub(super) const UNSENT_CHECK_PATIENCE: Duration = Duration::from_secs(5);
+/// The end of the time one command gives its checks after its change.
+pub(super) fn patience_after_change() -> Instant {
+    Instant::now() + UNANSWERED_CHECK_PATIENCE
+}
+/// Makes an authority check for a caller whose change is already made, and
+/// makes it again until `patience` while it goes unanswered. Any other
+/// result, a refusal included, is returned at once.
+///
+/// A command takes `patience` once and gives it to every check it makes:
+/// what waits behind the command waits that long once, not once per check.
+pub(super) async fn check_after_change<T, F>(
+    patience: Instant,
+    check: impl Fn() -> F,
+) -> Result<T, NativeError>
+where
+    F: std::future::Future<Output = Result<T, NativeError>>,
+{
+    loop {
+        match check().await {
+            Err(error)
+                if unanswered(&error) && Instant::now() + UNANSWERED_CHECK_GAP < patience =>
+            {
+                tracing::info!(code = %error.code, "Management authority check after a change retrying");
+                tokio::time::sleep(UNANSWERED_CHECK_GAP).await;
+            }
+            checked => return checked,
+        }
+    }
+}
 /// Which authorization step failed, for diagnosis: several steps share one
 /// returned code. Stage names and codes only; never identifiers.
 fn authorization_failed(stage: &'static str, error: NativeError) -> NativeError {

@@ -19,6 +19,9 @@ pub struct Entry {
     pub draft: String,
     pub hint: String,
     pub sending: bool,
+    /// The reader sent the message that started the run (`requester`): only
+    /// they add to it, and only they read how its status says it ended
+    /// (`shown_for_event`).
     pub may_append: bool,
     pub may_stop: bool,
     pub recovered_drafts: Vec<String>,
@@ -26,6 +29,13 @@ pub struct Entry {
     sent_owner: Option<String>,
     pending_drafts: Vec<PendingDraft>,
     retry: Option<Requested>,
+    /// How the run ended, as a read of the status of the reader's message
+    /// said while the card said the run goes on (`told_end`): kept once the
+    /// read is merged (`read_merged`), whether the card is on screen or not,
+    /// or once the card is drawn. The card shows it while it says so, also
+    /// once no read lists the message. It is kept in memory alone, and the
+    /// Agent's next edit of the card forgets it.
+    told: Option<RunState>,
 }
 #[derive(Clone, Debug)]
 struct PendingDraft {
@@ -38,6 +48,18 @@ impl Entry {
         (!self.card.state.active() && !self.pending_drafts.is_empty()).then(||
             self.pending_drafts.iter().map(|draft| draft.text.as_str()).collect::<Vec<_>>().join("\n\n")
         )
+    }
+    /// A run that completed and holds no instruction of the person's: none being
+    /// written, sent, retried, unconfirmed or left unexecuted. Its result is the
+    /// Agent's reply, so its card has nothing to add. A note on an action the
+    /// Agent already answered, such as a stop request, does not keep the card.
+    fn completed_quietly(&self) -> bool {
+        self.card.state == RunState::Completed
+            && self.draft.is_empty()
+            && !self.sending
+            && self.retry.is_none()
+            && self.recovered_drafts.is_empty()
+            && self.pending_drafts.is_empty()
     }
 }
 #[derive(Clone, Debug)]
@@ -84,6 +106,8 @@ fn apply(entry: &mut Entry, card: Card) -> bool {
     }
     apply_receipts(entry, &card);
     entry.card = card;
+    // The Agent's own word on the run replaces what a read said of it.
+    entry.told = None;
     true
 }
 fn apply_receipts(entry: &mut Entry, card: &Card) {
@@ -95,14 +119,14 @@ fn apply_receipts(entry: &mut Entry, card: &Card) {
         {
             last_acknowledged = true;
             entry.hint = match receipt.outcome.as_str() {
-            "accepted" => "Agent 已接收此操作。",
-            "queued" => "Agent 已将指令加入下一轮。",
-            "rejected" => "运行时拒绝了此操作。",
-            "unsupported" => "当前运行时不支持此操作。",
-            "in_progress" => "停止请求已在处理中。",
-            "busy" => "操作队列繁忙，请稍后重新提交。",
-            "unavailable" => "本次运行已结束，操作未执行。",
-            _ => "未能确认操作结果；为避免重复执行，不会自动重发。",
+            "accepted" => crate::i18n::tr("The Agent accepted this action."),
+            "queued" => crate::i18n::tr("The Agent queued the instruction for the next turn."),
+            "rejected" => crate::i18n::tr("The runtime rejected this action."),
+            "unsupported" => crate::i18n::tr("The current runtime does not support this action."),
+            "in_progress" => crate::i18n::tr("A stop request is already in progress."),
+            "busy" => crate::i18n::tr("The action queue is busy. Please submit again shortly."),
+            "unavailable" => crate::i18n::tr("This run has ended; the action was not carried out."),
+            _ => crate::i18n::tr("The result could not be confirmed. To avoid running it twice, it will not be resent automatically."),
         }
             .into();
         }
@@ -121,10 +145,22 @@ fn apply_receipts(entry: &mut Entry, card: &Card) {
     }
     if recovered {
         restore_next_draft(entry);
-        entry.hint = "有指令未执行，原文已保留。可复制后发送，或在运行中重新提交。".into();
+        entry.hint = crate::i18n::tr("Some instructions were not carried out; the original text is kept. Copy it to send, or resubmit while the run is active.").into();
     } else if !card.state.active() && entry.sent_event.is_some() && !last_acknowledged {
-        entry.hint = "运行已结束，操作结果未确认。请先核对；不会自动重发。".into();
+        entry.hint = ended_unconfirmed().into();
     }
+}
+/// The hint of a card whose run ended while the reader's action had no
+/// receipt (`apply_receipts`).
+fn ended_unconfirmed() -> &'static str {
+    crate::i18n::tr("The run has ended and the action's result is unconfirmed. Check first; it will not be resent automatically.")
+}
+/// Whether the card of `entry` holds a receipt of the reader's last action.
+fn acknowledged(entry: &Entry) -> bool {
+    entry.card.action_receipts.iter().chain(entry.card.last_action.iter()).any(|receipt|
+        entry.sent_event.as_deref() == Some(&receipt.event_id)
+            && entry.sent_owner.as_deref() == Some(&receipt.sender)
+    )
 }
 fn restore_next_draft(entry: &mut Entry) -> bool {
     if !entry.draft.is_empty() || entry.recovered_drafts.is_empty() { return false; }
@@ -204,6 +240,7 @@ pub(super) fn authenticated(
         pending_drafts: Vec::new(),
         recovered_drafts: Vec::new(),
         retry: None,
+        told: None,
     };
     let mut edits: Vec<_> = store
         .edits
@@ -224,32 +261,194 @@ pub(super) fn authenticated(
     store.entries.push(entry);
     true
 }
+/// The run cards shown under the message `event`, running ones first, with
+/// what the store keeps of the status of each (`shown_for_event`). A run
+/// that completed quietly shows none: its result is the Agent's reply.
 pub fn for_event(room: &RoomId, event: &str, include_thread: bool) -> Vec<Entry> {
+    shown_for_event(room, event, include_thread, |_| Vec::new())
+}
+/// The run cards shown under the message `event` of `room`, as `for_event`
+/// has them, also those of the runs of its thread when `include_thread`.
+/// `rows_of` gives the rows of a message in the newest read of the status
+/// that lists it (`resend_offers::shown_rows`): those of the message that
+/// started each run, the reply in a thread for the run of a reply. Where
+/// they say how a run of the reader's own message ended while its card says
+/// it goes on (`told_end`), the store keeps that (`Entry::told`), as a read
+/// merged since did (`read_merged`), and the card shows it (`shown_state`),
+/// with the hint the Agent's end would give an action of the reader's that
+/// has no receipt; the card in the store keeps the Agent's state. A run that
+/// a read said completed shows no card, as one whose Agent said so.
+pub fn shown_for_event(
+    room: &RoomId,
+    event: &str,
+    include_thread: bool,
+    rows_of: impl Fn(&str) -> Vec<Value>,
+) -> Vec<Entry> {
+    let shows = |e: &Entry| {
+        e.card.room_id == room.as_str()
+            && (e.card.event_id == event || (include_thread && e.card.thread_root == event))
+    };
+    tell(&shows, rows_of);
     let store = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut entries: Vec<_> = store
-        .entries
-        .iter()
-        .filter(|e| {
-            e.card.room_id == room.as_str()
-                && (e.card.event_id == event
-                    || (include_thread && e.card.thread_root == event))
-        })
-        .cloned()
-        .collect();
+    let mut entries = Vec::new();
+    for entry in store.entries.iter().filter(|e| shows(e)) {
+        let mut shown = entry.clone();
+        shown.card.state = shown_state(entry);
+        if !shown.card.state.active() && entry.card.state.active()
+            && entry.sent_event.is_some() && !acknowledged(entry)
+        {
+            shown.hint = ended_unconfirmed().into();
+        }
+        if !shown.completed_quietly() {
+            entries.push(shown);
+        }
+    }
     entries.sort_by_key(|e| !e.card.state.active());
     entries.truncate(3);
     entries
 }
+/// Keep how the status says each run of the reader's own messages in `room`
+/// ended (`told_end`) while its card says it goes on, as the newest read
+/// that lists each message has its rows (`resend_offers::shown_rows`): once
+/// a read of the room's status is merged, so that a card that is not on
+/// screen then keeps it too, also once no read lists its message any more.
+pub fn read_merged(room: &str) {
+    tell(
+        |e| e.card.room_id == room,
+        |event| crate::hagency::resend_offers::shown_rows(room, event),
+    );
+}
+/// Keep how the rows that `rows_of` gives for the message that started each
+/// run of the cards that `cards` picks say the run ended (`told_end`), for
+/// the runs of the reader's own messages whose cards say they go on
+/// (`Entry::told`). The rows are read without the store's lock: the store's
+/// lock is never held while another is taken.
+fn tell(cards: impl Fn(&Entry) -> bool, rows_of: impl Fn(&str) -> Vec<Value>) {
+    let events = {
+        let store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        store.entries.iter()
+            .filter(|e| cards(e) && e.may_append && e.card.state.active())
+            .map(|e| e.card.event_id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    if events.is_empty() {
+        return;
+    }
+    let rows = events.into_iter().map(|event| {
+        let rows = rows_of(event.as_str());
+        (event, rows)
+    }).collect::<std::collections::HashMap<_, _>>();
+    let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    for entry in store.entries.iter_mut().filter(|e| cards(e)) {
+        if let Some(end) = rows.get(&entry.card.event_id).and_then(|rows| told_end(entry, rows)) {
+            entry.told = Some(end);
+        }
+    }
+}
+/// How `rows`, the status rows of the reader's own message that started the
+/// run of `entry`, say the run ended, while its card says it goes on: the
+/// state the row of the card's Agent implies. The Agent's computer saves the
+/// card's end before it reports the run, but publishes it on its own, so a
+/// read can say it first; and a computer that is away when the run ends
+/// edits the card once it is back, and one that is gone for good, or whose
+/// Agent device is revoked first, never does.
+///
+/// A run that failed (`failed`) failed, or stopped when the card says it is
+/// stopping, as its Agent records a stopped run; one whose reply was
+/// delivered (`replied`) completed; and one whose outcome is unknown
+/// (`unknown`), or whose reply's delivery is (`reply_unknown`), went offline
+/// (`Unknown`). A reply that waits for delivery (`reply_pending`) says
+/// nothing yet: it reads as delivered or unknown soon after. None of these
+/// rows is final: a run whose outcome is unknown can record its result
+/// late, and its row then reads as a reply that waits; so the store keeps
+/// what a row said (`Entry::told`) until the Agent edits the card.
+fn told_end(entry: &Entry, rows: &[Value]) -> Option<RunState> {
+    if !entry.may_append || !entry.card.state.active() {
+        return None;
+    }
+    let row = rows.iter()
+        .find(|row| crate::hagency::resend_offers::row_agent(row) == Some(entry.agent.as_str()))?;
+    match row["state"].as_str()? {
+        "failed" if entry.card.state == RunState::Stopping => Some(RunState::Interrupted),
+        "failed" => Some(RunState::Failed),
+        "replied" => Some(RunState::Completed),
+        "unknown" | "reply_unknown" => Some(RunState::Unknown),
+        _ => None,
+    }
+}
+/// The state the run card of `entry` shows: the Agent's, as its last edit
+/// says it, except where that edit says the run goes on and a read of the
+/// status of the reader's message said how it ended (`Entry::told`): then
+/// that end, with no input. Nothing is written to the card, and the Agent's
+/// next edit replaces it. Only the sender reads that row, so another
+/// reader's card says the run goes on until the Agent edits it; and the
+/// store forgets it at a restart, so the card then says the run goes on
+/// until a read lists the message again.
+fn shown_state(entry: &Entry) -> RunState {
+    match entry.told {
+        Some(end) if entry.card.state.active() => end,
+        _ => entry.card.state,
+    }
+}
 /// Whether this room's run for the message `event` ended because it was
-/// stopped, as its run card says. The Agent's record of such a run is
-/// `failed`, which must not read as a failure to the person who sent it.
+/// stopped, as its run card says: it stopped, or it is stopping, as the card
+/// shows a run that failed then (`told_end`). The Agent's record of such a
+/// run is `failed`, which must not read as a failure to the person who sent
+/// it.
 pub fn stopped(room: &str, event: &str) -> bool {
     STORE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .entries
         .iter()
-        .any(|e| e.card.room_id == room && e.card.event_id == event && e.card.state == RunState::Interrupted)
+        .any(|e| e.card.room_id == room && e.card.event_id == event
+            && matches!(e.card.state, RunState::Interrupted | RunState::Stopping))
+}
+/// Run cards in the store for a test elsewhere, one for each room, message
+/// and state of `cards`, until the guard is dropped. The guard holds the
+/// lock of the tests that fill the store meanwhile.
+#[cfg(test)]
+pub(crate) fn test_cards(cards: &[(&str, &str, RunState)]) -> TestCards {
+    let serial = super::pending_questions::test_serial();
+    let entries = cards.iter().enumerate().map(|(n, (room, event, state))| {
+        let card: Card = serde_json::from_value(serde_json::json!({
+            "version":1,"id":format!("run_test_{n}"),"dispatchId":"dispatch","executionId":"execution",
+            "roomId":room,"eventId":event,"threadRoot":room,"requester":"@requester:test",
+            "owner":"@owner:test","runtime":"codex","state":state,"revision":1
+        })).unwrap();
+        Entry {
+            key: format!("$test-card-{n}-{event}"),
+            agent: "@_hagency_agt_test:test".into(),
+            name: "Agent".into(),
+            card,
+            draft: String::new(),
+            hint: String::new(),
+            sending: false,
+            may_append: true,
+            may_stop: true,
+            recovered_drafts: Vec::new(),
+            sent_event: None,
+            sent_owner: None,
+            pending_drafts: Vec::new(),
+            retry: None,
+            told: None,
+        }
+    }).collect::<Vec<_>>();
+    let keys = entries.iter().map(|e| e.key.clone()).collect();
+    STORE.lock().unwrap_or_else(|e| e.into_inner()).entries.extend(entries);
+    TestCards { keys, _serial: serial }
+}
+/// The run cards of `test_cards`, taken out of the store when dropped.
+#[cfg(test)]
+pub(crate) struct TestCards {
+    keys: Vec<String>,
+    _serial: tokio::sync::MutexGuard<'static, ()>,
+}
+#[cfg(test)]
+impl Drop for TestCards {
+    fn drop(&mut self) {
+        STORE.lock().unwrap_or_else(|e| e.into_inner()).entries.retain(|e| !self.keys.contains(&e.key));
+    }
 }
 pub fn draft(key: &str, value: String) {
     if value.len() > protocol::MAX_INPUT_BYTES {
@@ -274,7 +473,7 @@ pub fn request(key: &str, stop: bool) -> Option<Requested> {
         return None;
     }
     if !stop && entry.pending_drafts.len() + entry.recovered_drafts.len() >= protocol::MAX_ACTION_RECEIPTS {
-        entry.hint = "请先处理尚未确认或未执行的指令。".into();
+        entry.hint = crate::i18n::tr("Resolve instructions that are unconfirmed or not carried out first.").into();
         return None;
     }
     // Codex and Claude alike take the text into the running turn.
@@ -304,7 +503,7 @@ pub fn request(key: &str, stop: bool) -> Option<Requested> {
             text: (!stop).then(|| entry.draft.clone()),
         });
     entry.sending = true;
-    entry.hint = "正在发送…".into();
+    entry.hint = crate::i18n::tr("Sending…").into();
     Some(request)
 }
 pub fn sent(value: &Sent) -> bool {
@@ -329,7 +528,7 @@ fn apply_send_result(entry: &mut Entry, value: &Sent) {
             entry.sent_event = Some(event.clone());
             entry.sent_owner = Some(value.request.owner.clone());
             entry.retry = None;
-            entry.hint = "已发送，等待 Agent 确认。".into();
+            entry.hint = crate::i18n::tr("Sent; waiting for the Agent to confirm.").into();
             if let Some(text) = &value.request.text {
                 if entry.draft == *text { entry.draft.clear(); }
                 if !entry.pending_drafts.iter().any(|draft| draft.event == *event) {
@@ -344,7 +543,7 @@ fn apply_send_result(entry: &mut Entry, value: &Sent) {
         }
         Err(_) => {
             entry.retry = Some(value.request.clone());
-            entry.hint = "发送未获确认，可重试同一操作。".into();
+            entry.hint = crate::i18n::tr("Sending was not confirmed; you can retry the same action.").into();
         }
     }
 }
@@ -424,7 +623,176 @@ mod tests {
             sent_owner: Some("@requester:test".into()),
             pending_drafts: Vec::new(),
             retry: None,
+            told: None,
         }
+    }
+    /// A read of the status of the reader's message says how a run ended
+    /// while its card says it goes on: by the state the row of the card's
+    /// Agent implies. The card shows that end until the Agent edits it, and
+    /// the store keeps the Agent's state.
+    #[test]
+    fn a_read_of_the_status_says_how_a_run_ended_until_the_agent_does() {
+        let row = |agent: &str, state: &str| serde_json::json!({"eventId":"$trigger","agentMxid":agent,"state":state});
+        let agent = "@_hagency_agt_test:test";
+        let mut e = entry();
+        for (state, running, stopping) in [
+            ("failed", RunState::Failed, RunState::Interrupted),
+            ("replied", RunState::Completed, RunState::Completed),
+            ("unknown", RunState::Unknown, RunState::Unknown),
+            ("reply_unknown", RunState::Unknown, RunState::Unknown),
+        ] {
+            for (card, end) in [(RunState::Running, running), (RunState::Stopping, stopping)] {
+                e.card.state = card;
+                assert_eq!(told_end(&e, &[row(agent, state)]), Some(end), "{state} {card:?}");
+            }
+        }
+        // Still running or waiting, or a reply that waits for delivery; no
+        // row; a row of another Agent.
+        e.card.state = RunState::Running;
+        for rows in [vec![row(agent, "started")], vec![row(agent, "reply_pending")], vec![row(agent, "pending")],
+            vec![], vec![row("@_hagency_agt_other:test", "unknown")]] {
+            assert_eq!(told_end(&e, &rows), None, "{rows:?}");
+        }
+        // Another's message: its sender reads that row, not this reader.
+        e.may_append = false;
+        assert_eq!(told_end(&e, &[row(agent, "unknown")]), None);
+        e.may_append = true;
+        // A card the Agent ended says its own end.
+        for end in [RunState::Completed, RunState::Failed, RunState::Interrupted, RunState::Unknown] {
+            e.card.state = end;
+            assert_eq!(told_end(&e, &[row(agent, "unknown")]), None);
+            e.told = Some(RunState::Unknown);
+            assert_eq!(shown_state(&e), end);
+        }
+        // What a read said shows while the card says the run goes on; the
+        // card keeps the Agent's state.
+        e.card.state = RunState::Running;
+        e.told = Some(RunState::Unknown);
+        assert_eq!(shown_state(&e), RunState::Unknown);
+        assert_eq!(e.card.state, RunState::Running);
+        e.told = None;
+        assert_eq!(shown_state(&e), RunState::Running);
+        // The Agent's next edit replaces it: one that says the run goes on,
+        // as from a computer that was slow, and one that ends it.
+        e.told = Some(RunState::Unknown);
+        let mut update = e.card.clone();
+        update.revision += 1;
+        update.preview = "still working".into();
+        assert!(apply(&mut e, update.clone()));
+        assert_eq!((e.told, shown_state(&e)), (None, RunState::Running));
+        e.told = Some(RunState::Unknown);
+        update.revision += 1;
+        update.state = RunState::Completed;
+        assert!(apply(&mut e, update));
+        assert_eq!(shown_state(&e), RunState::Completed);
+    }
+    /// The run cards of a message and of its thread: each reads the rows of
+    /// the message that started its run, and keeps what a read said of its
+    /// end once no read lists that message, until the Agent edits it.
+    #[test]
+    fn a_run_card_keeps_how_a_read_said_its_run_ended() {
+        let _guard = super::super::pending_questions::test_serial();
+        let row = |state: &str| serde_json::json!({"agentMxid":"@_hagency_agt_test:test","state":state});
+        let room = matrix_sdk::ruma::room_id!("!told:test");
+        let card = |key: &str, event: &str, own: bool| {
+            let mut e = entry();
+            (e.key, e.card.event_id, e.card.thread_root) = (key.into(), event.into(), "$told-root".into());
+            e.card.room_id = room.as_str().into();
+            (e.may_append, e.draft, e.sent_event, e.sent_owner) = (own, String::new(), None, None);
+            e
+        };
+        // The root's run, a reply's run in its thread, another's reply's run,
+        // and a reply's run that completed.
+        let cards = [card("$told-card-root", "$told-root", true), card("$told-card-reply", "$told-reply", true),
+            card("$told-card-other", "$told-other", false), card("$told-card-done", "$told-done", true)];
+        STORE.lock().unwrap_or_else(|e| e.into_inner()).entries.extend(cards.iter().cloned());
+        let shown = |event: &str, thread: bool, rows: &dyn Fn(&str) -> Vec<Value>| {
+            let mut shown = shown_for_event(room, event, thread, rows).into_iter()
+                .map(|e| (e.key, e.card.state)).collect::<Vec<_>>();
+            shown.sort_by(|a, b| a.0.cmp(&b.0));
+            shown
+        };
+        let listed = |event: &str| match event {
+            "$told-root" => vec![row("started")],
+            "$told-reply" | "$told-other" => vec![row("unknown")],
+            "$told-done" => vec![row("replied")],
+            _ => Vec::new(),
+        };
+        // On the root: each card by the rows of its own message; the run a
+        // read said completed shows no card.
+        let on_root = vec![
+            ("$told-card-other".to_owned(), RunState::Running),
+            ("$told-card-reply".to_owned(), RunState::Unknown),
+            ("$told-card-root".to_owned(), RunState::Running),
+        ];
+        assert_eq!(shown("$told-root", true, &listed), on_root);
+        assert_eq!(shown("$told-reply", false, &listed), [("$told-card-reply".to_owned(), RunState::Unknown)]);
+        // No read lists the messages, as after 16 newer ones: the same.
+        assert_eq!(shown("$told-root", true, &|_| Vec::new()), on_root);
+        assert_eq!(for_event(room, "$told-reply", false)[0].card.state, RunState::Unknown);
+        // A row that no longer says the run ended, as a late result of a run
+        // whose outcome was unknown: the same.
+        assert_eq!(shown("$told-root", true, &|_| vec![row("reply_pending")]), on_root);
+        // The store keeps the Agent's state, and its next edit shows.
+        let edit = {
+            let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+            let reply = store.entries.iter_mut().find(|e| e.key == "$told-card-reply").unwrap();
+            assert_eq!(reply.card.state, RunState::Running);
+            let mut update = reply.card.clone();
+            update.revision += 1;
+            update.preview = "back".into();
+            apply(reply, update)
+        };
+        assert!(edit);
+        assert_eq!(shown("$told-reply", false, &|_| Vec::new()), [("$told-card-reply".to_owned(), RunState::Running)]);
+        STORE.lock().unwrap_or_else(|e| e.into_inner()).entries
+            .retain(|entry| cards.iter().all(|card| card.key != entry.key));
+    }
+    /// A read of the room's status that says how a run of the reader's own
+    /// message ended is kept once it is merged, also for a card that is not
+    /// drawn then: drawn once no read lists the message, the card shows
+    /// that end. An action of the reader's that has no receipt then reads as
+    /// unconfirmed, as the Agent's end would have it.
+    #[test]
+    fn a_read_says_how_a_run_ended_also_for_a_card_not_drawn() {
+        use crate::hagency::resend_offers;
+        let _turn = resend_offers::test_turn();
+        let _guard = super::super::pending_questions::test_serial();
+        let room = matrix_sdk::ruma::room_id!("!undrawn:test");
+        let mut e = entry();
+        (e.key, e.card.event_id, e.card.room_id) = ("$undrawn-card".into(), "$undrawn".into(), room.as_str().into());
+        e.hint = crate::i18n::tr("Sent; waiting for the Agent to confirm.").into();
+        let waiting = e.hint.clone();
+        STORE.lock().unwrap_or_else(|e| e.into_inner()).entries.push(e);
+        let read = |state: &str| serde_json::json!({"executions":[{
+            "roomId":room.as_str(),"eventId":"$undrawn","agentMxid":"@_hagency_agt_test:test","state":state}]});
+        let kept = || STORE.lock().unwrap_or_else(|e| e.into_inner()).entries.iter()
+            .find(|e| e.key == "$undrawn-card").map(|e| (e.card.state, e.told));
+        let drawn = || {
+            let shown = shown_for_event(room, "$undrawn", false, |event| resend_offers::shown_rows(room.as_str(), event));
+            (shown[0].card.state, shown[0].hint.clone())
+        };
+        // A read that says the run goes on: nothing is kept.
+        resend_offers::merge_read(resend_offers::TEST_READER, room.as_str(), "", &read("started"));
+        assert_eq!(kept(), Some((RunState::Running, None)));
+        // One that says its outcome is unknown, merged while the card is
+        // not drawn: kept, and the card in the store keeps the Agent's state.
+        resend_offers::merge_read(resend_offers::TEST_READER, room.as_str(), "", &read("unknown"));
+        assert_eq!(kept(), Some((RunState::Running, Some(RunState::Unknown))));
+        // A newer read of the room lists the message no more.
+        resend_offers::merge_read(resend_offers::TEST_READER, room.as_str(), "", &serde_json::json!({"executions":[]}));
+        assert!(resend_offers::shown_rows(room.as_str(), "$undrawn").is_empty());
+        assert_eq!(drawn(), (RunState::Unknown, ended_unconfirmed().to_owned()));
+        // An action that has its receipt keeps the hint the store has for it.
+        {
+            let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+            let e = store.entries.iter_mut().find(|e| e.key == "$undrawn-card").unwrap();
+            e.card.last_action = Some(protocol::Receipt {
+                event_id: "$action".into(), sender: "@requester:test".into(), outcome: "accepted".into(),
+            });
+        }
+        assert_eq!(drawn(), (RunState::Unknown, waiting));
+        STORE.lock().unwrap_or_else(|e| e.into_inner()).entries.retain(|e| e.key != "$undrawn-card");
     }
     #[test]
     fn reordered_edits_cannot_change_identity_or_reactivate_a_finished_run() {
@@ -494,7 +862,7 @@ mod tests {
         update.revision = 2;
         update.last_action.as_mut().unwrap().event_id = "$action".into();
         assert!(apply(&mut e, update));
-        assert_eq!(e.hint, "Agent 已接收此操作。");
+        assert_eq!(e.hint, crate::i18n::tr("The Agent accepted this action."));
         assert_eq!(e.card.state, RunState::Running);
     }
     #[test]
@@ -585,8 +953,8 @@ mod tests {
             };
             apply_send_result(&mut e, &sent);
             if !completion_first { assert!(apply(&mut e, terminal.clone())); }
-            assert!(e.hint.contains("结果未确认"));
-            assert!(!e.hint.contains("等待"));
+            assert!(e.hint.contains("unconfirmed"));
+            assert!(!e.hint.contains("waiting"));
             assert_eq!(e.unconfirmed_text().as_deref(), Some("exact sent text"));
             assert_eq!(e.draft, "an unsent newer edit");
             assert!(e.recovered_drafts.is_empty() && e.retry.is_none());
@@ -600,8 +968,8 @@ mod tests {
         }
     }
 
-    /// A stopped run is found by its room and message; a failed or running
-    /// one, or another message's, is not.
+    /// A stopped run, or one that is stopping, is found by its room and
+    /// message; a failed or running one, or another message's, is not.
     #[test]
     fn a_stopped_run_is_found_for_its_own_message_only() {
         let _guard = super::super::pending_questions::test_serial();
@@ -610,6 +978,7 @@ mod tests {
             ("$card-stopped", "$stopped", RunState::Interrupted),
             ("$card-failed", "$failed", RunState::Failed),
             ("$card-running", "$running", RunState::Running),
+            ("$card-stopping", "$stopping", RunState::Stopping),
         ] {
             let mut e = entry();
             (e.key, e.card.event_id, e.card.state) = (key.into(), event.into(), state);
@@ -622,10 +991,53 @@ mod tests {
             stopped("!room:test", "$failed"),
             stopped("!room:test", "$running"),
             stopped("!room:test", "$trigger"),
+            stopped("!room:test", "$stopping"),
         ];
         STORE.lock().unwrap_or_else(|e| e.into_inner()).entries
             .retain(|entry| cards.iter().all(|card| card.key != entry.key));
-        assert_eq!(found, [true, false, false, false, false]);
+        assert_eq!(found, [true, false, false, false, false, true]);
+    }
+
+    /// A completed run shows no card under its message: its result is the
+    /// Agent's reply. A run that ended otherwise keeps its card, and so does a
+    /// completed one that still holds an instruction of the person's.
+    #[test]
+    fn a_completed_run_shows_no_card_unless_it_still_holds_an_instruction() {
+        let _guard = super::super::pending_questions::test_serial();
+        let mut cards = Vec::new();
+        for (key, event, state) in [
+            ("$card-done", "$done", RunState::Completed),
+            ("$card-done-noted", "$done-noted", RunState::Completed),
+            ("$card-done-draft", "$done-draft", RunState::Completed),
+            ("$card-done-recovered", "$done-recovered", RunState::Completed),
+            ("$card-done-unconfirmed", "$done-unconfirmed", RunState::Completed),
+            ("$card-done-sending", "$done-sending", RunState::Completed),
+            ("$card-stopped", "$stopped", RunState::Interrupted),
+            ("$card-failed", "$failed", RunState::Failed),
+            ("$card-unknown", "$unknown", RunState::Unknown),
+            ("$card-running", "$running", RunState::Running),
+        ] {
+            let mut e = entry();
+            (e.key, e.card.event_id, e.card.state) = (key.into(), event.into(), state);
+            e.draft.clear();
+            match event {
+                "$done-noted" => e.hint = crate::i18n::tr("The Agent accepted this action.").into(),
+                "$done-draft" => e.draft = "not sent yet".into(),
+                "$done-recovered" => e.recovered_drafts.push("left unexecuted".into()),
+                "$done-unconfirmed" => e.pending_drafts.push(PendingDraft {
+                    event: "$sent".into(), owner: "@requester:test".into(), text: "maybe applied".into(),
+                }),
+                "$done-sending" => e.sending = true,
+                _ => {}
+            }
+            cards.push(e);
+        }
+        STORE.lock().unwrap_or_else(|e| e.into_inner()).entries.extend(cards.iter().cloned());
+        let room = matrix_sdk::ruma::room_id!("!room:test");
+        let shown = cards.iter().map(|card| for_event(room, &card.card.event_id, true).len()).collect::<Vec<_>>();
+        STORE.lock().unwrap_or_else(|e| e.into_inner()).entries
+            .retain(|entry| cards.iter().all(|card| card.key != entry.key));
+        assert_eq!(shown, [0, 0, 1, 1, 1, 1, 1, 1, 1, 1]);
     }
 
     #[test]
@@ -653,7 +1065,7 @@ mod tests {
             ), "{runtime}");
             // Its receipt is awaited, and text the run did not take comes back.
             apply_send_result(&mut e, &Sent { request, result: Ok("$steer".into()) });
-            assert_eq!(e.hint, "已发送，等待 Agent 确认。");
+            assert_eq!(e.hint, crate::i18n::tr("Sent; waiting for the Agent to confirm."));
             assert!(e.draft.is_empty());
             assert_eq!(e.pending_drafts.len(), 1);
             let mut accepted = e.clone();
@@ -663,7 +1075,7 @@ mod tests {
                 event_id: "$steer".into(), sender: "@requester:test".into(), outcome: "accepted".into(),
             });
             assert!(apply(&mut accepted, card.clone()));
-            assert_eq!(accepted.hint, "Agent 已接收此操作。");
+            assert_eq!(accepted.hint, crate::i18n::tr("The Agent accepted this action."));
             assert!(accepted.pending_drafts.is_empty() && accepted.draft.is_empty());
             card.action_receipts[0].outcome = "unavailable".into();
             assert!(apply(&mut e, card));

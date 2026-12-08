@@ -86,6 +86,7 @@ mod tests {
             initialising: Default::default(),
             manager: Default::default(),
             grant_access: Default::default(),
+            read_cache: Default::default(),
         }));
         (host, authority, lease)
     }

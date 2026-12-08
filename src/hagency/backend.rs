@@ -40,6 +40,19 @@ fn invited_agent_command(context: &Value, room: &str, user: &str) -> Result<Comm
     })})
 }
 
+/// The pool Agents of an owner that are in a room. `placeable` lists the Agents the owner may
+/// place in rooms, the personal ones among them; a pool Agent keeps no binding of the
+/// personal kind, so it is in the room when its account is one of the `joined` members.
+fn pool_agents_in_room(personal: &Value, placeable: &Value, joined: &std::collections::HashSet<String>) -> Vec<Value> {
+    let personal: std::collections::HashSet<&str> =
+        personal.as_array().into_iter().flatten().filter_map(|agent| agent["id"].as_str()).collect();
+    placeable.as_array().into_iter().flatten()
+        .filter(|agent| agent["id"].as_str().is_some_and(|id| !id.is_empty() && !personal.contains(id)))
+        .filter(|agent| agent["puppetMxid"].as_str().is_some_and(|puppet| joined.contains(puppet)))
+        .map(|agent| serde_json::json!({"agentId":agent["id"],"displayName":agent["displayName"],"pool":true}))
+        .collect()
+}
+
 fn invited_agent_joined(value: &Value, agent: &str, room: &str) -> Result<bool, String> {
     let binding = &value["creation"]["binding"];
     if binding["roomId"] != room || binding["agentId"] != agent {
@@ -115,6 +128,7 @@ fn recovery_error_code(code: &str) -> &'static str {
         "device_transport_unavailable" => "device_transport_unavailable",
         "matrix_account_changed" => "matrix_account_changed",
         "matrix_authorization_unavailable" => "matrix_authorization_unavailable",
+        "authorization_time_window_unavailable" => "authorization_time_window_unavailable",
         "matrix_authorization_required" => "matrix_authorization_required",
         "matrix_oauth_sign_in_required" => "matrix_oauth_sign_in_required",
         "runtime_recovery_state_unavailable" => "runtime_recovery_state_unavailable",
@@ -142,6 +156,14 @@ fn log_runtime_recovery(result: Result<Value, NativeError>) {
             makepad_widgets::warning!("Agent startup recovery unavailable: {code}");
         }
     }
+}
+
+type WhoamiOutcome = Result<(String, String), (u16, String)>;
+struct WhoamiInflight {
+    id: u64,
+    client_revision: u64,
+    token_snapshot: Option<String>,
+    rx: tokio::sync::watch::Receiver<Option<WhoamiOutcome>>,
 }
 
 struct SdkTokens(Weak<Inner>);
@@ -195,37 +217,145 @@ impl MatrixTokenSource for SdkTokens {
             if metadata.issuer.as_str() != format!("{}auth/", service.0.origin) {
                 return Err(source_error("unsupported_hagency_issuer"));
             }
+            let token_snapshot = client.access_token();
+            let (waiter, leader_tx, leader_id) = {
+                let mut slot = service
+                    .0
+                    .token_whoami_inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(active) = slot.as_ref()
+                    && active.client_revision == service.0.client_revision
+                    && active.token_snapshot == token_snapshot
+                {
+                    (Some(active.rx.clone()), None, 0)
+                } else {
+                    let id = service
+                        .0
+                        .token_whoami_seq
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                        + 1;
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    *slot = Some(WhoamiInflight {
+                        id,
+                        client_revision: service.0.client_revision,
+                        token_snapshot: token_snapshot.clone(),
+                        rx,
+                    });
+                    (None, Some(tx), id)
+                }
+            };
+            if let Some(mut rx) = waiter {
+                loop {
+                    if let Some(outcome) = rx.borrow().clone() {
+                        service.check().map_err(|e| source_error(&e))?;
+                        return match outcome {
+                            Ok((access_token, client_id)) => {
+                                let live_client = crate::sliding_sync::get_client()
+                                    .ok_or_else(|| source_error("matrix_sign_in_required"))?;
+                                if live_client.access_token().as_deref() != Some(access_token.as_str()) {
+                                    return Err(source_error("matrix_account_changed"));
+                                }
+                                Ok(MatrixAccessToken {
+                                    access_token,
+                                    client_id,
+                                })
+                            }
+                            Err((status, code)) => Err(NativeError { status, code }),
+                        };
+                    }
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                // Leader dropped before completing; re-check and fall through.
+                service.check().map_err(|e| source_error(&e))?;
+            }
+            struct WhoamiGuard<'a> {
+                service: &'a Service,
+                id: u64,
+                done: bool,
+            }
+            impl Drop for WhoamiGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.done && self.id != 0 {
+                        let mut slot = self
+                            .service
+                            .0
+                            .token_whoami_inflight
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if slot.as_ref().is_some_and(|active| active.id == self.id) {
+                            *slot = None;
+                        }
+                    }
+                }
+            }
+            let mut guard = WhoamiGuard {
+                service: &service,
+                id: leader_id,
+                done: false,
+            };
             // This actual SDK request refreshes expired OAuth credentials. Do not
             // call the owner service here: its session lock may be awaiting us.
-            let identity = tokio::time::timeout(std::time::Duration::from_secs(8), client.whoami())
-                .await
-                .map_err(|_| source_error("matrix_authorization_unavailable"))?
-                .map_err(|error| {
-                    source_error(
-                        if crate::session_auth::http_requires_login(&error)
-                        {
-                            "matrix_authorization_required"
-                        } else {
-                            "matrix_authorization_unavailable"
-                        },
-                    )
-                })?;
-            service.check().map_err(|e| source_error(&e))?;
-            if identity.user_id.as_str() != service.0.owner
-                || identity.device_id.as_deref() != client.device_id()
-            {
-                return Err(source_error("matrix_account_mismatch"));
-            }
-            Ok(MatrixAccessToken {
-                access_token: client
+            let outcome: WhoamiOutcome = async {
+                let identity = tokio::time::timeout(std::time::Duration::from_secs(8), client.whoami())
+                    .await
+                    .map_err(|_| source_error("matrix_authorization_unavailable"))?
+                    .map_err(|error| {
+                        source_error(
+                            if crate::session_auth::http_requires_login(&error)
+                            {
+                                "matrix_authorization_required"
+                            } else {
+                                "matrix_authorization_unavailable"
+                            },
+                        )
+                    })?;
+                service.check().map_err(|e| source_error(&e))?;
+                if identity.user_id.as_str() != service.0.owner
+                    || identity.device_id.as_deref() != client.device_id()
+                {
+                    return Err(source_error("matrix_account_mismatch"));
+                }
+                let access_token = client
                     .access_token()
-                    .ok_or_else(|| source_error("matrix_authorization_required"))?,
-                client_id: oauth
+                    .ok_or_else(|| source_error("matrix_authorization_required"))?;
+                let client_id = oauth
                     .client_id()
                     .ok_or_else(|| source_error("matrix_oauth_sign_in_required"))?
                     .as_str()
-                    .into(),
-            })
+                    .into();
+                Ok((access_token, client_id))
+            }
+            .await
+            .map_err(|e| (e.status, e.code));
+            guard.done = true;
+            if leader_id != 0 {
+                let mut slot = service
+                    .0
+                    .token_whoami_inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if slot.as_ref().is_some_and(|active| active.id == leader_id) {
+                    *slot = None;
+                }
+            }
+            if outcome.is_ok()
+                && let Ok(mut checked) = service.0.matrix_checked.try_lock()
+            {
+                *checked = Some(std::time::Instant::now());
+            }
+            if let Some(tx) = leader_tx {
+                let _ = tx.send(Some(outcome.clone()));
+            }
+            match outcome {
+                Ok((access_token, client_id)) => Ok(MatrixAccessToken {
+                    access_token,
+                    client_id,
+                }),
+                Err((status, code)) => Err(NativeError { status, code }),
+            }
         })
     }
     fn refresh_access_token(
@@ -238,7 +368,17 @@ impl MatrixTokenSource for SdkTokens {
             if client.oauth().client_id().is_none() {
                 return Err(source_error("matrix_oauth_sign_in_required"));
             }
+            *service
+                .0
+                .token_whoami_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             refresh_sdk_oauth(&client, || service.check().map_err(|e| source_error(&e))).await?;
+            *service
+                .0
+                .token_whoami_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             // Fresh SDK whoami and issuer/device checks prove the rotated token.
             // A late account transition cannot authorize its old snapshot.
             self.access_token().await
@@ -266,6 +406,7 @@ mod shared_budget;
 
 struct Inner {
     encrypted_approvals: Option<::hagency::encrypted_approvals::Inbox>,
+    shared_approvals_unconfigured: std::sync::atomic::AtomicBool,
     origin: String,
     owner: String,
     epoch: u64,
@@ -292,6 +433,8 @@ struct Inner {
     retired: std::sync::atomic::AtomicBool,
     logout_requested: std::sync::atomic::AtomicBool,
     matrix_checked: tokio::sync::Mutex<Option<std::time::Instant>>,
+    token_whoami_inflight: Mutex<Option<WhoamiInflight>>,
+    token_whoami_seq: std::sync::atomic::AtomicU64,
 }
 #[derive(Clone)]
 pub struct Service(Arc<Inner>);
@@ -359,6 +502,7 @@ impl Service {
         }
         let service = Self(Arc::new(Inner {
             encrypted_approvals: Some(::hagency::encrypted_approvals::Inbox::attach(&client)),
+            shared_approvals_unconfigured: Default::default(),
             origin,
             owner,
             epoch,
@@ -380,6 +524,8 @@ impl Service {
             retired: std::sync::atomic::AtomicBool::new(false),
             logout_requested: std::sync::atomic::AtomicBool::new(false),
             matrix_checked: tokio::sync::Mutex::new(None),
+            token_whoami_inflight: Mutex::new(None),
+            token_whoami_seq: std::sync::atomic::AtomicU64::new(0),
         }));
         *current = Some(service.clone());
         service.watch_daemon_assignment();
@@ -534,7 +680,8 @@ impl Service {
         self.check()?;
         result
     }
-    /// Read this owner's existing Room services without adopting or starting any.
+    /// Read this owner's Agents in the Room without adopting or starting any: the personal
+    /// ones bound to it with their service, and the pool Agents that are members of it.
     pub async fn room_agent_services(&self, room_id: &str) -> Result<Value, String> {
         self.check()?;
         let client = crate::sliding_sync::get_client().ok_or("matrix_sign_in_required")?;
@@ -558,6 +705,10 @@ impl Service {
                 } else {Ok(Value::Null)};
                 services.push(serde_json::json!({"agentId":id,"bindingId":binding_id,"bindingState":binding["state"],"ownerServicePaused":binding["ownerServicePaused"],"service":runtime.as_ref().ok().and_then(|v|v.get("service")),"displayName":agent["displayName"],"thisDevice":here,"runtime":runtime.as_ref().ok().and_then(|v|v.get("runtime")),"statusAvailable":runtime.is_ok()}));
             }
+            let placeable = self.execute(Command::RoomAgents).await?;
+            let joined = room.members_no_sync(matrix_sdk::RoomMemberships::JOIN).await.map_err(|_| "room_discovery_unavailable")?
+                .iter().map(|member| member.user_id().to_string()).collect();
+            services.extend(pool_agents_in_room(&roster["agents"], &placeable["agents"], &joined));
             Ok(serde_json::json!({"roomId":room_id,"services":services}))
         }).await.map_err(|_|"room_discovery_unavailable")?;
         self.check()?;
@@ -743,25 +894,104 @@ impl Service {
         self.execute(Command::LocalApprovals).await.map(Some)
     }
     pub async fn shared_permissions(&self, command: ::hagency::native_owner::ManagementCommand) -> Result<Value,String> {
+        self.shared_permissions_detailed(command).await.map_err(|error|error.code)
+    }
+    pub(crate) async fn shared_permissions_with(&self, manager:Arc<::hagency::daemon::bridge::ManagementClient>, command: ::hagency::native_owner::ManagementCommand) -> Result<Value,String> {
+        self.shared_permissions_with_detailed(manager,command).await.map_err(|error|error.code)
+    }
+    pub(crate) fn shared_approvals_unconfigured(&self) -> bool {
+        self.0
+            .shared_approvals_unconfigured
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Share a server configuration failure across room and app-wide polling for
+    /// this session. An explicit status refresh can observe configuration changes.
+    pub(crate) async fn read_shared_approvals(
+        &self,
+        room_id: Option<String>,
+        execution_thread: Option<String>,
+        room_allowance_after: Option<String>,
+        manual: bool,
+    ) -> Result<Value, super::permission_failure::PermissionFailure> {
+        use super::permission_failure::MANAGEMENT_NOT_CONFIGURED;
+        self.check()?;
+        if !manual && self.shared_approvals_unconfigured() {
+            return Err(MANAGEMENT_NOT_CONFIGURED.into());
+        }
+        let result = self
+            .shared_permissions_detailed(
+                ::hagency::native_owner::ManagementCommand::SharedApprovals {
+                    room_id,
+                    execution_thread,
+                    room_allowance_after,
+                },
+            )
+            .await?;
+        if manual && result["approvals"].is_array() {
+            self.0
+                .shared_approvals_unconfigured
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        Ok(result)
+    }
+
+    /// Tells the server that the user's message `event_id` of `room_id` was
+    /// sent again to `agents` as `copy_event_id` (`sent_again_links`).
+    pub(crate) async fn record_sent_again(
+        &self,
+        room_id: String,
+        event_id: String,
+        copy_event_id: String,
+        agents: Vec<String>,
+    ) -> Result<Value, super::permission_failure::PermissionFailure> {
+        self.shared_permissions_detailed(::hagency::native_owner::ManagementCommand::SharedSentAgain {
+            room_id,
+            event_id,
+            copy_event_id,
+            agents,
+        })
+        .await
+    }
+
+    pub(crate) async fn shared_permissions_detailed(&self, command: ::hagency::native_owner::ManagementCommand) -> Result<Value,super::permission_failure::PermissionFailure> {
         use ::hagency::native_owner::{ManagementCommand,ManagementPackage,ManagementPermission};
-        if !matches!(&command,ManagementCommand::SharedApprovals{..}|ManagementCommand::SharedApprovalDecide{..}) {return Err("invalid_permission_command".into());}
-        let manager=self.management(ManagementPackage{digest:blake3::hash(b"hagency-native-chat-permissions-v1").to_hex().to_string(),instance:1,account_epoch:1,permissions:vec![ManagementPermission::ReadAgentWork,ManagementPermission::DecideAgentRequests]}).await?;
+        if !matches!(&command,ManagementCommand::SharedApprovals{..}|ManagementCommand::SharedApprovalDecide{..}|ManagementCommand::SharedSentAgain{..}) {return Err("invalid_permission_command".into());}
+        let manager = self.management(ManagementPackage {
+            digest: blake3::hash(b"hagency-native-chat-permissions-v1").to_hex().to_string(),
+            instance: 1,
+            account_epoch: 1,
+            permissions: vec![ManagementPermission::ReadAgentWork, ManagementPermission::DecideAgentRequests],
+        }).await;
         // This polling handle belongs to this request, unlike the retained
         // mini-app manager passed directly to shared_permissions_with.
-        let result=self.shared_permissions_with(manager.clone(),command).await;
-        manager.retire();
+        // Retirement also runs when a status timeout or hidden widget cancels its observer.
+        struct Retire(Arc<::hagency::daemon::bridge::ManagementClient>);
+        impl Drop for Retire { fn drop(&mut self) { self.0.retire(); } }
+        let result = match manager {
+            Ok(manager) => {
+                let retained = Retire(manager);
+                self.shared_permissions_with_detailed(retained.0.clone(), command).await
+            }
+            Err(code) => Err(code.into()),
+        };
+        if result.as_ref().is_err_and(|error| error.code == super::permission_failure::MANAGEMENT_NOT_CONFIGURED) {
+            self.0
+                .shared_approvals_unconfigured
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         result
     }
-    pub(crate) async fn shared_permissions_with(&self,manager:Arc<::hagency::daemon::bridge::ManagementClient>,command: ::hagency::native_owner::ManagementCommand)->Result<Value,String> {
+    async fn shared_permissions_with_detailed(&self,manager:Arc<::hagency::daemon::bridge::ManagementClient>,command: ::hagency::native_owner::ManagementCommand)->Result<Value,super::permission_failure::PermissionFailure> {
         use ::hagency::native_owner::ManagementCommand;
         self.check()?;
-        if !matches!(&command,ManagementCommand::SharedApprovals{..}|ManagementCommand::SharedApprovalDecide{..}) {return Err("invalid_permission_command".into());}
+        if !matches!(&command,ManagementCommand::SharedApprovals{..}|ManagementCommand::SharedApprovalDecide{..}|ManagementCommand::SharedSentAgain{..}) {return Err("invalid_permission_command".into());}
         if let ManagementCommand::SharedApprovalDecide{id,digest,decision}=&command {
             let row=match manager.central(ManagementCommand::SharedApprovalGet{id:id.clone()}).await {
                 Ok(row)=>row,
                 // Older servers have only plaintext approvals.
-                Err(e) if e.status==404=>{let result=manager.central(command).await.map_err(|e|e.code)?;self.check()?;return Ok(result);},
-                Err(e)=>return Err(e.code),
+                Err(e) if e.status==404=>{let result=manager.central(command).await.map_err(super::permission_failure::PermissionFailure::from)?;self.check()?;return Ok(result);},
+                Err(e)=>return Err(e.into()),
             };
             self.check()?;
             if row["approval"]["id"]!=*id || row["digest"]!=*digest {return Err("permission_request_changed".into());}
@@ -774,7 +1004,7 @@ impl Service {
                 self.check()?;
             }
         }
-        let mut result=manager.central(command).await.map_err(|e|e.code)?;self.check()?;
+        let mut result=manager.central(command).await.map_err(super::permission_failure::PermissionFailure::from)?;self.check()?;
         if let Some(rows)=result.get_mut("approvals").and_then(Value::as_array_mut) {
             for row in rows {
                 if row["approval"]["request"].get("encrypted").is_none(){continue;}
@@ -916,6 +1146,24 @@ mod binding_recovery_tests {
         assert_eq!(invited_agent_command(&json!({"roomId":"!r:s","agents":[]}),"!r:s",puppet.as_str()).unwrap_err(),"invalid_server_response");
         let mut retired=context;retired["agents"][0]["state"]=json!("retired");
         assert_eq!(invited_agent_command(&retired,"!r:s",puppet.as_str()).unwrap_err(),"agent_retired");
+    }
+    #[test]
+    fn a_pool_agent_is_in_a_room_when_its_account_is_a_member() {
+        let personal = json!([{"id":"own","puppetMxid":"@_hagency_agt_own:s"}]);
+        let placeable = json!([
+            {"id":"own","puppetMxid":"@_hagency_agt_own:s","displayName":"Own"},
+            {"id":"pool","puppetMxid":"@_hagency_agt_pool:s","displayName":"Pool"},
+            {"id":"elsewhere","puppetMxid":"@_hagency_agt_elsewhere:s","displayName":"Elsewhere"},
+            {"id":"","puppetMxid":"@_hagency_agt_unnamed:s"},
+            {"id":"no-account"}
+        ]);
+        let joined: std::collections::HashSet<String> = ["@_hagency_agt_own:s","@_hagency_agt_pool:s","@_hagency_agt_unnamed:s","@person:s"]
+            .into_iter().map(str::to_owned).collect();
+        // The personal Agent is listed through its binding, not here; an Agent that is not
+        // a member of this room is not in it.
+        assert_eq!(pool_agents_in_room(&personal,&placeable,&joined),[json!({"agentId":"pool","displayName":"Pool","pool":true})]);
+        assert!(pool_agents_in_room(&personal,&placeable,&Default::default()).is_empty());
+        assert!(pool_agents_in_room(&personal,&Value::Null,&joined).is_empty());
     }
     #[test]
     fn invitation_success_requires_confirmed_binding_for_exact_agent_and_room() {

@@ -5,26 +5,41 @@ pub(crate) struct ResourceConsent {
     host: Host,
     lease: Lease,
     input: ::hagency::native_owner::NamespaceEnrollment,
+    /// The owner chose containers for this pool's Agents.
+    containers: bool,
     expires: Instant,
+}
+/// An enrollment request: the native command's closed input and, beside it,
+/// the owner's choice of containers, which only a Claude pool can have.
+fn parse_enrollment(mut args:Value)->Result<(::hagency::native_owner::NamespaceEnrollment,bool),String>{
+    let containers=containers::take(&mut args)?;
+    let input: ::hagency::native_owner::NamespaceEnrollment=parse(args)?;
+    input.validate().map_err(|_|"invalid_management_arguments".to_owned())?;
+    if containers && !(containers::OFFERED && input.account.account_id == CLAUDE_ACCOUNT) {
+        return Err("invalid_management_arguments".into());
+    }
+    Ok((input,containers))
 }
 impl Host {
     pub fn resource_consent(&self,lease:Lease,args:Value)->Result<ResourceConsent,String>{
-        let input: ::hagency::native_owner::NamespaceEnrollment=parse(args)?;
-        input.validate().map_err(|_|"invalid_management_arguments".to_owned())?;
+        let (input,containers)=parse_enrollment(args)?;
         let account=self.check(&lease)?;lease.authorize(&account,ENROLL,None)?;
         ensure_enrollment_available(&input)?;
-        Ok(ResourceConsent{host:self.clone(),lease,input,expires:Instant::now()+Duration::from_secs(300)})
+        Ok(ResourceConsent{host:self.clone(),lease,input,containers,expires:Instant::now()+Duration::from_secs(300)})
     }
 }
 impl ResourceConsent {
     pub fn account(&self)->&str {&self.lease.identity().account}
     /// The owner's own Claude Code on this computer, not a Codex account folder.
     pub fn claude(&self)->bool {self.input.account.account_id == CLAUDE_ACCOUNT}
+    /// The owner's own Google Gemini Antigravity CLI on this computer.
+    pub fn antigravity(&self)->bool {self.input.account.account_id == ANTIGRAVITY_ACCOUNT}
     /// The profile name is display-only; the native enrollment must still
     /// resolve and validate the owner's connected Octos configuration.
     pub fn octos(&self)->bool {octos_profile(&self.input).is_some()}
     pub fn details(&self)->String {
-        enrollment_details(&self.input)
+        let details=enrollment_details(&self.input);
+        if self.containers {format!("{details}\n{}",containers::review_line(crate::i18n::language()))} else {details}
     }
     pub fn expired(&self)->bool {Instant::now()>=self.expires}
     pub async fn accept(self)->Result<Value,String>{
@@ -32,13 +47,20 @@ impl ResourceConsent {
         let account=self.host.check(&self.lease)?;self.lease.authorize(&account,ENROLL,None)?;
         let manager=self.host.manager(&self.lease).await?;
         self.host.check(&self.lease)?;self.lease.authorize(&account,ENROLL,None)?;
-        let result=manager.enroll_account_resource(self.input,self.expires).await.map_err(|e|e.code).and_then(value);
+        // The choice is kept with the command before the pool exists, and
+        // the pool is listed as soon as it does, before anything is returned.
+        let (command,chosen)=(self.input.command_id.clone(),self.containers);
+        if chosen {containers::expect(&account,&command)?;}
+        let result=manager.enroll_account_resource(self.input,self.expires).await.map_err(|e|e.code).and_then(value)
+            .map(|mut reply|{containers::created_first(&account,&command,chosen,&mut reply);reply});
         self.host.check(&self.lease).map_err(|_|"management_outcome_unknown".to_owned())?;
         self.lease.authorize(&account,ENROLL,None)?;
         rinx_miniapp_core::bounded_reply(result?)
     }
 }
 const CLAUDE_ACCOUNT: &str = "account_claude_code";
+const CODEX_ACCOUNT: &str = "account_codex";
+const ANTIGRAVITY_ACCOUNT: &str = "account_antigravity";
 const OCTOS_ACCOUNT_PREFIX: &str = "account_octos_";
 fn ensure_enrollment_available(input: &::hagency::native_owner::NamespaceEnrollment) -> Result<(),String> {
     if input.account.account_id.starts_with(OCTOS_ACCOUNT_PREFIX) {
@@ -63,9 +85,9 @@ pub(crate) fn octos_review_text(language: crate::i18n::Language) -> &'static str
 }
 pub(crate) fn octos_limit_text(language: crate::i18n::Language) -> &'static str {
     if language == crate::i18n::Language::Chinese {
-        "每个 Octos 配置有独立的每月 token 上限；该上限由你设置，并非服务商余额。登记不会发布额度或启动 Agent。"
+        "每个 Octos 配置有独立的每月 token 上限；该上限由你设置，并非服务商余额。资源池绑定这台电脑和你的账号。登记不会发布额度或启动 Agent。"
     } else {
-        "Each Octos profile has its own monthly token limit, set by you rather than read from a provider balance. Enrollment does not publish capacity or start an agent."
+        "Each Octos profile has its own monthly token limit, set by you rather than read from a provider balance. A pool is bound to this computer and your account. Enrollment does not publish capacity or start an agent."
     }
 }
 /// What the review says it will do for a Claude Code resource. The Codex
@@ -86,6 +108,29 @@ fn claude_settings_text(language: crate::i18n::Language) -> &'static str {
         "this computer’s own sign-in"
     }
 }
+/// The owner's own Codex sign-in, which its CLI keeps: both languages here too.
+fn codex_settings_text(language: crate::i18n::Language) -> &'static str {
+    if language == crate::i18n::Language::Chinese {
+        "本机的 Codex 登录"
+    } else {
+        "this computer’s own sign-in"
+    }
+}
+/// What the review says it will do for an Antigravity resource.
+pub(crate) fn antigravity_review_text(language: crate::i18n::Language) -> &'static str {
+    if language == crate::i18n::Language::Chinese {
+        "Hagency 将再次验证本机的 Antigravity 登录与模型，然后在此设备保存未发布的资源。登录凭据由 Antigravity (agy) 保管。"
+    } else {
+        "Hagency will check this computer’s Antigravity sign-in and the model again, then save an unpublished resource on this device. The sign-in stays with Antigravity (agy)."
+    }
+}
+fn antigravity_settings_text(language: crate::i18n::Language) -> &'static str {
+    if language == crate::i18n::Language::Chinese {
+        "本机的 Antigravity 登录"
+    } else {
+        "this computer’s own sign-in"
+    }
+}
 fn enrollment_details(input: &::hagency::native_owner::NamespaceEnrollment) -> String {
     // The owner's own Claude Code on this computer, not a sign-in folder:
     // the pool runs on whichever sign-in that configuration has.
@@ -94,6 +139,10 @@ fn enrollment_details(input: &::hagency::native_owner::NamespaceEnrollment) -> S
         format!("Octos · {profile}")
     } else if input.account.account_id == CLAUDE_ACCOUNT {
         format!("Claude Code · {}", claude_settings_text(crate::i18n::language()))
+    } else if input.account.account_id == ANTIGRAVITY_ACCOUNT {
+        format!("Antigravity · {}", antigravity_settings_text(crate::i18n::language()))
+    } else if input.account.account_id == CODEX_ACCOUNT {
+        format!("Codex · {}", codex_settings_text(crate::i18n::language()))
     } else {
         format!("Codex · {}", input.account.account_id)
     };
@@ -140,6 +189,15 @@ mod tests {
             assert!(body.contains("Claude Code") && !body.contains("Codex"), "{body}");
         }
         assert!(claude_review_text(crate::i18n::Language::Chinese).contains("保管"));
+        let codex: ::hagency::native_owner::NamespaceEnrollment = parse(json!({
+            "commandId":"original", "account":{"accountId":"account_codex", "expectedRevision":"a".repeat(64)},
+            "model":"gpt-5.6-sol", "reasoning":"medium", "monthlyTokens":1000000
+        })).unwrap();
+        codex.validate().unwrap();
+        let details = enrollment_details(&codex);
+        // The owner's own Codex sign-in, not an account id.
+        assert!(details.starts_with("Codex · ") && !details.contains("account_codex"), "{details}");
+        assert!(codex_settings_text(crate::i18n::Language::Chinese).contains("本机的 Codex"));
         assert!(details.contains(claude_settings_text(crate::i18n::Language::English)), "{details}");
     }
     #[test]
@@ -170,6 +228,27 @@ mod tests {
                 assert!(ensure_enrollment_available(&value).is_err(),"{id}");
             }
         }
+    }
+    #[test]
+    fn only_a_claude_pool_can_be_created_with_containers_chosen(){
+        let request=|account:&str,containers:Value|json!({"commandId":"original","account":{"accountId":account,"expectedRevision":"a".repeat(64)},"model":"open-model-a","reasoning":"medium","monthlyTokens":1000,"containers":containers});
+        let claude=parse_enrollment(request("account_claude_code",json!(true)));
+        if containers::OFFERED {
+            let (input,chosen)=claude.unwrap();
+            assert!(chosen);
+            // The native command gets its closed input, without the choice.
+            assert!(serde_json::to_value(&input).unwrap().get("containers").is_none());
+            assert_eq!(input.command_id,"original");
+        } else {
+            // A computer that runs no containers creates no pool that needs them.
+            assert_eq!(claude.unwrap_err(),"invalid_management_arguments");
+        }
+        assert!(!parse_enrollment(request("account_claude_code",json!(false))).unwrap().1);
+        for account in ["account_selected","account_octos_coding"] {
+            assert_eq!(parse_enrollment(request(account,json!(true))).unwrap_err(),"invalid_management_arguments","{account}");
+            assert!(!parse_enrollment(request(account,json!(false))).unwrap().1);
+        }
+        assert!(parse_enrollment(request("account_claude_code",json!("yes"))).is_err());
     }
     #[test]
     fn enrollment_input_excludes_identity_paths_and_approval_claims(){

@@ -4,7 +4,7 @@ pub mod adoption;
 mod capacity;
 pub use capacity::{budget, shared_execution};
 mod namespace;
-pub use namespace::{NamespaceEnrollment, ResourceAccountSelection, ResourceNamespace};
+pub use namespace::NamespaceEnrollment;
 mod provenance;
 pub mod graph_journal;
 mod edit_binding;
@@ -74,6 +74,33 @@ fn ledger_name(id: &str) -> String {
     hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The wall clock by which this store judges an activity lease, in
+/// milliseconds since the Unix epoch. A host that counts the end of a lease
+/// reads the same clock, so that both see a sleep of the computer alike.
+pub fn wall_clock_ms() -> Result<u64, Error> {
+    graphs::now_ms()
+}
+/// For tests of the host: sets this computer's wall clock ahead of its
+/// monotonic clock, as a sleep of the computer does, until it is dropped.
+/// Process-wide, on every thread, so only for tests that run one at a time.
+#[cfg(feature = "test-support")]
+#[must_use = "the wall clock is set back when this is dropped"]
+pub struct WallClockAhead(u64);
+#[cfg(feature = "test-support")]
+impl WallClockAhead {
+    pub fn by(ahead: Duration) -> Self {
+        let ms = u64::try_from(ahead.as_millis()).unwrap_or(u64::MAX / 4);
+        graphs::TEST_WALL_CLOCK_AHEAD_MS.fetch_add(ms, Ordering::SeqCst);
+        Self(ms)
+    }
+}
+#[cfg(feature = "test-support")]
+impl Drop for WallClockAhead {
+    fn drop(&mut self) {
+        graphs::TEST_WALL_CLOCK_AHEAD_MS.fetch_sub(self.0, Ordering::SeqCst);
+    }
+}
+
 struct Inner {
     store: DomainStore,
     id: String,
@@ -129,14 +156,16 @@ impl ProfileAuthority {
         Ok(self)
     }
     fn check(&self) -> Result<(), Error> {
-        if !self.live.load(Ordering::Acquire)
-            || Instant::now() >= self.expires
-            || self.native_gate.as_ref().is_some_and(|gate| !gate())
-        {
-            Err(Error::LocalAuthority)
+        if !self.live.load(Ordering::Acquire) {
+            tracing::info!("Pool profile authority retired");
+        } else if Instant::now() >= self.expires {
+            tracing::info!(overdue_ms = self.expires.elapsed().as_millis() as u64, "Pool profile authority expired");
+        } else if self.native_gate.as_ref().is_some_and(|gate| !gate()) {
+            tracing::info!("Pool profile native gate rejected");
         } else {
-            Ok(())
+            return Ok(());
         }
+        Err(Error::LocalAuthority)
     }
     pub fn account(&self) -> &str {
         &self.account
@@ -176,7 +205,7 @@ impl VerifiedProviderAccount {
         subject: &str,
         expires: Instant,
     ) -> Result<Self, Error> {
-        if !matches!(runtime, "codex" | "claude")
+        if !matches!(runtime, "codex" | "claude" | "antigravity")
             || provider.is_empty()
             || provider.len() > 128
             || subject.is_empty()
@@ -240,7 +269,6 @@ enum Action {
         model: String,
         reasoning: Option<String>,
         monthly_tokens: u64,
-        namespace: Option<Box<ResourceAccountSelection>>,
     },
     EnrollOctos {
         proof: OwnerOctosProfile,
@@ -290,7 +318,6 @@ impl OwnerResourceConsent {
         if self.registry.0.closed.load(Ordering::Acquire) || Instant::now() >= self.expires {
             return Err(Error::LocalAuthority);
         }
-        if let Action::Enroll { namespace: Some(selection), .. }=&self.action { selection.check()?; }
         if let Action::Enroll { proof, .. } = &self.action
             && Instant::now() >= proof.expires
         {
@@ -484,7 +511,6 @@ impl OwnerResourceRegistry {
                 model,
                 reasoning,
                 monthly_tokens,
-                namespace: None,
             },
             expires,
         )
@@ -595,10 +621,10 @@ fn authorize_resource(db: &Connection, profile: &ProfileAuthority, id: &str) -> 
 
 impl DomainRepository {
     fn bind_owner_registry(&mut self, root: &Path) -> Result<String, Error> {
-        let directory = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
-        let identity = serde_json::to_string(&hagency_platform::directory_identity(
-            &directory.into_std_file(),
-        )?)?;
+        let directory =
+            cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?.into_std_file();
+        let identity =
+            serde_json::to_string(&hagency_platform::registry_directory_identity(&directory)?)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -618,6 +644,21 @@ impl DomainRepository {
             .optional()?;
         let id = match stored {
             Some((id, old)) if old == identity => id,
+            #[cfg(target_os = "macos")]
+            Some((id, old))
+                if old
+                    == serde_json::to_string(&hagency_platform::directory_identity(
+                        &directory,
+                    )?)? =>
+            {
+                // Upgrade only while the full legacy identity still matches
+                // the same open directory. An inode alone is not sufficient.
+                tx.execute(
+                    "UPDATE owner_resource_identity SET root_identity=?1 WHERE singleton=1",
+                    [&identity],
+                )?;
+                id
+            }
             Some(_) => return Err(Error::Private),
             None => {
                 let mut bytes = [0; 32];
@@ -648,12 +689,7 @@ impl DomainRepository {
                 model,
                 reasoning,
                 monthly_tokens,
-                namespace,
-            } => {
-                let mut action=json!({"kind":"enroll","provider":proof.digest,"runtime":proof.runtime,"model":model,"reasoning":reasoning,"tokens":monthly_tokens});
-                if let Some(selection)=namespace { selection.check_on(&self.db)?; action["namespace"]=selection.key(); }
-                action
-            }
+            } => json!({"kind":"enroll","provider":proof.digest,"runtime":proof.runtime,"model":model,"reasoning":reasoning,"tokens":monthly_tokens}),
             Action::EnrollOctos { proof, monthly_tokens, input } => {
                 let mut action=json!({"kind":"enroll_octos", "configuration":proof.digest(),
                     "version":proof.version(), "profile":proof.profile_id(),
@@ -692,9 +728,7 @@ impl DomainRepository {
                 model,
                 reasoning,
                 monthly_tokens,
-                namespace,
             } => {
-                if let Some(selection)=namespace { selection.check_on(&tx)?; }
                 let mapping: Option<String> = tx
                     .query_row(
                         "SELECT seat_id FROM owner_resource_accounts WHERE provider_digest=?1",
@@ -731,9 +765,7 @@ impl DomainRepository {
                     )?;
                 }
                 let mut definition=json!({"provider":proof.digest,"runtime":proof.runtime,"model":model,"reasoning":reasoning});
-                if let Some(selection)=namespace { definition["namespace"]=selection.key(); }
-                let preset = canonical::digest(&definition)?;
-                let preset_id=if namespace.is_some() {format!("owner_ns_{preset}")} else {format!("owner_{preset}")};
+                let preset_id=format!("owner_{}",canonical::digest(&definition)?);
                 let configured = |preset_id: String| -> Result<Resource, Error> {
                     let mut configuration = json!({"presetId":preset_id,"seatId":seat_id,"framework":proof.runtime,"model":model,"reasoning":reasoning,"published":false,"ceiling":{"tokens":monthly_tokens,"period":"monthly"}});
                     // What the owner's own endpoint serves under this name is the
@@ -761,12 +793,13 @@ impl DomainRepository {
                 };
                 let mut r = configured(preset_id)?;
                 let mut same = taken(&tx, &r)?;
-                // The owner's Claude Code configuration has no sign-in folder
-                // to tell its pools apart: the account, model and reasoning
-                // name the first pool only. One that differs from it (another
-                // maximum, or the first was published, changed or deleted) is
-                // a pool of its own, named by the command that asks for it.
-                if same == Some(false) && namespace.is_none() && proof.claude.is_some() {
+                // The owner's own Claude Code configuration and Codex sign-in
+                // have no sign-in folder to tell their pools apart: the
+                // account, model and reasoning name the first pool only. One
+                // that differs from it (another maximum, or the first was
+                // published, changed or deleted) is a pool of its own, named
+                // by the command that asks for it.
+                if same == Some(false) {
                     definition["command"] = json!(consent.command);
                     r = configured(format!("owner_{}", canonical::digest(&definition)?))?;
                     same = taken(&tx, &r)?;
@@ -779,9 +812,6 @@ impl DomainRepository {
                     }
                     Some(true) => {}
                     Some(false) => return Err(Error::Conflict),
-                }
-                if let Some(selection)=namespace {
-                    namespace::bind(&tx, &r.id(), selection)?;
                 }
                 (r.id(), true)
             }
@@ -841,11 +871,6 @@ impl DomainRepository {
         )?;
         if created_resource {
             provenance::created(&tx, &receipt, &digest, &consent.profile.digest)?;
-        }
-        if let Action::Enroll { namespace: Some(selection), model, reasoning, monthly_tokens, .. }=&consent.action {
-            let input=NamespaceEnrollment {command_id:consent.command.clone(), account:selection.query.clone(), model:model.clone(), reasoning:reasoning.clone(), monthly_tokens:*monthly_tokens};
-            tx.execute("INSERT INTO owner_namespace_enrollments VALUES(?1,?2,?3,?4)",params![consent.command,consent.profile.digest,canonical::digest(&serde_json::to_value(input)?)?,receipt.resource_id])?;
-            selection.check_on(&tx)?;
         }
         if let Action::EnrollOctos { input: Some(input), .. }=&consent.action {
             tx.execute("INSERT INTO owner_octos_enrollments VALUES(?1,?2,?3,?4)",

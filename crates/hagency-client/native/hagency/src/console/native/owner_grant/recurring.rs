@@ -238,7 +238,7 @@ impl OwnerGrantIntents {
         let io = self.io(&cookie, Permission::ConsentGrants).await?;
         let _lane = self.manager.owner.0.management.mutations.lock().await;
         io.check().await?;
-        Ok(History::load(&io.path, io.identity.clone())?.data.records)
+        Ok(io.load_history()?.data.records)
     }
     /// An unconfirmed expired successor cannot ever be published. Reconcile
     /// its local result before retiring only its unused review/hold. Confirmed
@@ -251,7 +251,7 @@ impl OwnerGrantIntents {
         let cookie = self.cookie().await?;
         let io = self.io(&cookie, Permission::ConsentGrants).await?;
         let _lane = self.manager.owner.0.management.mutations.lock().await;
-        let mut history = History::load(&io.path, io.identity.clone())?;
+        let mut history = io.load_history()?;
         let index = history.index(id)?;
         let r = &history.data.records[index];
         if r.original.period.end_ms > now_ms()?

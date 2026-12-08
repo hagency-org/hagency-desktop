@@ -388,7 +388,7 @@ fn unsupported_reason(framework: &str) -> Option<&'static str> {
     match framework {
         "claude" | "codex" => None,
         "octos" => Some(OCTOS_REASON),
-        "codex-acp" | "hermes" => Some(NO_LOCATION_VERIFIED),
+        "antigravity" | "codex-acp" | "hermes" => Some(NO_LOCATION_VERIFIED),
         _ => Some(NO_ADAPTER),
     }
 }

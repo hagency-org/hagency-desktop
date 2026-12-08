@@ -313,7 +313,17 @@ async fn login(
             }
         }
 
-        LoginRequest::LoginByOAuthSuccess(client, client_session, epoch) => finish_oauth_login(client,client_session,epoch).await,
+        LoginRequest::LoginByOAuthSuccess(client, client_session, epoch) => {
+            finish_oauth_login(client, client_session, epoch)
+                .await
+                .map_err(|error| {
+                    if let Some(message) = crate::login::browser_credential_error_message(&error, true) {
+                        error.context(message)
+                    } else {
+                        error
+                    }
+                })
+        }
 
         LoginRequest::LoginBySSOSuccess(client, client_session) => {
             let user = client.user_id().ok_or_else(|| anyhow!("SSO did not return a Matrix identity"))?.to_owned();
@@ -340,49 +350,135 @@ async fn login(
 }
 
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn missing_local_credential(error: &anyhow::Error) -> bool {
+    use hagency_store::credential_vault::Error;
+    error.downcast_ref::<Error>() == Some(&Error::Missing)
+}
+
 /// Complete only a newly authorized OAuth candidate, never a restored grant.
-pub(crate) async fn finish_oauth_login(client:Client,mut client_session:ClientSessionPersisted,epoch:u64)->Result<(Client,Option<String>)> {
+pub(crate) async fn finish_oauth_login(
+    client: Client,
+    mut client_session: ClientSessionPersisted,
+    epoch: u64,
+) -> Result<(Client, Option<String>)> {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let mut history_unavailable = false;
+    #[cfg(windows)]
+    let mut permissions_archived = false;
+    let save_error = crate::i18n::tr(
+        "Your identity was verified, but this device could not save your sign-in. Check local storage and try signing in again.",
+    );
     let saved = async {
-            if epoch != crate::account_session::epoch() { bail!("Matrix account changed during sign-in"); }
-            if client.oauth().full_session().is_none() { bail!("OAuth did not install an SDK session"); }
-            let user = client.user_id().ok_or_else(|| anyhow!("OAuth has no Matrix identity"))?;
-            let path = persistence::session_file_path(user);
-            if path.exists() {
-                let old = persistence::credential_state::existing_database(path).await?;
-                if epoch!=crate::account_session::epoch(){bail!("Matrix account changed during sign-in");}
-                if old.client_session.homeserver.trim_end_matches('/') != client.homeserver().as_str().trim_end_matches('/') {
-                    bail!("This Matrix identity is saved with another homeserver origin");
+        if epoch != crate::account_session::epoch() {
+            bail!("Matrix account changed during sign-in");
+        }
+        if client.oauth().full_session().is_none() {
+            bail!("OAuth did not install an SDK session");
+        }
+        let user = client
+            .user_id()
+            .ok_or_else(|| anyhow!("OAuth has no Matrix identity"))?;
+        #[cfg(windows)]
+        {
+            permissions_archived = persistence::credential_state::recover_verified_account(&client, epoch).await?;
+            history_unavailable |= permissions_archived;
+        }
+        let path = persistence::session_file_path(user);
+        if path.try_exists()? {
+            match persistence::credential_state::existing_database(path).await {
+                Ok(old) => {
+                    if epoch != crate::account_session::epoch() {
+                        bail!("Matrix account changed during sign-in");
+                    }
+                    if old.client_session.homeserver.trim_end_matches('/')
+                        != client.homeserver().as_str().trim_end_matches('/')
+                    {
+                        bail!("This Matrix identity is saved with another homeserver origin");
+                    }
+                    if old.identity.device
+                        != client
+                            .device_id()
+                            .ok_or_else(|| anyhow!("OAuth has no device"))?
+                            .as_str()
+                    {
+                        crate::accounts::retain_database(app_data_dir(), user, old.client_session)
+                            .await?;
+                    }
                 }
-                if old.identity.device != client.device_id().ok_or_else(|| anyhow!("OAuth has no device"))?.as_str() {
-                    crate::accounts::retain_database(app_data_dir(), user, old.client_session).await?;
-                    if epoch!=crate::account_session::epoch(){bail!("Matrix account changed during sign-in");}
+                #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                Err(error) if missing_local_credential(&error) => {
+                    persistence::credential_state::archive_missing_session(
+                        user.to_owned(),
+                        client.homeserver().to_string(),
+                        client_session.db_path.clone(),
+                        epoch,
+                    )
+                    .await?;
+                    history_unavailable = true;
                 }
+                Err(error) => return Err(error),
             }
-            #[cfg(not(any(target_os = "ios", target_os = "android")))]
-            if let Some(retained) = persistence::credential_state::retained_session(&client).await? {
+        }
+        if epoch != crate::account_session::epoch() {
+            bail!("Matrix account changed during sign-in");
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            let (retained, unavailable) =
+                persistence::credential_state::retained_session(&client).await?;
+            if let Some(retained) = retained {
                 client_session = retained;
             }
-            persistence::save_oauth_session(&client, client_session.clone(),epoch).await?;
-        Ok::<(),anyhow::Error>(())
-    }.await;
-    if let Err(error)=saved {
+            history_unavailable |= unavailable;
+        }
+        persistence::save_oauth_session(&client, client_session, epoch)
+            .await
+            .map_err(|error| error.context(save_error))
+    }
+    .await;
+    if let Err(error) = saved {
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         if persistence::credential_state::has_owner(&client) {
             let _ = persistence::credential_state::retire_candidate(&client).await;
         } else {
-            let _=tokio::time::timeout(Duration::from_secs(8),crate::login::homeserver::logout_sdk(&client)).await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(8),
+                crate::login::homeserver::logout_sdk(&client),
+            )
+            .await;
         }
         #[cfg(any(target_os = "ios", target_os = "android"))]
-        let _=tokio::time::timeout(Duration::from_secs(8),crate::login::homeserver::logout_sdk(&client)).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(8),
+            crate::login::homeserver::logout_sdk(&client),
+        )
+        .await;
         return Err(error);
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let client = if persistence::credential_state::needs_handoff(&client)? {
-        persistence::credential_state::handoff_client(&client).await?
-    } else { client };
+        persistence::credential_state::handoff_client(&client)
+            .await
+            .map_err(|error| error.context(save_error))?
+    } else {
+        client
+    };
     crate::hagency::backend::Service::record_explicit_oauth_signin(&client, epoch);
     OAUTH_REAUTH.lock().unwrap().take();
-    Ok((client,None))
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if history_unavailable {
+        let message = crate::i18n::tr("Signed in. Older chats on this device have been preserved, but their local key is missing. You can continue using Hagency.");
+        #[cfg(windows)]
+        let message = if permissions_archived {
+            crate::i18n::tr("Signed in. Some older chats could not be restored. Their local data has been preserved.")
+        } else { message };
+        crate::shared::popup_list::enqueue_scoped_popup_notification(
+            epoch, message.into(),
+            PopupKind::Info, Some(10.0),
+        );
+    }
+    Ok((client, None))
 }
 
 /// Which direction to paginate in.
@@ -576,6 +672,32 @@ fn robrix_timeline_event_filter(
         return true;
     }
     crate::mini_app::is_timeline_event(event) || crate::forwarding::is_timeline_event(event) || default_event_filter(event, rules)
+}
+
+pub enum ComposerSendOutcome {
+    Queued,
+    Failed,
+}
+
+/// Wakes the UI even if the request is discarded before its worker runs.
+pub struct ComposerSendCompletion(Option<tokio::sync::oneshot::Sender<ComposerSendOutcome>>);
+
+impl ComposerSendCompletion {
+    pub(crate) fn channel() -> (Self, tokio::sync::oneshot::Receiver<ComposerSendOutcome>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Self(Some(tx)), rx)
+    }
+
+    pub(crate) fn finish(mut self, outcome: ComposerSendOutcome) {
+        if let Some(tx) = self.0.take() { let _ = tx.send(outcome); }
+    }
+}
+
+impl Drop for ComposerSendCompletion {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        SignalToUI::set_ui_signal();
+    }
 }
 
 /// The set of requests for async work that can be made to the worker thread.
@@ -833,8 +955,21 @@ pub enum MatrixRequest {
         destination: MediaCacheEntryRef,
         update_sender: Option<crate::timeline_updates::Sender>,
     },
+    /// Send the user's own message `event_id` again as a new message that
+    /// addresses the given Agents only. For a message that ended without a
+    /// turn for them: a new message is taken in like any other, and the first
+    /// one stays as it ended.
+    SendAgainToAgents {
+        room_id: OwnedRoomId,
+        event_id: OwnedEventId,
+        /// The thread the message was sent in, when it was.
+        thread_root: Option<OwnedEventId>,
+        agents: Vec<OwnedUserId>,
+    },
     /// Request to send a message to the given room.
     SendMessage {
+        /// Composer handoff ends when the SDK accepts the message or reports a failure.
+        completion: Option<ComposerSendCompletion>,
         routing: Option<serde_json::Map<String, serde_json::Value>>,
         timeline_kind: TimelineKind,
         message: RoomMessageEventContent,
@@ -992,8 +1127,10 @@ pub enum MatrixRequest {
 pub fn submit_async_request(req: MatrixRequest) {
     if account_changing() && !matches!(req, MatrixRequest::ChangeAccount(_) | MatrixRequest::Reauthenticate | MatrixRequest::ClearWorkerSession(_) | MatrixRequest::CancelSsoLogin) { return; }
     if let Some(sender) = REQUEST_SENDER.lock().unwrap().as_ref() {
-        sender.send((crate::account_session::epoch(), req))
-            .expect("BUG: matrix worker task receiver has died!");
+        if sender.send((crate::account_session::epoch(), req)).is_err() {
+            error!("Matrix worker is unavailable.");
+            SignalToUI::set_ui_signal();
+        }
     }
 }
 
@@ -1432,9 +1569,13 @@ async fn matrix_worker_task(
                             }
                         }
                         match invite_result {
-                            Ok(_) => Cx::post_action(InviteResultAction::Sent {
+                            Ok(history) => Cx::post_action(InviteResultAction::Sent {
                                 room_id,
                                 user_id,
+                                history_not_shared: match history {
+                                    crate::utils::InviteHistory::NotShared(reason) => Some(reason),
+                                    _ => None,
+                                },
                             }),
                             Err(error) => Cx::post_action(InviteResultAction::Failed {
                                 room_id,
@@ -1673,6 +1814,15 @@ async fn matrix_worker_task(
                             user_id: user_profile.user_id,
                             room_name_id: RoomNameId::from_room(&room).await,
                         });
+                        return;
+                    }
+                    if !crate::matrix_context::is_current(&client) { return; }
+                    if crate::hagency::backend::is_agent_invitation(&user_profile.user_id) {
+                        enqueue_popup_notification(
+                            crate::i18n::tr(crate::agent_access::AGENT_CHAT_GUIDANCE),
+                            PopupKind::Info,
+                            None,
+                        );
                         return;
                     }
                     if !allow_create {
@@ -2446,7 +2596,9 @@ async fn matrix_worker_task(
                 let sender = login_sender.clone();
                 let epoch = crate::account_session::epoch();
                 sso_task = Some(crate::account_session::spawn(async move {
-                    match run_sso_login(homeserver_url, provider_id, register).await {
+                    match run_sso_login(homeserver_url, provider_id, register, |url| async move {
+                        crate::login::homeserver::open_login_url(&url)
+                    }).await {
                         Ok((client, session)) => {
                             Cx::post_action(LoginAction::SsoPending(false));
                             Cx::post_action(LoginAction::Status {
@@ -2469,7 +2621,13 @@ async fn matrix_worker_task(
                         }
                         Err(error) => {
                             Cx::post_action(LoginAction::SsoPending(false));
-                            Cx::post_action(LoginAction::LoginFailure(format!("Browser sign-in failed: {error}")));
+                            let message = if let Some(message) = crate::login::browser_credential_error_message(&error, false) {
+                                warning!("Local credential check failed before browser sign-in: {error}");
+                                message.to_owned()
+                            } else {
+                                format!("Browser sign-in failed: {error}")
+                            };
+                            Cx::post_action(LoginAction::LoginFailure(message));
                         }
                     }
                 }));
@@ -2605,7 +2763,21 @@ async fn matrix_worker_task(
                 });
             }
 
+            MatrixRequest::SendAgainToAgents { room_id, event_id, thread_root, agents } => {
+                let _send_again_task = crate::account_session::spawn(async move {
+                    let pressed = agents.clone();
+                    if let Err(again) = send_again_to_agents(&room_id, &event_id, thread_root, agents).await {
+                        error!("Could not send a message again in {room_id}: {again:?}.");
+                        let text = send_again_failed(&room_id, &event_id, &pressed, &again);
+                        enqueue_popup_notification(crate::i18n::tr(text).to_string(), PopupKind::Error, Some(5.0));
+                        Cx::post_action(SendAgainFailed { room_id, event_id });
+                    }
+                    SignalToUI::set_ui_signal();
+                });
+            }
+
             MatrixRequest::SendMessage {
+                completion,
                 routing,
                 timeline_kind,
                 message,
@@ -2620,7 +2792,14 @@ async fn matrix_worker_task(
 
                 // Spawn a new async task that will send the actual message.
                 let _send_message_task = crate::account_session::spawn(async move {
-                    log!("Sending message to {timeline_kind}: {message:?}...");
+                    let report_failure = |message, replied_to, completion: Option<ComposerSendCompletion>| {
+                        if let Some(completion) = completion {
+                            completion.finish(ComposerSendOutcome::Failed);
+                        } else {
+                            let _ = sender.send(TimelineUpdate::SendFailedBeforeBeingQueued { message, replied_to });
+                        }
+                    };
+                    log!("Sending message to {timeline_kind}...");
                     #[cfg(feature = "tsp")]
                     let mut routing = routing;
                     let message = {
@@ -2652,7 +2831,7 @@ async fn matrix_worker_task(
                                                     PopupKind::Error,
                                                     None,
                                                 );
-                                                let _ = sender.send(TimelineUpdate::SendFailedBeforeBeingQueued { message, replied_to });
+                                                report_failure(message, replied_to, completion);
                                                 SignalToUI::set_ui_signal();
                                                 return;
                                             }
@@ -2665,7 +2844,7 @@ async fn matrix_worker_task(
                                             PopupKind::Error,
                                             None,
                                         );
-                                        let _ = sender.send(TimelineUpdate::SendFailedBeforeBeingQueued { message, replied_to });
+                                        report_failure(message, replied_to, completion);
                                         SignalToUI::set_ui_signal();
                                         return;
                                     }
@@ -2678,7 +2857,7 @@ async fn matrix_worker_task(
                     if let Err(error) = crate::room_encryption::confirmed_state(timeline.room()).await {
                         error!("Could not check the encryption of {timeline_kind} before sending: {error:?}");
                         enqueue_popup_notification(crate::i18n::tr(crate::room_encryption::UNCONFIRMED).to_string(), PopupKind::Error, None);
-                        let _ = sender.send(TimelineUpdate::SendFailedBeforeBeingQueued { message, replied_to });
+                        report_failure(message, replied_to, completion);
                         SignalToUI::set_ui_signal();
                         return;
                     }
@@ -2686,7 +2865,7 @@ async fn matrix_worker_task(
                     #[cfg(feature = "agent_chat")]
                     if let Err(error) = crate::agent_chat::encrypted_send::ensure_ready(timeline.room(), &message).await {
                         enqueue_popup_notification(crate::i18n::tr(error).to_string(), PopupKind::Error, None);
-                        let _ = sender.send(TimelineUpdate::SendFailedBeforeBeingQueued { message, replied_to });
+                        report_failure(message, replied_to, completion);
                         SignalToUI::set_ui_signal();
                         return;
                     }
@@ -2703,7 +2882,7 @@ async fn matrix_worker_task(
                             Err(_e) => {
                                 error!("Failed to build reply content to send to {timeline_kind}: {_e:?}");
                                 enqueue_popup_notification(format!("Failed to send reply: {_e}"), PopupKind::Error, None);
-                                let _ = sender.send(TimelineUpdate::SendFailedBeforeBeingQueued { message, replied_to });
+                                report_failure(message, replied_to, completion);
                                 SignalToUI::set_ui_signal();
                                 return;
                             }
@@ -2712,11 +2891,14 @@ async fn matrix_worker_task(
                         message.clone().into()
                     };
                     match timeline.send_with_extra_content(content, routing).await {
-                        Ok(_send_handle) => log!("Sent {r_or_m} to {timeline_kind}."),
+                        Ok(_send_handle) => {
+                            if let Some(completion) = completion { completion.finish(ComposerSendOutcome::Queued); }
+                            log!("Queued {r_or_m} for {timeline_kind}.");
+                        }
                         Err(_e) => {
                             error!("Failed to send {r_or_m} to {timeline_kind}: {_e:?}");
                             enqueue_popup_notification(format!("Failed to send {r_or_m}: {_e}"), PopupKind::Error, None);
-                            let _ = sender.send(TimelineUpdate::SendFailedBeforeBeingQueued { message, replied_to });
+                            report_failure(message, replied_to, completion);
                         }
                     }
                     SignalToUI::set_ui_signal();
@@ -3445,6 +3627,19 @@ impl JoinedRoomDetails {
     }
 }
 
+/// Tells the open timelines of a room that its stored member list was loaded again,
+/// so that each one reads the list anew.
+pub(crate) fn room_members_reloaded(room_id: &RoomId) {
+    let senders = ALL_JOINED_ROOMS.lock().unwrap().get(room_id)
+        .map(JoinedRoomDetails::all_timeline_update_senders)
+        .unwrap_or_default();
+    if senders.is_empty() { return; }
+    for sender in &senders {
+        let _ = sender.send(TimelineUpdate::RoomMembersSynced);
+    }
+    SignalToUI::set_ui_signal();
+}
+
 
 /// A const-compatible hasher, used for `static` items containing `HashMap`s or `HashSet`s.
 type ConstHasher = BuildHasherDefault<DefaultHasher>;
@@ -3489,6 +3684,569 @@ async fn get_timeline(kind: &TimelineKind) -> Option<Arc<Timeline>> {
         .map(|details| details.timeline.clone());
     if !has_timeline_interest(kind) { retire_hidden_timeline(kind); }
     result
+}
+
+/// A message could not be sent again: nothing went out for `event_id`.
+///
+/// This is *NOT* a widget action.
+#[derive(Debug)]
+pub struct SendAgainFailed {
+    pub room_id: OwnedRoomId,
+    pub event_id: OwnedEventId,
+}
+
+/// Why a message was not sent again.
+#[derive(Debug, PartialEq)]
+enum SendAgain {
+    /// Nothing went out now; another try may work.
+    Later,
+    /// Its timeline has not loaded the message: a try works once it has,
+    /// which waiting alone does not bring about.
+    Unloaded,
+    /// The message itself cannot be sent again: it is gone, or not the user's.
+    Never,
+}
+
+/// How long a press of "Send again" may take to make its new message ready:
+/// the timeline, the message as shown, the room's encryption and the
+/// Agents' devices. Past it nothing goes out and the press is taken back
+/// (`SendAgain::Later`), so a request that hangs never leaves the message
+/// with neither an offer nor an error.
+const SEND_AGAIN_DEADLINE: Duration = Duration::from_secs(30);
+
+/// What `prepared` makes, if it is done within `deadline`.
+async fn within<T>(deadline: Duration, prepared: impl std::future::Future<Output = Result<T, SendAgain>>) -> Result<T, SendAgain> {
+    tokio::time::timeout(deadline, prepared).await.unwrap_or(Err(SendAgain::Later))
+}
+
+/// A message that this client knows to have been sent again to an Agent.
+/// Three things keep it from being offered for that Agent: a press of "Send
+/// again" here, which a failure that another try can fix takes back; a new
+/// message sent for it (a copy) that waits in the room's send queue, until
+/// it is cancelled there; and a copy that this client has read as sent, in a
+/// timeline or from the send queue, which nothing takes back.
+struct SentAgainEntry {
+    room: OwnedRoomId,
+    event: OwnedEventId,
+    /// The Agent it was sent again to. None for every Agent: a copy that
+    /// names none was sent before copies named their Agents.
+    agent: Option<OwnedUserId>,
+    pressed: bool,
+    /// The copies for this Agent that wait in the room's send queue, by
+    /// their transaction. One that failed for good waits there as any
+    /// message of the user's that failed, until the user retries or cancels
+    /// it.
+    queued: Vec<OwnedTransactionId>,
+    copy_read: bool,
+}
+
+/// A timeline of this client that reads the copies it holds, by its room and
+/// its thread's root. It is `ready` once it has read those it started with,
+/// and `synced` once the room list has taken in a sync response since the
+/// client started.
+struct CopyReading {
+    id: u64,
+    room: OwnedRoomId,
+    thread: Option<OwnedEventId>,
+    ready: bool,
+    synced: bool,
+}
+
+/// What this client knows of messages sent again, oldest first, and which of
+/// its timelines read copies. A message stays here so that leaving its room
+/// and coming back does not offer it a second time while its copy has no
+/// status yet.
+struct SentAgainRecord {
+    entries: Vec<SentAgainEntry>,
+    readings: Vec<CopyReading>,
+    /// The room list of the client that runs has taken in a sync response
+    /// since it started. Until then a copy this device sent just before it
+    /// stopped may be in neither the send queue nor the room's stored
+    /// events: the send queue forgets a message once the server has it, and
+    /// only then stores it with the room's events. That response brings it
+    /// while it is among the room's newest events.
+    synced: bool,
+}
+
+/// How many entries (a message and an Agent) the record keeps. Past that,
+/// the oldest entries of rooms that no timeline reads are dropped. Such a
+/// room offers nothing until one of its timelines has read its copies again,
+/// so an entry is never dropped while its message could be offered (ADR
+/// 0016, "Known bounds").
+const SENT_AGAIN_KEPT: usize = 1024;
+
+impl SentAgainRecord {
+    const fn new() -> Self {
+        Self { entries: Vec::new(), readings: Vec::new(), synced: false }
+    }
+
+    /// Whether the record keeps `event_id` from being offered for `agent`,
+    /// or, for no Agent, for every Agent.
+    fn covers(&self, room_id: &RoomId, event_id: &EventId, agent: Option<&UserId>) -> bool {
+        self.entries.iter().any(|entry| *entry.room == *room_id && *entry.event == *event_id
+            && (entry.agent.is_none() || entry.agent.as_deref() == agent))
+    }
+
+    /// Notes that `event_id` was pressed here for `agent`, or that a copy of
+    /// it sent to `agent` (none: to every Agent) was read. True when it was
+    /// offered for that Agent until now.
+    fn note(&mut self, room_id: &RoomId, event_id: &EventId, agent: Option<&UserId>, pressed: bool) -> bool {
+        let new = !self.covers(room_id, event_id, agent);
+        if let Some(entry) = self.entries.iter_mut()
+            .find(|entry| *entry.room == *room_id && *entry.event == *event_id && entry.agent.as_deref() == agent)
+        {
+            if pressed { entry.pressed = true } else { entry.copy_read = true }
+            return new;
+        }
+        self.push(SentAgainEntry {
+            room: room_id.to_owned(), event: event_id.to_owned(), agent: agent.map(ToOwned::to_owned), pressed, queued: Vec::new(), copy_read: !pressed,
+        });
+        new
+    }
+
+    /// Notes that a copy of `event_id` for `agent` (none: for every Agent)
+    /// waits in the room's send queue as `transaction`. It takes the place
+    /// of a press here. True when the message was offered for that Agent
+    /// until now.
+    fn queue(&mut self, room_id: &RoomId, event_id: &EventId, agent: Option<&UserId>, transaction: &TransactionId) -> bool {
+        let new = !self.covers(room_id, event_id, agent);
+        if let Some(entry) = self.entries.iter_mut()
+            .find(|entry| *entry.room == *room_id && *entry.event == *event_id && entry.agent.as_deref() == agent)
+        {
+            entry.pressed = false;
+            if !entry.queued.iter().any(|queued| **queued == *transaction) { entry.queued.push(transaction.to_owned()); }
+            return new;
+        }
+        self.push(SentAgainEntry {
+            room: room_id.to_owned(), event: event_id.to_owned(), agent: agent.map(ToOwned::to_owned), pressed: false,
+            queued: vec![transaction.to_owned()], copy_read: false,
+        });
+        new
+    }
+
+    /// The message that the copy waiting in the send queue of `room_id` as
+    /// `transaction` was sent again for, and the Agents it names.
+    fn copy_of(&self, room_id: &RoomId, transaction: &TransactionId) -> Option<(OwnedEventId, Vec<OwnedUserId>)> {
+        let mut entries = self.entries.iter()
+            .filter(|entry| *entry.room == *room_id && entry.queued.iter().any(|queued| **queued == *transaction));
+        let first = entries.next()?;
+        let agents = std::iter::once(first).chain(entries).filter_map(|entry| entry.agent.clone()).collect();
+        Some((first.event.clone(), agents))
+    }
+
+    /// The copy that waited in the send queue of `room_id` as `transaction`
+    /// left it: `sent`, it is a copy read; cancelled, it keeps its message no
+    /// longer. True when that message is offered again for one of its Agents.
+    fn dequeue(&mut self, room_id: &RoomId, transaction: &TransactionId, sent: bool) -> bool {
+        let mut offered = false;
+        self.entries.retain_mut(|entry| {
+            if *entry.room != *room_id { return true; }
+            let waited = entry.queued.len();
+            entry.queued.retain(|queued| **queued != *transaction);
+            if entry.queued.len() == waited { return true; }
+            entry.copy_read |= sent;
+            let kept = entry.pressed || entry.copy_read || !entry.queued.is_empty();
+            offered |= !kept;
+            kept
+        });
+        offered
+    }
+
+    /// Adds `entry`, dropping the oldest entries of rooms that no timeline
+    /// reads past `SENT_AGAIN_KEPT`.
+    fn push(&mut self, entry: SentAgainEntry) {
+        self.entries.push(entry);
+        let mut excess = self.entries.len().saturating_sub(SENT_AGAIN_KEPT);
+        let readings = &self.readings;
+        self.entries.retain(|entry| {
+            let dropped = excess > 0 && !readings.iter().any(|reading| reading.room == entry.room);
+            if dropped { excess -= 1; }
+            !dropped
+        });
+    }
+
+    /// A press for `agents` whose copy did not go out. A copy read here, or
+    /// one that waits in the send queue, stays.
+    fn unpress(&mut self, room_id: &RoomId, event_id: &EventId, agents: &[OwnedUserId]) {
+        self.entries.retain_mut(|entry| {
+            let pressed_for = entry.agent.as_ref().is_some_and(|agent| agents.contains(agent));
+            if *entry.room != *room_id || *entry.event != *event_id || !pressed_for { return true; }
+            entry.pressed = false;
+            entry.copy_read || !entry.queued.is_empty()
+        });
+    }
+
+    fn copies_read(&self, room_id: &RoomId, thread: Option<&EventId>) -> bool {
+        self.readings.iter().any(|reading| reading.ready && reading.synced && *reading.room == *room_id && reading.thread.as_deref() == thread)
+    }
+
+    /// A timeline starts reading copies. It has synced if the room list has.
+    fn start_reading(&mut self, id: u64, room_id: &RoomId, thread: Option<OwnedEventId>) {
+        let synced = self.synced;
+        self.readings.push(CopyReading { id, room: room_id.to_owned(), thread, ready: false, synced });
+    }
+
+    /// The room list of the client that runs has taken in a sync response
+    /// since it started, or a new client starts (`false`). A timeline that
+    /// already reads copies keeps what it has.
+    fn set_synced(&mut self, synced: bool) {
+        self.synced = synced;
+        if synced {
+            for reading in &mut self.readings { reading.synced = true; }
+        }
+    }
+}
+
+static SENT_AGAIN: Mutex<SentAgainRecord> = Mutex::new(SentAgainRecord::new());
+
+/// Whether this client has sent `event_id` again to `agent`, or read a copy
+/// of it sent to `agent` or to every Agent.
+pub fn sent_again(room_id: &RoomId, event_id: &EventId, agent: &UserId) -> bool {
+    SENT_AGAIN.lock().unwrap().covers(room_id, event_id, Some(agent))
+}
+
+/// Records that `event_id` is being sent again to `agents`. Called where the
+/// user asks for it, before the request is handled, so the offer is gone at
+/// once.
+pub fn note_sent_again(room_id: &RoomId, event_id: &EventId, agents: &[OwnedUserId]) {
+    let mut record = SENT_AGAIN.lock().unwrap();
+    for agent in agents {
+        record.note(room_id, event_id, Some(&**agent), true);
+    }
+}
+
+/// Whether the room list's sync has taken in a response in `state`: every
+/// state but the first is stored after a successful response, except an
+/// error, or an end, of the very first request (`from: SettingUp`).
+fn room_list_synced(state: &matrix_sdk_ui::room_list_service::State) -> bool {
+    use matrix_sdk_ui::room_list_service::State;
+    match state {
+        State::Init => false,
+        State::Error { from } | State::Terminated { from } => !matches!(**from, State::SettingUp),
+        State::SettingUp | State::Recovering | State::Running => true,
+    }
+}
+
+/// Until the room list of a new client has taken in its first sync
+/// response, no message is offered (`SentAgainRecord::synced`); then the
+/// cards and the notice offer what they read.
+fn watch_first_sync(mut states: Subscriber<matrix_sdk_ui::room_list_service::State>) -> JoinHandle<()> {
+    SENT_AGAIN.lock().unwrap().set_synced(false);
+    crate::account_session::spawn(async move {
+        loop {
+            if room_list_synced(&states.get()) {
+                SENT_AGAIN.lock().unwrap().set_synced(true);
+                Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
+                break;
+            }
+            if states.next().await.is_none() { break; }
+        }
+    })
+}
+
+/// Whether the timeline that a copy of a message of `room_id` stands in, the
+/// room's own or that of the thread `thread`, runs on this client and has
+/// read the copies it started with. Until then no message it could hold a
+/// copy of is offered: the copy would withdraw the offer a moment later.
+pub fn copies_read(room_id: &RoomId, thread: Option<&EventId>) -> bool {
+    SENT_AGAIN.lock().unwrap().copies_read(room_id, thread)
+}
+
+/// A timeline that reads copies, for as long as its subscriber runs. While
+/// it does, the record keeps every entry of its room.
+struct CopyReader(u64);
+
+impl CopyReader {
+    fn start(room_id: &RoomId, thread: Option<OwnedEventId>) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        SENT_AGAIN.lock().unwrap().start_reading(id, room_id, thread);
+        Self(id)
+    }
+
+    /// It has read the copies it started with: its messages can be offered.
+    fn ready(&self) {
+        if let Some(reading) = SENT_AGAIN.lock().unwrap().readings.iter_mut().find(|reading| reading.id == self.0) {
+            reading.ready = true;
+        }
+    }
+}
+
+impl Drop for CopyReader {
+    fn drop(&mut self) {
+        SENT_AGAIN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).readings.retain(|reading| reading.id != self.0);
+        crate::hagency::addressing::forget(self.0);
+        // A notice that offered a message of this timeline drops the offer.
+        Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
+    }
+}
+
+/// As if a timeline of `room_id` (of its thread `thread`) ran and had read
+/// its copies after the room list's first sync, for the rest of the process.
+/// The record is one for the process: each test keeps to rooms of its own.
+#[cfg(test)]
+pub(crate) fn test_read_copies(room_id: &str, thread: Option<&str>) {
+    let reader = CopyReader::start(<&RoomId>::try_from(room_id).unwrap(), thread.map(|root| OwnedEventId::try_from(root).unwrap()));
+    reader.ready();
+    if let Some(reading) = SENT_AGAIN.lock().unwrap().readings.iter_mut().find(|reading| reading.id == reader.0) {
+        reading.synced = true;
+    }
+    std::mem::forget(reader);
+}
+
+/// One event of a timeline as the check for copies reads it: whether the
+/// user sent it, and its JSON as the server returned it, which a local echo
+/// does not have.
+type SeenEvent<'a> = (bool, Option<&'a ruma::serde::Raw<AnySyncTimelineEvent>>);
+
+/// The events of `items` from index `first` on.
+fn seen_events(items: &Vector<Arc<TimelineItem>>, first: usize) -> impl Iterator<Item = SeenEvent<'_>> {
+    items.iter().skip(first).filter_map(|item| item.as_event()).map(|event| (event.is_own(), event.original_json()))
+}
+
+/// Whom the messages of `items` from index `first` on are for, as this
+/// timeline reads them (`addressing::read`), kept while `reader` runs; from
+/// index 0, every message it holds. True when the card or the notice of one
+/// of those that changed may now show or offer something else.
+fn note_addressing(reader: &CopyReader, room_id: &RoomId, items: &Vector<Arc<TimelineItem>>, first: usize) -> bool {
+    use crate::hagency::{addressing, resend_offers};
+    let read: Vec<_> = items.iter().skip(first).filter_map(|item| item.as_event())
+        .filter_map(|event| Some((event.event_id()?.to_string(), addressing::read(event))))
+        .collect();
+    addressing::note(reader.0, room_id.as_str(), read, first == 0).iter()
+        .any(|event| resend_offers::awaits_addressing(room_id.as_str(), event))
+}
+
+/// Messages of the user's own that were sent again for an earlier one: the
+/// earlier one is not offered again. Each names it in its content as the
+/// server returned it, so this reads the same on every device of the sender
+/// and after a restart. Only the user's own messages are looked at, and only
+/// those that carry the name are parsed. A local echo has no JSON: a copy
+/// that has not gone out yet is read from the send queue instead
+/// (`note_queued_copies`). True when an earlier message was offered until
+/// now.
+fn note_sent_again_by<'a>(room_id: &RoomId, events: impl IntoIterator<Item = SeenEvent<'a>>) -> bool {
+    let mut noted = false;
+    for (own, json) in events {
+        let Some(json) = json.filter(|json| own && crate::hagency::resend_offers::may_name_original(json.json().get())) else { continue };
+        let Some(content) = json.get_field::<serde_json::Value>("content").ok().flatten() else { continue };
+        noted |= note_original_of(room_id, &content, None);
+        // The server learns of it too, also after a restart: its send may
+        // have returned before the server was told (`sent_again_links`).
+        if let Some(copy) = json.get_field::<OwnedEventId>("event_id").ok().flatten() {
+            link_copy(room_id, &content, &copy);
+        }
+    }
+    noted
+}
+
+/// Tells the server that `copy`, the user's own message of `room_id` with
+/// `content`, was sent again for the message it names to the Agents it
+/// names. One that names no Agents, as one from before they were named, is
+/// not told of.
+fn link_copy(room_id: &RoomId, content: &serde_json::Value, copy: &EventId) {
+    use crate::hagency::resend_offers::{agents_of, original_of};
+    let (Some(original), Some(agents)) = (original_of(content), agents_of(content)) else { return };
+    crate::hagency::sent_again_links::copy_sent(room_id.as_str(), original, copy.as_str(), agents.iter().map(|agent| agent.as_str()));
+}
+
+/// Copies waiting in the room's send queue, which keeps them across a
+/// restart and sends them when it drains, each by its transaction. The
+/// timeline shows each as a local echo without the extra fields of its
+/// content, so the content is read as it will go out. True when an earlier
+/// message was offered until now.
+fn note_queued_copies<'a>(room_id: &RoomId, contents: impl IntoIterator<Item = (&'a TransactionId, &'a ruma::serde::Raw<AnyMessageLikeEventContent>)>) -> bool {
+    let mut noted = false;
+    for (transaction, content) in contents {
+        if !crate::hagency::resend_offers::may_name_original(content.json().get()) { continue; }
+        let Ok(content) = serde_json::from_str::<serde_json::Value>(content.json().get()) else { continue };
+        noted |= note_original_of(room_id, &content, Some(transaction));
+    }
+    noted
+}
+
+/// The contents of the messages waiting in a send queue, by their
+/// transaction.
+fn queued_contents(echoes: &[LocalEcho]) -> impl Iterator<Item = (&TransactionId, &ruma::serde::Raw<AnyMessageLikeEventContent>)> {
+    echoes.iter().filter_map(|echo| match &echo.content {
+        LocalEchoContent::Event { serialized_event, .. } => Some((&*echo.transaction_id, serialized_event.raw().0)),
+        _ => None,
+    })
+}
+
+/// What an update of the send queue of `room_id` says of the copies of
+/// messages sent again. A copy that starts to wait keeps its message from
+/// being offered. One that leaves the queue sent is a copy read. One that
+/// leaves it cancelled keeps its message no longer, and the message is
+/// offered again where its status offers it: so it is when the user cancels
+/// a copy that failed for good, which waits as any message of theirs that
+/// failed, to be retried or cancelled. A copy edited while it waits is read
+/// anew: an edit that no longer names the message leaves it as a message of
+/// its own. Once a copy's send has returned its event ID, the server is
+/// told which message it was sent again for (`sent_again_links`). True when
+/// an offer changed.
+fn note_copies_in(room_id: &RoomId, update: &RoomSendQueueUpdate) -> bool {
+    match update {
+        RoomSendQueueUpdate::NewLocalEvent(echo) => note_queued_copies(room_id, queued_contents(std::slice::from_ref(echo))),
+        RoomSendQueueUpdate::SentEvent { transaction_id, event_id } => {
+            let (copy_of, offered) = {
+                let mut record = SENT_AGAIN.lock().unwrap();
+                (record.copy_of(room_id, transaction_id), record.dequeue(room_id, transaction_id, true))
+            };
+            if let Some((original, agents)) = copy_of {
+                crate::hagency::sent_again_links::copy_sent(room_id.as_str(), original.as_str(), event_id.as_str(), agents.iter().map(|agent| agent.as_str()));
+            }
+            offered
+        }
+        RoomSendQueueUpdate::CancelledLocalEvent { transaction_id } => SENT_AGAIN.lock().unwrap().dequeue(room_id, transaction_id, false),
+        RoomSendQueueUpdate::ReplacedLocalEvent { transaction_id, new_content } => {
+            let left = SENT_AGAIN.lock().unwrap().dequeue(room_id, transaction_id, false);
+            note_queued_copies(room_id, [(&**transaction_id, new_content.raw().0)]) | left
+        }
+        _ => false,
+    }
+}
+
+/// Notes the message that `content` names as the one it was sent again for,
+/// for the Agents it names, or for every Agent when it names none: as read
+/// sent, or as waiting in the send queue as `queued`. True when that one was
+/// offered for one of them until now.
+/// It is noted also when it was pressed here: a failure of this client's own
+/// copy does not take it back, while it is sent or waits.
+fn note_original_of(room_id: &RoomId, content: &serde_json::Value, queued: Option<&TransactionId>) -> bool {
+    use crate::hagency::resend_offers::{agents_of, original_of};
+    let Some(original) = original_of(content).and_then(|id| <&EventId>::try_from(id).ok()) else { return false };
+    let mut record = SENT_AGAIN.lock().unwrap();
+    let agents: Vec<Option<&UserId>> = match agents_of(content) {
+        Some(agents) => agents.into_iter().map(Some).collect(),
+        None => vec![None],
+    };
+    let mut noted = false;
+    for agent in agents {
+        noted |= match queued {
+            Some(transaction) => record.queue(room_id, original, agent, transaction),
+            None => record.note(room_id, original, agent, false),
+        };
+    }
+    noted
+}
+
+/// Reads the copies a timeline starts with, from its first items and from
+/// the room's send queue, which keeps those that have not gone out across a
+/// restart. The timeline offers nothing before this is done, so no card or
+/// notice offers a message whose copy is read a moment later. The reader it
+/// returns keeps the room's record while the timeline runs.
+async fn note_first_copies(timeline: &Timeline, thread: Option<OwnedEventId>, items: &Vector<Arc<TimelineItem>>) -> CopyReader {
+    let room_id = timeline.room().room_id();
+    let reader = CopyReader::start(room_id, thread);
+    let queued = match timeline.room().send_queue().subscribe().await {
+        Ok((echoes, _updates)) => echoes,
+        Err(error) => { warning!("Could not read the send queue of room {room_id}: {error}"); Vec::new() }
+    };
+    note_sent_again_by(room_id, seen_events(items, 0));
+    note_queued_copies(room_id, queued_contents(&queued));
+    note_addressing(&reader, room_id, items, 0);
+    reader.ready();
+    // The cards and the notice offer what this timeline's messages offer now.
+    Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
+    reader
+}
+
+fn forget_sent_again(room_id: &RoomId, event_id: &EventId, agents: &[OwnedUserId]) {
+    SENT_AGAIN.lock().unwrap().unpress(room_id, event_id, agents);
+}
+
+/// Nothing went out for `event_id` to `agents`. A failure that another try
+/// can fix offers the message again for them; one that no try can fix does
+/// not, while this client runs. Returns what its sender reads.
+fn send_again_failed(room_id: &RoomId, event_id: &EventId, agents: &[OwnedUserId], again: &SendAgain) -> &'static str {
+    match again {
+        SendAgain::Later => {
+            forget_sent_again(room_id, event_id, agents);
+            "Could not send the message again. Try again in a moment."
+        }
+        SendAgain::Unloaded => {
+            forget_sent_again(room_id, event_id, agents);
+            "Scroll to the message to send it again."
+        }
+        SendAgain::Never => "This message can no longer be sent again.",
+    }
+}
+
+/// Sends the user's own message `event_id` again as a new message that
+/// mentions `agents` only, in its thread when it has one. It makes the checks
+/// of an ordinary send (the room's encryption is confirmed, the Agents'
+/// devices are ready) and reports a failure to its caller instead of putting
+/// the text back into the composer: typed again from there, the message would
+/// mention every Agent it first did, also one that already answered.
+async fn send_again_to_agents(
+    room_id: &OwnedRoomId,
+    event_id: &OwnedEventId,
+    thread_root: Option<OwnedEventId>,
+    agents: Vec<OwnedUserId>,
+) -> Result<(), SendAgain> {
+    // A reply in a thread is read and sent through its thread's timeline,
+    // which exists while the thread is open: the room's timeline does not
+    // show the reply. It is offered only where its thread is open.
+    let timeline_kind = match &thread_root {
+        Some(root) => TimelineKind::Thread { room_id: room_id.clone(), thread_root_event_id: root.clone() },
+        None => TimelineKind::MainRoom { room_id: room_id.clone() },
+    };
+    // The new message names the one it is sent for and the Agents it is sent
+    // to, so that no device of the sender offers that one to them again once
+    // it has the new one.
+    let marker = crate::hagency::resend_offers::marker(event_id.as_str(), agents.iter().map(|agent| agent.as_str()));
+    // Every step before the send has one deadline together.
+    let (timeline, content, extra) = within(SEND_AGAIN_DEADLINE, async {
+        let (timeline, _sender) = get_timeline_and_sender(&timeline_kind).await.ok_or(SendAgain::Later)?;
+        let message = addressed_again(message_to_send_again(&timeline, event_id).await?, agents);
+        crate::room_encryption::confirmed_state(timeline.room()).await.map_err(|_| SendAgain::Later)?;
+        #[cfg(feature = "agent_chat")]
+        crate::agent_chat::encrypted_send::ensure_ready(timeline.room(), &message).await.map_err(|_| SendAgain::Later)?;
+        let mut extra = crate::agent_access::routing::room_only(&crate::agent_access::current(), current_user_id().as_deref(), room_id, &message).unwrap_or_default();
+        extra.extend(marker);
+        let content: AnyMessageLikeEventContent = match thread_root {
+            Some(root) => {
+                let reply = Reply {
+                    event_id: root,
+                    enforce_thread: matrix_sdk::room::reply::EnforceThread::Threaded(ruma::events::room::message::ReplyWithinThread::No),
+                    add_mentions: ruma::events::room::message::AddMentions::No,
+                };
+                timeline.room().make_reply_event(message.into(), reply).await.map_err(|_| SendAgain::Later)?.into()
+            }
+            None => message.into(),
+        };
+        Ok::<_, SendAgain>((timeline, content, extra))
+    }).await?;
+    // Put into the room's send queue, outside the deadline: a new message
+    // cut off halfway into the queue could go out while the first one is
+    // offered again.
+    timeline.send_with_extra_content(content, Some(extra)).await.map_err(|_| SendAgain::Later)?;
+    log!("Queued a message sent again for {timeline_kind}.");
+    Ok(())
+}
+
+/// What the user's own message `event_id` says now: as the timeline shows it,
+/// with the sender's last edit. A message the timeline has not loaded is not
+/// sent from the room's stored event, which would be the text before any
+/// edit; the offer stays, and works once the message is on screen.
+async fn message_to_send_again(timeline: &Timeline, event_id: &EventId) -> Result<MessageType, SendAgain> {
+    let item = timeline.item_by_event_id(event_id).await.ok_or(SendAgain::Unloaded)?;
+    if !item.is_own() { return Err(SendAgain::Never); }
+    // Not decrypted yet: its key may still arrive.
+    if item.content().is_unable_to_decrypt() { return Err(SendAgain::Later); }
+    // A message that was removed, or is not a message, has no content to send.
+    item.content().as_message().map(|message| message.msgtype().clone()).ok_or(SendAgain::Never)
+}
+
+/// The same message body as a new message that mentions `agents` only. The
+/// first message's relation (a reply, an edit, its thread) is not carried
+/// over, and neither are the people and Agents it mentioned: an Agent that
+/// already answered must not be asked twice.
+fn addressed_again(msgtype: MessageType, agents: Vec<OwnedUserId>) -> RoomMessageEventContent {
+    let mut message = RoomMessageEventContent::new(msgtype);
+    message.mentions = Some(ruma::events::Mentions::with_user_ids(agents));
+    message
 }
 
 /// Obtains the lock on `ALL_JOINED_ROOMS` and returns the timeline and timeline update sender for the given timeline kind.
@@ -3904,14 +4662,18 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
         log!("Trying to restore session for user: {:?}",
             specified_username.as_ref().or(most_recent_user_id.as_ref())
         );
-        match persistence::restore_session(specified_username).await {
+        match restore_previous_login(specified_username.or(most_recent_user_id)).await {
             Ok(session) => Some(session),
             Err(e) => {
-                let status_err = "Could not restore previous user session.\n\nPlease login again.";
+                let status_err = if crate::login::homeserver::discovery_unavailable(&e) {
+                    crate::i18n::tr("The sign-in server is temporarily unavailable. Select your saved account to retry.")
+                } else {
+                    "Could not restore previous user session.\n\nPlease login again."
+                };
                 log!("{status_err} Error: {e:?}");
                 Cx::post_action(LoginAction::LoginFailure(status_err.to_string()));
 
-                if let Ok(cli) = &cli_parse_result {
+                if cli_has_valid_username_password && let Ok(cli) = &cli_parse_result {
                     log!("Attempting auto-login from CLI arguments as user '{}'...", cli.user_id);
                     Cx::post_action(LoginAction::CliAutoLogin {
                         user_id: cli.user_id.clone(),
@@ -3968,7 +4730,7 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
                                 crate::account_session::open();
                                 ACCOUNT_CHANGING.store(false, Ordering::Release);
                                 if let Some(user) = target {
-                                    match persistence::restore_session(Some(user)).await {
+                                    match restore_previous_login(Some(user)).await {
                                         Ok(session) => break session,
                                         Err(error) => Cx::post_action(LoginAction::LoginFailure(format!("Could not restore this account. Sign in again or choose another saved account.\n\n{error}"))),
                                     }
@@ -4037,6 +4799,8 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
         subscriber_task_handles.push(handle_blocked_user_list_subscriber(client.clone()));
         subscriber_task_handles.push(crate::account_session::spawn(crate::moments::dm_sharing::dm_sharing_loop()));
         subscriber_task_handles.push(handle_room_notification_subscriber(client.clone()));
+        subscriber_task_handles.push(watch_room_membership(&client));
+        subscriber_task_handles.push(crate::system_notifications::attach(client.clone()));
 
         Cx::post_action(LoginAction::Status {
             title: "Connecting".into(),
@@ -4075,11 +4839,18 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
         // Its immediate check must neither exit on the old flag nor have a new
         // rejection cleared after it has synchronously retired native authority.
         subscriber_task_handles.push(handle_session_changes(client.clone()));
-        Cx::post_action(LoginAction::LoginSuccess);
-
-        // Attempt to load the previously-saved app state.
-        // One-shot, drops on its own; not tracked.
-        handle_load_app_state(logged_in_user_id.to_owned());
+        let mut app_state = match load_app_state(&logged_in_user_id).await {
+            Ok(state) => state.unwrap_or_default(),
+            Err(error) => {
+                error!("Failed to restore app state: {error}");
+                enqueue_popup_notification("Could not restore the previous session's app state.", PopupKind::Warning, None);
+                Default::default()
+            }
+        };
+        app_state.retain_accessible_rooms(|id| client.get_room(id).map(|room| room.state()));
+        let session = crate::matrix_context::SessionPin::capture(&client)
+            .expect("logged-in SDK client has session metadata");
+        Cx::post_action(crate::app::SessionReady { session, app_state });
         subscriber_task_handles.push(handle_sync_indicator_subscriber(&sync_service));
         subscriber_task_handles.push(handle_sync_service_state_subscriber(sync_service.state()));
 
@@ -4087,6 +4858,7 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
         subscriber_task_handles.push(handle_profile_sync_recovery(
             room_list_service.state(), logged_in_user_id.to_owned(),
         ));
+        subscriber_task_handles.push(watch_first_sync(room_list_service.state()));
         let sync_service = Arc::new(sync_service);
 
         if let Some(_existing) = SYNC_SERVICE.lock().unwrap().replace(sync_service) {
@@ -4235,7 +5007,7 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
             crate::account_session::open();
             ACCOUNT_CHANGING.store(false, Ordering::Release);
             if let Some(user) = target {
-                match persistence::restore_session(Some(user)).await {
+                match restore_previous_login(Some(user)).await {
                     Ok(session) => initial_client_opt = Some(session),
                     Err(error) => Cx::post_action(LoginAction::LoginFailure(format!("Could not restore this account. Sign in again or choose another saved account.\n\n{error}"))),
                 }
@@ -5020,6 +5792,26 @@ fn handle_blocked_user_list_subscriber(client: Client) -> JoinHandle<()> {
     })
 }
 
+/// The sidebar filters left and banned rooms before producing list diffs.
+/// Open tabs must also hear about rooms first discovered in either state.
+fn watch_room_membership(client: &Client) -> JoinHandle<()> {
+    let mut updates = client.subscribe_to_all_room_updates();
+    let epoch = crate::account_session::epoch();
+    crate::account_session::spawn(async move {
+        loop {
+            match updates.recv().await {
+                Ok(batch) if batch.left.is_empty() => continue,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // The UI reads the current SDK state, including a rejoin
+                    // that may have arrived before it consumes this action.
+                    Cx::post_action(crate::home::room_screen::RoomMembershipChanged(epoch));
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
 /// Keep row indicators in sync with push-rule edits from this or another
 /// session. The session owner aborts and awaits this task during logout.
 fn handle_room_notification_subscriber(client: Client) -> JoinHandle<()> {
@@ -5039,33 +5831,6 @@ fn handle_room_notification_subscriber(client: Client) -> JoinHandle<()> {
             }
         }
     })
-}
-
-/// Asynchronously loads and restores the app state from persistent storage for the given user.
-///
-/// When a saved state file is found, this emits a `RestoreAppStateFromPersistentState` action
-/// so that the app can restore preferences and the dock layout (on desktop).
-/// We emit this action even if the dock state is empty to ensure that prefs always get restored.
-fn handle_load_app_state(user_id: OwnedUserId) {
-    crate::account_session::spawn(async move {
-        match load_app_state(&user_id).await {
-            Ok(Some(app_state)) => {
-                log!("Loaded app state from persistent storage. Restoring now...");
-                Cx::post_action(AppStateAction::RestoreAppStateFromPersistentState { user_id, app_state });
-            }
-            Ok(None) => {
-                // No saved file (fresh install) or file was unreadable; nothing to restore.
-            }
-            Err(_e) => {
-                log!("Failed to restore app state from persistent storage: {_e}");
-                enqueue_popup_notification(
-                    "Could not restore the previous session's app state.",
-                    PopupKind::Warning,
-                    None,
-                );
-            }
-        }
-    });
 }
 
 /// Returns `true` if the given sync service error is due to an invalid/expired access token.
@@ -5198,7 +5963,11 @@ fn handle_send_queue_subscriber(client: Client) -> JoinHandle<()> {
         loop {
             let next_wakeup = reenable_at.values().copied().min().into_iter().chain(reenable_all_at).min();
             tokio::select! {
-                res = updates.recv() => match res {
+                // The cards and the notice follow the copies of messages
+                // sent again as they wait in a queue and leave it.
+                res = updates.recv() => match res.inspect(|SendQueueUpdate { room_id, update }| if note_copies_in(room_id, update) {
+                    Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
+                }) {
                     Ok(SendQueueUpdate { room_id, update }) => match update {
                         RoomSendQueueUpdate::NewLocalEvent(echo) => {
                             let kind = match echo.content {
@@ -5938,6 +6707,11 @@ async fn timeline_subscriber_handler(
 
     #[cfg(feature = "agent_chat")]
     for event in timeline_items.iter().filter_map(|item| item.as_event()) {crate::agent_chat::approval_runtime::ingest(&timeline.room().client(), &room_id, event);}
+    // Copies of messages sent again that the timeline already holds (sent
+    // from another device, or before a restart) and that still wait in the
+    // room's send queue: their first messages are not offered again. Read
+    // before the first update; until then this timeline offers nothing.
+    let copies = note_first_copies(&timeline, thread_root_event_id.clone(), &timeline_items).await;
     if timeline_update_sender.send(TimelineUpdate::FirstUpdate {
         initial_items: timeline_items.clone(),
     }).is_err() {
@@ -6215,6 +6989,18 @@ async fn timeline_subscriber_handler(
             if num_updates > 0 {
                 #[cfg(feature = "agent_chat")]
                 if !is_progress_only {for event in timeline_items.iter().filter_map(|item| item.as_event()) {crate::agent_chat::approval_runtime::ingest(&timeline.room().client(), &room_id, event);}}
+                // The messages that arrived or changed, and every one when the
+                // whole timeline may have changed.
+                if !is_progress_only {
+                    let first = if clear_cache { 0 } else { index_of_first_change };
+                    // The card on that message and the notice drop the offer,
+                    // and show what they say of a message that this timeline
+                    // has now read whom it is for.
+                    let sent_again = note_sent_again_by(&room_id, seen_events(&timeline_items, first));
+                    if note_addressing(&copies, &room_id, &timeline_items, first) || sent_again {
+                        Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
+                    }
+                }
                 // Handle the case where back pagination inserts items at the beginning of the timeline
                 // (meaning the entire timeline needs to be re-drawn),
                 // but there is a virtual event at index 0 (e.g., a day divider).
@@ -6422,13 +7208,53 @@ async fn run_registration(
     bail!("Create your account through Pasion on your Hagency server.")
 }
 
+pub(crate) async fn restore_previous_login(
+    user: Option<OwnedUserId>,
+) -> Result<(Client, Option<String>)> {
+    #[cfg(windows)]
+    let epoch = crate::account_session::epoch();
+    let restored = persistence::restore_session(user.clone()).await;
+    #[cfg(windows)]
+    if let (Some(user), Err(error)) = (user.as_ref(), &restored)
+        && error.downcast_ref::<hagency_store::credential_vault::Error>()
+            == Some(&hagency_store::credential_vault::Error::Storage)
+        && let Ok(Some(saved)) =
+            persistence::credential_state::authenticated_reauth_database(user).await
+        && saved.identity.oauth_client_id.is_some()
+        && epoch == crate::account_session::epoch()
+    {
+        *OAUTH_REAUTH.lock().unwrap() = Some((saved.identity.homeserver, user.clone()));
+    }
+    restored
+}
+
 /// Use only provider IDs advertised by the selected homeserver.
-async fn run_sso_login(homeserver_url: String, provider_id: Option<String>, register: bool) -> Result<(Client, ClientSessionPersisted)> {
+pub(crate) async fn run_sso_login<Fut>(
+    homeserver_url: String,
+    provider_id: Option<String>,
+    register: bool,
+    open_browser: impl FnOnce(String) -> Fut,
+) -> Result<(Client, ClientSessionPersisted)>
+where
+    Fut: std::future::Future<Output = Result<()>>,
+{
     let reauth = OAUTH_REAUTH.lock().unwrap().clone().filter(|(origin,_)| !register && origin.trim_end_matches('/')==homeserver_url.trim_end_matches('/'));
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    if let Some((_, owner)) = reauth {
-        let saved = persistence::credential_state::existing_database(persistence::session_file_path(&owner)).await?;
-        if let Some(id) = saved.identity.oauth_client_id.as_ref() {
+    if let Some((_, owner)) = reauth.as_ref() {
+        let saved = match persistence::credential_state::existing_database(persistence::session_file_path(owner)).await {
+            Ok(saved) => Some(saved),
+            Err(error) if missing_local_credential(&error) => None,
+            #[cfg(windows)]
+            Err(error) if error.downcast_ref::<hagency_store::credential_vault::Error>()
+                == Some(&hagency_store::credential_vault::Error::Storage) => {
+                    persistence::credential_state::authenticated_reauth_database(owner).await?
+                },
+            Err(error) => return Err(error),
+        };
+        if let Some(saved) = saved && let Some(id) = saved.identity.oauth_client_id.as_ref() {
+            anyhow::ensure!(&saved.identity.owner == owner &&
+                saved.identity.homeserver.trim_end_matches('/') == homeserver_url.trim_end_matches('/'),
+                "Saved OAuth identity or homeserver changed");
             // Public registration and expected device are sufficient for PKCE.
             // Old access/refresh credentials never enter this memory-only SDK.
             let client = Client::builder().homeserver_url(&homeserver_url)
@@ -6438,9 +7264,7 @@ async fn run_sso_login(homeserver_url: String, provider_id: Option<String>, regi
             persistence::credential_state::register_preauth(&client, saved.client_session.clone()).await?;
             client.oauth().restore_registered_client(matrix_sdk::authentication::oauth::ClientId::new(id.clone()));
             crate::login::homeserver::oauth_browser_login_expected(&client, false,
-                Some((owner, saved.identity.device.into())), |url| async move {
-                    crate::login::homeserver::open_login_url(&url)
-                }).await?;
+                Some((owner.clone(), saved.identity.device.into())), open_browser).await?;
             return Ok((client, saved.client_session));
         }
     }
@@ -6449,9 +7273,7 @@ async fn run_sso_login(homeserver_url: String, provider_id: Option<String>, regi
         let stored = persistence::credential_state::load(persistence::session_file_path(&owner)).await?;
         if matches!(stored.user_session, persistence::PersistedUserSession::OAuth { .. }) {
             let (client,_) = persistence::restore_session_for_login(owner.clone()).await?;
-            crate::login::homeserver::oauth_browser_login(&client, false, |url| async move {
-                crate::login::homeserver::open_login_url(&url)
-            }).await?;
+            crate::login::homeserver::oauth_browser_login(&client, false, open_browser).await?;
             if client.user_id()!=Some(&owner) { bail!("Pasion returned another Matrix account"); }
             return Ok((client,stored.client_session));
         }
@@ -6474,8 +7296,13 @@ async fn run_sso_login(homeserver_url: String, provider_id: Option<String>, regi
                 title: crate::i18n::tr("Continue in your browser").into(),
                 status: crate::i18n::tr("Finish signing in with Pasion in your browser, then return to Hagency.").into(),
             });
-            crate::login::homeserver::open_login_url(&url)
+            open_browser(url).await
         }).await?;
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        if let Some((_, owner)) = reauth.as_ref() && client.user_id() != Some(owner.as_ref()) {
+            let _ = persistence::credential_state::retire_candidate(&client).await;
+            bail!("Pasion returned another Matrix account");
+        }
         return Ok((client, session));
     }
     if !methods.sso {
@@ -6895,3 +7722,12 @@ pub(crate) fn notify_invalid_matrix_session(client: &matrix_sdk::Client, epoch: 
 }
 
 include!("timeline_retention.rs");
+
+#[cfg(test)]
+mod composer_send_tests;
+
+#[cfg(test)]
+mod room_restore_tests;
+
+#[cfg(test)]
+mod send_again_tests;

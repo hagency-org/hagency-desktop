@@ -15,10 +15,9 @@ use matrix_sdk::{
         OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId,
         api::error::ErrorKind,
         events::{
-            AnyMessageLikeEvent, AnyTimelineEvent, MessageLikeEvent,
             reaction::ReactionEventContent,
             relation::{Annotation, Thread},
-            room::message::{MessageType, Relation, RoomMessageEventContent},
+            room::message::{Relation, RoomMessageEventContent},
         },
     },
     store::RoomLoadSettings,
@@ -27,8 +26,11 @@ use sha2::{Digest, Sha256};
 mod history;
 mod documents;
 mod files;
+mod earlier_devices;
 pub(in crate::console) use documents::RoomFile;
-pub(in crate::console) use history::HistoryBatch;
+pub(in crate::console) use history::{HistoryBatch, ReportScan};
+#[cfg(test)]
+pub(in crate::console) use history::{ReportContent, ReportTrace};
 use std::{
     collections::HashMap,
     path::Path,
@@ -69,6 +71,9 @@ pub(in crate::console) struct AgentDevice {
     pub(in crate::console) question_records: std::path::PathBuf,
     run_controls: crate::agent_questions::Inbox,
     pub(in crate::console) run_records: std::path::PathBuf,
+    /// The Agent's private directory: this device's store, and the stores of
+    /// its earlier devices on this computer.
+    root: std::path::PathBuf,
     revoked: Arc<AtomicBool>,
     sync: tokio::task::AbortHandle,
 }
@@ -364,11 +369,10 @@ fn txn(kind: &str, dispatch: &str) -> OwnedTransactionId {
     format!("{kind}_{:x}", Sha256::digest(dispatch.as_bytes())).into()
 }
 
-pub(in crate::console) struct DecryptedRequest {
-    pub body: String,
-    pub mentions: std::collections::BTreeSet<String>,
-    pub thread_root: Option<String>,
-}
+// Which decrypted messages are requests is the Desktop's rule too: the
+// Megolm session's Olm-authenticated sender, not just the envelope, and
+// only original text (`encrypted_requests`).
+use crate::encrypted_requests::{Request as DecryptedRequest, decrypted_request as request_message};
 impl AgentDevice {
     pub(in crate::console) fn approval_client(&self) -> &Client {
         &self.client
@@ -467,6 +471,7 @@ impl AgentDevice {
             question_records: root.join("question-cards.json"),
             run_controls,
             run_records: root.join("run-cards.json"),
+            root,
             revoked,
             sync,
         })
@@ -570,6 +575,30 @@ impl AgentDevice {
     pub(in crate::console) async fn send_room_message_checked(
         &self, room: &str, txn: &str, content: serde_json::Value, require_encrypted: bool,
     ) -> Result<String, RuntimeError> {
+        self.send_room_message_guarded(room, txn, content, require_encrypted, None).await
+    }
+
+    /// Observe room encryption before recording a message attempt. The SDK
+    /// checks it again when sending, so this observation alone cannot pin the
+    /// event type if the room enables encryption concurrently.
+    pub(in crate::console) async fn room_encrypted(&self, room: &str) -> Result<bool, RuntimeError> {
+        let room_id = OwnedRoomId::try_from(room).map_err(|_| RuntimeError::Request)?;
+        let room = self.client.get_room(&room_id).ok_or(RuntimeError::Transport)?;
+        let security = room.latest_encryption_state().await.map_err(|_| RuntimeError::Transport)?;
+        if security.is_unknown() { return Err(RuntimeError::Transport); }
+        Ok(security.is_encrypted())
+    }
+
+    pub(in crate::console) async fn send_room_message_if_state_matches(
+        &self, room: &str, txn: &str, content: serde_json::Value, encrypted: bool,
+    ) -> Result<String, RuntimeError> {
+        self.send_room_message_guarded(room, txn, content, encrypted, Some(encrypted)).await
+    }
+
+    async fn send_room_message_guarded(
+        &self, room: &str, txn: &str, content: serde_json::Value,
+        require_encrypted: bool, expected_encrypted: Option<bool>,
+    ) -> Result<String, RuntimeError> {
         let room_id = OwnedRoomId::try_from(room).map_err(|_| RuntimeError::Request)?;
         let room = self
             .client
@@ -579,7 +608,9 @@ impl AgentDevice {
             .latest_encryption_state()
             .await
             .map_err(|_| RuntimeError::Transport)?;
-        if security.is_unknown() || (require_encrypted && !security.is_encrypted()) {
+        if security.is_unknown() || (require_encrypted && !security.is_encrypted())
+            || expected_encrypted.is_some_and(|expected| security.is_encrypted() != expected)
+        {
             return Err(RuntimeError::Transport);
         }
         let txn: OwnedTransactionId = txn.into();
@@ -834,50 +865,6 @@ pub(in crate::console) fn native_message_content(
 
 fn request_text(decrypted: &DecryptedRoomEvent, requester: &str) -> Option<String> {
     request_message(decrypted, requester).map(|m| m.body)
-}
-fn request_message(decrypted: &DecryptedRoomEvent, requester: &str) -> Option<DecryptedRequest> {
-    // The Megolm session's Olm-authenticated sender, not just the envelope.
-    if decrypted.encryption_info.sender.as_str() != requester
-        || matches!(
-            decrypted.encryption_info.verification_state,
-            VerificationState::Unverified(
-                VerificationLevel::None(_)
-                    | VerificationLevel::MismatchedSender
-                    | VerificationLevel::VerificationViolation
-            )
-        )
-    {
-        return None;
-    }
-    let Ok(AnyTimelineEvent::MessageLike(AnyMessageLikeEvent::RoomMessage(
-        MessageLikeEvent::Original(message),
-    ))) = decrypted.event.deserialize()
-    else {
-        return None;
-    };
-    if message.sender.as_str() != requester
-        || matches!(message.content.relates_to, Some(Relation::Replacement(_)))
-    {
-        return None;
-    }
-    let mentions = message
-        .content
-        .mentions
-        .as_ref()
-        .map(|m| m.user_ids.iter().map(ToString::to_string).collect())
-        .unwrap_or_default();
-    let thread_root = match &message.content.relates_to {
-        Some(Relation::Thread(t)) => Some(t.event_id.to_string()),
-        _ => None,
-    };
-    let MessageType::Text(text) = message.content.msgtype else {
-        return None;
-    };
-    (!text.body.trim().is_empty() && text.body.len() <= 65_536).then_some(DecryptedRequest {
-        body: text.body,
-        mentions,
-        thread_root,
-    })
 }
 
 async fn sync(client: Client, revoked: Arc<AtomicBool>, changed: Option<watch::Sender<()>>) {

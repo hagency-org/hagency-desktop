@@ -5,10 +5,12 @@ from pathlib import Path
 from check_full_bundle import fixture,APP
 SETUP='''
 let H=mod.hagency let A=mod.enrollment_actions let host=mod.enrollment_host
-A.redraw=fn(){} A.save=fn(){return true} H.busy=false H.command=nil H.page="provider_account" H.account_id="account_original"
-let row={id:"account_original" kind:"managed_namespace" state:"active" resourceCount:0 revision:"revision"}
+A.redraw=fn(){} A.save=fn(){return true} H.busy=false H.command=nil H.page="pool_create" H.account_id="account_codex"
+// The owner's own Codex sign-in, the one account a Codex pool is made from.
+let row={id:"account_codex" kind:"local_configuration" runtime:"codex" state:"active" resourceCount:0 revision:"revision"}
 let model={id:"catalog-alias" model:"gpt-5.6-sol" label:"Coding" sharedReasoning:["medium","high"] sharedDefaultReasoning:"medium"}
 H.account_detail={account:row} H.account_models={accountId:row.id revision:row.revision enrollmentReady:true provider:{runtime:"codex" connected:true models:[model]}}
+H.pool_create={epoch:1 account:row accounts:[row] error:"" models:H.account_models}
 let sent=[] let callback=nil
 host.request=fn(service,args,done){sent.push({service:service args:args}) callback=done}
 A.submit=fn(service,args){sent.push({service:service args:args})}
@@ -18,7 +20,7 @@ CASES={
 for name in ["gpt-6.1-sol","gpt-6-astra"]{
  model.model=name model.sharedReasoning=["low","medium","high","xhigh","max"] model.sharedDefaultReasoning="medium"
  for effort in model.sharedReasoning{
-  H.page="provider_account" A.choose_account_model(row,model)
+  H.enrollment_draft=nil A.pool_create_model(model)
   assert(H.enrollment_draft.model.model==name && H.enrollment_draft.reasoning=="medium")
   H.enrollment_draft.tokens="12000" H.enrollment_draft.reasoning=effort A.enroll_account()
   let request=sent[sent.len()-1]
@@ -29,26 +31,24 @@ for name in ["gpt-6.1-sol","gpt-6-astra"]{
 }
 assert(sent.len()==10)
 ''',
- 'device_setup_required': '''H.account_models.enrollmentReady=false A.choose_account_model(row,model) assert(H.enrollment_draft==nil && sent.len()==0 && H.notice!="")''',
- 'exact_account_model_limit': '''A.choose_account_model(row,model) assert(H.page=="account_enrollment" && sent.len()==0)
+ 'exact_account_model_limit': '''A.pool_create_model(model) assert(H.enrollment_draft!=nil && sent.len()==0)
 H.enrollment_draft.tokens=" 12000 " H.enrollment_draft.reasoning="high" A.enroll_account()
 assert(sent.len()==1 && sent[0].service=="hagency.accounts.enroll")
 assert(sent[0].args.account.accountId==row.id && sent[0].args.account.expectedRevision==row.revision)
 assert(sent[0].args.model=="gpt-5.6-sol" && sent[0].args.monthlyTokens==12000 && sent[0].args.reasoning=="high")''',
- 'changed_catalog_revision': '''H.account_models.revision="changed" A.choose_account_model(row,model) assert(H.enrollment_draft==nil && H.page=="provider_account")''',
- 'other_account': '''H.account_models.accountId="other" A.choose_account_model(row,model) assert(H.enrollment_draft==nil)''',
- 'unsupported_model': '''model.sharedReasoning=[] A.choose_account_model(row,model) assert(H.enrollment_draft==nil)''',
- 'pending_or_busy': '''H.busy=true A.choose_account_model(row,model) assert(H.enrollment_draft==nil)
-H.busy=false H.command={service:"original"} A.choose_account_model(row,model) assert(H.enrollment_draft==nil)''',
- 'invalid_limits': '''A.choose_account_model(row,model)
+ 'unsupported_model': '''model.sharedReasoning=[] A.pool_create_model(model) assert(H.enrollment_draft==nil)''',
+ 'invalid_limits': '''A.pool_create_model(model)
 for text in ["","0","-1","1.5","9007199254740992","unknown"]{H.enrollment_draft.tokens=text A.enroll_account()}
 assert(sent.len()==0 && H.notice!="")''',
- 'invalid_reasoning': '''A.choose_account_model(row,model) H.enrollment_draft.reasoning="unsupported" A.enroll_account() assert(sent.len()==0 && H.notice==A.error_text("management_model_unqualified"))''',
+ 'invalid_reasoning': '''A.pool_create_model(model) H.enrollment_draft.reasoning="unsupported" A.enroll_account() assert(sent.len()==0 && H.notice==A.error_text("management_model_unqualified"))''',
  'native_cancel': '''H.command={service:"hagency.accounts.enroll" args:{commandId:"original"}} A.retry_command() assert(sent.len()==1)
 callback({is_ok:false error:"resource_enrollment_cancelled"}) assert(H.command==nil && !H.busy && sent.len()==2 && sent[1].service=="hagency.intent.pending")
 assert(H.notice==A.t("Resource review closed. Existing saved requests are unchanged.","已关闭资源确认，已有的保存请求保持不变。"))
 callback({is_ok:true data:{commands:[{commandId:"original" operation:"enroll_account_resource" hasReply:false}]}})
 assert(H.saved_commands.len()==1 && H.saved_commands[0].commandId=="original")''',
+ 'container_choice_not_kept': '''H.command={service:"hagency.accounts.enroll" args:{commandId:"original" containers:true}} A.retry_command() assert(sent.len()==1)
+callback({is_ok:false error:"pool_containers_unavailable"}) assert(H.command==nil && !H.busy && sent.len()==2 && sent[1].service=="hagency.intent.pending")
+assert(H.notice==A.error_text("pool_containers_unavailable") && H.notice!=A.error_text("some_other_code"))''',
  'unsupported_quota_not_retry_loop': '''H.command={service:"hagency.accounts.enroll" args:{commandId:"original"}} A.retry_command()
 callback({is_ok:false error:"provider_identity_unavailable"}) assert(H.command==nil && !H.busy && sent.len()==2 && sent[1].service=="hagency.intent.acknowledge")
 assert(H.notice==A.enrollment_error("provider_identity_unavailable"))''',

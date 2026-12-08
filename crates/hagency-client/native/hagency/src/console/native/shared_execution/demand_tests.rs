@@ -12,9 +12,12 @@ pub(super) struct State {
     revision: u64,
     paused: bool,
     lose_start: bool,
+    inspection_before_start: Option<(std::path::PathBuf, usize, usize, usize)>,
     lose_stop: bool,
     invalid_binding: bool,
-    lose_binding: bool,
+    binding_epoch: Option<u64>,
+    /// Binding answers the server gives and that are lost on the way.
+    lost_bindings: u32,
     stop_inputs: Vec<Value>,
     stop_results: BTreeMap<String, u64>,
     generic_starts: usize,
@@ -118,6 +121,12 @@ pub(super) fn management(
             return Some(Some(json!({"demand":status(s),"observedAtMs":at})));
         }
         if path.ends_with("/start") {
+            if let Some((file, reads, accounts, turns)) = s.shared.demands.inspection_before_start.take() {
+                let methods = std::fs::read_to_string(file).unwrap();
+                assert!(methods.lines().filter(|m| *m == "config/read").count() > reads);
+                assert_eq!(methods.lines().filter(|m| *m == "account/read").count(), accounts + 1);
+                assert_eq!(methods.lines().filter(|m| *m == "turn/start").count(), turns);
+            }
             let input: SharedDemandStartInput = serde_json::from_value(body.clone()).unwrap();
             input.validate_for(&o).unwrap();
             let id = input.start.start_intent_id.clone();
@@ -180,6 +189,7 @@ pub(super) fn management(
         }
     }
     if path.ends_with("/demand") {
+        s.shared.demands.binding_epoch = Some(s.shared.activity_epoch);
         let o = s.shared.demands.offer.clone().unwrap();
         let w = s.shared.work.clone().unwrap();
         assert_eq!(body["workDigest"], digest(&w).unwrap());
@@ -214,7 +224,8 @@ pub(super) fn management(
         }
         s.shared.demands.binding = Some(binding.clone());
         s.shared.demands.status = "bound".into();
-        if std::mem::take(&mut s.shared.demands.lose_binding) {
+        if s.shared.demands.lost_bindings > 0 {
+            s.shared.demands.lost_bindings -= 1;
             return Some(Some(json!({"fixtureStatus":409,"error":"fixture_binding_reply_lost"})));
         }
         return Some(Some(
@@ -306,7 +317,10 @@ pub(super) fn offer(f: &Fixture, number: u64) {
     s.shared.starts = 0;
 }
 pub(super) async fn wait_attempt(f: &Fixture) {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    wait_attempt_for(f, Duration::from_secs(15)).await
+}
+async fn wait_attempt_for(f: &Fixture, timeout: Duration) {
+    tokio::time::timeout(timeout, async {
         loop {
             if f.state
                 .lock()
@@ -342,14 +356,17 @@ async fn native_demand_recovered_promotion_unblocks_next_encrypted_message() {
     offer(&f, 1);
     {
         let mut s = f.state.lock().unwrap();
-        s.shared.demands.lose_binding = true;
+        // Every binding answer is lost while the process lives: it asks
+        // again until its lease ends, and the binding is recovered after.
+        s.shared.demands.lost_bindings = u32::MAX;
         let w = s.shared.work.as_mut().unwrap();
         w.encrypted = true;
         w.body = w.event_id.clone();
         w.body_digest = format!("{:x}", Sha256::digest(w.body.as_bytes()));
     }
     t.poll_demand_fixture(&f.registry, None, Some(launch(&f, "text-usage"))).await.unwrap().outcome.unwrap();
-    wait_attempt(&f).await;
+    wait_attempt_for(&f, Duration::from_secs(40)).await;
+    f.state.lock().unwrap().shared.demands.lost_bindings = 0;
     assert_eq!(rows(&f, "owner_shared_demand_bindings"), 0);
     assert_eq!(rows(&f, "owner_managed_calls"), 0);
     assert_eq!(count_methods(&f, "turn/start"), 0);
@@ -382,6 +399,39 @@ async fn native_demand_recovered_promotion_unblocks_next_encrypted_message() {
     assert_eq!(rows(&f, "owner_managed_budget_deltas"), 0);
     assert_eq!(sent.lock().unwrap().len(), 1);
     assert_eq!(f.state.lock().unwrap().shared.demands.generic_starts, 0);
+    f.stop().await;
+}
+/// A binding answer that is lost is asked again: the process that was given
+/// the work records its binding and runs the turn once. Before, the process
+/// ended, and the message waited for its demand to be recovered.
+#[tokio::test]
+#[ignore = "requires explicitly built offline supervised probe"]
+async fn native_demand_asks_again_when_a_binding_answer_is_lost() {
+    let (f, t, _) = fixture_budget(1000).await;
+    offer(&f, 1);
+    f.state.lock().unwrap().shared.demands.lost_bindings = 1;
+    let progress = t
+        .poll_demand_fixture(&f.registry, None, Some(launch(&f, "text-usage")))
+        .await
+        .unwrap()
+        .outcome
+        .unwrap();
+    assert!(matches!(
+        progress,
+        SharedDemandProgress::Execution {
+            progress: SharedExecutionProgress::Running { .. },
+            ..
+        }
+    ));
+    wait_attempt(&f).await;
+    assert_eq!(
+        f.state.lock().unwrap().shared.demands.lost_bindings,
+        0,
+        "one binding answer was lost first"
+    );
+    assert_eq!(rows(&f, "owner_shared_demand_bindings"), 1);
+    assert_eq!(rows(&f, "owner_managed_calls"), 1);
+    assert_eq!(count_methods(&f, "turn/start"), 1);
     f.stop().await;
 }
 #[tokio::test]
@@ -425,12 +475,98 @@ async fn native_demand_two_events_keep_original_assignment_and_charges() {
 }
 #[tokio::test]
 #[ignore = "requires explicitly built offline supervised probe"]
+async fn native_demand_inspects_provider_before_ticket_and_runs_one_turn() {
+    let (f, t, _) = fixture_budget(1000).await;
+    offer(&f, 1);
+    f.state.lock().unwrap().shared.demands.inspection_before_start = Some((
+        f._root.path().join("shared-probe/methods"), count_methods(&f, "config/read"),
+        count_methods(&f, "account/read"), count_methods(&f, "turn/start"),
+    ));
+    let p = t.poll_demand_fixture(&f.registry, None, Some(launch(&f, "text-usage").shared_fixture()))
+        .await.unwrap().outcome.unwrap();
+    assert!(matches!(p, SharedDemandProgress::Execution { progress: SharedExecutionProgress::Running { .. }, .. }));
+    wait_attempt(&f).await;
+    assert!(f.state.lock().unwrap().shared.demands.inspection_before_start.is_none());
+    assert_eq!(count_methods(&f, "turn/start"), 1);
+    f.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly built offline supervised probe"]
+async fn cold_account_lookup_completes_the_first_demand() {
+    let (f, t, _) = fixture_budget(1000).await;
+    offer(&f, 1);
+    // The fixture execute ticket lasts 20s. The account endpoint recovers
+    // after that window, but within the metadata inspection's own deadline.
+    let available_at = now() + 23_000;
+    std::fs::write(
+        f._root.path().join("shared-probe/account-available-at"),
+        available_at.to_string(),
+    ).unwrap();
+    let progress = t.poll_demand_fixture(
+        &f.registry, None, Some(launch(&f, "text-cold-account").shared_fixture())
+    ).await.unwrap().outcome.unwrap();
+    assert!(matches!(progress, SharedDemandProgress::Execution {
+        progress: SharedExecutionProgress::Running { .. }, ..
+    }));
+    assert!(now() >= available_at, "the offline account delay must actually run");
+    wait_attempt(&f).await;
+    assert_eq!(f.state.lock().unwrap().shared.starts, 1);
+    assert!(f.state.lock().unwrap().shared.receipts.values().any(|receipt|
+        receipt.work_id == "demand_work_1" && receipt.state == "completed"));
+    f.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly built offline supervised probe"]
+async fn slow_demand_binding_renews_before_the_first_work_ack() {
+    let (f, t, _) = fixture_budget(1000).await;
+    offer(&f, 1);
+    {
+        let mut state = f.state.lock().unwrap();
+        state.shared.delay_demand_binding = true;
+        state.shared.ack_epoch = None;
+    }
+    let progress = t.poll_demand_fixture(&f.registry, None, Some(launch(&f, "text-usage")))
+        .await.unwrap().outcome.unwrap();
+    assert!(matches!(progress, SharedDemandProgress::Execution {
+        progress: SharedExecutionProgress::Running { .. }, ..
+    }));
+    wait_attempt_for(&f, Duration::from_secs(40)).await;
+    {
+        let state = f.state.lock().unwrap();
+        assert!(state.shared.ack_epoch.unwrap() > state.shared.demands.binding_epoch.unwrap());
+        assert_eq!(state.shared.starts, 1);
+        assert!(state.shared.receipts.values().any(|receipt|
+            receipt.work_id == "demand_work_1" && receipt.state == "completed"));
+    }
+    f.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly built offline supervised probe"]
+async fn discovered_offer_rechecks_original_after_owner_control_changes() {
+    let (f, t, _) = fixture_budget(1000).await;
+    offer(&f, 1);
+    let before = count_methods(&f, "turn/start");
+    let (_, reference) = t.discover_demand(None).await.unwrap();
+    let (id, digest) = reference.unwrap();
+    assert_eq!(count_methods(&f, "turn/start"), before);
+    f.state.lock().unwrap().shared.demands.status = "cancelled".into();
+    let result = t.consume_demand_ref(&f.registry, &id, &digest).await.unwrap();
+    assert!(matches!(result, SharedDemandProgress::Historical {status, ..} if status == "cancelled"));
+    assert_eq!(count_methods(&f, "turn/start"), before);
+    f.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly built offline supervised probe"]
 async fn native_demand_lost_start_reopens_original_and_never_generic_start() {
     let (mut f, t, _) = fixture_budget(1000).await;
     offer(&f, 1);
     f.state.lock().unwrap().shared.demands.lose_start = true;
     assert!(
-        t.poll_demand(&f.registry, None)
+        t.poll_demand_fixture(&f.registry, None, Some(launch(&f, "text-usage")))
             .await
             .unwrap()
             .outcome
@@ -1135,7 +1271,7 @@ async fn native_demand_never_started_attempt_retries_same_event_exactly_once() {
         offer(&f, 1);
         // Start accepted, reply lost; this executor never claims the attempt.
         f.state.lock().unwrap().shared.demands.lose_start = true;
-        assert!(t.poll_demand(&f.registry, None).await.unwrap().outcome.is_err());
+        assert!(t.poll_demand_fixture(&f.registry, None, Some(launch(&f, "text-usage"))).await.unwrap().outcome.is_err());
         let lost = f.state.lock().unwrap().shared.attempts.command.clone().unwrap();
         f.state.lock().unwrap().shared.cleanup = true;
         let outcome = t.poll_successor(&f.registry, None).await.unwrap();
@@ -1190,7 +1326,7 @@ async fn native_demand_never_started_attempt_retries_same_event_exactly_once() {
             f.stop().await;
             continue;
         }
-        assert!(t.poll_demand(&f.registry, None).await.unwrap().outcome.is_err());
+        assert!(t.poll_demand_fixture(&f.registry, None, Some(launch(&f, "text-usage"))).await.unwrap().outcome.is_err());
         let retried = f.state.lock().unwrap().shared.attempts.command.clone().unwrap();
         assert_eq!(retried.predecessor.command_id, lost.command_id);
         assert!(retried.predecessor.process_digest.is_empty());

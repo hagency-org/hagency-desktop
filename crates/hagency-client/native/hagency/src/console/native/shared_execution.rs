@@ -2,6 +2,7 @@
 //! Original central commands, local holds and process evidence remain distinct.
 mod context_io;
 mod launch;
+mod antigravity_run;
 mod claude_run;
 mod octos_capture;
 mod octos_run;
@@ -16,6 +17,7 @@ mod demands;
 mod io;
 mod project_folder;
 mod guarded;
+mod before_start;
 mod stop_capture;
 mod run_controls;
 mod cooperative;

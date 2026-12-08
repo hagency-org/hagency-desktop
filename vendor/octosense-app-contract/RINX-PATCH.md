@@ -80,3 +80,19 @@ execution. The existing exact-service policy test covers both grants and still
 requires `hagency-management-v1`; server feature discovery and current role/
 revision checks remain independent. This is an embedded Desktop extension, not
 a published App Hub contract.
+
+Local resource avatars (2026-12-01): `hagency.resources.rename` may also carry
+the face a resource's coding agent wears on this device, a short key saved with
+its local display name; a rename without one keeps the saved face. Its consent
+text names the avatar. Like the name, the face is profile-local display
+metadata and changes no published label, limit, grant or execution authority.
+This is an embedded Desktop extension, not a published App Hub contract.
+
+Separate Codex sign-in folders retired (2026-12-01): `hagency.accounts.prepare`,
+`hagency.accounts.login` and `hagency.accounts.retire` are removed from the
+service registry, the manifest capability list and the consent words. A Codex
+pool runs on the owner's own `codex login`, which Hagency never starts or ends.
+A manifest naming one of them now names an unknown capability. Saved requests
+for them still decode on the native host, which answers a retry with
+`management_operation_retired`. This is an embedded Desktop extension, not a
+published App Hub contract.

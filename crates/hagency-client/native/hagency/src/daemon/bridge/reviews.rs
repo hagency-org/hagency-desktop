@@ -144,13 +144,6 @@ fn monotonic_ms() -> Result<u64, NativeError> {
     #[cfg(not(unix))]
     Err(error(503,"owner_daemon_platform_unsupported"))
 }
-#[derive(Clone, Serialize, Deserialize)]
-pub struct AccountLoginAuthorization(String);
-impl AccountLoginAuthorization {
-    pub fn into_url(self) -> String {
-        self.0
-    }
-}
 impl ManagementClient {
     pub async fn review_personal_model(
         &self,
@@ -392,20 +385,6 @@ impl ManagementClient {
             }
         }
     }
-    pub async fn account_login_authorization(
-        &self,
-        input: native::AccountLoginRequest,
-    ) -> Result<AccountLoginAuthorization, NativeError> {
-        match self {
-            Self::Local(m) => Ok(AccountLoginAuthorization(
-                m.account_login_authorization(input).await?.into_url(),
-            )),
-            Self::Remote(m) => decode(
-                m.invoke(Operation::account_login_authorization, (input,))
-                    .await?,
-            ),
-        }
-    }
 }
 macro_rules! deadline_methods {
     ($($name:ident($input:ident:$ty:ty)->$out:ty;)*)=>{impl ManagementClient{$(pub async fn $name(&self,$input:$ty,confirmed_until:Instant)->Result<$out,NativeError>{match self{
@@ -414,7 +393,6 @@ macro_rules! deadline_methods {
     }})*}}
 }
 deadline_methods! {
-    retire_account(input:native::RetireAccount)->native::AccountRetirement;
     create_resource_configuration(input:native::CreateResourceConfiguration)->native::ResourceConfigurationResult;
     prepare_personal_workspace(input:native::PreparePersonalWorkspace)->Value;
     edit_local_resource(input:native::EditLocalResource)->native::ResourceConfigurationResult;
@@ -520,16 +498,6 @@ impl Bridge {
                 let (id, revision): (String, u64) = decode(args)?;
                 let value = m.download_web_connection_registration(id, revision).await?;
                 encode((value.filename, value.bytes))
-            }
-            Operation::account_login_authorization => {
-                let (input,): (native::AccountLoginRequest,) = decode(args)?;
-                encode(AccountLoginAuthorization(
-                    m.account_login_authorization(input).await?.into_url(),
-                ))
-            }
-            Operation::retire_account => {
-                let (input, ms): (native::RetireAccount, u64) = decode(args)?;
-                encode(m.retire_account(input, deadline(ms)?).await?)
             }
             Operation::create_resource_configuration => {
                 let (input, ms): (native::CreateResourceConfiguration, u64) = decode(args)?;

@@ -42,6 +42,7 @@ mod enabled {
         flow: DeviceSetupFlow,
         reply: (usize, u64),
         phase: Phase,
+        reauthorizing: bool,
         receiver: Option<Receiver<Result<DeviceSetupResult, String>>>,
     }
     enum Phase {
@@ -90,8 +91,17 @@ mod enabled {
             format!("{}\n{}", tr("Matrix server"), context.server),
             format!("{}\n{}", tr("Resource owner"), context.account),
         ];
-        rows.push(tr("Initialize local management for this Matrix account. Then add a provider account, sign in, and choose a model.").into());
-        rows.push(tr("Device setup creates no resource or shared quota. Account limits are reviewed when you register a resource.").into());
+        if let Some(previous) = &context.replacing_device {
+            rows.push(format!("{}\n{}", tr("Previous device session"), previous));
+            if let Some(current) = &context.current_device {
+                rows.push(format!("{}\n{}", tr("Current device session"), current));
+            }
+            rows.push(tr("Re-authorize this computer as the active publisher and pool executor for this Matrix account. Existing pools and ledgers are kept; the previous device session will no longer publish from this computer.").into());
+            rows.push(tr("No new resource or shared quota is created in this step.").into());
+        } else {
+            rows.push(tr("Initialize local management for this Matrix account. Then add a provider account, sign in, and choose a model.").into());
+            rows.push(tr("Device setup creates no resource or shared quota. Account limits are reviewed when you register a resource.").into());
+        }
         if let Some(id) = &context.initialization_id {
             rows.push(format!("{}\n{}", tr("Original setup request"), id));
         }
@@ -122,7 +132,6 @@ mod enabled {
                 || self.adoption_confirmation.is_some()
                 || self.grant_confirmation.is_some()
                 || self.provider_confirmation.is_some()
-                || self.account_login.is_some()
                 || self.reauthentication.is_some()
                 || self.project_room_reply.is_some()
                 || self.pending.len() >= 16
@@ -141,6 +150,7 @@ mod enabled {
                 flow: flow.clone(),
                 reply,
                 phase: Phase::Loading,
+                reauthorizing: false,
                 receiver: None,
             });
             self.adoption_job(async move { flow.open().await });
@@ -184,28 +194,58 @@ mod enabled {
                 .label(cx, ids!(adoption_confirmation.sheet_scroll.owner))
                 .set_text(cx, prompt.flow.account());
             let tr = crate::i18n::tr;
+            let reauth = prompt.reauthorizing
+                || matches!(&prompt.phase, Phase::Review(r) if r.context().replacing_device.is_some());
             let heading = if matches!(&prompt.phase, Phase::Progress(p) if p.state == "active") {
-                "Device setup completed"
+                if reauth {
+                    "Device re-authorized"
+                } else {
+                    "Device setup completed"
+                }
+            } else if reauth {
+                "Review device re-authorization"
             } else {
                 "Review device setup"
             };
             self.view.label(cx, ids!(adoption_confirmation.sheet_scroll.heading.title)).set_text(cx, tr(heading));
+            let default_primary = if reauth {
+                "Re-authorize this device"
+            } else {
+                "Set up this device"
+            };
             let (mut status, details, primary) = match &prompt.phase {
-                Phase::Loading => (tr("Checking device setup…").to_owned(), String::new(), "Set up this device"),
+                Phase::Loading => (
+                    tr(if reauth {
+                        "Re-authorizing this device…"
+                    } else {
+                        "Checking device setup…"
+                    }).to_owned(),
+                    String::new(),
+                    default_primary,
+                ),
                 Phase::Review(review) => (
-                    tr("Initialize local management for this Matrix account. Then add a provider account, sign in, and choose a model.").to_owned(),
-                    context_text(review.context()), "Set up this device",
+                    tr(if review.context().replacing_device.is_some() {
+                        "This computer signed in with a new device session. Confirm below to restore publishing and running pool Agents here."
+                    } else {
+                        "Initialize local management for this Matrix account. Then add a provider account, sign in, and choose a model."
+                    }).to_owned(),
+                    context_text(review.context()),
+                    default_primary,
                 ),
                 Phase::Progress(p) => (
                     tr(if p.state == "active" {
-                        "Device setup is ready. You can add an account and register resources. Shared capacity requires a separate review."
+                        if reauth {
+                            "This device is now authorized to publish resource pools and run their Agents again."
+                        } else {
+                            "Device setup is ready. You can add an account and register resources. Shared capacity requires a separate review."
+                        }
                     } else {
                         "Device setup is not confirmed. Check its current status before continuing."
                     }).to_owned(),
                     p.initialization_id.as_ref().map(|id| format!("{}\n{}", tr("Original setup request"), id)).unwrap_or_default(),
-                    "Set up this device",
+                    default_primary,
                 ),
-                Phase::Failed(code) => (tr(message(code)).to_owned(), String::new(), "Set up this device"),
+                Phase::Failed(code) => (tr(message(code)).to_owned(), String::new(), default_primary),
             };
             if !prompt.flow.active() {
                 status = tr(message("management_scope_changed")).into();
@@ -245,7 +285,10 @@ mod enabled {
             if let Some(result) = result {
                 prompt.receiver = None;
                 prompt.phase = match result {
-                    Ok(DeviceSetupResult::Review(r)) => Phase::Review(r),
+                    Ok(DeviceSetupResult::Review(r)) => {
+                        prompt.reauthorizing = r.context().replacing_device.is_some();
+                        Phase::Review(r)
+                    }
                     Ok(DeviceSetupResult::Progress(p)) => Phase::Progress(p),
                     Err(e) => Phase::Failed(e),
                 };
@@ -302,6 +345,7 @@ mod enabled {
             };
             let active = prompt.flow.active();
             let result = close_reply(prompt.phase, prompt.receiver.is_some(), active);
+            if let Some(h) = &self.hagency { h.invalidate_read_cache(); }
             splash_host_respond(
                 cx,
                 prompt.reply.0,
@@ -379,10 +423,29 @@ mod enabled {
                 server: "https://matrix.test".into(),
                 account: "@owner:test".into(),
                 initialization_id: Some("current-setup".into()),
+                replacing_device: None,
+                current_device: None,
             };
             for language in [crate::i18n::Language::English, crate::i18n::Language::Chinese] {
                 let text = context_text_for(&context, language);
                 assert!(text.contains("https://matrix.test") && text.contains("@owner:test"));
+                assert!(text.contains("current-setup"));
+                assert!(!text.contains(crate::i18n::text_for(language, "Shared monthly account limit")));
+            }
+        }
+        #[test]
+        fn device_reauthorization_preview_identifies_previous_and_current_devices() {
+            let context = DeviceSetupContext {
+                server: "https://matrix.test".into(),
+                account: "@owner:test".into(),
+                initialization_id: Some("current-setup".into()),
+                replacing_device: Some("dev_old_session".into()),
+                current_device: Some("dev_new_session".into()),
+            };
+            for language in [crate::i18n::Language::English, crate::i18n::Language::Chinese] {
+                let text = context_text_for(&context, language);
+                assert!(text.contains("https://matrix.test") && text.contains("@owner:test"));
+                assert!(text.contains("dev_old_session") && text.contains("dev_new_session"));
                 assert!(text.contains("current-setup"));
                 assert!(!text.contains(crate::i18n::text_for(language, "Shared monthly account limit")));
             }

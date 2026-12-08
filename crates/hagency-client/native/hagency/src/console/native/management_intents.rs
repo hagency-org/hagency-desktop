@@ -25,6 +25,7 @@ fn known_failure(error: &NativeError) -> bool {
                 | "contribution_executor_changed"
                 | "management_action_closed"
                 | "contribution_already_exists"
+                | "contribution_account_on_another_device"
                 | "contribution_resource_changed"
                 | "contribution_not_admitted"
                 | "contribution_executor_required"
@@ -70,12 +71,6 @@ fn known_failure_for(operation: IntentOperation, error: &NativeError) -> bool {
     if operation == IntentOperation::AgentRunControl {
         return super::management_server::agent_run_control::known_failure(error);
     }
-    if matches!(operation, IntentOperation::PrepareAccount | IntentOperation::LoginAccount) {
-        return error.status == 400 && error.code == "invalid_management_arguments";
-    }
-    if operation == IntentOperation::RetireAccount {
-        return error.status == 400 || matches!(error.code.as_str(),"account_retirement_dependencies"|"account_retirement_revision_changed");
-    }
     if operation == IntentOperation::EnrollAccountResource {
         return error.status==400 || error.status==404 || matches!(error.code.as_str(),"provider_connection_required"|"provider_identity_unavailable"|"provider_account_changed"|"provider_model_changed"|"management_model_unqualified"|"management_revision_conflict"|"management_resource_in_use");
     }
@@ -118,18 +113,19 @@ impl NativeManagement {
         // One account-wide lane spans custody, effect and reply recording. A
         // second package instance cannot race a failed reply with a later effect.
         let _mutation = self.owner.0.management.mutations.lock().await;
-        let (context, session) = self.authorized().await?;
+        let authorize = || async { self.authorized().await };
+        let (context, session) = authorize().await?;
         let saved = session
             .prepare_intent(&context, intent.clone())
             .await
             .map_err(store_error)?;
-        let (current, _) = self.authorized().await?;
+        let (current, _) = authorize().await?;
         if current != context {
             return Err(failure(401, "management_scope_changed"));
         }
         let first_attempt = saved.is_first_attempt();
         if let Some(mut reply) = saved.reply {
-            if matches!(saved.operation, IntentOperation::TriageResourceAlert | IntentOperation::RetireApprovalBinding | IntentOperation::RevokeToolGrant | IntentOperation::EditExecutionPolicy | IntentOperation::ClearWorkspaceDirty | IntentOperation::ReviewStopped | IntentOperation::ResolveStopped | IntentOperation::LoginAccount | IntentOperation::PrepareAccount | IntentOperation::RetireAccount | IntentOperation::AgentRunControl | IntentOperation::AgentSettlementRequest) && matches!(reply, IntentReply::Success(_)) {
+            if matches!(saved.operation, IntentOperation::TriageResourceAlert | IntentOperation::RetireApprovalBinding | IntentOperation::RevokeToolGrant | IntentOperation::EditExecutionPolicy | IntentOperation::ClearWorkspaceDirty | IntentOperation::ReviewStopped | IntentOperation::ResolveStopped | IntentOperation::AgentRunControl | IntentOperation::AgentSettlementRequest) && matches!(reply, IntentReply::Success(_)) {
                 // Replay the exact original request for fresh role visibility and
                 // latest descriptive control; do not overwrite its saved receipt.
                 return operation.await;
@@ -291,9 +287,12 @@ impl NativeManagement {
             }
             Err(_) => None,
         };
+        // From here on the operation has run. A check of its authority that
+        // cannot be made now is made again for a while before the outcome is
+        // called unknown; a refusal is final at once.
+        let patience = super::management::patience_after_change();
         if let Some(reply) = reply {
-            let (current, live) = self
-                .authorized()
+            let (current, live) = super::management::check_after_change(patience, &authorize)
                 .await
                 .map_err(|_| failure(409, "management_outcome_unknown"))?;
             if current != context {
@@ -303,7 +302,12 @@ impl NativeManagement {
                 .await
                 .map_err(|_| failure(409, "management_outcome_unknown"))?;
         }
-        let (current, _) = self.authorized().await.map_err(|error| {
+        let checked = if result.is_ok() {
+            super::management::check_after_change(patience, &authorize).await
+        } else {
+            authorize().await
+        };
+        let (current, _) = checked.map_err(|error| {
             if result.is_ok() {
                 failure(409, "management_outcome_unknown")
             } else {
@@ -356,9 +360,6 @@ impl NativeManagement {
                 if command.command_id != saved.command_id || command.change.operation()!=op {return Err(failure(503,"management_saved_command_invalid"))}
                 serde_json::to_value(Box::pin(self.execute_operator_task(command)).await?)
             },
-            IntentOperation::LoginAccount => serde_json::to_value(Box::pin(self.account_login_status(serde_json::from_value(saved.input).map_err(|_| failure(503,"management_saved_command_invalid"))?)).await?),
-            IntentOperation::RetireAccount => serde_json::to_value(Box::pin(self.retire_account(serde_json::from_value(saved.input).map_err(|_| failure(503,"management_saved_command_invalid"))?, std::time::Instant::now()+std::time::Duration::from_secs(30))).await?),
-            IntentOperation::PrepareAccount => serde_json::to_value(Box::pin(self.prepare_account(serde_json::from_value(saved.input).map_err(|_| failure(503, "management_saved_command_invalid"))?)).await?),
             IntentOperation::TriageResourceAlert => serde_json::to_value(Box::pin(self.triage_resource_alert(serde_json::from_value(saved.input).map_err(|_| failure(503, "management_saved_command_invalid"))?)).await?),
             IntentOperation::RetireApprovalBinding => serde_json::to_value(Box::pin(self.retire_resource_approval_binding(serde_json::from_value(saved.input).map_err(|_| failure(503, "management_saved_command_invalid"))?)).await?),
             IntentOperation::RevokeToolGrant => serde_json::to_value(Box::pin(self.revoke_tool_grant(serde_json::from_value(saved.input).map_err(|_| failure(503, "management_saved_command_invalid"))?)).await?),
@@ -380,8 +381,11 @@ impl NativeManagement {
                 std::time::Instant::now()+std::time::Duration::from_secs(30),
             )).await?),
             // Retain the original saved receipt/input as historical custody.
-            // Removed definition operations cannot be replayed into a new writer.
-            IntentOperation::EnrollResource | IntentOperation::ConfigureResource => {
+            // Removed definition operations cannot be replayed into a new writer,
+            // nor can requests for the separate Codex sign-in folders, which
+            // Hagency no longer prepares, signs in or retires.
+            IntentOperation::EnrollResource | IntentOperation::ConfigureResource
+            | IntentOperation::PrepareAccount | IntentOperation::LoginAccount | IntentOperation::RetireAccount => {
                 return Err(failure(409,"management_operation_retired"));
             }
             IntentOperation::PublishResource => serde_json::to_value(

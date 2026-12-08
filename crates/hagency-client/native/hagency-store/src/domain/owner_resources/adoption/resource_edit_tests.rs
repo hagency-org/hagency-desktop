@@ -108,23 +108,12 @@ fn copy(input: &EditLocalResource) -> EditLocalResource {
     serde_json::from_value(serde_json::to_value(input).unwrap()).unwrap()
 }
 async fn binding(f: &Fixture, id: &str) -> ResourceEditBinding {
-    let revision = f
-        .registry
-        .resource(&f.profile, id.into())
-        .await
-        .unwrap()
-        .revision;
-    let namespace = f
-        .registry
-        .resource_namespace(f.profile.clone(), id.into(), revision)
-        .await
-        .unwrap();
     let verified = f
         .registry
         .verify_provider_resource(f.profile.clone(), id.into(), provider())
         .await
         .unwrap();
-    ResourceEditBinding::new(verified, namespace).unwrap()
+    ResourceEditBinding::new(verified).unwrap()
 }
 async fn receipts(f: &Fixture) -> u64 {
     f.registry
@@ -184,7 +173,7 @@ async fn local_edit_keeps_quota_identity_and_recovers_original_after_offer_and_r
     let id = enroll(&f, "edit_create").await;
     let detail = s.resource_detail(&ctx, ResourceDetailQuery { id: id.clone() }).await.unwrap();
     assert!(!detail.editing.allowed);
-    assert_eq!(detail.editing.reason, Some(ResourceEditBlocker::ManagedNamespaceRequired));
+    assert_eq!(detail.editing.reason, Some(ResourceEditBlocker::NewPoolRequired));
     let before = definition(&f, &id).await;
     let invariants = invariant_rows(&f).await;
     let original = input(&f, &id, "edit_original").await;
@@ -208,7 +197,8 @@ async fn local_edit_keeps_quota_identity_and_recovers_original_after_offer_and_r
     assert_ne!(result.revision, original.expected_revision);
     assert_eq!(invariant_rows(&f).await, invariants);
     // A second command using the old enrollment selection does not silently
-    // reinterpret the edited definition or create independent capacity.
+    // reinterpret the edited definition: like any pool made from the owner's
+    // own sign-in, it is a pool of its own, named by that command.
     let reenroll = f
         .registry
         .prepare_enrollment(
@@ -222,8 +212,13 @@ async fn local_edit_keeps_quota_identity_and_recovers_original_after_offer_and_r
         )
         .unwrap()
         .approve()
-        .await;
-    assert!(matches!(reenroll, Err(Error::Conflict)));
+        .await
+        .unwrap();
+    assert_ne!(reenroll.resource_id, id);
+    let unchanged = definition(&f, &id).await;
+    assert_eq!(unchanged.reasoning.as_deref(), Some("high"));
+    assert_eq!(u64::from(unchanged.ceiling.unwrap().tokens.unwrap()), 450);
+    assert_eq!(definition(&f, &reenroll.resource_id).await.seat_id, before.seat_id);
     f.registry
         .record_contribution_attempt(
             f.profile.clone(),
@@ -436,113 +431,48 @@ async fn local_edit_and_offer_are_serialized_in_both_orders() {
     }
 }
 
-async fn namespace_resource(f: &Fixture, command: &str) -> (String, String) {
-    let profile = f.profile.digest.clone();
-    let account = f
-        .registry
-        .0
-        .store
-        .call(1024, move |db| {
-            let account = db.reserve_account(crate::ACCOUNT_PROFILE)?;
-            db.db.execute(
-                "INSERT INTO management_account_profiles VALUES(?1,?2)",
-                params![account.id, profile],
-            )?;
-            let account = db.materialize_account(&account.id)?;
-            Ok(crate::management::AccountModelQuery {
-                account_id: account.id,
-                expected_revision: account.revision,
-            })
-        })
-        .await
-        .unwrap();
-    let selected = f
-        .registry
-        .select_resource_account(f.profile.clone(), account.clone())
-        .await
-        .unwrap();
-    let request = NamespaceEnrollment {
-        command_id: command.into(),
-        account: account.clone(),
-        model: "gpt-5.6-sol".into(),
-        reasoning: Some("medium".into()),
-        monthly_tokens: 700,
-    };
-    let id = f
-        .registry
-        .prepare_namespace_enrollment(f.profile.clone(), request, selected, provider())
-        .unwrap()
-        .approve()
-        .await
-        .unwrap()
-        .resource_id;
-    (id, account.account_id)
-}
-
+/// No pool's model settings change in place now: they change by creating a
+/// pool. An edit of a pool bound to a retired sign-in folder is refused.
 #[tokio::test]
-async fn local_edit_namespace_is_exact_and_current_not_an_optional_fallback() {
+async fn local_edit_needs_a_new_pool_and_refuses_a_retired_sign_in_folder() {
     let f = fixture().await;
     let backing = resource_name_tests::active(&f).await;
     let ctx = context(&f);
     let s = session(backing.clone(), ctx.clone());
-    let (id, account) = namespace_resource(&f, "namespace_create").await;
+    let id = enroll(&f, "folder_create").await;
     let before_read = invariant_rows(&f).await;
     let detail = s.resource_detail(&ctx, ResourceDetailQuery { id: id.clone() }).await.unwrap();
-    assert!(detail.editing.allowed);
-    assert_eq!(detail.editing.reason, None);
+    assert!(!detail.editing.allowed);
+    assert_eq!(detail.editing.reason, Some(ResourceEditBlocker::NewPoolRequired));
     assert_eq!(before_read, invariant_rows(&f).await);
-    assert_eq!(receipts(&f).await, 0);
     let read_only = Session::new_current(backing.clone(), ctx.clone(), [Permission::ReadResources], Instant::now() + Duration::from_secs(60)).unwrap();
     let read_detail = read_only.resource_detail(&ctx, ResourceDetailQuery { id: id.clone() }).await.unwrap();
     assert!(!read_detail.editing.allowed);
     assert_eq!(read_detail.editing.reason, Some(ResourceEditBlocker::ReadOnly));
     read_only.retire();
-    let verified = f
-        .registry
-        .verify_provider_resource(f.profile.clone(), id.clone(), provider())
-        .await
-        .unwrap();
-    let absent = ResourceEditBinding::new(verified, None).unwrap();
-    assert!(matches!(
-        s.edit_local_resource(&ctx, input(&f, &id, "missing_namespace").await, absent)
-            .await,
-        Err(Error::LocalAuthority)
-    ));
-    let before = invariant_rows(&f).await;
-    s.edit_local_resource(
-        &ctx,
-        input(&f, &id, "namespace_edit").await,
-        binding(&f, &id).await,
-    )
-    .await
-    .unwrap();
-    assert_eq!(invariant_rows(&f).await, before);
-    let detail = s.resource_detail(&ctx, ResourceDetailQuery { id: id.clone() }).await.unwrap();
-    assert!(detail.editing.allowed);
-    assert_eq!(detail.resource.reasoning.as_deref(), Some("high"));
-    assert_eq!(u64::from(detail.ceiling.unwrap().tokens.unwrap()), 450);
-    let request = input(&f, &id, "changed_account").await;
+    let request = input(&f, &id, "folder_edit").await;
     let proof = binding(&f, &id).await;
+    let preset = definition(&f, &id).await.preset_id;
     f.registry
         .0
         .store
-        .call(1, move |db| {
+        .call(1024, move |db| {
             db.db.execute(
-                "UPDATE managed_accounts SET state='retired' WHERE id=?1",
-                [account],
+                "INSERT INTO managed_accounts(id,ordinal,generation,state) VALUES('account_folder',1,1,'uncertain')",
+                [],
             )?;
+            db.db.execute("INSERT INTO resource_accounts VALUES(?1,'account_folder',1)", [preset])?;
             Ok(())
         })
         .await
         .unwrap();
-    let detail = s.resource_detail(&ctx, ResourceDetailQuery { id: id.clone() }).await.unwrap();
-    assert!(!detail.editing.allowed);
-    assert_eq!(detail.editing.reason, Some(ResourceEditBlocker::AccountUnavailable));
+    let before = invariant_rows(&f).await;
     assert!(matches!(
         s.edit_local_resource(&ctx, request, proof).await,
-        Err(Error::LocalAuthority)
+        Err(Error::Unqualified)
     ));
-    assert_eq!(receipts(&f).await, 1);
+    assert_eq!(invariant_rows(&f).await, before);
+    assert_eq!(receipts(&f).await, 0);
     backing.shutdown().await.unwrap();
     f.registry.shutdown().await.unwrap();
 }

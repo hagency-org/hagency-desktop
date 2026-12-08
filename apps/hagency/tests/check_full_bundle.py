@@ -15,6 +15,7 @@ use mod.math.*
 let base={text:"" draw_bg:{} draw_icon:{} draw_text:{text_style:{}}}
 let View=base
 let RoundedView=base
+let RoundedShadowView=base
 let SolidView=base
 let ScrollYView={..base body:{}}
 let Icon=base
@@ -43,7 +44,7 @@ let start_timeout=fn(delay,callback){timers.push(callback)}
 let host={request:fn(service,args,callback){}}
 '''
  for key in sorted(set(re.findall(r'mod\.widgets\.([A-Za-z_0-9]+)',source))):
-  value='1' if key.startswith('RINX_') else '{..base body:{page:{}}}' if key=='RinxPageScroll' else '{..base input:base}' if key=='RinxNumberInput' else 'base'
+  value='1' if key.startswith('RINX_') else '{..base body:{page:{}}}' if key=='RinxPageScroll' else '{..base input:base unit:base slider_wrap:{..base amount_slider:base}}' if key=='RinxNumberInput' else 'base'
   prefix+=f'mod.widgets.{key}={value}\n'
  for key in sorted(set(re.findall(r'mod\.rinx_icons\.([A-Za-z_0-9]+)',source))):prefix+=f'mod.rinx_icons.{key}=1\n'
  return prefix+'View{\n'+source+'\n}\n'

@@ -6,11 +6,219 @@ use ::hagency::daemon::bridge::ManagementClient as NativeManagement;
 use crate::miniapps::{InstanceId, Lease};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
+
+const READ_CACHE_FRESH_TTL: Duration = Duration::from_secs(15);
+const READ_CACHE_STALE_TTL: Duration = Duration::from_secs(60);
+const READ_CACHE_MAX_ENTRIES: usize = 256;
+
+#[derive(Default)]
+struct ReadCache {
+    generation: u64,
+    entries: HashMap<(String, String), (Instant, Value)>,
+    inflight: HashMap<(String, String), (u64, tokio::sync::watch::Receiver<Option<Result<Value, String>>>)>,
+}
+
+enum CacheLookup {
+    Fresh(Value),
+    Stale(Value),
+    Miss,
+}
+
+fn canonical_json_into(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(map) => {
+            out.push('{');
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            for (idx, k) in keys.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                if let Ok(encoded) = serde_json::to_string(k) {
+                    out.push_str(&encoded);
+                }
+                out.push(':');
+                canonical_json_into(&map[k], out);
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                canonical_json_into(item, out);
+            }
+            out.push(']');
+        }
+        _ => {
+            if let Ok(encoded) = serde_json::to_string(value) {
+                out.push_str(&encoded);
+            }
+        }
+    }
+}
+
+fn cache_key(service: &str, args: &Value) -> (String, String) {
+    let mut encoded = String::with_capacity(64);
+    canonical_json_into(args, &mut encoded);
+    (service.to_owned(), encoded)
+}
+
+impl ReadCache {
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.clear();
+        self.inflight.clear();
+    }
+    fn lookup(&mut self, key: &(String, String), now: Instant) -> CacheLookup {
+        if let Some((at, value)) = self.entries.get(key) {
+            let age = now.saturating_duration_since(*at);
+            if age <= READ_CACHE_FRESH_TTL {
+                return CacheLookup::Fresh(value.clone());
+            }
+            if age <= READ_CACHE_STALE_TTL {
+                return CacheLookup::Stale(value.clone());
+            }
+            self.entries.remove(key);
+        }
+        CacheLookup::Miss
+    }
+    fn is_fresh_or_inflight(&self, key: &(String, String), now: Instant) -> bool {
+        if self.inflight.contains_key(key) {
+            return true;
+        }
+        self.entries
+            .get(key)
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) <= READ_CACHE_FRESH_TTL)
+    }
+    fn insert(&mut self, key: (String, String), started_gen: u64, value: Value) {
+        if self.generation != started_gen {
+            return;
+        }
+        let now = Instant::now();
+        if self.entries.len() >= READ_CACHE_MAX_ENTRIES {
+            self.entries
+                .retain(|_, (at, _)| now.saturating_duration_since(*at) <= READ_CACHE_STALE_TTL);
+            if self.entries.len() >= READ_CACHE_MAX_ENTRIES
+                && let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(key, (now, value));
+    }
+}
+
+fn is_cacheable_read(service: &str) -> bool {
+    matches!(
+        service,
+        "hagency.session"
+            | "hagency.resources.list"
+            | "hagency.resources.get"
+            | "hagency.resources.catalog"
+            | "hagency.accounts.list"
+            | "hagency.accounts.get"
+            | "hagency.accounts.models"
+            | "hagency.connections.list"
+            | "hagency.connections.get"
+            | "hagency.connections.history"
+            | "hagency.pools.list"
+            | "hagency.pools.agents.list"
+            | "hagency.pools.agents.get"
+            | "hagency.shared_approvals.list"
+            | "hagency.tool_approvals.list"
+            | "hagency.tool_approvals.get"
+            | "hagency.tool_grants.list"
+            | "hagency.approval_bindings.list"
+            | "hagency.alerts.list"
+            | "hagency.alerts.get"
+            | "hagency.stopped.list"
+            | "hagency.stopped.get"
+            | "hagency.workspaces.list"
+            | "hagency.workspaces.get"
+            | "hagency.execution_policy.list"
+            | "hagency.execution_policy.get"
+            | "hagency.execution.assignments"
+            | "hagency.grants.applicants"
+            | "hagency.grants.floor"
+            | "hagency.web_catalog.get"
+            | "hagency.web_catalog.offers"
+            | "hagency.web_catalog.trust"
+            | "hagency.web_connections.list"
+            | "hagency.web_connections.get"
+            | "hagency.web.workforce"
+            | "hagency.web.capability"
+            | "hagency.web.usage"
+            | "hagency.web.accounts"
+            | "hagency.web.alerts"
+            | "hagency.onboarding.status"
+            | "hagency.personal_agents.list"
+            | "hagency.personal_agents.get"
+            | "hagency.personal_agents.status"
+            | "hagency.personal_agents.model.choices"
+            | "hagency.inbox.list"
+            | "hagency.inbox.get"
+            | "hagency.templates.list"
+            | "hagency.templates.get"
+            | "hagency.graphs.list"
+            | "hagency.graphs.get"
+            | "hagency.graphs.node"
+            | "hagency.graphs.recipient.get"
+            | "hagency.graphs.recipient.options"
+            | "hagency.tasks.list"
+            | "hagency.tasks.get"
+            | "hagency.tasks.board"
+            | "hagency.allocations.list"
+            | "hagency.allocations.get"
+            | "hagency.projects.list"
+            | "hagency.projects.get"
+            | "hagency.projects.setup.progress"
+            | "hagency.agents.readiness"
+            | "hagency.agents.list"
+            | "hagency.agents.get"
+            | "hagency.agents.status"
+            | "hagency.agents.budget.get"
+            | "hagency.agents.topups.list"
+            | "hagency.agents.topups.get"
+            | "hagency.agents.control.readiness"
+            | "hagency.agents.work"
+            | "hagency.agents.work.list"
+            | "hagency.agents.settlement.get"
+            | "hagency.agents.calls.list"
+            | "hagency.agents.removal.get"
+            | "hagency.agents.removal.list"
+    )
+}
+
+fn is_non_mutating_service(service: &str) -> bool {
+    is_cacheable_read(service)
+        || matches!(
+            service,
+            "hagency.intent.pending"
+                | "hagency.intent.new"
+                | "hagency.people.search"
+                | "hagency.navigation.open"
+                | "hagency.web_connections.probe"
+                | "hagency.web_connections.command.get"
+                | "hagency.web_catalog.command.get"
+                | "hagency.graphs.command.get"
+                | "hagency.templates.command.get"
+                | "hagency.tasks.command.get"
+                | "hagency.web.terminal"
+        )
+}
 
 mod setup;
 mod resources;
@@ -25,7 +233,7 @@ pub(crate) mod accounts;
 pub(crate) mod enrollment;
 pub(crate) mod resource_edit;
 pub(crate) mod resource_create;
-pub(crate) mod retirement;
+mod containers;
 mod tasks;
 pub(crate) mod web_connections;
 mod web_catalog;
@@ -60,6 +268,7 @@ struct Inner {
     initialising: tokio::sync::Mutex<()>,
     manager: Mutex<Option<Arc<NativeManagement>>>,
     grant_access: Mutex<Option<::hagency::daemon::bridge::OwnerGrantAccess>>,
+    read_cache: Mutex<ReadCache>,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -238,9 +447,6 @@ fn permissions(lease: &Lease) -> Vec<ManagementPermission> {
             "hagency.projects.decide" => vec![DecideProjects],
             "hagency.projects.revoke" => vec![RevokeProjects],
             accounts::LIST | accounts::GET => vec![ReadAccounts],
-            accounts::PREPARE => vec![PrepareAccounts],
-            retirement::RETIRE => vec![RetireAccounts],
-            accounts::LOGIN => vec![LoginAccounts],
             accounts::MODELS => vec![ReadAccountModels],
             enrollment::ENROLL => vec![EnrollResources],
             "hagency.resources.publish" => vec![PublishResources],
@@ -286,6 +492,7 @@ impl Host {
             initialising: Default::default(),
             manager: Default::default(),
             grant_access: Default::default(),
+            read_cache: Default::default(),
         }));
         host.check(lease)?;
         Ok(host)
@@ -307,8 +514,14 @@ impl Host {
         lease.check(&account)?;
         Ok(account)
     }
+    pub fn invalidate_read_cache(&self) {
+        if let Ok(mut cache) = self.0.read_cache.lock() {
+            cache.invalidate();
+        }
+    }
     pub fn retire(&self) {
         self.0.retired.store(true, Ordering::Release);
+        self.invalidate_read_cache();
         if let Ok(mut access) = self.0.grant_access.lock()
             && let Some(access) = access.take() { access.retire(); }
         if let Ok(mut manager) = self.0.manager.lock()
@@ -333,6 +546,9 @@ impl Host {
     }
     async fn manager(&self, lease: &Lease) -> Result<Arc<NativeManagement>, String> {
         self.check(lease)?;
+        if let Some(manager) = self.cached_manager()? {
+            return Ok(manager);
+        }
         let _initialising = self.0.initialising.lock().await;
         self.check(lease)?;
         if let Some(manager) = self.cached_manager()? {
@@ -361,7 +577,7 @@ impl Host {
                     }
                     Some(access)
                 }
-                Err(error) if matches!(error.as_str(), "current_profile_required" | "adopted_grant_device_reauthorization_required") => None,
+                Err(error) if matches!(error.as_str(), "current_profile_required" | "current_grant_device_reauthorization_required") => None,
                 Err(error) => { manager.retire(); return Err(error); }
             }
         } else { None };
@@ -389,7 +605,315 @@ impl Host {
         *current = Some(manager.clone());
         Ok(manager)
     }
+    /// Fast synchronous lookup for cacheable reads, usable directly on the UI
+    /// thread so warm hits resolve in the same frame without spawning a Tokio
+    /// task or flashing a loading state. Stale hits return immediately and
+    /// trigger one deduplicated background refresh fenced by `generation`.
+    pub fn try_read_cached_sync(&self, lease: &Lease, service: &str, args: &Value) -> Option<Value> {
+        if !is_cacheable_read(service)
+            || !octosense_app_contract::hagency::SERVICES.contains(&service)
+        {
+            return None;
+        }
+        let account = self.check(lease).ok()?;
+        lease.authorize(&account, service, None).ok()?;
+        let key = cache_key(service, args);
+        let (value, bg_refresh) = {
+            let mut cache = self.0.read_cache.lock().ok()?;
+            match cache.lookup(&key, Instant::now()) {
+                CacheLookup::Fresh(value) => (value, None),
+                CacheLookup::Stale(value) => {
+                    let bg = if !cache.inflight.contains_key(&key) {
+                        let generation = cache.generation;
+                        let (tx, rx) = tokio::sync::watch::channel(None);
+                        cache.inflight.insert(key.clone(), (generation, rx));
+                        Some((generation, tx))
+                    } else {
+                        None
+                    };
+                    (value, bg)
+                }
+                CacheLookup::Miss => return None,
+            }
+        };
+        if let Some((started_gen, leader_tx)) = bg_refresh {
+            self.spawn_inflight_refresh(
+                lease.clone(),
+                service.to_owned(),
+                args.clone(),
+                key,
+                started_gen,
+                leader_tx,
+            );
+        }
+        self.prefetch_before_or_after(lease, service, args, Some(&value));
+        Some(value)
+    }
+
     pub async fn request(&self, lease: Lease, service: &str, args: Value) -> Result<Value, String> {
+        let account = self.check(&lease)?;
+        lease.authorize(&account, service, None)?;
+        if !octosense_app_contract::hagency::SERVICES.contains(&service) {
+            return Err("unknown_management_service".into());
+        }
+        if !is_non_mutating_service(service) {
+            self.invalidate_read_cache();
+            let result = Box::pin(self.request_uncached(lease, service, args)).await;
+            self.invalidate_read_cache();
+            return result;
+        }
+        if !is_cacheable_read(service) {
+            return Box::pin(self.request_uncached(lease, service, args)).await;
+        }
+        let key = cache_key(service, &args);
+        let (cached_stale, waiter, leader_tx, started_gen) = {
+            let mut cache = self
+                .0
+                .read_cache
+                .lock()
+                .map_err(|_| "management_unavailable".to_owned())?;
+            match cache.lookup(&key, Instant::now()) {
+                CacheLookup::Fresh(hit) => {
+                    drop(cache);
+                    self.prefetch_before_or_after(&lease, service, &args, Some(&hit));
+                    return Ok(hit);
+                }
+                CacheLookup::Stale(hit) => {
+                    let bg = if !cache.inflight.contains_key(&key) {
+                        let generation = cache.generation;
+                        let (tx, rx) = tokio::sync::watch::channel(None);
+                        cache.inflight.insert(key.clone(), (generation, rx));
+                        Some((tx, generation))
+                    } else {
+                        None
+                    };
+                    (Some((hit, bg)), None, None, 0)
+                }
+                CacheLookup::Miss => {
+                    if let Some((_, rx)) = cache.inflight.get(&key) {
+                        (None, Some(rx.clone()), None, cache.generation)
+                    } else {
+                        let generation = cache.generation;
+                        let (tx, rx) = tokio::sync::watch::channel(None);
+                        cache.inflight.insert(key.clone(), (generation, rx));
+                        (None, None, Some(tx), generation)
+                    }
+                }
+            }
+        };
+        if let Some((hit, bg)) = cached_stale {
+            if let Some((tx, started_gen)) = bg {
+                self.spawn_inflight_refresh(
+                    lease.clone(),
+                    service.to_owned(),
+                    args.clone(),
+                    key,
+                    started_gen,
+                    tx,
+                );
+            }
+            self.prefetch_before_or_after(&lease, service, &args, Some(&hit));
+            return Ok(hit);
+        }
+        if let Some(mut rx) = waiter {
+            loop {
+                if let Some(outcome) = rx.borrow().clone() {
+                    self.check(&lease)?;
+                    lease.authorize(&account, service, None)?;
+                    return outcome;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            // Leader dropped before sending: execute directly.
+            return Box::pin(self.request_uncached(lease, service, args)).await;
+        }
+        self.prefetch_before_or_after(&lease, service, &args, None);
+        let outcome = self
+            .run_inflight_leader(lease.clone(), service, args.clone(), key, started_gen, leader_tx)
+            .await;
+        if let Ok(ref value) = outcome {
+            self.prefetch_before_or_after(&lease, service, &args, Some(value));
+        }
+        outcome
+    }
+
+    fn spawn_inflight_refresh(
+        &self,
+        lease: Lease,
+        service: String,
+        args: Value,
+        key: (String, String),
+        started_gen: u64,
+        leader_tx: tokio::sync::watch::Sender<Option<Result<Value, String>>>,
+    ) {
+        let host = self.clone();
+        crate::sliding_sync::spawn_async_task(async move {
+            let _ = host
+                .run_inflight_leader(lease, &service, args, key, started_gen, Some(leader_tx))
+                .await;
+        });
+    }
+
+    async fn run_inflight_leader(
+        &self,
+        lease: Lease,
+        service: &str,
+        args: Value,
+        key: (String, String),
+        started_gen: u64,
+        leader_tx: Option<tokio::sync::watch::Sender<Option<Result<Value, String>>>>,
+    ) -> Result<Value, String> {
+        struct InflightGuard<'a> {
+            host: &'a Host,
+            key: (String, String),
+            started_gen: u64,
+            done: bool,
+        }
+        impl Drop for InflightGuard<'_> {
+            fn drop(&mut self) {
+                if !self.done && let Ok(mut cache) = self.host.0.read_cache.lock() {
+                    if cache
+                        .inflight
+                        .get(&self.key)
+                        .is_some_and(|(g, _)| *g == self.started_gen)
+                    {
+                        cache.inflight.remove(&self.key);
+                    }
+                }
+            }
+        }
+        let mut guard = InflightGuard {
+            host: self,
+            key: key.clone(),
+            started_gen,
+            done: false,
+        };
+        let outcome = Box::pin(self.request_uncached(lease, service, args)).await;
+        guard.done = true;
+        if let Ok(mut cache) = self.0.read_cache.lock() {
+            if cache
+                .inflight
+                .get(&key)
+                .is_some_and(|(g, _)| *g == started_gen)
+            {
+                cache.inflight.remove(&key);
+            }
+            if let Ok(ref value) = outcome && !self.0.retired.load(Ordering::Acquire) {
+                cache.insert(key, started_gen, value.clone());
+            }
+        }
+        if let Some(tx) = leader_tx {
+            let _ = tx.send(Some(outcome.clone()));
+        }
+        outcome
+    }
+
+    fn prefetch_before_or_after(
+        &self,
+        lease: &Lease,
+        service: &str,
+        args: &Value,
+        response: Option<&Value>,
+    ) {
+        match (service, response) {
+            ("hagency.session", Some(_)) => {
+                self.prefetch_read(lease, "hagency.accounts.list", json!({}));
+                self.prefetch_read(lease, "hagency.resources.list", json!({"after": "", "limit": 16}));
+                self.prefetch_read(lease, "hagency.onboarding.status", json!({}));
+                self.prefetch_read(lease, "hagency.connections.list", json!({"after": null}));
+                self.prefetch_read(lease, "hagency.pools.list", json!({"after": null}));
+                self.prefetch_read(lease, "hagency.pools.agents.list", json!({"after": null, "needsMyAction": true}));
+                self.prefetch_read(lease, "hagency.pools.agents.list", json!({"after": null, "needsMyAction": false}));
+                self.prefetch_read(lease, "hagency.shared_approvals.list", json!({}));
+                self.prefetch_read(lease, "hagency.personal_agents.list", json!({"after": null, "limit": 16}));
+            }
+            ("hagency.accounts.list", Some(value)) => {
+                if let Some(accounts) = value.get("accounts").and_then(Value::as_array) {
+                    let mut count = 0usize;
+                    for row in accounts {
+                        if count >= 3 {
+                            break;
+                        }
+                        let kind = row.get("kind").and_then(Value::as_str);
+                        let state = row.get("state").and_then(Value::as_str);
+                        let id = row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
+                        let rev = row.get("revision").and_then(Value::as_str).filter(|s| !s.is_empty());
+                        if kind == Some("local_configuration") && state == Some("active")
+                            && let Some(id) = id
+                        {
+                            self.prefetch_read(lease, "hagency.accounts.get", json!({"id": id}));
+                            if let Some(rev) = rev {
+                                self.prefetch_read(
+                                    lease,
+                                    "hagency.accounts.models",
+                                    json!({"accountId": id, "expectedRevision": rev}),
+                                );
+                            }
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            ("hagency.resources.list", Some(value)) => {
+                self.prefetch_read(lease, "hagency.onboarding.status", json!({}));
+                self.prefetch_read(lease, "hagency.connections.list", json!({"after": null}));
+                self.prefetch_read(lease, "hagency.pools.list", json!({"after": null}));
+                self.prefetch_read(lease, "hagency.pools.agents.list", json!({"after": null, "needsMyAction": true}));
+                self.prefetch_read(lease, "hagency.shared_approvals.list", json!({}));
+                if let Some(resources) = value.get("resources").and_then(Value::as_array) {
+                    for row in resources.iter().take(6) {
+                        if let Some(rid) = row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            self.prefetch_read(lease, "hagency.tool_approvals.list", json!({"resourceId": rid, "engagementId": "", "after": ""}));
+                            self.prefetch_read(lease, "hagency.alerts.list", json!({"resourceId": rid, "after": "", "status": "open"}));
+                            self.prefetch_read(lease, "hagency.stopped.list", json!({"resourceId": rid, "workspaceId": "", "after": ""}));
+                            self.prefetch_read(lease, "hagency.workspaces.list", json!({"resourceId": rid, "after": ""}));
+                        }
+                    }
+                }
+            }
+            ("hagency.resources.get", _) => {
+                if let Some(rid) = args.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.prefetch_read(lease, "hagency.connections.list", json!({"after": null}));
+                    self.prefetch_read(lease, "hagency.pools.list", json!({"after": null}));
+                    self.prefetch_read(lease, "hagency.onboarding.status", json!({}));
+                    self.prefetch_read(lease, "hagency.web_catalog.get", json!({"resourceId": rid, "after": null}));
+                    self.prefetch_read(lease, "hagency.execution_policy.list", json!({"resourceId": rid, "after": ""}));
+                    self.prefetch_read(lease, "hagency.tool_approvals.list", json!({"resourceId": rid, "engagementId": "", "after": ""}));
+                    self.prefetch_read(lease, "hagency.shared_approvals.list", json!({}));
+                    self.prefetch_read(lease, "hagency.alerts.list", json!({"resourceId": rid, "after": "", "status": "open"}));
+                    self.prefetch_read(lease, "hagency.stopped.list", json!({"resourceId": rid, "workspaceId": "", "after": ""}));
+                    self.prefetch_read(lease, "hagency.workspaces.list", json!({"resourceId": rid, "after": ""}));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn prefetch_read(&self, lease: &Lease, service: &'static str, args: Value) {
+        let Ok(account) = self.check(lease) else {
+            return;
+        };
+        if lease.authorize(&account, service, None).is_err() {
+            return;
+        }
+        let key = cache_key(service, &args);
+        if self
+            .0
+            .read_cache
+            .lock()
+            .is_ok_and(|cache| cache.is_fresh_or_inflight(&key, Instant::now()))
+        {
+            return;
+        }
+        let host = self.clone();
+        let lease = lease.clone();
+        crate::sliding_sync::spawn_async_task(async move {
+            let _ = host.request(lease, service, args).await;
+        });
+    }
+    async fn request_uncached(&self, lease: Lease, service: &str, args: Value) -> Result<Value, String> {
         let account = self.check(&lease)?;
         lease.authorize(&account, service, None)?;
         if !octosense_app_contract::hagency::SERVICES.contains(&service) {
@@ -418,12 +942,6 @@ impl Host {
         }
         if service == "hagency.onboarding.review" {
             return Err("native_adoption_confirmation_required".into());
-        }
-        if service == accounts::LOGIN {let _=accounts::login_args(args)?;return Err("native_account_login_confirmation_required".into());}
-        if service == retirement::RETIRE {
-            let input: ::hagency::native_owner::RetireAccount=parse(args)?;
-            input.validate().map_err(|_|"invalid_management_arguments".to_owned())?;
-            return Err("native_account_retirement_confirmation_required".into());
         }
         if [personal_configuration::MODEL, personal_configuration::WORKSPACE, personal_configuration::RULES].contains(&service) {
             let _ = personal_configuration::parse_input(service, args)?;
@@ -519,20 +1037,6 @@ impl Host {
             lease.authorize(&account, service, None)?;
             return rinx_miniapp_core::bounded_reply(result?);
         }
-        if let Some(input) = accounts::preparation(service, args.clone())? {
-            #[cfg(feature = "resource-adoption")]
-            if crate::hagency::backend::Service::for_current()?.activation_state().await? != "active" {
-                return Err("device_setup_required".into());
-            }
-            if !cfg!(feature = "resource-adoption") {
-                return Err("onboarding_unavailable".into());
-            }
-            let manager = self.manager(&lease).await?;
-            let result = manager.prepare_account(input).await.map_err(|error| error.code);
-            self.check(&lease).map_err(|_| "management_outcome_unknown".to_owned())?;
-            lease.authorize(&account, service, None).map_err(|_| "management_outcome_unknown".to_owned())?;
-            return rinx_miniapp_core::bounded_reply(value(result?)?);
-        }
         if let Some(query) = accounts::models(service, args.clone())? {
             let manager = self.manager(&lease).await?;
             let result = manager.account_models(query).await.map_err(|error| error.code);
@@ -542,7 +1046,7 @@ impl Host {
         }
         if let Some(query) = accounts::query(service, args.clone())? {
             let manager = self.manager(&lease).await?;
-            let result = manager.account_inventory(query).await.map_err(|error| error.code);
+            let result = manager.account_inventory(query).await.map_err(|error| error.code).and_then(accounts::current);
             self.check(&lease)?;
             lease.authorize(&account, service, None)?;
             return rinx_miniapp_core::bounded_reply(value(result?)?);
@@ -703,10 +1207,14 @@ impl Host {
             (None, Some(ResourceCall::Pending)) => manager.saved_commands().await.map_err(|e| e.code)
                 .map(|rows| json!({"commands":rows.into_iter().map(|r| {
                     let reply=json!(r.reply);
+                    containers::recorded(&account, &r.command_id, &json!(r.operation), &reply);
                     json!({"commandId":r.command_id,"operation":r.operation,"hasReply":!reply.is_null(),
                         "error":if reply["kind"]=="failure" {reply["data"]["code"].clone()} else {Value::Null}})
                 }).collect::<Vec<_>>()})),
-            (None, Some(ResourceCall::Retry(id))) => manager.retry_saved_command(id).await.map_err(|e|e.code),
+            (None, Some(ResourceCall::Retry(id))) => manager.retry_saved_command(id.clone()).await.map_err(|e|e.code).map(|mut reply| {
+                containers::recovered(&account, &id, &mut reply);
+                reply
+            }),
             (None, Some(ResourceCall::Acknowledge(id))) => manager.acknowledge_command(id).await.map(|()|json!({"acknowledged":true})).map_err(|e|e.code),
             (Some(command @ (ManagementCommand::SharedApprovals{..}|ManagementCommand::SharedApprovalDecide{..})),None) => Box::pin(crate::hagency::backend::Service::for_current()?.shared_permissions_with(manager.clone(),command)).await,
             (Some(command), None) => manager.central(command).await.map_err(|e| e.code),
@@ -724,7 +1232,7 @@ impl Host {
         };
         self.check(&lease)?;
         lease.authorize(&account, service, None)?;
-        rinx_miniapp_core::bounded_reply(budget::display_reply(service, control::display_reply(service, allocations::display_reply(service, agents::display_reply(service, local::display(service, local_zone::display(service, pools::display(result?))))?)?)?)?)
+        rinx_miniapp_core::bounded_reply(budget::display_reply(service, control::display_reply(service, allocations::display_reply(service, agents::display_reply(service, local::display(service, local_zone::display(service, containers::display(service, pools::display(result?)))))?)?)?)?)
     }
 }
 fn value(input: impl serde::Serialize) -> Result<Value, String> {
@@ -740,7 +1248,7 @@ enum ResourceCall {
 fn central_command(service: &str, args: Value) -> Result<Option<ManagementCommand>, String> {
     if service=="hagency.shared_approvals.list" {
         #[derive(Deserialize)] #[serde(rename_all="camelCase",deny_unknown_fields)] struct Query {room_id:Option<String>}
-        let a:Query=parse(args)?;return Ok(Some(ManagementCommand::SharedApprovals{room_id:a.room_id}));
+        let a:Query=parse(args)?;return Ok(Some(ManagementCommand::SharedApprovals{room_id:a.room_id,execution_thread:None,room_allowance_after:None}));
     }
     if service=="hagency.shared_approvals.decide" {
         #[derive(Deserialize)] #[serde(rename_all="camelCase",deny_unknown_fields)] struct Decision {id:String,digest:String,decision:String}
@@ -1019,7 +1527,10 @@ mod tests {
     }
     #[test]
     fn removed_resource_services_are_not_dispatchable_or_capabilities() {
-        for service in ["hagency.providers.list", "hagency.providers.connect", "hagency.resources.enroll", "hagency.resources.configure"] {
+        for service in [
+            "hagency.providers.list", "hagency.providers.connect", "hagency.resources.enroll", "hagency.resources.configure",
+            "hagency.accounts.prepare", "hagency.accounts.login", "hagency.accounts.retire",
+        ] {
             assert!(central_command(service, json!({})).is_err());
             assert!(!octosense_app_contract::hagency::SERVICES.contains(&service));
             assert!(!octosense_app_contract::KNOWN_CAPABILITIES.contains(&service));

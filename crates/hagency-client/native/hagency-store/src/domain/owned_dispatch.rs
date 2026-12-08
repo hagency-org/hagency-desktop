@@ -71,9 +71,6 @@ impl OwnedClaimRoom {
 #[derive(Clone)]
 pub struct OwnedClaimProfile(String);
 impl OwnedClaimProfile {
-    pub(super) fn from_account_binding(encoded: String) -> Self {
-        Self(encoded)
-    }
     /// The engagement this profile's frozen transport belongs to: the key
     /// the host reads its own fence and unresolved count under (ADR-182).
     /// A read of the profile's own metadata, never claim authority.
@@ -217,7 +214,6 @@ pub struct OwnedDispatchScope {
     task: Task,
     resource: Resource,
     execution_policy: Option<hagency_core::execution::ExecutionPolicy>,
-    pub(super) account: Option<super::accounts::Association>,
     fingerprint: String,
     engagement_id: String,
     /// The session's Matrix thread root (`SessionBinding.thread_root`), carried
@@ -244,7 +240,6 @@ impl OwnedDispatchScope {
             &self.task,
             &self.resource,
             &self.execution_policy,
-            &self.account,
             &self.fingerprint,
             &self.engagement_id,
             &self.thread_root,
@@ -270,9 +265,6 @@ impl OwnedDispatchScope {
     }
     pub fn task(&self) -> &Task {
         &self.task
-    }
-    pub fn requires_managed_account(&self) -> bool {
-        self.account.is_some()
     }
     pub fn resource(&self) -> &Resource {
         &self.resource
@@ -442,12 +434,14 @@ fn project_dispatch(
     }
     // Task status/heartbeat may change through authorized canonical operations;
     // its identity and execution epoch must remain fixed for this attempt.
-    let account = super::accounts::association(db, &resource)?;
+    super::accounts::check_resource(db, &resource)?;
     let execution_policy = super::exec_policy::dispatch_policy(db, id, &engagement.id, &dispatch.state, &resource.framework)?;
     let mut identity = json!({
         "input":input,"task_id":task.id,"task_epoch":completed_epoch.unwrap_or(task.execution_epoch),
         "session":session,"engagement":engagement.id,"generation":generation,
-        "resource":resource,"runtime_name":engagement.runtime_name,"account":account,
+        // No pool runs on a sign-in folder now: the key stays null, so a
+        // fingerprint recorded before still matches.
+        "resource":resource,"runtime_name":engagement.runtime_name,"account":serde_json::Value::Null,
     });
     if let Some(policy) = execution_policy { identity["executionPolicy"] = json!(policy); }
     let fingerprint = canonical::payload_digest(&identity)?;
@@ -456,7 +450,6 @@ fn project_dispatch(
         task,
         resource,
         execution_policy,
-        account,
         fingerprint,
         engagement_id: engagement.id,
         thread_root,
@@ -478,7 +471,7 @@ impl DomainRepository {
         now: u64,
     ) -> Result<OwnedDispatchScope, Error> {
         let scope = scope(&self.db, cap, now, &["leased"])?;
-        self.accounts.check_resource(&self.db, scope.resource())?;
+        super::accounts::check_resource(&self.db, scope.resource())?;
         Ok(scope)
     }
 
@@ -494,8 +487,8 @@ impl DomainRepository {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let before = scope(&tx, cap, now, &["leased"])?;
-        self.accounts.check_resource(&tx, before.resource())?;
-        if !execution::dispatch_account_ready(&tx, &cap.dispatch_id, now)? {
+        super::accounts::check_resource(&tx, before.resource())?;
+        if !execution::dispatch_runs_on_own_sign_in(&tx, &cap.dispatch_id)? {
             execution::park_on_unknown(&tx, &cap.dispatch_id, &cap.runner_id, now)?;
             tx.commit()?;
             return Err(Error::State);
@@ -524,7 +517,7 @@ impl DomainRepository {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = clock()?; // After writer queue and any SQLite lock wait.
         let before = scope(&tx, cap, now, &["leased"])?;
-        self.accounts.check_resource(&tx, before.resource())?;
+        super::accounts::check_resource(&tx, before.resource())?;
         if before.fingerprint != expected {
             return Err(Error::RunnerAuthority);
         }
@@ -533,7 +526,7 @@ impl DomainRepository {
         // consumption must not let an unknown account start. The row PARKS
         // with the named reason, the park is COMMITTED (it is the audit
         // record), and the start refuses.
-        if !execution::dispatch_account_ready(&tx, &cap.dispatch_id, now)? {
+        if !execution::dispatch_runs_on_own_sign_in(&tx, &cap.dispatch_id)? {
             execution::park_on_unknown(&tx, &cap.dispatch_id, &cap.runner_id, now)?;
             tx.commit()?;
             return Err(Error::State);
@@ -560,7 +553,7 @@ impl DomainRepository {
         now: u64,
     ) -> Result<Task, Error> {
         let value = scope(&self.db, cap, now, &["started"])?;
-        self.accounts.check_resource(&self.db, value.resource())?;
+        super::accounts::check_resource(&self.db, value.resource())?;
         if value.fingerprint != expected {
             return Err(Error::RunnerAuthority);
         }
@@ -578,64 +571,10 @@ impl DomainRepository {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = clock()?; // The original queue and SQLite lock waits have ended.
         let value = scope(&tx, cap, now, &["started"])?;
-        self.accounts.check_resource(&tx, value.resource())?;
+        super::accounts::check_resource(&tx, value.resource())?;
         if value.fingerprint != expected {
             return Err(Error::RunnerAuthority);
         }
-        tx.commit()?;
-        Ok(value.task)
-    }
-
-    pub(crate) fn complete_owned_clock(
-        &mut self,
-        cap: &RunnerCapability,
-        expected: &str,
-        output: &serde_json::Value,
-        clock: impl FnOnce() -> Result<u64, Error>,
-    ) -> Result<Task, Error> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = clock()?;
-        let value = scope(&tx, cap, now, &["started"])?;
-        self.accounts.check_resource(&tx, value.resource())?;
-        if value.fingerprint != expected {
-            return Err(Error::RunnerAuthority);
-        }
-        execution::complete_in_transaction(&tx, cap, output, now)?;
-        tx.commit()?;
-        Ok(value.task)
-    }
-
-    pub(crate) fn renew_owned_clock(
-        &mut self,
-        cap: &RunnerCapability,
-        expected: &str,
-        lease_ms: u64,
-        clock: impl FnOnce() -> Result<u64, Error>,
-    ) -> Result<Task, Error> {
-        if !(1..=300_000).contains(&lease_ms) {
-            return Err(Error::Capacity);
-        }
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = clock()?;
-        let value = scope(&tx, cap, now, &["started"])?;
-        self.accounts.check_resource(&tx, value.resource())?;
-        if value.fingerprint != expected || now > hagency_core::JSON_SAFE_MAX - lease_ms {
-            return Err(Error::RunnerAuthority);
-        }
-        tx.execute(
-            "UPDATE runner_dispatches SET lease_until=MIN(?2,capability_until) WHERE id=?1",
-            params![cap.dispatch_id, now + lease_ms],
-        )?;
-        // The renewal's own mark (ADR-181 point 6): what a later loss says
-        // it was judged from.
-        tx.execute(
-            "UPDATE runner_attempts SET last_renew_at=?3 WHERE dispatch_id=?1 AND fence=?2",
-            params![cap.dispatch_id, cap.fence, now],
-        )?;
         tx.commit()?;
         Ok(value.task)
     }

@@ -9,7 +9,7 @@ pub(super) fn operation(
     let (runtime, action) = match command {
         Command::Provider { action } => (None, action),
         Command::RuntimeProvider { runtime, action } => {
-            if !matches!(runtime.as_str(), "claude" | "octos") {
+            if !matches!(runtime.as_str(), "claude" | "octos" | "antigravity") {
                 return Err(failure(400, "invalid_arguments"));
             }
             if !matches!(

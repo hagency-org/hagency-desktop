@@ -214,7 +214,7 @@ impl Host {
                         code.as_str(),
                         "shared_successors_disabled"
                             | "current_profile_required"
-                            | "adopted_executor_device_reauthorization_required"
+                            | "current_executor_device_reauthorization_required"
                     ) =>
                 {
                     Ok(json!({"supported":false,"reason":code,"items":[],"nextAfter":null}))
@@ -251,6 +251,7 @@ mod tests {
             initialising: Default::default(),
             manager: Default::default(),
             grant_access: Default::default(),
+            read_cache: Default::default(),
         }));
         assert!(package_live(&host, &lease, REVIEW));
         assert!(!package_live(&host, &lease, RESUME));

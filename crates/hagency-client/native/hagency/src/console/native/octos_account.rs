@@ -83,7 +83,11 @@ impl NativeManagement {
             let device = console
                 .authorized_device()
                 .await
-                .map_err(|_| failure(401, "owner_authorization_required"))?;
+                .map_err(crate::console::proof_refused(
+                    failure,
+                    401,
+                    "owner_authorization_required",
+                ))?;
             device
                 .bearer()
                 .map_err(|_| failure(401, "owner_authorization_required"))?;
@@ -176,7 +180,9 @@ impl NativeManagement {
             Err(e)
                 if matches!(
                     e.code.as_str(),
-                    "provider_profile_mismatch" | "local_provider_home_unavailable"
+                    "provider_profile_mismatch"
+                        | "local_provider_home_unavailable"
+                        | "octos_binary_unavailable"
                 ) =>
             {
                 return Ok(Vec::new());
