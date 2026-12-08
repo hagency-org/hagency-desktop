@@ -12,7 +12,6 @@
     windows_subsystem = "windows"
 )]
 
-#[cfg(feature = "standalone")]
 fn main() {
     if let Some(result) = hagency::native_owner::run_guardian_if_requested() {
         if result.is_err() {
@@ -50,7 +49,3 @@ fn main() {
     // host already did, and the app runs directly).
     rinx::makepad_widgets::run_app(rinx::app::app_main)
 }
-
-/// Without `standalone`, Rinx is a library for a host such as OctoSense.
-#[cfg(not(feature = "standalone"))]
-fn main() {}

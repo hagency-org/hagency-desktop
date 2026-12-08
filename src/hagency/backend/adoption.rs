@@ -1,10 +1,16 @@
 //! Trusted native initialization selection. No script arguments or registry paths.
 use super::*;
-use ::hagency::native_owner::{CurrentProfileSelection, ManagementPackage};
+use ::hagency::native_owner::CurrentProfileSelection;
+#[cfg(any(test, feature = "resource-adoption"))]
+use ::hagency::native_owner::ManagementPackage;
 use std::sync::atomic::Ordering;
-use ::hagency::daemon::bridge::{OwnerGrantAccess, CurrentSelection, DeviceSetupReview};
+#[cfg(feature = "resource-adoption")]
+use ::hagency::daemon::bridge::{CurrentSelection, DeviceSetupReview};
+#[cfg(any(test, feature = "resource-adoption"))]
+use ::hagency::daemon::bridge::OwnerGrantAccess;
 
 /// Static native codes only; never log provider text, paths or credentials.
+#[cfg(any(test, feature = "resource-adoption"))]
 fn activation_failure_code(code: &str) -> &'static str {
     match code {
         "current_profile_required" => "current_profile_required",
@@ -37,6 +43,7 @@ fn activation_failure_code(code: &str) -> &'static str {
 impl Service {
     /// Retain the current selection before cancellation points. The existing
     /// native owner must finish draining before its registry lock is reacquired.
+    #[cfg(feature = "resource-adoption")]
     pub(crate) async fn select_current_profile(
         &self,
         selection: CurrentSelection,
@@ -126,6 +133,7 @@ impl Service {
             .map_err(|_| "management_unavailable")? = selected.clone();
         Ok(selected)
     }
+    #[cfg(feature = "resource-adoption")]
     pub(crate) async fn current_grant_access_until(
         &self, mut package: ManagementPackage, until: std::time::Instant,
     ) -> Result<OwnerGrantAccess, String> {
@@ -141,6 +149,7 @@ impl Service {
         Ok(OwnerGrantAccess::local(access))
     }
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) async fn current_grant_access(
         &self,
         mut package: ManagementPackage,
@@ -175,11 +184,13 @@ impl Service {
 pub(super) enum ActivationTask {
     #[default]
     Empty,
+    #[cfg_attr(not(any(test, feature = "resource-adoption")), allow(dead_code))]
     Running(tokio::task::JoinHandle<Result<CurrentProfileSelection, String>>),
     Complete(Result<CurrentProfileSelection, String>),
 }
 impl Service {
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) async fn activation_context(
         &self,
         package: ManagementPackage,
@@ -198,6 +209,7 @@ impl Service {
         self.check()?;
         Ok(value)
     }
+    #[cfg(feature = "resource-adoption")]
     pub(crate) async fn activation_review(
         &self,
         package: ManagementPackage,
@@ -216,6 +228,7 @@ impl Service {
         self.check()?;
         Ok(DeviceSetupReview::local(value))
     }
+    #[cfg(feature = "resource-adoption")]
     pub(crate) async fn activation_state(&self) -> Result<&'static str, String> {
         self.verify_matrix(false).await?;
         if let Some(remote) = self.remote_client().await? {
@@ -240,6 +253,7 @@ impl Service {
     }
     /// Retain one confirmed native task. Screen closure or a cancelled waiter
     /// cannot drop the owner lock or submit a second initialization.
+    #[cfg(feature = "resource-adoption")]
     pub(crate) async fn confirm_activation(
         &self,
         package: ManagementPackage,
@@ -277,6 +291,7 @@ impl Service {
     }
     // Caller holds the native initialization lock for the entire cleanup.
     // Keeping this shared with cancellation tests exercises actual native revoke.
+    #[cfg(feature = "resource-adoption")]
     pub(super) async fn finish_activation(
         &self,
         native: &mut Option<NativeOwner>,
@@ -324,6 +339,7 @@ impl Service {
             _ => Err("current_profile_not_started".into()),
         }
     }
+    #[cfg(feature = "resource-adoption")]
     pub(crate) async fn recover_activation_task(
         &self,
     ) -> Result<Option<CurrentSelection>, String> {
@@ -341,6 +357,7 @@ impl Service {
         }
         value.map(|value| Some(CurrentSelection::Local(value)))
     }
+    #[cfg(feature = "resource-adoption")]
     pub(crate) async fn activation_handoff_complete(&self) {
         *self.0.activation.lock().await = ActivationTask::Empty;
     }

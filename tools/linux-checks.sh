@@ -99,7 +99,7 @@ app)
     step release-icons "" python3 tools/check-release-icons.py
     step app-lib-tests "" cargo test --locked --features agent_chat,octosense-module --lib --no-fail-fast
     step app-build "" cargo build --locked --features agent_chat
-    step app-minimal-check "" cargo check --locked --no-default-features --features agent_chat
+    step app-minimal-check "" cargo check --locked --tests --no-default-features --features agent_chat
     step i18n "" python3 tools/wechat-ux/check_i18n.py
     step theme-literals "" python3 tools/check_theme_literals.py
     ;;

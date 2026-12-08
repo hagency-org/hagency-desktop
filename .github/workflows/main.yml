@@ -144,7 +144,7 @@ jobs:
           python3 tools/check-hagency-regressions.py --output .run/ci-regressions
           --jobs ${{ runner.environment == 'self-hosted' && 4 || 1 }} --second-run
       - run: cargo build --locked --features agent_chat
-      - run: cargo check --locked --no-default-features --features agent_chat
+      - run: cargo check --locked --tests --no-default-features --features agent_chat
       - run: python3 tools/wechat-ux/check_i18n.py
       - run: python3 tools/check_theme_literals.py
   article-core:
