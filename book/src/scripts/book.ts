@@ -44,6 +44,65 @@ if (location.hash === '#chapter-details') {
   if (details) details.open = true;
 }
 
+// Interactive 4-Mode selector + Overall Architecture Diagram highlighting
+const archHub = document.querySelector<HTMLElement>('[data-arch-hub]');
+if (archHub) {
+  const modeNodes: Record<string, string[]> = JSON.parse(archHub.dataset.modeNodes ?? '{}');
+  const cards = [...archHub.querySelectorAll<HTMLElement>('[data-mode-card]')];
+  const cardButtons = [...archHub.querySelectorAll<HTMLButtonElement>('[data-mode-toggle]')];
+  const filterPills = [...archHub.querySelectorAll<HTMLButtonElement>('[data-mode-filter]')];
+  const archNodes = [...archHub.querySelectorAll<HTMLAnchorElement>('[data-arch-node]')];
+  let activeMode = 'all';
+
+  const applyMode = (mode: string) => {
+    activeMode = mode;
+    const activeIds = mode === 'all' ? null : new Set(modeNodes[mode] ?? []);
+
+    cards.forEach(card => {
+      card.classList.toggle('is-active', card.dataset.modeCard === mode);
+    });
+    cardButtons.forEach(btn => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.modeToggle === mode));
+    });
+    filterPills.forEach(pill => {
+      pill.setAttribute('aria-pressed', String(pill.dataset.modeFilter === mode));
+    });
+    archNodes.forEach(node => {
+      const id = node.dataset.archNode ?? '';
+      if (!activeIds) {
+        node.classList.remove('is-highlighted', 'is-dimmed');
+      } else {
+        const hit = activeIds.has(id);
+        node.classList.toggle('is-highlighted', hit);
+        node.classList.toggle('is-dimmed', !hit);
+      }
+    });
+  };
+
+  filterPills.forEach(pill => {
+    pill.addEventListener('click', () => {
+      const target = pill.dataset.modeFilter ?? 'all';
+      applyMode(target === activeMode && target !== 'all' ? 'all' : target);
+    });
+  });
+
+  cardButtons.forEach(btn => {
+    btn.addEventListener('click', event => {
+      event.stopPropagation();
+      const target = btn.dataset.modeToggle ?? 'all';
+      applyMode(target === activeMode ? 'all' : target);
+    });
+  });
+
+  cards.forEach(card => {
+    card.addEventListener('click', event => {
+      if ((event.target as HTMLElement).closest('a, button')) return;
+      const target = card.dataset.modeCard ?? 'all';
+      applyMode(target === activeMode ? 'all' : target);
+    });
+  });
+}
+
 // Search modal (⌘/Ctrl + K)
 const dialog = document.querySelector<HTMLDialogElement>('.search-dialog');
 const input = dialog?.querySelector<HTMLInputElement>('input');

@@ -71,11 +71,14 @@ test('all built HTML pages exclude private test hostnames, local user paths and 
   }
 });
 
-test('Deployment + Usage cover tracks, interactive ReactFlow islands, visible prose docs, and screenshots render cleanly', () => {
+test('4 Hagency modes, clickable 12-module architecture map, interactive ReactFlow islands, visible prose docs, and screenshots render cleanly', () => {
   for (const lang of locales) {
     const cover = readPage(path.join(lang, 'index.html'));
     assert.ok(cover.includes('data-search-index='), `${lang} cover missing search index`);
-    assert.ok(cover.includes('docs-tracks'), `${lang} cover missing Deployment + Usage dual tracks`);
+    assert.ok(cover.includes('modes-grid'), `${lang} cover missing 4 Hagency modes strip`);
+    assert.ok(cover.includes('data-arch-hub'), `${lang} cover missing clickable overall architecture map`);
+    const archNodeCount = (cover.match(/data-arch-node="/g) ?? []).length;
+    assert.equal(archNodeCount, 12, `${lang} cover expected 12 clickable architecture nodes, got ${archNodeCount}`);
     assert.ok(cover.includes('data-flow-fallback="cover"'), `${lang} cover missing ScenarioFlow island`);
     assert.ok(cover.includes('ScenarioFlow'), `${lang} cover missing ScenarioFlow client bundle`);
     assert.ok(cover.includes('GeistVF.woff2'), `${lang} cover missing Geist font`);
