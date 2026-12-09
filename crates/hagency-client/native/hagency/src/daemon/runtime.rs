@@ -65,13 +65,13 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// reads as decided, because the step asked again at once gets the same
 /// answer, but that pass with time and no act of the owner's. Only the whole
 /// opening is asked again for them, after its cleanup, never the step that
-/// got one. A code named unavailable, as a root still locked by another
-/// process (`native_owner_state_unavailable`); a source root that changed
+/// got one. An unavailable native owner or store; a source root that changed
 /// during the opening; a drain still running; and a clock ahead of the
 /// server's by the whole window, which needs the owner to set it, but
 /// nothing was refused: the sign-in is asked again and passes once the clock
 /// is set, while the code says to set it. A refusal of the owner's sign-in
 /// (`sign_in_required`, `device_authorization_required`) is in neither.
+/// A busy owner root or resource registry waits in Starting with its own backoff.
 pub(crate) fn retryable(error: &NativeError) -> bool {
     use crate::console::native::Said;
     matches!(error.said(), Said::NotAsked | Said::NoAnswer)
@@ -83,6 +83,21 @@ pub(crate) fn retryable(error: &NativeError) -> bool {
 }
 pub(super) fn waiting_for_owner_handoff(code: &str) -> bool {
     matches!(code, "owner_resource_registry_busy" | "native_owner_root_busy")
+}
+
+#[derive(Default)]
+struct OwnerHandoffBackoff {
+    since: Option<tokio::time::Instant>,
+    steps: u32,
+}
+impl OwnerHandoffBackoff {
+    fn next_delay(&mut self, now: tokio::time::Instant) -> Duration {
+        let since = *self.since.get_or_insert(now);
+        if now.duration_since(since) >= Duration::from_secs(30) {
+            self.steps = (self.steps + 1).min(5);
+        }
+        Duration::from_secs((2u64 << self.steps).min(60))
+    }
 }
 
 #[derive(Default)]
@@ -532,6 +547,7 @@ impl Inner {
 
     async fn run_start(self: Arc<Self>) {
         let mut backoff = Duration::from_secs(5);
+        let mut handoff_backoff = OwnerHandoffBackoff::default();
         loop {
             if self.stopping.load(Ordering::Acquire) {
                 return;
@@ -548,7 +564,7 @@ impl Inner {
                     tracing::info!(code = %code, "Owner hosting startup will retry");
                     if waiting_for_owner_handoff(&code) {
                         self.set_phase(Phase::Starting, Some(code));
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        tokio::time::sleep(handoff_backoff.next_delay(tokio::time::Instant::now())).await;
                     } else {
                         self.set_phase(Phase::Offline, Some(code));
                         tokio::time::sleep(backoff).await;
@@ -1284,6 +1300,22 @@ impl Runtime for OwnerRuntime {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn owner_handoff_retries_quickly_then_backs_off_to_one_minute() {
+        let start = tokio::time::Instant::now();
+        let mut retry = OwnerHandoffBackoff::default();
+        for second in (0..30).step_by(2) {
+            assert_eq!(retry.next_delay(start + Duration::from_secs(second)), Duration::from_secs(2));
+        }
+        let mut now = start + Duration::from_secs(30);
+        for seconds in [4, 8, 16, 32, 60, 60, 60] {
+            let delay = retry.next_delay(now);
+            assert_eq!(delay, Duration::from_secs(seconds));
+            now += delay;
+        }
+        assert_eq!(OwnerHandoffBackoff::default().next_delay(now), Duration::from_secs(2));
+    }
 
     #[test]
     fn failed_inventory_read_keeps_last_rows_but_cannot_be_reported_as_confirmed_empty() {

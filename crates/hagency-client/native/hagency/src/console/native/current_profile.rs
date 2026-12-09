@@ -35,7 +35,7 @@ fn descriptor_error() -> NativeError {
 }
 fn registry_open_error(error: hagency_store::Error) -> NativeError {
     match error {
-        hagency_store::Error::Locked => management::store_error(error),
+        hagency_store::Error::Locked => failure(409, "owner_resource_registry_busy"),
         _ => descriptor_error(),
     }
 }

@@ -4,6 +4,8 @@
 use super::*;
 use crate::hagency::hosting::{self, Execution};
 use ::hagency::daemon::bridge::ControllerClient;
+#[cfg(unix)]
+use std::time::Duration;
 
 /// Whether this computer runs an account's local Agents, and if not, why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +36,28 @@ impl LocalAgentHost {
     }
 }
 
+/// An attempt returns true when the owner was released or the account left.
+#[cfg(unix)]
+async fn retry_daemon_handoff(mut attempt: impl AsyncFnMut() -> Result<bool, String>) {
+    let mut warned = false;
+    let result = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            match attempt().await {
+                Ok(true) => return,
+                Err(code) if !warned => {
+                    tracing::warn!(code = %code, "Desktop owner handoff could not complete; retrying");
+                    warned = true;
+                }
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }).await;
+    if result.is_err() && !warned {
+        tracing::warn!("Desktop owner handoff did not complete within the registration window");
+    }
+}
+
 impl Service {
     /// The enrollment helper calls this when native registration begins.
     /// A progress message alone grants nothing: wait for the durable
@@ -45,14 +69,14 @@ impl Service {
         });
         let Some(service) = service else { return };
         crate::sliding_sync::backend_runtime().spawn(async move {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(8), async {
-                while service.check().is_ok() {
-                    if service.daemon_home().ok().flatten().is_some() {
-                        let _ = service.remote_client().await;
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            retry_daemon_handoff(async || {
+                if service.check().is_err() {
+                    return Ok(true);
                 }
+                if service.daemon_home()?.is_none() {
+                    return Ok(false);
+                }
+                service.remote_client().await.map(|remote| remote.is_some())
             }).await;
         });
     }
@@ -206,5 +230,25 @@ impl Service {
                 }
             }
         });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn daemon_handoff_retries_a_failed_release_and_stops_after_success() {
+        let mut attempts = 0;
+        retry_daemon_handoff(async || {
+            attempts += 1;
+            match attempts {
+                1 => Ok(false),
+                2 => Err("native_owner_drain_required".into()),
+                3 => Ok(true),
+                _ => panic!("successful handoff should end the loop"),
+            }
+        }).await;
+        assert_eq!(attempts, 3);
     }
 }
