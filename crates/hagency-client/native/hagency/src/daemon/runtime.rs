@@ -81,6 +81,9 @@ pub(crate) fn retryable(error: &NativeError) -> bool {
             "source_root_changed" | "native_owner_drain_required" | "execution_clock_ahead"
         )
 }
+pub(super) fn waiting_for_owner_handoff(code: &str) -> bool {
+    matches!(code, "owner_resource_registry_busy" | "native_owner_root_busy")
+}
 
 #[derive(Default)]
 struct Reads {
@@ -543,9 +546,14 @@ impl Inner {
                 }
                 Err(OpenError::Retry(code)) => {
                     tracing::info!(code = %code, "Owner hosting startup will retry");
-                    self.set_phase(Phase::Offline, Some(code));
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(Duration::from_secs(60));
+                    if waiting_for_owner_handoff(&code) {
+                        self.set_phase(Phase::Starting, Some(code));
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    } else {
+                        self.set_phase(Phase::Offline, Some(code));
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(60));
+                    }
                 }
             }
         }
@@ -582,7 +590,8 @@ impl Inner {
             self.cleanup_registered().await;
             if lock(&self.registered).is_some() {return Err(OpenError::Terminal("native_owner_drain_required".into()));}
         }
-        self.set_phase(Phase::Starting, None);
+        let handoff = lock(&self.phase).1.clone().filter(|code| waiting_for_owner_handoff(code));
+        self.set_phase(Phase::Starting, handoff);
         *lock(&self.health) = None;
         let custody = SdkCustody::restore(&self.home.join(super::MATRIX), &enrollment.origin, &enrollment.owner)
             .await

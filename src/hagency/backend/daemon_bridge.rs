@@ -35,6 +35,27 @@ impl LocalAgentHost {
 }
 
 impl Service {
+    /// The enrollment helper calls this when native registration begins.
+    /// A progress message alone grants nothing: wait for the durable
+    /// assignment of this exact account before draining its Desktop owner.
+    #[cfg(unix)]
+    pub(in crate::hagency) fn request_current_daemon_handoff(account: &hosting::Account) {
+        let service = super::CURRENT.lock().ok().and_then(|slot| {
+            slot.as_ref().filter(|service| service.0.origin == account.origin && service.0.owner == account.owner).cloned()
+        });
+        let Some(service) = service else { return };
+        crate::sliding_sync::backend_runtime().spawn(async move {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                while service.check().is_ok() {
+                    if service.daemon_home().ok().flatten().is_some() {
+                        let _ = service.remote_client().await;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            }).await;
+        });
+    }
     pub(super) fn execution(&self) -> Result<Execution, String> {
         hosting::execution(&self.0.locations, &self.0.origin, &self.0.owner)
     }

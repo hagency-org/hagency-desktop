@@ -15,6 +15,8 @@ fn activation_failure_code(code: &str) -> &'static str {
     match code {
         "current_profile_required" => "current_profile_required",
         "current_profile_initializer_unavailable" => "current_profile_initializer_unavailable",
+        "owner_resource_registry_busy" => "owner_resource_registry_busy",
+        "native_owner_root_busy" => "native_owner_root_busy",
         "current_profile_scope_changed" => "current_profile_scope_changed",
         "current_profile_outcome_unknown" => "current_profile_outcome_unknown",
         "current_profile_not_started" => "current_profile_not_started",
@@ -59,8 +61,13 @@ impl Service {
         if !selection.matches_host(self.root()?, &self.0.origin, &self.0.owner) {
             return Err("current_profile_scope_changed".into());
         }
-        let _native = self.0.native.lock().await;
+        let native = self.0.native.lock().await;
         self.check()?;
+        if self.daemon_home()?.is_some() {
+            drop(native);
+            drop(selection);
+            return self.remote_client().await?.map(|_| ()).ok_or("daemon_owner_assignment_changed".into());
+        }
         self.local_management_only()?;
         *self
             .0
@@ -287,7 +294,13 @@ impl Service {
                     service.finish_activation(&mut native, owner, result).await
                 }));
         }
-        Self::await_activation(&mut task).await.map(CurrentSelection::Local)
+        let result = Self::await_activation(&mut task).await;
+        if result.as_ref().is_err_and(|code| code == "owner_resource_registry_busy") {
+            // The registry lock refused entry before initialization. A fresh
+            // device review can proceed once the current writer releases it.
+            *task = ActivationTask::Empty;
+        }
+        result.map(CurrentSelection::Local)
     }
     // Caller holds the native initialization lock for the entire cleanup.
     // Keeping this shared with cancellation tests exercises actual native revoke.

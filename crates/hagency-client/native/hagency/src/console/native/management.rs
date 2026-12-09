@@ -864,6 +864,7 @@ pub(super) fn store_error(error: hagency_store::Error) -> NativeError {
         Error::ManagementChangeCancelled => (409, "management_change_cancelled"),
         Error::Unqualified => (409, "management_model_unqualified"),
         Error::Capacity | Error::Busy => (503, "management_capacity"),
+        Error::Locked => (409, "owner_resource_registry_busy"),
         Error::OutcomeUnknown => (409, "management_outcome_unknown"),
         _ => (503, "management_unavailable"),
     };
