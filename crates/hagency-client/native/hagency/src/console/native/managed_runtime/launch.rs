@@ -197,7 +197,7 @@ impl PreparedLaunch {
         if let Some(value) = std::env::var_os("SystemRoot") {
             environment.insert("SystemRoot".into(), value);
         }
-        Ok(Self {
+        let mut prepared = Self {
             guardian,
             launch: Launch {
                 executable: owner_provider::executable()
@@ -223,7 +223,10 @@ impl PreparedLaunch {
             text_model,
             #[cfg(test)]
             fixture_prefix: Vec::new(),
-        })
+        };
+        prepared.launch.executable = owner_provider::managed_executable(prepared.launch.executable)
+            .map_err(|error| failure(error.status, error.code))?;
+        Ok(prepared)
     }
     pub(in crate::console::native) async fn discover(
         &self,

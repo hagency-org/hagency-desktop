@@ -2,6 +2,8 @@
 //! keyring; this host only exposes a login URL and verified account status.
 mod drain;
 mod trust_config;
+#[cfg(unix)]
+mod codex_binary;
 pub(in crate::console) mod managed;
 pub(crate) mod external;
 pub(super) mod identity;
@@ -58,6 +60,11 @@ fn shared_configuration_failure(
         "Local Codex configuration check failed"
     );
     failure(409, "local_codex_configuration_unsupported")
+}
+pub(in crate::console) fn managed_executable(program: PathBuf) -> Result<PathBuf, ProviderError> {
+    #[cfg(unix)]
+    let program = codex_binary::for_managed_launch(program)?;
+    Ok(program)
 }
 fn private_directory(path: &Path) -> Result<PathBuf, ProviderError> {
     hagency_store::private::directory(path)
