@@ -3510,5 +3510,12 @@
   "Knocked": "已申请加入",
   "1 member": "1 位成员",
   "~1 room": "约 1 个聊天室",
-  "~{0} rooms": "约 {0} 个聊天室"
+  "~{0} rooms": "约 {0} 个聊天室",
+  "Send message": "发送消息",
+  "Attach a file": "添加附件",
+  "Insert emoji": "插入表情",
+  "More options": "更多选项",
+  "Mention someone": "提及成员",
+  "Insert a command": "插入命令",
+  "Dictate a message": "语音输入消息"
 }

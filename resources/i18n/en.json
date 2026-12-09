@@ -3510,5 +3510,12 @@
   "Knocked": "Knocked",
   "1 member": "1 member",
   "~1 room": "~1 room",
-  "~{0} rooms": "~{0} rooms"
+  "~{0} rooms": "~{0} rooms",
+  "Send message": "Send message",
+  "Attach a file": "Attach a file",
+  "Insert emoji": "Insert emoji",
+  "More options": "More options",
+  "Mention someone": "Mention someone",
+  "Insert a command": "Insert a command",
+  "Dictate a message": "Dictate a message"
 }
