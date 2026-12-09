@@ -733,6 +733,7 @@ async fn call_room_tool(
         return text_result(RoomReply::unavailable());
     };
     let Ok(operation) = tools.parse(name, &params["arguments"]) else {
+        tracing::warn!("Antigravity room operation name or arguments did not match the advertised tools");
         return text_result(RoomReply::unavailable());
     };
     let tool = operation.name();

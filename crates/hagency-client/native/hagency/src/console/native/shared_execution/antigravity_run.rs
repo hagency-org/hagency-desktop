@@ -268,10 +268,13 @@ impl antigravity_turn::Host for SharedAntigravityHost {
         _directory: &Path,
         tool_call: &ToolCallInfo,
     ) -> claude_turn::ToolAnswer {
-        if self.live.proof().await.is_err() {
+        if let Err(error) = self.live.proof().await {
+            tracing::warn!(code = %error.code, "Shared Antigravity permission lacks current authority");
             return claude_turn::ToolAnswer::Deny;
         }
-        match antigravity::evaluate_shared_tool(self.policy, &self.workspace, tool_call) {
+        let decision = antigravity::evaluate_shared_tool(self.policy, &self.workspace, tool_call);
+        tracing::info!(?decision, kind = ?tool_call.kind, "Evaluated shared Antigravity permission");
+        match decision {
             HostToolDecision::Deny => claude_turn::ToolAnswer::Deny,
             HostToolDecision::AutoAllow => {
                 claude_turn::ToolAnswer::allowed(self.live.proof().await.is_ok())
@@ -288,12 +291,21 @@ impl antigravity_turn::Host for SharedAntigravityHost {
                     "sessionAllowed": false,
                     "managerCanDecide": true,
                 });
-                let allowed = tokio::time::timeout(
+                let allowed = match tokio::time::timeout(
                     Duration::from_secs(100),
                     bridge::permission(&self.live, &self.work, request),
-                )
-                .await
-                .is_ok_and(|res| res.unwrap_or(false));
+                ).await {
+                    Ok(Ok(allowed)) => allowed,
+                    Ok(Err(error)) => {
+                        tracing::warn!(code = %error.code, "Shared Antigravity approval exchange failed");
+                        false
+                    }
+                    Err(_) => {
+                        tracing::warn!("Shared Antigravity approval exchange timed out");
+                        false
+                    }
+                };
+                tracing::info!(allowed, "Shared Antigravity approval exchange ended");
                 claude_turn::ToolAnswer::allowed(allowed && self.live.proof().await.is_ok())
             }
         }
