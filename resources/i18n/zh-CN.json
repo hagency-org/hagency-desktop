@@ -3502,5 +3502,6 @@
   "Untitled": "未命名",
   "No rooms or spaces found.": "未找到聊天室或空间。",
   "No matching rooms or spaces.": "没有匹配的聊天室或空间。",
-  "Agents, resource pools and pending actions.": "管理 Agent、资源池与待处理操作。"
+  "Agents, resource pools and pending actions.": "管理 Agent、资源池与待处理操作。",
+  "The private chat with this Agent stays. Choose a Room to leave.": "与此 Agent 的私聊会保留。请选择要离开的房间。"
 }
