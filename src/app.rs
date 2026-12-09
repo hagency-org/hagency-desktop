@@ -80,8 +80,11 @@ mod account_overlay {
 
     impl Widget for AccountOverlay {
         fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-            // Makepad normally forwards actions, signals and keyboard events to
-            // invisible Views. Only teardown may reach the signed-out workspace.
+            // Keep the signed-out workspace from reacting to anything but
+            // teardown. A hidden View below still drops actions (Makepad holds
+            // them for hidden subtrees), so widgets there may never see
+            // ClearAppState: session state must be cleared by
+            // `clear_session_ui`, which replaces this whole subtree.
             let clearing = matches!(event, Event::Actions(actions) if actions.iter().any(|action|
                 matches!(action.downcast_ref(), Some(super::LogoutAction::ClearAppState { .. }))));
             if self.view.visible() || clearing {
@@ -2575,6 +2578,80 @@ mod session_state_tests {
             app.ui.mentionable_popup(&cx, ids!(mention_popup)).widget_uid());
         assert_eq!(next.text_input(&cx, ids!(room_filter_input_bar.input)).text(), "");
         assert!(new_dock.item(private.tab_id()).is_empty());
+    }
+
+    #[test]
+    fn switching_to_an_account_without_spaces_leaves_none_of_the_previous_accounts_spaces() {
+        use crate::home::spaces_bar::{SpacesBarWidgetRefExt, SpacesListUpdate, clear_pending_updates, enqueue_spaces_list_update, test_space};
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        use futures_util::FutureExt;
+        let size = dvec2(1280.0, 800.0);
+        // HomeScreen draws from the AppState in its scope.
+        let draw = |cx: &mut Cx, app: &mut App| {
+            cx.redraw_all();
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, size);
+            let mut list = DrawList2d::new(cx);
+            let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            overlay.begin(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_overlay());
+            app.ui.draw_walk_all(&mut cx2d, &mut Scope::with_data(&mut app.app_state), Walk::fixed(size.x, size.y));
+            cx2d.end_pass_sized_turtle();
+            overlay.end(&mut cx2d);
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        };
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        // A desktop-sized window, so the spaces sit in the left rail.
+        cx.display_context.screen_size = size;
+        let mut app = super::back_navigation_tests::embedded_app(&mut cx);
+        clear_pending_updates();
+
+        // Account A has many spaces and has scrolled down the rail.
+        app.app_state.logged_in = true;
+        app.update_login_visibility(&mut cx);
+        draw(&mut cx, &mut app);
+        for i in 0..30 {
+            enqueue_spaces_list_update(SpacesListUpdate::AddJoinedSpace(test_space(i)));
+        }
+        app.ui.handle_event(&mut cx, &Event::Signal, &mut Scope::with_data(&mut app.app_state));
+        draw(&mut cx, &mut app);
+        let old_bar = app.ui.widget(&cx, ids!(root_spaces_bar));
+        let old_list = old_bar.portal_list(&cx, ids!(spaces_list));
+        let old_profile = app.ui.widget(&cx, ids!(profile_icon));
+        assert!(!old_list.is_empty() && !old_profile.is_empty());
+        assert_eq!(old_bar.as_spaces_bar().borrow().unwrap().joined_space_counts(), (30, 30));
+        old_list.set_first_id_and_scroll(20, 0.0);
+
+        // Switching hides the workspace before the old session is cleared.
+        app.app_state.logged_in = false;
+        app.update_login_visibility(&mut cx);
+        let barrier = std::sync::Arc::new(tokio::sync::Notify::new());
+        let actions = cx.capture_actions(|cx| {
+            cx.action(LogoutAction::ClearAppState { on_clear_appstate: barrier.clone() });
+        });
+        AppMain::handle_event(&mut app, &mut cx, &Event::Actions(actions));
+        assert!(barrier.notified().now_or_never().is_some());
+
+        // Account B has no spaces: its sync sends nothing for the rail to show.
+        app.app_state.logged_in = true;
+        app.update_login_visibility(&mut cx);
+        app.ui.handle_event(&mut cx, &Event::Signal, &mut Scope::with_data(&mut app.app_state));
+        draw(&mut cx, &mut app);
+        let bar = app.ui.widget(&cx, ids!(root_spaces_bar));
+        let list = bar.portal_list(&cx, ids!(spaces_list));
+        let profile = app.ui.widget(&cx, ids!(profile_icon));
+        assert!(!bar.is_empty() && !list.is_empty() && !profile.is_empty());
+        assert_ne!(old_bar.widget_uid(), bar.widget_uid());
+        assert_ne!(old_list.widget_uid(), list.widget_uid());
+        assert_ne!(old_profile.widget_uid(), profile.widget_uid());
+        assert_eq!(bar.as_spaces_bar().borrow().unwrap().joined_space_counts(), (0, 0));
+        assert_eq!(list.first_id(), 0);
     }
 
     #[test]
