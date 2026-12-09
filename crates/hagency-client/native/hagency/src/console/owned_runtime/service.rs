@@ -270,6 +270,10 @@ fn active_binding_ids(bindings: &[Binding], agent: &str) -> BTreeSet<String> {
         .collect()
 }
 
+fn retain_attempted_rooms(attempted: &mut BTreeSet<String>, active: &BTreeSet<String>, present: &BTreeSet<String>) {
+    attempted.retain(|binding| active.contains(binding) && present.contains(binding));
+}
+
 /// The profile must be this owner's own connection to the coding tool the
 /// Agent uses: the same checks as a single Room start (`OwnedRuntime::start`).
 /// Comparing with the owner's Codex account alone refused every Claude Code
@@ -490,8 +494,10 @@ impl OwnedRuntime {
                         // A paused/removed Room must terminate its worker. No local
                         // room intent is allowed to resurrect it on recovery.
                         let snapshot = manager.status(&host, &intent.agent_id).await?;
+                        let mut present = BTreeSet::new();
                         for child in snapshot.as_ref().into_iter().flat_map(|status| &status.bindings) {
                             let Some(binding) = child.binding_id.as_ref() else {continue;};
+                            present.insert(binding.clone());
                             if !active.contains(binding) {
                                 manager.stop(&host, &intent.agent_id, binding).await?;
                                 busy = true;
@@ -504,7 +510,8 @@ impl OwnedRuntime {
                                 online.insert(binding.clone());
                             }
                         }
-                        attempted.retain(|binding| active.contains(binding));
+                        // A replacement host can omit Rooms from the exited host's entry.
+                        retain_attempted_rooms(&mut attempted, &active, &present);
                         retries.retain(|binding,_| active.contains(binding));
                         let soon = Instant::now() + Duration::from_secs(10);
                         busy |= active.iter().any(|binding| !online.contains(binding) && !retries.get(binding).is_some_and(|retry| retry.next > soon));
@@ -1157,6 +1164,16 @@ mod tests {
             active_binding_ids(&rooms, "a"),
             BTreeSet::from(["private".into(), "new".into()])
         );
+    }
+    #[test]
+    fn attempted_rooms_missing_from_a_replacement_host_are_eligible_again() {
+        let mut attempted = BTreeSet::from(["lost".into(),"online".into(),"paused".into()]);
+        let active = BTreeSet::from(["lost".into(),"online".into(),"new".into()]);
+        let present = BTreeSet::from(["online".into(),"paused".into()]);
+        retain_attempted_rooms(&mut attempted,&active,&present);
+        assert_eq!(attempted,BTreeSet::from(["online".into()]));
+        retain_attempted_rooms(&mut attempted,&active,&BTreeSet::new());
+        assert!(attempted.is_empty());
     }
     #[test]
     fn stop_removes_all_room_recovery_and_invalidates_watcher_consent() {
