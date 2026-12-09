@@ -199,6 +199,7 @@ struct SharedAntigravityHost {
     workspace: PathBuf,
     work: SharedWorkItem,
     session_id: String,
+    schemas: antigravity::RoomSchemas,
 }
 
 struct SharedAntigravityCapture {
@@ -212,6 +213,7 @@ fn make_capture(
     policy: SharedAntigravityPolicy,
     workspace: PathBuf,
     session_id: String,
+    schemas: antigravity::RoomSchemas,
     pending: SharedCallCustody,
 ) -> (SharedAntigravityHost, SharedAntigravityCapture) {
     let work = pending.work().clone();
@@ -225,6 +227,7 @@ fn make_capture(
             workspace,
             work,
             session_id,
+            schemas,
         },
         SharedAntigravityCapture {
             receive: Some(receive),
@@ -271,6 +274,10 @@ impl antigravity_turn::Host for SharedAntigravityHost {
         if let Err(error) = self.live.proof().await {
             tracing::warn!(code = %error.code, "Shared Antigravity permission lacks current authority");
             return claude_turn::ToolAnswer::Deny;
+        }
+        if self.schemas.is_descriptor_read(tool_call) {
+            tracing::info!("Antigravity requested an advertised room tool descriptor");
+            return claude_turn::ToolAnswer::Allow;
         }
         let decision = antigravity::evaluate_shared_tool(self.policy, &self.workspace, tool_call);
         tracing::info!(?decision, kind = ?tool_call.kind, "Evaluated shared Antigravity permission");
@@ -698,6 +705,7 @@ async fn work(
         launch.policy,
         workspace.clone(),
         acp_session_id,
+        process.bind_room_schemas(room_tools.filter(|_| room_bridge.is_some())),
         issued,
     );
     let (started, mut began) = oneshot::channel();
