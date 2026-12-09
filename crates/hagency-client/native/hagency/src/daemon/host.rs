@@ -390,11 +390,14 @@ where
     let existing_executor = matches!(executor, Executor::InPlace { .. });
     // Enrollment is durable, so Desktop can now suspend the previous owner
     // under this exact assignment. Wait briefly for its original OS locks.
-    let opened = wait_for_registration_handoff(async || {
-        if super::revocation::load(home)?.is_some() {
-            return Err("daemon_logout_pending");
+    let opened = wait_for_registration_handoff(|| {
+        let (home, enrollment, custody, control) = (home.to_path_buf(), enrollment.clone(), custody.clone(), control.clone());
+        async move {
+            if super::revocation::load(&home)?.is_some() {
+                return Err("daemon_logout_pending");
+            }
+            open_for_registration(&enrollment, &custody, control).await
         }
-        open_for_registration(&enrollment, &custody, control.clone()).await
     }).await;
     let report = match opened {
         Ok(native) => {
@@ -428,7 +431,11 @@ where
     Ok(report)
 }
 
-async fn wait_for_registration_handoff<T>(mut open: impl AsyncFnMut() -> Result<T, &'static str>) -> Result<T, &'static str> {
+async fn wait_for_registration_handoff<T, F, Fut>(mut open: F) -> Result<T, &'static str>
+where
+    F: FnMut() -> Fut + Send,
+    Fut: std::future::Future<Output = Result<T, &'static str>> + Send,
+{
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
         match open().await {
@@ -538,18 +545,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn registration_handoff_waits_for_a_writer_then_retries_the_open() {
         let mut attempts = 0;
-        let result = wait_for_registration_handoff(async || {
+        let result = wait_for_registration_handoff(|| {
             attempts += 1;
-            match attempts {
+            std::future::ready(match attempts {
                 1 => Err("native_owner_root_busy"),
                 2 => Err("owner_resource_registry_busy"),
                 _ => Ok("registered"),
-            }
+            })
         }).await;
         assert_eq!(result, Ok("registered"));
         assert_eq!(attempts, 3);
         let instant = tokio::time::Instant::now();
-        let offline = wait_for_registration_handoff(async || Err::<(), _>("server_unavailable")).await;
+        let offline = wait_for_registration_handoff(|| std::future::ready(Err::<(), _>("server_unavailable"))).await;
         assert_eq!(offline, Err("server_unavailable"));
         assert_eq!(instant.elapsed(), Duration::ZERO);
     }
