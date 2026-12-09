@@ -297,10 +297,10 @@ fn remote_configuration_command(command: &Command) -> bool {
         | Command::RuntimeProvider {action: ProviderAction::Status | ProviderAction::Models | ProviderAction::UseLocal, ..})
 }
 fn configuration_outcome_unconfirmed(error: &str) -> bool {
-    matches!(error,"invalid_configuration_response"|"configuration_outcome_unknown"|"configuration_request_unknown"|"configuration_request_timeout"|"server_unavailable"|"device_transport_unavailable"|"matrix_authorization_unavailable")
+    matches!(error,"invalid_configuration_response"|"configuration_outcome_unknown"|"configuration_request_unknown"|"configuration_request_timeout"|"server_unavailable"|"storage_unavailable"|"device_transport_unavailable"|"matrix_authorization_unavailable")
 }
 fn configuration_connection_lost(error: &str) -> bool {
-    matches!(error,"configuration_device_offline"|"configuration_device_unavailable"|"execution_device_offline"|"configuration_target_changed"|"server_unavailable"|"device_transport_unavailable"|"matrix_authorization_unavailable"|"device_authorization_required")
+    matches!(error,"configuration_device_offline"|"configuration_device_unavailable"|"execution_device_offline"|"configuration_target_changed"|"server_unavailable"|"storage_unavailable"|"device_transport_unavailable"|"matrix_authorization_unavailable"|"device_authorization_required")
 }
 fn configuration_matches(configuration: &Value, agent: &Value) -> bool {
     configuration["agentId"] == agent["id"] && configuration["agentGeneration"] == agent["generation"]
@@ -5653,6 +5653,12 @@ mod tests {
         assert!(room.contains(message), "{room}");
         let recovered = json!({"agentId":"a","phase":"online_chat_only","lastError":null});
         assert!(!runtime_summary(&recovered, "a", None).contains(message));
+    }
+    #[test]
+    fn configuration_storage_outage_keeps_the_original_command_pending() {
+        assert!(configuration_outcome_unconfirmed("storage_unavailable"));
+        assert!(configuration_connection_lost("storage_unavailable"));
+        assert!(!configuration_outcome_unconfirmed("invalid_local_policy"));
     }
     #[test]
     fn enabled_service_with_an_exited_watcher_has_its_own_status() {
