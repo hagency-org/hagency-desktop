@@ -1256,7 +1256,7 @@ async fn dispatch(req: &mut Request, depot: &Depot, res: &mut Response) {
 
 // Offline provider peers read fixtures in the dedicated home. Do not let an
 // installed local Codex account select shared authentication for these peers.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 fn dedicated_fixture_paths(root: &Path, origin: &str, issuer: &str, subject: &str, owner: &str) -> ProviderPaths {
     record_disconnected(root, origin, issuer, subject, owner);
     paths(root, origin, issuer, subject, owner).unwrap()
