@@ -70,12 +70,21 @@ pub struct MentionableTextInput {
     #[rust] possible_mentions: Mentions,
     #[rust] mention_text: MentionText,
     #[rust] focus_after_draw: bool,
+    #[rust] mention_selection_key: Option<KeyCode>,
     #[cfg(feature = "onboarding-test-support")]
     #[rust] review_members: Option<Vec<MentionItem>>,
 }
 
 impl Widget for MentionableTextInput {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        // A held confirmation key must not submit the draft after the picker closes.
+        match event {
+            Event::KeyDown(key) if key.is_repeat && self.mention_selection_key == Some(key.key_code) => return,
+            Event::KeyDown(key) if !key.is_repeat => self.mention_selection_key = None,
+            Event::KeyUp(key) if self.mention_selection_key == Some(key.key_code) => self.mention_selection_key = None,
+            Event::WindowLostFocus(_) => self.mention_selection_key = None,
+            _ => {}
+        }
         let uid = self.widget_uid();
         // External edits (dictation, toolbar insertions) use TextInput directly.
         self.sync_mentions();
@@ -111,8 +120,9 @@ impl Widget for MentionableTextInput {
                             popup_ref.move_focus(cx, -1);
                             return;
                         }
-                        KeyCode::ReturnKey => {
+                        KeyCode::ReturnKey | KeyCode::NumpadEnter => {
                             if let Some(item) = popup_ref.focused_item() {
+                                self.mention_selection_key = Some(ke.key_code);
                                 self.selection_made(cx, item);
                                 return;
                             }
