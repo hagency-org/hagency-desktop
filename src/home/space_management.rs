@@ -858,6 +858,9 @@ script_mod! {
                         }
                     }
                 }
+                // Why a room cannot be created yet, beside the choice it depends on and
+                // above the scrolling form, so it is seen without scrolling.
+                parent_reason := Hint {visible: false draw_text.color: mod.widgets.RINX_WARNING_FG}
             }
             create_form := ScrollYView {width: Fill height: Fill flow: Down spacing: 12 padding: Inset{right: 12}
                 scroll_bars +: {scroll_bar_y +: {bar_size: 7 bar_side_margin: 0 draw_bg +: {size: 3 border_size: 0 border_radius: 1.5 color: mod.widgets.RINX_BORDER color_hover: mod.widgets.RINX_MUTED color_drag: mod.widgets.RINX_MUTED}}}
@@ -1169,6 +1172,7 @@ impl SpaceManagementPanel {
         let folder_error = !folder_valid && !folder.trim().is_empty();
         self.view.label(cx, ids!(folder_error)).set_visible(cx, folder_error);
         self.view.label(cx, ids!(folder_hint)).set_visible(cx, !folder_error);
+        let mut parent_reason = "";
         if self.wizard_step == 1 && room {
             let guidance = if self.choice().is_some_and(|s| s.remote_kind == Some(RemoteKind::Agent)) {
                 "Ask a project manager on the home server to add rooms to this Agent space."
@@ -1182,7 +1186,10 @@ impl SpaceManagementPanel {
                 "This Agent space connects your room automatically. Invite people and add Agents after creating it."
             } else { help };
             self.view.label(cx, ids!(details_help)).set_text(cx, crate::i18n::tr(guidance));
+            if !(self.choice().is_some_and(|c| c.can_link) && self.can_register_rooms()) {parent_reason = guidance;}
         }
+        self.view.label(cx, ids!(parent_reason)).set_text(cx, crate::i18n::tr(parent_reason));
+        self.view.label(cx, ids!(parent_reason)).set_visible(cx, !parent_reason.is_empty());
         let name = self.view.text_input(cx, ids!(name)).text();
         let topic = self.view.text_input(cx, ids!(topic)).text();
         let name_valid = !name.trim().is_empty() && name.trim().chars().count() <= 255;
@@ -2395,7 +2402,7 @@ mod tests {
     }
 
     #[test]
-    fn room_form_marks_the_name_required() {
+    fn room_form_marks_the_name_required_and_shows_why_it_cannot_create_yet() {
         let (mut cx, mut panel) = panel();
         // The Name label carries a red asterisk; the optional description does not.
         assert_eq!(panel.view.label(&mut cx, ids!(name_label.required_mark)).text(), "*");
@@ -2403,10 +2410,17 @@ mod tests {
         panel.wizard_step = 1;
         panel.data.projects_known = true;
         panel.view.text_input(&mut cx, ids!(name)).set_text(&mut cx, "Plans");
+        panel.sync(&mut cx);
+        // No space chosen: the reason sits under the space choice, outside the scrolling form.
+        let reason = panel.view.label(&mut cx, ids!(parent_controls.parent_reason));
+        assert!(reason.visible());
+        assert_eq!(reason.text(), "Choose a space to continue.");
+        assert!(!panel.view.button(&mut cx, ids!(create)).borrow().unwrap().enabled());
         let space = space("!space:example.org", None, true);
         panel.parent = Some(space.name.room_id().clone());
         panel.data.spaces = vec![space];
         panel.sync(&mut cx);
+        assert!(!panel.view.label(&mut cx, ids!(parent_reason)).visible());
         assert!(panel.view.button(&mut cx, ids!(create)).borrow().unwrap().enabled());
         // An emptied name explains itself once edited; an untouched one stays quiet.
         panel.view.text_input(&mut cx, ids!(name)).set_text(&mut cx, "");
