@@ -40,7 +40,11 @@ fn failure(status: u16, code: &'static str) -> ProviderError {
 fn shared_configuration_failure(
     stage: &'static str,
     error: hagency_agent_local::codex::Error,
+    executable: &Path,
 ) -> ProviderError {
+    if matches!(error, hagency_agent_local::codex::Error::Protocol(hagency_runtime::codex::version::REQUIRED)) {
+        return unsupported_codex(executable, None);
+    }
     let (kind, detail) = error.diagnostic();
     let os_error = match &error {
         hagency_agent_local::codex::Error::Io(error) => error.raw_os_error(),
@@ -206,7 +210,7 @@ pub(crate) fn search_binary_candidates(binary_name: &str, extra_paths: &[PathBuf
     candidates
 }
 
-pub(crate) fn executable() -> Result<PathBuf, ProviderError> {
+fn available_executables() -> impl Iterator<Item = PathBuf> {
     let candidates = if let Some(configured) = std::env::var_os("HAGENCY_CODEX_BINARY") {
         vec![PathBuf::from(configured)]
     } else {
@@ -218,15 +222,77 @@ pub(crate) fn executable() -> Result<PathBuf, ProviderError> {
         let extra: [PathBuf; 0] = [];
         search_binary_candidates("codex", &extra)
     };
-    candidates
-        .into_iter()
-        .find_map(|p| {
-            p.is_absolute()
-                .then(|| p.canonicalize().ok())
-                .flatten()
-                .filter(|p| p.is_file())
-        })
-        .ok_or(failure(503, "codex_binary_unavailable"))
+    candidates.into_iter().filter_map(|p| {
+        p.is_absolute()
+            .then(|| p.canonicalize().ok())
+            .flatten()
+            .filter(|p| p.is_file())
+    })
+}
+pub(super) fn installed_executable() -> Result<PathBuf, ProviderError> {
+    available_executables().next().ok_or(failure(503, "codex_binary_unavailable"))
+}
+pub(crate) async fn executable() -> Result<PathBuf, ProviderError> {
+    select_supported_executable(available_executables()).await
+}
+async fn select_supported_executable(candidates: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf, ProviderError> {
+    use hagency_runtime::codex::version::{MINIMUM, parse_release};
+    let mut seen = BTreeSet::new();
+    let mut outdated = None;
+    for path in candidates {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let mut command = tokio::process::Command::new(&path);
+        command.env_clear();
+        for name in ["PATH", "HOME", "SystemRoot", "USERPROFILE"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        if let Some(version) = cli_version(command).await
+            && let Some(release) = parse_release(&version)
+        {
+            if release >= MINIMUM {
+                return Ok(path);
+            }
+            outdated.get_or_insert((path, version));
+        } else if outdated.is_none() {
+            // Custom launchers may support app-server without implementing
+            // --version. Its initialize reply still has to pass the floor.
+            return Ok(path);
+        }
+    }
+    if let Some((path, version)) = outdated {
+        return Err(unsupported_codex(&path, Some(&version)));
+    }
+    Err(failure(503, "codex_binary_unavailable"))
+}
+fn unsupported_codex(executable: &Path, version: Option<&str>) -> ProviderError {
+    tracing::warn!(?executable, version, "{}", hagency_runtime::codex::version::REQUIRED);
+    failure(409, "codex_version_unsupported")
+}
+pub(super) async fn cli_version(mut command: tokio::process::Command) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let probe = async {
+        command.arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let mut child = command.spawn().ok()?;
+        let mut raw = Vec::new();
+        child.stdout.take()?.take(4097).read_to_end(&mut raw).await.ok()?;
+        if raw.len() > 4096 || !child.wait().await.ok()?.success() {
+            return None;
+        }
+        let line = std::str::from_utf8(&raw).ok()?.lines().next()?;
+        let version = line.split_ascii_whitespace()
+            .find(|part| part.as_bytes().first().is_some_and(u8::is_ascii_digit))?;
+        (version.len() <= 64 && version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+')))
+            .then(|| version.to_owned())
+    };
+    tokio::time::timeout(Duration::from_secs(2), probe).await.ok().flatten()
 }
 #[derive(Clone)]
 pub(crate) struct ProviderPaths {
@@ -487,7 +553,7 @@ impl Process {
                 &paths.codex_home,
             )
             .await
-            .map_err(|error| shared_configuration_failure("inspection", error))?
+            .map_err(|error| shared_configuration_failure("inspection", error, executable))?
         } else {
             vec![]
         };
@@ -538,7 +604,7 @@ impl Process {
         }
         if paths.shared {
             for value in hagency_agent_local::codex::shared_base_overrides(&paths.home)
-                .map_err(|error| shared_configuration_failure("sealed_instructions", error))?
+                .map_err(|error| shared_configuration_failure("sealed_instructions", error, executable))?
             {
                 command.arg("-c").arg(value);
             }
@@ -620,12 +686,11 @@ impl Process {
                 error
             })?;
         // Before `initialized`, so an older Codex is never used for an account.
-        if !started["userAgent"]
-            .as_str()
-            .is_some_and(hagency_runtime::codex::version::supported)
-        {
-            tracing::warn!("{}", hagency_runtime::codex::version::REQUIRED);
-            return Err(failure(409, "codex_version_unsupported"));
+        let user_agent = started["userAgent"].as_str().unwrap_or_default();
+        if !hagency_runtime::codex::version::supported(user_agent) {
+            let version = hagency_runtime::codex::version::from_user_agent(user_agent)
+                .filter(|version| hagency_runtime::codex::version::parse_release(version).is_some());
+            return Err(unsupported_codex(executable, version));
         }
         p.write(json!({"method":"initialized"})).await?;
         if paths.shared || identity {
@@ -635,7 +700,7 @@ impl Process {
             })?;
             if paths.shared {
                 hagency_agent_local::codex::verify_shared_configuration(&c["config"], &paths.home)
-                    .map_err(|error| shared_configuration_failure("verify_configuration", error))?;
+                    .map_err(|error| shared_configuration_failure("verify_configuration", error, executable))?;
             }
             if identity {
                 identity::configuration(&c["config"])?;
@@ -921,7 +986,7 @@ impl OwnerProvider {
                     shared: true,
                 };
                 let mut p =
-                    Process::spawn_inner(&candidate, &executable()?, false, &self.tasks).await?;
+                    Process::spawn_inner(&candidate, &executable().await?, false, &self.tasks).await?;
                 let checked = p.status(&candidate).await;
                 let _ = p.child.kill().await;
                 let checked = checked?;
@@ -1045,7 +1110,7 @@ impl OwnerProvider {
                     .check_open()
                     .map_err(|_| failure(409, "provider_closing"))?;
                 let mut process =
-                    Process::spawn_inner(&paths, &executable()?, false, &self.tasks).await?;
+                    Process::spawn_inner(&paths, &executable().await?, false, &self.tasks).await?;
                 if device.bearer().is_err() {
                     let _ = process.child.kill().await;
                     return Err(failure(401, "owner_authorization_required"));
@@ -1273,6 +1338,38 @@ pub(crate) fn record_disconnected(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn codex_discovery_skips_outdated_path_candidates() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let fake = |name: &str, version: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\nprintf 'codex-cli {version}\\n'\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let old = fake("old-codex", "0.152.0");
+        let current = fake("current-codex", "0.167.0-alpha.1");
+        let later = fake("later-codex", "0.174.0");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let selected = runtime.block_on(select_supported_executable([old.clone(), current.clone(), later]));
+        assert_eq!(selected.unwrap(), current);
+        let error = runtime.block_on(select_supported_executable([old])).unwrap_err();
+        assert_eq!((error.status, error.code), (409, "codex_version_unsupported"));
+    }
+
+    #[test]
+    fn codex_create_check_reports_the_version_floor() {
+        let error = shared_configuration_failure(
+            "inspection",
+            hagency_agent_local::codex::Error::Protocol(hagency_runtime::codex::version::REQUIRED),
+            Path::new("codex"),
+        );
+        assert_eq!((error.status, error.code), (409, "codex_version_unsupported"));
+    }
+
     #[test]
     fn local_configuration_logs_stage_os_code_and_field_without_private_bodies() {
         #[derive(Clone)]
@@ -1302,6 +1399,7 @@ mod tests {
             let error = shared_configuration_failure(
                 "inspection.spawn",
                 hagency_agent_local::codex::Error::Io(std::io::Error::from_raw_os_error(267)),
+                Path::new("/private/credential"),
             );
             assert_eq!(error.code, "local_codex_configuration_unsupported");
             let _ = shared_configuration_failure(
@@ -1309,6 +1407,7 @@ mod tests {
                 hagency_agent_local::codex::Error::Io(std::io::Error::other(
                     "token=secret /private/credential",
                 )),
+                Path::new("/private/credential"),
             );
             assert!(
                 hagency_agent_local::codex::verify_shared_configuration(
@@ -1338,7 +1437,7 @@ mod tests {
     fn windows_codex_discovery_uses_path_and_os_profile() {
         const EXPECTED_BINARY: &str = "HAGENCY_TEST_EXPECTED_CODEX_BINARY";
         if let Some(expected) = std::env::var_os(EXPECTED_BINARY) {
-            assert_eq!(executable().unwrap(), PathBuf::from(expected));
+            assert_eq!(installed_executable().unwrap(), PathBuf::from(expected));
             let profile = hagency_platform::current_user_profile_dir().unwrap();
             assert_ne!(
                 profile,
@@ -1461,7 +1560,7 @@ mod tests {
             "@owner:example",
         )
         .unwrap();
-        let mut process = Process::spawn(&paths, &executable().unwrap())
+        let mut process = Process::spawn(&paths, &executable().await.unwrap())
             .await
             .unwrap();
         let status = process.models(&paths).await.unwrap();
@@ -1516,13 +1615,13 @@ mod tests {
         p.shared = true;
         p.credential_ref = selected_reference(&p.codex_home, true).unwrap();
         hagency_agent_local::codex::sealed_shared_overrides(
-            &executable().unwrap(),
+            &executable().await.unwrap(),
             &p.home,
             &p.codex_home,
         )
         .await
         .unwrap();
-        let mut process = Process::spawn(&p, &executable().unwrap()).await.unwrap();
+        let mut process = Process::spawn(&p, &executable().await.unwrap()).await.unwrap();
         let status = process.models(&p).await.unwrap();
         assert!(
             status.authenticated,
@@ -1784,7 +1883,7 @@ for line in sys.stdin:
             "@fresh-owner:example",
         )
         .unwrap();
-        let mut process = Process::spawn(&paths, &executable().unwrap())
+        let mut process = Process::spawn(&paths, &executable().await.unwrap())
             .await
             .unwrap();
         let status = process.status(&paths).await.unwrap();
@@ -1796,7 +1895,7 @@ for line in sys.stdin:
             assert!(!paths.codex_home.join(ambient).exists());
         }
         let _ = process.child.kill().await;
-        let mut reopened = Process::spawn(&paths, &executable().unwrap())
+        let mut reopened = Process::spawn(&paths, &executable().await.unwrap())
             .await
             .unwrap();
         assert!(!reopened.status(&paths).await.unwrap().authenticated);
