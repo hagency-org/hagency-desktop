@@ -13,8 +13,14 @@ pub(super) fn for_managed_launch(program: PathBuf) -> Result<PathBuf, ProviderEr
     let entry = if program.ends_with(PACKAGE_ENTRY) {
         program.clone()
     } else {
-        let Some(entry) = pnpm_entry(&program) else { return Ok(program) };
-        entry
+        let unavailable = || failure(503, "codex_binary_unavailable");
+        let mut file = File::open(&program).map_err(|_| unavailable())?;
+        let mut prefix = [0; 2];
+        file.read_exact(&mut prefix).map_err(|_| unavailable())?;
+        if prefix != *b"#!" {
+            return Ok(program);
+        }
+        pnpm_entry(&program, file).ok_or_else(unavailable)?
     };
     entry.parent().and_then(Path::parent)
         .and_then(|package| package.canonicalize().ok())
@@ -23,13 +29,7 @@ pub(super) fn for_managed_launch(program: PathBuf) -> Result<PathBuf, ProviderEr
         .ok_or(failure(503, "codex_binary_unavailable"))
 }
 
-fn pnpm_entry(program: &Path) -> Option<PathBuf> {
-    let mut file = File::open(program).ok()?;
-    let mut prefix = [0; 2];
-    file.read_exact(&mut prefix).ok()?;
-    if prefix != *b"#!" {
-        return None;
-    }
+fn pnpm_entry(program: &Path, file: File) -> Option<PathBuf> {
     let mut script = String::new();
     file.take(16 * 1024).read_to_string(&mut script).ok()?;
     let parent = program.parent()?;
@@ -91,6 +91,15 @@ fn is_native_executable(path: &Path) -> bool {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn managed_codex_rejects_an_unresolved_launcher_script() {
+        let temp = tempfile::tempdir().unwrap();
+        let launcher = temp.path().canonicalize().unwrap().join("codex");
+        std::fs::write(&launcher, "#!/bin/sh\nexec volta run codex \"$@\"\n").unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(for_managed_launch(launcher).unwrap_err().code, "codex_binary_unavailable");
+    }
 
     #[test]
     fn managed_npm_codex_resolves_the_legacy_vendored_binary() {

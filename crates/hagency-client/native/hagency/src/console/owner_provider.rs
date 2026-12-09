@@ -246,6 +246,7 @@ async fn select_supported_executable(candidates: impl IntoIterator<Item = PathBu
     use hagency_runtime::codex::version::{MINIMUM, parse_release};
     let mut seen = BTreeSet::new();
     let mut outdated = None;
+    let mut unverified = None;
     for path in candidates {
         if !seen.insert(path.clone()) {
             continue;
@@ -264,11 +265,14 @@ async fn select_supported_executable(candidates: impl IntoIterator<Item = PathBu
                 return Ok(path);
             }
             outdated.get_or_insert((path, version));
-        } else if outdated.is_none() {
+        } else {
             // Custom launchers may support app-server without implementing
             // --version. Its initialize reply still has to pass the floor.
-            return Ok(path);
+            unverified.get_or_insert(path);
         }
+    }
+    if let Some(path) = unverified {
+        return Ok(path);
     }
     if let Some((path, version)) = outdated {
         return Err(unsupported_codex(&path, Some(&version)));
@@ -1365,6 +1369,27 @@ mod tests {
         assert_eq!(selected.unwrap(), current);
         let error = runtime.block_on(select_supported_executable([old])).unwrap_err();
         assert_eq!((error.status, error.code), (409, "codex_version_unsupported"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn codex_discovery_prefers_a_verified_candidate_after_probe_failures() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let fake = |name: &str, command: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{command}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let failed = fake("failed", "exit 1");
+        let timed_out = fake("timed-out", "exec /bin/sleep 15");
+        let current = fake("current", "printf 'codex-cli 0.174.0\\n'");
+        let old = fake("old", "printf 'codex-cli 0.152.0\\n'");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let selected = runtime.block_on(select_supported_executable([failed.clone(), timed_out, current.clone()]));
+        assert_eq!(selected.unwrap(), current);
+        assert_eq!(runtime.block_on(select_supported_executable([old, failed.clone()])).unwrap(), failed);
     }
 
     #[test]
