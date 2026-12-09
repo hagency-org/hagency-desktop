@@ -202,8 +202,8 @@ async fn credential_migration_retained_original_ref_sqlite_and_state_survive_han
 #[tokio::test]
 async fn credential_migration_retained_actual_sqlite_device_mismatch_and_missing_original_are_rejected()
  {
-    // Retained lookup snapshots the process-wide account epoch. A parallel
-    // sign-in test can change it between retaining and reopening this database.
+    // Exercise the device mismatch in its own app lifetime. A conflict while
+    // reopening the retained document would mask the actual identity check.
     const NAME: &str = "persistence::credential_state::retained::retained_tests::credential_migration_retained_actual_sqlite_device_mismatch_and_missing_original_are_rejected";
     if std::env::var_os("HAGENCY_RETAINED_CLEANUP_CHILD").is_none() {
         let temporary = tempfile::tempdir().unwrap();
