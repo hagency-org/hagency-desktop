@@ -463,6 +463,15 @@ impl Active {
     ) -> Result<T, NativeError> {
         wait(self, cancel, future).await
     }
+    /// An intake commit takes its proof only after any pending renewal has
+    /// settled. The lease cannot move while the store holds that proof.
+    pub(super) async fn intake_unrenewed<T>(
+        &mut self,
+        cancel: &mut watch::Receiver<bool>,
+        commit: impl std::future::Future<Output = Result<T, NativeError>>,
+    ) -> Result<T, NativeError> {
+        intake_unrenewed(self, cancel, commit).await
+    }
     /// The start of a turn and the issue of its call, as the Claude and
     /// Octos drivers make them.
     ///
@@ -681,6 +690,26 @@ mod tests {
             assert_eq!(answered, 2);
             assert_eq!(asks.load(Ordering::SeqCst), 2);
             assert_eq!(server.load(Ordering::SeqCst), 2, "the renewal sent again moved no epoch");
+        }
+        #[tokio::test(start_paused = true)]
+        async fn claude_work_intake_uses_current_epoch_after_renewal() {
+            let (_send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::ZERO);
+            let (server, here) = (driver.server.clone(), driver.here.clone());
+            let answered_under = wait(&mut driver, &mut cancel, async {
+                let epoch = here.load(Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(epoch)
+            }).await.unwrap();
+            assert_eq!(answered_under, 1);
+            assert_eq!(server.load(Ordering::SeqCst), 2);
+            let (binding, inbox) = intake_unrenewed(&mut driver, &mut cancel, async {
+                let binding = here.load(Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                Ok((binding, here.load(Ordering::SeqCst)))
+            }).await.unwrap();
+            assert_eq!((binding, inbox), (2, 2));
+            assert_eq!(driver.sends, 2, "the original renewal was resumed exactly once");
         }
         /// The renewal beside the exchange is applied by the server at once,
         /// and its answer, lost or held toward its timeout, comes here a gap
@@ -904,18 +933,18 @@ mod tests {
     async fn a_renewal_due_before_the_start_is_made_first() {
         let mut driver = Driver::new();
         let (_send, mut cancel) = watch::channel(false);
-        renew_if_due(&mut driver, &mut cancel).await.unwrap();
+        renew_if_due(&mut driver, &mut cancel, io::start_renewal_moment).await.unwrap();
         assert_eq!(driver.calls, 1);
         assert!(Instant::now() < driver.renew_at, "renewed: no longer due");
         // A thirty-second lease granted a second ago.
         driver.until = Instant::now() + Duration::from_secs(29);
         driver.renew_at = Instant::now() + Duration::from_secs(9);
-        renew_if_due(&mut driver, &mut cancel).await.unwrap();
+        renew_if_due(&mut driver, &mut cancel, io::start_renewal_moment).await.unwrap();
         assert_eq!(driver.calls, 1, "not due: not renewed");
         driver.until = Instant::now() + Duration::from_secs(2);
         driver.renew_at = Instant::now();
         driver.fail_once = true;
-        renew_if_due(&mut driver, &mut cancel).await.unwrap();
+        renew_if_due(&mut driver, &mut cancel, io::start_renewal_moment).await.unwrap();
         assert_eq!(driver.calls, 3, "asked again after a renewal not decided");
     }
     /// A thirty-second lease granted nine seconds ago: its renewal falls due
@@ -933,7 +962,7 @@ mod tests {
             driver.calls = 0;
             driver.until = Instant::now() + Duration::from_secs(left);
             driver.renew_at = Instant::now() + Duration::from_secs(due_in);
-            renew_if_due(&mut driver, &mut cancel).await.unwrap();
+            renew_if_due(&mut driver, &mut cancel, io::start_renewal_moment).await.unwrap();
             assert_eq!(
                 driver.calls, renewed,
                 "{left} s left, renewal due in {due_in} s"
@@ -1175,14 +1204,14 @@ async fn unrenewed<T>(
 async fn renew_if_due(
     driver: &mut impl LeaseDriver,
     cancel: &mut watch::Receiver<bool>,
+    due: impl Fn(Instant, Instant) -> Instant,
 ) -> Result<(), NativeError> {
     loop {
         if super::super::stop_capture::requested(cancel) {
             return Err(failure(409, "shared_execution_closed"));
         }
         let (until, renew_at) = driver.times();
-        // Due, or due within the start's asks, which stop at the renewal.
-        if Instant::now() < io::start_renewal_moment(renew_at, until) {
+        if Instant::now() < due(renew_at, until) {
             return Ok(());
         }
         let wall_end_ms = driver.wall_end_ms();
@@ -1209,6 +1238,14 @@ async fn renew_if_due(
         }
     }
 }
+async fn intake_unrenewed<T>(
+    driver: &mut impl LeaseDriver,
+    cancel: &mut watch::Receiver<bool>,
+    commit: impl std::future::Future<Output = Result<T, NativeError>>,
+) -> Result<T, NativeError> {
+    renew_if_due(driver, cancel, |renew_at, _| renew_at).await?;
+    unrenewed(driver, cancel, commit).await
+}
 async fn start_unrenewed<B, T, BF, SF>(
     driver: &mut impl LeaseDriver,
     cancel: &mut watch::Receiver<bool>,
@@ -1219,7 +1256,7 @@ where
     BF: std::future::Future<Output = Result<B, NativeError>>,
     SF: std::future::Future<Output = Result<T, NativeError>>,
 {
-    renew_if_due(driver, cancel)
+    renew_if_due(driver, cancel, io::start_renewal_moment)
         .await
         .inspect_err(|error| io::ended_before_its_turn("renew", error))?;
     let begun = begin()
