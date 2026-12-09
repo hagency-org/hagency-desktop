@@ -1266,6 +1266,19 @@ impl SpaceManagementPanel {
         self.view.check_box(cx,ids!(encrypted)).set_active(cx,intent.config.encrypted,Animate::No);
         self.created=intent.room.as_ref().map(|id|RoomNameId::new(matrix_sdk::RoomDisplayName::Named(intent.config.name.trim().into()),id.clone()));
     }
+    /// "Create a room" right after creating a space: a new room in that space,
+    /// whose name and description start empty rather than keeping the space's.
+    fn start_child_room(&mut self, cx: &mut Cx) {
+        self.parent = self.created.as_ref().map(|r| r.room_id().clone());
+        self.created = None;
+        self.created_space = false;
+        self.wizard_step = 1;
+        self.setup_pending = false;
+        self.view.drop_down(cx, ids!(kind)).set_selected_item(cx, 2);
+        self.view.text_input(cx, ids!(name)).set_text(cx, "");
+        self.view.text_input(cx, ids!(topic)).set_text(cx, "");
+        self.load(cx);
+    }
     fn load(&mut self, cx: &mut Cx) {
         let Some(client) = get_client() else { return };
         let Some(owner) = client.user_id().map(ToOwned::to_owned) else {
@@ -1526,14 +1539,7 @@ impl Widget for SpaceManagementPanel {
             return;
         }
         if self.view.button(cx, ids!(create_child)).clicked(actions) && !self.setup_pending {
-            self.parent = self.created.as_ref().map(|r| r.room_id().clone());
-            self.created = None;
-            self.created_space = false;
-            self.wizard_step = 1;
-            self.setup_pending = false;
-            self.view.drop_down(cx, ids!(kind)).set_selected_item(cx, 2);
-            self.view.text_input(cx, ids!(name)).set_text(cx, "");
-            self.load(cx);
+            self.start_child_room(cx);
             return;
         }
         if self.view.button(cx, ids!(finish_setup)).clicked(actions) {
@@ -2374,6 +2380,22 @@ mod tests {
         panel.data.can_register_project = false;
         panel.sync(&mut cx);
         assert!(!panel.view.view(&mut cx, ids!(existing_setup)).visible());
+    }
+
+    #[test]
+    fn a_room_created_after_a_space_starts_with_an_empty_name_and_description() {
+        let (mut cx, mut panel) = panel();
+        panel.view.drop_down(&mut cx, ids!(kind)).set_selected_item(&mut cx, 1);
+        panel.view.text_input(&mut cx, ids!(name)).set_text(&mut cx, "Agent Space");
+        panel.view.text_input(&mut cx, ids!(topic)).set_text(&mut cx, "What the space is for");
+        panel.created_space = true;
+        panel.setup_pending = false;
+        panel.start_child_room(&mut cx);
+        assert!(panel.view.text_input(&mut cx, ids!(name)).text().is_empty());
+        assert!(panel.view.text_input(&mut cx, ids!(topic)).text().is_empty());
+        assert_eq!(panel.view.drop_down(&mut cx, ids!(kind)).selected_item(), 2);
+        assert_eq!(panel.wizard_step, 1);
+        assert!(!panel.created_space && panel.created.is_none());
     }
 
     #[test]
