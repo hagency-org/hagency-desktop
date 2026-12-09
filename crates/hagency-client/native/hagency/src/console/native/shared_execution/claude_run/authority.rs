@@ -63,15 +63,9 @@ impl Authority {
     pub fn is_root(&self) -> bool {
         matches!(self, Self::Root(..))
     }
-    pub fn is_budget(&self) -> bool {
-        #[cfg(feature = "shared-budget-execution")]
-        {
-            matches!(self, Self::Budget(..))
-        }
-        #[cfg(not(feature = "shared-budget-execution"))]
-        {
-            false
-        }
+    #[cfg(feature = "shared-budget-execution")]
+    pub(in crate::console::native::shared_execution) fn is_budget(&self) -> bool {
+        matches!(self, Self::Budget(..))
     }
     fn digest(&self) -> &str {
         match self {
