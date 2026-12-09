@@ -45,7 +45,7 @@ async fn retry_daemon_handoff(mut attempt: impl AsyncFnMut() -> Result<bool, Str
             match attempt().await {
                 Ok(true) => return,
                 Err(code) if !warned => {
-                    tracing::warn!(code = %code, "Desktop owner handoff could not complete; retrying");
+                    makepad_widgets::warning!("Desktop owner handoff could not complete ({code}). Retrying.");
                     warned = true;
                 }
                 _ => {}
@@ -54,7 +54,7 @@ async fn retry_daemon_handoff(mut attempt: impl AsyncFnMut() -> Result<bool, Str
         }
     }).await;
     if result.is_err() && !warned {
-        tracing::warn!("Desktop owner handoff did not complete within the registration window");
+        makepad_widgets::warning!("Desktop owner handoff did not complete within the registration window");
     }
 }
 
