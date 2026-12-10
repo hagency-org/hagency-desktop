@@ -1254,6 +1254,22 @@ async fn dispatch(req: &mut Request, depot: &Depot, res: &mut Response) {
     }
 }
 
+/// Keep fake-provider tests inside their temporary profile, including later
+/// path lookups when an owner is reopened during a restore test.
+#[cfg(test)]
+pub(super) fn isolated_test_paths(
+    root: &Path,
+    origin: &str,
+    issuer: &str,
+    subject: &str,
+    owner: &str,
+) -> ProviderPaths {
+    record_disconnected(root, origin, issuer, subject, owner);
+    let fixture = paths(root, origin, issuer, subject, owner).unwrap();
+    assert!(!fixture.shared && fixture.codex_home.starts_with(root));
+    fixture
+}
+
 #[cfg(test)]
 pub(crate) fn record_disconnected(
     root: &Path,

@@ -966,14 +966,13 @@ async fn typed_http_runtime_intent_positive_restore_child() {
         .await
         .unwrap();
     let device = native.test_console().authorized_device().await.unwrap();
-    let paths = super::super::owner_provider::paths(
+    let paths = super::super::owner_provider::isolated_test_paths(
         &root,
         device.origin(),
         device.issuer(),
         device.subject(),
         device.owner_mxid(),
-    )
-    .unwrap();
+    );
     let path = ledger_path(
         &root,
         device.origin(),
