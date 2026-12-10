@@ -95,11 +95,22 @@ fn current(pin: &SessionPin) -> Result<Client> {
     );
     get_client().context("Sign in first")
 }
+async fn server_has_master_key(client: &Client) -> Result<bool> {
+    let user = client.user_id().context("No user")?.to_owned();
+    let mut request = get_keys::v3::Request::new();
+    request.device_keys.insert(user.clone(), Vec::new());
+    let response = client.send(request).await?;
+    Ok(response.master_keys.contains_key(&user))
+}
 async fn identity(
     client: &Client,
     pin: &SessionPin,
 ) -> Result<Option<matrix_sdk::encryption::identities::UserIdentity>> {
     current(pin)?;
+    if !server_has_master_key(client).await? {
+        current(pin)?;
+        return Ok(None);
+    }
     let own = client
         .encryption()
         .request_user_identity(client.user_id().context("No user")?)
@@ -134,7 +145,7 @@ async fn default_key(client: &Client) -> Result<Option<String>> {
 /// Whether the server holds this device's signature by the account's current self-signing key:
 /// what other people's clients check. The local store counts the device as signed from the
 /// moment the signature is made, whether or not its upload arrived.
-async fn device_signed_on_server(client: &Client) -> Result<bool> {
+pub(crate) async fn device_signed_on_server(client: &Client) -> Result<bool> {
     let user = client.user_id().context("No user")?.to_owned();
     let device = client.device_id().context("No device")?.to_owned();
     let mut request = get_keys::v3::Request::new();
@@ -573,6 +584,12 @@ async fn perform(
             if default.is_none() {
                 if own.is_none() {
                     client.encryption().bootstrap_cross_signing(None).await?;
+                    if !device_signed_on_server(client).await.unwrap_or(false)
+                        && let Some(device) = client.encryption().get_own_device().await?
+                    {
+                        current(pin)?;
+                        let _ = device.verify().await;
+                    }
                 }
                 let own = identity(client, pin).await?;
                 ensure!(

@@ -132,6 +132,24 @@ pub(crate) fn use_android_tls_roots(builder: matrix_sdk::ClientBuilder) -> matri
     builder
 }
 
+/// Default `EncryptionSettings` for Desktop clients.
+///
+/// Cross-signing must not auto-bootstrap inside the SDK's pre-sync login task: before this
+/// device's own `/keys/upload` has landed on the server (`account.shared() == false`),
+/// `matrix-sdk` signs `device_keys` with the newly generated `self_signing_key` and sends
+/// `/keys/upload` ahead of `/keys/device_signing/upload`. Homeservers that validate extra
+/// signatures on `/keys/upload` against already-uploaded signing keys (such as Palpo) reject
+/// `/keys/upload` with HTTP 400 ("Unknown signing key in uploaded device keys."), permanently
+/// blocking device and one-time key upload. Cross-signing is bootstrapped after the device's own
+/// keys are confirmed on the server (see [`bootstrap_cross_signing_if_device_uploaded`]).
+pub(crate) fn default_encryption_settings() -> EncryptionSettings {
+    EncryptionSettings {
+        auto_enable_cross_signing: false,
+        backup_download_strategy: matrix_sdk::encryption::BackupDownloadStrategy::AfterDecryptionFailure,
+        auto_enable_backups: true,
+    }
+}
+
 /// Creates and returns a `ClientBuilder` configured with every setting Rinx needs.
 pub(crate) fn base_client_builder(db_path: &Path, passphrase: &str) -> matrix_sdk::ClientBuilder {
     let store_config = build_sqlite_store_config(db_path, passphrase);
@@ -147,11 +165,7 @@ pub(crate) fn base_client_builder(db_path: &Path, passphrase: &str) -> matrix_sd
         .with_decryption_settings(DecryptionSettings {
             sender_device_trust_requirement: TrustRequirement::Untrusted,
         })
-        .with_encryption_settings(EncryptionSettings {
-            auto_enable_cross_signing: true,
-            backup_download_strategy: matrix_sdk::encryption::BackupDownloadStrategy::AfterDecryptionFailure,
-            auto_enable_backups: true,
-        })
+        .with_encryption_settings(default_encryption_settings())
         .with_enable_share_history_on_invite(true)
         .handle_refresh_tokens()
         // Use a 60 second timeout for all requests to the homeserver.
@@ -3944,6 +3958,163 @@ fn watch_first_sync(mut states: Subscriber<matrix_sdk_ui::room_list_service::Sta
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CrossSigningBootstrapOutcome {
+    WaitingForDeviceKeys,
+    Bootstrapped,
+    DeviceSignatureRepaired,
+    ServerIdentityPresent,
+}
+
+/// Bootstraps cross-signing for a new account (or finishes an interrupted local bootstrap) only
+/// after this device's own `device_keys` have been uploaded to the homeserver.
+///
+/// Once `/keys/query` confirms that this device's own `device_keys` are on the server
+/// (`account.shared() == true`), `Encryption::bootstrap_cross_signing(None)` omits `device_keys`
+/// from `/keys/upload`, publishes `master_key` / `self_signing_key` / `user_signing_key` via
+/// `/keys/device_signing/upload`, and then cross-signs the already-uploaded device via
+/// `/keys/signatures/upload`.
+pub(crate) async fn bootstrap_cross_signing_if_device_uploaded(
+    client: &Client,
+) -> Result<CrossSigningBootstrapOutcome> {
+    client
+        .encryption()
+        .wait_for_e2ee_initialization_tasks()
+        .await;
+    let user = client
+        .user_id()
+        .ok_or_else(|| anyhow!("No Matrix user ID"))?
+        .to_owned();
+    let device = client
+        .device_id()
+        .ok_or_else(|| anyhow!("No Matrix device ID"))?
+        .to_owned();
+    let mut query = matrix_sdk::ruma::api::client::keys::get_keys::v3::Request::new();
+    query.device_keys.insert(user.clone(), Vec::new());
+    let response = client.send(query).await?;
+    let Some(own_device_raw) = response
+        .device_keys
+        .get(&user)
+        .and_then(|devices| devices.get(&device))
+    else {
+        return Ok(CrossSigningBootstrapOutcome::WaitingForDeviceKeys);
+    };
+
+    let server_has_master = response.master_keys.contains_key(&user);
+    let server_has_self_signing = response.self_signing_keys.contains_key(&user);
+    if !server_has_master && !server_has_self_signing {
+        let _ = client.encryption().request_user_identity(&user).await;
+        client.encryption().bootstrap_cross_signing(None).await?;
+        if !crate::settings::crypto_settings::device_signed_on_server(client)
+            .await
+            .unwrap_or(false)
+            && let Some(own_device) = client.encryption().get_own_device().await?
+        {
+            let _ = own_device.verify().await;
+        }
+        let _ = client.encryption().request_user_identity(&user).await;
+        return Ok(CrossSigningBootstrapOutcome::Bootstrapped);
+    }
+
+    if server_has_master
+        && server_has_self_signing
+        && client
+            .encryption()
+            .cross_signing_status()
+            .await
+            .is_some_and(|status| status.is_complete())
+    {
+        let signed_on_server = response
+            .self_signing_keys
+            .get(&user)
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.json().get()).ok())
+            .and_then(|val| {
+                val["keys"]
+                    .as_object()
+                    .and_then(|keys| keys.keys().next())
+                    .map(ToOwned::to_owned)
+            })
+            .zip(serde_json::from_str::<serde_json::Value>(own_device_raw.json().get()).ok())
+            .is_some_and(|(self_signing_id, own_val)| {
+                own_val["signatures"][user.as_str()]
+                    .get(&self_signing_id)
+                    .is_some()
+            });
+        if !signed_on_server {
+            let server_master = response
+                .master_keys
+                .get(&user)
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.json().get()).ok())
+                .and_then(|val| {
+                    val["keys"]
+                        .as_object()
+                        .and_then(|keys| keys.values().next())
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned)
+                });
+            let local_master = client
+                .encryption()
+                .get_user_identity(&user)
+                .await?
+                .and_then(|id| id.master_key().get_first_key().map(|k| k.to_base64()));
+            if server_master.is_some()
+                && server_master == local_master
+                && let Some(own_device) = client.encryption().get_own_device().await?
+            {
+                let _ = own_device.verify().await;
+                let _ = client.encryption().request_user_identity(&user).await;
+                return Ok(CrossSigningBootstrapOutcome::DeviceSignatureRepaired);
+            }
+        }
+    }
+
+    Ok(CrossSigningBootstrapOutcome::ServerIdentityPresent)
+}
+
+fn spawn_cross_signing_bootstrap(
+    client: Client,
+    mut states: Subscriber<matrix_sdk_ui::room_list_service::State>,
+) -> JoinHandle<()> {
+    let pin = crate::matrix_context::SessionPin::capture(&client);
+    crate::account_session::spawn(async move {
+        let Some(pin) = pin else { return };
+        loop {
+            if !pin.is_current() {
+                return;
+            }
+            if room_list_synced(&states.get()) {
+                break;
+            }
+            if states.next().await.is_none() {
+                return;
+            }
+        }
+        for delay_ms in [200_u64, 500, 1_000, 2_000, 4_000, 8_000] {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            if !pin.is_current() {
+                return;
+            }
+            match bootstrap_cross_signing_if_device_uploaded(&client).await {
+                Ok(CrossSigningBootstrapOutcome::WaitingForDeviceKeys) => continue,
+                Ok(_) => return,
+                Err(error) => {
+                    if error
+                        .downcast_ref::<matrix_sdk::Error>()
+                        .and_then(|sdk_err| sdk_err.as_uiaa_response())
+                        .is_some()
+                    {
+                        warning!(
+                            "Deferred cross-signing bootstrap requires interactive auth; skipping automatic setup: {error}"
+                        );
+                        return;
+                    }
+                    warning!("Deferred cross-signing bootstrap attempt failed: {error}");
+                }
+            }
+        }
+    })
+}
+
 /// Whether the timeline that a copy of a message of `room_id` stands in, the
 /// room's own or that of the thread `thread`, runs on this client and has
 /// read the copies it started with. Until then no message it could hold a
@@ -4859,6 +5030,10 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
             room_list_service.state(), logged_in_user_id.to_owned(),
         ));
         subscriber_task_handles.push(watch_first_sync(room_list_service.state()));
+        subscriber_task_handles.push(spawn_cross_signing_bootstrap(
+            client.clone(),
+            room_list_service.state(),
+        ));
         let sync_service = Arc::new(sync_service);
 
         if let Some(_existing) = SYNC_SERVICE.lock().unwrap().replace(sync_service) {
@@ -7728,3 +7903,6 @@ mod room_restore_tests;
 
 #[cfg(test)]
 mod send_again_tests;
+
+#[cfg(test)]
+mod cross_signing_bootstrap_tests;
