@@ -103,9 +103,11 @@ impl Respond for StrictPalpoHomeserver {
         if path.ends_with("/keys/device_signing/upload") {
             if home.fail_next_signing_upload > 0 {
                 home.fail_next_signing_upload -= 1;
-                return ResponseTemplate::new(500).set_body_json(json!({
-                    "errcode": "M_UNKNOWN",
-                    "error": "Transient signing key upload error"
+                // Use a non-UIAA 403 rather than 5xx so `matrix-sdk`'s default HTTP retry policy
+                // does not silently consume `fail_next_signing_upload` inside a single `send()`.
+                return ResponseTemplate::new(403).set_body_json(json!({
+                    "errcode": "M_FORBIDDEN",
+                    "error": "Refused"
                 }));
             }
             home.signing_uploads += 1;
