@@ -3502,5 +3502,9 @@
   "Untitled": "Untitled",
   "No rooms or spaces found.": "No rooms or spaces found.",
   "No matching rooms or spaces.": "No matching rooms or spaces.",
-  "Agents, resource pools and pending actions.": "Agents, resource pools and pending actions."
+  "Agents, resource pools and pending actions.": "Agents, resource pools and pending actions.",
+  "The private chat with this Agent stays. Choose a Room to leave.": "The private chat with this Agent stays. Choose a Room to leave.",
+  "Settings saved.": "Settings saved.",
+  "The save result is unconfirmed. Reload this scope to check it before saving again.": "The save result is unconfirmed. Reload this scope to check it before saving again.",
+  "Settings were not saved: {reason}": "Settings were not saved: {reason}"
 }
