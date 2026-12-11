@@ -3502,5 +3502,7 @@
   "Untitled": "Untitled",
   "No rooms or spaces found.": "No rooms or spaces found.",
   "No matching rooms or spaces.": "No matching rooms or spaces.",
-  "Agents, resource pools and pending actions.": "Agents, resource pools and pending actions."
+  "Agents, resource pools and pending actions.": "Agents, resource pools and pending actions.",
+  "Check saved permissions for Agent {agent}": "Check saved permissions for Agent {agent}",
+  "The original Agent permission save was confirmed.": "The original Agent permission save was confirmed."
 }
