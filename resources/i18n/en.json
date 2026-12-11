@@ -3502,5 +3502,7 @@
   "Untitled": "Untitled",
   "No rooms or spaces found.": "No rooms or spaces found.",
   "No matching rooms or spaces.": "No matching rooms or spaces.",
-  "Agents, resource pools and pending actions.": "Agents, resource pools and pending actions."
+  "Agents, resource pools and pending actions.": "Agents, resource pools and pending actions.",
+  "Your Agent list could not be loaded. Retrying automatically…": "Your Agent list could not be loaded. Retrying automatically…",
+  "Model resources could not be verified. Retrying automatically…": "Model resources could not be verified. Retrying automatically…"
 }

@@ -3502,5 +3502,7 @@
   "Untitled": "未命名",
   "No rooms or spaces found.": "未找到聊天室或空间。",
   "No matching rooms or spaces.": "没有匹配的聊天室或空间。",
-  "Agents, resource pools and pending actions.": "管理 Agent、资源池与待处理操作。"
+  "Agents, resource pools and pending actions.": "管理 Agent、资源池与待处理操作。",
+  "Your Agent list could not be loaded. Retrying automatically…": "无法加载你的 Agent 列表，正在自动重试…",
+  "Model resources could not be verified. Retrying automatically…": "未能验证模型资源，正在自动重试…"
 }
