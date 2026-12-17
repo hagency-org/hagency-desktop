@@ -170,6 +170,7 @@ mod account_overlay {
                 approval_inbox_modal := Modal {can_dismiss: false content := ApprovalInbox {}}
                 agent_access_modal := Modal {can_dismiss: false content := AgentAccessPanel {}}
                 space_management_modal := Modal {can_dismiss: false content := SpaceManagementPanel {}}
+                new_room_modal := Modal {can_dismiss: false content := NewRoomDialog {}}
                 hagency_management_modal := Modal {can_dismiss: false content := SolidView {
                     width: Fill height: Fill flow: Down
                     padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(MODAL_CAPTION_PADDING) left: 0 right: 0 bottom: 0}
@@ -296,6 +297,8 @@ pub struct App {
     #[rust] hosted_windows: Vec<(HostedWindow, WidgetRef)>,
     /// The top-level app state, shared across various parts of the app.
     #[rust] app_state: AppState,
+    /// The window title last set (window_title); recomputed so a renamed account shows.
+    #[rust] window_title: std::cell::RefCell<String>,
     /// Polls pending Agent permission requests while signed in, so the owner
     /// is told within the request's two-minute window wherever they are.
     #[rust] approvals_timer: Timer,
@@ -430,6 +433,7 @@ impl MatchEvent for App {
     }
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        // TODO(R4): app.rs is over budget; session-chrome hooks (title, login visibility) belong in their own module.
         crate::shared::attachment_download::handle_share_actions(actions);
         for action in actions {if let Some(review)=action.downcast_ref::<WorkReviewAction>() {
             let modal=self.ui.modal(cx,ids!(work_review_modal));let view=self.ui.work_review(cx,ids!(work_review_modal.content));
@@ -696,6 +700,11 @@ impl MatchEvent for App {
                 let modal = self.ui.modal(cx, ids!(agent_access_modal));
                 self.ui.agent_access_panel(cx, ids!(agent_access_modal.content)).action(cx, modal, action, &self.app_state.agent_access);
                 if matches!(action, AgentAccessAction::Changed) {self.persist_runtime_state(cx, "agent access");cx.redraw_all();}
+            }
+            if let Some(action) = action.downcast_ref::<crate::home::new_room_dialog::NewRoomAction>() {
+                use crate::home::new_room_dialog::NewRoomDialogWidgetRefExt;
+                let modal = self.ui.modal(cx, ids!(new_room_modal));
+                self.ui.new_room_dialog(cx, ids!(new_room_modal.content)).action(cx, modal, action);
             }
             if let Some(action) = action.downcast_ref::<SpaceManagementAction>() {
                 let modal = self.ui.modal(cx, ids!(space_management_modal));
@@ -1435,6 +1444,9 @@ impl App {
         crate::agent_access::publish(None, &Default::default());
         let modal = self.ui.modal(cx, ids!(space_management_modal));
         self.ui.space_management_panel(cx, ids!(space_management_modal.content)).action(cx, modal, &SpaceManagementAction::Close);
+        // The New room form holds the old account's draft and request id.
+        let modal = self.ui.modal(cx, ids!(new_room_modal));
+        crate::home::new_room_dialog::NewRoomDialogWidgetRefExt::new_room_dialog(&self.ui, cx, ids!(new_room_modal.content)).action(cx, modal, &crate::home::new_room_dialog::NewRoomAction::Close);
         crate::assistant::set_current_room(None);
         for window in [HostedWindow::Moments, HostedWindow::Article, HostedWindow::WebBrowser, HostedWindow::MiniApps] {
             self.close_hosted_window(cx, window, true);
@@ -1801,6 +1813,11 @@ impl AppMain for App {
         // Outside-click dismissal happens inside Modal, without a Hide action.
         self.sync_native_browser_overlays(cx);
         owner_dashboard::accessibility::after_event(&self.ui, cx, event);
+        // After the children: a profile change updates the cache there, and the
+        // cache's later Signal carries the new name.
+        if matches!(event, Event::Actions(_) | Event::Signal) {
+            crate::window_title::refresh(cx, &self.ui.window(cx, ids!(main_window)), self.app_state.logged_in, &mut self.window_title.borrow_mut());
+        }
         crate::theme::packages::after_event(cx, event);
         if matches!(event, Event::LiveEdit) {
             crate::i18n::refresh_ui(cx, &self.ui);
@@ -2294,6 +2311,8 @@ impl App {
 
     fn update_login_visibility(&self, cx: &mut Cx) {
         let show_login = !self.app_state.logged_in;
+        // Sign-in, sign-out and account switch all pass here: recompute the window title.
+        self.window_title.borrow_mut().clear();
         if show_login {
             self.ui.callout_tooltip(cx, ids!(app_tooltip)).hide(cx);
             self.close_web_browser(cx);
@@ -2662,6 +2681,13 @@ mod session_state_tests {
         // Account A has many spaces and has scrolled down the rail.
         app.app_state.logged_in = true;
         app.update_login_visibility(&mut cx);
+        draw(&mut cx, &mut app);
+        // The spaces sit behind the rail's "More" item: open it, as the user would.
+        let more = app.ui.widget(&cx, ids!(more_button)).widget_uid();
+        let pressed = cx.capture_actions(|cx| {
+            cx.widget_action(more, crate::shared::navigation_bar_button::NavigationBarButtonAction::Clicked)
+        });
+        AppMain::handle_event(&mut app, &mut cx, &Event::Actions(pressed));
         draw(&mut cx, &mut app);
         for i in 0..30 {
             enqueue_spaces_list_update(SpacesListUpdate::AddJoinedSpace(test_space(i)));
