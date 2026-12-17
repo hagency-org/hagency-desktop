@@ -122,6 +122,8 @@ pub(super) async fn handle(
             "octos.shell".into(),
             json!({"command":command,"timeout_secs":timeout}),
             files.workspace.canonical_directory(),
+            files.workspace.canonical_directory(),
+            false,
             queue,
             APPROVAL_SECS,
             false,

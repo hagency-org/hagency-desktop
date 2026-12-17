@@ -171,6 +171,9 @@ struct EditAgentModel {
     profile: ModelProfile,
     #[serde(rename="expectedProfileDigest")]
     expected_profile_digest:String,
+    /// Saved with the model by one-click setup; the settings form leaves it out.
+    #[serde(default, rename="approvalMode")]
+    approval_mode:Option<String>,
 }
 fn layer(value: &str) -> Result<Layer, OwnerError> {
     match value {
@@ -869,6 +872,7 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
             }
             let mut model_change = None;
             let mut expected_model_digest = None;
+            let mut approval_mode = None;
             let change = if method == Method::PUT && parts[1] == "agent-model-profile" {
                 let mut input: EditAgentModel = parse(req).await?;
                 if !input.profile.workspace_root.is_empty()
@@ -887,7 +891,17 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
                         .ok_or_else(|| error(400, "invalid_local_policy"))?
                         .into();
                 }
+                if let Some(mode) = input.approval_mode.as_deref()
+                    && !matches!(
+                        mode,
+                        hagency_agent_local::outside::MODE_ASK
+                            | hagency_agent_local::outside::MODE_OUTSIDE
+                    )
+                {
+                    return Err(error(400, "invalid_local_policy"));
+                }
                 expected_model_digest=Some(input.expected_profile_digest);
+                approval_mode = input.approval_mode;
                 model_change = Some(input.profile);
                 None
             } else if method == Method::GET {
@@ -961,7 +975,15 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
                 }
                 if let Some(profile)=model_change {
                     let expected = expected_model_digest.ok_or_else(|| error(400, "invalid_arguments"))?;
-                    ledger.set_agent_model_profile_checked(&reply.owner,&agent,&expected,&profile).map_err(local_error)?;
+                    ledger
+                        .set_agent_model_profile_with_approval_mode_checked(
+                            &reply.owner,
+                            &agent,
+                            &expected,
+                            &profile,
+                            approval_mode.as_deref(),
+                        )
+                        .map_err(local_error)?;
                 }
                 let policy = ledger.agent_policy(&reply.owner, &agent).map_err(local_error)?;
                 let (spent, held) = ledger.agent_account(&reply.owner, &agent, policy.policy.budget.period, now()).map_err(local_error)?;

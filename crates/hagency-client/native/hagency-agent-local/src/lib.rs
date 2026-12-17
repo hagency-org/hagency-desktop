@@ -6,6 +6,7 @@ pub mod agent_env;
 pub mod codex;
 pub mod issue_watch;
 pub mod inbox;
+pub mod outside;
 pub mod questions;
 pub mod room_tools;
 pub mod run_controls;
@@ -372,6 +373,7 @@ impl Ledger {
         }
         issue_watch::ensure_schema(&db)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS external_sessions (scope TEXT NOT NULL, profile TEXT NOT NULL, session TEXT NOT NULL, counters TEXT NOT NULL DEFAULT '', PRIMARY KEY(scope,profile))")?;
+        outside::ensure_schema(&db)?;
         // The last revision of a layer the owner cleared, so a later save
         // never reuses a revision (see `clear_policy`).
         db.execute_batch("CREATE TABLE IF NOT EXISTS cleared_policies (scope TEXT PRIMARY KEY, revision INTEGER NOT NULL) STRICT")?;
@@ -1036,6 +1038,25 @@ impl Ledger {
         expected_digest: &str,
         profile: &ModelProfile,
     ) -> Result<()> {
+        self.set_agent_model_profile_with_approval_mode_checked(
+            owner,
+            agent,
+            expected_digest,
+            profile,
+            None,
+        )
+    }
+    /// Atomically validate and commit the model profile and optional approval
+    /// mode in a single writer transaction so an invalid mode never leaves a
+    /// committed model profile behind.
+    pub fn set_agent_model_profile_with_approval_mode_checked(
+        &mut self,
+        owner: &str,
+        agent: &str,
+        expected_digest: &str,
+        profile: &ModelProfile,
+        approval_mode: Option<&str>,
+    ) -> Result<()> {
         self.owner(owner)?;
         key(agent)?;
         if expected_digest.len() != 64
@@ -1046,6 +1067,11 @@ impl Ledger {
             return Err(Error::Invalid("model digest"));
         }
         validate_model_profile(profile)?;
+        if let Some(mode) = approval_mode
+            && ![outside::MODE_ASK, outside::MODE_OUTSIDE].contains(&mode)
+        {
+            return Err(Error::Invalid("approval mode"));
+        }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1054,6 +1080,12 @@ impl Ledger {
             return Err(Error::Conflict);
         }
         write_model_profile_on(&tx, agent, profile)?;
+        if let Some(mode) = approval_mode {
+            tx.execute(
+                "INSERT INTO approval_modes (agent,mode) VALUES (?,?) ON CONFLICT(agent) DO UPDATE SET mode=excluded.mode",
+                (agent, mode),
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1232,12 +1264,49 @@ impl Ledger {
     }
     /// Read the effective current+dispatch-initial policy without consuming confirmation.
     pub fn tool_disposition(&mut self, proposal: &ToolProposal, now: i64) -> Result<ToolPolicy> {
+        self.tool_disposition_within(proposal, None, false, now)
+    }
+    /// [`Self::tool_disposition`] for a request of a turn that works in
+    /// `workspace` (its canonical working directory). Only with it can the
+    /// "ask only for outside changes" mode skip the question for a Claude tool.
+    /// `git_helpers_off`: the turn's Claude process was started with
+    /// `outside::git_env::GIT_HELPERS_OFF_ENV`; without it git writes ask.
+    pub fn tool_disposition_in(
+        &mut self,
+        proposal: &ToolProposal,
+        workspace: &Path,
+        git_helpers_off: bool,
+        now: i64,
+    ) -> Result<ToolPolicy> {
+        self.tool_disposition_within(proposal, Some(workspace), git_helpers_off, now)
+    }
+    fn tool_disposition_within(
+        &mut self,
+        proposal: &ToolProposal,
+        workspace: Option<&Path>,
+        git_helpers_off: bool,
+        now: i64,
+    ) -> Result<ToolPolicy> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let effective = validate_tool(&tx, &self.owner, proposal, now)?;
+        let effective = validate_tool(&tx, &self.owner, proposal, workspace, git_helpers_off, now)?;
         tx.commit()?;
         Ok(effective.high_risk)
+    }
+    /// Set the Agent's approval mode (`outside::MODE_ASK` or `MODE_OUTSIDE`).
+    // TODO(R4): lib.rs is over budget; split the Ledger's tool and approval methods into their own module.
+    pub fn set_approval_mode(&mut self, owner: &str, agent: &str, mode: &str) -> Result<()> {
+        self.owner(owner)?;
+        key(agent)?;
+        if ![outside::MODE_ASK, outside::MODE_OUTSIDE].contains(&mode) {
+            return Err(Error::Invalid("approval mode"));
+        }
+        self.db.execute(
+            "INSERT INTO approval_modes (agent,mode) VALUES (?,?) ON CONFLICT(agent) DO UPDATE SET mode=excluded.mode",
+            (agent, mode),
+        )?;
+        Ok(())
     }
     pub fn approve_tool(
         &mut self,
@@ -1249,7 +1318,7 @@ impl Ledger {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        validate_tool(&tx, &self.owner, proposal, now)?;
+        validate_tool(&tx, &self.owner, proposal, None, false, now)?;
         let digest = hash(proposal)?;
         tx.execute(
             "INSERT INTO approvals VALUES (?,?,?,?,0) ON CONFLICT(digest) DO NOTHING",
@@ -1264,10 +1333,30 @@ impl Ledger {
         Ok(digest)
     }
     pub fn authorize_tool(&mut self, proposal: &ToolProposal, now: i64) -> Result<()> {
+        self.authorize_tool_within(proposal, None, false, now)
+    }
+    /// [`Self::authorize_tool`] in the same `workspace` and git launch that
+    /// [`Self::tool_disposition_in`] was given for this request.
+    pub fn authorize_tool_in(
+        &mut self,
+        proposal: &ToolProposal,
+        workspace: &Path,
+        git_helpers_off: bool,
+        now: i64,
+    ) -> Result<()> {
+        self.authorize_tool_within(proposal, Some(workspace), git_helpers_off, now)
+    }
+    fn authorize_tool_within(
+        &mut self,
+        proposal: &ToolProposal,
+        workspace: Option<&Path>,
+        git_helpers_off: bool,
+        now: i64,
+    ) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let p = validate_tool(&tx, &self.owner, proposal, now)?;
+        let p = validate_tool(&tx, &self.owner, proposal, workspace, git_helpers_off, now)?;
         let result = match p.high_risk {
             ToolPolicy::Deny => Err(Error::Denied),
             ToolPolicy::AllowWithRules { tools, directories }
@@ -1399,6 +1488,8 @@ fn validate_tool(
     db: &Connection,
     owner: &str,
     proposal: &ToolProposal,
+    workspace: Option<&Path>,
+    git_helpers_off: bool,
     now: i64,
 ) -> Result<Policy> {
     verify(db, &proposal.scope)?;
@@ -1452,6 +1543,9 @@ fn validate_tool(
     for tool_policy in applicable(&tool_layers(&original, &current), from_owner) {
         match tool_policy {
             ToolPolicy::Deny => return Err(Error::Denied),
+            // "Ask only for outside changes" (this Agent, this device) skips the
+            // question for a request that cannot leave the workspace.
+            ToolPolicy::AskOwner if approval_mode(db, &proposal.scope.agent)? == outside::MODE_OUTSIDE && outside::stays_in_workspace(proposal, workspace, git_helpers_off) => {}
             ToolPolicy::AskOwner => effective.high_risk = ToolPolicy::AskOwner,
             trusted if trusted.is_full_trust() => {}
             ToolPolicy::AllowWithRules { tools, directories } => {
@@ -1470,6 +1564,13 @@ fn validate_tool(
         effective.high_risk = ToolPolicy::AskOwner;
     }
     Ok(effective)
+}
+/// The Agent's saved approval mode; unsaved means it asks for every high-risk tool.
+pub(crate) fn approval_mode(db: &Connection, agent: &str) -> Result<String> {
+    Ok(db
+        .query_row("SELECT mode FROM approval_modes WHERE agent=?", [agent], |r| r.get(0))
+        .optional()?
+        .unwrap_or_else(|| outside::MODE_ASK.to_owned()))
 }
 fn intersect(a: &Limit, b: &Limit) -> Limit {
     match (a, b) {
