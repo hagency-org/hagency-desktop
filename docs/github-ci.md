@@ -177,7 +177,7 @@ Compatible transport security updates pass the main CI and all five desktop
 builds. Formal 0.5.0 publishing is on hold: the Desktop lockfile still has five
 vulnerability matches, and the independently built pinned Octos workspace lock
 has 36. These counts are not proof of reachability for every advisory. The
-[release assessment](../dev-vibe/release-0.5.0/assessment.zh.md) records the actual
+[release assessment](release-0.5.0/assessment.zh.md) records the actual
 PDF/XML paths, feature boundaries, lock hashes and remaining upstream work.
 Neither cancelled installer run published a v0.5.0 tag or Release.
 

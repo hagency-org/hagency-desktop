@@ -5,8 +5,8 @@
 This OctoSense development branch preserves the current WeChat-style interface,
 English/Chinese support, Matrix Moments, web mini apps and Hagency integration.
 The native Octoscript mini-app host and Markdown/HTML editor are proposed in
-[ADR 0002](docs/adr/0002-octoscript-mini-app-authority.md). See the
-[development snapshot](docs/octosense-development.md) for validation and scope.
+[ADR 0002](adr/0002-octoscript-mini-app-authority.md); see also
+[agent chat overview](agent-chat.md).
 
 [![Robrix Matrix Chat](https://img.shields.io/matrix/robius-robrix%3Amatrix.org?server_fqdn=matrix.org&style=flat&logo=matrix&label=Robrix%20Matrix%20Chat&color=B7410E)](https://matrix.to/#/#robius-robrix:matrix.org)
 [![Project Robius Matrix Chat](https://img.shields.io/matrix/robius-general%3Amatrix.org?server_fqdn=matrix.org&style=flat&logo=matrix&label=Project%20Robius%20Matrix%20Chat&color=B7410E)](https://matrix.to/#/#robius:matrix.org)
@@ -241,7 +241,7 @@ Robrix has a few Cargo features that are off by default:
 * `tsp`: experimental support for TSP (Trust Spanning Protocol) wallets and identities.
 * `agent_chat`: support for the [hagency](https://github.com/hagency-org/hagency) / agent-chat
   coding-agent control plane: native owner-approval cards, agent badges, companion bridge-bot
-  invites, and workflow slash commands. See [docs/agent-chat.md](docs/agent-chat.md).
+  invites, and workflow slash commands. See [docs/agent-chat.md](agent-chat.md).
 
 ```sh
 cargo run --features agent_chat

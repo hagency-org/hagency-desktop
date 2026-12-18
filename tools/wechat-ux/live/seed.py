@@ -41,7 +41,7 @@ def main():
     parser.add_argument("--url", default="http://127.0.0.1:18120")
     parser.add_argument("--ssh", default=os.environ.get("ROBRIX_TEST_SSH"),
                         help="SSH destination for the isolated fixture server (or ROBRIX_TEST_SSH)")
-    parser.add_argument("--output", type=Path, default=Path("lab/wechat-ux/evidence/live/fixture.json"))
+    parser.add_argument("--output", type=Path, default=Path(".run/wechat-ux-live/fixture.json"))
     args = parser.parse_args()
     if args.output.exists():
         fixture = json.loads(args.output.read_text())

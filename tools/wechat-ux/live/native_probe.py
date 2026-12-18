@@ -234,7 +234,7 @@ class NativeApp:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--root", default="lab/wechat-ux/evidence/live")
+    parser.add_argument("--root", default=".run/wechat-ux-live")
     parser.add_argument("--port", type=int, default=8199)
     parser.add_argument("--startup-checks", type=int, default=3)
     args = parser.parse_args()

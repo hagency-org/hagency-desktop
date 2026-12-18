@@ -6,6 +6,9 @@
 /dist
 ## Private development profiles, logs and runtime credentials.
 /.run/
+/output
+/output/
+/lab/
 
 .vscode
 .DS_Store
