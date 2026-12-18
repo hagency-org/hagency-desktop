@@ -717,6 +717,12 @@ pub struct OwnerDashboard {
     pending_reveal: Option<LiveId>,
     #[rust]
     age_timer: Timer,
+    /// Hidden by its host: the age is not kept fresh until it is shown again.
+    #[rust]
+    hidden: bool,
+    /// Snapshots in a row that showed exactly what was shown.
+    #[rust]
+    unchanged_snapshots: u32,
     #[rust]
     sync_count: u64,
     #[rust]
@@ -756,7 +762,7 @@ impl Widget for OwnerDashboard {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        if self.age_timer.is_empty() {
+        if self.age_timer.is_empty() && !self.hidden {
             self.age_timer = cx.start_interval(AGE_REFRESH_SECONDS);
         }
         let width = cx.peek_walk_turtle(walk).size.x;
@@ -1779,12 +1785,34 @@ impl OwnerDashboardRef {
     /// owners are ignored (see [`SnapshotOutcome`]).
     pub fn set_snapshot_for_period(&self, cx: &mut Cx, snapshot: DashboardSnapshot, period: Option<UsagePeriod>) -> Option<SnapshotOutcome> {
         self.with(|d| {
+            // The same data read again: nothing to present anew (the age timer
+            // keeps the freshness line).
+            let same = d.state.shows_the_same(&snapshot, period, d.clock());
             let outcome = d.state.apply_snapshot(snapshot, period);
-            if outcome != SnapshotOutcome::Stale && outcome != SnapshotOutcome::WrongOwner {
+            d.unchanged_snapshots = if same && outcome == SnapshotOutcome::Applied { d.unchanged_snapshots.saturating_add(1) } else { 0 };
+            if !same && outcome != SnapshotOutcome::Stale && outcome != SnapshotOutcome::WrongOwner {
                 d.changed(cx);
             }
             outcome
         })
+    }
+
+    /// How many snapshots in a row showed exactly what was shown: a host may
+    /// ask less often while nothing changes.
+    pub fn unchanged_snapshots(&self) -> u32 {
+        self.borrow().map_or(0, |d| d.unchanged_snapshots)
+    }
+
+    /// The host shows or hides the dashboard. Hidden, its age timer stops;
+    /// shown again, it is presented at once with the current age.
+    pub fn set_shown(&self, cx: &mut Cx, shown: bool) {
+        self.with(|d| {
+            if d.hidden == !shown { return }
+            d.hidden = !shown;
+            cx.stop_timer(d.age_timer);
+            d.age_timer = Timer::empty();
+            if shown { d.sync(cx); }
+        });
     }
 
     pub fn connection_failed(&self, cx: &mut Cx, message: &str) {

@@ -3,6 +3,19 @@ use super::retained::{Retained, RetainedIdentity};
 use hagency_store::credential_vault::SecretStore;
 use std::collections::BTreeMap;
 
+/// How long a test waits for the copy of itself it started in a child
+/// process. A native test binary starts in a moment; under the Makepad JIT
+/// (which sets `MAKEPAD_RUN_LOADER` for the programs it runs) the child is a
+/// whole JIT process that loads the crate before it runs, which can take
+/// minutes on a cold cache.
+pub(crate) fn child_test_deadline() -> std::time::Duration {
+    if std::env::var_os("MAKEPAD_RUN_LOADER").is_some() {
+        std::time::Duration::from_secs(15 * 60)
+    } else {
+        std::time::Duration::from_secs(60)
+    }
+}
+
 /// Isolate global epoch/admission tests, bound their original child lifetime,
 /// and keep every filesystem side effect under a disposable profile.
 pub(crate) fn isolated_case(name: &str, marker: &str) -> bool {
@@ -24,7 +37,7 @@ pub(crate) fn isolated_case(name: &str, marker: &str) -> bool {
         .stderr(stderr.try_clone().unwrap())
         .spawn()
         .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + child_test_deadline();
     let mut timed_out = false;
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {

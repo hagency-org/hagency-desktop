@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use imbl::Vector;
 use makepad_widgets::*;
 use makepad_widgets::animator::Animate;
@@ -1071,6 +1072,8 @@ pub struct SpaceLobbyScreen {
     /// Cache of detailed children for each space we've fetched.
     /// Key is the space_id, value is the list of its direct children.
     #[rust] children_cache: HashMap<OwnedRoomId, Vector<SpaceRoom>>,
+    /// The sets of children last shown for each space, to pass over the same sets sent again.
+    #[rust] seen_children: HashMap<OwnedRoomId, (Arc<HashSet<OwnedRoomId>>, Arc<HashSet<OwnedRoomId>>)>,
 
     #[rust] session_epoch: u64,
     /// The set of space IDs that are currently expanded (showing their children).
@@ -1161,8 +1164,25 @@ impl Widget for SpaceLobbyScreen {
                         self.redraw(cx);
                     }
 
-                    // Handle a change to the set of children in this space or any of its child subspaces.
-                    Some(SpaceRoomListAction::UpdatedChildren { space_id, parent_chain, .. })
+                    // Handle a change to the children in this space or any of its child subspaces.
+                    Some(SpaceRoomListAction::UpdatedChildren { space_id, parent_chain, direct_child_rooms, direct_subspaces, .. })
+                        if self.space_name_id.as_ref().is_some_and(|sni|
+                            sni.room_id() == space_id
+                            || parent_chain.iter().any(|ancestor_id| sni.room_id() == ancestor_id)
+                        ) && !self.seen_children.get(space_id).is_some_and(|(rooms, subspaces)|
+                            // The same sets again (the list was asked for): already shown.
+                            Arc::ptr_eq(rooms, direct_child_rooms) && Arc::ptr_eq(subspaces, direct_subspaces)
+                        ) =>
+                    {
+                        self.seen_children.insert(space_id.clone(), (Arc::clone(direct_child_rooms), Arc::clone(direct_subspaces)));
+                        if let Some(sender) = &self.space_request_sender {
+                            let _ = sender.send(SpaceRequest::GetDetailedChildren {
+                                space_id: space_id.clone(),
+                                parent_chain: parent_chain.clone(),
+                            });
+                        }
+                    }
+                    Some(SpaceRoomListAction::ChildDetailsChanged { space_id, parent_chain })
                         if self.space_name_id.as_ref().is_some_and(|sni|
                             sni.room_id() == space_id
                             || parent_chain.iter().any(|ancestor_id| sni.room_id() == ancestor_id)
@@ -1919,6 +1939,7 @@ impl SpaceLobbyScreen {
 
         // Clear the main content until we receive the async space info responses.
         self.tree_entries.clear();
+        self.seen_children.clear();
         self.view.label(cx, ids!(header.space_info_row.space_info_label)).set_text(cx, "");
         // Also clear the avatar, so we don't show the previous space's avatar.
         self.space_avatar_state = AvatarState::Unknown;

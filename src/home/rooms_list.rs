@@ -159,10 +159,6 @@ script_mod! {
             mobile_rooms_list_entry := MobileRoomsListEntry {}
             empty := View {}
             status_label := mod.widgets.RoomsListStatusLabel {}
-            bottom_filler := View {
-                width: Fill,
-                height: 100.0,
-            }
         }
     }
 }
@@ -280,6 +276,29 @@ pub enum RoomsListUpdate {
 }
 
 static PENDING_ROOM_UPDATES: SegQueue<RoomsListUpdate> = SegQueue::new();
+
+/// Room-list batches in progress hold this for reading; the UI drains the queue only
+/// when it can take it for writing. One SDK batch moves a room as a Remove and then
+/// an Insert, with store reads between them: drained apart, the room vanished for a
+/// frame and the list was rebuilt twice.
+static ROOM_LIST_BATCHES: std::sync::LazyLock<Arc<tokio::sync::RwLock<()>>> =
+    std::sync::LazyLock::new(Arc::default);
+
+/// One room-list batch: its updates reach the UI together, once it ends.
+pub struct RoomsListBatch(Option<tokio::sync::OwnedRwLockReadGuard<()>>);
+impl Drop for RoomsListBatch {
+    fn drop(&mut self) {
+        // Released first: the UI woken here must be able to drain.
+        drop(self.0.take());
+        if !PENDING_ROOM_UPDATES.is_empty() {
+            SignalToUI::set_ui_signal();
+        }
+    }
+}
+/// Holds the UI's draining of room-list updates until the returned batch ends.
+pub async fn hold_rooms_list_updates() -> RoomsListBatch {
+    RoomsListBatch(Some(ROOM_LIST_BATCHES.clone().read_owned().await))
+}
 
 /// Enqueue a new room update for the list of all rooms
 /// and signals the UI that a new update is available to be handled.
@@ -608,12 +627,16 @@ impl ScriptHook for RoomsList {
 ///     which must implement the [`FilterableRoom`] trait.
 macro_rules! should_display_room {
     ($self:expr, $room_id:expr, $room:expr) => {
+        should_display_room!($self, $room_id, $room, $self.selected_space.as_ref()
+            .is_none_or(|space| $self.is_room_indirectly_in_space(space.room_id(), $room_id)))
+    };
+    // 4. `in_space: bool`: whether the room is in the selected space, if any.
+    ($self:expr, $room_id:expr, $room:expr, $in_space:expr) => {
         !$self.hidden_rooms.contains($room_id)
             && (!$self.display_filter.is_none() || !super::chat_actions::is_hidden($room_id))
             && ($self.display_filter)($room)
             && $self.bubble_selection.matches($room, $self.show_invites_in_unread_filters)
-            && $self.selected_space.as_ref()
-                .is_none_or(|space| $self.is_room_indirectly_in_space(space.room_id(), $room_id))
+            && $in_space
     };
 }
 
@@ -752,6 +775,8 @@ impl RoomsList {
 
     /// Handle all pending updates to the list of all rooms.
     fn handle_rooms_list_updates(&mut self, cx: &mut Cx) {
+        // A batch in progress signals again when it ends.
+        let Ok(drain) = ROOM_LIST_BATCHES.try_write() else { return };
         let mut num_updates: usize = 0;
         let mut needs_sort = false;
         let mut searchable_metadata_changed = false;
@@ -1289,6 +1314,7 @@ impl RoomsList {
                 }
             }
         }
+        drop(drain);
         if (needs_sort && self.sort_fn.is_none())
             || (searchable_metadata_changed && self.display_filter.is_some())
             || (num_updates > 0 && !self.bubble_selection.is_empty())
@@ -1407,11 +1433,15 @@ impl RoomsList {
         };
 
         let invited_rooms_ref = self.invited_rooms.borrow();
+        // The selected space's rooms, gathered once for the whole list.
+        let space_rooms = self.selected_space.as_ref()
+            .map(|space| rooms_in_space_graph(&self.space_map, space.room_id()));
+        let in_space = |room_id: &OwnedRoomId| space_rooms.as_ref().is_none_or(|rooms| rooms.contains(room_id));
 
         // If a sort function was provided, use it.
         if let Some(sort_fn) = self.sort_fn.as_deref() {
             let mut filtered_joined_rooms = self.all_joined_rooms.iter()
-                .filter(|&(room_id, room)| should_display_room!(self, room_id, room))
+                .filter(|&(room_id, room)| should_display_room!(self, room_id, room, in_space(room_id)))
                 .collect::<Vec<_>>();
             filtered_joined_rooms.sort_by(|(_, room_a), (_, room_b)| sort_fn(*room_a, *room_b));
             for (room_id, jr) in filtered_joined_rooms.into_iter() {
@@ -1419,7 +1449,7 @@ impl RoomsList {
             }
 
             let mut filtered_invited_rooms = invited_rooms_ref.iter()
-                .filter(|&(room_id, room)| should_display_room!(self, room_id, room))
+                .filter(|&(room_id, room)| should_display_room!(self, room_id, room, in_space(room_id)))
                 .collect::<Vec<_>>();
             filtered_invited_rooms.sort_by(|(_, room_a), (_, room_b)| sort_fn(*room_a, *room_b));
             for (room_id, _ir) in filtered_invited_rooms.into_iter() {
@@ -1430,11 +1460,11 @@ impl RoomsList {
         else {
             for room_id in &self.all_known_rooms_order {
                 if let Some(jr) = self.all_joined_rooms.get(room_id) {
-                    if should_display_room!(self, room_id, jr) {
+                    if should_display_room!(self, room_id, jr, in_space(room_id)) {
                         push_joined_room(room_id, jr);
                     }
                 } else if let Some(ir) = invited_rooms_ref.get(room_id) {
-                    if should_display_room!(self, room_id, ir)
+                    if should_display_room!(self, room_id, ir, in_space(room_id))
                         && !new_displayed_invited_rooms.contains(room_id)
                     {
                         new_displayed_invited_rooms.push(room_id.clone());
@@ -1479,12 +1509,11 @@ impl RoomsList {
             list.set_item_range(cx, 0, total);
             while let Some(index) = list.next_visible_item(cx) {
                 let Some(id) = rooms.get(index) else {
+                    // Past the last row nothing is drawn, which ends the list there.
                     if show_status && index == rooms.len() {
                         let item = list.item(cx, index, id!(status_label));
                         item.label(cx, ids!(label)).set_text(cx, &self.status);
                         item.draw_all(cx, &mut Scope::empty());
-                    } else {
-                        list.item(cx, index, id!(bottom_filler)).draw_all(cx, &mut Scope::empty());
                     }
                     continue;
                 };
@@ -1581,6 +1610,12 @@ impl RoomsList {
                 match self.space_map.entry(space_id.clone()) {
                     Entry::Occupied(mut occ) => {
                         let occ_mut = occ.get_mut();
+                        // The same sets again (the list was asked for): nothing to rebuild.
+                        if occ_mut.has_children(direct_child_rooms, direct_subspaces, *is_complete)
+                            && occ_mut.parent_chain == *parent_chain
+                        {
+                            return;
+                        }
                         occ_mut.parent_chain = parent_chain.clone();
                         occ_mut.set_children(direct_child_rooms, direct_subspaces, *is_complete);
                     }
@@ -1688,6 +1723,7 @@ impl RoomsList {
             }
             // Details-related space actions are handled by SpaceLobbyScreen, not RoomsList.
             SpaceRoomListAction::DetailedChildren { .. }
+            | SpaceRoomListAction::ChildDetailsChanged { .. }
             | SpaceRoomListAction::SpaceDetails(_) => { }
         }
     }
@@ -2182,11 +2218,9 @@ impl Widget for RoomsList {
                     item.label(cx, ids!(label)).set_text(cx, &self.status);
                     item.draw_all(cx, &mut scope);
                 }
-                // Draw a filler entry to take up space at the bottom of the portal list.
-                else {
-                    list.item(cx, portal_list_index, id!(bottom_filler))
-                        .draw_all(cx, &mut scope);
-                }
+                // Past the status label there is nothing: drawing nothing ends the
+                // list there, where a blank filler row would read as an empty room
+                // to assistive technology.
             }
         }
 
@@ -2374,12 +2408,38 @@ struct RoomCategoryIndexes {
 }
 
 impl SpaceMapValue {
+    /// Whether these are the sets it holds: a list sent again is the same `Arc`s.
+    fn has_children(&self, rooms: &Arc<HashSet<OwnedRoomId>>, subspaces: &Arc<HashSet<OwnedRoomId>>, complete: bool) -> bool {
+        self.has_all_children == complete
+            && Arc::ptr_eq(&self.direct_child_rooms, rooms)
+            && Arc::ptr_eq(&self.direct_subspaces, subspaces)
+    }
+
     fn set_children(&mut self, rooms: &Arc<HashSet<OwnedRoomId>>, subspaces: &Arc<HashSet<OwnedRoomId>>, complete: bool) {
         self.has_all_children = complete;
         if complete { self.cached_children = None; }
         self.direct_child_rooms = Arc::clone(rooms);
         self.direct_subspaces = Arc::clone(subspaces);
     }
+}
+
+/// Every room in `parent` and in the spaces within it: a room is in it exactly
+/// when `room_in_space_graph` says so. Walked once for a whole list, not per room.
+fn rooms_in_space_graph<'a>(graph: &'a HashMap<OwnedRoomId, SpaceMapValue>, parent: &'a OwnedRoomId) -> HashSet<&'a OwnedRoomId> {
+    let mut rooms = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut pending = vec![parent];
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) {continue;}
+        let Some(space) = graph.get(id) else {continue};
+        rooms.extend(space.direct_child_rooms.iter());
+        pending.extend(space.direct_subspaces.iter());
+        if let Some(saved) = &space.cached_children {
+            rooms.extend(saved.rooms.iter());
+            pending.extend(saved.subspaces.iter());
+        }
+    }
+    rooms
 }
 
 fn room_in_space_graph(graph: &HashMap<OwnedRoomId, SpaceMapValue>, parent: &OwnedRoomId, target: &OwnedRoomId) -> bool {
@@ -2416,5 +2476,67 @@ mod cached_space_tests {
         assert!(!room_in_space_graph(&graph, &a, &old));
         assert!(room_in_space_graph(&graph, &a, &fresh));
         assert!(graph[&b].has_all_children && graph[&b].cached_children.is_none());
+    }
+
+    #[test]
+    fn a_space_flattened_once_holds_exactly_the_rooms_found_one_by_one() {
+        let id = |id: &str| OwnedRoomId::try_from(id).unwrap();
+        let (a, b, c) = (id("!a:test"), id("!b:test"), id("!c:test"));
+        let rooms = ["!r1:test", "!r2:test", "!r3:test", "!r4:test", "!outside:test"].map(id);
+        let sets = |ids: &[&OwnedRoomId]| Arc::new(ids.iter().map(|id| (*id).clone()).collect::<HashSet<_>>());
+        // a holds r1 and b; b holds r2, c and (saved) r3 and a again; c holds r4; nothing holds outside.
+        let graph = HashMap::from([
+            (a.clone(), SpaceMapValue {direct_child_rooms: sets(&[&rooms[0]]), direct_subspaces: sets(&[&b]), ..Default::default()}),
+            (b.clone(), SpaceMapValue {direct_child_rooms: sets(&[&rooms[1]]), direct_subspaces: sets(&[&c]),
+                cached_children: Some(SavedSpace {rooms: HashSet::from([rooms[2].clone()]), subspaces: HashSet::from([a.clone()]), ..Default::default()}), ..Default::default()}),
+            (c.clone(), SpaceMapValue {direct_child_rooms: sets(&[&rooms[3]]), ..Default::default()}),
+        ]);
+        for parent in [&a, &b, &c, &id("!unknown:test")] {
+            let flat = rooms_in_space_graph(&graph, parent);
+            for room in &rooms {
+                assert_eq!(flat.contains(room), room_in_space_graph(&graph, parent, room), "{parent} {room}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_children_sent_again_are_known_by_their_pointers() {
+        let rooms = Arc::new(HashSet::from([OwnedRoomId::try_from("!r:test").unwrap()]));
+        let subspaces = Arc::new(HashSet::new());
+        let mut space = SpaceMapValue::default();
+        space.set_children(&rooms, &subspaces, false);
+        assert!(space.has_children(&rooms, &subspaces, false));
+        assert!(!space.has_children(&rooms, &subspaces, true));
+        assert!(!space.has_children(&Arc::new((*rooms).clone()), &subspaces, false), "equal sets rebuilt are a new list");
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use crate::utils::VecDiff;
+
+    #[tokio::test]
+    async fn a_moved_room_reaches_the_ui_as_one_batch() {
+        while PENDING_ROOM_UPDATES.pop().is_some() {}
+        let room: OwnedRoomId = "!moved:example.org".try_into().unwrap();
+        let batch = hold_rooms_list_updates().await;
+        enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(VecDiff::Remove { index: 3 }));
+        assert!(ROOM_LIST_BATCHES.try_write().is_err(), "the UI must not see the Remove alone");
+        enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(VecDiff::Insert { index: 0, value: room.clone() }));
+        drop(batch);
+        let _drain = ROOM_LIST_BATCHES.try_write().expect("an ended batch lets the UI drain");
+        assert!(matches!(PENDING_ROOM_UPDATES.pop(), Some(RoomsListUpdate::RoomOrderUpdate(VecDiff::Remove { index: 3 }))));
+        assert!(matches!(PENDING_ROOM_UPDATES.pop(), Some(RoomsListUpdate::RoomOrderUpdate(VecDiff::Insert { index: 0, value })) if value == room));
+        assert!(PENDING_ROOM_UPDATES.pop().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_batch_waits_while_the_ui_drains() {
+        let drain = ROOM_LIST_BATCHES.try_write().unwrap();
+        let mut next = Box::pin(hold_rooms_list_updates());
+        assert!(futures::FutureExt::now_or_never(&mut next).is_none(), "no batch opens mid-drain");
+        drop(drain);
+        let _batch = next.await;
     }
 }

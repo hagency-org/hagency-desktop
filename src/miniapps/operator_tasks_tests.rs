@@ -801,3 +801,71 @@ fn key_button_focus_drives_the_ring_and_the_face_mix() {
     assert_eq!(read(&mut cx, &button.draw_bg.draw_vars, "focus_ring"), 1.0, "icon button focus ring");
     assert_eq!(read(&mut cx, &button.draw_bg.draw_vars, "focus"), 0.0, "icon button keeps its face on focus");
 }
+
+/// My Agents (P0-13): a round reads at most 8 statuses at a time, draws once, and an
+/// unchanged re-read draws nothing; a hidden page arms no re-read and reads at once
+/// when shown again. Host replies are answered by the script; the result is drawn as
+/// a task title.
+#[test]
+fn my_agents_reads_in_bounded_rounds_and_only_while_shown() {
+    let source = include_str!("../../apps/hagency/bundle/main.splash");
+    let open = r#"
+let task_fixture_open=fn(){
+    let real_request=host.request let real_redraw=A.redraw
+    let calls=[] let draws=[0]
+    host.request=fn(service,args,done){calls.push({service:service args:args done:done answered:false})}
+    A.redraw=fn(){draws[0]=draws[0]+1}
+    let pending=fn(service){let out=[] for c in calls {if c.service==service && !c.answered {out.push(c)}} return out}
+    let answer=fn(c,reply){c.answered=true c.done(reply)}
+    let list=fn(){let rows=[] for i in 20 {rows.push({id:"l"+i displayName:"Bot "+i state:"active"})}
+        return {is_ok:true data:{protocol:"hagency-personal-settings-v1" items:rows nextAfter:nil}}}
+    let answer_statuses=fn(){let n=0 let open=pending("hagency.personal_agents.status")
+        while open.len()>0 {for c in open {answer(c,{is_ok:true data:{here:true agentId:c.args.id service:{state:"running"} chat:nil rooms:[]}}) n=n+1}
+            open=pending("hagency.personal_agents.status")}
+        return n}
+    H.ready=true H.busy=false H.command=nil H.session={account:"@owner:test" features:[]}
+    H.page="pool_agents" H.webRefresh.visible=true H.local_list=nil H.local_poll_armed=false
+    let r="poll"
+    A.load_local_list()
+    answer(pending("hagency.personal_agents.list")[0],list())
+    r=r+" first:"+pending("hagency.personal_agents.status").len()
+    let before=draws[0]
+    r=r+" statuses:"+answer_statuses()+" draws:"+(draws[0]-before)
+    H.local_poll_armed=false
+    A.load_local_list()
+    answer(pending("hagency.personal_agents.list")[0],list())
+    before=draws[0]
+    r=r+" reread:"+answer_statuses()+" redraws:"+(draws[0]-before)
+    A.web_visibility(false)
+    H.local_poll_armed=false
+    A.local_poll_arm()
+    r=r+" hidden_armed:"+(if H.local_poll_armed {"yes"} else {"no"})
+    A.web_visibility(true)
+    r=r+" shown_lists:"+pending("hagency.personal_agents.list").len()
+    host.request=real_request A.redraw=real_redraw
+    H.page="operator_tasks" H.task_filters_open=false
+    H.task_page={supported:true tasks:[{id:"task_a" title:r status:"created" priority:"p1" assignee:nil updatedAt:"old"}] nextOffset:nil}
+    A.redraw()
+}
+"#;
+    fn find_poll(widget: &WidgetRef, found: &mut Vec<String>) {
+        let text = widget.text();
+        if text.starts_with("poll") {
+            found.push(text);
+        }
+        widget.children(&mut |_, child| find_poll(&child, found));
+    }
+    let (mut cx, card) = fixture_with_open(source, open);
+    draw_card(&mut cx, &card);
+    let mut found = Vec::new();
+    card.borrow()
+        .unwrap()
+        .view
+        .children(&mut |_, child| find_poll(&child, &mut found));
+    assert_eq!(
+        found.first().map(String::as_str),
+        Some("poll first:8 statuses:20 draws:1 reread:20 redraws:0 hidden_armed:no shown_lists:1"),
+        "{found:?}"
+    );
+    card.set_text(&mut cx, "");
+}

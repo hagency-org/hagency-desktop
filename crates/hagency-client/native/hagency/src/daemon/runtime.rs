@@ -1264,15 +1264,16 @@ impl Runtime for OwnerRuntime {
                 period: period.unwrap_or(UsagePeriod::Day),
                 utc_offset_minutes: 0,
             };
-            let query_telemetry=telemetry.clone();
-            let parts = if let Some(telemetry) = telemetry {
+            // One read for the whole snapshot: the hot ledger is copied and the
+            // store opened once, not for parts, personal rows and each report.
+            let (parts, usage_breakdown) = if let Some(telemetry) = telemetry {
                 tokio::task::spawn_blocking(move || {
+                    let Ok(view) = telemetry.view() else { return (None, None) };
                     let at=now_ms();
-                    let parts=telemetry.parts(at, options)?;
-                    let personal=telemetry.personal_resources(at, options)?;
-                    Ok::<_, crate::native_owner::TelemetryError>((parts,personal))
-                }).await.ok().and_then(Result::ok)
-            } else { None };
+                    let parts=view.parts(at, options).ok().map(|parts| { let personal=view.personal_resources(&parts); (parts,personal) });
+                    (parts, super::snapshot_query::breakdown(&view,at,options,filter).ok())
+                }).await.unwrap_or_default()
+            } else { (None, None) };
             let (parts,personal)=parts.map(|(parts,personal)|(Some(parts),personal)).unwrap_or_default();
             resources.extend(personal);
             if let Some(parts) = &parts {
@@ -1284,22 +1285,15 @@ impl Runtime for OwnerRuntime {
                     }
                 }
             }
-            let mut snapshot=SnapshotParts {
+            SnapshotParts {
                 inventory_available,
                 inventory_complete,
-                usage_breakdown:None,
+                usage_breakdown,
                 accounts: parts.as_ref().map(|p| p.accounts.clone()).unwrap_or_default(),
                 resources,
                 usage: parts.map(|p| p.usage),
                 activities: lock(&self.inner.events).iter().rev().cloned().collect(),
-            };
-            if let Some(telemetry)=query_telemetry {
-                snapshot=tokio::task::spawn_blocking(move||{
-                    let _=super::snapshot_query::apply(&telemetry,&mut snapshot,now_ms(),options,filter);
-                    snapshot
-                }).await.unwrap_or_default();
             }
-            snapshot
         })
     }
 

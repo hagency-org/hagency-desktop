@@ -15,7 +15,7 @@ mod shutdown;
 pub mod telemetry;
 pub use telemetry::{
     AttachReport, ExecutionPath, OwnerTelemetry, ResourceTelemetry, RuntimeCapability, Support,
-    TelemetryError, TelemetryParts, TelemetryStatus,
+    TelemetryError, TelemetryParts, TelemetryStatus, TelemetryView,
 };
 pub use managed_agent_matrix_transport::{ManagedAgentMatrixTransport, ManagedMatrixProgress};
 pub use managed_agent_transport::{ManagedAgentProgress, ManagedAgentTransport};
@@ -1913,6 +1913,14 @@ impl NativeOwner {
                 "Matrix account is no longer current; retiring local execution"
             );
             let _ = self.suspend().await;
+        } else if error.code == "matrix_authorization_unavailable" {
+            // The Matrix authorization is being renewed, as it is when the
+            // access token expires: the command fails and the next one retries.
+            tracing::info!(
+                stage,
+                code = %error.code,
+                "Matrix authorization is being renewed; this command will not run"
+            );
         } else {
             // Everything else says nothing about the account: the server was
             // unreachable or refused, its answer was unreadable, a device

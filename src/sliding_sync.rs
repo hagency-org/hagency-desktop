@@ -263,6 +263,19 @@ async fn login(
             // Reauthentication uses the same account's store and device so
             // password login does not throw away its E2EE keys.
             let destination = crate::login::homeserver::login_server(&cli.user_id, cli.homeserver.as_deref())?;
+            // Ask how the server signs in before a device store or a credential
+            // store entry exists: an attempt it refuses then leaves nothing behind.
+            let mut discovery = Client::builder().server_name_or_homeserver_url(&destination)
+                .request_config(RequestConfig::new().timeout(Duration::from_secs(60)));
+            if let Some(proxy) = cli.proxy.as_ref() {
+                discovery = discovery.proxy(proxy.clone());
+            }
+            let methods = crate::login::homeserver::login_methods(&discovery.build().await?).await?;
+            if !methods.password {
+                bail!("Hagency signs in through your browser; it does not accept a password, \
+                    whether typed in or given on the command line. Start Hagency without a user name \
+                    and password and choose Continue in browser.");
+            }
             let existing_user = if !cli.user_id.starts_with('@') {
                 crate::accounts::saved().into_iter().find(|account|
                     account.user_id.localpart() == cli.user_id
@@ -298,10 +311,6 @@ async fn login(
                 title: "Authenticating".into(),
                 status: format!("Logging in as {}...", cli.user_id),
             });
-            let methods = crate::login::homeserver::login_methods(&client).await?;
-            if !methods.password {
-                bail!("This server does not offer password sign-in. Use Continue in browser if SSO is available.");
-            }
             let identifier = crate::login::homeserver::password_identifier(&cli.user_id)?;
             let auth = client.matrix_auth();
             let mut builder = auth.login_identifier(identifier, &cli.password);
@@ -4155,15 +4164,23 @@ fn seen_events(items: &Vector<Arc<TimelineItem>>, first: usize) -> impl Iterator
 
 /// Whom the messages of `items` from index `first` on are for, as this
 /// timeline reads them (`addressing::read`), kept while `reader` runs; from
-/// index 0, every message it holds. True when the card or the notice of one
-/// of those that changed may now show or offer something else.
-fn note_addressing(reader: &CopyReader, room_id: &RoomId, items: &Vector<Arc<TimelineItem>>, first: usize) -> bool {
+/// index 0, every message it holds. `front`: the first that many items are
+/// the only change (back pagination), so only those are read. True when the
+/// card or the notice of one of those that changed may now show or offer
+/// something else.
+fn note_addressing(reader: &CopyReader, room_id: &RoomId, items: &Vector<Arc<TimelineItem>>, first: usize, front: usize) -> bool {
     use crate::hagency::{addressing, resend_offers};
-    let read: Vec<_> = items.iter().skip(first).filter_map(|item| item.as_event())
-        .filter_map(|event| Some((event.event_id()?.to_string(), addressing::read(event))))
-        .collect();
-    addressing::note(reader.0, room_id.as_str(), read, first == 0).iter()
-        .any(|event| resend_offers::awaits_addressing(room_id.as_str(), event))
+    let read_from = |items: &mut dyn Iterator<Item = &Arc<TimelineItem>>| -> Vec<_> {
+        items.filter_map(|item| item.as_event())
+            .filter_map(|event| Some((event.event_id()?.to_string(), addressing::read(event))))
+            .collect()
+    };
+    let front_only = (first == 0 && front > 0).then(|| {
+        let held = items.iter().skip(front).filter_map(|item| Some(item.as_event()?.event_id()?.to_string())).collect();
+        addressing::note_front(reader.0, room_id.as_str(), read_from(&mut items.iter().take(front)), held)
+    }).flatten();
+    let changed = front_only.unwrap_or_else(|| addressing::note(reader.0, room_id.as_str(), read_from(&mut items.iter().skip(first)), first == 0));
+    changed.iter().any(|event| resend_offers::awaits_addressing(room_id.as_str(), event))
 }
 
 /// Messages of the user's own that were sent again for an earlier one: the
@@ -4294,7 +4311,7 @@ async fn note_first_copies(timeline: &Timeline, thread: Option<OwnedEventId>, it
     };
     note_sent_again_by(room_id, seen_events(items, 0));
     note_queued_copies(room_id, queued_contents(&queued));
-    note_addressing(&reader, room_id, items, 0);
+    note_addressing(&reader, room_id, items, 0, 0);
     reader.ready();
     // The cards and the notice offer what this timeline's messages offer now.
     Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
@@ -4843,19 +4860,34 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
                 cli.homeserver.as_deref(),
             )
         );
-        log!("Trying to restore session for user: {:?}",
-            specified_username.as_ref().or(most_recent_user_id.as_ref())
-        );
-        match restore_previous_login(specified_username.or(most_recent_user_id)).await {
+        let restore_user = specified_username.or(most_recent_user_id);
+        // A first start, or an account named on the command line that was
+        // never saved here, has nothing to restore: that is not a failure.
+        let restored = match restore_user.as_ref()
+            .filter(|user| persistence::session_file_path(user).exists())
+        {
+            Some(user) => {
+                log!("Trying to restore session for user: {user}");
+                restore_previous_login(restore_user.clone()).await.map_err(Some)
+            }
+            None => {
+                log!("No saved session to restore for {restore_user:?}");
+                Err(None)
+            }
+        };
+        match restored {
             Ok(session) => Some(session),
             Err(e) => {
-                let status_err = if crate::login::homeserver::discovery_unavailable(&e) {
-                    crate::i18n::tr("The sign-in server is temporarily unavailable. Select your saved account to retry.")
-                } else {
-                    "Could not restore previous user session.\n\nPlease login again."
-                };
-                log!("{status_err} Error: {e:?}");
-                Cx::post_action(LoginAction::LoginFailure(status_err.to_string()));
+                if let Some(e) = e {
+                    let status_err = if crate::login::homeserver::discovery_unavailable(&e) {
+                        crate::i18n::tr("The sign-in server is temporarily unavailable. Select your saved account to retry.")
+                    } else {
+                        "Could not restore previous user session.\n\nPlease login again."
+                    };
+                    // `{:#}` gives the cause chain without the backtrace.
+                    log!("{status_err} Error: {e:#}");
+                    Cx::post_action(LoginAction::LoginFailure(status_err.to_string()));
+                }
 
                 if cli_has_valid_username_password && let Ok(cli) = &cli_parse_result {
                     log!("Attempting auto-login from CLI arguments as user '{}'...", cli.user_id);
@@ -5054,6 +5086,10 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
         }
         apply_sync_service_desired_state("initial Matrix sync startup").await;
 
+        // Bounds each cached media row, so a cache read needs no bound on the whole database.
+        if let Err(e) = client.media().set_media_retention_policy(crate::media_cache_reader::retention_policy()).await {
+            warning!("Could not set the media cache's retention policy: {e}");
+        }
         // Subscribe before enabling the send queue so we get ALL the updates possible,
         // especially for pending messages that were not yet sent.
         subscriber_task_handles.push(handle_send_queue_subscriber(client.clone()));
@@ -5321,6 +5357,16 @@ async fn room_list_service_loop(room_list_service: Arc<RoomListService>) -> Resu
 
     pin_mut!(room_diff_stream);
     while let Some(batch) = room_diff_stream.next().await {
+        // A batch that moves a room removes it and inserts it again: the UI applies such a
+        // batch at once, so the room never vanishes. Others (the first load) still stream in.
+        let moves_rooms = batch.iter().any(|diff| matches!(diff,
+            VectorDiff::Remove { .. } | VectorDiff::PopFront | VectorDiff::PopBack
+        ));
+        let rooms_list_batch = if moves_rooms {
+            Some(crate::home::rooms_list::hold_rooms_list_updates().await)
+        } else {
+            None
+        };
         let mut peekable_diffs = batch.into_iter().peekable();
         while let Some(diff) = peekable_diffs.next() {
             let is_reset = matches!(diff, VectorDiff::Reset { .. });
@@ -5480,6 +5526,7 @@ async fn room_list_service_loop(room_list_service: Arc<RoomListService>) -> Resu
             }
         }
 
+        drop(rooms_list_batch);
         // `set_room_subscriptions()` replaces the whole subscription set rather than adding to it,
         // so hand it every room we still want, but ONLY when that set changes.
         // We use a set type for comparison, not a list, because rooms continuously get reordered.
@@ -6119,6 +6166,18 @@ fn handle_session_changes(client: Client) -> JoinHandle<()> {
 const SEND_QUEUE_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// What a queued send request was for.
+/// Whether a send-queue echo uploads media first (an attachment, also in a thread).
+fn uploads_media(content: &LocalEchoContent) -> bool {
+    let LocalEchoContent::Event { serialized_event, .. } = content else { return false };
+    matches!(
+        serialized_event.deserialize(),
+        Ok(AnyMessageLikeEventContent::RoomMessage(msg)) if matches!(
+            msg.msgtype,
+            MessageType::Image(_) | MessageType::Video(_) | MessageType::File(_) | MessageType::Audio(_)
+        )
+    )
+}
+
 enum LocalSendKind {
     Message,
     ThreadMessage,
@@ -6136,11 +6195,18 @@ enum LocalSendKind {
 fn handle_send_queue_subscriber(client: Client) -> JoinHandle<()> {
     let mut updates = client.send_queue().subscribe();
     crate::account_session::spawn(async move {
+        // Media uploads this session's queue holds: the cache reader trusts the
+        // retention policy's per-file cap only while none is in flight.
+        let mut uploads: HashSet<OwnedTransactionId> = HashSet::new();
         // Failed edits, reactions, and deletions from a previous run would block their room's queue.
         match client.send_queue().local_echoes().await {
-            Ok(echoes) => for (_, echoes) in echoes { cancel_hidden_failed_sends(echoes).await },
+            Ok(echoes) => for (_, echoes) in echoes {
+                uploads.extend(echoes.iter().filter(|echo| uploads_media(&echo.content)).map(|echo| echo.transaction_id.clone()));
+                cancel_hidden_failed_sends(echoes).await
+            },
             Err(e) => warning!("Couldn't check for previously failed send requests: {e}"),
         }
+        crate::media_cache_reader::note_own_uploads(uploads.len(), false);
         let mut kinds: HashMap<OwnedTransactionId, LocalSendKind> = HashMap::new();
         // The time when a room's queue should be woken up after a recoverable failure.
         let mut reenable_at: HashMap<OwnedRoomId, Instant> = HashMap::new();
@@ -6158,6 +6224,10 @@ fn handle_send_queue_subscriber(client: Client) -> JoinHandle<()> {
                 }) {
                     Ok(SendQueueUpdate { room_id, update }) => match update {
                         RoomSendQueueUpdate::NewLocalEvent(echo) => {
+                            if uploads_media(&echo.content) {
+                                uploads.insert(echo.transaction_id.clone());
+                                crate::media_cache_reader::note_own_uploads(uploads.len(), false);
+                            }
                             let kind = match echo.content {
                                 LocalEchoContent::Event { serialized_event, .. } => match serialized_event.deserialize() {
                                     Ok(AnyMessageLikeEventContent::RoomMessage(msg)) => match msg.msgtype {
@@ -6177,6 +6247,9 @@ fn handle_send_queue_subscriber(client: Client) -> JoinHandle<()> {
                         RoomSendQueueUpdate::SentEvent { transaction_id, .. }
                         | RoomSendQueueUpdate::CancelledLocalEvent { transaction_id } => {
                             kinds.remove(&transaction_id);
+                            if uploads.remove(&transaction_id) {
+                                crate::media_cache_reader::note_own_uploads(uploads.len(), true);
+                            }
                         }
                         RoomSendQueueUpdate::SendError { transaction_id, error, is_recoverable } => {
                             if is_recoverable {
@@ -6226,6 +6299,15 @@ fn handle_send_queue_subscriber(client: Client) -> JoinHandle<()> {
                     },
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         warning!("Send queue update receiver lagged and we missed {n} messages.");
+                        // Uploads may have started or ended unseen: count them again.
+                        match client.send_queue().local_echoes().await {
+                            Ok(echoes) => uploads = echoes.values().flatten()
+                                .filter(|echo| uploads_media(&echo.content))
+                                .map(|echo| echo.transaction_id.clone())
+                                .collect(),
+                            Err(e) => warning!("Couldn't count the send queue's uploads: {e}"),
+                        }
+                        crate::media_cache_reader::note_own_uploads(uploads.len(), true);
                         if !is_offline() && sync_service_desired_running() {
                             reenable_all_at = Some(Instant::now() + SEND_QUEUE_RETRY_DELAY);
                         }
@@ -7385,6 +7467,8 @@ async fn timeline_subscriber_handler(
             // the (index, percent) of the last upload progress tick in this batch
             let mut latest_progress_updates = None;
             let mut num_progress_updates = 0;
+            // How many items were pushed at the front (back pagination).
+            let mut num_pushed_front = 0;
 
             for diff in batch {
                 num_updates += 1;
@@ -7411,6 +7495,7 @@ async fn timeline_subscriber_handler(
                         }
 
                         clear_cache = true;
+                        num_pushed_front += 1;
                         timeline_items.push_front(value);
                     }
                     VectorDiff::PushBack { value } => {
@@ -7531,7 +7616,9 @@ async fn timeline_subscriber_handler(
                     // and show what they say of a message that this timeline
                     // has now read whom it is for.
                     let sent_again = note_sent_again_by(&room_id, seen_events(&timeline_items, first));
-                    if note_addressing(&copies, &room_id, &timeline_items, first) || sent_again {
+                    // A batch of back pagination alone reads only the items it added.
+                    let front = if num_pushed_front == num_updates { num_pushed_front } else { 0 };
+                    if note_addressing(&copies, &room_id, &timeline_items, first, front) || sent_again {
                         Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
                     }
                 }

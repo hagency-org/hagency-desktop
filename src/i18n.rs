@@ -1,11 +1,10 @@
 //! UI translations only. Message bodies, names, IDs and wire content are never translated.
 use std::{
     collections::BTreeMap,
-    sync::{
-        OnceLock,
-        atomic::{AtomicU8, Ordering},
-    },
+    sync::OnceLock,
 };
+#[cfg(not(test))]
+use std::sync::atomic::{AtomicU8, Ordering};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -35,14 +34,11 @@ impl Language {
         }
     }
 }
+#[cfg(not(test))]
 static LANGUAGE: OnceLock<AtomicU8> = OnceLock::new();
+#[cfg(not(test))]
 fn language_cell() -> &'static AtomicU8 {
     LANGUAGE.get_or_init(|| {
-        // Unit tests see the English UI whatever language the person picked:
-        // they never read the real data folder's `ui-language.json`.
-        if cfg!(test) {
-            return AtomicU8::new(Language::English.index() as u8);
-        }
         let language: Language = std::fs::read(crate::app_data_dir().join("ui-language.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -50,8 +46,22 @@ fn language_cell() -> &'static AtomicU8 {
         AtomicU8::new(language.index() as u8)
     })
 }
+#[cfg(test)]
+std::thread_local! {
+    // Unit tests default to English regardless of the host user's
+    // `ui-language.json`, and isolate locale overrides per test thread so
+    // parallel tests never race on process-global UI language state.
+    static TEST_LANGUAGE: std::cell::Cell<Language> = const { std::cell::Cell::new(Language::English) };
+}
 pub fn language() -> Language {
-    Language::from_index(language_cell().load(Ordering::Relaxed) as usize)
+    #[cfg(not(test))]
+    {
+        Language::from_index(language_cell().load(Ordering::Relaxed) as usize)
+    }
+    #[cfg(test)]
+    {
+        TEST_LANGUAGE.with(std::cell::Cell::get)
+    }
 }
 fn catalog() -> &'static BTreeMap<String, String> {
     static CATALOG: OnceLock<BTreeMap<String, String>> = OnceLock::new();
@@ -269,22 +279,27 @@ pub fn set_language(cx: &mut makepad_widgets::Cx, language: Language) -> anyhow:
     if language == self::language() {
         return Ok(());
     }
-    use std::io::Write;
-    std::fs::create_dir_all(crate::app_data_dir())?;
-    let path = crate::app_data_dir().join("ui-language.json");
-    let temporary = path.with_extension("tmp");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
+    #[cfg(not(test))]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        use std::io::Write;
+        std::fs::create_dir_all(crate::app_data_dir())?;
+        let path = crate::app_data_dir().join("ui-language.json");
+        let temporary = path.with_extension("tmp");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(&serde_json::to_vec(&language)?)?;
+        file.sync_all()?;
+        std::fs::rename(temporary, path)?;
+        language_cell().store(language.index() as u8, Ordering::Relaxed);
     }
-    let mut file = options.open(&temporary)?;
-    file.write_all(&serde_json::to_vec(&language)?)?;
-    file.sync_all()?;
-    std::fs::rename(temporary, path)?;
-    language_cell().store(language.index() as u8, Ordering::Relaxed);
+    #[cfg(test)]
+    TEST_LANGUAGE.with(|cell| cell.set(language));
     // Makepad's Rebake reruns DSL expressions while preserving imperative
     // widget state, including focused text inputs and unsent drafts.
     cx.request_live_edit();
@@ -378,5 +393,15 @@ mod tests {
             Language::Chinese
         );
         assert!(serde_json::from_str::<Language>("\"unsupported\"").is_err());
+    }
+    #[test]
+    fn test_language_is_isolated_per_thread() {
+        let mut cx = makepad_widgets::Cx::new(Box::new(|_, _| {}));
+        set_language(&mut cx, Language::Chinese).unwrap();
+        assert_eq!(language(), Language::Chinese);
+        let other = std::thread::spawn(language).join().unwrap();
+        assert_eq!(other, Language::English);
+        set_language(&mut cx, Language::English).unwrap();
+        assert_eq!(language(), Language::English);
     }
 }

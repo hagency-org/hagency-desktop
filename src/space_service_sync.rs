@@ -819,17 +819,25 @@ async fn space_room_list_loop(
     // This makes it very cheap & fast to repeatedly handle `GetChildren` requests.
     let mut cached_hash_sets = space_children_to_hash_sets(&all_rooms_in_space);
     let epoch = crate::account_session::epoch();
+    let is_complete = || matches!(space_room_list.pagination_state(), SpaceRoomListPaginationState::Idle { end_reached: true });
     // Sends the latest sets of this space's children, and whether we've fetched all of them.
-    let post_updated_children = |(rooms, subspaces): &(Arc<HashSet<OwnedRoomId>>, Arc<HashSet<OwnedRoomId>>)| {
+    let post_updated_children = |(rooms, subspaces): &(Arc<HashSet<OwnedRoomId>>, Arc<HashSet<OwnedRoomId>>), is_complete: bool| {
         Cx::post_action(SpaceRoomListAction::UpdatedChildren {
             epoch,
             space_id: space_id.clone(),
             parent_chain: parent_chain.clone(),
             direct_child_rooms: Arc::clone(rooms),
             direct_subspaces: Arc::clone(subspaces),
-            is_complete: matches!(space_room_list.pagination_state(), SpaceRoomListPaginationState::Idle { end_reached: true }),
+            is_complete,
         })
     };
+    // The same children, of which something else changed (a name, a member count).
+    let post_child_details_changed = || Cx::post_action(SpaceRoomListAction::ChildDetailsChanged {
+        space_id: space_id.clone(),
+        parent_chain: parent_chain.clone(),
+    });
+    // Whether the UI last got a complete list: unchanged children are not sent again.
+    let mut posted_complete = None;
 
 
     loop { tokio::select! {
@@ -843,8 +851,9 @@ async fn space_room_list_loop(
                 SpaceRoomListRequest::GetChildren => {
                     // Requests are handled before room updates, so we apply any pending room updates first
                     // (ignoring tokio's coop budget, which could hide them) so we don't send outdated children.
+                    let mut details_changed = false;
                     if let Some(Some(batch)) = tokio::task::coop::unconstrained(space_room_stream.next()).now_or_never() {
-                        apply_space_room_diffs(
+                        details_changed = !apply_space_room_diffs(
                             batch,
                             &mut all_rooms_in_space,
                             &space_id,
@@ -854,7 +863,10 @@ async fn space_room_list_loop(
                             &mut cached_hash_sets,
                         );
                     }
-                    post_updated_children(&cached_hash_sets);
+                    let complete = is_complete();
+                    posted_complete = Some(complete);
+                    post_updated_children(&cached_hash_sets, complete);
+                    if details_changed { post_child_details_changed(); }
                 }
                 SpaceRoomListRequest::GetDetailedChildren => {
                     Cx::post_action(SpaceRoomListAction::DetailedChildren {
@@ -903,7 +915,7 @@ async fn space_room_list_loop(
         // Handle updates to the list of rooms and subspaces in this space.
         batch_opt = space_room_stream.next() => {
             let Some(batch) = batch_opt else { break };
-            apply_space_room_diffs(
+            let changed = apply_space_room_diffs(
                 batch,
                 &mut all_rooms_in_space,
                 &space_id,
@@ -912,7 +924,13 @@ async fn space_room_list_loop(
                 &request_sender,
                 &mut cached_hash_sets,
             );
-            post_updated_children(&cached_hash_sets);
+            let complete = is_complete();
+            if changed || posted_complete != Some(complete) {
+                posted_complete = Some(complete);
+                post_updated_children(&cached_hash_sets, complete);
+            } else {
+                post_child_details_changed();
+            }
         }
     } }
 }
@@ -921,6 +939,7 @@ async fn space_room_list_loop(
 ///
 /// We only rebuild the cached sets of the space's children if they changed,
 /// so that receivers can tell nothing changed by comparing their pointers.
+/// Returns whether they changed.
 fn apply_space_room_diffs(
     batch: Vec<VectorDiff<SpaceRoom>>,
     all_rooms_in_space: &mut Vector<SpaceRoom>,
@@ -929,7 +948,7 @@ fn apply_space_room_diffs(
     known_subspaces: &mut HashSet<OwnedRoomId>,
     request_sender: &UnboundedSender<SpaceRequest>,
     cached_hash_sets: &mut (Arc<HashSet<OwnedRoomId>>, Arc<HashSet<OwnedRoomId>>),
-) {
+) -> bool {
     let mut are_children_changed = false;
     for diff in batch {
         // Manually inspect any diff that could result in new space room(s),
@@ -962,9 +981,15 @@ fn apply_space_room_diffs(
         diff.apply(all_rooms_in_space);
     }
     if are_children_changed {
-        // Here: children have changed, so we re-calculate the sets of child rooms and subspaces.
-        *cached_hash_sets = space_children_to_hash_sets(all_rooms_in_space);
+        // Here: children may have changed (a room moved is removed and inserted again),
+        // so we re-calculate the sets of child rooms and subspaces, and keep the old ones if equal.
+        let (rooms, subspaces) = space_children_to_hash_sets(all_rooms_in_space);
+        are_children_changed = *rooms != *cached_hash_sets.0 || *subspaces != *cached_hash_sets.1;
+        if are_children_changed {
+            *cached_hash_sets = (rooms, subspaces);
+        }
     }
+    are_children_changed
 }
 
 /// Finds nested/subspaces within a list of space rooms and submits a request
@@ -1031,6 +1056,11 @@ pub enum SpaceRoomListAction {
         /// The nested subspaces (only spaces) directly within this space.
         direct_subspaces: Arc<HashSet<OwnedRoomId>>,
     },
+    /// Something about the direct children of the given space changed, not which they are.
+    ChildDetailsChanged {
+        space_id: OwnedRoomId,
+        parent_chain: ParentChain,
+    },
     /// The state of the background pagination process that was fetching the list
     /// of rooms in the given space has changed.
     PaginationState {
@@ -1081,6 +1111,12 @@ impl std::fmt::Debug for SpaceRoomListAction {
                     .field("num_direct_child_rooms", &direct_child_rooms.len())
                     .field("num_direct_subspaces", &direct_subspaces.len())
                     .field("is_complete", is_complete)
+                    .finish()
+            }
+            SpaceRoomListAction::ChildDetailsChanged { space_id, parent_chain } => {
+                f.debug_struct("SpaceRoomListAction::ChildDetailsChanged")
+                    .field("space_id", space_id)
+                    .field("parent_chain", &parent_chain)
                     .finish()
             }
             SpaceRoomListAction::PaginationState { space_id, parent_chain, state } => {

@@ -263,7 +263,7 @@ script_mod! {
                 consent_account := mod.widgets.ArticleLabel {draw_text.text_style: theme.font_bold{font_size: (16 * mod.widgets.RINX_TEXT_SCALE)}}
                 mod.widgets.ArticleLabel {text: #(crate::i18n::tr("This app requests permission to:")) i18n_text: "This app requests permission to:"}
                 mod.widgets.ArticleLabel {text: #(crate::i18n::tr("• Save your drafts and selected images on this device\n\n• Upload images and publish only after confirmation\n\n• Update or withdraw your own articles after confirmation")) i18n_text: "• Save your drafts and selected images on this device\n\n• Upload images and publish only after confirmation\n\n• Update or withdraw your own articles after confirmation"}
-                mod.widgets.ArticleLabel {text: #(crate::i18n::tr("Your password and session token stay with Rinx. Permission expires when you close this app or after one hour.")) i18n_text: "Your password and session token stay with Rinx. Permission expires when you close this app or after one hour." draw_text.color: mod.widgets.RINX_MUTED}
+                mod.widgets.ArticleLabel {text: #(crate::i18n::tr("Your password and session token stay with Hagency. Permission expires when you close this app or after one hour.")) i18n_text: "Your password and session token stay with Hagency. Permission expires when you close this app or after one hour." draw_text.color: mod.widgets.RINX_MUTED}
             }
             mod.widgets.ArticleActions {
                 article_cancel := mod.widgets.ArticleButton {draw_icon +: {svg: ICON_CLOSE}}
@@ -820,6 +820,21 @@ pub struct ArticlePanel {
     #[rust] publish_flow: bool,
     /// The chat chosen to publish to, as an index into `rooms`.
     #[rust] publish_choice: Option<usize>,
+    /// Bumped whenever the document's content may have changed, so the native
+    /// preview can tell an unchanged document without serializing and hashing it.
+    #[rust] content_rev: u64,
+    /// The cheap inputs `native_preview_key` was last derived from.
+    #[rust] native_preview_rev: String,
+    /// What `draw_walk` last applied to the paper and side panels: re-applying the
+    /// same values on every draw asks for another frame and keeps the app drawing.
+    #[rust] applied_frame: Option<(bool, Option<u64>)>,
+    /// The inputs the writing view's layout was last applied for.
+    #[rust] applied_writer_layout: String,
+    /// Debounces the image scan while the block editor is typed into.
+    #[rust] preview_images_timer: Timer,
+    /// The style each writing-preview row last received, by row and template; styling a
+    /// row again on every draw would ask for another frame.
+    #[rust] write_preview_styled: std::collections::HashMap<(usize, LiveId), String>,
 }
 
 /// The rendered image ids of a block that holds only images (at least two), such as
@@ -1008,6 +1023,7 @@ impl ArticlePanel {
         storage::save_document_with_source(crate::app_data_dir(), grant, &imported, None)?;
         self.checkpoint();
         self.doc = imported;
+        self.bump_content();
         self.library.clear_source(&self.doc.id);
         self.dirty = false;
         self.operation = None;
@@ -1072,6 +1088,24 @@ impl ArticlePanel {
         };
         let source = mode != WriteMode::Preview;
         let preview = mode != WriteMode::Source;
+        // Every value below is applied only when one of its inputs changed: applying the
+        // same style again on each draw asks for another frame, so the app never idles.
+        let key = format!(
+            "{wide}:{mode:?}:{}:{}:{:?}:{}:{}:{}:{:?}:{:?}:{}",
+            self.viewport_width.to_bits(), self.write_themes_open, self.write_theme_sheet,
+            self.write_image_sheet, self.write_toast_count, self.dirty, self.write_error,
+            self.doc.theme, self.appearance.revision,
+        );
+        if key != self.applied_writer_layout {
+            self.applied_writer_layout = key;
+            self.apply_writer_layout(cx, wide, mode, source, preview);
+        }
+        if preview {
+            let text = self.write_source_full(cx);
+            self.prepare_write_preview(&text);
+        }
+    }
+    fn apply_writer_layout(&mut self, cx: &mut Cx2d, wide: bool, mode: WriteMode, source: bool, preview: bool) {
         self.view(cx, ids!(write_source_pane)).set_visible(cx, source);
         self.view(cx, ids!(write_preview_pane)).set_visible(cx, preview);
         self.view(cx, ids!(write_divider)).set_visible(cx, source && preview);
@@ -1147,10 +1181,6 @@ impl ArticlePanel {
         }
         self.label(cx, ids!(write_saved)).set_text(cx, saved);
         self.label(cx, ids!(write_saved_small)).set_text(cx, saved);
-        if preview {
-            let text = self.write_source_full(cx);
-            self.prepare_write_preview(&text);
-        }
     }
     fn paint_segment(&self, cx: &mut Cx, id: LiveId, selected: bool) {
         let mut button = self.button(cx, &[id]);
@@ -1198,6 +1228,7 @@ impl ArticlePanel {
         let text = expand_assets(&text, &self.known_assets());
         self.library.source_drafts.insert(self.doc.id.clone(), text);
         self.doc.modified = now();
+        self.bump_content();
         self.dirty = true;
         self.operation = None;
         cx.stop_timer(self.save_timer);
@@ -1340,7 +1371,7 @@ impl ArticlePanel {
         'buttons:
         for (id, label) in [
             (id!(article_back), "Back"),
-            (id!(article_continue), "Continue with Rinx"),
+            (id!(article_continue), "Continue with Hagency"),
             (id!(article_allow), "Allow and open"),
             (id!(article_cancel), "Cancel"),
             (id!(drafts_tab), "Drafts"),
@@ -1731,6 +1762,11 @@ impl ArticlePanel {
     }
     fn prepare_native_preview(&mut self) {
         if self.doc.is_html_source() && self.page!=Page::Edit { return; }
+        // Serializing and hashing the article is the expensive part of the key; skip it
+        // while nothing that feeds the preview has changed since it was last built.
+        let rev=format!("{}:{}:{}:{}:{:?}:{}:{}:{}",self.doc.id,self.doc.modified,self.content_rev,self.preview_image_key,self.doc.theme,self.preview_images.len(),self.doc.large_type,self.page==Page::Edit);
+        if rev==self.native_preview_rev && !self.native_preview_key.is_empty() { return; }
+        self.native_preview_rev=rev;
         let source=self.doc.markdown();
         let key=format!("{}:{}:{}:{:?}:{}:{}:{}",self.doc.id,blake3::hash(source.as_bytes()),self.preview_image_key,self.doc.theme,self.preview_images.len(),self.doc.large_type,self.page==Page::Edit);
         if key==self.native_preview_key { return; }
@@ -1877,8 +1913,13 @@ impl ArticlePanel {
         cx.stop_timer(self.save_timer);
         self.save_timer = cx.start_timeout(0.7);
         self.status(cx, "Unsaved changes");
+        self.bump_content();
         self.refresh_document(cx);
-        if self.page == Page::Edit { self.ensure_preview_images(); }
+        // The image scan renders the whole article; do it once typing pauses.
+        if self.page == Page::Edit {
+            cx.stop_timer(self.preview_images_timer);
+            self.preview_images_timer = cx.start_timeout(0.25);
+        }
     }
     fn save(&mut self, cx: &mut Cx) -> bool {
         if !self.editable() {
@@ -1947,6 +1988,7 @@ impl ArticlePanel {
     }
     fn show(&mut self, cx: &mut Cx, page: Page) {
         self.hide_icon_hint(cx);
+        self.invalidate_layout();
         #[cfg(feature = "html_preview")]
         if self.page == Page::CssPreview && page != Page::CssPreview {
             self.css_session.take();
@@ -1975,6 +2017,7 @@ impl ArticlePanel {
     /// Restore runtime visibility and labels after a stylesheet reapply without
     /// navigating, reloading source text, clearing selection, or issuing work.
     fn restore_page_ui(&mut self, cx: &mut Cx) {
+        self.invalidate_layout();
         let page = self.page;
         self.view(cx, ids!(header)).set_visible(cx, !self.tabbed_reader);
         let writing = page == Page::Write;
@@ -2117,7 +2160,20 @@ impl ArticlePanel {
         );
         self.apply_document_paint(cx);
         self.load_cover(cx, ids!(inspector_cover), false);
+        // The writing view's stats label shows a source error over these counts.
+        self.invalidate_layout();
         self.view.redraw(cx);
+    }
+    /// Makes the next draw re-apply the page layout, after anything else may have
+    /// changed the widgets it sets.
+    fn invalidate_layout(&mut self) {
+        self.applied_frame = None;
+        self.applied_writer_layout.clear();
+        self.write_preview_styled.clear();
+    }
+    /// Records that the document's content may have changed.
+    fn bump_content(&mut self) {
+        self.content_rev = self.content_rev.wrapping_add(1);
     }
     // Authored article paper and ink are content, independent of app chrome.
     // Reapply them without loading a cover or changing the document/history.
@@ -2135,6 +2191,7 @@ impl ArticlePanel {
         }
     }
     fn bind(&mut self, cx: &mut Cx) {
+        self.bump_content();
         self.body_selection.reset();
         self.editing_source_block = None;
         let state = super::model::Draft {
@@ -2677,6 +2734,7 @@ impl ArticlePanel {
     }
     fn publication(&mut self, cx: &mut Cx, p: Publication) {
         self.doc = p.document.clone();
+        self.bump_content();
         self.selected_publication = Some(p.clone());
         self.show(cx, Page::Publication);
         self.label(cx, ids!(publication_state)).set_text(
@@ -2767,6 +2825,7 @@ impl ScriptHook for ArticlePanel {
             self.write_preview_key.clear();
         }
         self.appearance = appearance;
+        self.invalidate_layout();
     }
 }
 impl Widget for ArticlePanel {
@@ -2856,6 +2915,10 @@ impl Widget for ArticlePanel {
         if self.page == Page::Edit && self.editing_source_block.is_none() && matches!(event, Event::MouseDown(_) | Event::MouseUp(_)) {
             let list = self.portal_list(cx, ids!(article_blocks));
             self.body_selection.after_event(cx, &list, &self.doc);
+        }
+        if self.preview_images_timer.is_event(event).is_some() && self.page == Page::Edit {
+            self.ensure_preview_images();
+            self.view.redraw(cx);
         }
         if self.save_timer.is_event(event).is_some() && self.dirty && !self.pending {
             if self.page == Page::Write { self.flush_write(cx); } else { self.save(cx); }
@@ -2951,6 +3014,7 @@ impl Widget for ArticlePanel {
                                     continue;
                                 }
                                 self.doc = document.clone();
+                                self.bump_content();
                                 self.dirty = false;
                                 self.selected_publication = None;
                                 self.operation = None;
@@ -3044,6 +3108,7 @@ impl Widget for ArticlePanel {
                         match result {
                             Ok(article) => {
                                 self.doc = article.document.clone();
+                                self.bump_content();
                                 self.remote_article = Some(article.clone());
                                 self.show(cx, Page::Reader);
                                 if let (Some(client), Some(grant)) =
@@ -3122,7 +3187,7 @@ impl Widget for ArticlePanel {
                     self.label(cx, ids!(consent_account))
                         .set_text(cx, owner.as_str());
                 } else {
-                    self.status(cx, "Sign in to Rinx to authorize this app.");
+                    self.status(cx, "Sign in to Hagency to authorize this app.");
                 }
             }
             if self.page == Page::Consent && self.button(cx, ids!(article_allow)).clicked(actions) {
@@ -3178,6 +3243,7 @@ impl Widget for ArticlePanel {
                                     self.library.documents.iter().find(|d| d.id == id).cloned()
                                 {
                                     self.doc = doc;
+                                    self.bump_content();
                                     self.selected_publication = self
                                         .library
                                         .publications
@@ -3195,6 +3261,7 @@ impl Widget for ArticlePanel {
                                     self.bind(cx);
                                     if let Some(operation) = self.operation.clone() {
                                         self.doc = operation.document.clone();
+                                        self.bump_content();
                                         self.sharing = false;
                                         if operation.kind == OperationKind::Withdraw {
                                             self.show(cx, Page::Withdraw);
@@ -3496,6 +3563,7 @@ impl Widget for ArticlePanel {
                     self.source_report(cx, &text);
                     self.library.source_drafts.insert(self.doc.id.clone(), text);
                     self.doc.modified = now();
+                    self.bump_content();
                     self.dirty = true;
                     cx.stop_timer(self.save_timer);
                     self.save_timer = cx.start_timeout(0.7);
@@ -3835,10 +3903,14 @@ impl Widget for ArticlePanel {
         } else {
             Size::fill()
         };
-        let mut paper = self.view(cx, ids!(editor_paper));
-        script_apply_eval!(cx, paper, {width: #(paper_width)});
-        self.view(cx, ids!(editor_sidebar)).set_visible(cx, wide);
-        self.view(cx, ids!(editor_inspector)).set_visible(cx, wide);
+        let frame = (wide, match paper_width { Size::Fixed(width) => Some(width.to_bits()), _ => None });
+        if self.applied_frame != Some(frame) {
+            self.applied_frame = Some(frame);
+            let mut paper = self.view(cx, ids!(editor_paper));
+            script_apply_eval!(cx, paper, {width: #(paper_width)});
+            self.view(cx, ids!(editor_sidebar)).set_visible(cx, wide);
+            self.view(cx, ids!(editor_inspector)).set_visible(cx, wide);
+        }
         if matches!(self.page,Page::Edit|Page::Preview|Page::Reader) {self.prepare_native_preview();}
         if self.page == Page::Write { self.layout_writer(cx, wide); }
         while let Some(item) = self.view.draw_walk(cx, scope, walk).step() {
@@ -4082,21 +4154,28 @@ impl Widget for ArticlePanel {
                         continue;
                     } else if writing {
                         let index = if self.write_title_row { index } else { index + 1 };
+                        let style = format!("{:?}:{}:{}:{}:{}", self.doc.theme, self.doc.large_type, self.doc.compact, self.plain_markdown, self.appearance.revision);
                         if index == 0 {
-                            let row = list.item(cx, index, id!(Title));
-                            let ink = color(self.document_colors().1);
+                            let (row, existed) = list.item_with_existed(cx, index, id!(Title));
                             let mut title = row.label(cx, ids!(write_preview_title));
                             title.set_text(cx, &self.doc.title);
-                            script_apply_eval!(cx, title, {draw_text +: {color: #(ink)}});
+                            if !existed || self.write_preview_styled.get(&(index, id!(Title))) != Some(&style) {
+                                let ink = color(self.document_colors().1);
+                                script_apply_eval!(cx, title, {draw_text +: {color: #(ink)}});
+                                self.write_preview_styled.insert((index, id!(Title)), style);
+                            }
                             row.draw_all(cx, &mut Scope::empty());
                         } else if let Some(ids) = self.write_preview.get(index - 1).and_then(|b| gallery_images(&b.html)) {
                             let row = list.item(cx, index, id!(Gallery));
                             self.draw_gallery(cx, &row, &ids);
                             row.draw_all(cx, &mut Scope::empty());
                         } else if let Some(block) = self.write_preview.get(index - 1) {
-                            let row = list.item(cx, index, id!(Text));
+                            let (row, existed) = list.item_with_existed(cx, index, id!(Text));
                             let mut html = row.html(cx, ids!(body));
-                            self.style_reader_html(cx, html.clone());
+                            if !existed || self.write_preview_styled.get(&(index, id!(Text))) != Some(&style) {
+                                self.style_reader_html(cx, html.clone());
+                                self.write_preview_styled.insert((index, id!(Text)), style);
+                            }
                             html.set_text(cx, &article_makepad::content::native_html(&block.html));
                             cx.global::<article_makepad::content_view::DrawingImages>().0 = self.preview_images.clone();
                             row.draw_all(cx, &mut Scope::empty());

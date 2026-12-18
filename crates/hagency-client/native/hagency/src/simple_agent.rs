@@ -118,7 +118,9 @@ pub async fn ensure_project(exec: &dyn CommandExecutor, name: &str) -> Result<(S
     let command_id = crate::daemon::new_request_id();
     let input = json!({"commandId":command_id,"kind":"space","name":format!("{name} space"),"projectId":null,"spaceId":null});
     let mut reply = step(exec, "create-space", Command::CreateMatrix { input }).await?;
-    for _ in 0..30 {
+    // Asked again soon at first, then every 2 s, for at least the minute it always had.
+    let (mut waited, mut attempt) = (Duration::ZERO, 0);
+    loop {
         let creation = &reply["creation"];
         match creation["phase"].as_str() {
             Some("complete") => {
@@ -132,10 +134,24 @@ pub async fn ensure_project(exec: &dyn CommandExecutor, name: &str) -> Result<(S
             }
             _ => {}
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        if waited >= SPACE_CREATION_WAIT {
+            return Err(failure("space_creation_timeout"));
+        }
+        let pause = creation_poll_pause(attempt);
+        attempt += 1;
+        tokio::time::sleep(pause).await;
+        waited += pause;
         reply = exec.execute(Command::Creation { id: command_id.clone() }).await?;
     }
-    Err(failure("space_creation_timeout"))
+}
+
+/// How long a new project Space is waited for.
+const SPACE_CREATION_WAIT: Duration = Duration::from_secs(60);
+
+/// The pause before the `attempt`-th question whether a Space is created:
+/// 250 ms, 500 ms, 1 s, then 2 s.
+fn creation_poll_pause(attempt: u32) -> Duration {
+    Duration::from_millis(250 << attempt.min(3))
 }
 
 /// Connect the Mac's existing provider login and pick a model.

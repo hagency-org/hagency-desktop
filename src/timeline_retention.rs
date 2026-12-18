@@ -126,10 +126,22 @@ pub(crate) fn retire_hidden_timeline(kind: &TimelineKind) {
     }
 }
 
+/// Whether the room's main timeline exists; `None` for a room that is not joined.
+fn has_main_timeline(room_id: &RoomId) -> Option<bool> {
+    ALL_JOINED_ROOMS.lock().unwrap().get(room_id).map(|room| room.main_timeline.is_some())
+}
+
 async fn ensure_main_timeline(room_id: &RoomId) -> Option<()> {
+    // Nearly every request finds its room's timeline. Only a creation waits for another
+    // one: a send, receipt or reaction in an open room must not queue behind a room or
+    // thread that is still loading.
+    if has_main_timeline(room_id)? {
+        return Some(());
+    }
     let _creation = tokio::time::timeout(Duration::from_secs(30), TIMELINE_CREATION.lock())
         .await
         .ok()?;
+    // Checked again: it may have been created while this waited.
     let room = {
         let rooms = ALL_JOINED_ROOMS.lock().unwrap();
         let room = rooms.get(room_id)?;
@@ -266,6 +278,14 @@ mod retention_tests {
                 ensure_main_timeline(&id).await.unwrap();
                 let kind = TimelineKind::MainRoom {room_id:id};
                 endpoints.push((kind.clone(), take_timeline_endpoints(&kind).unwrap()));
+            }
+            {
+                // Another room or thread still loading does not hold up a room whose timeline exists.
+                let _loading = TIMELINE_CREATION.lock().await;
+                let existing: OwnedRoomId = "!bounded1:example.org".try_into().unwrap();
+                // Ready at the first poll: it never waits for the held creation lock.
+                let ensured = futures::FutureExt::now_or_never(ensure_main_timeline(&existing));
+                assert_eq!(ensured, Some(Some(())), "an existing timeline waited for another one's creation");
             }
             let origin = ALL_JOINED_ROOMS.lock().unwrap().get(endpoints[0].0.room_id()).unwrap().main_timeline.as_ref().unwrap().timeline.clone();
             let old_controller = Arc::downgrade(&origin);

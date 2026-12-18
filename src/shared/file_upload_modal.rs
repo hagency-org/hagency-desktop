@@ -86,6 +86,7 @@ script_mod! {
             }
 
             close_button := RobrixIconButton {
+                a11y_name: #(crate::i18n::tr("Close")) i18n_a11y_name: "Close"
                 width: Fit, height: Fit,
                 padding: 12,
                 spacing: 0
