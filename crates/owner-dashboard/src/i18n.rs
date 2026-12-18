@@ -111,7 +111,8 @@ messages! {
     StateOfflineTitle => "Hosting is offline", "托管离线";
     StateOfflineBody => "The Hagency server can't be reached. Work resumes when the connection returns.", "无法连接 Hagency 服务器。连接恢复后会继续工作。";
     StateOwnerHandoffTitle => "Waiting to take over hosting", "正在等待接管托管";
-    StateOwnerHandoffBody => "Another Hagency process still holds this computer’s hosting data. Hosting will retry when it releases the data. If this continues, close the other Hagency window or stop the hosting service that holds it.", "另一个 Hagency 进程仍在使用本机托管数据。释放后托管将自动重试。如果持续等待，请关闭另一个 Hagency 窗口或停止占用数据的托管服务。";
+    StateOwnerHandoffBody => "Another Hagency process still holds this computer’s hosting data. Hosting retries when it is released. Choose Take over hosting to stop the leftover background hosting process and switch to this app’s service. If another Hagency window is open, close it.", "另一个 Hagency 进程仍在使用本机托管数据，释放后托管会自动重试。可直接点击「接管本机托管」，停止残留的后台托管进程并切换为当前应用的服务；若开了另一个 Hagency 窗口，请关闭该窗口。";
+    TakeOverHosting => "Take over hosting", "接管本机托管";
     StateClockAheadBody => "This computer's clock is ahead of the Hagency server's by more than the server allows. Turn on automatic date and time in the system settings; hosting then resumes by itself within about a minute.", "本机时钟比 Hagency 服务器的时钟快，超出了服务器允许的范围。请在系统设置中开启自动设置日期与时间，托管会在约一分钟内自动恢复。";
     StateFailedTitle => "Hosting stopped with an error", "托管因错误停止";
     StateFailedBody => "Review the details, then resume hosting.", "请查看详细信息，然后恢复托管。";
@@ -257,7 +258,7 @@ messages! {
     UninstallConfirmTitle => "Uninstall the hosting service?", "卸载托管服务？";
     UninstallConfirmBody => "Hosting for all accounts stops until you start the service again. Your setup, sign-in and resources are kept.", "在重新启动服务前，本机所有账号的托管都会停止。你的设置、登录和资源都会保留。";
     Uninstall => "Uninstall", "卸载";
-    ForeignService => "The hosting service runs from another app, such as an earlier Hagency Hosting. Use this app's service so hosting updates with Hagency.", "托管服务由另一个应用（例如早期的 Hagency Hosting）运行。请改用本应用的服务，使托管随 Hagency 一起更新。";
+    ForeignService => "The hosting service runs from another app or an earlier version of Hagency, such as one replaced by an update. Use this app's service so hosting updates with Hagency.", "托管服务由另一个应用或旧版本的 Hagency（例如更新前的版本）运行。请改用本应用的服务，使托管随 Hagency 一起更新。";
     UseThisService => "Use this app's service", "使用本应用的服务";
     HostingConfirmed => "Background hosting is on for this Mac.", "这台 Mac 已开启后台托管。";
     ServiceStarting => "Starting the hosting service…", "正在启动托管服务…";

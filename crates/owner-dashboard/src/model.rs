@@ -831,6 +831,10 @@ pub struct HostingCard {
     pub show_resume: bool,
     pub show_stop: bool,
     pub show_setup: bool,
+    /// Another process holds this computer's hosting data: restarting the
+    /// service from this app stops the leftover one and takes over.
+    pub show_takeover: bool,
+    pub can_takeover: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1474,11 +1478,15 @@ fn present(state: &DashboardState, clock: Clock) -> Presentation {
             _ => tr(locale, body).to_owned(),
         };
         let st = s.hosting.state;
+        // A code the body already explains is not shown again as raw text.
+        let explained = waiting_for_handoff
+            || (st == HostingState::Offline && s.hosting.detail.as_deref() == Some(CLOCK_AHEAD));
         HostingCard {
             title: status.text.clone(),
             status,
             body,
-            detail: s.hosting.detail.as_deref().map(|d| format::bounded(d, MAX_DAEMON_TEXT)).filter(|d| !d.is_empty()),
+            detail: s.hosting.detail.as_deref().filter(|_| !explained)
+                .map(|d| format::bounded(d, MAX_DAEMON_TEXT)).filter(|d| !d.is_empty()),
             active_runs: format::tokens_or_unknown(s.hosting.active_runs, locale),
             pending_approvals: format::tokens_or_unknown(s.hosting.pending_approvals, locale),
             can_pause: state.can(CommandKind::Pause, None),
@@ -1488,6 +1496,8 @@ fn present(state: &DashboardState, clock: Clock) -> Presentation {
             show_resume: matches!(st, HostingState::Paused | HostingState::Draining | HostingState::Stopped | HostingState::Failed | HostingState::Offline),
             show_stop: matches!(st, HostingState::Running | HostingState::Starting | HostingState::Paused | HostingState::Draining),
             show_setup: st == HostingState::Unconfigured,
+            show_takeover: waiting_for_handoff,
+            can_takeover: !state.options.as_ref().is_some_and(|o| o.busy),
         }
     });
     let accounts = snapshot

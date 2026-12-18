@@ -466,7 +466,7 @@ fn a_clock_ahead_tells_the_owner_to_set_the_clock_not_that_the_server_is_unreach
         let ahead = card(HostingState::Offline, Some("execution_clock_ahead"), locale);
         assert_eq!(ahead.body, tr(locale, Msg::StateClockAheadBody));
         assert_eq!(ahead.title, tr(locale, Msg::StateOfflineTitle));
-        assert_eq!(ahead.detail.as_deref(), Some("execution_clock_ahead"), "the code stays visible");
+        assert_eq!(ahead.detail, None, "the body explains the code; it is not shown raw");
         assert!(ahead.show_resume);
         let offline = card(HostingState::Offline, Some("matrix_authorization_unavailable"), locale);
         assert_eq!(offline.body, tr(locale, Msg::StateOfflineBody));
@@ -474,6 +474,8 @@ fn a_clock_ahead_tells_the_owner_to_set_the_clock_not_that_the_server_is_unreach
         // Only the retried sign-in resumes by itself.
         let failed = card(HostingState::Failed, Some("execution_clock_ahead"), locale);
         assert_eq!(failed.body, tr(locale, Msg::StateFailedBody));
+        // Unexplained by the body, the code stays visible.
+        assert_eq!(failed.detail.as_deref(), Some("execution_clock_ahead"));
     }
     let en = card(HostingState::Offline, Some("execution_clock_ahead"), Locale::En).body;
     assert!(en.contains("clock is ahead") && en.contains("automatic date and time"), "{en}");
@@ -494,10 +496,25 @@ fn owner_writer_contention_shows_waiting_for_hosting_handoff() {
                 let card = state.present(clock()).hosting.unwrap();
                 assert_eq!(card.title, tr(locale, Msg::StateOwnerHandoffTitle));
                 assert_eq!(card.body, tr(locale, Msg::StateOwnerHandoffBody));
-                assert_eq!(card.detail.as_deref(), Some(code));
+                assert_eq!(card.detail, None, "the internal code is never shown raw");
+                assert!(card.show_takeover && card.can_takeover);
             }
         }
+        // A service change in progress disables the takeover.
+        state.options = Some(crate::model::HostOptions { busy: true, ..Default::default() });
+        let card = state.present(clock()).hosting.unwrap();
+        assert!(card.show_takeover && !card.can_takeover);
+        // Without contention there is nothing to take over.
+        let status = &mut state.snapshot.as_mut().unwrap().hosting;
+        status.detail = Some("matrix_authorization_unavailable".into());
+        let card = state.present(clock()).hosting.unwrap();
+        assert!(!card.show_takeover);
+        assert_eq!(card.detail.as_deref(), Some("matrix_authorization_unavailable"));
     }
+    let en = tr(Locale::En, Msg::StateOwnerHandoffBody);
+    assert!(en.contains("Take over hosting") && en.contains(tr(Locale::En, Msg::TakeOverHosting)), "{en}");
+    let zh = tr(Locale::ZhHans, Msg::StateOwnerHandoffBody);
+    assert!(zh.contains(tr(Locale::ZhHans, Msg::TakeOverHosting)), "{zh}");
 }
 
 #[test]

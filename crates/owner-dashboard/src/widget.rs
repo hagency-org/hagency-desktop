@@ -418,6 +418,7 @@ script_mod! {
                                 od_resume := mod.widgets.OdPrimaryButton {text: "Resume hosting"}
                                 od_stop := mod.widgets.OdDestructiveButton {text: "Stop hosting"}
                                 od_hosting_setup := mod.widgets.OdPrimaryButton {text: "Set up hosting"}
+                                od_takeover := mod.widgets.OdPrimaryButton {visible: false text: "Take over hosting"}
                             }
                         }
                         od_options_card := mod.widgets.OdCard {
@@ -1088,7 +1089,7 @@ impl OwnerDashboard {
                 self.emit(cx, DashboardAction::PoolContainers { pool, on: true });
             }
         }
-        if self.clicked(cx, ids!(od_use_this_service), actions) {
+        if self.clicked(cx, ids!(od_use_this_service), actions) || self.clicked(cx, ids!(od_takeover), actions) {
             self.emit(cx, DashboardAction::StartService);
         }
         if self.clicked(cx, ids!(od_uninstall), actions) && self.state.request_uninstall() {
@@ -1469,6 +1470,7 @@ impl OwnerDashboard {
             self.button(cx, ids!(od_resume), t(Msg::ResumeHosting), h.show_resume && !confirming, h.can_resume);
             self.button(cx, ids!(od_stop), t(Msg::StopHosting), h.show_stop && !confirming, h.can_stop);
             self.button(cx, ids!(od_hosting_setup), t(Msg::SetUpHosting), h.show_setup, true);
+            self.button(cx, ids!(od_takeover), t(Msg::TakeOverHosting), h.show_takeover && !confirming, h.can_takeover);
             self.show(cx, ids!(od_hosting_summary), !confirming && p.command.is_none());
             self.show(cx, ids!(od_stop_sheet), confirming);
             self.label(cx, ids!(od_stop_title), t(Msg::StopConfirmTitle));
