@@ -3,6 +3,7 @@
 //! defaults plus Model and Thinking) and opens the Agent's private chat.
 use super::{DialogState, harness_label, parse_models, taken_names};
 use crate::hagency::{backend::Service, quick_setup};
+use crate::hagency::provisioning::{AgentProvisioningAction, ProvisioningStage};
 use crate::sliding_sync::{current_user_id, spawn_async_task};
 use ::hagency::native_owner::{Command, ProviderAction};
 use ::hagency::simple_agent;
@@ -103,6 +104,8 @@ pub struct CreateAgentDialog {
     #[rust] timer: Timer,
     /// The running setup's own step record (a newer setup gets a new one).
     #[rust] progress: std::sync::Arc<simple_agent::SetupProgress>,
+    /// What the Local agents list shows of the running setup (its last report).
+    #[rust] provisioning: Option<AgentProvisioningAction>,
 }
 impl Widget for CreateAgentDialog {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
@@ -110,6 +113,7 @@ impl Widget for CreateAgentDialog {
         if self.timer.is_event(event).is_some() && self.busy {
             let line = simple_agent::progress_text(self.progress.current_step());
             self.view.label(cx, ids!(status)).set_text(cx, crate::i18n::tr(line));
+            self.report(cx, ProvisioningStage::of_setup_step(self.progress.current_step()));
             self.timer = cx.start_timeout(0.5);
         }
         if let Event::Actions(actions) = event {
@@ -251,6 +255,16 @@ impl CreateAgentDialog {
         self.view.label(cx, ids!(status)).set_text(cx, crate::i18n::tr("Creating…"));
         self.timer = cx.start_timeout(0.5);
         let (request, identity) = (self.request, service.identity());
+        let model = self.state.models().get(self.state.model).map(|m| m.label.clone()).unwrap_or_default();
+        self.provisioning = Some(AgentProvisioningAction {
+            identity: identity.clone(),
+            task: format!("dialog:{request}"),
+            display_name: self.state.name.trim().to_owned(),
+            runtime_label: self.state.runtime().map(|r| harness_label(&r).to_owned()).unwrap_or_default(),
+            model_label: model,
+            stage: ProvisioningStage::Identity,
+        });
+        if let Some(started) = self.provisioning.clone() { cx.action(started); }
         let progress = std::sync::Arc::new(simple_agent::SetupProgress::default());
         self.progress = progress.clone();
         spawn_async_task(async move {
@@ -264,6 +278,8 @@ impl CreateAgentDialog {
         cx.stop_timer(self.timer);
         match result {
             Ok(value) => {
+                let agent_id = value["creation"]["agent"]["id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
+                self.report(cx, ProvisioningStage::Succeeded { agent_id });
                 crate::hagency::agent_presence::set_has_agent(true);
                 self.bind_ticked(value);
                 cx.action(crate::home::project_tree::ProjectTreeChanged { identity: identity.to_owned() });
@@ -275,12 +291,21 @@ impl CreateAgentDialog {
             Err(code) => {
                 let step = self.progress.last_failed_step().unwrap_or("setup");
                 let message = super::failure_message(step, code);
+                self.report(cx, ProvisioningStage::Failed { message: message.clone() });
                 self.view.label(cx, ids!(status)).set_text(cx, &message);
                 self.render_create(cx);
             }
         }
     }
-
+    /// Tell the Local agents list the setup's stage when it changes.
+    fn report(&mut self, cx: &mut Cx, stage: ProvisioningStage) {
+        let Some(card) = self.provisioning.as_mut() else { return };
+        if card.stage == stage { return; }
+        card.stage = stage;
+        let update = card.clone();
+        if !update.stage.running() { self.provisioning = None; }
+        cx.action(update);
+    }
 }
 
 fn localpart() -> String {
@@ -310,5 +335,50 @@ impl CreateAgentDialogRef {
                 modal.close(cx);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod provisioning_tests {
+    use super::*;
+
+    fn dialog(cx: &mut Cx) -> CreateAgentDialog {
+        cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.CreateAgentDialog {} });
+            CreateAgentDialog::script_from_value(vm, value)
+        })
+    }
+    fn reports(cx: &mut Cx, f: impl FnOnce(&mut Cx)) -> Vec<AgentProvisioningAction> {
+        let actions = cx.capture_actions(f);
+        actions.iter().filter_map(|a| a.downcast_ref::<AgentProvisioningAction>().cloned()).collect()
+    }
+
+    /// The dialog tells the Local agents list each new step of its setup,
+    /// once, and how it ended.
+    #[test]
+    fn the_dialog_reports_each_new_step_and_the_failure_to_the_list() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut dialog = dialog(&mut cx);
+        dialog.provisioning = Some(AgentProvisioningAction {
+            identity: "@me:s".into(),
+            task: "dialog:7".into(),
+            display_name: "me-claude".into(),
+            runtime_label: "Claude".into(),
+            model_label: "Sonnet".into(),
+            stage: ProvisioningStage::Identity,
+        });
+        assert!(reports(&mut cx, |cx| dialog.report(cx, ProvisioningStage::Identity)).is_empty(), "no change, no report");
+        let sent = reports(&mut cx, |cx| dialog.report(cx, ProvisioningStage::of_setup_step(Some("save-model"))));
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].task.as_str(), &sent[0].stage), ("dialog:7", &ProvisioningStage::Configure));
+        assert!(sent[0].from_dialog());
+        dialog.busy = true;
+        let sent = reports(&mut cx, |cx| dialog.finish(cx, "@me:s", &Err("provider_models_unavailable".into())));
+        assert_eq!(sent.len(), 1);
+        assert!(matches!(&sent[0].stage, ProvisioningStage::Failed { message } if !message.is_empty()));
+        assert!(dialog.provisioning.is_none(), "an ended setup reports nothing more");
+        assert!(reports(&mut cx, |cx| dialog.report(cx, ProvisioningStage::StartService)).is_empty());
     }
 }
