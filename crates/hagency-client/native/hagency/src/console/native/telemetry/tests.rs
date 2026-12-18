@@ -369,3 +369,13 @@ fn late_child_binding_survives_transient_archive_write_failure() {
     let options=SnapshotOptions{period:UsagePeriod::Range{start_ms:0,end_ms:BUCKET},..Default::default()};
     assert_eq!(telemetry.usage_report(BUCKET,options,None).unwrap().total.counts.input,Some(42));
 }
+
+#[test]
+fn the_hot_ledger_is_measured_rarely_while_far_below_its_limit() {
+    let dir=tempfile::tempdir().unwrap();let telemetry=OwnerTelemetry::new(0);telemetry.attach_store(&dir.path().join("telemetry")).unwrap();
+    for n in 0..40 {let mut next=binding(&format!("small-{n}"),"a");next.account_id=None;telemetry.bind_execution(next).unwrap();}
+    let inner=telemetry.0.lock().unwrap();
+    // Measured on the first bind, and again on the 32nd check after it: not on all 40.
+    assert!(inner.hot_size.is_some_and(|size| size<4*1024*1024));
+    assert_eq!(inner.hot_size_skips,40-1-32);
+}

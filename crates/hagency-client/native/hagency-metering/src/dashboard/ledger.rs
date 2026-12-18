@@ -744,7 +744,16 @@ impl UsageLedger {
         self.split_inactive_budget(keep, usize::MAX, protected)
     }
     pub fn encoded_size(&self) -> usize {
-        128 + self.executions.values().map(|r| serde_json::to_vec(r).map_or(MAX_EXPORT_BYTES, |v|v.len()+1)).sum::<usize>()
+        // Counted as written: no buffer of each record's JSON.
+        struct Count(usize);
+        impl std::io::Write for Count {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> { self.0 += bytes.len(); Ok(bytes.len()) }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        128 + self.executions.values().map(|r| {
+            let mut count = Count(0);
+            serde_json::to_writer(&mut count, r).map_or(MAX_EXPORT_BYTES, |()| count.0 + 1)
+        }).sum::<usize>()
     }
     fn families(&self) -> Vec<Vec<String>> {
         // Connected components also preserve malformed/deep parent chains:

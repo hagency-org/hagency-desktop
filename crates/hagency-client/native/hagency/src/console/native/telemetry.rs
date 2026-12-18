@@ -214,6 +214,10 @@ struct Inner {
     last_failure: Option<String>,
     history_incomplete: bool,
     needs_quarantine: bool,
+    /// The hot ledger's encoded size when last measured; None: measure it next.
+    hot_size: Option<usize>,
+    /// Compaction checks since the size was last measured.
+    hot_size_skips: u32,
 }
 
 // Historical projections use a read transaction separate from the live hook.
@@ -272,6 +276,8 @@ impl OwnerTelemetry {
             last_failure: None,
             history_incomplete: false,
             needs_quarantine: false,
+            hot_size: None,
+            hot_size_skips: 0,
         })))
     }
 
@@ -315,6 +321,7 @@ impl OwnerTelemetry {
             apply_quota(&mut collector, account, source, value, *at);
         }
         inner.collector = collector;
+        inner.hot_size = None;
         inner.unsaved.clear();
         inner.store = Some(store);
         Ok(AttachReport {
@@ -570,9 +577,10 @@ impl Inner {
     }
     fn compact(&mut self) -> Result<(),TelemetryError> {
         const HOT_EXECUTIONS:usize=4096;const HOT_BYTES:usize=8*1024*1024;
+        if self.store.is_none() {return Ok(())}
+        if self.collector.ledger().execution_count()<HOT_EXECUTIONS && !self.hot_size_reached(HOT_BYTES) {return Ok(())}
         let Some(store)=&self.store else{return Ok(())};
         let ledger=self.collector.ledger();
-        if ledger.execution_count()<HOT_EXECUTIONS && ledger.encoded_size()<HOT_BYTES {return Ok(())}
         if self.history_incomplete {store.mark_incomplete()?;}
         for pending in &self.unsaved {persist_record(store,pending)?;}
         let mut retained=ledger.clone();
@@ -581,7 +589,27 @@ impl Inner {
         store.archive(&archived,&retained,self.needs_quarantine)?;
         self.unsaved.clear();self.needs_quarantine=false;
         *self.collector.ledger_mut()=retained;
+        self.hot_size=None;
         Ok(())
+    }
+
+    /// Whether the hot ledger may have reached `limit` encoded bytes. Measuring
+    /// encodes every record, under the telemetry lock on each bind and finish, so
+    /// it is measured on every 32nd check below half the limit, every 8th below
+    /// three quarters, and on every check nearer. Records grow by events between
+    /// checks; the next compaction still halves the ledger.
+    fn hot_size_reached(&mut self, limit: usize) -> bool {
+        let every = match self.hot_size {
+            Some(size) if size < limit / 2 => 32,
+            Some(size) if size < limit / 4 * 3 => 8,
+            _ => 1,
+        };
+        self.hot_size_skips += 1;
+        if self.hot_size_skips < every {return false}
+        self.hot_size_skips = 0;
+        let size = self.collector.ledger().encoded_size();
+        self.hot_size = Some(size);
+        size >= limit
     }
 
     fn bind(&mut self, binding: ExecutionBinding) -> Result<bool, TelemetryError> {
