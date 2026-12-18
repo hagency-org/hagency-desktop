@@ -23,12 +23,13 @@ pub fn script_mod(vm: &mut ScriptVm) {
 /// room, the event is authentic (the same rule as memory cards). The original
 /// event is read: an edit is not authenticated on its own.
 pub fn proposal_of(event: &matrix_sdk_ui::timeline::EventTimelineItem, room: &matrix_sdk::ruma::RoomId) -> Option<model::Proposal> {
-    if !crate::home::room_memory::trusted_card_event(event, room) {
+    let raw = event.original_json()?;
+    let (raw, sender) = (raw.json().get(), event.sender().as_str());
+    // The cheap test first: most messages are no proposal, and the trust check reads the room.
+    if !model::may_carry_proposal(raw, sender, room.as_str()) || !crate::home::room_memory::trusted_card_event(event, room) {
         return None;
     }
-    let raw = event.original_json()?;
-    let value: serde_json::Value = serde_json::from_str(raw.json().get()).ok()?;
-    model::trusted_proposal(&value["content"], event.sender().as_str(), room.as_str())
+    model::proposal_in_raw(raw, sender, room.as_str())
 }
 
 /// The line that replaces a proposal message's body above its card.

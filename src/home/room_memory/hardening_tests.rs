@@ -129,3 +129,22 @@ fn a_proposal_card_in_an_encrypted_room_needs_an_authentic_encrypted_event() {
     assert!(card_event_trusted(Some(false), None, AGENT), "a plaintext room keeps its plaintext cards");
     assert!(!card_event_trusted(None, None, AGENT) && !card_event_trusted(None, Some(&signed), AGENT), "unknown encryption: no card");
 }
+
+#[test]
+fn raw_event_json_gives_the_same_card_and_skips_messages_that_cannot_carry_one() {
+    use super::model::{may_carry_proposal, proposal_in_raw};
+    let event = |content: serde_json::Value| json!({"type":"m.room.message","content":content}).to_string();
+    let raw = event(card());
+    let proposal = proposal_in_raw(&raw, AGENT, ROOM).expect("an Agent's card parses from its raw event");
+    assert_eq!(Some(proposal), trusted_proposal(&card(), AGENT, ROOM));
+    for sender in ["@member:example.test", "@_hagency_agt_x:elsewhere.test"] {
+        assert!(!may_carry_proposal(&raw, sender, ROOM), "{sender} is no Agent of this room");
+        assert!(proposal_in_raw(&raw, sender, ROOM).is_none());
+    }
+    let plain = event(json!({"msgtype":"m.text","body":"hello"}));
+    assert!(!may_carry_proposal(&plain, AGENT, ROOM), "no payload key: no parse");
+    assert!(proposal_in_raw(&plain, AGENT, ROOM).is_none());
+    let named = event(json!({"msgtype":"m.notice","body":format!("about {}", room_memory::MEMORY_PROPOSAL_KEY)}));
+    assert!(proposal_in_raw(&named, AGENT, ROOM).is_none(), "naming the key is no card");
+    assert!(proposal_in_raw("{\"content\":", AGENT, ROOM).is_none(), "broken JSON is no card");
+}
