@@ -45,8 +45,17 @@ impl OwnerTelemetry {
     /// Historical personal Agent consumption is shown separately from pools.
     /// Hosts may enrich these names from an authenticated Agent roster.
     pub fn personal_resources(&self, at_ms: u64, options: SnapshotOptions) -> Result<Vec<ResourceUsage>, TelemetryError> {
-        let parts = self.parts(at_ms, options)?;
-        self.read(|collector| parts.resources.into_iter()
+        let view = self.view()?;
+        let parts = view.parts(at_ms, options)?;
+        Ok(view.personal_resources(&parts))
+    }
+}
+
+impl super::TelemetryView {
+    /// `OwnerTelemetry::personal_resources` of `parts`, read from this view.
+    pub fn personal_resources(&self, parts: &super::TelemetryParts) -> Vec<ResourceUsage> {
+        let collector = &self.0.collector;
+        parts.resources.iter()
             .filter(|resource| resource.resource_id.starts_with(hagency_metering::dashboard::PERSONAL_RESOURCE_PREFIX))
             .map(|resource| {
                 let bindings: Vec<_> = collector.ledger().bindings()
@@ -54,7 +63,7 @@ impl OwnerTelemetry {
                 let runtimes: std::collections::BTreeSet<_> = bindings.iter().map(|b| b.runtime.as_str()).collect();
                 let models: std::collections::BTreeSet<_> = bindings.iter().filter_map(|b| b.model.as_deref()).collect();
                 ResourceUsage {
-                    id: resource.resource_id,
+                    id: resource.resource_id.clone(),
                     name: "Personal Agent".into(),
                     account_id: None,
                     provider: if runtimes.len() == 1 { runtimes.into_iter().next().unwrap().into() } else { "mixed".into() },
@@ -64,6 +73,6 @@ impl OwnerTelemetry {
                     state: resource.state.as_str().into(),
                     counts: resource.counts,
                 }
-            }).collect())
+            }).collect()
     }
 }
