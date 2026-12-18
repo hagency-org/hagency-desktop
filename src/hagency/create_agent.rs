@@ -140,7 +140,7 @@ impl DialogState {
     /// free one (`ann-claude-2`); a name the owner typed is kept. True when the
     /// name changed.
     pub fn names_listed(&mut self, localpart: &str, taken: Vec<String>) -> bool {
-        let runtime = self.runtime().unwrap_or_else(|| HARNESSES[0].clone());
+        let runtime = self.name_runtime();
         let untouched = self.name == self.default_for(localpart, &runtime);
         self.taken = taken;
         let free = self.default_for(localpart, &runtime);
@@ -148,6 +148,23 @@ impl DialogState {
             return false;
         }
         self.name = free;
+        true
+    }
+    /// The harness the default name is made for: the shown one, or the first
+    /// while no harness has answered.
+    pub fn name_runtime(&self) -> Runtime {
+        self.runtime().unwrap_or_else(|| HARNESSES[0].clone())
+    }
+    /// The shown harness may have changed under the name: a probe made another
+    /// harness the default, or the owner chose one. A name still at `before`'s
+    /// default follows the shown harness (`ann-codex`); a name the owner typed
+    /// is kept. True when the name changed.
+    pub fn harness_changed(&mut self, localpart: &str, before: &Runtime) -> bool {
+        let after = self.name_runtime();
+        if after == *before || self.name != self.default_for(localpart, before) {
+            return false;
+        }
+        self.name = self.default_for(localpart, &after);
         true
     }
     pub fn probe_commands() -> impl Iterator<Item = (usize, Runtime)> {

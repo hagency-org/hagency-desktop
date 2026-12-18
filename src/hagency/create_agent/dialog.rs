@@ -35,8 +35,8 @@ script_mod! {
         ..mod.widgets.SmallModal
         width: Fill{max: 480} spacing: 14
         ModalTitle {text: #(crate::i18n::tr("Create agent")) i18n_text: "Create agent" margin: Inset{bottom: 6}}
-        // Fields scroll; the title and the Cancel/Create row stay visible on short windows.
-        fields := ScrollYView {width: Fill height: Fit{max: FitBound.Rel{base: Base.Full, factor: 0.7}} flow: Down spacing: 14
+        // Fields scroll; the title and the Cancel/Create row stay visible on short windows
+        fields := ScrollYView {width: Fill height: Fit{max: FitBound.Rel{base: Base.Full, factor: 0.68}} flow: Down spacing: 14
         Field {Text {text: #(crate::i18n::tr("Name")) i18n_text: "Name"} name := Input {empty_text: #(crate::i18n::tr("Agent display name")) i18n_empty_text: "Agent display name"}}
         Field {
             Text {text: #(crate::i18n::tr("Harness")) i18n_text: "Harness"}
@@ -53,8 +53,10 @@ script_mod! {
             rooms_hint := Hint {}
         }
         }
-        status := Text {}
+        // Shown only with a line to say; an empty one would cost the buttons a row.
+        status := Text {visible: false}
         ModalButtonsRow {
+            padding: Inset{top: 4 bottom: 0}
             cancel := Action {text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"}
             create := Primary {text: #(crate::i18n::tr("Create agent")) i18n_text: "Create agent"}
         }
@@ -112,7 +114,7 @@ impl Widget for CreateAgentDialog {
         self.view.handle_event(cx, event, scope);
         if self.timer.is_event(event).is_some() && self.busy {
             let line = simple_agent::progress_text(self.progress.current_step());
-            self.view.label(cx, ids!(status)).set_text(cx, crate::i18n::tr(line));
+            self.set_status(cx, crate::i18n::tr(line));
             self.report(cx, ProvisioningStage::of_setup_step(self.progress.current_step()));
             self.timer = cx.start_timeout(0.5);
         }
@@ -130,8 +132,13 @@ impl CreateAgentDialog {
         for action in actions {
             if let Some(probed) = action.downcast_ref::<Probed>() && probed.request == self.request {
                 let models = probed.result.as_ref().map(parse_models).map_err(Clone::clone);
+                let before = self.state.name_runtime();
                 self.state.probes[probed.index] = Some(models);
                 self.render(cx);
+                if self.state.harness_changed(&localpart(), &before) {
+                    self.view.text_input(cx, ids!(name)).set_text(cx, &self.state.name);
+                    self.render_create(cx);
+                }
             }
             if let Some(created) = action.downcast_ref::<Created>() && created.request == self.request {
                 self.finish(cx, &created.identity, &created.result);
@@ -153,6 +160,11 @@ impl CreateAgentDialog {
         if let Some(index) = self.view.drop_down(cx, ids!(thinking)).selected(actions) { self.state.thinking = index; }
     }
 
+    fn set_status(&mut self, cx: &mut Cx, text: &str) {
+        self.view.label(cx, ids!(status)).set_text(cx, text);
+        self.view.label(cx, ids!(status)).set_visible(cx, !text.is_empty());
+    }
+
     fn open(&mut self, cx: &mut Cx, shown: bool) {
         if !open_resets(self.busy, shown) {
             self.render(cx);
@@ -163,7 +175,7 @@ impl CreateAgentDialog {
         self.state = DialogState::new(|runtime| super::default_name(&localpart(), runtime));
         self.view.text_input(cx, ids!(name)).set_text(cx, &self.state.name);
         self.view.drop_down(cx, ids!(thinking)).set_selected_item(cx, self.state.thinking);
-        self.view.label(cx, ids!(status)).set_text(cx, "");
+        self.set_status(cx, "");
         match Service::for_current() {
             Ok(service) => {
                 self.list_names(service.clone());
@@ -195,13 +207,10 @@ impl CreateAgentDialog {
     }
 
     fn choose_harness(&mut self, cx: &mut Cx, index: usize) {
-        let before = self.state.runtime();
+        let before = self.state.name_runtime();
         self.state.harness = index;
         self.state.model = 0;
-        if let (Some(before), Some(after)) = (before, self.state.runtime())
-            && self.state.name == self.state.default_for(&localpart(), &before)
-        {
-            self.state.name = self.state.default_for(&localpart(), &after);
+        if self.state.harness_changed(&localpart(), &before) {
             self.view.text_input(cx, ids!(name)).set_text(cx, &self.state.name);
         }
         self.render(cx);
@@ -244,15 +253,15 @@ impl CreateAgentDialog {
         if self.busy { return; }
         let spec = match self.state.spec(quick_setup::default_spec) {
             Ok(spec) => spec,
-            Err(reason) => { self.view.label(cx, ids!(status)).set_text(cx, crate::i18n::tr(reason)); return; }
+            Err(reason) => { self.set_status(cx, crate::i18n::tr(reason)); return; }
         };
         let service = match Service::for_current() {
             Ok(service) => service,
-            Err(code) => { self.view.label(cx, ids!(status)).set_text(cx, &code); return; }
+            Err(code) => { self.set_status(cx, &code); return; }
         };
         self.busy = true;
         self.render_create(cx);
-        self.view.label(cx, ids!(status)).set_text(cx, crate::i18n::tr("Creating…"));
+        self.set_status(cx, crate::i18n::tr("Creating…"));
         self.timer = cx.start_timeout(0.5);
         let (request, identity) = (self.request, service.identity());
         let model = self.state.models().get(self.state.model).map(|m| m.label.clone()).unwrap_or_default();
@@ -292,7 +301,7 @@ impl CreateAgentDialog {
                 let step = self.progress.last_failed_step().unwrap_or("setup");
                 let message = super::failure_message(step, code);
                 self.report(cx, ProvisioningStage::Failed { message: message.clone() });
-                self.view.label(cx, ids!(status)).set_text(cx, &message);
+                self.set_status(cx, &message);
                 self.render_create(cx);
             }
         }
