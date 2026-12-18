@@ -70,9 +70,9 @@ let {who_people=nil}=H
 if who_people==nil {who_people={rid:"" known:[] knownState:"idle" query:"" found:[] exact:nil state:"idle" epoch:0}}
 H.who_people=who_people
 let {local_list_epoch=0}=H H.local_list_epoch=local_list_epoch
-let {local_list=nil,local_status=nil,local_pending="",local_confirm="",local_error="",local_discard="",local_models=nil,local_model_current=nil,local_model_epoch=0,local_after="",local_effort_note="",bar_past=false,local_epoch=0,local_failure="",local_failure_reason="",local_failure_code="",local_kept=nil,local_rechecked=false,local_poll_armed=false}=H
+let {local_list=nil,local_status=nil,local_pending="",local_confirm="",local_error="",local_discard="",local_models=nil,local_model_current=nil,local_model_epoch=0,local_after="",local_effort_note="",bar_past=false,local_epoch=0,local_failure="",local_failure_reason="",local_failure_code="",local_kept=nil,local_rechecked=false,local_poll_armed=false,local_list_sig=""}=H
 H.local_list=local_list H.local_status=local_status H.local_pending=local_pending H.local_confirm=local_confirm H.local_error=local_error H.local_discard=local_discard H.local_models=local_models H.local_model_current=local_model_current H.local_model_epoch=local_model_epoch
-H.local_after=local_after H.local_effort_note=local_effort_note H.bar_past=bar_past H.local_epoch=local_epoch H.local_failure=local_failure H.local_failure_reason=local_failure_reason H.local_failure_code=local_failure_code H.local_kept=local_kept H.local_rechecked=local_rechecked H.local_poll_armed=local_poll_armed
+H.local_after=local_after H.local_effort_note=local_effort_note H.bar_past=bar_past H.local_epoch=local_epoch H.local_failure=local_failure H.local_failure_reason=local_failure_reason H.local_failure_code=local_failure_code H.local_kept=local_kept H.local_rechecked=local_rechecked H.local_poll_armed=local_poll_armed H.local_list_sig=local_list_sig
 let {account_detail=nil,account_id="",account_resource_after=nil}=H
 H.account_detail=account_detail H.account_id=account_id H.account_resource_after=account_resource_after
 let {enrollment_draft=nil}=H
@@ -4118,8 +4118,11 @@ A.web_refresh_now=fn(){let r=H.webRefresh
     })
 }
 A.web_visibility=fn(visible){let r=H.webRefresh
+    let shown=visible && !r.visible
     if r.visible!=visible{r.epoch=r.epoch+1 r.visible=visible}
     if visible{A.web_refresh_now()}
+    // My Agents stops re-reading while hidden; shown again, it reads at once.
+    if shown && H.page=="pool_agents" && !H.local_poll_armed && !H.busy {A.load_local_list()}
 }
 let on_app_visibility_changed=fn(state){A.web_visibility(state=="visible")}
 
@@ -9447,15 +9450,18 @@ A.native_open_agent=fn(id){A.request("hagency.navigation.open",{destination:"loc
 // A failed read is read again on its own, silently, after each of these waits (seconds);
 // only these reads repeat, never a write. A newer list load (epoch) ends older retries.
 A.local_retry_delays=[2,4,8,16,30]
-// While My Agents is open the list re-reads every few seconds (one chain at a
-// time), so an Agent created in the native dialog appears with its status.
+// While My Agents is open and shown the list re-reads every few seconds (one chain
+// at a time), so an Agent created in the native dialog appears with its status.
 A.local_poll_secs=5
+// A round reads this many Agents' status at a time: the host serves this app at most
+// 32 requests at once.
+A.local_status_parallel=8
 A.local_poll_arm=fn(){
-    if H.local_poll_armed==true || H.page!="pool_agents" {return}
+    if H.local_poll_armed==true || H.page!="pool_agents" || !H.webRefresh.visible {return}
     H.local_poll_armed=true
     start_timeout(A.local_poll_secs,||{
         H.local_poll_armed=false
-        if H.page=="pool_agents" && !H.busy {A.load_local_list()}
+        if H.page=="pool_agents" && !H.busy && H.webRefresh.visible {A.load_local_list()}
     })
 }
 A.load_local_list=fn(){H.local_list_epoch+=1 A.local_list_read(nil,[],0,H.local_list_epoch,0)}
@@ -9472,27 +9478,46 @@ A.local_list_read=fn(after,rows,pages,epoch,tries){
             start_timeout(A.local_retry_delays[tries],||{if epoch==H.local_list_epoch {A.local_list_read(nil,[],0,epoch,tries+1)}})
             A.redraw() return
         }
-        // A re-read keeps each row's last status until its new one lands.
+        // A re-read keeps each row's last status until its new one lands. The page is
+        // drawn again for a changed list now, and once more after the round's statuses
+        // if one changed: an unchanged re-read draws nothing.
+        let sig=rows.to_json()
+        let changed=H.local_list==nil || sig!=H.local_list_sig
+        H.local_list_sig=sig
         let shown=if H.local_list==nil {[]} else {H.local_list}
         H.local_list=rows
         for row in H.local_list {row.local=nil
-            for old in shown {if old.id==row.id {row.local=old.local}}
-            A.local_status_read(row,epoch,0)}
+            for old in shown {if old.id==row.id {row.local=old.local}}}
+        let round={pending:rows.len() changed:false}
+        for chain in A.local_status_parallel {A.local_status_next(rows,chain,epoch,round)}
         A.local_poll_arm()
-        A.redraw()
+        if changed {A.redraw()}
     })
 }
+// Each chain reads every A.local_status_parallel-th Agent, one after another.
+A.local_status_next=fn(rows,i,epoch,round){
+    if i>=rows.len() || epoch!=H.local_list_epoch {return}
+    A.local_status_read(rows[i],epoch,0,round,||{A.local_status_next(rows,i+A.local_status_parallel,epoch,round)})
+}
 // One Agent's status. A failed read shows "Status unavailable" (not "Checking…" for ever)
-// and is read again on its own; after the last wait it stays so until refresh.
-A.local_status_read=fn(item,epoch,tries){
+// and is read again on its own; after the last wait it stays so until refresh. In a
+// round (`round` not nil) the page is drawn once its last status lands; a retry draws
+// at once. A status equal to the one shown draws nothing.
+A.local_status_read=fn(item,epoch,tries,round,next){
     host.request("hagency.personal_agents.status",{id:item.id},fn(s){
         if epoch!=H.local_list_epoch {return}
-        if s.is_ok {item.local=s.data A.redraw() return}
-        item.local={here:false failed:true service:{state:"unknown"}}
-        A.redraw()
-        if tries<A.local_retry_delays.len() {
-            start_timeout(A.local_retry_delays[tries],||{if epoch==H.local_list_epoch {A.local_status_read(item,epoch,tries+1)}})
+        let status=if s.is_ok {s.data} else {{here:false failed:true service:{state:"unknown"}}}
+        let changed=item.local==nil || item.local.to_json()!=status.to_json()
+        item.local=status
+        if round==nil {if changed {A.redraw()}} else {
+            if changed {round.changed=true}
+            round.pending=round.pending-1
+            if round.pending==0 && round.changed {A.redraw()}
         }
+        if !s.is_ok && tries<A.local_retry_delays.len() {
+            start_timeout(A.local_retry_delays[tries],||{if epoch==H.local_list_epoch {A.local_status_read(item,epoch,tries+1,nil,nil)}})
+        }
+        if next!=nil {next()}
     })
 }
 A.local_status_load=fn(id){
