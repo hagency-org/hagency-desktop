@@ -141,6 +141,12 @@ impl Sender {
             previous.queue.clear();
         }
     }
+    /// Whether nothing reads this endpoint's content any more: its timeline view
+    /// is gone, evicted or replaced.
+    pub(crate) fn is_closed(&self) -> bool {
+        let state = self.0.lock().unwrap();
+        !state.receiving || state.forwarded || state.retired
+    }
     pub fn send(&self, update: TimelineUpdate) -> Result<(), SendError<()>> {
         Self::enqueue(&self.0, update)
     }

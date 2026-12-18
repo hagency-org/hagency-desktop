@@ -28,6 +28,7 @@ pub mod loading_pane;
 pub mod location_preview;
 pub mod main_desktop_ui;
 pub mod room_screen;
+pub(crate) mod thread_root_reactions;
 pub mod agent_runtime_notice;
 pub mod agent_run_card;
 pub mod agent_run_status;

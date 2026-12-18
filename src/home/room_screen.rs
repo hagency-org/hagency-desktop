@@ -2389,6 +2389,10 @@ impl Widget for RoomScreen {
                                             let prev_event = tl_idx.checked_sub(1).and_then(|i| tl_items.get(i));
                                             let is_newest_sent = tl_state.index_of_last_own_sent == Some(tl_idx);
                                             let is_blocked_by_failed_send = tl_state.index_of_first_own_failed.is_some_and(|i| i < tl_idx);
+                                            let is_thread_root = event_tl_item.event_id().is_some_and(|id| tl_state.kind.thread_root_event_id().is_some_and(|root| root == id));
+                                            let root_reactions = tl_state.thread_root_reactions.as_ref()
+                                                .filter(|_| is_thread_root)
+                                                .map(|live| crate::home::thread_root_reactions::merged(live, event_tl_item.reactions()));
                                             populate_message_view(
                                                 cx,
                                                 list,
@@ -2413,6 +2417,7 @@ impl Widget for RoomScreen {
                                                 tl_state.is_encrypted,
                                                 item_drawn_status,
                                                 room_screen_widget_uid,
+                                                root_reactions.as_ref(),
                                             )
                                         },
                                         // TODO: properly implement `Poll` as a regular Message-like timeline item.
@@ -3217,6 +3222,14 @@ impl RoomScreen {
                 }
                 TimelineUpdate::LinkPreviewFetched => {
                     // fall through to this item being redrawn
+                }
+                TimelineUpdate::ThreadRootReactions(reactions) => {
+                    let root = tl.kind.thread_root_event_id().cloned();
+                    tl.thread_root_reactions = Some(reactions);
+                    match tl.items.iter().position(|item| item.as_event().and_then(|ev| ev.event_id()) == root.as_deref()) {
+                        Some(index) => { tl.content_drawn_since_last_update.remove(index .. index + 1); }
+                        None => { tl.content_drawn_since_last_update.clear(); }
+                    }
                 }
                 TimelineUpdate::FileUploadStarted { upload_id, file_name, in_reply_to, abort_handle } => {
                     self.view.room_input_bar(cx, ids!(room_input_bar))
@@ -4117,6 +4130,9 @@ impl RoomScreen {
                     successor_room,
                     is_encrypted,
                 } = timeline_endpoints;
+                if let Some(root) = kind.thread_root_event_id() {
+                    crate::home::thread_root_reactions::watch(room_id.clone(), root.clone(), update_sender.clone());
+                }
 
                 // Start with the basic tombstone info, and fetch the full details
                 // if the room has been tombstoned.
@@ -4161,6 +4177,7 @@ impl RoomScreen {
                     last_sent_fully_read: None,
                     tombstone_info,
                     pending_downloads: SmallVec::new(),
+                    thread_root_reactions: None,
                     expanded_reply_previews: HashSet::new(),
                     explicitly_requested_images: HashSet::new(),
                     expanded_system_updates: HashSet::new(),
@@ -5374,6 +5391,8 @@ pub enum TimelineUpdate {
     AttachmentDownloadFinished(OwnedMxcUri, Result<(), String>),
     /// Drop the entry so the inline button goes back to its default "Download …" label.
     AttachmentDownloadReset(OwnedMxcUri),
+    /// The thread root's current reactions, which a thread timeline does not follow itself.
+    ThreadRootReactions(matrix_sdk_ui::timeline::ReactionsByKeyBySender),
 }
 
 /// Stores timeline UI state that is not currently owned by a `RoomScreen`.
@@ -5687,6 +5706,9 @@ struct TimelineUiState {
     /// Media/file attachments in this timeline that are currently being downloaded.
     pending_downloads: SmallVec<[PendingDownload; 1]>,
 
+    /// In a thread timeline, the root's reactions as they changed after it opened.
+    thread_root_reactions: Option<matrix_sdk_ui::timeline::ReactionsByKeyBySender>,
+
     /// Reply previews the user has eaxpanded that should be shown in full.
     /// Collapsed reply previews (their default state) are absent from this set.
     expanded_reply_previews: HashSet<TimelineEventItemId>,
@@ -5898,6 +5920,7 @@ fn populate_message_view(
     is_room_encrypted: bool,
     item_drawn_status: ItemDrawnStatus,
     room_screen_widget_uid: WidgetUid,
+    root_reactions: Option<&matrix_sdk_ui::timeline::ReactionsByKeyBySender>,
 ) -> (WidgetRef, ItemDrawnStatus) {
     let mut new_drawn_status = item_drawn_status;
     let ts_millis = event_tl_item.timestamp();
@@ -6691,7 +6714,7 @@ fn populate_message_view(
     if !used_cached_item {
         // Redacted messages must never show reactions, even if the SDK still reports some.
         let reactions = (!matches!(msg_like_content.kind, MsgLikeKind::Redacted))
-            .then(|| event_tl_item.reactions());
+            .then(|| root_reactions.unwrap_or_else(|| event_tl_item.reactions()));
         item.reaction_list(cx, ids!(content.reaction_list)).set_list(
             cx,
             reactions,
@@ -9908,6 +9931,7 @@ pub(crate) mod crypto_recovery_resume_tests {
                     last_sent_fully_read: None,
                     tombstone_info: None,
                     pending_downloads: SmallVec::new(),
+                    thread_root_reactions: None,
                     expanded_reply_previews: HashSet::new(),
                     explicitly_requested_images: HashSet::new(),
                     expanded_system_updates: HashSet::new(),
