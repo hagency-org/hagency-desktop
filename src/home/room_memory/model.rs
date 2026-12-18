@@ -119,6 +119,25 @@ pub fn parse_proposal(content: &Value) -> Option<Proposal> {
 /// A proposal from the event that carried it. Only a Hagency Agent on the
 /// room's own homeserver may propose, and the author is the event's real
 /// sender: the payload's `author` is attacker-controlled text and is ignored.
+/// Whether an event may carry a memory proposal, decided without parsing it: its sender
+/// is an Agent of the room's own homeserver and its raw JSON names the payload key.
+/// The timeline asks this of every visible message on every draw.
+pub fn may_carry_proposal(raw: &str, sender: &str, room: &str) -> bool {
+    agent_of_room(sender, room) && raw.contains(MEMORY_PROPOSAL_KEY)
+}
+/// Whether `sender` is an Agent of `room`'s own homeserver, the only sender whose
+/// proposal cards (memory or skill) are drawn.
+pub fn agent_of_room(sender: &str, room: &str) -> bool {
+    hagency::agent_questions::server_name(room).is_some_and(|server| hagency::agent_questions::is_agent_on(sender, server))
+}
+/// The memory proposal in an event's raw JSON, parsed only when it may carry one.
+pub fn proposal_in_raw(raw: &str, sender: &str, room: &str) -> Option<Proposal> {
+    if !may_carry_proposal(raw, sender, room) {
+        return None;
+    }
+    let value: Value = serde_json::from_str(raw).ok()?;
+    trusted_proposal(&value["content"], sender, room)
+}
 pub fn trusted_proposal(content: &Value, sender: &str, room: &str) -> Option<Proposal> {
     let server = hagency::agent_questions::server_name(room)?;
     if !hagency::agent_questions::is_agent_on(sender, server) {

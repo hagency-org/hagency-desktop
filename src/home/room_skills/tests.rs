@@ -95,3 +95,25 @@ fn accept_is_offered_only_with_the_whole_body_on_screen() {
     assert_eq!(body_shown("run tests", false), ("run tests".to_owned(), false), "a short body is whole");
     assert!(!offers_accept(&CardState::Pending, false, false), "still only for members who may write");
 }
+
+#[test]
+fn raw_event_json_gives_the_same_card_and_skips_messages_that_cannot_carry_one() {
+    use super::model::{may_carry_proposal, proposal_in_raw};
+    let event = |content: Value| json!({"type":"m.room.message","content":content}).to_string();
+    let raw = event(card());
+    assert_eq!(proposal_in_raw(&raw, AGENT, ROOM), trusted_proposal(&card(), AGENT, ROOM));
+    assert!(proposal_in_raw(&raw, AGENT, ROOM).is_some());
+    // An edit's raw event still carries the original payload under `content`.
+    let mut edited = card();
+    edited["m.new_content"] = json!({"msgtype":"m.notice","body":"edited"});
+    assert_eq!(proposal_in_raw(&event(edited.clone()), AGENT, ROOM), trusted_proposal(&edited, AGENT, ROOM));
+    for sender in ["@member:example.test", "@_hagency_agt_x:elsewhere.test"] {
+        assert!(!may_carry_proposal(&raw, sender, ROOM), "{sender} is no Agent of this room");
+        assert!(proposal_in_raw(&raw, sender, ROOM).is_none());
+    }
+    let plain = event(json!({"msgtype":"m.text","body":"hello"}));
+    assert!(!may_carry_proposal(&plain, AGENT, ROOM), "no payload key: no parse");
+    assert!(proposal_in_raw(&plain, AGENT, ROOM).is_none());
+    let named = event(json!({"msgtype":"m.notice","body":format!("about {}", skills::SKILL_PROPOSAL_KEY)}));
+    assert!(proposal_in_raw(&named, AGENT, ROOM).is_none(), "naming the key is no card");
+}

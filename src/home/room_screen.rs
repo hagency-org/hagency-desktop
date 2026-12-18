@@ -5947,10 +5947,11 @@ fn populate_message_view(
             } else {
                 None
             };
-            let article = event_tl_item.latest_json().and_then(|raw| {
-                let value: serde_json::Value = serde_json::from_str(raw.json().get()).ok()?;
-                crate::article_app::backend::ArticleContent::parse(&value["content"]).ok()
-            });
+            // Only a text message can be an article; checked before its JSON is read.
+            let article = matches!(msg.msgtype(), MessageType::Text(_))
+                .then(|| event_tl_item.latest_json())
+                .flatten()
+                .and_then(|raw| crate::article_app::backend::ArticleContent::from_event_json(raw.json().get()));
             match msg.msgtype() {
                 MessageType::Text(_) if article.is_some() && event_tl_item.event_id().is_some() => {
                     has_html_body = false;
