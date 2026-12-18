@@ -7,7 +7,7 @@
 //! cloning; SDK serialization/encryption and caller-owned results are separate.
 use crate::transfer_budget::ByteBudget;
 use matrix_sdk::{Client, media::MediaRequestParameters};
-use matrix_sdk_base::media::store::IgnoreMediaRetentionPolicy;
+use matrix_sdk_base::media::store::{IgnoreMediaRetentionPolicy, MediaRetentionPolicy};
 use std::{
     collections::VecDeque,
     sync::{Arc, Condvar, Mutex, OnceLock},
@@ -32,6 +32,70 @@ struct Worker {
     writes: Arc<ByteBudget>,
 }
 static WORKER: OnceLock<Arc<Worker>> = OnceLock::new();
+
+/// Which stored rows the retention policy's per-file cap bounds.
+///
+/// The SDK stores a row above that cap only for its send queue: a pending upload is kept
+/// outside the policy under `send-queue.localhost`, and once uploaded the row moves to the
+/// final mxc URI and falls under the policy without its size being checked. Only the next
+/// cache cleanup removes it. So the cap bounds every other row while none of this account's
+/// uploads is in flight and a cleanup ran after the last one ended (and once per session,
+/// for rows a previous run left).
+#[derive(Debug, Default)]
+struct OwnUploads {
+    /// The session whose send queue was counted; reads of any other session are unbounded.
+    epoch: Option<u64>,
+    in_flight: usize,
+    /// Bumped whenever an upload may have left a row above the cap.
+    generation: u64,
+    /// The session and generation the last cleanup covered.
+    cleaned: Option<(u64, u64)>,
+}
+#[derive(Debug, PartialEq, Eq)]
+enum RowBound {
+    /// Only the whole database's size bounds a row.
+    Unknown,
+    /// The per-file cap bounds every row once a cleanup has run for this generation.
+    AfterCleanup(u64),
+    PerFile,
+}
+impl OwnUploads {
+    fn counted(&mut self, epoch: u64, in_flight: usize, ended: bool) {
+        if ended || self.epoch != Some(epoch) {
+            self.generation += 1;
+        }
+        self.epoch = Some(epoch);
+        self.in_flight = in_flight;
+    }
+    fn bound(&self, epoch: u64) -> RowBound {
+        if self.epoch != Some(epoch) || self.in_flight > 0 {
+            RowBound::Unknown
+        } else if self.cleaned != Some((epoch, self.generation)) {
+            RowBound::AfterCleanup(self.generation)
+        } else {
+            RowBound::PerFile
+        }
+    }
+}
+static OWN_UPLOADS: Mutex<OwnUploads> = Mutex::new(OwnUploads { epoch: None, in_flight: 0, generation: 0, cleaned: None });
+
+/// The media cache's retention policy. The pinned SDK keeps no policy unless one is set,
+/// so a stored row had no size bound at all; this caps a row at the largest read of this
+/// module's callers and, as before, evicts nothing for total size or age.
+pub(crate) fn retention_policy() -> MediaRetentionPolicy {
+    MediaRetentionPolicy::empty().with_max_file_size(Some(crate::memory_budget::IMAGE_FILE_BYTES as u64))
+}
+
+/// The send queue of the current session holds `in_flight` media uploads; `ended` says an
+/// upload left the queue (sent or cancelled), or that some may have unseen.
+pub(crate) fn note_own_uploads(in_flight: usize, ended: bool) {
+    OWN_UPLOADS.lock().unwrap().counted(crate::account_session::epoch(), in_flight, ended);
+}
+fn is_send_queue_echo(request: &MediaRequestParameters) -> bool {
+    crate::shared::attachment_download::media_source_mxc(&request.source)
+        .server_name()
+        .is_ok_and(|name| name == "send-queue.localhost")
+}
 fn worker() -> &'static Arc<Worker> {
     WORKER.get_or_init(Worker::start)
 }
@@ -177,13 +241,33 @@ async fn read_from(
                 if !current() {
                     return Err("Matrix session changed".into());
                 }
-                // The pinned official SDK has no row-bounded read. Under its
-                // cross-process media lock, the SQLite database size is a conservative
-                // upper bound on a stored row (including encrypted serialization).
-                // Never fetch an unbounded row and inspect its size afterwards.
-                let size = store.get_size().await.map_err(|error| error.to_string())?;
-                if size.is_none_or(|size| size > max) {
-                    return Err("Pending upload preview exceeds the safe SDK cache-read budget; retry after upload completes".into());
+                // The pinned official SDK has no row-bounded read. Never fetch an
+                // unbounded row and inspect its size afterwards. A row the retention
+                // policy's per-file cap bounds (see `OwnUploads`) is read when that cap
+                // fits `max`; any other row only when the whole SQLite database, an upper
+                // bound on a stored row under the media lock, fits it. That database
+                // only grows, so it cannot bound ordinary reads.
+                let cap = store.media_retention_policy().computed_max_file_size();
+                let epoch = crate::account_session::epoch();
+                let mut bounded = false;
+                if !is_send_queue_echo(&request) && cap.is_some_and(|cap| cap <= max as u64) {
+                    let bound = OWN_UPLOADS.lock().unwrap().bound(epoch);
+                    if let RowBound::AfterCleanup(generation) = bound {
+                        store.clean().await.map_err(|error| error.to_string())?;
+                        let mut uploads = OWN_UPLOADS.lock().unwrap();
+                        if uploads.bound(epoch) == bound {
+                            uploads.cleaned = Some((epoch, generation));
+                            bounded = true;
+                        }
+                    } else {
+                        bounded = bound == RowBound::PerFile;
+                    }
+                }
+                if !bounded {
+                    let size = store.get_size().await.map_err(|error| error.to_string())?;
+                    if size.is_none_or(|size| size > max) {
+                        return Err("Pending upload preview exceeds the safe SDK cache-read budget; retry after upload completes".into());
+                    }
                 }
                 let content = store.get_media_content(&request).await.map_err(|error| error.to_string())?;
                 if content.as_ref().is_some_and(|data| data.len() > max) {
@@ -275,6 +359,81 @@ mod tests {
         assert!(read_from(&owner, client.clone(), request.clone(), 1, current.clone()).await.is_err());
         // Rejecting a read does not delete queued upload content or its metadata.
         assert_eq!(read_from(&owner, client, request, 8 * 1024 * 1024, current).await.unwrap().unwrap(), b"local plaintext");
+        assert!(owner.stop(Instant::now() + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn own_uploads_bound_rows_only_when_none_is_in_flight_and_a_cleanup_covered_them() {
+        let mut uploads = OwnUploads::default();
+        assert_eq!(uploads.bound(7), RowBound::Unknown, "a session whose queue is not counted yet");
+        uploads.counted(7, 0, false);
+        let RowBound::AfterCleanup(first) = uploads.bound(7) else { panic!("a new session cleans first") };
+        uploads.cleaned = Some((7, first));
+        assert_eq!(uploads.bound(7), RowBound::PerFile);
+        assert_eq!(uploads.bound(8), RowBound::Unknown, "another session's count says nothing");
+        uploads.counted(7, 1, false);
+        assert_eq!(uploads.bound(7), RowBound::Unknown, "an upload in flight may move a large row");
+        uploads.counted(7, 0, true);
+        assert!(matches!(uploads.bound(7), RowBound::AfterCleanup(g) if g != first), "an ended upload needs a cleanup");
+    }
+
+    async fn sqlite_client(root: &std::path::Path) -> Client {
+        Client::builder().homeserver_url("http://127.0.0.1:1")
+            .server_versions([MatrixVersion::V1_11])
+            .sqlite_store(root, Some("isolated-cache-test-secret"))
+            .build().await.unwrap()
+    }
+    fn file(uri: &str) -> MediaRequestParameters {
+        MediaRequestParameters { source: MediaSource::Plain(uri.into()), format: MediaFormat::File }
+    }
+
+    #[tokio::test]
+    async fn small_files_and_avatars_are_read_while_the_media_database_exceeds_the_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let client = sqlite_client(root.path()).await;
+        let max = crate::memory_budget::IMAGE_FILE_BYTES;
+        let (echo, avatar) = (file("mxc://send-queue.localhost/big-echo"), file("mxc://example.org/avatar"));
+        {
+            let store = client.media_store().lock().await.unwrap();
+            store.set_media_retention_policy(retention_policy()).await.unwrap();
+            // A pending upload outside the policy grows the database past the read budget.
+            store.add_media_content(&echo, vec![7; max + 1024 * 1024], IgnoreMediaRetentionPolicy::Yes).await.unwrap();
+            store.add_media_content(&avatar, b"avatar".to_vec(), IgnoreMediaRetentionPolicy::No).await.unwrap();
+            assert!(store.get_size().await.unwrap().unwrap() > max);
+        }
+        let owner = Worker::start();
+        let current: Current = Arc::new(|| true);
+        note_own_uploads(0, false);
+        assert_eq!(read_from(&owner, client.clone(), avatar.clone(), max, current.clone()).await.expect("an avatar is read from the cache").unwrap(), b"avatar");
+        assert!(read_from(&owner, client.clone(), echo, max, current.clone()).await.is_err(), "a pending upload is still bounded by the database");
+        note_own_uploads(1, false);
+        assert!(read_from(&owner, client.clone(), avatar.clone(), max, current.clone()).await.is_err(), "not while an upload may move a large row");
+        note_own_uploads(0, true);
+        assert_eq!(read_from(&owner, client, avatar, max, current).await.expect("read again once the upload ended").unwrap(), b"avatar");
+        assert!(owner.stop(Instant::now() + Duration::from_secs(5)));
+    }
+
+    #[tokio::test]
+    async fn an_uploaded_row_above_the_cap_is_cleaned_before_it_could_be_read() {
+        let root = tempfile::tempdir().unwrap();
+        let client = sqlite_client(root.path()).await;
+        let (cap, max) = (1024 * 1024, 2 * 1024 * 1024);
+        let (echo, uploaded, small) = (file("mxc://send-queue.localhost/echo"), file("mxc://example.org/uploaded"), file("mxc://example.org/small"));
+        {
+            let store = client.media_store().lock().await.unwrap();
+            store.set_media_retention_policy(MediaRetentionPolicy::empty().with_max_file_size(Some(cap))).await.unwrap();
+            store.add_media_content(&echo, vec![1; 3 * cap as usize], IgnoreMediaRetentionPolicy::Yes).await.unwrap();
+            store.add_media_content(&small, b"small".to_vec(), IgnoreMediaRetentionPolicy::No).await.unwrap();
+            // What the send queue leaves once an upload is sent: a row above the cap,
+            // under the final URI, back under the policy.
+            store.add_media_content(&uploaded, vec![2; cap as usize + cap as usize / 2], IgnoreMediaRetentionPolicy::Yes).await.unwrap();
+            store.set_ignore_media_retention_policy(&uploaded, IgnoreMediaRetentionPolicy::No).await.unwrap();
+        }
+        let owner = Worker::start();
+        let current: Current = Arc::new(|| true);
+        note_own_uploads(0, true);
+        assert_eq!(read_from(&owner, client.clone(), uploaded, max, current.clone()).await.unwrap(), None, "cleaned, never read");
+        assert_eq!(read_from(&owner, client, small, max, current).await.unwrap().unwrap(), b"small");
         assert!(owner.stop(Instant::now() + Duration::from_secs(5)));
     }
 

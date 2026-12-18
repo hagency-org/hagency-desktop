@@ -998,6 +998,15 @@ impl MiniAppsPanel {
         self.view.redraw(cx);
         Ok(())
     }
+    fn hagency_panel_running(&self) -> bool {
+        hagency_panel_running(
+            self.open,
+            self.showing_catalog,
+            self.showing_hub,
+            self.lease.is_some(),
+            self.package.as_ref().and_then(Package::builtin_id),
+        )
+    }
     fn open_builtin(&mut self, cx: &mut Cx, index: usize) -> Result<(), String> {
         let app = crate::system_apps::apps().get(index).ok_or("Unknown built-in app")?;
         if app.native.is_some() {
@@ -2834,9 +2843,7 @@ impl MiniAppsPanelRef {
                     }
                     // A panel that is not running (its recovery page shows)
                     // is started again by coming back to it.
-                    let already_open = inner.open && !inner.showing_catalog && !inner.showing_hub
-                        && inner.lease.is_some()
-                        && inner.package.as_ref().and_then(Package::builtin_id) == Some(super::palpo::APP_ID);
+                    let already_open = inner.hagency_panel_running();
                     inner.open = true;
                     inner.direct_agent = true;
                     if !already_open {
@@ -2857,10 +2864,16 @@ impl MiniAppsPanelRef {
                     modal.open(cx);
                 }
                 MiniAppsAction::OpenPalpo(id) => {
+                    // A running panel only comes forward, as for OpenAgent. Starting it
+                    // again drops its script, host, read caches and page, and its bundle
+                    // has no Palpo host that would read the link's action.
+                    let running = inner.hagency_panel_running();
                     inner.open = true;
-                    inner.palpo_action = Some(id.clone());
-                    if let Some(index) = crate::system_apps::apps().iter().position(|a| a.manifest.id == super::palpo::APP_ID) {
-                        if let Err(error) = inner.open_builtin(cx, index) { inner.notice(cx, &error); }
+                    if !running {
+                        inner.palpo_action = Some(id.clone());
+                        if let Some(index) = crate::system_apps::apps().iter().position(|a| a.manifest.id == super::palpo::APP_ID) {
+                            if let Err(error) = inner.open_builtin(cx, index) { inner.notice(cx, &error); }
+                        }
                     }
                     modal.open(cx);
                 }
@@ -3226,6 +3239,11 @@ mod tests {
     }
 }
 
+/// Whether the built-in Hagency panel runs in front of the catalog and the hub, holding
+/// a lease: opening it again then only brings it forward.
+fn hagency_panel_running(open: bool, showing_catalog: bool, showing_hub: bool, leased: bool, builtin: Option<&str>) -> bool {
+    open && !showing_catalog && !showing_hub && leased && builtin == Some(super::palpo::APP_ID)
+}
 /// Where the Agent rail item leads.
 #[derive(Debug, PartialEq, Eq)]
 enum AgentEntry { CreateDialog, MiniApp }
@@ -3240,5 +3258,20 @@ mod agent_entry_tests {
         assert_eq!(agent_entry(true), AgentEntry::CreateDialog);
         assert_eq!(agent_entry(true), AgentEntry::CreateDialog, "the Agents page opens below the dialog either way");
         assert_eq!(agent_entry(false), AgentEntry::MiniApp, "with an Agent: the review shows as usual");
+    }
+    #[test]
+    fn a_link_into_a_running_hagency_panel_brings_it_forward_without_a_restart() {
+        let app = Some(super::super::palpo::APP_ID);
+        assert!(hagency_panel_running(true, false, false, true, app));
+        assert!(!hagency_panel_running(false, false, false, true, app), "a closed panel starts");
+        assert!(!hagency_panel_running(true, true, false, true, app), "from the catalog it starts");
+        assert!(!hagency_panel_running(true, false, true, true, app), "from the hub it starts");
+        assert!(!hagency_panel_running(true, false, false, false, app), "its recovery page (no lease) starts it again");
+        assert!(!hagency_panel_running(true, false, false, true, Some("org.example.other")), "another app is replaced");
+        assert!(!hagency_panel_running(true, false, false, true, None));
+        // Only a Palpo host reads a link's action, and the shipped panel has none:
+        // starting it again for a link would change nothing but lose its state.
+        let manifest = &crate::system_apps::get(super::super::palpo::APP_ID).expect("the Hagency panel ships").manifest;
+        assert!(!manifest.capabilities.iter().any(|c| octosense_app_contract::palpo::SERVICES.contains(&c.as_str())));
     }
 }

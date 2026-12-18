@@ -716,9 +716,13 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
             return Err(error(400, "invalid_arguments"));
         }
         if method == Method::GET {
-            let agents = api(req, depot, OwnerOperation::Agents).await?;
-            let projects = api(req, depot, OwnerOperation::Projects).await?;
-            let devices = api(req, depot, OwnerOperation::Devices).await?;
+            // Asked together; a failure still reports the first of them in this order.
+            let (agents, projects, devices) = tokio::join!(
+                api(req, depot, OwnerOperation::Agents),
+                api(req, depot, OwnerOperation::Projects),
+                api(req, depot, OwnerOperation::Devices),
+            );
+            let (agents, projects, devices) = (agents?, projects?, devices?);
             let device = console(depot)
                 .map_err(|_| error(503, "local_state_unavailable"))?
                 .authorized_device()
