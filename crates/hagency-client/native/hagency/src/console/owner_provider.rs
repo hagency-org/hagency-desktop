@@ -243,6 +243,28 @@ pub(super) fn installed_executable() -> Result<PathBuf, ProviderError> {
 pub(crate) async fn executable() -> Result<PathBuf, ProviderError> {
     select_supported_executable(available_executables()).await
 }
+/// What identifies an executable file between two probes: replacing it, or rewriting
+/// it in place, changes it.
+#[cfg(unix)]
+type ExecutableIdentity = crate::service::Fingerprint;
+#[cfg(unix)]
+fn executable_identity(path: &Path) -> Option<ExecutableIdentity> {
+    crate::service::Fingerprint::of(path)
+}
+#[cfg(not(unix))]
+type ExecutableIdentity = (u64, std::time::SystemTime);
+#[cfg(not(unix))]
+fn executable_identity(path: &Path) -> Option<ExecutableIdentity> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+/// The supported `--version` each executable reported, with the identity it had then.
+/// Creating or starting an Agent asks several times; each probe starts the CLI (often a
+/// Node launcher). Only a supported version is kept: a failed, slow or outdated probe
+/// runs again, so an upgrade is seen at once.
+static SUPPORTED_VERSIONS: std::sync::Mutex<BTreeMap<PathBuf, (ExecutableIdentity, String)>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
 async fn select_supported_executable(candidates: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf, ProviderError> {
     use hagency_runtime::codex::version::{MINIMUM, parse_release};
     let mut seen = BTreeSet::new();
@@ -252,17 +274,32 @@ async fn select_supported_executable(candidates: impl IntoIterator<Item = PathBu
         if !seen.insert(path.clone()) {
             continue;
         }
-        let mut command = tokio::process::Command::new(&path);
-        command.env_clear();
-        for name in ["PATH", "HOME", "SystemRoot", "USERPROFILE"] {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
+        let identity = executable_identity(&path);
+        let known = identity.as_ref().and_then(|identity| {
+            SUPPORTED_VERSIONS.lock().unwrap().get(&path)
+                .filter(|(seen, _)| seen == identity)
+                .map(|(_, version)| version.clone())
+        });
+        let version = match known {
+            Some(version) => Some(version),
+            None => {
+                let mut command = tokio::process::Command::new(&path);
+                command.env_clear();
+                for name in ["PATH", "HOME", "SystemRoot", "USERPROFILE"] {
+                    if let Some(value) = std::env::var_os(name) {
+                        command.env(name, value);
+                    }
+                }
+                cli_version(command).await
             }
-        }
-        if let Some(version) = cli_version(command).await
+        };
+        if let Some(version) = version
             && let Some(release) = parse_release(&version)
         {
             if release >= MINIMUM {
+                if let Some(identity) = identity {
+                    SUPPORTED_VERSIONS.lock().unwrap().insert(path.clone(), (identity, version));
+                }
                 return Ok(path);
             }
             outdated.get_or_insert((path, version));
@@ -1502,6 +1539,35 @@ mod tests {
         let selected = runtime.block_on(select_supported_executable([failed.clone(), timed_out, current.clone()]));
         assert_eq!(selected.unwrap(), current);
         assert_eq!(runtime.block_on(select_supported_executable([old, failed.clone()])).unwrap(), failed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_version_probe_is_reused_until_the_executable_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let runs = root.join("runs");
+        let codex = root.join("codex");
+        let write = |version: &str| {
+            std::fs::write(&codex, format!("#!/bin/sh\necho run >> '{}'\nprintf 'codex-cli {version}\\n'\n", runs.display())).unwrap();
+            std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let probes = || std::fs::read_to_string(&runs).map_or(0, |text| text.lines().count());
+        write("0.174.0");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for _ in 0..3 {
+            assert_eq!(runtime.block_on(select_supported_executable([codex.clone()])).unwrap(), codex);
+        }
+        assert_eq!(probes(), 1, "one probe for an unchanged executable");
+        write("0.175.10");
+        assert_eq!(runtime.block_on(select_supported_executable([codex.clone()])).unwrap(), codex);
+        assert_eq!(probes(), 2, "a changed executable is probed again");
+        write("0.152.0");
+        let error = runtime.block_on(select_supported_executable([codex.clone()])).unwrap_err();
+        assert_eq!((error.status, error.code), (409, "codex_version_unsupported"), "a downgrade is seen");
+        assert!(runtime.block_on(select_supported_executable([codex.clone()])).is_err());
+        assert_eq!(probes(), 4, "an outdated version is not kept");
     }
 
     #[test]
