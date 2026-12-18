@@ -1497,6 +1497,32 @@ mod mini_apps_side_tests {
         deliver(cx, home, state, clicked);
     }
 
+    /// Local agents' back bar: Back and the page hint share one center line,
+    /// the hint sits right of Back without overlapping it, and it does not
+    /// repeat the page's own title.
+    #[test]
+    fn the_management_back_bar_centers_back_and_its_hint_on_one_line() {
+        let (mut cx, mut home, mut state) = home(1440.0);
+        frame(&mut cx, &mut home, &mut state, 1440.0);
+        let region = side(&mut cx, &home);
+        region.open(&mut cx, &MiniAppsAction::OpenAgent);
+        region.hagency_action(&mut cx, &HagencyAction::OpenAgents);
+        frame(&mut cx, &mut home, &mut state, 1440.0);
+        let surface = region.surface(&mut cx, region.selected().unwrap());
+        assert!(surface.widget(&cx, ids!(management_navigation)).visible());
+        let back = surface.widget(&cx, ids!(management_navigation.apps)).area().rect(&cx);
+        let hint = surface.widget(&cx, ids!(management_navigation.context)).area().rect(&cx);
+        assert!(back.size.y > 0.0 && hint.size.y > 0.0, "{back:?} {hint:?}");
+        let center = |r: Rect| r.pos.y + r.size.y / 2.0;
+        assert!((center(back) - center(hint)).abs() < 2.0, "back {back:?} hint {hint:?}");
+        assert!(back.pos.x + back.size.x <= hint.pos.x, "no overlap: back {back:?} hint {hint:?}");
+        assert_eq!(surface.label(&cx, ids!(management_navigation.context)).text(), crate::i18n::tr("Device and room settings"));
+        assert!(!surface.label(&cx, ids!(management_navigation.context)).text().contains("Local agents"));
+        region.hagency_action(&mut cx, &HagencyAction::OpenProjects);
+        assert_eq!(surface.label(&cx, ids!(management_navigation.context)).text(), crate::i18n::tr("Rooms, members and access"));
+        region.close_all(&mut cx);
+    }
+
     /// The Agent tab's Hosting page, through the production dock: setup
     /// replaces the dashboard until the daemon hosts the owner (ADR-192).
     #[cfg(feature = "onboarding-test-support")]

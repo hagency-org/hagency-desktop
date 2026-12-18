@@ -26,7 +26,7 @@ script_mod! {
     use mod.widgets.*
 
     let ManagementTab = NavigationBarButton {
-        width: Fit height: 44 flow: Right spacing: 8 padding: Inset{left: 14 right: 14}
+        width: Fit height: 36 flow: Right spacing: 8 padding: Inset{left: 12 right: 12}
         align: Align{y: 0.5}
         draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_SELECTED border_radius: theme.corner_radius}
         icon := Icon {icon_walk: Walk{width: 18 height: 18} draw_icon.color: mod.widgets.RINX_INK}
@@ -34,15 +34,18 @@ script_mod! {
     }
     mod.widgets.MiniAppsSurface = #(MiniAppsSurface::register_widget(vm)) {
         width: Fill height: Fill flow: Down
+        // Back on the left and what the page holds on the right, on one
+        // center line; the page's own title names it, so the hint does not.
         management_navigation := View {
-            visible: false width: Fill height: Fit flow: Right spacing: 8
-            padding: Inset{left: 20 right: 20 top: 8 bottom: 8}
+            visible: false width: Fill height: Fit flow: Right spacing: 12
+            padding: Inset{left: 12 right: 20 top: 6 bottom: 6} align: Align{y: 0.5}
             show_bg: true draw_bg.color: mod.widgets.RINX_PAGE
             apps := ManagementTab {icon.draw_icon.svg: ICON_ARROW_BACK label.text: #(crate::i18n::tr("Back to Hagency")) label.i18n_text: "Back to Hagency"}
-            context := RinxHint {width: Fill text: ""}
+            View {width: Fill height: 1}
+            context := RinxHint {width: Fit text: ""}
         }
         owner_navigation := View {
-            visible: false width: Fill height: Fit flow: Right spacing: 8
+            visible: false width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
             padding: Inset{left: 12 right: 12 top: 0 bottom: 0}
             show_bg: true draw_bg.color: mod.widgets.RINX_PAGE
             manage := ManagementTab {label.text: #(crate::i18n::tr("Manage")) label.i18n_text: "Manage"}
@@ -182,8 +185,8 @@ impl MiniAppsSurface {
         self.view.widget(cx, ids!(management_panel)).set_visible(cx, self.management_page.is_some());
         self.view.view(cx, ids!(management_navigation)).set_visible(cx, self.management_page.is_some());
         self.view.label(cx, ids!(management_navigation.context)).set_text(cx, crate::i18n::tr(
-            if self.management_page == Some(true) { "Local agents · Device and room settings" }
-            else { "Agent spaces · Rooms, members and access" }
+            if self.management_page == Some(true) { "Device and room settings" }
+            else { "Rooms, members and access" }
         ));
         self.view.widget(cx, ids!(native_content)).set_visible(cx, self.native.is_some());
         self.sync_script_visibility(cx);
