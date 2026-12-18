@@ -41,3 +41,35 @@ fn runtime_parses_aliases() {
     assert_eq!("codex".parse::<Runtime>().unwrap(), Runtime::Codex);
     assert!("octos".parse::<Runtime>().is_err());
 }
+
+/// An owner engine that creates a project Space, done at the `done_after`-th question.
+struct Creating { polls: Mutex<u32>, done_after: u32 }
+impl CommandExecutor for Creating {
+    fn execute(&self, command: Command) -> CommandFuture<'_> {
+        let creating = json!({"creation":{"phase":"creating"}});
+        let reply = match &command {
+            Command::Projects => json!({"projects":[]}),
+            Command::CreateMatrix { .. } => creating,
+            Command::Creation { .. } => {
+                let mut polls = self.polls.lock().unwrap();
+                *polls += 1;
+                if *polls >= self.done_after { json!({"creation":{"phase":"complete","projectId":"p","spaceId":"!s:x"}}) } else { creating }
+            }
+            _ => json!({}),
+        };
+        Box::pin(async move { Ok(reply) })
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn a_new_space_is_asked_about_sooner_and_still_waited_for_a_minute() {
+    let start = tokio::time::Instant::now();
+    let quick = Creating { polls: Mutex::new(0), done_after: 2 };
+    assert_eq!(ensure_project(&quick, "bob").await.unwrap(), ("p".to_owned(), "!s:x".to_owned()));
+    // 250 ms and 500 ms, where it waited 4 s before.
+    assert_eq!(start.elapsed(), Duration::from_millis(750));
+    let start = tokio::time::Instant::now();
+    let never = Creating { polls: Mutex::new(0), done_after: u32::MAX };
+    assert_eq!(ensure_project(&never, "bob").await.unwrap_err().code, "space_creation_timeout");
+    assert!(start.elapsed() >= Duration::from_secs(60), "{:?}", start.elapsed());
+    assert!(*never.polls.lock().unwrap() >= 30, "asked at least as often as every 2 s");
+}

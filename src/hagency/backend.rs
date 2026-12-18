@@ -502,6 +502,14 @@ struct Inner {
 }
 #[derive(Clone)]
 pub struct Service(Arc<Inner>);
+
+/// How long to wait before asking again after the `attempt`-th answer that a
+/// command is still pending: soon at first (most joins finish within a second),
+/// then every 2 s as before.
+fn pending_poll_pause(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(250 << attempt.min(3))
+}
+
 impl Service {
     /// The account's one owner root on this computer (ADR-192): see
     /// [`crate::hagency::hosting::sign_in_root`].
@@ -835,9 +843,11 @@ impl Service {
             result = self.execute(command.clone()).await;
         }
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut attempt = 0;
         while result.as_ref().is_ok_and(|value| value["commandState"] == "pending")
             && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            tokio::time::sleep(pending_poll_pause(attempt)).await;
+            attempt += 1;
             self.check()?;
             result = self.execute(command.clone()).await;
         }
@@ -1434,6 +1444,15 @@ mod tests {
 mod binding_recovery_tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn a_pending_join_is_asked_about_sooner_and_still_for_twenty_seconds() {
+        let pauses: Vec<_> = (0..6).map(|attempt| pending_poll_pause(attempt).as_millis()).collect();
+        assert_eq!(pauses, [250, 500, 1000, 2000, 2000, 2000]);
+        // The 20 s window is the deadline's, as before; asking is never slower than every 2 s.
+        let (mut waited, mut asks) = (0, 0);
+        while waited < 20_000 { waited += pending_poll_pause(asks).as_millis(); asks += 1; }
+        assert!(asks >= 10, "at least as many asks as every 2 s: {asks}");
+    }
     #[test]
     fn invite_routes_only_hagency_puppets_and_requires_exact_owned_roster_entry() {
         let puppet: matrix_sdk::ruma::OwnedUserId="@_hagency_agt_a:s".try_into().unwrap();
