@@ -1,7 +1,8 @@
 //! Optional local owner policy, outside the shared child's writable namespace.
-//! Without a policy file one shared turn may run for an hour in total and has
-//! no idle limit. A policy file is taken as written: a field that is absent or
-//! null removes that limit. Neither limit is a quota cap.
+//! Without a policy file a shared turn ends after an hour without native progress,
+//! or after twelve hours in total.
+//! A policy file is taken as written: a field that is absent or null removes that
+//! limit. Neither limit is a quota cap.
 use super::*;
 use serde::Deserialize;
 use std::{io::Read, path::Path};
@@ -46,16 +47,12 @@ pub(super) fn load(path: &Path) -> Result<TurnPolicy, NativeError> {
     }
     Ok(policy)
 }
-/// How long one shared turn may run when the owner wrote no policy. Without
-/// it a room member can hold a pooled Agent until the owner notices and stops
-/// the run.
-const UNWRITTEN_MAX_TURN_MS: u64 = 60 * 60 * 1000;
 impl TurnPolicy {
     /// The policy in force when no policy file exists.
     fn unwritten() -> Self {
         Self {
-            no_progress_ms: None,
-            max_turn_ms: Some(UNWRITTEN_MAX_TURN_MS),
+            no_progress_ms: Some(super::super::DEFAULT_SHARED_TURN_IDLE_MS),
+            max_turn_ms: Some(super::super::DEFAULT_SHARED_TURN_MAX_MS),
         }
     }
     pub async fn expired(&self, mut progress: watch::Receiver<Clock>) -> NativeError {
@@ -95,13 +92,13 @@ impl TurnPolicy {
 mod tests {
     use super::*;
     #[test]
-    fn absent_policy_limits_a_turn_to_one_hour_and_explicit_policy_is_strict() {
+    fn absent_policy_ends_after_one_hour_idle_and_explicit_policy_is_strict() {
         let directory =
             hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
         let path = directory.path().join("shared-claude-turn-policy.json");
         let absent = load(&path).unwrap();
-        assert!(absent.no_progress_ms.is_none());
-        assert_eq!(absent.max_turn_ms, Some(3_600_000));
+        assert_eq!(absent.no_progress_ms, Some(3_600_000));
+        assert_eq!(absent.max_turn_ms, Some(43_200_000));
         // A written policy is taken as written, including "no limit at all".
         hagency_store::private::replace(&path, b"{}").unwrap();
         let unlimited = load(&path).unwrap();
@@ -164,23 +161,19 @@ mod tests {
         );
     }
     #[tokio::test(start_paused = true)]
-    async fn a_turn_without_a_written_policy_ends_after_one_hour_even_while_it_progresses() {
+    async fn a_turn_without_a_written_policy_survives_one_hour_while_progressing() {
         let (send, receive) = watch::channel(Clock::now());
-        let began = Clock::now();
         let policy = TurnPolicy::unwritten();
         let waiting = policy.expired(receive);
         tokio::pin!(waiting);
-        let error = loop {
+        for _ in 0..3 {
             tokio::select! {
-                error = &mut waiting => break error,
-                _ = tokio::time::sleep(Duration::from_secs(60)) => { send.send_replace(Clock::now()); }
+                _ = &mut waiting => panic!("a progressing turn stopped"),
+                _ = tokio::time::sleep(Duration::from_secs(1800)) => {}
             }
-        };
-        assert_eq!(error.code, "shared_claude_owner_duration_reached");
-        let ran = began.elapsed();
-        assert!(
-            ran >= Duration::from_secs(3600) && ran < Duration::from_secs(3661),
-            "{ran:?}"
-        );
+            send.send_replace(Clock::now());
+        }
+        tokio::time::advance(Duration::from_secs(3601)).await;
+        assert_eq!(waiting.await.code, "shared_claude_owner_idle_reached");
     }
 }

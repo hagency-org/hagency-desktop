@@ -207,11 +207,13 @@ struct SharedAntigravityHost {
     work: SharedWorkItem,
     session_id: String,
     schemas: antigravity::RoomSchemas,
+    progress: watch::Sender<tokio::time::Instant>,
 }
 
 struct SharedAntigravityCapture {
     receive: Option<oneshot::Receiver<SharedCallCustody>>,
     sink: Option<SharedCallSink>,
+    progress: watch::Sender<tokio::time::Instant>,
     receipt: Option<SharedWorkReceipt>,
 }
 
@@ -225,6 +227,7 @@ fn make_capture(
 ) -> (SharedAntigravityHost, SharedAntigravityCapture) {
     let work = pending.work().clone();
     let (send, receive) = oneshot::channel();
+    let progress = watch::channel(tokio::time::Instant::now()).0;
     (
         SharedAntigravityHost {
             pending: Some(pending),
@@ -235,11 +238,13 @@ fn make_capture(
             work,
             session_id,
             schemas,
+            progress: progress.clone(),
         },
         SharedAntigravityCapture {
             receive: Some(receive),
             sink: None,
             receipt: None,
+            progress,
         },
     )
 }
@@ -251,6 +256,7 @@ impl antigravity_turn::Host for SharedAntigravityHost {
         input: &str,
     ) -> codex::Result<()> {
         let custody = self.pending.as_ref().ok_or(codex::Error::Unknown)?;
+        self.progress.send_replace(tokio::time::Instant::now());
         if input != custody.model_input() {
             return Err(codex::Error::Protocol("shared Antigravity input differs"));
         }
@@ -278,6 +284,7 @@ impl antigravity_turn::Host for SharedAntigravityHost {
         _directory: &Path,
         tool_call: &ToolCallInfo,
     ) -> claude_turn::ToolAnswer {
+        self.progress.send_replace(tokio::time::Instant::now());
         if self.live.proof().await.is_err() {
             return claude_turn::ToolAnswer::Deny;
         }
@@ -340,6 +347,9 @@ fn approval_answer(
 mod tests;
 
 impl antigravity_turn::Capture for SharedAntigravityCapture {
+    fn progress(&mut self) {
+        self.progress.send_replace(tokio::time::Instant::now());
+    }
     async fn bind(&mut self, process: &OwnedAntigravitySession) -> codex::Result<()> {
         let custody = self
             .receive
@@ -779,6 +789,7 @@ async fn work(
         issued,
     );
     let (started, mut began) = oneshot::channel();
+    let progress = host.progress.subscribe();
     let stop = matrix.stop_sender();
     let result = {
         let serve = matrix.serve();
@@ -822,7 +833,7 @@ async fn work(
             tokio::select! { biased;
                 result = &mut native => Ok(result),
                 _ = &mut serve => Err(failure(409, "shared_execution_matrix_unavailable")),
-                _ = tokio::time::sleep(Duration::from_secs(3600)) => Err(failure(409, "shared_execution_expired")),
+                error = default_turn_deadline(progress) => Err(error),
             }
         };
         match active.wait(cancel, watched).await {
