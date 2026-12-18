@@ -201,6 +201,18 @@ fn service_at(plist: &Path, exe: &Path) -> Service {
     }
 }
 
+/// `service` as the owner should see it: this app's service whose daemon in
+/// `home` still runs an earlier build of `exe` (the app was replaced at the
+/// same path) is another program until it is restarted from this app.
+#[cfg(all(unix, any(target_os = "macos", test)))]
+fn running_build(service: Service, home: &Path, exe: &Path) -> Service {
+    if service == Service::ThisApp && ::hagency::service::runs_earlier_build(home, exe) {
+        Service::OtherProgram
+    } else {
+        service
+    }
+}
+
 /// The installed owner-daemon LaunchAgent. Only macOS reports one.
 pub fn installed_service() -> Service {
     #[cfg(target_os = "macos")]
@@ -214,7 +226,11 @@ pub fn installed_service() -> Service {
         let plist = PathBuf::from(home)
             .join("Library/LaunchAgents")
             .join(format!("{}.plist", ::hagency::service::DAEMON_LABEL));
-        service_at(&plist, &exe)
+        let service = service_at(&plist, &exe);
+        match ::hagency::service::default_daemon_dir() {
+            Ok(daemon_home) => running_build(service, &daemon_home, &exe),
+            Err(_) => service,
+        }
     }
     #[cfg(not(target_os = "macos"))]
     Service::Unknown
@@ -576,7 +592,13 @@ fn run_job(kind: JobKind, account: &Account, data_dir: &Path, cancel: &helper::C
         }
     }
     report(Progress::Enabling);
-    if installed_service() != Service::ThisApp || daemon::hello(locations.daemon_home(), Duration::from_secs(3)).is_none() {
+    // Starting the service always restarts it: the owner asked for this app's
+    // service, and the running one may be an earlier build or wait for
+    // another process (`owner_resource_registry_busy`).
+    if kind == JobKind::StartService
+        || installed_service() != Service::ThisApp
+        || daemon::hello(locations.daemon_home(), Duration::from_secs(3)).is_none()
+    {
         let install = command(&exe, &[OsStr::new("install"), OsStr::new("--home"), home]);
         match run(install, Duration::from_secs(30), &helper::Cancellation::default(), false, || {}) {
             Ok(_) => {}
@@ -1642,6 +1664,35 @@ mod tests {
         assert_eq!(plist_program("<key>ProgramArguments</key><array><string>/a &amp; b</string></array>").as_deref(), Some("/a & b"));
         std::fs::write(&plist, "not a property list").unwrap();
         assert_eq!(service_at(&plist, &exe), Service::Unknown);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn this_apps_service_still_running_an_earlier_build_is_another_program() {
+        let temp = Temp::new();
+        let (home, exe) = (temp.0.join("owner-daemon"), temp.0.join("hagency"));
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(&exe, b"build 1").unwrap();
+        // No daemon runs: the service is this app's whatever it recorded.
+        assert_eq!(running_build(Service::ThisApp, &home, &exe), Service::ThisApp);
+        let lock = std::fs::File::create(home.join(::hagency::daemon::LOCK)).unwrap();
+        lock.lock().unwrap();
+        // A running daemon from before the record, then one from this build.
+        assert_eq!(running_build(Service::ThisApp, &home, &exe), Service::OtherProgram);
+        let record = |exe: &Path| std::fs::write(home.join(::hagency::service::DAEMON_EXECUTABLE),
+            serde_json::to_vec(&::hagency::service::Fingerprint::of(exe).unwrap()).unwrap()).unwrap();
+        record(&exe);
+        assert_eq!(running_build(Service::ThisApp, &home, &exe), Service::ThisApp);
+        // The app was replaced at the same path while its daemon kept running.
+        std::fs::remove_file(&exe).unwrap();
+        std::fs::write(&exe, b"build 2, replaced").unwrap();
+        assert_eq!(running_build(Service::ThisApp, &home, &exe), Service::OtherProgram);
+        // Only this app's service is checked.
+        for other in [Service::OtherProgram, Service::NotInstalled, Service::Unknown] {
+            assert_eq!(running_build(other, &home, &exe), other);
+        }
+        drop(lock);
+        assert_eq!(running_build(Service::ThisApp, &home, &exe), Service::ThisApp);
     }
 
     #[test]

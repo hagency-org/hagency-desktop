@@ -100,7 +100,7 @@ fn stable_ids_exist_for_the_harness() {
         ids!(od_stop), ids!(od_stop_confirm), ids!(od_stop_cancel), ids!(od_check_command), ids!(od_retry_command),
         ids!(od_dismiss_command), ids!(od_hosting_setup), ids!(od_detail_back), ids!(od_setup_start),
         ids!(od_setup_cancel), ids!(od_uninstall), ids!(od_uninstall_cancel), ids!(od_uninstall_confirm),
-        ids!(od_use_this_service),
+        ids!(od_use_this_service), ids!(od_takeover),
     ] {
         assert!(!widget.button(&cx, path).is_empty(), "missing button {path:?}");
     }
@@ -152,6 +152,28 @@ fn setup_page_replaces_the_dashboard_and_the_switch_follows_the_host() {
     assert_eq!(widget.label(&cx, ids!(od_uninstall_title)).text(), "Uninstall the hosting service?");
     dashboard.load_state(&mut cx, fixtures::scenario("foreign-service").unwrap());
     assert!(widget.button(&cx, ids!(od_use_this_service)).visible() && visible(&cx, ids!(od_foreign_service)));
+    assert!(!widget.button(&cx, ids!(od_takeover)).visible());
+}
+
+#[test]
+fn waiting_for_a_handoff_offers_a_takeover_and_hides_the_raw_code() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    register(&mut cx, false);
+    let widget = instantiate(&mut cx);
+    let dashboard = widget.as_owner_dashboard();
+    dashboard.set_clock(&mut cx, Some(fixtures::clock()));
+    let mut state = fixtures::scenario("hosted").unwrap();
+    let hosting = &mut state.snapshot.as_mut().unwrap().hosting;
+    hosting.state = crate::dto::HostingState::Starting;
+    hosting.detail = Some("owner_resource_registry_busy".into());
+    dashboard.load_state(&mut cx, state);
+    let enabled = |cx: &Cx| widget.button(cx, ids!(od_takeover)).borrow().is_some_and(|b| b.enabled());
+    let takeover = widget.button(&cx, ids!(od_takeover));
+    assert!(takeover.visible() && enabled(&cx));
+    assert_eq!(takeover.text(), "Take over hosting");
+    assert!(!widget.widget(&cx, ids!(od_hosting_detail)).visible(), "no raw owner_resource_registry_busy");
+    dashboard.set_options(&mut cx, Some(crate::model::HostOptions { busy: true, ..Default::default() }));
+    assert!(widget.button(&cx, ids!(od_takeover)).visible() && !enabled(&cx));
 }
 
 #[test]

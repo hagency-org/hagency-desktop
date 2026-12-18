@@ -285,11 +285,23 @@ A.error_text = fn(code){
     if code == "management_outcome_unknown" { return A.t("The reply was interrupted. Your original request is saved; retry it to recover the recorded result.", "响应中断，原请求已保存。请重试原请求以恢复已记录的结果。") }
     if code == "management_permission_required" || code == "management_scope_changed" || code == "management_access_required" { return A.t("Authorization changed. Reopen Hagency from your signed-in account.", "授权已变化，请使用已登录的账号重新打开 Hagency。") }
     if code == "owner_daemon_unavailable" || code == "owner_daemon_management_required" { return A.t("The Hagency hosting service on this computer isn’t running. Click Hosting at the top right to start it, then try again.", "这台电脑上的 Hagency 托管服务未运行。请点击右上角「资源托管」启动服务后重试。") }
+    if code == "owner_daemon_hosting_required" { return A.t("Hagency hosting on this computer isn’t ready or is paused. Open Hosting to check or resume it, then try again.", "这台电脑上的 Hagency 托管服务尚未就绪或已暂停。请打开「资源托管」查看或恢复托管后重试。") }
+    if code == "owner_resource_registry_busy" || code == "native_owner_root_busy" { return A.t("Another Hagency background service or window is using this computer’s hosting data. Open Hosting and choose Take over hosting, or close the other window, then try again.", "另一个 Hagency 后台服务或窗口正在占用本机托管数据。请打开「资源托管」一键接管本机托管，或关闭另一个窗口后重试。") }
+    if code == "daemon_setup_required" || code == "daemon_owner_root_unregistered" || code == "owner_root_not_registered" { return A.t("Set up hosting for this account in Hosting first, then come back to connect.", "请先在「资源托管」中为当前账号完成托管设置，再回来连接。") }
+    if code == "daemon_other_owner_enrolled" || code == "daemon_owner_root_conflict" || code == "daemon_owner_scope_mismatch" { return A.t("The hosting service on this computer is registered to another account or folder. Open Hosting to check its setup, then try again.", "本机托管服务登记了其他账号或目录。请打开「资源托管」核对设置后重试。") }
+    if code == "daemon_stopping" || code == "busy" { return A.t("The hosting service is busy or stopping. Wait a moment, then try again.", "托管服务正忙或正在停止，请稍候再试。") }
     if code == "matrix_authorization_unavailable" { return A.t("Couldn’t verify your current Matrix session with the server. Check your network connection and try again.", "暂时无法向 Matrix 服务器验证当前登录会话。请检查网络连接后重试。") }
     if code == "matrix_authorization_required" || code == "matrix_oauth_sign_in_required" || code == "matrix_sign_in_required" { return A.t("Your Matrix sign-in needs to be refreshed. Sign in again, then reconnect Hagency.", "当前 Matrix 登录状态已失效，请重新登录账号后再连接 Hagency。") }
     if code == "unsupported_hagency_issuer" { return A.t("This Matrix server’s authentication service is not configured for Hagency.", "当前 Matrix 服务器的认证服务尚未适配 Hagency。") }
     return A.t("The operation could not finish. Your saved request is retained. Check the connection and retry.", "操作未完成，已保存的请求会保留。请检查连接后重试。")
 }
+// Connect failures that the Hosting page explains and can fix.
+A.hosting_error = fn(code){
+    for known in ["owner_daemon_unavailable","owner_daemon_management_required","owner_daemon_hosting_required","owner_resource_registry_busy","native_owner_root_busy","daemon_setup_required","daemon_owner_root_unregistered","owner_root_not_registered","daemon_other_owner_enrolled","daemon_owner_root_conflict","daemon_owner_scope_mismatch","daemon_stopping","busy"] {if code==known {return true}}
+    return false
+}
+// Navigation only: the host switches this surface to its Hosting page.
+A.open_hosting = fn(){host.request("hagency.navigation.open", {destination:"hosting"}, fn(r){})}
 A.notice_inline = fn(){return H.page=="resources" || H.page=="resource_detail" || H.page=="pool_create"}
 A.notice_text = fn(){
     let {connecting=false,connect_hold=false}=H
@@ -11832,7 +11844,10 @@ A.render_page = fn(){
             mod.widgets.HagencyTitle{text: A.t("Welcome to Hagency", "欢迎使用 Hagency")}
             mod.widgets.HagencyCopy{text: A.t("Connect this device's agent resources to your Matrix server. Use your current account for every step.", "将此设备的 Agent 资源连接到 Matrix 服务器，全程使用当前账号。")}
             mod.widgets.HagencyHint{text: A.t("Resource owners publish pools and approve Agent requests. Your server administrator reviews resource admission.", "资源 owner 发布资源池并审批 Agent 申请，服务器管理员审核资源的加入申请。")}
-            if !H.needs_signin {View{width:Fill height:Fit retry := mod.widgets.RinxKeyPrimaryButton{enabled: !H.busy && !A.connect_pending() text: if A.connect_pending() { A.t("Connecting…", "正在连接…") } else { A.t("Connect with my account", "使用当前账号连接") } on_click: || A.connect()}}}
+            if !H.needs_signin {View{width:Fill height:Fit flow:Flow.Right{wrap:true} spacing:8
+                retry := mod.widgets.RinxKeyPrimaryButton{enabled: !H.busy && !A.connect_pending() text: if A.connect_pending() { A.t("Connecting…", "正在连接…") } else { A.t("Connect with my account", "使用当前账号连接") } on_click: || A.connect()}
+                if !A.connect_pending() && A.hosting_error(H.ux.errorCode) {open_hosting := mod.widgets.HagencyButton{text:A.t("Open Hosting", "打开资源托管") on_click: || A.open_hosting()}}
+            }}
         }
     } else {
         if H.ux.origin!="" && H.page!=H.ux.origin {mod.widgets.HagencyActions{

@@ -63,6 +63,12 @@ script_mod! {
     }
 }
 
+/// The Agent page asked to show this surface's Hosting page, for example from
+/// a connect failure that Hosting can fix. Navigation only: the Hosting page
+/// checks the signed-in owner itself.
+#[derive(Clone, Debug)]
+pub struct ShowHosting;
+
 /// Which opened item a surface shows, so opening it again finds its tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SurfaceKey {
@@ -144,6 +150,9 @@ impl Widget for MiniAppsSurface {
         }
         let emitted = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
         for action in emitted {
+            if action.downcast_ref::<ShowHosting>().is_some() {
+                self.show_hosting(cx);
+            }
             let close = match self.native.as_ref().map(|(kind, _)| kind) {
                 Some(SurfaceKey::Reader) => matches!(action.downcast_ref(), Some(WebBrowserAction::Close)),
                 Some(SurfaceKey::Articles) => matches!(action.downcast_ref(), Some(ArticleAction::Close)),
@@ -188,6 +197,14 @@ impl MiniAppsSurface {
         self.view.widget(cx, ids!(native_content)).set_visible(cx, self.native.is_some());
         self.sync_script_visibility(cx);
         self.view.redraw(cx);
+    }
+
+    /// The same switch as the Hosting tab, where that tab is offered.
+    fn show_hosting(&mut self, cx: &mut Cx) {
+        if self.is_agent(cx) && self.management_page.is_none() && self.native.is_none() {
+            self.owner_page = true;
+            self.update_page(cx);
+        }
     }
 
     fn show_apps(&mut self, cx: &mut Cx) {
@@ -349,6 +366,10 @@ impl MiniAppsSurfaceRef {
     pub fn hosting_state(&self, cx: &mut Cx) -> Option<bool> {
         let inner = self.borrow()?;
         (inner.is_agent(cx) && inner.management_page.is_none() && inner.native.is_none()).then_some(inner.owner_page)
+    }
+    /// Show the Hosting page, as [`ShowHosting`] from the Agent page does.
+    pub fn show_hosting(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() { inner.show_hosting(cx); }
     }
     pub fn toggle_hosting(&self, cx: &mut Cx) {
         if let Some(mut inner) = self.borrow_mut() {
