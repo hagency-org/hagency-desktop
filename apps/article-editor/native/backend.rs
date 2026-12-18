@@ -38,6 +38,16 @@ pub struct ArticleContent {
     pub assets: BTreeMap<String, RemoteAsset>,
 }
 impl ArticleContent {
+    /// The article an event's raw JSON carries. The timeline asks this of every visible
+    /// message on every draw, so a message whose text cannot hold the article key is
+    /// rejected without parsing it.
+    pub fn from_event_json(raw: &str) -> Option<Self> {
+        if !raw.contains(ARTICLE_KEY) {
+            return None;
+        }
+        let value: Value = serde_json::from_str(raw).ok()?;
+        Self::parse(&value["content"]).ok()
+    }
     pub fn parse(content: &Value) -> Result<Self, String> {
         let value = content
             .get("m.new_content")
@@ -907,6 +917,23 @@ mod tests {
             .unwrap()
             .contains("<strong>你好</strong>"));
         assert_eq!(ArticleContent::parse(&wire).unwrap().version, 2);
+    }
+    #[test]
+    fn timeline_reads_the_same_articles_from_raw_event_json() {
+        let doc = Document::from_markdown("文章", "**你好**").unwrap();
+        let original = wire_content(&doc, 1, &BTreeMap::new(), None, None, true).unwrap();
+        let edit = wire_content(&doc, 2, &BTreeMap::new(), Some(ruma::event_id!("$original")), None, true).unwrap();
+        for (content, version) in [(original, 1), (edit, 2)] {
+            let raw = json!({"type":"m.room.message","sender":"@amy:s","content":content}).to_string();
+            let article = ArticleContent::from_event_json(&raw).expect("an article event");
+            assert_eq!(article.version, version);
+            assert_eq!(serde_json::to_value(&article).unwrap(), serde_json::to_value(ArticleContent::parse(&content).unwrap()).unwrap());
+        }
+        let plain = json!({"type":"m.room.message","content":{"msgtype":"m.text","body":"hello"}}).to_string();
+        assert!(ArticleContent::from_event_json(&plain).is_none());
+        let mention = json!({"content":{"msgtype":"m.text","body":format!("the {ARTICLE_KEY} key")}}).to_string();
+        assert!(ArticleContent::from_event_json(&mention).is_none(), "naming the key is no article");
+        assert!(ArticleContent::from_event_json(&format!("{{\"content\":{{\"{ARTICLE_KEY}\":")).is_none());
     }
     #[test]
     fn operation_marker_is_optional_but_bounded() {
