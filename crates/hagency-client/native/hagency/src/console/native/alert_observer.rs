@@ -9,6 +9,26 @@ use std::{
 
 const IDLE: Duration = Duration::from_secs(30);
 const PERIOD: Duration = Duration::from_secs(60 * 60);
+/// While one reason keeps deferring observation, each retry waits twice as
+/// long as the last, up to this: hosting that is set up later is observed
+/// within five minutes, and an unset device is not asked every 30 seconds.
+const DEFERRED_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// Reasons that describe this device's state rather than a fault: hosting
+/// is not set up here, or the Matrix authorization is being renewed.
+fn expected_deferral(code: &str) -> bool {
+    matches!(code, "device_setup_required" | "matrix_authorization_unavailable")
+}
+
+/// The wait before retrying after a deferral. A new reason starts again from
+/// `idle`; the same reason again doubles the previous wait.
+fn deferred_delay(repeated: bool, previous: Duration, idle: Duration) -> Duration {
+    if repeated {
+        previous.saturating_mul(2).min(DEFERRED_MAX).max(idle)
+    } else {
+        idle
+    }
+}
 
 /// Reuse the owner's retained cancellable task custody. Account retirement
 /// cancels this producer before the management writer is drained.
@@ -30,6 +50,8 @@ pub(super) fn start_with_timing(owner: &NativeOwner, idle: Duration, period: Dur
 async fn run(weak: Weak<super::Inner>, idle: Duration, period: Duration) {
     let mut cursor = String::new();
     let mut delay = idle;
+    // The reason the last attempt was deferred, said once until it changes.
+    let mut deferred: Option<String> = None;
     loop {
         tokio::time::sleep(delay).await;
         let Some(inner) = weak.upgrade() else { break };
@@ -40,7 +62,13 @@ async fn run(weak: Weak<super::Inner>, idle: Duration, period: Duration) {
             break;
         }
         let owner = NativeOwner(inner);
-        match observe_page(&owner, &mut cursor).await {
+        let result = observe_page(&owner, &mut cursor).await;
+        if result.is_ok()
+            && let Some(code) = deferred.take()
+        {
+            tracing::info!(%code, "Resource alert observation resumed");
+        }
+        match result {
             Ok(Some(true)) => {
                 cursor.clear();
                 delay = period;
@@ -50,8 +78,16 @@ async fn run(weak: Weak<super::Inner>, idle: Duration, period: Duration) {
             Err(error) => {
                 // A failed or cancelled observation is diagnostic uncertainty;
                 // retry only the unfinished cursor, never an execution command.
-                tracing::warn!(code = %error.code, "Resource alert observation deferred");
-                delay = idle;
+                let repeated = deferred.as_deref() == Some(error.code.as_str());
+                delay = deferred_delay(repeated, delay, idle);
+                if repeated {
+                    tracing::debug!(code = %error.code, ?delay, "Resource alert observation still deferred");
+                } else if expected_deferral(&error.code) {
+                    tracing::info!(code = %error.code, ?delay, "Resource alert observation deferred");
+                } else {
+                    tracing::warn!(code = %error.code, ?delay, "Resource alert observation deferred");
+                }
+                deferred = Some(error.code);
             }
         }
     }
@@ -145,5 +181,33 @@ async fn observe_page(
             Ok(Some(false))
         }
         None => Ok(Some(true)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repeated_deferral_backs_off_up_to_five_minutes_and_a_new_one_starts_over() {
+        let idle = IDLE;
+        let mut delay = deferred_delay(false, Duration::from_millis(100), idle);
+        assert_eq!(delay, idle);
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            delay = deferred_delay(true, delay, idle);
+            waits.push(delay.as_secs());
+        }
+        assert_eq!(waits, [60, 120, 240, 300, 300, 300]);
+        assert_eq!(deferred_delay(false, delay, idle), idle);
+        // A page that continues 100 ms later does not shorten a deferral below idle.
+        assert_eq!(deferred_delay(true, Duration::from_millis(100), idle), idle);
+    }
+
+    #[test]
+    fn only_device_state_reasons_are_expected() {
+        assert!(expected_deferral("device_setup_required"));
+        assert!(expected_deferral("matrix_authorization_unavailable"));
+        assert!(!expected_deferral("management_unavailable"));
     }
 }

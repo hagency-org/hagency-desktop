@@ -698,16 +698,27 @@ impl ServerLogin {
                 // after a failed request. A later SDK check can recover it.
                 *session = snapshot;
                 self.note_renewal(key, false);
-                tracing::warn!(
-                    stage = "owner_renewal",
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    remaining_ms = session
-                        .authorized_until
-                        .saturating_duration_since(Instant::now())
-                        .as_millis() as u64,
-                    code = "matrix_authorization_unavailable",
-                    "Owner renewal will retry"
-                );
+                let remaining = session.authorized_until.saturating_duration_since(Instant::now());
+                // A renewal that fails with time to spare is routine around an
+                // access token's expiry and the next one usually succeeds; it
+                // is worth a warning only once the authorization is about to lapse.
+                if remaining > RENEWAL_WARN_BEFORE {
+                    tracing::info!(
+                        stage = "owner_renewal",
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        remaining_ms = remaining.as_millis() as u64,
+                        code = "matrix_authorization_unavailable",
+                        "Owner renewal will retry"
+                    );
+                } else {
+                    tracing::warn!(
+                        stage = "owner_renewal",
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        remaining_ms = remaining.as_millis() as u64,
+                        code = "matrix_authorization_unavailable",
+                        "Owner renewal will retry"
+                    );
+                }
                 *self.status.lock().await = json!({"state":"failed","code":"matrix_authorization_unavailable","deviceAuthorized":false,"transportOnline":false});
                 Err(Error::Unavailable)
             }
@@ -1416,6 +1427,8 @@ async fn renew(session: &mut RemoteSession) -> Result<(), Error> {
 /// How long callers use the proof in hand after a renewal went unanswered
 /// before one of them asks again: the spacing of two checks of a proof.
 const UNANSWERED_RENEWAL_SPACING: Duration = Duration::from_secs(5);
+/// A failed owner renewal is logged as a warning only with less than this left.
+const RENEWAL_WARN_BEFORE: Duration = Duration::from_secs(60);
 /// A proof that ends this soon is taken as the token itself running out.
 const EXPIRING_PROOF: Duration = Duration::from_secs(20);
 /// How much of its full window a renewed proof has to have lost before the

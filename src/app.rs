@@ -361,6 +361,7 @@ fn native_trace_writer(
 }
 
 pub(crate) fn init_tracing() {
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
     // only init logging/tracing once.
     //
     // We silence a few overly noisy SDK logs:
@@ -379,11 +380,13 @@ pub(crate) fn init_tracing() {
             std::sync::OnceLock::new();
         LOGGER.get_or_init(|| {
             let (writer, guard) = native_trace_writer(std::io::stdout());
-            subscriber.with_writer(writer).try_init().ok().map(|()| guard)
+            subscriber.with_writer(writer).finish()
+                .with(crate::sdk_log_noise::OptionalReadNotFound)
+                .try_init().ok().map(|()| guard)
         });
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = subscriber.try_init();
+    let _ = subscriber.finish().with(crate::sdk_log_noise::OptionalReadNotFound).try_init();
 }
 
 impl MatchEvent for App {

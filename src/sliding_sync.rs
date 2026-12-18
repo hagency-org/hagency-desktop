@@ -4860,19 +4860,34 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
                 cli.homeserver.as_deref(),
             )
         );
-        log!("Trying to restore session for user: {:?}",
-            specified_username.as_ref().or(most_recent_user_id.as_ref())
-        );
-        match restore_previous_login(specified_username.or(most_recent_user_id)).await {
+        let restore_user = specified_username.or(most_recent_user_id);
+        // A first start, or an account named on the command line that was
+        // never saved here, has nothing to restore: that is not a failure.
+        let restored = match restore_user.as_ref()
+            .filter(|user| persistence::session_file_path(user).exists())
+        {
+            Some(user) => {
+                log!("Trying to restore session for user: {user}");
+                restore_previous_login(restore_user.clone()).await.map_err(Some)
+            }
+            None => {
+                log!("No saved session to restore for {restore_user:?}");
+                Err(None)
+            }
+        };
+        match restored {
             Ok(session) => Some(session),
             Err(e) => {
-                let status_err = if crate::login::homeserver::discovery_unavailable(&e) {
-                    crate::i18n::tr("The sign-in server is temporarily unavailable. Select your saved account to retry.")
-                } else {
-                    "Could not restore previous user session.\n\nPlease login again."
-                };
-                log!("{status_err} Error: {e:?}");
-                Cx::post_action(LoginAction::LoginFailure(status_err.to_string()));
+                if let Some(e) = e {
+                    let status_err = if crate::login::homeserver::discovery_unavailable(&e) {
+                        crate::i18n::tr("The sign-in server is temporarily unavailable. Select your saved account to retry.")
+                    } else {
+                        "Could not restore previous user session.\n\nPlease login again."
+                    };
+                    // `{:#}` gives the cause chain without the backtrace.
+                    log!("{status_err} Error: {e:#}");
+                    Cx::post_action(LoginAction::LoginFailure(status_err.to_string()));
+                }
 
                 if cli_has_valid_username_password && let Ok(cli) = &cli_parse_result {
                     log!("Attempting auto-login from CLI arguments as user '{}'...", cli.user_id);
