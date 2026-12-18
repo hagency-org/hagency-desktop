@@ -767,14 +767,14 @@ mod said_tests {
         "shared_history_unavailable", "shared_intake_disabled",
         "shared_intake_protocol_unavailable", "shared_message_delivery_pending",
         "shared_message_storage_unavailable", "shared_native_history_unavailable",
-        "shared_octos_duration_reached", "shared_octos_shell_cleanup_unknown",
+        "shared_octos_shell_cleanup_unknown",
         "shared_question_answer_failed", "shared_question_answers_unavailable",
         "shared_question_device_pending", "shared_question_device_unavailable",
         "shared_question_event_unavailable", "shared_question_send_pending",
         "shared_room_keys_pending", "shared_room_send_authority_changed",
         "shared_run_control_unknown", "shared_successor_capacity_unavailable",
         "shared_successor_original_missing", "shared_successor_preparation_changed",
-        "shared_successors_disabled",
+        "shared_successors_disabled", "shared_turn_duration_reached", "shared_turn_idle_reached",
     ];
 
     /// Every `<status>, "<code>"` in the sources of the pooled path: what

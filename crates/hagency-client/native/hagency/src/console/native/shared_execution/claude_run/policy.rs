@@ -1,5 +1,6 @@
 //! Optional local owner policy, outside the shared child's writable namespace.
-//! Without a policy file a shared turn ends after an hour without native progress.
+//! Without a policy file a shared turn ends after an hour without native progress,
+//! or after twelve hours in total.
 //! A policy file is taken as written: a field that is absent or null removes that
 //! limit. Neither limit is a quota cap.
 use super::*;
@@ -51,7 +52,7 @@ impl TurnPolicy {
     fn unwritten() -> Self {
         Self {
             no_progress_ms: Some(super::super::DEFAULT_SHARED_TURN_IDLE_MS),
-            max_turn_ms: None,
+            max_turn_ms: Some(super::super::DEFAULT_SHARED_TURN_MAX_MS),
         }
     }
     pub async fn expired(&self, mut progress: watch::Receiver<Clock>) -> NativeError {
@@ -97,7 +98,7 @@ mod tests {
         let path = directory.path().join("shared-claude-turn-policy.json");
         let absent = load(&path).unwrap();
         assert_eq!(absent.no_progress_ms, Some(3_600_000));
-        assert!(absent.max_turn_ms.is_none());
+        assert_eq!(absent.max_turn_ms, Some(43_200_000));
         // A written policy is taken as written, including "no limit at all".
         hagency_store::private::replace(&path, b"{}").unwrap();
         let unlimited = load(&path).unwrap();

@@ -54,6 +54,17 @@ use std::{
 };
 // Native progress, not elapsed turn time, determines the default deadline.
 const DEFAULT_SHARED_TURN_IDLE_MS: u64 = 60 * 60 * 1000;
+// Backstop for a turn that keeps emitting events without finishing (e.g. a retry loop).
+const DEFAULT_SHARED_TURN_MAX_MS: u64 = 12 * 60 * 60 * 1000;
+/// The deadline of a pooled turn the owner set no policy for.
+async fn default_turn_deadline(
+    progress: tokio::sync::watch::Receiver<tokio::time::Instant>,
+) -> NativeError {
+    tokio::select! {
+        _ = idle_expired(progress, Duration::from_millis(DEFAULT_SHARED_TURN_IDLE_MS)) => failure(409, "shared_turn_idle_reached"),
+        _ = tokio::time::sleep(Duration::from_millis(DEFAULT_SHARED_TURN_MAX_MS)) => failure(409, "shared_turn_duration_reached"),
+    }
+}
 /// Resolves after `idle` without a native progress mark; every mark restarts the wait.
 async fn idle_expired(
     mut progress: tokio::sync::watch::Receiver<tokio::time::Instant>,
@@ -63,8 +74,9 @@ async fn idle_expired(
         let deadline = *progress.borrow_and_update() + idle;
         tokio::select! { biased;
             changed = progress.changed() => {
+                // Senders are dropped only once the turn itself has ended.
                 if changed.is_err() {
-                    return tokio::time::sleep_until(deadline).await;
+                    return std::future::pending().await;
                 }
             }
             _ = tokio::time::sleep_until(deadline) => return,

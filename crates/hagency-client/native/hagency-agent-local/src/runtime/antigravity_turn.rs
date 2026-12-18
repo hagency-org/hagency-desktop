@@ -173,6 +173,25 @@ enum Wait<T> {
     Control(crate::run_controls::Pending),
 }
 
+/// Whether an ACP event is turn work, which restarts the shared idle deadline.
+/// Usage pings, mode/config notices and unrecognised updates are not.
+fn is_progress(event: &SessionEvent) -> bool {
+    match event {
+        SessionEvent::Update { update, .. } => match update {
+            SessionUpdate::AgentMessageChunk { content, .. }
+            | SessionUpdate::AgentThoughtChunk { content, .. } => {
+                !matches!(content, ContentBlock::Text { text, .. } if text.is_empty())
+            }
+            SessionUpdate::ToolCall(_) | SessionUpdate::ToolCallUpdate(_) => true,
+            _ => false,
+        },
+        SessionEvent::PermissionRequest { .. }
+        | SessionEvent::ElicitationRequest { .. }
+        | SessionEvent::PromptCompleted(_) => true,
+        SessionEvent::ElicitationComplete(_) | SessionEvent::RequestCancelled { .. } => false,
+    }
+}
+
 async fn wait_next<F: Future + ?Sized>(
     wire: &mut Antigravity,
     host: std::pin::Pin<&mut F>,
@@ -307,7 +326,9 @@ pub async fn run<H: Host, C: Capture>(
                 Wait::Host(()) => unreachable!(),
             }
         };
-        capture.progress();
+        if is_progress(&event) {
+            capture.progress();
+        }
 
         match event {
             SessionEvent::Update { update, .. } => match update {
@@ -910,4 +931,30 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 202"));
         assert!(response.ends_with("\r\n\r\n"));
     }
+    #[test]
+    fn agy_usage_and_empty_updates_do_not_count_as_progress() {
+        let update = |update| SessionEvent::Update {
+            session_id: "s".into(),
+            update,
+        };
+        let chunk = |text: &str| SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::Text {
+                text: text.into(),
+                annotations: None,
+                meta: None,
+            },
+            message_id: None,
+        };
+        assert!(is_progress(&update(chunk("working"))));
+        assert!(!is_progress(&update(chunk(""))));
+        assert!(!is_progress(&update(SessionUpdate::UsageUpdate {
+            used: 1,
+            size: 2,
+            cost: None,
+        })));
+        assert!(!is_progress(&update(SessionUpdate::CurrentModeUpdate {
+            current_mode_id: "code".into(),
+        })));
+    }
+
 }

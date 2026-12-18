@@ -27,3 +27,29 @@ async fn agy_idle_timer_resets_only_on_native_progress() {
     }
     waiting.await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn default_deadline_ends_on_silence_or_after_twelve_hours() {
+    let began = tokio::time::Instant::now();
+    let (_send, silent) = watch::channel(began);
+    assert_eq!(
+        default_turn_deadline(silent).await.code,
+        "shared_turn_idle_reached"
+    );
+    assert_eq!(began.elapsed(), Duration::from_secs(3600));
+
+    let began = tokio::time::Instant::now();
+    let (send, receive) = watch::channel(began);
+    let waiting = default_turn_deadline(receive);
+    tokio::pin!(waiting);
+    let error = loop {
+        tokio::select! {
+            error = &mut waiting => break error,
+            _ = tokio::time::sleep(Duration::from_secs(1800)) => {
+                send.send_replace(tokio::time::Instant::now());
+            }
+        }
+    };
+    assert_eq!(error.code, "shared_turn_duration_reached");
+    assert_eq!(began.elapsed(), Duration::from_secs(12 * 3600));
+}

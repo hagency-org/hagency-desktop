@@ -833,7 +833,7 @@ async fn work(
             tokio::select! { biased;
                 result = &mut native => Ok(result),
                 _ = &mut serve => Err(failure(409, "shared_execution_matrix_unavailable")),
-                _ = idle_expired(progress, Duration::from_millis(DEFAULT_SHARED_TURN_IDLE_MS)) => Err(failure(409, "shared_execution_expired")),
+                error = default_turn_deadline(progress) => Err(error),
             }
         };
         match active.wait(cancel, watched).await {
