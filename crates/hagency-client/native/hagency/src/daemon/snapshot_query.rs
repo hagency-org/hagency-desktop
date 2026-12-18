@@ -1,11 +1,11 @@
 //! Read-only dashboard filters. Global resource/account totals remain global;
 //! only the Usage destination reads this explicitly scoped report.
-use super::dispatch::SnapshotParts;
-use crate::native_owner::{OwnerTelemetry, TelemetryError};
+use crate::native_owner::{TelemetryError, TelemetryView};
 use hagency_metering::dashboard::{UsageBreakdown, UsageFilter, collector::SnapshotOptions};
 
-pub fn apply(telemetry: &OwnerTelemetry, parts: &mut SnapshotParts, now: u64,
-    options: SnapshotOptions, filter: Option<UsageFilter>) -> Result<(), TelemetryError> {
+/// The Usage destination's report, read from `telemetry` as one view saw it.
+pub fn breakdown(telemetry: &TelemetryView, now: u64,
+    options: SnapshotOptions, filter: Option<UsageFilter>) -> Result<UsageBreakdown, TelemetryError> {
     let filter = filter.unwrap_or_default();
     let all = telemetry.usage_report(now, options, None)?;
     let models = all.by_model.iter().filter_map(|(key, _)| key.clone()).collect();
@@ -13,13 +13,14 @@ pub fn apply(telemetry: &OwnerTelemetry, parts: &mut SnapshotParts, now: u64,
     let report = if filter.is_empty() { all } else {
         telemetry.usage_report(now, options, Some(filter.query(all.range)))?
     };
-    parts.usage_breakdown = Some(UsageBreakdown { filter, report, models, requesters });
-    Ok(())
+    Ok(UsageBreakdown { filter, report, models, requesters })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_owner::OwnerTelemetry;
+    use super::super::dispatch::SnapshotParts;
     use hagency_metering::dashboard::{ledger::ExecutionBinding, period::UsagePeriod};
     use hagency_metering::dashboard::ledger::Runtime;
 
@@ -37,7 +38,7 @@ mod tests {
         let options=SnapshotOptions {period:UsagePeriod::All,..Default::default()};
         let mut parts=SnapshotParts::default();
         let filter=UsageFilter {model:Some("model-a".into()),requester_id:Some("@one:example.test".into()),..Default::default()};
-        apply(&telemetry,&mut parts,u64::MAX/2,options,Some(filter.clone())).unwrap();
+        parts.usage_breakdown=Some(breakdown(&telemetry.view().unwrap(),u64::MAX/2,options,Some(filter.clone())).unwrap());
         let details=parts.usage_breakdown.unwrap();
         assert_eq!(details.filter,filter);
         assert_eq!(details.report.total.counts.input,Some(10));

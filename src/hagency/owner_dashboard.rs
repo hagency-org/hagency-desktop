@@ -151,6 +151,13 @@ fn job_notice(job: &(JobKind, Progress), setup_shown: bool, locale: Locale) -> O
     })
 }
 
+/// On which 2 s refresh tick the dashboard is asked again, after `unchanged`
+/// snapshots in a row showed nothing new: every 2 s, then 6 s, then 10 s. A
+/// change, or an action of the owner's, asks at once and every 2 s again.
+fn refresh_every(unchanged: u32) -> u32 {
+    match unchanged { 0..=2 => 1, 3..=5 => 3, _ => 5 }
+}
+
 #[derive(Script, ScriptHook, Widget)]
 pub struct OwnerDashboardHost {
     #[deref] view: View,
@@ -160,6 +167,9 @@ pub struct OwnerDashboardHost {
     #[rust] account: Option<hosting::Account>,
     #[rust] connector: Option<DaemonConnector>,
     #[rust] refresh: Timer,
+    /// Refresh ticks since shown: a dashboard whose snapshots stop changing is
+    /// asked on fewer of them.
+    #[rust] refresh_ticks: u32,
     #[rust] language: Option<Locale>,
     #[rust] fixture: bool,
     /// The hosting state last applied, by generation.
@@ -360,8 +370,11 @@ impl Widget for OwnerDashboardHost {
             self.drain(cx);
         }
         if self.active && self.refresh.is_event(event).is_some() {
-            let view = self.dashboard(cx).view_state(cx);
-            self.submit(cx, Job::Snapshot { period: view.period, usage_filter: Some(view.usage_filter()) });
+            self.refresh_ticks = self.refresh_ticks.wrapping_add(1);
+            if self.refresh_ticks % refresh_every(self.dashboard(cx).unchanged_snapshots()) == 0 {
+                let view = self.dashboard(cx).view_state(cx);
+                self.submit(cx, Job::Snapshot { period: view.period, usage_filter: Some(view.usage_filter()) });
+            }
         }
         self.view.handle_event(cx, event, scope);
         if let Event::Actions(actions) = event {
@@ -424,7 +437,8 @@ impl OwnerDashboardHostRef {
             if inner.active != visible {
                 inner.active = visible;
                 cx.stop_timer(inner.refresh);
-                if visible { inner.refresh = cx.start_interval(2.0); }
+                if visible { inner.refresh = cx.start_interval(2.0); inner.refresh_ticks = 0; }
+                inner.dashboard(cx).set_shown(cx, visible);
             }
             // Keep an in-flight command's receiver until it has an outcome.
             // An idle hidden dashboard needs neither a socket nor a worker.
@@ -439,6 +453,12 @@ impl OwnerDashboardHostRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unchanging_dashboard_is_asked_every_two_then_six_then_ten_seconds() {
+        let asked = |unchanged| (1..=30).filter(|tick| tick % refresh_every(unchanged) == 0).count();
+        assert_eq!([asked(0), asked(2), asked(3), asked(5), asked(6), asked(100)], [30, 30, 10, 10, 6, 6]);
+    }
     use owner_dashboard::{fixtures, model::CommandPhase};
 
     fn host() -> (Cx, WidgetRef) {

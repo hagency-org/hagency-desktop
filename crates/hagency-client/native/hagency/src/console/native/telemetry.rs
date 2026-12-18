@@ -229,6 +229,108 @@ struct ReadView {
     history_incomplete: bool,
     has_unsaved: bool,
 }
+/// The telemetry as one read saw it (`OwnerTelemetry::view`).
+pub struct TelemetryView(ReadView);
+
+impl TelemetryView {
+    /// Accounts, period usage and per-resource usage for the daemon snapshot.
+    pub fn parts(&self, now_ms: u64, options: SnapshotOptions) -> Result<TelemetryParts, TelemetryError> {
+        let inner = &self.0;
+        let range = options
+            .period
+            .resolve(now_ms, options.utc_offset_minutes)
+            .map_err(CollectorError::from)?;
+        use hagency_metering::dashboard::ledger::{GroupBy, UsageAggregate};
+        let mut total = inner.collector.ledger().aggregate(&UsageQuery::range(range));
+        let mut resource_usage: std::collections::BTreeMap<Option<String>, UsageAggregate> = Default::default();
+        let mut account_usage: std::collections::BTreeMap<Option<String>, UsageAggregate> = Default::default();
+        let mut resource_accounts: std::collections::BTreeMap<String, std::collections::BTreeSet<Option<String>>> = Default::default();
+        let mut first = true;
+        inner.visit_ledgers(range, |ledger| {
+            if !first { total.merge(&ledger.aggregate(&UsageQuery::range(range))); } first = false;
+            merge_groups(&mut resource_usage, ledger.aggregate_by(&UsageQuery::range(range), GroupBy::Resource));
+            merge_groups(&mut account_usage, ledger.aggregate_by(&UsageQuery::range(range), GroupBy::Account));
+            for binding in ledger.bindings() { resource_accounts.entry(binding.resource_id.clone()).or_default().insert(binding.account_id.clone()); }
+        })?;
+        let mut resources: Vec<String> = resource_accounts.keys().cloned().collect();
+        resources.extend(inner.current_accounts.keys().cloned());
+        resources.sort(); resources.dedup();
+        let resources = resources
+            .into_iter()
+            .map(|resource_id| {
+                let usage = resource_usage.get(&Some(resource_id.clone())).cloned().unwrap_or_else(|| inner.collector.ledger().aggregate(&UsageQuery { resource_id:Some(resource_id.clone()), ..UsageQuery::range(range) }));
+                let accounts = resource_accounts.remove(&resource_id).unwrap_or_default();
+                // Historical consumption can span accounts after a resource
+                // reconnect. Never attribute the entire sum to its latest one.
+                let idle=accounts.is_empty();
+                let account_id = if idle { inner.current_accounts.get(&resource_id).cloned() }
+                    else if accounts.len() == 1 { accounts.into_iter().next().flatten() } else { None };
+                ResourceTelemetry {
+                    resource_id,
+                    account_id,
+                    counts: if idle {hagency_metering::dashboard::UNKNOWN_COUNTS}else{usage.counts},
+                    state: if idle {ResourceState::Unmeasured}
+                        else if inner.history_incomplete || inner.has_unsaved { if usage.measured() {ResourceState::Partial} else {ResourceState::Unmeasured} }
+                        else {resource_state(&usage)},
+                    executions: usage.executions,
+                    observed_at_ms: usage.observed_at_ms,
+                }
+            })
+            .collect();
+        Ok(TelemetryParts {
+            accounts: inner.collector.quotas().project(now_ms).into_iter().map(|mut account| {
+                let usage = account_usage.get(&Some(account.id.clone())).cloned().unwrap_or_else(|| inner.collector.ledger().aggregate(&UsageQuery {account_id:Some(account.id.clone()), ..UsageQuery::range(range)}));
+                account.usage = Some(UsageSummary { counts: if usage.executions==0 {hagency_metering::dashboard::UNKNOWN_COUNTS}else{usage.counts}, complete: usage.executions>0 && usage.complete && !inner.history_incomplete && !inner.has_unsaved,
+                    observed_at_ms: usage.observed_at_ms, estimated_cost_usd: None });
+                account
+            }).collect(),
+            usage: UsageSummary {
+                counts: total.counts,
+                complete: total.complete && !inner.history_incomplete && !inner.has_unsaved,
+                observed_at_ms: total.observed_at_ms,
+                estimated_cost_usd: None,
+            },
+            resources,
+        })
+    }
+
+    pub fn usage_report(
+        &self,
+        now_ms: u64,
+        options: SnapshotOptions,
+        filter: Option<UsageQuery>,
+    ) -> Result<UsageReport, TelemetryError> {
+        let inner = &self.0;
+        let mut report = inner.collector.usage_report(now_ms, options, filter.clone())?;
+        if let Some(store) = &inner.store {
+            let mut failure = None;
+            store.visit_archives(report.range, |ledger| {
+                match DashboardCollector::new(ledger.clone(), inner.collector.quotas().policy()).usage_report(now_ms, options, filter.clone()) {
+                    Ok(shard) => {
+                        report.total.merge(&shard.total);
+                        for (target, values) in [(&mut report.by_account, shard.by_account), (&mut report.by_resource, shard.by_resource), (&mut report.by_model, shard.by_model), (&mut report.by_requester, shard.by_requester)] {
+                            let mut grouped = std::mem::take(target).into_iter().collect();
+                            merge_groups(&mut grouped, values.into_iter().collect());
+                            *target = grouped.into_iter().collect();
+                        }
+                        for (target, day) in report.daily.iter_mut().zip(shard.daily) { target.usage.merge(&day.usage); }
+                    },
+                    Err(error) => failure = Some(error),
+                }
+            })?;
+            if let Some(error) = failure { return Err(error.into()); }
+        }
+        if inner.history_incomplete || inner.has_unsaved {
+            report.total.complete = false;
+            for (_, usage) in report.by_account.iter_mut().chain(report.by_resource.iter_mut()).chain(report.by_model.iter_mut()).chain(report.by_requester.iter_mut()) {
+                usage.complete = false;
+            }
+            for day in &mut report.daily { day.usage.complete = false; }
+        }
+        Ok(report)
+    }
+}
+
 impl ReadView {
     fn visit_ledgers(&self, range: hagency_metering::dashboard::period::TimeRange, mut visit: impl FnMut(&UsageLedger)) -> Result<(), TelemetryError> {
         visit(self.collector.ledger());
@@ -352,63 +454,13 @@ impl OwnerTelemetry {
 
     /// Accounts, period usage and per-resource usage for the daemon snapshot.
     pub fn parts(&self, now_ms: u64, options: SnapshotOptions) -> Result<TelemetryParts, TelemetryError> {
-        let inner = self.lock()?.read_view()?;
-        let range = options
-            .period
-            .resolve(now_ms, options.utc_offset_minutes)
-            .map_err(CollectorError::from)?;
-        use hagency_metering::dashboard::ledger::{GroupBy, UsageAggregate};
-        let mut total = inner.collector.ledger().aggregate(&UsageQuery::range(range));
-        let mut resource_usage: std::collections::BTreeMap<Option<String>, UsageAggregate> = Default::default();
-        let mut account_usage: std::collections::BTreeMap<Option<String>, UsageAggregate> = Default::default();
-        let mut resource_accounts: std::collections::BTreeMap<String, std::collections::BTreeSet<Option<String>>> = Default::default();
-        let mut first = true;
-        inner.visit_ledgers(range, |ledger| {
-            if !first { total.merge(&ledger.aggregate(&UsageQuery::range(range))); } first = false;
-            merge_groups(&mut resource_usage, ledger.aggregate_by(&UsageQuery::range(range), GroupBy::Resource));
-            merge_groups(&mut account_usage, ledger.aggregate_by(&UsageQuery::range(range), GroupBy::Account));
-            for binding in ledger.bindings() { resource_accounts.entry(binding.resource_id.clone()).or_default().insert(binding.account_id.clone()); }
-        })?;
-        let mut resources: Vec<String> = resource_accounts.keys().cloned().collect();
-        resources.extend(inner.current_accounts.keys().cloned());
-        resources.sort(); resources.dedup();
-        let resources = resources
-            .into_iter()
-            .map(|resource_id| {
-                let usage = resource_usage.get(&Some(resource_id.clone())).cloned().unwrap_or_else(|| inner.collector.ledger().aggregate(&UsageQuery { resource_id:Some(resource_id.clone()), ..UsageQuery::range(range) }));
-                let accounts = resource_accounts.remove(&resource_id).unwrap_or_default();
-                // Historical consumption can span accounts after a resource
-                // reconnect. Never attribute the entire sum to its latest one.
-                let idle=accounts.is_empty();
-                let account_id = if idle { inner.current_accounts.get(&resource_id).cloned() }
-                    else if accounts.len() == 1 { accounts.into_iter().next().flatten() } else { None };
-                ResourceTelemetry {
-                    resource_id,
-                    account_id,
-                    counts: if idle {hagency_metering::dashboard::UNKNOWN_COUNTS}else{usage.counts},
-                    state: if idle {ResourceState::Unmeasured}
-                        else if inner.history_incomplete || inner.has_unsaved { if usage.measured() {ResourceState::Partial} else {ResourceState::Unmeasured} }
-                        else {resource_state(&usage)},
-                    executions: usage.executions,
-                    observed_at_ms: usage.observed_at_ms,
-                }
-            })
-            .collect();
-        Ok(TelemetryParts {
-            accounts: inner.collector.quotas().project(now_ms).into_iter().map(|mut account| {
-                let usage = account_usage.get(&Some(account.id.clone())).cloned().unwrap_or_else(|| inner.collector.ledger().aggregate(&UsageQuery {account_id:Some(account.id.clone()), ..UsageQuery::range(range)}));
-                account.usage = Some(UsageSummary { counts: if usage.executions==0 {hagency_metering::dashboard::UNKNOWN_COUNTS}else{usage.counts}, complete: usage.executions>0 && usage.complete && !inner.history_incomplete && !inner.has_unsaved,
-                    observed_at_ms: usage.observed_at_ms, estimated_cost_usd: None });
-                account
-            }).collect(),
-            usage: UsageSummary {
-                counts: total.counts,
-                complete: total.complete && !inner.history_incomplete && !inner.has_unsaved,
-                observed_at_ms: total.observed_at_ms,
-                estimated_cost_usd: None,
-            },
-            resources,
-        })
+        self.view()?.parts(now_ms, options)
+    }
+
+    /// One read of the telemetry for several projections: the hot ledger is
+    /// copied and the store opened once, not for each.
+    pub fn view(&self) -> Result<TelemetryView, TelemetryError> {
+        Ok(TelemetryView(self.lock()?.read_view()?))
     }
 
     /// Fill counts/state/account for daemon resource rows whose `id` equals
@@ -441,34 +493,7 @@ impl OwnerTelemetry {
         options: SnapshotOptions,
         filter: Option<UsageQuery>,
     ) -> Result<UsageReport, TelemetryError> {
-        let inner = self.lock()?.read_view()?;
-        let mut report = inner.collector.usage_report(now_ms, options, filter.clone())?;
-        if let Some(store) = &inner.store {
-            let mut failure = None;
-            store.visit_archives(report.range, |ledger| {
-                match DashboardCollector::new(ledger.clone(), inner.collector.quotas().policy()).usage_report(now_ms, options, filter.clone()) {
-                    Ok(shard) => {
-                        report.total.merge(&shard.total);
-                        for (target, values) in [(&mut report.by_account, shard.by_account), (&mut report.by_resource, shard.by_resource), (&mut report.by_model, shard.by_model), (&mut report.by_requester, shard.by_requester)] {
-                            let mut grouped = std::mem::take(target).into_iter().collect();
-                            merge_groups(&mut grouped, values.into_iter().collect());
-                            *target = grouped.into_iter().collect();
-                        }
-                        for (target, day) in report.daily.iter_mut().zip(shard.daily) { target.usage.merge(&day.usage); }
-                    },
-                    Err(error) => failure = Some(error),
-                }
-            })?;
-            if let Some(error) = failure { return Err(error.into()); }
-        }
-        if inner.history_incomplete || inner.has_unsaved {
-            report.total.complete = false;
-            for (_, usage) in report.by_account.iter_mut().chain(report.by_resource.iter_mut()).chain(report.by_model.iter_mut()).chain(report.by_requester.iter_mut()) {
-                usage.complete = false;
-            }
-            for day in &mut report.daily { day.usage.complete = false; }
-        }
-        Ok(report)
+        self.view()?.usage_report(now_ms, options, filter)
     }
 
     /// Read-only access to the underlying collector (ledger, quota book).

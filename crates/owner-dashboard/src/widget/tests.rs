@@ -425,3 +425,46 @@ fn completed_action_does_not_mask_disconnection_or_replace_filter_drafts() {
     assert_eq!(field.text(), "");
     assert!(!widget.widget(&cx, ids!(od_notice)).visible());
 }
+
+#[test]
+fn the_same_snapshot_read_again_is_not_presented_again() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    register(&mut cx, false);
+    let widget = instantiate(&mut cx);
+    let dashboard = widget.as_owner_dashboard();
+    dashboard.set_clock(&mut cx, Some(fixtures::clock()));
+    dashboard.set_owner_scope(&mut cx, Some(fixtures::OWNER));
+    dashboard.set_connection(&mut cx, ConnectionStatus::Connected);
+    let first = fixtures::refresh_step(0);
+    dashboard.set_snapshot(&mut cx, first.clone());
+    let synced = dashboard.sync_count();
+    // Read again a moment later: the same data, and the same "updated" line.
+    for n in 1..=4 {
+        let again = DashboardSnapshot { observed_at_ms: first.observed_at_ms + n, ..first.clone() };
+        assert_eq!(dashboard.set_snapshot(&mut cx, again), Some(SnapshotOutcome::Applied));
+    }
+    assert_eq!(dashboard.sync_count(), synced, "an unchanged snapshot was presented again");
+    assert_eq!(dashboard.unchanged_snapshots(), 4);
+    assert_eq!(dashboard.state().unwrap().snapshot.unwrap().observed_at_ms, first.observed_at_ms + 4);
+    // Changed data is presented, and the run of unchanged ones ends.
+    dashboard.set_snapshot(&mut cx, fixtures::refresh_step(1));
+    assert_eq!(dashboard.sync_count(), synced + 1);
+    assert_eq!(dashboard.unchanged_snapshots(), 0);
+}
+
+#[test]
+fn a_hidden_dashboard_stops_its_age_timer_and_is_presented_when_shown() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    register(&mut cx, false);
+    let widget = instantiate(&mut cx);
+    let dashboard = widget.as_owner_dashboard();
+    dashboard.set_owner_scope(&mut cx, Some(fixtures::OWNER));
+    dashboard.set_snapshot(&mut cx, fixtures::refresh_step(0));
+    dashboard.with(|d| d.age_timer = Timer(7));
+    dashboard.set_shown(&mut cx, false);
+    assert!(dashboard.with(|d| d.age_timer.is_empty() && d.hidden).unwrap());
+    let synced = dashboard.sync_count();
+    dashboard.set_shown(&mut cx, true);
+    assert_eq!(dashboard.sync_count(), synced + 1);
+    assert!(!dashboard.with(|d| d.hidden).unwrap());
+}

@@ -724,6 +724,38 @@ impl DashboardState {
 
     // ----- presentation -------------------------------------------------
 
+    /// The header's freshness line, and whether it reads as stale.
+    pub fn sync_line(&self, clock: Clock) -> (String, bool) {
+        match self.snapshot.as_ref() {
+            _ if self.refreshing => (tr(self.locale, Msg::Refreshing).to_owned(), false),
+            Some(s) => {
+                let stale = clock.now_ms.saturating_sub(s.observed_at_ms) > STALE_AFTER_MS
+                    || self.connection != ConnectionStatus::Connected;
+                (phrase::updated(self.locale, &format::age(clock, s.observed_at_ms, self.locale)), stale)
+            }
+            None => (String::new(), false),
+        }
+    }
+
+    /// Whether applying `snapshot` for `period` would show exactly what is
+    /// shown now: the same data, read again (only `observed_at_ms` differs),
+    /// whose freshness line reads the same at `clock`.
+    pub fn shows_the_same(&self, snapshot: &DashboardSnapshot, period: Option<UsagePeriod>, clock: Clock) -> bool {
+        let Some(current) = &self.snapshot else { return false };
+        // A command waits for a newer revision; its card follows every snapshot.
+        if self.snapshot_period != period || self.refreshing || self.connection != ConnectionStatus::Connected
+            || self.command.is_some() || current.revision != snapshot.revision
+            || current.observed_at_ms > snapshot.observed_at_ms
+            || *current != (DashboardSnapshot { observed_at_ms: current.observed_at_ms, ..snapshot.clone() })
+        {
+            return false;
+        }
+        let line = |observed| phrase::updated(self.locale, &format::age(clock, observed, self.locale));
+        let stale = |observed: u64| clock.now_ms.saturating_sub(observed) > STALE_AFTER_MS;
+        line(current.observed_at_ms) == line(snapshot.observed_at_ms)
+            && stale(current.observed_at_ms) == stale(snapshot.observed_at_ms)
+    }
+
     pub fn present(&self, clock: Clock) -> Presentation {
         present(self, clock)
     }
@@ -1447,15 +1479,7 @@ fn present(state: &DashboardState, clock: Clock) -> Presentation {
         None if snapshot.is_some() => tr(locale, Msg::NoOwner).into(),
         None => String::new(),
     };
-    let (sync_line, sync_stale) = match snapshot {
-        _ if state.refreshing => (tr(locale, Msg::Refreshing).to_owned(), false),
-        Some(s) => {
-            let stale = clock.now_ms.saturating_sub(s.observed_at_ms) > STALE_AFTER_MS
-                || state.connection != ConnectionStatus::Connected;
-            (phrase::updated(locale, &format::age(clock, s.observed_at_ms, locale)), stale)
-        }
-        None => (String::new(), false),
-    };
+    let (sync_line, sync_stale) = state.sync_line(clock);
     let hosting = snapshot.map(|s| {
         let (status, _, body) = hosting_status(s.hosting.state, locale);
         let waiting_for_handoff = matches!(s.hosting.state, HostingState::Starting | HostingState::Offline)

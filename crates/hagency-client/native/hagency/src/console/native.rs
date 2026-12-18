@@ -15,7 +15,7 @@ mod shutdown;
 pub mod telemetry;
 pub use telemetry::{
     AttachReport, ExecutionPath, OwnerTelemetry, ResourceTelemetry, RuntimeCapability, Support,
-    TelemetryError, TelemetryParts, TelemetryStatus,
+    TelemetryError, TelemetryParts, TelemetryStatus, TelemetryView,
 };
 pub use managed_agent_matrix_transport::{ManagedAgentMatrixTransport, ManagedMatrixProgress};
 pub use managed_agent_transport::{ManagedAgentProgress, ManagedAgentTransport};
