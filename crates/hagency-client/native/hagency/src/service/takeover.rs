@@ -17,6 +17,8 @@ use std::{
 /// whose entries are a closed set.
 pub const DAEMON_EXECUTABLE: &str = "daemon-executable.json";
 const RECORD_LIMIT: u64 = 4 * 1024;
+/// The root registry's own record limit (`owner_roots`).
+const ROOT_RECORD_LIMIT: u64 = 8 * 1024;
 /// How long leftover daemons get to finish and release the shared locks.
 const DRAIN: Duration = Duration::from_secs(5);
 
@@ -78,21 +80,31 @@ pub fn runs_earlier_build(home: &Path, exe: &Path) -> bool {
     lock_held(&home.join(crate::daemon::LOCK))
 }
 
+const ISOLATED: &str = "--hagency-isolated-installation-root";
+/// The file names of the programs that run the owner daemon: Desktop's
+/// bundle executable and the command-line build.
+const DAEMON_PROGRAMS: [&str; 2] = ["hagency", "hagency-desktop"];
+
 /// Whether one `ps` command line is a headless Hagency owner daemon this
-/// takeover may stop: `<hagency program> daemon run [--home …]`, not an
-/// isolated test installation, and never a Desktop window (which has no
-/// `daemon run` arguments).
+/// takeover may stop: exactly `<absolute hagency program> daemon run` with no
+/// argument or `--home …`. Not an isolated test installation, never a Desktop
+/// window (which has no `daemon run` arguments), and never a shell or agent
+/// whose own arguments only mention such a command.
 pub(crate) fn is_stray_daemon(args: &str) -> bool {
-    let words: Vec<&str> = args.split_whitespace().collect();
-    if words.contains(&"--hagency-isolated-installation-root") {
+    if args.split_whitespace().any(|word| word == ISOLATED || word.starts_with(&format!("{ISOLATED}="))) {
         return false;
     }
-    words.windows(2).enumerate().any(|(at, pair)| {
-        pair == ["daemon", "run"]
-            && at > 0
-            && words[..at].iter().any(|word| word.to_ascii_lowercase().contains("hagency"))
-            && words.get(at + 2).is_none_or(|next| next.starts_with("--home"))
-    })
+    let Some((program, rest)) = args.split_once(" daemon run") else { return false };
+    let rest = rest.trim();
+    let arguments = rest.is_empty() || rest.starts_with("--home ") || rest.starts_with("--home=");
+    // The program is one absolute path, which may hold spaces
+    // (`/Applications/Hagency Desktop.app/…`), never options or shell syntax.
+    let one_path = program.starts_with('/')
+        && !program.contains(" -")
+        && !program.contains(" /")
+        && !program.contains(|c| matches!(c, '"' | '\'' | ';' | '|' | '&' | '<' | '>' | '$' | '`' | '(' | ')' | '\n'));
+    let name = Path::new(program).file_name().and_then(|name| name.to_str()).map(str::to_ascii_lowercase);
+    arguments && one_path && name.is_some_and(|name| DAEMON_PROGRAMS.contains(&name.as_str()))
 }
 
 /// Process IDs of stray daemons in `ps -A -ww -o pid=,uid=,args=` output
@@ -111,14 +123,42 @@ pub(crate) fn stray_daemons(ps: &str, uid: u32, own: u32) -> Vec<i32> {
         .collect()
 }
 
-/// The shared owner-resource locks: the resource ledger's `domain.lock` and
-/// each owner root's `.owner-client.lock` under `base`.
+const OWNER_LOCK: &str = ".owner-client.lock";
+
+/// The shared owner-resource locks: the resource ledger's `domain.lock`, each
+/// owner root's `.owner-client.lock` under `base/owners`, and that of every
+/// root registered in place elsewhere (`base/owner-roots/*.json`).
 fn shared_locks(base: &Path) -> Vec<PathBuf> {
     let mut locks = vec![base.join("domain.lock")];
     if let Ok(owners) = std::fs::read_dir(base.join("owners")) {
-        locks.extend(owners.flatten().map(|owner| owner.path().join(".owner-client.lock")));
+        locks.extend(owners.flatten().map(|owner| owner.path().join(OWNER_LOCK)));
+    }
+    if let Ok(records) = std::fs::read_dir(base.join(crate::owner_roots::RECORDS)) {
+        for record in records.flatten() {
+            let path = record.path();
+            if path.extension().is_some_and(|ext| ext == "json")
+                && let Some(root) = registered_root(&path)
+                && !locks.contains(&root.join(OWNER_LOCK))
+            {
+                locks.push(root.join(OWNER_LOCK));
+            }
+        }
     }
     locks
+}
+
+/// The absolute `root` a root registry record names, from a record of at
+/// most [`ROOT_RECORD_LIMIT`].
+fn registered_root(record: &Path) -> Option<PathBuf> {
+    let file = std::fs::File::open(record).ok()?;
+    let mut bytes = Vec::new();
+    file.take(ROOT_RECORD_LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > ROOT_RECORD_LIMIT {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let root = PathBuf::from(value.get("root")?.as_str()?);
+    root.is_absolute().then_some(root)
 }
 
 fn shared_locks_held(base: &Path) -> bool {
@@ -178,7 +218,9 @@ mod tests {
     #[test]
     fn only_a_headless_hagency_daemon_run_is_a_stray_daemon() {
         for args in [
+            "/Applications/Hagency Desktop.app/Contents/MacOS/hagency daemon run --home /Users/a/Library/Application Support/Hagency/owner-daemon",
             "/Applications/Hagency Desktop.app/Contents/MacOS/hagency-desktop daemon run --home /Users/a/Library/Application Support/Hagency/owner-daemon",
+            "/Applications/Hagency Hosting.app/Contents/Helpers/hagency daemon run --home /Users/a/h",
             "/Users/a/.local/bin/hagency daemon run --home /tmp/other",
             "/usr/local/bin/hagency daemon run",
             "/Applications/Hagency.app/Contents/MacOS/Hagency daemon run --home=/x",
@@ -192,6 +234,17 @@ mod tests {
             // An isolated test installation, before or after the subcommand.
             "/Applications/Hagency Desktop.app/Contents/MacOS/hagency-desktop --hagency-isolated-installation-root /tmp/i daemon run --home /tmp/h",
             "/x/hagency daemon run --home /tmp/h --hagency-isolated-installation-root /tmp/i",
+            "/x/hagency --hagency-isolated-installation-root=/tmp/i daemon run --home /tmp/h",
+            "/x/hagency daemon run --home /tmp/h --hagency-isolated-installation-root=/tmp/i",
+            // A shell or an agent whose arguments only mention the command.
+            "/bin/zsh -c \"/x/hagency daemon run --home /tmp/h\"",
+            "/bin/zsh -c /x/hagency daemon run --home /tmp/h",
+            "claude -p \"hagency daemon run --home /tmp/h\"",
+            "/usr/local/bin/claude -p hagency daemon run --home /tmp/h",
+            "/usr/bin/python3 /x/hagency daemon run --home /tmp/h",
+            "/bin/sh -c cd /tmp; /x/hagency daemon run --home /tmp/h",
+            "/x/hagency-helper daemon run --home /tmp/h",
+            "x/hagency daemon run --home /tmp/h",
             // Other Hagency subcommands.
             "/x/hagency enroll --home /tmp/h --server https://s --owner @o:s",
             "/x/hagency daemon status --home /tmp/h",
@@ -301,6 +354,22 @@ mod tests {
         held.lock().unwrap();
         assert!(shared_locks_held(base));
         drop(held);
+        // A Desktop root registered in place, outside `owners`.
+        let outside = temp.path().join("desktop-data/owner-client");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join(".owner-client.lock"), b"").unwrap();
+        std::fs::create_dir_all(base.join("owner-roots")).unwrap();
+        let record = serde_json::json!({"version": 1, "origin": "https://s", "owner": "@o:s", "root": outside});
+        std::fs::write(base.join("owner-roots/r1.json"), record.to_string()).unwrap();
+        std::fs::write(base.join("owner-roots/r2.json"), r#"{"root":"relative/root"}"#).unwrap();
+        std::fs::write(base.join("owner-roots/r3.json"), vec![b' '; 9 * 1024]).unwrap();
+        assert!(shared_locks(base).contains(&outside.join(".owner-client.lock")));
+        assert!(!shared_locks(base).iter().any(|lock| lock.is_relative()));
+        assert!(!shared_locks_held(base));
+        let registered = std::fs::File::open(outside.join(".owner-client.lock")).unwrap();
+        registered.lock().unwrap();
+        assert!(shared_locks_held(base));
+        drop(registered);
         let ledger = std::fs::File::open(base.join("domain.lock")).unwrap();
         ledger.lock().unwrap();
         assert!(shared_locks_held(base));
