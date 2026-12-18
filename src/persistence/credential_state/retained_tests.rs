@@ -604,7 +604,7 @@ fn run_cleanup_child(name: &str, root: &Path, writer: bool) {
         command.env_remove("HAGENCY_RETAINED_CLEANUP_WRITER");
     }
     let mut child = command.spawn().unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + crate::persistence::credential_state::tests::child_test_deadline();
     let mut timed_out = false;
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -633,11 +633,13 @@ fn run_cleanup_child(name: &str, root: &Path, writer: bool) {
 async fn credential_migration_retained_startup_cleanup_preserves_cross_process_creation() {
     const NAME: &str = "persistence::credential_state::retained::retained_tests::credential_migration_retained_startup_cleanup_preserves_cross_process_creation";
     const WRITER: &str = "HAGENCY_RETAINED_CLEANUP_WRITER";
-    assert_eq!(
-        std::env::var("HAGENCY_NATIVE_CREDENTIAL_IO").unwrap(),
-        "deny"
-    );
+    // Only the child processes touch credentials, and each is started with
+    // native credential IO denied; this process only prepares their root.
     if std::env::var_os(WRITER).is_some() {
+        assert_eq!(
+            std::env::var("HAGENCY_NATIVE_CREDENTIAL_IO").unwrap(),
+            "deny"
+        );
         // A real second process creates a current SQLite database only after
         // the other process has completed its earlier diagnostic inventory.
         let db = crate::app_data_dir().join("db_other_process");
