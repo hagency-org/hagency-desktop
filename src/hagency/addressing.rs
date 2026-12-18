@@ -16,7 +16,7 @@ use matrix_sdk::deserialized_responses::EncryptionInfo;
 use matrix_sdk::ruma::{events::AnySyncTimelineEvent, serde::Raw, OwnedUserId, UserId};
 use matrix_sdk_ui::timeline::EventTimelineItem;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -131,9 +131,19 @@ pub fn read(event: &EventTimelineItem) -> Option<Message> {
 /// keeps the newest), so the device is the edit's, of the same sender. Who
 /// the user of this client is the item knows (`read`); here it is no one.
 fn read_parts(event: &Raw<AnySyncTimelineEvent>, info: Option<&EncryptionInfo>, sender: &UserId) -> Option<Message> {
+    // A request is a text message: anything else is passed over before it is parsed.
+    if !may_be_request(event.json().get()) {
+        return None;
+    }
     let request = ::hagency::encrypted_requests::request(event, info, sender.as_str())?;
     let at = event.get_field::<u64>("origin_server_ts").ok().flatten().unwrap_or_default();
     Some(Message { sender: sender.to_owned(), mentions: request.mentions, at, thread_root: request.thread_root, own: false })
+}
+
+/// Whether event JSON `json` may hold a request: one names its type and its
+/// message type, as every client writes them.
+fn may_be_request(json: &str) -> bool {
+    json.contains("m.room.message") && json.contains("m.text")
 }
 
 /// How long what this client read of a room's members is used before it is
@@ -174,7 +184,7 @@ pub fn note(timeline: u64, room: &str, messages: impl IntoIterator<Item = (Strin
     let mut read = lock();
     let (_, kept) = read.timelines.entry(timeline).or_insert_with(|| (room.to_owned(), HashMap::new()));
     let mut changed = Vec::new();
-    let mut seen = Vec::new();
+    let mut seen = HashSet::new();
     for (event, message) in messages {
         let differs = kept.get(&event) != message.as_ref();
         match message {
@@ -182,16 +192,40 @@ pub fn note(timeline: u64, room: &str, messages: impl IntoIterator<Item = (Strin
             None => { kept.remove(&event); }
         }
         if differs { changed.push(event.clone()); }
-        if whole { seen.push(event); }
+        if whole { seen.insert(event); }
     }
     if whole {
-        kept.retain(|event, _| {
-            let held = seen.contains(event);
-            if !held { changed.push(event.clone()); }
-            held
-        });
+        drop_unheld(kept, &seen, &mut changed);
     }
     changed
+}
+
+/// As `note` of every event the timeline holds (`whole`), when only `front`,
+/// with what it reads of each, is new and the others (`held`) are the items
+/// read before and unchanged: only the new ones are read. None when one of
+/// `front` is also among `held`; the whole timeline is then read again.
+pub fn note_front(timeline: u64, room: &str, front: Vec<(String, Option<Message>)>, held: HashSet<String>) -> Option<Vec<String>> {
+    if front.iter().any(|(event, _)| held.contains(event)) {
+        return None;
+    }
+    let mut seen = held;
+    seen.extend(front.iter().map(|(event, _)| event.clone()));
+    let mut changed = note(timeline, room, front, false);
+    let mut read = lock();
+    if let Some((_, kept)) = read.timelines.get_mut(&timeline) {
+        drop_unheld(kept, &seen, &mut changed);
+    }
+    Some(changed)
+}
+
+/// Drops what `kept` read of an event the timeline no longer holds (not in
+/// `seen`): each is a change.
+fn drop_unheld(kept: &mut HashMap<String, Message>, seen: &HashSet<String>, changed: &mut Vec<String>) {
+    kept.retain(|event, _| {
+        let held = seen.contains(event);
+        if !held { changed.push(event.clone()); }
+        held
+    });
 }
 
 /// Timeline `timeline` no longer runs: what it read goes.
@@ -606,6 +640,97 @@ mod tests {
         assert!(message(room, "$b").is_none());
         assert_eq!(message(room, "$c"), read("@c:x"));
         forget(TIMELINE + 1);
+    }
+
+    /// `note` as it was, comparing with a list: the reference for order and dedupe.
+    fn note_as_before(kept: &mut HashMap<String, Message>, messages: Vec<(String, Option<Message>)>, whole: bool) -> Vec<String> {
+        let mut changed = Vec::new();
+        let mut seen = Vec::new();
+        for (event, message) in messages {
+            let differs = kept.get(&event) != message.as_ref();
+            match message {
+                Some(message) => { kept.insert(event.clone(), message); }
+                None => { kept.remove(&event); }
+            }
+            if differs { changed.push(event.clone()); }
+            if whole { seen.push(event); }
+        }
+        if whole {
+            kept.retain(|event, _| {
+                let held = seen.contains(event);
+                if !held { changed.push(event.clone()); }
+                held
+            });
+        }
+        changed
+    }
+
+    fn kept_by(timeline: u64) -> HashMap<String, Message> {
+        lock().timelines.get(&timeline).map(|(_, kept)| kept.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn noting_reads_change_and_drop_in_the_same_order_as_before() {
+        let read = |sender: &str| Some(sent_by(sender, &[]));
+        let room = "!same-as-before:x";
+        const TIMELINE: u64 = u64::MAX / 4 + 10;
+        // Each batch once: new, read again, decrypted later, a duplicate, one gone.
+        let batches: Vec<(Vec<(String, Option<Message>)>, bool)> = vec![
+            ((0..40).map(|i| (format!("$e{i}"), if i % 3 == 0 { None } else { read(&format!("@u{i}:x")) })).collect(), true),
+            ((0..40).map(|i| (format!("$e{i}"), read(&format!("@u{i}:x")))).collect(), false),
+            (vec![("$e1".to_owned(), read("@other:x")), ("$e1".to_owned(), read("@u1:x")), ("$new".to_owned(), read("@n:x"))], false),
+            ((5..30).rev().map(|i| (format!("$e{i}"), read(&format!("@u{i}:x")))).collect(), true),
+        ];
+        let mut before = HashMap::new();
+        for (messages, whole) in batches {
+            let mut expected = note_as_before(&mut before, messages.clone(), whole);
+            let mut changed = note(TIMELINE, room, messages, whole);
+            // What is dropped comes in the map's order, in both.
+            let order = |changed: &mut Vec<String>| changed.sort();
+            assert_eq!(changed.len(), expected.len());
+            order(&mut expected);
+            order(&mut changed);
+            assert_eq!(changed, expected);
+            assert_eq!(kept_by(TIMELINE), before);
+        }
+        forget(TIMELINE);
+    }
+
+    #[test]
+    fn back_pagination_reads_only_its_items_as_a_whole_read_would() {
+        let read = |sender: &str| Some(sent_by(sender, &[]));
+        let room = "!front-only:x";
+        const WHOLE: u64 = u64::MAX / 4 + 20;
+        const FRONT: u64 = u64::MAX / 4 + 21;
+        let older: Vec<_> = (0..20).map(|i| (format!("$old{i}"), read(&format!("@o{i}:x")))).collect();
+        let shown: Vec<_> = (0..30).map(|i| (format!("$e{i}"), if i % 4 == 0 { None } else { read(&format!("@u{i}:x")) })).collect();
+        for timeline in [WHOLE, FRONT] {
+            // A message read that the timeline has since lost without a whole read.
+            note(timeline, room, shown.iter().cloned().chain([("$lost".to_owned(), read("@l:x"))]), true);
+            note(timeline, room, [("$lost".to_owned(), read("@l:x"))], false);
+        }
+        let all: Vec<_> = older.iter().chain(&shown).cloned().filter(|(event, _)| event != "$lost").collect();
+        let mut whole = note(WHOLE, room, all, true);
+        let held = shown.iter().map(|(event, _)| event.clone()).collect();
+        let mut front = note_front(FRONT, room, older.clone(), held).expect("no new item is held");
+        assert_eq!(front[..older.len()], whole[..older.len()], "the new ones in the timeline's order");
+        whole.sort();
+        front.sort();
+        assert_eq!(front, whole);
+        assert!(front.contains(&"$lost".to_owned()));
+        assert_eq!(kept_by(FRONT), kept_by(WHOLE));
+        // A new item the timeline also holds further on: the whole timeline is read.
+        let again = [("$e1".to_owned(), read("@u1:x"))].into_iter().collect::<Vec<_>>();
+        assert!(note_front(FRONT, room, again, ["$e1".to_owned()].into_iter().collect()).is_none());
+        forget(WHOLE);
+        forget(FRONT);
+    }
+
+    #[test]
+    fn only_a_text_message_is_parsed() {
+        assert!(may_be_request(r#"{"type":"m.room.message","content":{"msgtype":"m.text","body":"hi"}}"#));
+        assert!(!may_be_request(r#"{"type":"m.reaction","content":{"m.relates_to":{"key":"m.text"}}}"#));
+        assert!(!may_be_request(r#"{"type":"m.room.message","content":{"msgtype":"m.image","body":"x"}}"#));
     }
 
     #[test]

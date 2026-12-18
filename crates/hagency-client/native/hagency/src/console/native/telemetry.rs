@@ -214,6 +214,10 @@ struct Inner {
     last_failure: Option<String>,
     history_incomplete: bool,
     needs_quarantine: bool,
+    /// The hot ledger's encoded size when last measured; None: measure it next.
+    hot_size: Option<usize>,
+    /// Compaction checks since the size was last measured.
+    hot_size_skips: u32,
 }
 
 // Historical projections use a read transaction separate from the live hook.
@@ -225,127 +229,13 @@ struct ReadView {
     history_incomplete: bool,
     has_unsaved: bool,
 }
-impl ReadView {
-    fn visit_ledgers(&self, range: hagency_metering::dashboard::period::TimeRange, mut visit: impl FnMut(&UsageLedger)) -> Result<(), TelemetryError> {
-        visit(self.collector.ledger());
-        if let Some(store) = &self.store { store.visit_archives(range,visit)?; }
-        Ok(())
-    }
-}
+/// The telemetry as one read saw it (`OwnerTelemetry::view`).
+pub struct TelemetryView(ReadView);
 
-#[derive(Clone)]
-enum Unsaved {
-    Binding(ExecutionBinding),
-    Event(UsageEvent, String),
-    Account(String, AccountRegistration),
-    Quota(String, String, serde_json::Value, u64),
-    Gap,
-}
-const MAX_UNSAVED: usize = 16_384;
-
-/// Cloneable handle. Every clone shares state.
-#[derive(Clone)]
-pub struct OwnerTelemetry(Arc<Mutex<Inner>>);
-
-impl Default for OwnerTelemetry {
-    fn default() -> Self {
-        Self::new(now_ms())
-    }
-}
-
-impl std::fmt::Debug for OwnerTelemetry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OwnerTelemetry").finish_non_exhaustive()
-    }
-}
-
-impl OwnerTelemetry {
-    /// In-memory telemetry whose coverage starts at `coverage_start_ms`.
-    pub fn new(coverage_start_ms: u64) -> Self {
-        Self(Arc::new(Mutex::new(Inner {
-            current_accounts: Default::default(),
-            collector: DashboardCollector::new(UsageLedger::new(coverage_start_ms), RefreshPolicy::default()),
-            store: None,
-            unsaved: Vec::new(),
-            active: Default::default(),
-            failures: 0,
-            last_failure: None,
-            history_incomplete: false,
-            needs_quarantine: false,
-        })))
-    }
-
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Inner>, TelemetryError> {
-        self.0.lock().map_err(|_| TelemetryError::Unavailable)
-    }
-
-    /// Attach private persistence and restore it. Observations recorded
-    /// in memory before attachment are written and merged. Re-attaching the
-    /// same store is idempotent.
-    pub fn attach_store(&self, dir: &Path) -> Result<AttachReport, TelemetryError> {
-        let store = store::Store::open(dir, now_ms())?;
-        let mut inner = self.lock()?;
-        let unsaved = inner.unsaved.clone();
-        let mut carried_over = 0;
-        for record in &unsaved {
-            let written = match record {
-                Unsaved::Binding(b) => store.put_binding(b, b.started_at_ms).map(|_| ()),
-                Unsaved::Event(e, epoch) => store.put_event(e, epoch).map(|_| ()),
-                Unsaved::Account(id, r) => store.put_account(id, r),
-                Unsaved::Quota(id, source, value, at) => store.put_quota(id, source, value, *at),
-                Unsaved::Gap => store.mark_incomplete(),
-            };
-            match written {
-                Ok(()) => carried_over += 1,
-                Err(error) => { inner.fail(&error); return Err(error.into()); },
-            }
-        }
-        let loaded = store.load()?;
-        inner.failures = inner.failures.saturating_add(loaded.rejected_rows as u64);
-        inner.history_incomplete |= loaded.history_incomplete;
-        inner.needs_quarantine |= loaded.rejected_rows>0;
-        if loaded.rejected_rows != 0 { inner.history_incomplete = true; inner.last_failure = Some("telemetry_history_incomplete".into()); }
-        let mut collector = DashboardCollector::new(loaded.ledger, inner.collector.quotas().policy());
-        for account in &loaded.accounts {
-            if collector.quotas_mut().register(account.clone()).is_err() {
-                inner.failures += 1;
-            }
-        }
-        for (account, source, value, at) in &loaded.quotas {
-            apply_quota(&mut collector, account, source, value, *at);
-        }
-        inner.collector = collector;
-        inner.unsaved.clear();
-        inner.store = Some(store);
-        Ok(AttachReport {
-            bindings: loaded.bindings,
-            events: loaded.events,
-            rejected_rows: loaded.rejected_rows,
-            carried_over,
-        })
-    }
-
-    pub fn status(&self) -> TelemetryStatus {
-        let Ok(inner) = self.lock() else {
-            return TelemetryStatus {
-                last_failure: Some("telemetry_unavailable".into()),
-                ..TelemetryStatus::default()
-            };
-        };
-        TelemetryStatus {
-            persistent: inner.store.is_some(),
-            store_path: inner.store.as_ref().map(|s| s.path().to_owned()),
-            executions: inner.collector.ledger().execution_count() as u64 + inner.store.as_ref().and_then(|s|s.archived_count().ok()).unwrap_or(0),
-            accounts: inner.collector.quotas().project(now_ms()).len() as u64,
-            failures: inner.failures,
-            last_failure: inner.last_failure.clone(),
-            coverage_start_ms: inner.collector.ledger().coverage_start_ms(),
-        }
-    }
-
+impl TelemetryView {
     /// Accounts, period usage and per-resource usage for the daemon snapshot.
     pub fn parts(&self, now_ms: u64, options: SnapshotOptions) -> Result<TelemetryParts, TelemetryError> {
-        let inner = self.lock()?.read_view()?;
+        let inner = &self.0;
         let range = options
             .period
             .resolve(now_ms, options.utc_offset_minutes)
@@ -404,6 +294,175 @@ impl OwnerTelemetry {
         })
     }
 
+    pub fn usage_report(
+        &self,
+        now_ms: u64,
+        options: SnapshotOptions,
+        filter: Option<UsageQuery>,
+    ) -> Result<UsageReport, TelemetryError> {
+        let inner = &self.0;
+        let mut report = inner.collector.usage_report(now_ms, options, filter.clone())?;
+        if let Some(store) = &inner.store {
+            let mut failure = None;
+            store.visit_archives(report.range, |ledger| {
+                match DashboardCollector::new(ledger.clone(), inner.collector.quotas().policy()).usage_report(now_ms, options, filter.clone()) {
+                    Ok(shard) => {
+                        report.total.merge(&shard.total);
+                        for (target, values) in [(&mut report.by_account, shard.by_account), (&mut report.by_resource, shard.by_resource), (&mut report.by_model, shard.by_model), (&mut report.by_requester, shard.by_requester)] {
+                            let mut grouped = std::mem::take(target).into_iter().collect();
+                            merge_groups(&mut grouped, values.into_iter().collect());
+                            *target = grouped.into_iter().collect();
+                        }
+                        for (target, day) in report.daily.iter_mut().zip(shard.daily) { target.usage.merge(&day.usage); }
+                    },
+                    Err(error) => failure = Some(error),
+                }
+            })?;
+            if let Some(error) = failure { return Err(error.into()); }
+        }
+        if inner.history_incomplete || inner.has_unsaved {
+            report.total.complete = false;
+            for (_, usage) in report.by_account.iter_mut().chain(report.by_resource.iter_mut()).chain(report.by_model.iter_mut()).chain(report.by_requester.iter_mut()) {
+                usage.complete = false;
+            }
+            for day in &mut report.daily { day.usage.complete = false; }
+        }
+        Ok(report)
+    }
+}
+
+impl ReadView {
+    fn visit_ledgers(&self, range: hagency_metering::dashboard::period::TimeRange, mut visit: impl FnMut(&UsageLedger)) -> Result<(), TelemetryError> {
+        visit(self.collector.ledger());
+        if let Some(store) = &self.store { store.visit_archives(range,visit)?; }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+enum Unsaved {
+    Binding(ExecutionBinding),
+    Event(UsageEvent, String),
+    Account(String, AccountRegistration),
+    Quota(String, String, serde_json::Value, u64),
+    Gap,
+}
+const MAX_UNSAVED: usize = 16_384;
+
+/// Cloneable handle. Every clone shares state.
+#[derive(Clone)]
+pub struct OwnerTelemetry(Arc<Mutex<Inner>>);
+
+impl Default for OwnerTelemetry {
+    fn default() -> Self {
+        Self::new(now_ms())
+    }
+}
+
+impl std::fmt::Debug for OwnerTelemetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnerTelemetry").finish_non_exhaustive()
+    }
+}
+
+impl OwnerTelemetry {
+    /// In-memory telemetry whose coverage starts at `coverage_start_ms`.
+    pub fn new(coverage_start_ms: u64) -> Self {
+        Self(Arc::new(Mutex::new(Inner {
+            current_accounts: Default::default(),
+            collector: DashboardCollector::new(UsageLedger::new(coverage_start_ms), RefreshPolicy::default()),
+            store: None,
+            unsaved: Vec::new(),
+            active: Default::default(),
+            failures: 0,
+            last_failure: None,
+            history_incomplete: false,
+            needs_quarantine: false,
+            hot_size: None,
+            hot_size_skips: 0,
+        })))
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Inner>, TelemetryError> {
+        self.0.lock().map_err(|_| TelemetryError::Unavailable)
+    }
+
+    /// Attach private persistence and restore it. Observations recorded
+    /// in memory before attachment are written and merged. Re-attaching the
+    /// same store is idempotent.
+    pub fn attach_store(&self, dir: &Path) -> Result<AttachReport, TelemetryError> {
+        let store = store::Store::open(dir, now_ms())?;
+        let mut inner = self.lock()?;
+        let unsaved = inner.unsaved.clone();
+        let mut carried_over = 0;
+        for record in &unsaved {
+            let written = match record {
+                Unsaved::Binding(b) => store.put_binding(b, b.started_at_ms).map(|_| ()),
+                Unsaved::Event(e, epoch) => store.put_event(e, epoch).map(|_| ()),
+                Unsaved::Account(id, r) => store.put_account(id, r),
+                Unsaved::Quota(id, source, value, at) => store.put_quota(id, source, value, *at),
+                Unsaved::Gap => store.mark_incomplete(),
+            };
+            match written {
+                Ok(()) => carried_over += 1,
+                Err(error) => { inner.fail(&error); return Err(error.into()); },
+            }
+        }
+        let loaded = store.load()?;
+        inner.failures = inner.failures.saturating_add(loaded.rejected_rows as u64);
+        inner.history_incomplete |= loaded.history_incomplete;
+        inner.needs_quarantine |= loaded.rejected_rows>0;
+        if loaded.rejected_rows != 0 { inner.history_incomplete = true; inner.last_failure = Some("telemetry_history_incomplete".into()); }
+        let mut collector = DashboardCollector::new(loaded.ledger, inner.collector.quotas().policy());
+        for account in &loaded.accounts {
+            if collector.quotas_mut().register(account.clone()).is_err() {
+                inner.failures += 1;
+            }
+        }
+        for (account, source, value, at) in &loaded.quotas {
+            apply_quota(&mut collector, account, source, value, *at);
+        }
+        inner.collector = collector;
+        inner.hot_size = None;
+        inner.unsaved.clear();
+        inner.store = Some(store);
+        Ok(AttachReport {
+            bindings: loaded.bindings,
+            events: loaded.events,
+            rejected_rows: loaded.rejected_rows,
+            carried_over,
+        })
+    }
+
+    pub fn status(&self) -> TelemetryStatus {
+        let Ok(inner) = self.lock() else {
+            return TelemetryStatus {
+                last_failure: Some("telemetry_unavailable".into()),
+                ..TelemetryStatus::default()
+            };
+        };
+        TelemetryStatus {
+            persistent: inner.store.is_some(),
+            store_path: inner.store.as_ref().map(|s| s.path().to_owned()),
+            executions: inner.collector.ledger().execution_count() as u64 + inner.store.as_ref().and_then(|s|s.archived_count().ok()).unwrap_or(0),
+            accounts: inner.collector.quotas().project(now_ms()).len() as u64,
+            failures: inner.failures,
+            last_failure: inner.last_failure.clone(),
+            coverage_start_ms: inner.collector.ledger().coverage_start_ms(),
+        }
+    }
+
+    /// Accounts, period usage and per-resource usage for the daemon snapshot.
+    pub fn parts(&self, now_ms: u64, options: SnapshotOptions) -> Result<TelemetryParts, TelemetryError> {
+        self.view()?.parts(now_ms, options)
+    }
+
+    /// One read of the telemetry for several projections: the hot ledger is
+    /// copied and the store opened once, not for each.
+    pub fn view(&self) -> Result<TelemetryView, TelemetryError> {
+        Ok(TelemetryView(self.lock()?.read_view()?))
+    }
+
     /// Fill counts/state/account for daemon resource rows whose `id` equals
     /// a trusted binding's `resource_id`. Rows with no binding keep their
     /// own (unknown/unmeasured) values; nothing is matched by name.
@@ -434,34 +493,7 @@ impl OwnerTelemetry {
         options: SnapshotOptions,
         filter: Option<UsageQuery>,
     ) -> Result<UsageReport, TelemetryError> {
-        let inner = self.lock()?.read_view()?;
-        let mut report = inner.collector.usage_report(now_ms, options, filter.clone())?;
-        if let Some(store) = &inner.store {
-            let mut failure = None;
-            store.visit_archives(report.range, |ledger| {
-                match DashboardCollector::new(ledger.clone(), inner.collector.quotas().policy()).usage_report(now_ms, options, filter.clone()) {
-                    Ok(shard) => {
-                        report.total.merge(&shard.total);
-                        for (target, values) in [(&mut report.by_account, shard.by_account), (&mut report.by_resource, shard.by_resource), (&mut report.by_model, shard.by_model), (&mut report.by_requester, shard.by_requester)] {
-                            let mut grouped = std::mem::take(target).into_iter().collect();
-                            merge_groups(&mut grouped, values.into_iter().collect());
-                            *target = grouped.into_iter().collect();
-                        }
-                        for (target, day) in report.daily.iter_mut().zip(shard.daily) { target.usage.merge(&day.usage); }
-                    },
-                    Err(error) => failure = Some(error),
-                }
-            })?;
-            if let Some(error) = failure { return Err(error.into()); }
-        }
-        if inner.history_incomplete || inner.has_unsaved {
-            report.total.complete = false;
-            for (_, usage) in report.by_account.iter_mut().chain(report.by_resource.iter_mut()).chain(report.by_model.iter_mut()).chain(report.by_requester.iter_mut()) {
-                usage.complete = false;
-            }
-            for day in &mut report.daily { day.usage.complete = false; }
-        }
-        Ok(report)
+        self.view()?.usage_report(now_ms, options, filter)
     }
 
     /// Read-only access to the underlying collector (ledger, quota book).
@@ -570,9 +602,10 @@ impl Inner {
     }
     fn compact(&mut self) -> Result<(),TelemetryError> {
         const HOT_EXECUTIONS:usize=4096;const HOT_BYTES:usize=8*1024*1024;
+        if self.store.is_none() {return Ok(())}
+        if self.collector.ledger().execution_count()<HOT_EXECUTIONS && !self.hot_size_reached(HOT_BYTES) {return Ok(())}
         let Some(store)=&self.store else{return Ok(())};
         let ledger=self.collector.ledger();
-        if ledger.execution_count()<HOT_EXECUTIONS && ledger.encoded_size()<HOT_BYTES {return Ok(())}
         if self.history_incomplete {store.mark_incomplete()?;}
         for pending in &self.unsaved {persist_record(store,pending)?;}
         let mut retained=ledger.clone();
@@ -581,7 +614,27 @@ impl Inner {
         store.archive(&archived,&retained,self.needs_quarantine)?;
         self.unsaved.clear();self.needs_quarantine=false;
         *self.collector.ledger_mut()=retained;
+        self.hot_size=None;
         Ok(())
+    }
+
+    /// Whether the hot ledger may have reached `limit` encoded bytes. Measuring
+    /// encodes every record, under the telemetry lock on each bind and finish, so
+    /// it is measured on every 32nd check below half the limit, every 8th below
+    /// three quarters, and on every check nearer. Records grow by events between
+    /// checks; the next compaction still halves the ledger.
+    fn hot_size_reached(&mut self, limit: usize) -> bool {
+        let every = match self.hot_size {
+            Some(size) if size < limit / 2 => 32,
+            Some(size) if size < limit / 4 * 3 => 8,
+            _ => 1,
+        };
+        self.hot_size_skips += 1;
+        if self.hot_size_skips < every {return false}
+        self.hot_size_skips = 0;
+        let size = self.collector.ledger().encoded_size();
+        self.hot_size = Some(size);
+        size >= limit
     }
 
     fn bind(&mut self, binding: ExecutionBinding) -> Result<bool, TelemetryError> {
