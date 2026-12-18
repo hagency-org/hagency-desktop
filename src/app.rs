@@ -49,6 +49,9 @@ use crate::home::sidebar_action_menu::{SidebarMenuAction, SidebarActionMenuWidge
 use crate::home::room_history::{RoomHistoryAction, RoomHistoryPanelWidgetRefExt};
 use crate::home::space_management::{SpaceManagementAction, SpaceManagementPanelWidgetRefExt};
 
+/// Longest wait for a saved session before sign-in is shown anyway.
+const RESTORING_SESSION_MAX_SECS: f64 = 20.0;
+
 /// The app's content without a window, so an OctoSense host can seat it in its
 /// own pane (`crate::module`). The standalone window's body holds the same widget.
 mod embedded_content {
@@ -63,6 +66,18 @@ mod embedded_content {
             overlay_container := mod.widgets.RinxOverlay {}
             login_screen_view := View {
                 login_screen := LoginScreen {}
+            }
+            // Shown instead of sign-in while a saved session is restored.
+            restoring_view := SolidView {
+                visible: false
+                width: Fill, height: Fill
+                align: Align{x: 0.5, y: 0.5}
+                show_bg: true
+                draw_bg +: { color: (COLOR_SECONDARY) }
+                restoring_spinner := LoadingSpinner {
+                    width: 28, height: 28
+                    draw_bg.color: (COLOR_ACTIVE_PRIMARY)
+                }
             }
             PopupList {}
             app_tooltip := CalloutTooltip {}
@@ -302,6 +317,10 @@ pub struct App {
     /// Polls pending Agent permission requests while signed in, so the owner
     /// is told within the request's two-minute window wherever they are.
     #[rust] approvals_timer: Timer,
+    /// A saved session is being restored: sign-in is not shown until it fails.
+    #[rust] restoring_session: bool,
+    /// Shows sign-in if restoring takes longer than this.
+    #[rust] restoring_timeout: Timer,
     #[rust] lifecycle: AppLifecycle,
     /// A resume of hosting that Desktop paused at its last quit is running.
     #[rust] hosting_resume: bool,
@@ -415,6 +434,10 @@ impl MatchEvent for App {
             self.install_macos_menu(cx);
         }
 
+        self.restoring_session = persistence::has_session_to_restore();
+        if self.restoring_session {
+            self.restoring_timeout = cx.start_timeout(RESTORING_SESSION_MAX_SECS);
+        }
         self.update_login_visibility(cx);
 
         log!("App::Startup: starting matrix sdk loop");
@@ -640,6 +663,7 @@ impl MatchEvent for App {
             if let Some(ready) = action.downcast_ref::<SessionReady>() {
                 if !ready.session.is_current() { continue; }
                 self.ui_session = Some(ready.session.clone());
+                self.restoring_session = false;
                 self.app_state = ready.app_state.clone();
                 self.app_state.logged_in = true;
                 self.app_state.agent_access.normalize();
@@ -669,6 +693,9 @@ impl MatchEvent for App {
             // If a login failure occurs mid-session (e.g., an expired/revoked token detected
             // by `handle_session_changes`), navigate back to the login screen.
             // When not yet logged in, the login_screen widget handles displaying the failure modal.
+            if matches!(action.downcast_ref(), Some(LoginAction::LoginFailure(_) | LoginAction::AccountPickerReady)) {
+                self.end_session_restore(cx);
+            }
             if let Some(LoginAction::LoginFailure(_)) = action.downcast_ref() {
                 crate::article_app::invalidate_sessions();
                 crate::octoscript_apps::invalidate_sessions();
@@ -1673,6 +1700,9 @@ impl AppMain for App {
             return;
         }
         crate::theme::system::handle_event(cx, event);
+        if self.restoring_timeout.is_event(event).is_some() {
+            self.end_session_restore(cx);
+        }
         if self.approvals_timer.is_event(event).is_some() {
             crate::hagency::pending_approvals::poll();
             // On the same timer; the module spaces its own reads.
@@ -2115,6 +2145,9 @@ impl App {
             Event::QuitRequested(e) => {
                 log!("Received quit request: {:?}. Persisting state before allowing quit.", e.reason);
                 self.persist_runtime_state(cx, "quit request");
+                // Start stopping sync now, so shutdown finds it stopped instead
+                // of waiting out a long-poll after the window has gone.
+                crate::sliding_sync::set_sync_service_desired_running(false, "quit request");
             }
             Event::Pause => {
                 if self.lifecycle.is_active {
@@ -2311,8 +2344,18 @@ impl App {
         }
     }
 
+    /// Restoring finished without a session, or took too long: show sign-in.
+    fn end_session_restore(&mut self, cx: &mut Cx) {
+        cx.stop_timer(self.restoring_timeout);
+        if std::mem::take(&mut self.restoring_session) {
+            self.update_login_visibility(cx);
+            self.ui.redraw(cx);
+        }
+    }
+
     fn update_login_visibility(&self, cx: &mut Cx) {
         let show_login = !self.app_state.logged_in;
+        let restoring = show_login && self.restoring_session;
         // Sign-in, sign-out and account switch all pass here: recompute the window title.
         self.window_title.borrow_mut().clear();
         if show_login {
@@ -2324,7 +2367,8 @@ impl App {
                 .modal(cx, ids!(login_screen_view.login_screen.login_status_modal))
                 .close(cx);
         }
-        self.ui.view(cx, ids!(login_screen_view)).set_visible(cx, show_login);
+        self.ui.view(cx, ids!(login_screen_view)).set_visible(cx, show_login && !restoring);
+        self.ui.view(cx, ids!(restoring_view)).set_visible(cx, restoring);
         self.ui.widget(cx, ids!(overlay_container)).set_visible(cx, !show_login);
         self.ui.view(cx, ids!(home_screen_view)).set_visible(cx, !show_login);
     }
@@ -3274,6 +3318,24 @@ mod back_navigation_tests {
         let event = Event::BackPressed { handled: std::cell::Cell::new(false) };
         AppMain::handle_event(app, cx, &event);
         matches!(event, Event::BackPressed { handled } if handled.get())
+    }
+
+    #[test]
+    fn restoring_a_saved_session_shows_no_sign_in_until_it_fails() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut app = embedded_app(&mut cx);
+        app.restoring_session = true;
+        app.update_login_visibility(&mut cx);
+        assert!(app.ui.view(&cx, ids!(restoring_view)).visible());
+        assert!(!app.ui.view(&cx, ids!(login_screen_view)).visible());
+
+        let failed = cx.capture_actions(|cx| {
+            cx.action(LoginAction::LoginFailure("Could not restore previous user session.".into()));
+        });
+        AppMain::handle_event(&mut app, &mut cx, &Event::Actions(failed));
+        assert!(!app.restoring_session);
+        assert!(!app.ui.view(&cx, ids!(restoring_view)).visible());
+        assert!(app.ui.view(&cx, ids!(login_screen_view)).visible());
     }
 
     #[test]
