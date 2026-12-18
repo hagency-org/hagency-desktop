@@ -6,6 +6,7 @@ mod trust_config;
 mod codex_binary;
 pub(in crate::console) mod managed;
 pub(crate) mod external;
+pub(crate) mod probe_cache;
 pub(super) mod identity;
 pub(in crate::console) mod claude_identity;
 pub(in crate::console) mod antigravity_identity;
@@ -985,6 +986,10 @@ struct Entry {
 pub(super) struct OwnerProvider {
     tasks: TaskCustody,
     entries: Arc<Mutex<BTreeMap<String, Arc<Entry>>>>,
+    /// Codex model lists, per account scope ([`probe_cache`]).
+    models: Arc<probe_cache::ProbeCache<ProviderStatus>>,
+    /// The other local runtimes' CLI probes: their models and sign-in.
+    external: Arc<probe_cache::ProbeCache<(Vec<Value>, bool)>>,
 }
 #[derive(Clone)]
 pub(super) enum Operation {
@@ -1038,6 +1043,13 @@ impl OwnerProvider {
             &reply.subject,
             &reply.owner,
         )?;
+        let cached = probe_cache::key(&paths.home, "codex");
+        // Only a listing reads the kept models; checking the account now
+        // (Status, which the manual refresh asks) and every change of the
+        // connection forget them.
+        if !matches!(operation, Operation::Models) {
+            self.models.invalidate(&cached);
+        }
         if matches!(operation, Operation::UseLocal | Operation::Disconnect) {
             console
                 .0
@@ -1174,6 +1186,29 @@ impl OwnerProvider {
                 .await
                 .map_err(|_| failure(401, "owner_authorization_required"))?;
         }
+        // A model list probed moments ago for this same login, rechecked
+        // like a fresh answer before it is delivered.
+        let listing = matches!(operation, Operation::Models);
+        if listing
+            && let Some(kept) = self.models.get(&cached)
+                .filter(|kept| kept.credential_ref == paths.credential_ref && kept.shared == paths.shared)
+        {
+            device
+                .bearer()
+                .map_err(|_| failure(401, "owner_authorization_required"))?;
+            let verified = console
+                .owner_api(cookie, OwnerOperation::Agents)
+                .await
+                .map_err(|_| failure(401, "owner_authorization_required"))?;
+            if verified.owner != reply.owner
+                || verified.origin != reply.origin
+                || verified.issuer != reply.issuer
+                || verified.subject != reply.subject
+            {
+                return Err(failure(401, "owner_authorization_required"));
+            }
+            return Ok(kept);
+        }
         let key = paths.credential_ref.clone();
         let entry = {
             let mut entries = self.entries.lock().await;
@@ -1237,6 +1272,9 @@ impl OwnerProvider {
             || verified.subject != reply.subject
         {
             return Err(failure(401, "owner_authorization_required"));
+        }
+        if listing && let Ok(status) = &result {
+            self.models.put(&cached, status.clone());
         }
         if result.is_err() {
             let _ = process.child.kill().await;
