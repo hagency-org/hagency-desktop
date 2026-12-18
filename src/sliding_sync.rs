@@ -5054,6 +5054,10 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
         }
         apply_sync_service_desired_state("initial Matrix sync startup").await;
 
+        // Bounds each cached media row, so a cache read needs no bound on the whole database.
+        if let Err(e) = client.media().set_media_retention_policy(crate::media_cache_reader::retention_policy()).await {
+            warning!("Could not set the media cache's retention policy: {e}");
+        }
         // Subscribe before enabling the send queue so we get ALL the updates possible,
         // especially for pending messages that were not yet sent.
         subscriber_task_handles.push(handle_send_queue_subscriber(client.clone()));
@@ -6119,6 +6123,18 @@ fn handle_session_changes(client: Client) -> JoinHandle<()> {
 const SEND_QUEUE_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// What a queued send request was for.
+/// Whether a send-queue echo uploads media first (an attachment, also in a thread).
+fn uploads_media(content: &LocalEchoContent) -> bool {
+    let LocalEchoContent::Event { serialized_event, .. } = content else { return false };
+    matches!(
+        serialized_event.deserialize(),
+        Ok(AnyMessageLikeEventContent::RoomMessage(msg)) if matches!(
+            msg.msgtype,
+            MessageType::Image(_) | MessageType::Video(_) | MessageType::File(_) | MessageType::Audio(_)
+        )
+    )
+}
+
 enum LocalSendKind {
     Message,
     ThreadMessage,
@@ -6136,11 +6152,18 @@ enum LocalSendKind {
 fn handle_send_queue_subscriber(client: Client) -> JoinHandle<()> {
     let mut updates = client.send_queue().subscribe();
     crate::account_session::spawn(async move {
+        // Media uploads this session's queue holds: the cache reader trusts the
+        // retention policy's per-file cap only while none is in flight.
+        let mut uploads: HashSet<OwnedTransactionId> = HashSet::new();
         // Failed edits, reactions, and deletions from a previous run would block their room's queue.
         match client.send_queue().local_echoes().await {
-            Ok(echoes) => for (_, echoes) in echoes { cancel_hidden_failed_sends(echoes).await },
+            Ok(echoes) => for (_, echoes) in echoes {
+                uploads.extend(echoes.iter().filter(|echo| uploads_media(&echo.content)).map(|echo| echo.transaction_id.clone()));
+                cancel_hidden_failed_sends(echoes).await
+            },
             Err(e) => warning!("Couldn't check for previously failed send requests: {e}"),
         }
+        crate::media_cache_reader::note_own_uploads(uploads.len(), false);
         let mut kinds: HashMap<OwnedTransactionId, LocalSendKind> = HashMap::new();
         // The time when a room's queue should be woken up after a recoverable failure.
         let mut reenable_at: HashMap<OwnedRoomId, Instant> = HashMap::new();
@@ -6158,6 +6181,10 @@ fn handle_send_queue_subscriber(client: Client) -> JoinHandle<()> {
                 }) {
                     Ok(SendQueueUpdate { room_id, update }) => match update {
                         RoomSendQueueUpdate::NewLocalEvent(echo) => {
+                            if uploads_media(&echo.content) {
+                                uploads.insert(echo.transaction_id.clone());
+                                crate::media_cache_reader::note_own_uploads(uploads.len(), false);
+                            }
                             let kind = match echo.content {
                                 LocalEchoContent::Event { serialized_event, .. } => match serialized_event.deserialize() {
                                     Ok(AnyMessageLikeEventContent::RoomMessage(msg)) => match msg.msgtype {
@@ -6177,6 +6204,9 @@ fn handle_send_queue_subscriber(client: Client) -> JoinHandle<()> {
                         RoomSendQueueUpdate::SentEvent { transaction_id, .. }
                         | RoomSendQueueUpdate::CancelledLocalEvent { transaction_id } => {
                             kinds.remove(&transaction_id);
+                            if uploads.remove(&transaction_id) {
+                                crate::media_cache_reader::note_own_uploads(uploads.len(), true);
+                            }
                         }
                         RoomSendQueueUpdate::SendError { transaction_id, error, is_recoverable } => {
                             if is_recoverable {
@@ -6226,6 +6256,15 @@ fn handle_send_queue_subscriber(client: Client) -> JoinHandle<()> {
                     },
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         warning!("Send queue update receiver lagged and we missed {n} messages.");
+                        // Uploads may have started or ended unseen: count them again.
+                        match client.send_queue().local_echoes().await {
+                            Ok(echoes) => uploads = echoes.values().flatten()
+                                .filter(|echo| uploads_media(&echo.content))
+                                .map(|echo| echo.transaction_id.clone())
+                                .collect(),
+                            Err(e) => warning!("Couldn't count the send queue's uploads: {e}"),
+                        }
+                        crate::media_cache_reader::note_own_uploads(uploads.len(), true);
                         if !is_offline() && sync_service_desired_running() {
                             reenable_all_at = Some(Instant::now() + SEND_QUEUE_RETRY_DELAY);
                         }
