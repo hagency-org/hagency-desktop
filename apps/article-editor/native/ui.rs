@@ -263,7 +263,7 @@ script_mod! {
                 consent_account := mod.widgets.ArticleLabel {draw_text.text_style: theme.font_bold{font_size: (16 * mod.widgets.RINX_TEXT_SCALE)}}
                 mod.widgets.ArticleLabel {text: #(crate::i18n::tr("This app requests permission to:")) i18n_text: "This app requests permission to:"}
                 mod.widgets.ArticleLabel {text: #(crate::i18n::tr("• Save your drafts and selected images on this device\n\n• Upload images and publish only after confirmation\n\n• Update or withdraw your own articles after confirmation")) i18n_text: "• Save your drafts and selected images on this device\n\n• Upload images and publish only after confirmation\n\n• Update or withdraw your own articles after confirmation"}
-                mod.widgets.ArticleLabel {text: #(crate::i18n::tr("Your password and session token stay with Rinx. Permission expires when you close this app or after one hour.")) i18n_text: "Your password and session token stay with Rinx. Permission expires when you close this app or after one hour." draw_text.color: mod.widgets.RINX_MUTED}
+                mod.widgets.ArticleLabel {text: #(crate::i18n::tr("Your password and session token stay with Hagency. Permission expires when you close this app or after one hour.")) i18n_text: "Your password and session token stay with Hagency. Permission expires when you close this app or after one hour." draw_text.color: mod.widgets.RINX_MUTED}
             }
             mod.widgets.ArticleActions {
                 article_cancel := mod.widgets.ArticleButton {draw_icon +: {svg: ICON_CLOSE}}
@@ -1371,7 +1371,7 @@ impl ArticlePanel {
         'buttons:
         for (id, label) in [
             (id!(article_back), "Back"),
-            (id!(article_continue), "Continue with Rinx"),
+            (id!(article_continue), "Continue with Hagency"),
             (id!(article_allow), "Allow and open"),
             (id!(article_cancel), "Cancel"),
             (id!(drafts_tab), "Drafts"),
@@ -3187,7 +3187,7 @@ impl Widget for ArticlePanel {
                     self.label(cx, ids!(consent_account))
                         .set_text(cx, owner.as_str());
                 } else {
-                    self.status(cx, "Sign in to Rinx to authorize this app.");
+                    self.status(cx, "Sign in to Hagency to authorize this app.");
                 }
             }
             if self.page == Page::Consent && self.button(cx, ids!(article_allow)).clicked(actions) {

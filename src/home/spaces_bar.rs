@@ -239,6 +239,19 @@ pub struct SpacesBarEntry {
 }
 
 impl Widget for SpacesBarEntry {
+    fn semantics(&self, cx: &Cx, node: &mut a11y_tree::Node) {
+        self.inner.semantics(cx, node);
+    }
+
+    fn handle_action(
+        &mut self,
+        cx: &mut Cx,
+        action: &a11y_tree::ActionRequest,
+        scope: &mut Scope,
+    ) -> a11y_tree::ActionResult {
+        self.inner.handle_action(cx, action, scope)
+    }
+
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         // Forward to the inner NavigationBarButton, which handles hover/selected
         // animations, the built-in tooltip, and emits Clicked / SecondaryClicked
@@ -592,7 +605,7 @@ impl Widget for SpacesBar {
                             if self.is_filtered {
                                 crate::i18n::tr("No spaces\nmatch.")
                             } else {
-                                crate::i18n::tr("Found no\njoined spaces.")
+                                crate::i18n::tr("No joined\nspaces.")
                             }
                         );
                         item

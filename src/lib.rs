@@ -38,6 +38,7 @@ pub fn view_from_live_ptr(
 
 /// The top-level main application module.
 pub mod app;
+mod sdk_log_noise;
 #[cfg(target_os = "macos")]
 pub mod macos_dev_output;
 mod window_title;

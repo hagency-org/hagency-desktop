@@ -182,19 +182,14 @@ mod tests {
     /// scroll area capped at 60% of the window, so it was clipped below the
     /// fold with no scroll hint. The heading and the first rows must be
     /// inside the visible fields area on a laptop-height window.
-    #[test]
-    fn add_to_rooms_rows_are_inside_the_visible_fields_area() {
+    fn draw_at(cx: &mut Cx, dialog: &mut CreateAgentDialog, size: DVec2) {
         use makepad_widgets::makepad_draw::cx_draw::CxDraw;
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        let mut dialog = dialog(&mut cx);
-        dialog.apply_rooms(&mut cx, rooms(4));
-        let size = dvec2(1280., 760.);
         for _ in 0..2 {
-            let pass = DrawPass::new(&mut cx);
-            pass.set_size(&mut cx, size);
-            let mut list = DrawList2d::new(&mut cx);
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, size);
+            let mut list = DrawList2d::new(cx);
             let event = DrawEvent::default();
-            let mut draw = CxDraw::new(&mut cx, &event);
+            let mut draw = CxDraw::new(cx, &event);
             let mut cx2d = Cx2d::new(&mut draw);
             cx2d.begin_pass(&pass, None);
             list.begin_always(&mut cx2d);
@@ -205,6 +200,33 @@ mod tests {
             list.end(&mut cx2d);
             cx2d.end_pass(&pass);
         }
+    }
+
+    /// The scar: on a 1280x800 window with a full checklist the dialog was
+    /// taller than the window and Cancel/Create were cut to half height.
+    #[test]
+    fn cancel_and_create_fit_a_laptop_window_with_a_full_checklist() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut dialog = dialog(&mut cx);
+        dialog.apply_rooms(&mut cx, rooms(MAX_ROOM_CHOICES));
+        let size = dvec2(1280., 800.);
+        draw_at(&mut cx, &mut dialog, size);
+        // The whole dialog, with as much room below it as above, as the modal
+        // centers it: a taller dialog leaves the modal to cut its bottom row.
+        let whole = dialog.view.area().rect(&cx);
+        assert!(whole.pos.y + whole.size.y + whole.pos.y <= size.y, "{whole:?} fits {size:?}");
+        for id in [id!(cancel), id!(create)] {
+            let button = dialog.view.widget(&mut cx, &[id]).area().rect(&cx);
+            assert!(button.size.y >= 40.0 && button.pos.y + button.size.y <= whole.pos.y + whole.size.y, "{id} {button:?}");
+        }
+    }
+
+    #[test]
+    fn add_to_rooms_rows_are_inside_the_visible_fields_area() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut dialog = dialog(&mut cx);
+        dialog.apply_rooms(&mut cx, rooms(4));
+        draw_at(&mut cx, &mut dialog, dvec2(1280., 760.));
         let rect = |dialog: &mut CreateAgentDialog, cx: &mut Cx, id: LiveId| dialog.view.widget(cx, &[id]).area().rect(cx);
         let fields = rect(&mut dialog, &mut cx, id!(fields));
         for id in [id!(rooms_heading), id!(room_0), id!(room_3)] {

@@ -32,6 +32,8 @@ script_mod! {
         // ProfileIcon emits its own dynamic tooltip (with verification badge info)
         // from Rust, so leave the built-in tooltip text empty.
         tooltip_text: ""
+        // ...but it still needs a name for assistive technology.
+        a11y_name: #(crate::i18n::tr("Settings"))
 
         // Use the same size/shape bounds as other buttons in the NavigationTabBar
         width: Fill,
@@ -118,6 +120,19 @@ impl ScriptHook for ProfileIcon {
 }
 
 impl Widget for ProfileIcon {
+    fn semantics(&self, cx: &Cx, node: &mut a11y_tree::Node) {
+        self.inner.semantics(cx, node);
+    }
+
+    fn handle_action(
+        &mut self,
+        cx: &mut Cx,
+        action: &a11y_tree::ActionRequest,
+        scope: &mut Scope,
+    ) -> a11y_tree::ActionResult {
+        self.inner.handle_action(cx, action, scope)
+    }
+
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         if self.own_profile.is_none() {
             self.own_profile = get_own_profile(cx);

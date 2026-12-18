@@ -1516,12 +1516,12 @@ mod tests {
     fn management_only_sign_in_preserves_private_canonical_parents() {
         const CHILD: &str = "HAGENCY_PRIVATE_CANONICAL_PARENTS_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            // A shell changes only the child process's umask, never the test
-            // runner's process-wide mask while other tests may create files.
+            // The child sets its own umask: the test runner's mask is process
+            // wide while other tests may create files. The test binary is
+            // started directly, not through a shell, so that under the Makepad
+            // JIT the spawn of its own executable runs this test again.
             let name = "hagency::hosting::tests::management_only_sign_in_preserves_private_canonical_parents";
-            let result = std::process::Command::new("/bin/sh")
-                .args(["-c", "umask 022; exec \"$@\"", "private-canonical-parents"])
-                .arg(std::env::current_exe().unwrap())
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", name, "--nocapture", "--test-threads=1"])
                 .env(CHILD, "1")
                 .output()
@@ -1531,6 +1531,10 @@ mod tests {
                 "{stdout}\n{}", String::from_utf8_lossy(&result.stderr));
             return;
         }
+        // A permissive mask, which must not leak into the private parents.
+        // SAFETY: umask only replaces this process's file creation mask; this
+        // child process runs just this one test.
+        unsafe { libc::umask(0o022) };
         let temp = Temp::new();
         let locations = temp.locations();
         assert!(!locations.roots.base().exists());

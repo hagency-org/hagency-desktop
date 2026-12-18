@@ -159,10 +159,6 @@ script_mod! {
             mobile_rooms_list_entry := MobileRoomsListEntry {}
             empty := View {}
             status_label := mod.widgets.RoomsListStatusLabel {}
-            bottom_filler := View {
-                width: Fill,
-                height: 100.0,
-            }
         }
     }
 }
@@ -1513,12 +1509,11 @@ impl RoomsList {
             list.set_item_range(cx, 0, total);
             while let Some(index) = list.next_visible_item(cx) {
                 let Some(id) = rooms.get(index) else {
+                    // Past the last row nothing is drawn, which ends the list there.
                     if show_status && index == rooms.len() {
                         let item = list.item(cx, index, id!(status_label));
                         item.label(cx, ids!(label)).set_text(cx, &self.status);
                         item.draw_all(cx, &mut Scope::empty());
-                    } else {
-                        list.item(cx, index, id!(bottom_filler)).draw_all(cx, &mut Scope::empty());
                     }
                     continue;
                 };
@@ -2223,11 +2218,9 @@ impl Widget for RoomsList {
                     item.label(cx, ids!(label)).set_text(cx, &self.status);
                     item.draw_all(cx, &mut scope);
                 }
-                // Draw a filler entry to take up space at the bottom of the portal list.
-                else {
-                    list.item(cx, portal_list_index, id!(bottom_filler))
-                        .draw_all(cx, &mut scope);
-                }
+                // Past the status label there is nothing: drawing nothing ends the
+                // list there, where a blank filler row would read as an empty room
+                // to assistive technology.
             }
         }
 

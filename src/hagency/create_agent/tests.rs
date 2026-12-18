@@ -91,6 +91,36 @@ fn default_names_follow_the_harness() {
     assert_eq!(THINKING[DialogState::new(|_| String::new()).thinking], ::hagency::simple_agent::DEFAULT_REASONING_EFFORT);
 }
 
+/// Before the owner edits it, the name follows the harness the dialog shows:
+/// when only Codex answers, or Claude answers later, or the owner picks one.
+#[test]
+fn the_default_name_follows_the_detected_harness_until_edited() {
+    let probe = |reply: Value| Some(Ok(parse_models(&reply)));
+    let mut state = DialogState::new(|runtime| default_name("ann", runtime));
+    assert_eq!(state.name, "ann-claude");
+
+    let before = state.name_runtime();
+    state.probes[1] = probe(codex_models());
+    assert!(state.harness_changed("ann", &before), "Codex is the only harness shown");
+    assert_eq!(state.name, "ann-codex");
+
+    let before = state.name_runtime();
+    state.probes[0] = probe(claude_models());
+    assert!(state.harness_changed("ann", &before), "Claude answered and is shown first");
+    assert_eq!(state.name, "ann-claude");
+
+    let before = state.name_runtime();
+    state.harness = 1;
+    assert!(state.harness_changed("ann", &before));
+    assert_eq!(state.name, "ann-codex");
+
+    state.name = "helper".into();
+    let before = state.name_runtime();
+    state.harness = 0;
+    assert!(!state.harness_changed("ann", &before));
+    assert_eq!(state.name, "helper", "a typed name is kept");
+}
+
 #[test]
 fn failures_name_the_step_and_say_what_to_do() {
     let message = failure_message("start-service", "invalid_arguments");

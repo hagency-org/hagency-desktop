@@ -192,6 +192,19 @@ pub async fn most_recent_user_id() -> Option<OwnedUserId> {
         .ok()
 }
 
+/// Whether this start will restore a saved session before showing sign-in:
+/// the most recent account has a saved session and sign-in was not asked for
+/// (`--login-screen`, `--force-login`). Read on the UI thread at startup, so
+/// sign-in is not drawn and then replaced while the session is restored.
+pub fn has_session_to_restore() -> bool {
+    if std::env::args().any(|arg| arg == "--login-screen" || arg == "--force-login") {
+        return false;
+    }
+    std::fs::read_to_string(app_data_dir().join(LATEST_USER_ID_FILE_NAME)).ok()
+        .and_then(|user| OwnedUserId::try_from(user.trim()).ok())
+        .is_some_and(|user| session_file_path(&user).exists())
+}
+
 /// Resolves the path that `restore_session()` would actually open.
 pub(crate) fn resolve_db_path(stored: PathBuf) -> PathBuf {
     if !stored.is_absolute() {

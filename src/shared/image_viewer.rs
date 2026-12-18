@@ -297,36 +297,43 @@ script_mod! {
                 padding: Inset{ left: 7, top: 4, bottom: 4, right: 7}
 
                 zoom_out_button := mod.widgets.ImageViewerButton {
+                    a11y_name: #(crate::i18n::tr("Zoom out")) i18n_a11y_name: "Zoom out"
                     draw_icon +: { svg: (ICON_ZOOM_OUT) }
                     icon_walk: Walk{width: 27, height: 27, margin: Inset{left: 2}}
                 }
 
                 zoom_in_button := mod.widgets.ImageViewerButton {
+                    a11y_name: #(crate::i18n::tr("Zoom in")) i18n_a11y_name: "Zoom in"
                     draw_icon +: { svg: (ICON_ZOOM_IN) }
                     icon_walk: Walk{width: 27, height: 27, margin: Inset{left: 2}}
                 }
 
                 rotate_cw_button := mod.widgets.ImageViewerButton {
+                    a11y_name: #(crate::i18n::tr("Rotate clockwise")) i18n_a11y_name: "Rotate clockwise"
                     draw_icon +: { svg: (ICON_ROTATE_CW) }
                     icon_walk: Walk{width: 30, height: 30, margin: Inset{left: 2}}
                 }
 
                 zoom_to_fit_button := mod.widgets.ImageViewerButton {
+                    a11y_name: #(crate::i18n::tr("Zoom to fit")) i18n_a11y_name: "Zoom to fit"
                     draw_icon +: { svg: (ICON_ZOOM_TO_FIT) }
                     icon_walk: Walk{width: 25, height: 25}
                 }
 
                 download_button := mod.widgets.ImageViewerButton {
+                    a11y_name: #(crate::i18n::tr("Download")) i18n_a11y_name: "Download"
                     draw_icon +: { svg: (ICON_DOWNLOAD) }
                     icon_walk: Walk{width: 24, height: 24}
                 }
 
                 share_button := mod.widgets.ImageViewerButton {
+                    a11y_name: #(crate::i18n::tr("Share")) i18n_a11y_name: "Share"
                     draw_icon +: { svg: (ICON_SHARE) }
                     icon_walk: Walk{width: 24, height: 24}
                 }
 
                 close_button := mod.widgets.ImageViewerButton {
+                    a11y_name: #(crate::i18n::tr("Close")) i18n_a11y_name: "Close"
                     draw_icon +: { svg: (ICON_CLOSE) }
                     icon_walk: Walk{width: 21, height: 21 }
                 }
