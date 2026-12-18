@@ -145,12 +145,39 @@ pub struct NavigationBarButton {
     /// Header buttons show their tooltip below, where horizontal edge clamping
     /// can preserve its full width instead of squeezing it beside the button.
     #[live] tooltip_below: bool,
+    /// What assistive technology calls this button; the tooltip text when empty.
+    /// Icon-only buttons without a tooltip (e.g. `ProfileIcon`) set it.
+    #[live] a11y_name: String,
     /// Pointer focus remains keyboard-operable without retaining a keyboard
     /// highlight around only the text half of a navigation row.
     #[rust] pointer_focus: bool,
 }
 
 impl Widget for NavigationBarButton {
+    /// A button named by its tooltip: most of these show only an icon.
+    fn semantics(&self, cx: &Cx, node: &mut a11y_tree::Node) {
+        node.role = a11y_tree::Role::Button;
+        let name = if self.a11y_name.is_empty() { &self.tooltip_text } else { &self.a11y_name };
+        makepad_platform::a11y::set_string(&mut node.name, name);
+        node.actions = a11y_tree::Actions::PRESS | a11y_tree::Actions::FOCUS;
+        node.states = a11y_tree::States::FOCUSABLE;
+        node.states.set(a11y_tree::States::SELECTED, self.is_selected(cx));
+    }
+
+    /// Pressing it from assistive technology is a click.
+    fn handle_action(
+        &mut self,
+        cx: &mut Cx,
+        action: &a11y_tree::ActionRequest,
+        _scope: &mut Scope,
+    ) -> a11y_tree::ActionResult {
+        if action.action != a11y_tree::Actions::PRESS {
+            return a11y_tree::ActionResult::Unhandled;
+        }
+        cx.widget_action(self.widget_uid(), NavigationBarButtonAction::Clicked);
+        a11y_tree::ActionResult::Handled
+    }
+
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         if self.animator_handle_event(cx, event).must_redraw() {
             self.redraw(cx);

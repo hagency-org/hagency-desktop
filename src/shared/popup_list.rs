@@ -221,7 +221,7 @@ script_mod! {
         padding: Inset{ top: 5, right: 5 }
         align: Align{ x: 1.0 }
 
-        close_button := mod.widgets.PopupCloseButton {}
+        close_button := mod.widgets.PopupCloseButton {a11y_name: #(crate::i18n::tr("Close")) i18n_a11y_name: "Close"}
     }
 
     // Other possible color themes that is not too glaring.
