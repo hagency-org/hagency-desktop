@@ -5321,6 +5321,16 @@ async fn room_list_service_loop(room_list_service: Arc<RoomListService>) -> Resu
 
     pin_mut!(room_diff_stream);
     while let Some(batch) = room_diff_stream.next().await {
+        // A batch that moves a room removes it and inserts it again: the UI applies such a
+        // batch at once, so the room never vanishes. Others (the first load) still stream in.
+        let moves_rooms = batch.iter().any(|diff| matches!(diff,
+            VectorDiff::Remove { .. } | VectorDiff::PopFront | VectorDiff::PopBack
+        ));
+        let rooms_list_batch = if moves_rooms {
+            Some(crate::home::rooms_list::hold_rooms_list_updates().await)
+        } else {
+            None
+        };
         let mut peekable_diffs = batch.into_iter().peekable();
         while let Some(diff) = peekable_diffs.next() {
             let is_reset = matches!(diff, VectorDiff::Reset { .. });
@@ -5480,6 +5490,7 @@ async fn room_list_service_loop(room_list_service: Arc<RoomListService>) -> Resu
             }
         }
 
+        drop(rooms_list_batch);
         // `set_room_subscriptions()` replaces the whole subscription set rather than adding to it,
         // so hand it every room we still want, but ONLY when that set changes.
         // We use a set type for comparison, not a list, because rooms continuously get reordered.

@@ -281,6 +281,29 @@ pub enum RoomsListUpdate {
 
 static PENDING_ROOM_UPDATES: SegQueue<RoomsListUpdate> = SegQueue::new();
 
+/// Room-list batches in progress hold this for reading; the UI drains the queue only
+/// when it can take it for writing. One SDK batch moves a room as a Remove and then
+/// an Insert, with store reads between them: drained apart, the room vanished for a
+/// frame and the list was rebuilt twice.
+static ROOM_LIST_BATCHES: std::sync::LazyLock<Arc<tokio::sync::RwLock<()>>> =
+    std::sync::LazyLock::new(Arc::default);
+
+/// One room-list batch: its updates reach the UI together, once it ends.
+pub struct RoomsListBatch(Option<tokio::sync::OwnedRwLockReadGuard<()>>);
+impl Drop for RoomsListBatch {
+    fn drop(&mut self) {
+        // Released first: the UI woken here must be able to drain.
+        drop(self.0.take());
+        if !PENDING_ROOM_UPDATES.is_empty() {
+            SignalToUI::set_ui_signal();
+        }
+    }
+}
+/// Holds the UI's draining of room-list updates until the returned batch ends.
+pub async fn hold_rooms_list_updates() -> RoomsListBatch {
+    RoomsListBatch(Some(ROOM_LIST_BATCHES.clone().read_owned().await))
+}
+
 /// Enqueue a new room update for the list of all rooms
 /// and signals the UI that a new update is available to be handled.
 pub fn enqueue_rooms_list_update(update: RoomsListUpdate) {
@@ -752,6 +775,8 @@ impl RoomsList {
 
     /// Handle all pending updates to the list of all rooms.
     fn handle_rooms_list_updates(&mut self, cx: &mut Cx) {
+        // A batch in progress signals again when it ends.
+        let Ok(drain) = ROOM_LIST_BATCHES.try_write() else { return };
         let mut num_updates: usize = 0;
         let mut needs_sort = false;
         let mut searchable_metadata_changed = false;
@@ -1289,6 +1314,7 @@ impl RoomsList {
                 }
             }
         }
+        drop(drain);
         if (needs_sort && self.sort_fn.is_none())
             || (searchable_metadata_changed && self.display_filter.is_some())
             || (num_updates > 0 && !self.bubble_selection.is_empty())
@@ -2416,5 +2442,35 @@ mod cached_space_tests {
         assert!(!room_in_space_graph(&graph, &a, &old));
         assert!(room_in_space_graph(&graph, &a, &fresh));
         assert!(graph[&b].has_all_children && graph[&b].cached_children.is_none());
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use crate::utils::VecDiff;
+
+    #[tokio::test]
+    async fn a_moved_room_reaches_the_ui_as_one_batch() {
+        while PENDING_ROOM_UPDATES.pop().is_some() {}
+        let room: OwnedRoomId = "!moved:example.org".try_into().unwrap();
+        let batch = hold_rooms_list_updates().await;
+        enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(VecDiff::Remove { index: 3 }));
+        assert!(ROOM_LIST_BATCHES.try_write().is_err(), "the UI must not see the Remove alone");
+        enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(VecDiff::Insert { index: 0, value: room.clone() }));
+        drop(batch);
+        let _drain = ROOM_LIST_BATCHES.try_write().expect("an ended batch lets the UI drain");
+        assert!(matches!(PENDING_ROOM_UPDATES.pop(), Some(RoomsListUpdate::RoomOrderUpdate(VecDiff::Remove { index: 3 }))));
+        assert!(matches!(PENDING_ROOM_UPDATES.pop(), Some(RoomsListUpdate::RoomOrderUpdate(VecDiff::Insert { index: 0, value })) if value == room));
+        assert!(PENDING_ROOM_UPDATES.pop().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_batch_waits_while_the_ui_drains() {
+        let drain = ROOM_LIST_BATCHES.try_write().unwrap();
+        let mut next = Box::pin(hold_rooms_list_updates());
+        assert!(futures::FutureExt::now_or_never(&mut next).is_none(), "no batch opens mid-drain");
+        drop(drain);
+        let _batch = next.await;
     }
 }
