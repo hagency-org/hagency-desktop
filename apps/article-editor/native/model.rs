@@ -43,7 +43,7 @@ impl ArticlePackage {
         .map_err(|_| "Invalid article app")?;
         let builtin = Self::builtin();
         if package.app_id != builtin.app_id || package.source_hash != builtin.source_hash || !matches!(package.version, 1 | 2) {
-            return Err("This article app needs a compatible Rinx update.".into());
+            return Err("This article app needs a compatible Hagency update.".into());
         }
         Ok(package)
     }

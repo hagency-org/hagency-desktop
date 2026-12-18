@@ -169,6 +169,14 @@ script_mod! {
         img := mod.widgets.InlineImage { }
         chatdiagram := mod.widgets.MarkdownDiagram {
             draw_selection +: {color: mod.widgets.RINX_TEXT_SELECTION_BG}
+            // A diagram is a straight-alpha PNG whose clear texels are black,
+            // and it is drawn downscaled: filtering mixes that black into the
+            // edge beside it, a grey line down the right side. Undo the mix.
+            image +: {draw_bg +: {pixel: fn() {
+                let color = self.get_color()
+                let rgb = min(color.xyz / max(color.w, 0.0001), vec3(1.0))
+                return Pal.premul(vec4(rgb, color.w * self.opacity))
+            }}}
         }
 
         body: "[<i>HTML message placeholder</i>]",
