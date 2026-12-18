@@ -83,6 +83,7 @@ pub trait Host: Send {
 /// Process-bound accounting sink for shared-pool custody (personal agents use a no-op sink).
 pub trait Capture: Send {
     fn bind(&mut self, process: &Antigravity) -> impl Future<Output = Result<()>> + Send;
+    fn progress(&mut self) {}
     fn observe_usage(
         &mut self,
         evidence: AntigravityUsageEvidence,
@@ -306,6 +307,7 @@ pub async fn run<H: Host, C: Capture>(
                 Wait::Host(()) => unreachable!(),
             }
         };
+        capture.progress();
 
         match event {
             SessionEvent::Update { update, .. } => match update {

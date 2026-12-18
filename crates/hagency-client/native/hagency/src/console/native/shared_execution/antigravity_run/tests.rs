@@ -12,3 +12,18 @@ async fn agy_expired_approval_is_unanswered_and_never_grants_authority() {
     assert_eq!(approval_answer(Ok(Ok(false))), ToolAnswer::Deny);
     assert_eq!(approval_answer(Ok(Ok(true))), ToolAnswer::Allow);
 }
+
+#[tokio::test(start_paused = true)]
+async fn agy_idle_timer_resets_only_on_native_progress() {
+    let (send, receive) = watch::channel(tokio::time::Instant::now());
+    let waiting = idle_expired(receive, Duration::from_millis(1000));
+    tokio::pin!(waiting);
+    for _ in 0..5 {
+        tokio::select! {
+            _ = &mut waiting => panic!("progress was ignored"),
+            _ = tokio::time::sleep(Duration::from_millis(900)) => {}
+        }
+        send.send_replace(tokio::time::Instant::now());
+    }
+    waiting.await;
+}

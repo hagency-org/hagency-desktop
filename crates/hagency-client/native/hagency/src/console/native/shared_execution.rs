@@ -52,6 +52,25 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+// Native progress, not elapsed turn time, determines the default deadline.
+const DEFAULT_SHARED_TURN_IDLE_MS: u64 = 60 * 60 * 1000;
+/// Resolves after `idle` without a native progress mark; every mark restarts the wait.
+async fn idle_expired(
+    mut progress: tokio::sync::watch::Receiver<tokio::time::Instant>,
+    idle: Duration,
+) {
+    loop {
+        let deadline = *progress.borrow_and_update() + idle;
+        tokio::select! { biased;
+            changed = progress.changed() => {
+                if changed.is_err() {
+                    return tokio::time::sleep_until(deadline).await;
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => return,
+        }
+    }
+}
 fn invalid() -> NativeError {
     failure(502, "invalid_shared_execution_response")
 }

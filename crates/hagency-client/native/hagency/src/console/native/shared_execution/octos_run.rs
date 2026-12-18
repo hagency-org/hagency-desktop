@@ -319,7 +319,8 @@ async fn work(
         super::claude_run::start_and_issue(active, cancel, &live, &work, &input, call.call_id)
             .await?;
     let text = issued.model_input().to_owned();
-    let (mut host, mut capture) = super::octos_capture::capture(live.clone(), launch.policy, issued);
+    let (progress, idle) = watch::channel(tokio::time::Instant::now());
+    let (mut host, mut capture) = super::octos_capture::capture(live.clone(), launch.policy, issued, progress);
     let (started, mut began) = oneshot::channel();
     let stop = matrix.stop_sender();
     let result = {
@@ -345,7 +346,7 @@ async fn work(
         let watched = async { tokio::select! { biased;
             result=&mut native => Ok(result),
             _=&mut serve => Err(failure(409, "shared_execution_matrix_unavailable")),
-            _=tokio::time::sleep(Duration::from_secs(3600)) => Err(failure(409, "shared_octos_duration_reached")),
+            _=idle_expired(idle, Duration::from_millis(DEFAULT_SHARED_TURN_IDLE_MS)) => Err(failure(409, "shared_octos_duration_reached")),
         }};
         match active.wait(cancel, watched).await {
             Ok(result) => result,

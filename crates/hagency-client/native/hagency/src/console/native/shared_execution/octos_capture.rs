@@ -25,15 +25,16 @@ pub(super) struct Host {
     shell: Option<SharedOctosShell>,
 }
 pub(super) struct Capture {
+    progress: tokio::sync::watch::Sender<tokio::time::Instant>,
     receive: Option<oneshot::Receiver<SharedCallCustody>>,
     sink: Option<SharedCallSink>,
     receipt: Option<SharedWorkReceipt>,
 }
-pub(super) fn capture(live: Live, policy: SharedOctosPolicy, pending: SharedCallCustody) -> (Host, Capture) {
+pub(super) fn capture(live: Live, policy: SharedOctosPolicy, pending: SharedCallCustody, progress: tokio::sync::watch::Sender<tokio::time::Instant>) -> (Host, Capture) {
     let work = pending.work().clone();
     let (send, receive) = oneshot::channel();
     (Host { pending:Some(pending), send:Some(send), live, policy, work, shell:None }, Capture {
-        receive:Some(receive), sink:None, receipt:None,
+        progress, receive:Some(receive), sink:None, receipt:None,
     })
 }
 impl Host {
@@ -185,6 +186,7 @@ impl octos_turn::Capture for Capture {
     async fn bind(&mut self, process: &OwnedOctosSession) -> codex::Result<()> {
         let custody = self.receive.take().ok_or(codex::Error::Unknown)?.await.map_err(|_| codex::Error::Unknown)?;
         self.sink = Some(custody.bind_started_octos_turn(process).await.map_err(refused("bind"))?);
+        self.progress.send_replace(tokio::time::Instant::now());
         Ok(())
     }
     async fn observe(&mut self, observation: &Observation) -> codex::Result<()> {
@@ -192,6 +194,7 @@ impl octos_turn::Capture for Capture {
             .observe_octos(observation).await.map_err(refused("observe"))? {
             self.receipt = Some(receipt);
         }
+        self.progress.send_replace(tokio::time::Instant::now());
         Ok(())
     }
     async fn complete(&mut self, process: &OwnedOctosSession, text: &str) -> codex::Result<()> {
