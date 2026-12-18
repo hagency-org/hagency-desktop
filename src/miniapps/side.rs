@@ -503,6 +503,10 @@ impl Widget for MiniAppsSideRegion {
         }
 
         if let Event::Actions(actions) = event {
+            // The Agent page opened Hosting: the header's switch follows.
+            if actions.iter().any(|action| action.downcast_ref::<super::surface::ShowHosting>().is_some()) {
+                self.view.redraw(cx);
+            }
             if self.view.navigation_bar_button(cx, ids!(frame.header.hosting)).clicked(actions) {
                 if let Some(id) = self.selected { self.surface(cx, id).toggle_hosting(cx); }
                 self.view.redraw(cx);

@@ -1585,12 +1585,26 @@ let cf_check_errors = fn(){{
         ["matrix_oauth_sign_in_required", A.t("Your Matrix sign-in needs to be refreshed. Sign in again, then reconnect Hagency.", "当前 Matrix 登录状态已失效，请重新登录账号后再连接 Hagency。")],
         ["matrix_sign_in_required", A.t("Your Matrix sign-in needs to be refreshed. Sign in again, then reconnect Hagency.", "当前 Matrix 登录状态已失效，请重新登录账号后再连接 Hagency。")],
         ["unsupported_hagency_issuer", A.t("This Matrix server’s authentication service is not configured for Hagency.", "当前 Matrix 服务器的认证服务尚未适配 Hagency。")],
+        ["owner_daemon_hosting_required", A.t("Hagency hosting on this computer isn’t ready or is paused. Open Hosting to check or resume it, then try again.", "这台电脑上的 Hagency 托管服务尚未就绪或已暂停。请打开「资源托管」查看或恢复托管后重试。")],
+        ["owner_resource_registry_busy", A.t("Another Hagency background service or window is using this computer’s hosting data. Open Hosting and choose Take over hosting, or close the other window, then try again.", "另一个 Hagency 后台服务或窗口正在占用本机托管数据。请打开「资源托管」一键接管本机托管，或关闭另一个窗口后重试。")],
+        ["native_owner_root_busy", A.t("Another Hagency background service or window is using this computer’s hosting data. Open Hosting and choose Take over hosting, or close the other window, then try again.", "另一个 Hagency 后台服务或窗口正在占用本机托管数据。请打开「资源托管」一键接管本机托管，或关闭另一个窗口后重试。")],
+        ["daemon_setup_required", A.t("Set up hosting for this account in Hosting first, then come back to connect.", "请先在「资源托管」中为当前账号完成托管设置，再回来连接。")],
+        ["daemon_owner_root_unregistered", A.t("Set up hosting for this account in Hosting first, then come back to connect.", "请先在「资源托管」中为当前账号完成托管设置，再回来连接。")],
+        ["owner_root_not_registered", A.t("Set up hosting for this account in Hosting first, then come back to connect.", "请先在「资源托管」中为当前账号完成托管设置，再回来连接。")],
+        ["daemon_other_owner_enrolled", A.t("The hosting service on this computer is registered to another account or folder. Open Hosting to check its setup, then try again.", "本机托管服务登记了其他账号或目录。请打开「资源托管」核对设置后重试。")],
+        ["daemon_owner_root_conflict", A.t("The hosting service on this computer is registered to another account or folder. Open Hosting to check its setup, then try again.", "本机托管服务登记了其他账号或目录。请打开「资源托管」核对设置后重试。")],
+        ["daemon_owner_scope_mismatch", A.t("The hosting service on this computer is registered to another account or folder. Open Hosting to check its setup, then try again.", "本机托管服务登记了其他账号或目录。请打开「资源托管」核对设置后重试。")],
+        ["daemon_stopping", A.t("The hosting service is busy or stopping. Wait a moment, then try again.", "托管服务正忙或正在停止，请稍候再试。")],
+        ["busy", A.t("The hosting service is busy or stopping. Wait a moment, then try again.", "托管服务正忙或正在停止，请稍候再试。")],
     ]
     for pair in cases {{
         let got = A.error_text(pair[0])
         assert(got == pair[1] && got != fallback)
+        assert(A.hosting_error(pair[0]) == (pair[0] != "matrix_authorization_unavailable" && pair[0] != "matrix_authorization_required" && pair[0] != "matrix_oauth_sign_in_required" && pair[0] != "matrix_sign_in_required" && pair[0] != "unsupported_hagency_issuer"))
     }}
+    assert(!A.hosting_error("") && !A.hosting_error("unknown_connect_code_xyz"))
 }}
+let cf_open_hosting = fn(){{ A.open_hosting() }}
 let cf_assert_ready_and_noop_timer = fn(){{
     assert(H.ready && !H.connecting && !H.connect_hold && !A.connect_pending())
     let seq_before = H.redraw_seq
@@ -1650,6 +1664,7 @@ let cf_assert_ready_and_noop_timer = fn(){{
             assert_eq!(retry.text(), connect_label);
             let notice = cx.widget_tree().find_within(card.widget_uid(), ids!(notice));
             assert!(!notice.visible(), "cn={cn}: notice should start hidden");
+            assert!(cx.widget_tree().find_within(card.widget_uid(), ids!(open_hosting)).is_empty(), "cn={cn}: no Open Hosting before a failure");
 
             // 2. Start connecting: retry disabled + "Connecting…", notice visible + "Connecting…", duplicate call ignored.
             assert!(card.call_script_fn(&mut cx, id!(cf_connect), &[]));
@@ -1686,6 +1701,18 @@ let cf_assert_ready_and_noop_timer = fn(){{
             let notice = cx.widget_tree().find_within(card.widget_uid(), ids!(notice));
             assert!(notice.visible());
             assert_eq!(notice.text(), daemon_msg);
+            // A failure Hosting can fix offers Open Hosting, which only navigates.
+            let open_hosting = cx.widget_tree().find_within(card.widget_uid(), ids!(open_hosting));
+            assert!(!open_hosting.is_empty(), "cn={cn}: Open Hosting button missing");
+            assert_eq!(open_hosting.text(), if cn { "打开资源托管" } else { "Open Hosting" });
+            assert!(card.call_script_fn(&mut cx, id!(cf_open_hosting), &[]));
+            cx.handle_script_tasks();
+            let nav = take_splash_host_requests_for(&[heap]);
+            assert_eq!(nav.len(), 1);
+            assert_eq!(nav[0].service, "hagency.navigation.open");
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&nav[0].args_json).unwrap(), serde_json::json!({"destination": "hosting"}));
+            splash_host_respond(&mut cx, heap, nav[0].req_id, Ok("{}"));
+            cx.handle_script_tasks();
 
             // 4. Dedicated mappings for hosting, Matrix auth, and unsupported issuer.
             assert!(card.call_script_fn(&mut cx, id!(cf_check_errors), &[]));

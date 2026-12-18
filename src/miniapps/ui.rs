@@ -1903,6 +1903,11 @@ impl MiniAppsPanel {
         let action = match (args.get("destination").and_then(Value::as_str), args.len()) {
             (Some("matrix_workspaces"), 1) => crate::hagency::ui::HagencyAction::OpenProjects,
             (Some("local_agents"), 1) => crate::hagency::ui::HagencyAction::OpenAgents,
+            // The Hosting page of this surface, as its Hosting tab opens it.
+            (Some("hosting"), 1) => {
+                cx.action(super::surface::ShowHosting);
+                return Ok(());
+            }
             // The script's "Create agent" buttons and the first-run route open
             // the native Create agent dialog.
             (Some("new_local_agent"), 1) => {

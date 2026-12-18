@@ -1497,6 +1497,35 @@ mod mini_apps_side_tests {
         deliver(cx, home, state, clicked);
     }
 
+    /// The Agent page's Open Hosting goes to the same Hosting page as the
+    /// header's switch, and only where that switch is offered.
+    #[test]
+    fn the_agent_page_opens_its_own_hosting_page() {
+        let (mut cx, mut home, mut state) = home(1440.0);
+        frame(&mut cx, &mut home, &mut state, 1440.0);
+        let region = side(&mut cx, &home);
+        region.open(&mut cx, &MiniAppsAction::OpenAgent);
+        let surface = region.surface(&mut cx, region.selected().unwrap());
+        assert_eq!(surface.hosting_state(&mut cx), Some(false));
+        surface.show_hosting(&mut cx);
+        assert_eq!(surface.hosting_state(&mut cx), Some(true), "the Hosting page is in front");
+        surface.show_hosting(&mut cx);
+        assert_eq!(surface.hosting_state(&mut cx), Some(true), "showing it again keeps it");
+        surface.toggle_hosting(&mut cx);
+        assert_eq!(surface.hosting_state(&mut cx), Some(false));
+        // A native management page over the Agent page keeps the front.
+        region.hagency_action(&mut cx, &HagencyAction::OpenProjects);
+        surface.show_hosting(&mut cx);
+        assert_eq!(region.key(&mut cx, region.selected().unwrap()), Some(SurfaceKey::Management));
+        assert_eq!(surface.hosting_state(&mut cx), None);
+        // The catalog has no Hosting page to show.
+        region.open(&mut cx, &MiniAppsAction::Open);
+        let catalog = region.surface(&mut cx, region.selected().unwrap());
+        catalog.show_hosting(&mut cx);
+        assert_eq!(catalog.hosting_state(&mut cx), None);
+        region.close_all(&mut cx);
+    }
+
     /// The Agent tab's Hosting page, through the production dock: setup
     /// replaces the dashboard until the daemon hosts the owner (ADR-192).
     #[cfg(feature = "onboarding-test-support")]
