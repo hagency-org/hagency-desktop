@@ -418,6 +418,14 @@ pub(crate) async fn call(
         &reply.subject,
         &reply.owner,
     )?;
+    // Only a listing reads the kept probe. Checking the account now (Status,
+    // which the manual refresh asks) and every change of the connection
+    // forget it first, so they probe again and keep what they find.
+    let probes = &console.0.owner_provider.external;
+    let scope = super::probe_cache::key(&directory, kind.name());
+    if !matches!(operation, Operation::Models) {
+        probes.invalidate(&scope);
+    }
     if matches!(operation, Operation::Disconnect) {
         console
             .0
@@ -436,7 +444,23 @@ pub(crate) async fn call(
     let (home, folder) = homes(kind)?;
     let binary = executable(kind)?;
     let selected = reference(kind, &folder, None)?;
-    let (models, signed_in) = match kind {
+    // Kept per selected profile and CLI, which the models name.
+    let kept = format!("{scope}\u{0}{selected}\u{0}{}", binary.display());
+    let (models, signed_in) = probes.through(&kept, || probe(tasks, kind, &binary, &home, &folder, &selected)).await?;
+    finish(console, &device, &directory, runtime, kind, &folder, &selected, operation, models, signed_in).await
+}
+
+/// Ask the runtime's CLI which models it offers and whether it is signed in.
+async fn probe(
+    tasks: &crate::console::lifecycle::TaskCustody,
+    kind: Kind,
+    binary: &Path,
+    home: &Path,
+    folder: &Path,
+    selected: &str,
+) -> Result<(Vec<Value>, bool), ProviderError> {
+    let (binary, home, folder, selected) = (binary.to_path_buf(), home.to_path_buf(), folder.to_path_buf(), selected.to_owned());
+    Ok(match kind {
         Kind::Claude => {
             let models = vec![
                 model(
@@ -536,7 +560,23 @@ pub(crate) async fn call(
             (models, probe.authenticated)
         }
         _ => unreachable!(),
-    };
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish(
+    console: &Console,
+    device: &crate::console::server_login::AuthorizedDevice,
+    directory: &Path,
+    runtime: &str,
+    kind: Kind,
+    folder: &Path,
+    selected: &str,
+    operation: Operation,
+    models: Vec<Value>,
+    signed_in: bool,
+) -> Result<Value, ProviderError> {
+    let (directory, folder, selected) = (directory.to_path_buf(), folder.to_path_buf(), selected.to_owned());
     match operation {
         Operation::Status | Operation::Models => {}
         Operation::UseLocal => {

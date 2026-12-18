@@ -913,7 +913,18 @@ async fn installation(runtime: &str) -> (bool, Option<String>) {
         .or_else(|_| owner_provider::external::executable(kind)) else {
         return (false, None);
     };
-    (true, owner_provider::cli_version(tokio::process::Command::new(binary)).await)
+    // `--version` starts the CLI; a version read moments ago for the same
+    // binary answers again, and a failed read is retried.
+    static VERSIONS: std::sync::OnceLock<owner_provider::probe_cache::ProbeCache<String>> = std::sync::OnceLock::new();
+    let versions = VERSIONS.get_or_init(Default::default);
+    let key = owner_provider::probe_cache::key(&binary, runtime);
+    let version = versions
+        .through(&key, || async {
+            owner_provider::cli_version(tokio::process::Command::new(&binary)).await.ok_or(())
+        })
+        .await
+        .ok();
+    (true, version)
 }
 async fn provider(
     native: &NativeOwner,

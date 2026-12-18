@@ -1426,6 +1426,17 @@ enum MatrixStartup {
         initialization_id: String,
     },
 }
+/// Reading a local runtime's account and models only starts its CLI, and the
+/// provider layer locks each account's CLI itself. The create page reads all
+/// four runtimes at once, so these reads do not queue behind one another or
+/// behind a slow owner command.
+fn concurrent_probe(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Provider { action: ProviderAction::Status | ProviderAction::Models }
+            | Command::RuntimeProvider { action: ProviderAction::Status | ProviderAction::Models, .. }
+    )
+}
 impl NativeOwner {
     #[cfg(unix)]
     pub(crate) fn set_hosting_admission(&self, admission: Arc<super::hosting::Admission>) {
@@ -1844,7 +1855,7 @@ impl NativeOwner {
         if configuration::is_wrapper(&command) {
             return configuration::remote(self, command).await;
         }
-        let _guard = self.0.calls.lock().await;
+        let _guard = if concurrent_probe(&command) { None } else { Some(self.0.calls.lock().await) };
         self.execute_locked(command).await
     }
     /// Per-controller admission without retiring the shared owner. A queued
@@ -1855,7 +1866,7 @@ impl NativeOwner {
             if !admitted() { return Err(failure(401, "management_scope_changed")); }
             return configuration::remote(self, command).await;
         }
-        let _guard = self.0.calls.lock().await;
+        let _guard = if concurrent_probe(&command) { None } else { Some(self.0.calls.lock().await) };
         if !admitted() { return Err(failure(401, "management_scope_changed")); }
         self.execute_admitted_locked(command, Some(&admitted)).await
     }

@@ -5,6 +5,7 @@ pub mod create_agent;
 pub(crate) mod quick_setup;
 pub mod backend;
 pub mod model;
+pub mod provisioning;
 pub mod ui;
 pub mod hosting;
 pub mod github_access;

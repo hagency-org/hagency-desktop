@@ -3,6 +3,7 @@
 use makepad_widgets::*;
 use serde_json::{Value, json};
 use super::{backend::Service, model::*, approvals::Notices};
+use super::provisioning::{AgentProvisioningAction, ProvisioningStage};
 use std::{collections::HashSet, time::Instant};
 use crate::sliding_sync::spawn_async_task;
 
@@ -176,6 +177,12 @@ type ConfigurationKeys = std::collections::HashMap<String, String>;
 type RuntimeStates = std::collections::HashMap<String,Result<Value,String>>;
 #[derive(Debug)]
 struct RuntimeListCompleted { identity:String, request:u64, states:Vec<(String,Result<Value,String>)> }
+/// One runtime's answer to the create page's parallel account check.
+#[derive(Debug)]
+struct CreateProbeCompleted { identity:String, request:u64, index:usize, result:Result<Value,String> }
+/// The create page's runtimes, in the picker's order, which is also the
+/// order they are preferred in when more than one is signed in.
+const CREATE_RUNTIMES: [&str; 4] = ["codex", "claude", "octos", "antigravity"];
 /// Why no local Agent of this account can run on this computer, worded for
 /// the person; `None` where one can.
 pub(crate) fn no_local_host_text(host: super::backend::LocalAgentHost) -> Option<&'static str> {
@@ -625,6 +632,26 @@ fn recovery_command(input: Value, phase: &str, room: String) -> Command {
 }
 // PortalList requests indices beyond its logical range to fill its viewport.
 // Only the real empty-state index carries text; all other entries are blank.
+fn draw_provisioning_card(cx: &mut Cx, row: &WidgetRef, setup: &AgentProvisioningAction) {
+    let running = setup.stage.running();
+    let failed = matches!(setup.stage, ProvisioningStage::Failed { .. });
+    row.label(cx, ids!(title)).set_text(cx, if setup.display_name.is_empty() { crate::i18n::tr("Untitled") } else { &setup.display_name });
+    row.widget(cx, ids!(provisioning_spinner)).set_visible(cx, running);
+    row.view(cx, ids!(setup_badge)).label(cx, ids!(device_label)).set_text(
+        cx,
+        crate::i18n::tr(if running { "Setting up" } else if failed { "Setup failed" } else { "Created" }),
+    );
+    for (badge, text) in [(ids!(runtime_badge), &setup.runtime_label), (ids!(model_badge), &setup.model_label)] {
+        let badge = row.view(cx, badge);
+        badge.set_visible(cx, !text.is_empty());
+        badge.label(cx, ids!(device_label)).set_text(cx, text);
+    }
+    // A failure's message is already translated where it was made.
+    let summary = if failed { setup.stage.text().to_owned() } else { crate::i18n::tr(setup.stage.text()).to_owned() };
+    row.label(cx, ids!(summary)).set_text(cx, &summary);
+    row.button(cx, ids!(recreate)).set_visible(cx, failed);
+    row.button(cx, ids!(dismiss)).set_visible(cx, failed);
+}
 fn card_template(count: usize, index: usize) -> LiveId {
     if index < count {
         id!(Card)
@@ -702,6 +729,21 @@ script_mod! {
             }
             service_control := RobrixNeutralIconButton {visible: false height: 40 spacing: 6 padding: Inset{left: 12 right: 12 top: 0 bottom: 0} icon_walk: Walk{width: 16 height: 16} draw_icon.svg: ICON_SERVICE_PLAY text: "Start"}
             open := Action {text: #(crate::i18n::tr("View details")) i18n_text: "View details"}
+        }
+        Provisioning := RoundedView {width: Fill height: Fit flow: Right padding: 16 spacing: 16 margin: Inset{bottom: 12} align: Align{y: 0.5}
+            draw_bg +: {color: mod.widgets.RINX_SURFACE border_color: mod.widgets.RINX_ACCENT border_size: 1 border_radius: 8}
+            provisioning_spinner := PacedLoadingSpinner {width: 22 height: 22 draw_bg +: {color: mod.widgets.RINX_ACCENT stroke_width: 2.0}}
+            View {width: Fill height: Fit flow: Down spacing: 6
+                title := Text {draw_text.text_style: theme.font_bold{font_size: (16 * mod.widgets.RINX_TEXT_SCALE)}}
+                badge_row := View {width: Fill height: Fit flow: Right spacing: 6
+                    setup_badge := DeviceBadge {}
+                    runtime_badge := DeviceBadge {}
+                    model_badge := DeviceBadge {}
+                }
+                summary := Text {width: Fill draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
+            }
+            recreate := Action {visible: false text: #(crate::i18n::tr("Recreate")) i18n_text: "Recreate"}
+            dismiss := Action {visible: false text: #(crate::i18n::tr("Close")) i18n_text: "Close"}
         }
         Filler := View {width: Fill height: 64}
         Empty := RoundedView {width: Fill height: Fit flow: Down padding: 24 spacing: 12 margin: Inset{top: 8}
@@ -1238,6 +1280,15 @@ pub struct HagencyPanel {
     #[rust] read_timer: Timer,
     #[rust] read_wait: Option<ReadWait>,
     #[rust] create_auto_probe: bool,
+    /// Agents being set up, shown first in Local agents.
+    #[rust] provisioning: crate::hagency::provisioning::Provisioning,
+    /// The setup this panel's own form runs, if any.
+    #[rust] panel_provisioning: Option<String>,
+    /// A setup succeeded and the list must be read again to hold its Agent.
+    #[rust] provisioning_refresh_needed: bool,
+    /// The parallel account check now answering; any other is stale.
+    #[rust] create_probe_request: u64,
+    #[rust] create_probe_results: Vec<Option<Result<Value, String>>>,
 }
 impl HagencyPanel {
     fn approval_scope(&self,cx:&mut Cx)->Option<(String,String,String)> {
@@ -1725,14 +1776,168 @@ impl HagencyPanel {
             .set_text(cx, crate::i18n::tr("Checking local account…"));
         self.render_create_models(cx);
         if load_models {
-            self.run(
-                cx,
-                Target::CreateProviderModels,
-                Command::Provider {
-                    action: ProviderAction::Models,
-                },
-            );
+            self.probe_create_runtimes(cx);
         }
+    }
+    /// A setup reported its step, here or from the Create agent dialog.
+    fn provisioning_reported(&mut self, cx: &mut Cx, update: &AgentProvisioningAction) {
+        if !self.identity.is_empty() && update.identity != self.identity {
+            return;
+        }
+        self.provisioning.update(update);
+        if matches!(update.stage, ProvisioningStage::Succeeded { .. }) && !update.task.starts_with("panel:") {
+            // The card stays until a list read after this one holds the Agent;
+            // a read already in flight may not, so one more follows it.
+            self.provisioning_refresh_needed = true;
+            self.refresh_for_provisioning(cx);
+        }
+        self.view.redraw(cx);
+    }
+    /// Read the Agents list for a finished setup once the panel is idle.
+    fn refresh_for_provisioning(&mut self, cx: &mut Cx) {
+        if !self.provisioning_refresh_needed || self.busy || !self.active {
+            return;
+        }
+        self.run(cx, Target::Agents, Command::Agents);
+        if self.busy {
+            self.provisioning_refresh_needed = false;
+        }
+    }
+    /// The panel's own setup moved on: each confirmed step names the next.
+    fn advance_panel_provisioning(&mut self, cx: &mut Cx, target: Target, result: &Result<Value, String>) {
+        let Some(task) = self.panel_provisioning.clone() else { return };
+        let Some(mut card) = self.provisioning.get(&task).cloned() else {
+            self.panel_provisioning = None;
+            return;
+        };
+        card.stage = match (target, result) {
+            (Target::AgentCreated, Ok(value)) => {
+                if string(&value["creation"]["agent"], "id").is_empty() {
+                    ProvisioningStage::Succeeded { agent_id: None }
+                } else if self.pending_create_model.is_some() {
+                    ProvisioningStage::Configure
+                } else {
+                    ProvisioningStage::PrivateRoom
+                }
+            }
+            (Target::CreateWorkspacePrepared | Target::CreatePolicyLoaded, Ok(_)) => ProvisioningStage::Configure,
+            (Target::CreateModelSaved, Ok(_)) => ProvisioningStage::StartService,
+            // A setting that could not be applied still gets its private chat.
+            (Target::CreateServiceStarted, _)
+            | (Target::CreateWorkspacePrepared | Target::CreatePolicyLoaded | Target::CreateModelSaved, Err(_)) => ProvisioningStage::PrivateRoom,
+            (Target::OwnerDirectCreated, Ok(_)) => ProvisioningStage::Succeeded {
+                agent_id: Some(self.direct_agent.clone()).filter(|id| !id.is_empty()),
+            },
+            (Target::AgentCreated | Target::OwnerDirectCreated, Err(error)) => ProvisioningStage::Failed {
+                message: visible_error(error),
+            },
+            _ => return,
+        };
+        if !card.stage.running() {
+            self.panel_provisioning = None;
+        }
+        self.provisioning.update(&card);
+        self.view.redraw(cx);
+    }
+    /// Recreate after a failed setup: the panel's form again with its name,
+    /// or the Create agent dialog it came from.
+    fn recreate_provisioning(&mut self, cx: &mut Cx, task: &str) {
+        let Some(card) = self.provisioning.get(task).cloned() else { return };
+        if card.stage.running() {
+            return;
+        }
+        self.provisioning.remove(task);
+        if card.from_dialog() {
+            cx.action(crate::hagency::create_agent::CreateAgentAction::Open);
+        } else {
+            self.open_agent_create(cx, true);
+            self.view.text_input(cx, ids!(agent_name)).set_text(cx, &card.display_name);
+        }
+        self.view.redraw(cx);
+    }
+    /// Check every local runtime's account at once; the first signed-in one,
+    /// in the picker's order, is chosen when the ones before it have answered.
+    fn probe_create_runtimes(&mut self, cx: &mut Cx) {
+        self.create_probe_request = nonce();
+        self.create_probe_results = vec![None; CREATE_RUNTIMES.len()];
+        let service = match Service::for_current() {
+            Ok(s) if s.identity() == self.identity && self.active => s,
+            _ => {
+                self.create_auto_probe = false;
+                self.status(cx, "Matrix account changed. Reopen this panel for the current account.");
+                return;
+            }
+        };
+        let request = self.create_probe_request;
+        for (index, runtime) in CREATE_RUNTIMES.into_iter().enumerate() {
+            let (service, identity) = (service.clone(), self.identity.clone());
+            let command = if runtime == "codex" {
+                Command::Provider { action: ProviderAction::Models }
+            } else {
+                Command::RuntimeProvider { runtime: runtime.into(), action: ProviderAction::Models }
+            };
+            spawn_async_task(async move {
+                let result = service.execute(command).await;
+                Cx::post_action(CreateProbeCompleted { identity, request, index, result });
+            });
+        }
+    }
+    /// A runtime answered the parallel check. Answers to an older check, or
+    /// after the person picked a runtime themselves, change nothing.
+    fn create_probe_completed(&mut self, cx: &mut Cx, done: &CreateProbeCompleted) {
+        if !self.active
+            || !self.create_auto_probe
+            || self.identity != done.identity
+            || self.create_probe_request != done.request
+        {
+            return;
+        }
+        if let Some(slot) = self.create_probe_results.get_mut(done.index) {
+            *slot = Some(done.result.clone());
+        }
+        self.settle_create_probe(cx);
+    }
+    fn settle_create_probe(&mut self, cx: &mut Cx) {
+        if !self.view.view(cx, ids!(agent_create)).visible() {
+            self.create_auto_probe = false;
+            return;
+        }
+        let mut chosen = None;
+        for (index, slot) in self.create_probe_results.iter().enumerate() {
+            match slot {
+                // A runtime preferred to the rest has not answered yet.
+                None => return,
+                Some(Ok(value)) if value["authenticated"] == true => {
+                    chosen = Some(index);
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+        // None signed in: show what the first runtime said, as before.
+        let index = chosen.unwrap_or(0);
+        let Some(Some(result)) = self.create_probe_results.get(index).cloned() else { return };
+        self.create_auto_probe = false;
+        self.view
+            .drop_down(cx, ids!(create_runtime_kind))
+            .set_selected_item(cx, index);
+        match result {
+            Ok(value) => self.apply(cx, Target::CreateProviderModels, &value),
+            Err(error) => {
+                self.create_provider_models.clear();
+                self.create_efforts.clear();
+                self.create_credential_ref.clear();
+                self.create_provider_authenticated = false;
+                self.render_create_models(cx);
+                self.view
+                    .button(cx, ids!(create_use_local_provider))
+                    .set_visible(cx, true);
+                self.view
+                    .label(cx, ids!(create_provider_status))
+                    .set_text(cx, &visible_error(&error));
+            }
+        }
+        self.view.redraw(cx);
     }
     fn filtered_agent_indices(&self) -> Vec<usize> {
         self.agents
@@ -2500,7 +2705,22 @@ impl HagencyPanel {
         } else {
             Vec::new()
         };
+        let setups = if self.page == Page::Agents { self.provisioning.len() } else { 0 };
         for (index, row) in list.items_with_actions(actions) {
+            if index < setups {
+                let Some(task) = self.provisioning.cards().get(index).map(|card| card.task.clone()) else {return true;};
+                if !list.was_scrolling() && row.button(cx, ids!(dismiss)).clicked(actions) {
+                    self.provisioning.remove(&task);
+                    self.view.redraw(cx);
+                    return true;
+                }
+                if !list.was_scrolling() && row.button(cx, ids!(recreate)).clicked(actions) {
+                    self.recreate_provisioning(cx, &task);
+                    return true;
+                }
+                continue;
+            }
+            let index = index - setups;
             if self.page == Page::Agents && !list.was_scrolling() && row.button(cx,ids!(service_control)).clicked(actions) {
                 let Some(&real_index) = agent_indices.get(index) else {return true;};
                 let Some(agent)=self.agents.get(real_index).cloned() else {return true;};
@@ -2753,7 +2973,9 @@ impl HagencyPanel {
         if configuration_digest.is_some() {self.configuration_feedback=crate::i18n::tr("Applying settings on the execution device…").into();}
         self.set_busy(cx, true);
         self.sync_navigation(cx);
-        let quiet = matches!(target,Target::ListService | Target::ServiceRoomChanged | Target::ConfigurationStatus) || (matches!(target,Target::Runtime) && self.agent_service_state.is_object());
+        // A setup shown as a card in the list says its step there.
+        let provisioning = (self.panel_provisioning.is_some() || !self.provisioning.is_empty()) && matches!(target, Target::AgentCreated | Target::CreateWorkspacePrepared | Target::CreatePolicyLoaded | Target::CreateModelSaved | Target::CreateServiceStarted | Target::OwnerDirectCreated | Target::AgentJournal | Target::Agents);
+        let quiet = provisioning || matches!(target,Target::ListService | Target::ServiceRoomChanged | Target::ConfigurationStatus) || (matches!(target,Target::Runtime) && self.agent_service_state.is_object());
         if !matches!(target,Target::ConfigurationStatus) {self.status(
             cx,
             if quiet {""} else {match target {
@@ -3040,6 +3262,10 @@ impl HagencyPanel {
                     &self.execution_devices,
                     self.devices_loaded,
                 );
+                {
+                    let agents = &self.agents;
+                    self.provisioning.agents_listed(|id| agents.iter().any(|agent| string(agent, "id") == id));
+                }
                 crate::hagency::agent_presence::set_has_agent(!self.agents.is_empty());
                 if !self.agent_filter_user_selected {
                     let here_active = self.agents.iter().any(|a| {
@@ -4055,6 +4281,12 @@ impl Widget for HagencyPanel {
                 }
                 cx.stop_timer(self.approval_timer);self.approval_timer=cx.start_timeout(3.0);
             }
+            if let Some(done) = action.downcast_ref::<CreateProbeCompleted>() {
+                self.create_probe_completed(cx, done);
+            }
+            if let Some(update) = action.downcast_ref::<AgentProvisioningAction>() {
+                self.provisioning_reported(cx, update);
+            }
             if let Some(done)=action.downcast_ref::<RuntimeListCompleted>()
                 && self.active && self.identity==done.identity && self.runtime_list_request==done.request {
                 self.runtime_list_loading=false;
@@ -4082,6 +4314,7 @@ impl Widget for HagencyPanel {
                     self.policy_save_feedback = Some(policy_save_feedback(&done.result));
                     self.render_policy_save(cx);
                 }
+                self.advance_panel_provisioning(cx, done.target, &done.result);
                 match &done.result {
                     Ok(value) => {
                         self.view.button(cx, ids!(login)).set_visible(cx, false);
@@ -4090,40 +4323,6 @@ impl Widget for HagencyPanel {
                         let returned_models = value["models"].as_array().is_some_and(|rows| !rows.is_empty());
                         if matches!(done.target,Target::Provider) && value["authenticated"] == true && !returned_models && self.view.view(cx,ids!(model_section)).visible() {
                             self.run(cx,Target::ProviderModels,Command::Provider {action:ProviderAction::Models});
-                        }
-                        if matches!(done.target, Target::CreateProviderModels)
-                            && self.create_auto_probe
-                            && self.view.view(cx, ids!(agent_create)).visible()
-                        {
-                            if value["authenticated"] == true {
-                                self.create_auto_probe = false;
-                            } else {
-                                let next = self
-                                    .view
-                                    .drop_down(cx, ids!(create_runtime_kind))
-                                    .selected_item()
-                                    + 1;
-                                if next < 4 {
-                                    self.view
-                                        .drop_down(cx, ids!(create_runtime_kind))
-                                        .set_selected_item(cx, next);
-                                    self.view
-                                        .button(cx, ids!(create_use_local_provider))
-                                        .set_visible(cx, false);
-                                    self.view
-                                        .label(cx, ids!(create_provider_status))
-                                        .set_text(cx, crate::i18n::tr("Checking local account…"));
-                                    self.run(
-                                        cx,
-                                        Target::CreateProviderModels,
-                                        Command::Provider {
-                                            action: ProviderAction::Models,
-                                        },
-                                    );
-                                } else {
-                                    self.create_auto_probe = false;
-                                }
-                            }
                         }
                         if matches!(done.target, Target::CreateProvider)
                             && value["authenticated"] == true
@@ -4161,41 +4360,6 @@ impl Widget for HagencyPanel {
                             }
                         }
                         if matches!(done.target, Target::CreateProvider | Target::CreateProviderModels) {
-                            if matches!(done.target, Target::CreateProviderModels)
-                                && self.create_auto_probe
-                                && self.view.view(cx, ids!(agent_create)).visible()
-                            {
-                                let next = self
-                                    .view
-                                    .drop_down(cx, ids!(create_runtime_kind))
-                                    .selected_item()
-                                    + 1;
-                                if next < 4 {
-                                    self.view
-                                        .drop_down(cx, ids!(create_runtime_kind))
-                                        .set_selected_item(cx, next);
-                                    self.create_provider_models.clear();
-                                    self.create_efforts.clear();
-                                    self.create_credential_ref.clear();
-                                    self.create_provider_authenticated = false;
-                                    self.render_create_models(cx);
-                                    self.view
-                                        .button(cx, ids!(create_use_local_provider))
-                                        .set_visible(cx, false);
-                                    self.view
-                                        .label(cx, ids!(create_provider_status))
-                                        .set_text(cx, crate::i18n::tr("Checking local account…"));
-                                    self.run(
-                                        cx,
-                                        Target::CreateProviderModels,
-                                        Command::Provider {
-                                            action: ProviderAction::Models,
-                                        },
-                                    );
-                                    return;
-                                }
-                                self.create_auto_probe = false;
-                            }
                             self.create_provider_models.clear();
                             self.create_efforts.clear();
                             self.create_credential_ref.clear();
@@ -4290,6 +4454,9 @@ impl Widget for HagencyPanel {
                 }
             }
         }
+        // A setup finished while another read was in flight: list again
+        // once nothing else runs, so its card is not left waiting.
+        self.refresh_for_provisioning(cx);
         if self.busy {
             return;
         }
@@ -4382,11 +4549,13 @@ impl Widget for HagencyPanel {
         }
         if self.view.button(cx, ids!(create_refresh_models)).clicked(actions) {
             self.create_auto_probe = false;
+            // A status check asks the runtime now instead of the models it
+            // listed in the last minute; a signed-in Codex then lists again.
             self.run(
                 cx,
-                Target::CreateProviderModels,
+                Target::CreateProvider,
                 Command::Provider {
-                    action: ProviderAction::Models,
+                    action: ProviderAction::Status,
                 },
             );
             return;
@@ -4842,7 +5011,35 @@ impl Widget for HagencyPanel {
                 } else {
                     None
                 };
+                let display_name = string(&input, "displayName").to_owned();
+                let model_label = self.pending_create_model.as_ref().map(|pending| {
+                    self.create_provider_models.iter().find(|m| string(m, "model") == pending.model)
+                        .map(|m| if string(m, "displayName").is_empty() { string(m, "model") } else { string(m, "displayName") }.to_owned())
+                        .unwrap_or_else(|| pending.model.clone())
+                }).unwrap_or_default();
+                let runtime_label = ["Codex", "Claude Code", "Octos", "Antigravity"]
+                    .get(self.view.drop_down(cx, ids!(create_runtime_kind)).selected_item())
+                    .copied()
+                    .unwrap_or("Codex")
+                    .to_owned();
+                let task = format!("panel:{}", nonce());
+                self.panel_provisioning = Some(task.clone());
                 self.run(cx, Target::AgentCreated, Command::CreateAgent { input });
+                if self.busy {
+                    // The list shows the new Agent's setup at once, step by step.
+                    self.provisioning.update(&AgentProvisioningAction {
+                        identity: self.identity.clone(),
+                        task,
+                        display_name,
+                        runtime_label,
+                        model_label,
+                        stage: ProvisioningStage::Identity,
+                    });
+                    self.list_page(cx);
+                    self.view.redraw(cx);
+                } else {
+                    self.panel_provisioning = None;
+                }
             }
             return;
         }
@@ -5288,10 +5485,17 @@ impl Widget for HagencyPanel {
             } else {
                 Vec::new()
             };
+            // Agents being set up come first; with one there, the list is
+            // not empty.
+            let setups = if self.page == Page::Agents {
+                self.provisioning.cards().to_vec()
+            } else {
+                Vec::new()
+            };
             let row_count = if self.page == Page::Projects {
                 self.projects.len()
             } else {
-                filtered_agents.len()
+                setups.len() + filtered_agents.len()
             };
             let total = row_count.max(1);
             if list.first_id() >= total {
@@ -5299,10 +5503,16 @@ impl Widget for HagencyPanel {
             }
             list.set_item_range(cx, 0, total);
             while let Some(index) = list.next_visible_item(cx) {
+                if let Some(setup) = setups.get(index) {
+                    let row = list.item(cx, index, id!(Provisioning));
+                    draw_provisioning_card(cx, &row, setup);
+                    row.draw_all(cx, scope);
+                    continue;
+                }
                 let value = if self.page == Page::Projects {
                     self.projects.get(index)
                 } else {
-                    filtered_agents.get(index).and_then(|&i| self.agents.get(i))
+                    index.checked_sub(setups.len()).and_then(|index| filtered_agents.get(index)).and_then(|&i| self.agents.get(i))
                 };
                 let Some(value) = value else {
                     let row = list.item(cx, index, card_template(row_count, index));
@@ -5423,6 +5633,7 @@ impl HagencyPanelRef {
             panel.agent_rooms.clear();
             panel.spaces.clear();
             panel.agents.clear(); panel.runtime_list.clear();panel.runtime_list_loading=false;panel.runtime_list_request=nonce();
+            panel.provisioning.keep_account(&identity); panel.panel_provisioning = None; panel.provisioning_refresh_needed = false;
             panel.devices_loaded = false; panel.current_device_id.clear(); panel.execution_devices.clear(); panel.execution_agent_record = Value::Null;
             panel.agents_loaded = false;
             panel.agents_loading = false;
@@ -7441,6 +7652,104 @@ mod tests {
             );
         }
     }
+    /// Creating an Agent shows a live card at the top of Local agents at once:
+    /// it follows each confirmed step, keeps its place until the list read
+    /// again holds the Agent, and a failure stays with Close and Recreate.
+    #[test]
+    fn a_local_agent_setup_shows_a_live_card_until_its_real_card_replaces_it() {
+        use crate::hagency::backend::LocalAgentHost;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut panel = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.HagencyPanel {} });
+            HagencyPanel::script_from_value(vm, value)
+        });
+        panel.local_host = Some(LocalAgentHost::Here);
+        panel.identity = "@me:s".into();
+        panel.set_page(&mut cx, Page::Agents);
+        let card = |task: &str, stage: ProvisioningStage| AgentProvisioningAction {
+            identity: "@me:s".into(),
+            task: task.into(),
+            display_name: "Helper".into(),
+            runtime_label: "Codex".into(),
+            model_label: "GPT-5.4".into(),
+            stage,
+        };
+        let stage = |panel: &HagencyPanel, task: &str| panel.provisioning.get(task).map(|c| c.stage.text().to_owned());
+        // The panel's own form: 1/4 → 4/4 as each step is confirmed.
+        panel.provisioning.update(&card("panel:1", ProvisioningStage::Identity));
+        panel.panel_provisioning = Some("panel:1".into());
+        panel.pending_create_model = Some(PendingCreateModel {
+            agent_id: String::new(),
+            model: "gpt-5.4".into(),
+            credential_ref: "codex-managed:shared-home:abc".into(),
+            effort: "medium".into(),
+            web_search: true,
+            workspace_root: String::new(),
+        });
+        assert_eq!(stage(&panel, "panel:1").as_deref(), Some("1/4 Creating Agent identity…"));
+        panel.advance_panel_provisioning(&mut cx, Target::AgentCreated, &Ok(json!({"creation":{"agent":{"id":"agent-new"}}})));
+        assert_eq!(stage(&panel, "panel:1").as_deref(), Some("2/4 Configuring workspace and model…"));
+        panel.advance_panel_provisioning(&mut cx, Target::CreatePolicyLoaded, &Ok(json!({})));
+        assert_eq!(stage(&panel, "panel:1").as_deref(), Some("2/4 Configuring workspace and model…"));
+        panel.advance_panel_provisioning(&mut cx, Target::CreateModelSaved, &Ok(json!({})));
+        assert_eq!(stage(&panel, "panel:1").as_deref(), Some("3/4 Starting local Agent service…"));
+        panel.advance_panel_provisioning(&mut cx, Target::CreateServiceStarted, &Ok(json!({})));
+        assert_eq!(stage(&panel, "panel:1").as_deref(), Some("4/4 Creating private chat room…"));
+        panel.direct_agent = "agent-new".into();
+        panel.advance_panel_provisioning(&mut cx, Target::OwnerDirectCreated, &Ok(json!({"ownerDirect":{"state":"ready"}})));
+        assert_eq!(panel.provisioning.get("panel:1").map(|c| c.stage.clone()), Some(ProvisioningStage::Succeeded { agent_id: Some("agent-new".into()) }));
+        assert!(panel.panel_provisioning.is_none());
+        // The Create agent dialog's setup is followed the same way.
+        panel.provisioning_reported(&mut cx, &card("dialog:2", ProvisioningStage::StartService));
+        panel.provisioning_reported(&mut cx, &AgentProvisioningAction { identity: "@other:s".into(), ..card("dialog:3", ProvisioningStage::Identity) });
+        assert_eq!(panel.provisioning.cards().iter().map(|c| c.task.as_str()).collect::<Vec<_>>(), ["dialog:2", "panel:1"]);
+        // A list read that does not hold the Agent yet keeps its card: no
+        // flash back to the empty list.
+        let devices = json!([{"id": "dev-here", "name": "This Mac", "revoked": false}]);
+        panel.apply(&mut cx, Target::Agents, &json!({"currentDeviceId": "dev-here", "devices": devices, "agents": []}));
+        assert_eq!(panel.provisioning.len(), 2);
+        panel.apply(&mut cx, Target::Agents, &json!({"currentDeviceId": "dev-here", "devices": devices, "agents": [
+            {"id": "agent-new", "displayName": "Helper", "state": "active", "executionDeviceId": "dev-here"}
+        ]}));
+        assert_eq!(panel.provisioning.cards().iter().map(|c| c.task.as_str()).collect::<Vec<_>>(), ["dialog:2"], "the real card took its place");
+        // A setup that succeeds while another read is in flight is listed
+        // again once that read ends, not left on "Loading its card…".
+        let changed = crate::i18n::tr("Matrix account changed. Reopen this panel for the current account.");
+        panel.status(&mut cx, "");
+        panel.active = true;
+        panel.busy = true;
+        panel.provisioning_reported(&mut cx, &card("dialog:5", ProvisioningStage::Succeeded { agent_id: Some("agent-5".into()) }));
+        assert!(panel.provisioning_refresh_needed, "the busy panel could not read yet");
+        assert_ne!(panel.view.label(&mut cx, ids!(status)).text(), changed, "no read was tried while busy");
+        // The in-flight read ends: the list is read again. This test has no
+        // signed-in session, so the read reaches the account check and stays
+        // due; one that starts clears it.
+        panel.busy = false;
+        panel.refresh_for_provisioning(&mut cx);
+        assert_eq!(panel.view.label(&mut cx, ids!(status)).text(), changed, "the read was tried once idle");
+        assert!(panel.provisioning_refresh_needed);
+        panel.status(&mut cx, "");
+        panel.provisioning_refresh_needed = false;
+        panel.active = false;
+        panel.provisioning.remove("dialog:5");
+        // A failure keeps its card with the message; Close removes it.
+        panel.provisioning_reported(&mut cx, &card("dialog:2", ProvisioningStage::Failed { message: "Sign in on this Mac first.".into() }));
+        panel.provisioning_reported(&mut cx, &card("dialog:2", ProvisioningStage::PrivateRoom));
+        assert_eq!(stage(&panel, "dialog:2").as_deref(), Some("Sign in on this Mac first."));
+        panel.apply(&mut cx, Target::Agents, &json!({"currentDeviceId": "dev-here", "devices": devices, "agents": []}));
+        assert_eq!(panel.provisioning.len(), 1, "a failure waits for Close or Recreate");
+        // The panel's own failed create goes back to its form with the name.
+        panel.provisioning.update(&card("panel:4", ProvisioningStage::Identity));
+        panel.panel_provisioning = Some("panel:4".into());
+        panel.advance_panel_provisioning(&mut cx, Target::AgentCreated, &Err("agent_name_taken".into()));
+        assert!(matches!(panel.provisioning.get("panel:4").map(|c| &c.stage), Some(ProvisioningStage::Failed { .. })));
+        panel.recreate_provisioning(&mut cx, "panel:4");
+        assert!(panel.provisioning.get("panel:4").is_none());
+        assert!(panel.view.view(&mut cx, ids!(agent_create)).visible());
+        assert_eq!(panel.view.text_input(&mut cx, ids!(agent_name)).text(), "Helper");
+    }
     #[test]
     fn local_agent_create_form_supports_antigravity_dedup_and_clean_list() {
         use crate::hagency::backend::LocalAgentHost;
@@ -7588,5 +7897,57 @@ mod tests {
         );
         assert!(panel.create_provider_authenticated);
         assert!(!panel.view.button(&mut cx, ids!(create_use_local_provider)).visible());
+        // The four runtimes are checked at once and may answer in any order:
+        // the first signed-in one in the picker's order is chosen once every
+        // runtime before it has answered.
+        panel.active = true;
+        panel.open_agent_create(&mut cx, false);
+        panel.create_auto_probe = true;
+        panel.create_probe_request = 41;
+        panel.create_probe_results = vec![None; CREATE_RUNTIMES.len()];
+        let identity = panel.identity.clone();
+        let answer = |request: u64, index: usize, result: Result<Value, String>| CreateProbeCompleted { identity: identity.clone(), request, index, result };
+        let signed_in = |runtime: &str, model: &str| json!({"runtime": runtime, "authenticated": true, "shared": true, "credentialRef": format!("{runtime}-managed:shared-home:abc"), "models": [{"model": model, "displayName": model, "isDefault": true, "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [{"reasoningEffort": "medium"}]}]});
+        panel.create_probe_completed(&mut cx, &answer(41, 3, Ok(signed_in("antigravity", "gemini-4-neon"))));
+        panel.create_probe_completed(&mut cx, &answer(41, 0, Err("provider_unavailable".into())));
+        panel.create_probe_completed(&mut cx, &answer(41, 1, Ok(json!({"runtime": "claude", "authenticated": false, "shared": true, "models": []}))));
+        assert!(panel.create_auto_probe, "Octos, preferred to Antigravity, has not answered");
+        // An answer to an older check is ignored.
+        panel.create_probe_completed(&mut cx, &answer(40, 2, Ok(signed_in("octos", "old"))));
+        assert!(panel.create_auto_probe);
+        panel.create_probe_completed(&mut cx, &answer(41, 2, Ok(json!({"runtime": "octos", "authenticated": false, "shared": true, "models": []}))));
+        assert!(!panel.create_auto_probe);
+        assert_eq!(panel.create_provider_runtime(&mut cx), "antigravity");
+        assert!(panel.create_provider_authenticated);
+        assert_eq!(panel.create_provider_models.len(), 1);
+        assert_eq!(string(&panel.create_provider_models[0], "model"), "gemini-4-neon");
+        // A signed-in Codex is chosen as soon as it answers.
+        panel.open_agent_create(&mut cx, false);
+        panel.create_auto_probe = true;
+        panel.create_probe_request = 42;
+        panel.create_probe_results = vec![None; CREATE_RUNTIMES.len()];
+        panel.create_probe_completed(&mut cx, &answer(42, 0, Ok(signed_in("codex", "gpt-5.4"))));
+        assert!(!panel.create_auto_probe);
+        assert_eq!(panel.create_provider_runtime(&mut cx), "codex");
+        // Once the person picks a runtime, later answers do not switch it.
+        panel.open_agent_create(&mut cx, false);
+        panel.create_auto_probe = true;
+        panel.create_probe_request = 43;
+        panel.create_probe_results = vec![None; CREATE_RUNTIMES.len()];
+        panel.view.drop_down(&mut cx, ids!(create_runtime_kind)).set_selected_item(&mut cx, 1);
+        panel.create_auto_probe = false;
+        panel.create_probe_completed(&mut cx, &answer(43, 0, Ok(signed_in("codex", "gpt-5.4"))));
+        assert_eq!(panel.create_provider_runtime(&mut cx), "claude");
+        // Nothing signed in: the first runtime's answer is shown, with Connect.
+        panel.open_agent_create(&mut cx, false);
+        panel.create_auto_probe = true;
+        panel.create_probe_request = 44;
+        panel.create_probe_results = vec![None; CREATE_RUNTIMES.len()];
+        for index in [3, 2, 1, 0] {
+            panel.create_probe_completed(&mut cx, &answer(44, index, Err("provider_unavailable".into())));
+        }
+        assert!(!panel.create_auto_probe);
+        assert_eq!(panel.create_provider_runtime(&mut cx), "codex");
+        assert!(panel.view.button(&mut cx, ids!(create_use_local_provider)).visible());
     }
 }
