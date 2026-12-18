@@ -1,6 +1,11 @@
 //! Per-user service registration for Desktop's headless owner daemon.
 use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
 
+#[cfg(unix)]
+mod takeover;
+#[cfg(unix)]
+pub use takeover::{DAEMON_EXECUTABLE, Fingerprint, record_daemon_executable, recorded_daemon_executable, runs_earlier_build};
+
 /// Owner daemon home (ADR 0012, ADR-192), one location for Desktop, the
 /// command line and the LaunchAgent: `~/Library/Application Support/Hagency/owner-daemon`
 /// on macOS, else `$XDG_STATE_HOME/hagency/owner-daemon` or
@@ -287,6 +292,10 @@ pub fn install_daemon(home_dir: &Path) -> Result<String, String> {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        // Leftover headless daemons outside the service can still hold the
+        // shared owner resources, so the new service would only wait.
+        #[cfg(unix)]
+        takeover::drain_stray_daemons(home_dir, installation.as_deref());
         hagency_store::private::replace(&plist,
             daemon_launchd_plist_with_installation(&exe, home_dir, &path, &logs.join("owner-daemon.log"), installation.as_deref()).as_bytes())
             .map_err(|e| format!("{}: {e}", plist.display()))?;
@@ -308,6 +317,12 @@ pub fn install_daemon(home_dir: &Path) -> Result<String, String> {
         }
         std::fs::write(&unit, daemon_systemd_unit_with_installation(&exe, home_dir, &path, installation.as_deref()))
             .map_err(|e| format!("{}: {e}", unit.display()))?;
+        #[cfg(unix)]
+        if takeover::applies(home_dir, installation.as_deref()) {
+            // Stop the earlier service first, then the daemons outside it.
+            let _ = systemctl(&["stop", "hagency-owner-daemon.service"]);
+            takeover::drain_stray_daemons(home_dir, installation.as_deref());
+        }
         systemctl(&["daemon-reload"])?;
         systemctl(&["enable", "--now", "hagency-owner-daemon.service"])?;
         systemctl(&["restart", "hagency-owner-daemon.service"])?;

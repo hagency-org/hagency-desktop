@@ -58,6 +58,12 @@ pub async fn run(
     use std::sync::RwLock;
 
     let legacy = AccountHost::open(home)?;
+    // Holding the home: say which executable file runs it, so Desktop can
+    // tell an app replaced in place still runs this earlier build.
+    #[cfg(unix)]
+    if let Err(error) = crate::service::record_daemon_executable(home) {
+        tracing::warn!(%error, "Could not record the hosting service's executable");
+    }
     crate::pool_containers::serve_from(home);
     let accounts = Arc::new(RwLock::new(HashMap::<String, Arc<AccountHost>>::new()));
     let routes = accounts.clone();
@@ -704,6 +710,10 @@ mod tests {
             hello.hosting,
             hagency_metering::dashboard::HostingState::Unconfigured
         );
+        // The running daemon names its executable, so Desktop sees it current.
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(crate::service::recorded_daemon_executable(&home), crate::service::Fingerprint::of(&exe));
+        assert!(!crate::service::runs_earlier_build(&home, &exe));
         // A second daemon on the same home is refused while the first runs.
         assert!(matches!(
             run(&home, tokio_util::sync::CancellationToken::new()).await,
