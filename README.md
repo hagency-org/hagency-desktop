@@ -1,6 +1,6 @@
 # Hagency Desktop
 
-0.5.0 is prepared but not published: the [release assessment](dev-vibe/release-0.5.0/assessment.zh.md) records outstanding upstream dependency security work. Existing downloads are on [GitHub Releases](https://github.com/hagency-org/hagency-desktop/releases).
+0.5.0 is prepared but not published: the [release assessment](docs/release-0.5.0/assessment.zh.md) records outstanding upstream dependency security work. Existing downloads are on [GitHub Releases](https://github.com/hagency-org/hagency-desktop/releases).
 
 English | [简体中文](README.zh-CN.md)
 
@@ -74,7 +74,7 @@ or thread. User links in conversations retain the profile pane. See
 [Matrix link navigation](docs/matrix-links.md).
 
 The renderer remains experimental; arbitrary WeChat HTML import and complete
-WeChat compatibility are not claimed. See the [article integration evidence](lab/article-html-integration/README.md).
+WeChat compatibility are not claimed.
 
 ## Accounts, settings and local data
 

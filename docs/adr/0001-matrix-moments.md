@@ -3,10 +3,7 @@
 - Status: Accepted; first native slice implemented. Full visual and physical-device acceptance remains open.
 - Date: 2026-09-20
 - Scope: The user authorized implementation on 2026-09-20. The first native
-  slice follows this decision; see [implementation and evidence](../../lab/wechat-ux/MOMENTS.md).
-- Related: [production scope](../../lab/wechat-ux/SCOPE.md),
-  [joined Spaces](../../lab/wechat-ux/JOINED-SPACES.md),
-  [chat actions and forwarding](../../lab/wechat-ux/CHAT-ACTIONS-FORWARDING.md).
+  slice follows this decision (`src/moments/`).
 
 ## Context
 
@@ -231,8 +228,8 @@ implementation checks use isolated fixture accounts, not a personal audience.
 
 ## Remaining design work
 
-The [implementation contract](../../lab/wechat-ux/MOMENTS.md) specifies the
-version-1 album payload/fallback, media/count limits, explicit invitation UX,
+The version-1 Moments implementation (`src/moments/`) defines the
+album payload/fallback, media/count limits, explicit invitation UX,
 and feed indicators. A later ADR must choose the audience-storage model if
 per-post privacy or WeChat-exact comment visibility becomes a requirement.
 

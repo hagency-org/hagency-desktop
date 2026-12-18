@@ -33,7 +33,7 @@ an entire document, then virtualize its returned sections. This resolves
 reference links, duplicate heading IDs, TOC markers, footnotes and back-links
 across editor blocks. The configured parser supports CommonMark 0.31.2 and GFM,
 plus the explicit article extensions listed in
-[native Markdown coverage](../../lab/article-editor/native-markdown.md).
+[native Markdown coverage](../../docs/design/article-native-markdown.md).
 
 Parsing, sanitization, source positions and `render::Renderer` are reexported
 from Makepad’s `makepad-markdown` crate. This crate retains the article document

@@ -43,14 +43,7 @@ crates/article-makepad/target/debug/examples/standalone --data-dir=/tmp/article-
 
 It exercises native editing, selected-text formatting, themes, preview, saving
 and reopening without either host application or a server. It is an integration
-example, not the full Robrix publication workflow or an OctoSense package.
-
-Exercise selection through Makepad's native input bridge with an isolated profile:
-
-```sh
-python3 tools/wechat-ux/live/native_article_selection.py \
-  --binary crates/article-makepad/target/debug/examples/standalone
-```
+example, not the full publication workflow or an OctoSense package.
 
 For full-document Markdown, use `article_core::markdown_render::render` with
 `content::NativeRenderer`, then pass each section through `content::native_html`
@@ -60,7 +53,7 @@ Set `selectable: true` to include custom widgets' text in native selection and
 copy. The host owns image loading and installs `DrawingImages` during drawing.
 There is no Blitz or WebView dependency. Rinx's default build follows this path;
 its HTML/CSS comparison is optional. See
-[native coverage and tests](../../lab/article-editor/native-markdown.md).
+[native coverage and tests](../../docs/design/article-native-markdown.md).
 
 Math previews use the pinned `makepad-latex-math` parser/layout and bundled
 NewCMMath font, with glyph outlines and fraction/radical rules rasterized into
@@ -94,4 +87,4 @@ Rinx rasterizes it with resvg and grants only PNG pixels to Blitz.
 widget as well. Mermaid parsing/layout comes from pinned `mermaid-rs-renderer`
 0.3.1; the Editor.md grammar adapter preserves its different alias and arrow
 semantics. SVG output becomes inert pixels through the existing resvg path.
-See [diagram coverage, tests and limits](../../lab/article-editor/native-diagrams.md).
+See [diagram coverage, tests and limits](../../docs/design/article-native-diagrams.md).

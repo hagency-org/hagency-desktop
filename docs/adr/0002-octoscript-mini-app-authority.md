@@ -4,8 +4,7 @@
 - Status: Accepted for the built-in L0 article editor; broader runtime/catalog design remains proposed
 - Implementation: `apps/article-editor/native` provides an admitted built-in Octoscript L0
   Markdown editor, native Makepad Html preview, recipient account consent, local
-  per-account drafts and host-confirmed Matrix publication. See
-  [implementation and validation](../../lab/article-editor/README.md).
+  per-account drafts and host-confirmed Matrix publication.
   General remote package signatures, arbitrary Splash execution and external
   mini-app backend identity exchange are not implemented.
 - First application: a native Markdown/HTML post editor, opened from a chat or
@@ -17,7 +16,7 @@ The built-in package now advertises version 2 while accepting the same reviewed
 version-1 L0 source descriptor. Native host capabilities include structured rich
 editing, local image normalization, themes, covers, complete article reading and
 explicitly confirmed publication/update/withdrawal. No remote code admission was
-added. See [the v2 plan and evidence](../../lab/article-editor-v2/README.md).
+added.
 
 Every asynchronous operation captures a per-open grant and rechecks its account,
 session generation, expiry and revocation. Media uploads honor room encryption;
