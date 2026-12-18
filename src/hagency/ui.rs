@@ -1284,6 +1284,8 @@ pub struct HagencyPanel {
     #[rust] provisioning: crate::hagency::provisioning::Provisioning,
     /// The setup this panel's own form runs, if any.
     #[rust] panel_provisioning: Option<String>,
+    /// A setup succeeded and the list must be read again to hold its Agent.
+    #[rust] provisioning_refresh_needed: bool,
     /// The parallel account check now answering; any other is stale.
     #[rust] create_probe_request: u64,
     #[rust] create_probe_results: Vec<Option<Result<Value, String>>>,
@@ -1784,10 +1786,22 @@ impl HagencyPanel {
         }
         self.provisioning.update(update);
         if matches!(update.stage, ProvisioningStage::Succeeded { .. }) && !update.task.starts_with("panel:") {
-            // The card stays until the list read again holds the Agent.
-            self.run(cx, Target::Agents, Command::Agents);
+            // The card stays until a list read after this one holds the Agent;
+            // a read already in flight may not, so one more follows it.
+            self.provisioning_refresh_needed = true;
+            self.refresh_for_provisioning(cx);
         }
         self.view.redraw(cx);
+    }
+    /// Read the Agents list for a finished setup once the panel is idle.
+    fn refresh_for_provisioning(&mut self, cx: &mut Cx) {
+        if !self.provisioning_refresh_needed || self.busy || !self.active {
+            return;
+        }
+        self.run(cx, Target::Agents, Command::Agents);
+        if self.busy {
+            self.provisioning_refresh_needed = false;
+        }
     }
     /// The panel's own setup moved on: each confirmed step names the next.
     fn advance_panel_provisioning(&mut self, cx: &mut Cx, target: Target, result: &Result<Value, String>) {
@@ -4440,6 +4454,9 @@ impl Widget for HagencyPanel {
                 }
             }
         }
+        // A setup finished while another read was in flight: list again
+        // once nothing else runs, so its card is not left waiting.
+        self.refresh_for_provisioning(cx);
         if self.busy {
             return;
         }
@@ -5616,7 +5633,7 @@ impl HagencyPanelRef {
             panel.agent_rooms.clear();
             panel.spaces.clear();
             panel.agents.clear(); panel.runtime_list.clear();panel.runtime_list_loading=false;panel.runtime_list_request=nonce();
-            panel.provisioning.keep_account(&identity); panel.panel_provisioning = None;
+            panel.provisioning.keep_account(&identity); panel.panel_provisioning = None; panel.provisioning_refresh_needed = false;
             panel.devices_loaded = false; panel.current_device_id.clear(); panel.execution_devices.clear(); panel.execution_agent_record = Value::Null;
             panel.agents_loaded = false;
             panel.agents_loading = false;
@@ -7697,6 +7714,26 @@ mod tests {
             {"id": "agent-new", "displayName": "Helper", "state": "active", "executionDeviceId": "dev-here"}
         ]}));
         assert_eq!(panel.provisioning.cards().iter().map(|c| c.task.as_str()).collect::<Vec<_>>(), ["dialog:2"], "the real card took its place");
+        // A setup that succeeds while another read is in flight is listed
+        // again once that read ends, not left on "Loading its card…".
+        let changed = crate::i18n::tr("Matrix account changed. Reopen this panel for the current account.");
+        panel.status(&mut cx, "");
+        panel.active = true;
+        panel.busy = true;
+        panel.provisioning_reported(&mut cx, &card("dialog:5", ProvisioningStage::Succeeded { agent_id: Some("agent-5".into()) }));
+        assert!(panel.provisioning_refresh_needed, "the busy panel could not read yet");
+        assert_ne!(panel.view.label(&mut cx, ids!(status)).text(), changed, "no read was tried while busy");
+        // The in-flight read ends: the list is read again. This test has no
+        // signed-in session, so the read reaches the account check and stays
+        // due; one that starts clears it.
+        panel.busy = false;
+        panel.refresh_for_provisioning(&mut cx);
+        assert_eq!(panel.view.label(&mut cx, ids!(status)).text(), changed, "the read was tried once idle");
+        assert!(panel.provisioning_refresh_needed);
+        panel.status(&mut cx, "");
+        panel.provisioning_refresh_needed = false;
+        panel.active = false;
+        panel.provisioning.remove("dialog:5");
         // A failure keeps its card with the message; Close removes it.
         panel.provisioning_reported(&mut cx, &card("dialog:2", ProvisioningStage::Failed { message: "Sign in on this Mac first.".into() }));
         panel.provisioning_reported(&mut cx, &card("dialog:2", ProvisioningStage::PrivateRoom));
