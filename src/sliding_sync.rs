@@ -4155,15 +4155,23 @@ fn seen_events(items: &Vector<Arc<TimelineItem>>, first: usize) -> impl Iterator
 
 /// Whom the messages of `items` from index `first` on are for, as this
 /// timeline reads them (`addressing::read`), kept while `reader` runs; from
-/// index 0, every message it holds. True when the card or the notice of one
-/// of those that changed may now show or offer something else.
-fn note_addressing(reader: &CopyReader, room_id: &RoomId, items: &Vector<Arc<TimelineItem>>, first: usize) -> bool {
+/// index 0, every message it holds. `front`: the first that many items are
+/// the only change (back pagination), so only those are read. True when the
+/// card or the notice of one of those that changed may now show or offer
+/// something else.
+fn note_addressing(reader: &CopyReader, room_id: &RoomId, items: &Vector<Arc<TimelineItem>>, first: usize, front: usize) -> bool {
     use crate::hagency::{addressing, resend_offers};
-    let read: Vec<_> = items.iter().skip(first).filter_map(|item| item.as_event())
-        .filter_map(|event| Some((event.event_id()?.to_string(), addressing::read(event))))
-        .collect();
-    addressing::note(reader.0, room_id.as_str(), read, first == 0).iter()
-        .any(|event| resend_offers::awaits_addressing(room_id.as_str(), event))
+    let read_from = |items: &mut dyn Iterator<Item = &Arc<TimelineItem>>| -> Vec<_> {
+        items.filter_map(|item| item.as_event())
+            .filter_map(|event| Some((event.event_id()?.to_string(), addressing::read(event))))
+            .collect()
+    };
+    let front_only = (first == 0 && front > 0).then(|| {
+        let held = items.iter().skip(front).filter_map(|item| Some(item.as_event()?.event_id()?.to_string())).collect();
+        addressing::note_front(reader.0, room_id.as_str(), read_from(&mut items.iter().take(front)), held)
+    }).flatten();
+    let changed = front_only.unwrap_or_else(|| addressing::note(reader.0, room_id.as_str(), read_from(&mut items.iter().skip(first)), first == 0));
+    changed.iter().any(|event| resend_offers::awaits_addressing(room_id.as_str(), event))
 }
 
 /// Messages of the user's own that were sent again for an earlier one: the
@@ -4294,7 +4302,7 @@ async fn note_first_copies(timeline: &Timeline, thread: Option<OwnedEventId>, it
     };
     note_sent_again_by(room_id, seen_events(items, 0));
     note_queued_copies(room_id, queued_contents(&queued));
-    note_addressing(&reader, room_id, items, 0);
+    note_addressing(&reader, room_id, items, 0, 0);
     reader.ready();
     // The cards and the notice offer what this timeline's messages offer now.
     Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
@@ -7396,6 +7404,8 @@ async fn timeline_subscriber_handler(
             // the (index, percent) of the last upload progress tick in this batch
             let mut latest_progress_updates = None;
             let mut num_progress_updates = 0;
+            // How many items were pushed at the front (back pagination).
+            let mut num_pushed_front = 0;
 
             for diff in batch {
                 num_updates += 1;
@@ -7422,6 +7432,7 @@ async fn timeline_subscriber_handler(
                         }
 
                         clear_cache = true;
+                        num_pushed_front += 1;
                         timeline_items.push_front(value);
                     }
                     VectorDiff::PushBack { value } => {
@@ -7542,7 +7553,9 @@ async fn timeline_subscriber_handler(
                     // and show what they say of a message that this timeline
                     // has now read whom it is for.
                     let sent_again = note_sent_again_by(&room_id, seen_events(&timeline_items, first));
-                    if note_addressing(&copies, &room_id, &timeline_items, first) || sent_again {
+                    // A batch of back pagination alone reads only the items it added.
+                    let front = if num_pushed_front == num_updates { num_pushed_front } else { 0 };
+                    if note_addressing(&copies, &room_id, &timeline_items, first, front) || sent_again {
                         Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
                     }
                 }
