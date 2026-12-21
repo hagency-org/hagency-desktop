@@ -1167,6 +1167,63 @@ pub enum MatrixRequest {
     },
 }
 
+async fn next_typing<T: Clone>(receiver: &mut broadcast::Receiver<T>) -> Option<T> {
+    loop {
+        match receiver.recv().await {
+            Ok(ids) => return Some(ids),
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return None,
+        }
+    }
+}
+
+// Keep only the current typists. Renew the UI lease even on a cache hit and
+// periodically recheck names during a continuous typing session.
+#[derive(Default)]
+struct TypingNames {
+    ids: Vec<OwnedUserId>,
+    names: Vec<String>,
+    refreshed: Option<Instant>,
+}
+impl TypingNames {
+    async fn resolve<F: std::future::Future<Output = String>>(&mut self, ids: Vec<OwnedUserId>, lookup: impl Fn(OwnedUserId) -> F) -> Vec<String> {
+        // A server may reorder the same set. Preserve the first display
+        // order until membership changes instead of restarting the label.
+        let unchanged = self.ids == ids || (self.ids.len() == ids.len()
+            && self.ids.iter().collect::<HashSet<_>>() == ids.iter().collect::<HashSet<_>>());
+        if !unchanged || self.refreshed.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+            self.names = join_all(ids.iter().cloned().map(lookup)).await;
+            self.ids = ids;
+            self.refreshed = Some(Instant::now());
+        }
+        self.names.clone()
+    }
+}
+
+#[test]
+fn typing_lag_keeps_the_listener_and_repeated_sets_reuse_names() {
+    backend_runtime().block_on(async {
+        let (sender, mut receiver) = broadcast::channel(1);
+        sender.send(1).unwrap();
+        sender.send(2).unwrap();
+        assert_eq!(next_typing(&mut receiver).await, Some(2));
+        drop(sender);
+        assert_eq!(next_typing(&mut receiver).await, None);
+        let mut names = TypingNames::default();
+        let calls = std::cell::Cell::new(0);
+        let lookup = |id: OwnedUserId| { calls.set(calls.get()+1); std::future::ready(id.to_string()) };
+        let mut ids = vec![ruma::owned_user_id!("@a:example.org"), ruma::owned_user_id!("@b:example.org")];
+        for _ in 0..2 {
+            assert_eq!(names.resolve(ids.clone(), lookup).await, ["@a:example.org", "@b:example.org"]);
+            ids.reverse();
+        }
+        assert_eq!(calls.get(), 2);
+        assert!(names.resolve(Vec::new(), lookup).await.is_empty());
+        names.resolve(ids, lookup).await;
+        assert_eq!(calls.get(), 4);
+    });
+}
+
 /// Submits a request to the worker thread to be executed asynchronously.
 pub fn submit_async_request(req: MatrixRequest) {
     if account_changing() && !matches!(req, MatrixRequest::ChangeAccount(_) | MatrixRequest::Reauthenticate | MatrixRequest::ClearWorkerSession(_) | MatrixRequest::CancelSsoLogin) { return; }
@@ -2537,17 +2594,16 @@ async fn matrix_worker_task(
 
                 let origin = main_timeline.clone();
                 let _typing_notices_task = crate::account_session::spawn(async move {
-                    while let Ok(user_ids) = typing_notice_receiver.recv().await {
-                        // log!("Received typing notifications for room {room_id}: {user_ids:?}");
-                        let users = join_all(user_ids.into_iter().map(|user_id| {
+                    let mut names = TypingNames::default();
+                    while let Some(user_ids) = next_typing(&mut typing_notice_receiver).await {
+                        let users = names.resolve(user_ids, |user_id| {
                             let tl = main_timeline.clone();
                             async move {
-                                tl.room().get_member_no_sync(&user_id).await
-                                    .ok().flatten()
-                                    .and_then(|m| m.display_name().map(|d| d.to_owned()))
+                                tl.room().get_member_no_sync(&user_id).await.ok().flatten()
+                                    .and_then(|m| m.display_name().map(str::to_owned))
                                     .unwrap_or_else(|| user_id.to_string())
                             }
-                        })).await;
+                        }).await;
                         if let Err(e) = timeline_update_sender.send(TimelineUpdate::TypingUsers { users }) {
                             error!("Error: timeline update sender couldn't send the list of typing users: {e:?}");
                         }
