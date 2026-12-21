@@ -43,7 +43,7 @@ pub struct PackedApp {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct BundleFile {
     pub path: String,
-    pub bytes: Vec<u8>,
+    pub bytes: std::borrow::Cow<'static, [u8]>,
 }
 
 fn relative(path: &str) -> Result<(), String> {
@@ -109,7 +109,7 @@ fn collect(
             .to_string_lossy()
             .replace('\\', "/");
         relative(&path)?;
-        files.push(BundleFile { path, bytes });
+        files.push(BundleFile { path, bytes: bytes.into() });
     }
     Ok(())
 }
@@ -178,7 +178,7 @@ pub fn pack(root: &Path) -> Result<PackedCatalog, String> {
             &manifest,
             &HostLimits::default().with_require_signature(false),
         )?;
-        file.bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+        file.bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?.into();
         match entry.native {
             Some(NativeApp::ArticleEditor) if manifest.id != ARTICLE_ID => {
                 return Err("Native entry and stable app id disagree".into());
@@ -240,7 +240,7 @@ impl PackedApp {
             .iter()
             .find(|f| f.path == "manifest.json")
             .ok_or("Missing embedded manifest")?;
-        if fs::read(root.join("manifest.json")).map_err(|e| e.to_string())? != expected.bytes {
+        if fs::read(root.join("manifest.json")).map_err(|e| e.to_string())?.as_slice() != expected.bytes.as_ref() {
             return Err("Built-in manifest changed".into());
         }
         octosense_app_contract::admit_digest(

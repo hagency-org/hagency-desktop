@@ -92,7 +92,7 @@ impl Package {
             app.files
                 .iter()
                 .find(|f| f.path == name)
-                .map(|f| f.bytes.as_slice())
+                .map(|f| f.bytes.as_ref())
         };
         let manifest_bytes = find_file("manifest.json").ok_or("Missing embedded manifest")?;
         let manifest_str = std::str::from_utf8(manifest_bytes).map_err(|e| e.to_string())?;
