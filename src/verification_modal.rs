@@ -319,8 +319,8 @@ impl WidgetMatchEvent for VerificationModal {
                     }
 
                     VerificationAction::RequestCompleted => {
-                        let text = match self.state.as_ref().map(|state| &state.request) {
-                            Some(request) if !request.is_self_verification() => Cow::from(crate::i18n::format("Verification completed successfully!\n\n{user} is now verified.", &[("user", get_user_name_and_id(cx, request.other_user_id()))])),
+                        let text = match self.state.as_ref() {
+                            Some(state) if !state.is_self_verification() => Cow::from(crate::i18n::format("Verification completed successfully!\n\n{user} is now verified.", &[("user", get_user_name_and_id(cx, state.other_user_id()))])),
                             _ => Cow::from(crate::i18n::tr("Verification completed. The compared keys matched. Encrypted history still requires its room keys.")),
                         };
                         self.label(cx, ids!(body)).set_text(cx, &text);
@@ -377,19 +377,18 @@ impl VerificationModal {
         state: VerificationRequestActionState,
     ) {
         log!("Initializing verification modal with state: {:?}", state);
-        let request = &state.request;
         // `we_started` means this is an outgoing request we just sent, so we don't need
         // to accept it, but rather just wait for another device to accept & respond.
-        let we_started = request.we_started();
-        let prompt_text = if we_started && request.is_self_verification() {
+        let we_started = state.we_started();
+        let prompt_text = if we_started && state.is_self_verification() {
             Cow::from("We just sent a verification request to your other logged-in devices.\n\n\
                 Accept the request on another device to continue…")
         } else if we_started {
-            crate::i18n::format("We just sent a verification request to {user}.\n\nWaiting for them to accept it…", &[("user", get_user_name_and_id(cx, request.other_user_id()))]).into()
-        } else if request.is_self_verification() {
+            crate::i18n::format("We just sent a verification request to {user}.\n\nWaiting for them to accept it…", &[("user", get_user_name_and_id(cx, state.other_user_id()))]).into()
+        } else if state.is_self_verification() {
             Cow::from("Do you wish to verify your own device?")
         } else {
-            crate::i18n::format("Do you wish to verify {user}?", &[("user", get_user_name_and_id(cx, request.other_user_id()))]).into()
+            crate::i18n::format("Do you wish to verify {user}?", &[("user", get_user_name_and_id(cx, state.other_user_id()))]).into()
         };
         self.label(cx, ids!(body)).set_text(cx, &prompt_text);
         self.view.view(cx, ids!(emojis_view)).set_visible(cx, false);
