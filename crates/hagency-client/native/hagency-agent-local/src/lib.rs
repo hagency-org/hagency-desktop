@@ -387,6 +387,17 @@ impl Ledger {
             _legacy_writer: legacy_writer,
         })
     }
+    /// Recheck both immutable pins without a schema transaction on a warm connection.
+    pub fn check_scope(&self, owner: &str, profile: &str) -> Result<()> {
+        self.owner(owner)?;
+        let matches: bool = self.db.query_row(
+            "SELECT (SELECT owner FROM identity)=?1 AND (SELECT digest FROM profile_identity WHERE singleton=1)=?2",
+            [owner, profile], |row| row.get(0),
+        )?;
+        if !matches { return Err(Error::Unauthorized); }
+        Ok(())
+    }
+
     /// Bind fresh local data permanently to the authenticated server/issuer/sub/MXID
     /// digest. A copied database from another profile is rejected even if its MXID matches.
     /// Existing populated unscoped data is never adopted or migrated.

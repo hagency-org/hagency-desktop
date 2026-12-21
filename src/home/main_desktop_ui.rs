@@ -132,6 +132,7 @@ pub struct MainDesktopUI {
 
     /// Moments temporarily occupies a chat pane without changing the saved chats.
     #[rust] moments_open: bool,
+    #[rust] last_dock_sweep: Option<std::time::Instant>,
 }
 
 impl ScriptHook for MainDesktopUI {
@@ -145,6 +146,10 @@ impl Widget for MainDesktopUI {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.widget_match_event(cx, event, scope); // invokes `WidgetMatchEvent` impl
         self.view.handle_event(cx, event, scope);
+
+        if matches!(event, Event::Timer(_)) && self.last_dock_sweep.is_none_or(|t| t.elapsed().as_secs() >= 30) {
+            self.update_room_visibility(cx);
+        }
 
         // For convenience, we support go-back gestures when viewing a thread's tab
         // to easily go back to the most recent room.
@@ -189,6 +194,7 @@ impl MainDesktopUI {
             self.moments_open = true;
         }
         dock.select_tab(cx, id!(moments_tab));
+        self.update_room_visibility(cx);
         dock.item(id!(moments_tab)).as_moments_panel().action(cx, None, action);
         self.apply_tab_bar_visibility(cx);
         cx.action(AppStateAction::FocusNone);
@@ -203,6 +209,7 @@ impl MainDesktopUI {
         self.moments_open = false;
         let previous = self.most_recently_selected_room.clone();
         self.select_room(cx, previous);
+        self.update_room_visibility(cx);
     }
 
     /// The root pane contains the room browser. Below a usable width it snaps
@@ -727,6 +734,29 @@ impl MainDesktopUI {
         }
     }
 
+    // A selected tab in another split is still visible. AppState.selected_room
+    // alone is not enough to decide whether a timeline can be parked.
+    fn update_room_visibility(&mut self, cx: &mut Cx) {
+        let now = std::time::Instant::now();
+        self.last_dock_sweep = Some(now);
+        if self.open_rooms.is_empty() { return; }
+        let dock = self.view.dock(cx, ids!(dock));
+        let visible: HashSet<_> = {
+            let Some(mut dock) = dock.borrow_mut() else { return };
+            dock.visible_items().map(|(id, _)| id).collect()
+        };
+        if visible.is_empty() { return; }
+        for (id, room) in &self.open_rooms {
+            if !matches!(room, SelectedRoom::JoinedRoom { .. } | SelectedRoom::Thread { .. }) { continue; }
+            let widget = dock.item(*id);
+            let screen = widget.as_room_screen();
+            if visible.contains(id) && screen.needs_dock_initialization() {
+                Self::init_tab_widget(cx, &self.open_rooms, id, &widget);
+            }
+            screen.set_dock_visibility(cx, visible.contains(id), now);
+        }
+    }
+
     /// Initializes all currently-visible (selected-in-their-pane) tabs that
     /// haven't been initialized yet.
     ///
@@ -980,6 +1010,7 @@ impl WidgetMatchEvent for MainDesktopUI {
                     self.load_dock_state_from(cx, app_state);
                 }
                 Some(MainDesktopUiAction::SaveDockIntoAppState) => {
+                    self.update_room_visibility(cx);
                     let app_state = scope.data.get_mut::<AppState>().unwrap();
                     self.save_dock_state_to(cx, app_state);
                 }

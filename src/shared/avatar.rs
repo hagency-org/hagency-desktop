@@ -693,7 +693,7 @@ impl From<(OwnedUserId, Option<String>, OwnedRoomId, AvatarImage)> for AvatarIma
 #[derive(Clone)]
 pub struct AvatarImage {
     pub uri: OwnedMxcUri,
-    pub data: Arc<[u8]>,
+    pub data: std::sync::Weak<Arc<[u8]>>,
 }
 impl<U, D> From<(U, D)> for AvatarImage
 where
@@ -701,8 +701,7 @@ where
     D: Into<Arc<[u8]>>,
 {
     fn from((uri, data): (U, D)) -> Self {
-        let data = data.into();
-        let data = if crate::memory_budget::admit_encoded(&data) { data } else { Arc::from([]) };
+        let data = avatar_cache::remember(data.into());
         Self { uri: uri.into(), data }
     }
 }
@@ -730,7 +729,7 @@ impl std::fmt::Debug for AvatarState {
             AvatarState::Unknown        => write!(f, "Unknown"),
             AvatarState::Known(Some(_)) => write!(f, "Known(Some)"),
             AvatarState::Known(None)    => write!(f, "Known(None)"),
-            AvatarState::Loaded(image)  => write!(f, "Loaded({} bytes)", image.data.len()),
+            AvatarState::Loaded(image)  => write!(f, "Loaded({} bytes)", image.data.upgrade().map_or(0, |data| data.len())),
             AvatarState::Failed         => write!(f, "Failed"),
         }
     }
@@ -742,7 +741,7 @@ impl AvatarState {
     /// Returns the fetched avatar if this `AvatarState` is in the `Loaded` state.
     pub fn update_from_cache(&mut self, cx: &mut Cx) -> Option<&AvatarImage> {
         if let Self::Loaded(image) = self {
-            if image.data.is_empty() { *self = Self::Known(Some(image.uri.clone())); }
+            if image.data.strong_count() == 0 { *self = Self::Known(Some(image.uri.clone())); }
         }
         if let Self::Known(Some(uri)) = self {
             if let AvatarCacheEntry::Loaded(data) = avatar_cache::get_or_fetch_avatar(cx, uri) {

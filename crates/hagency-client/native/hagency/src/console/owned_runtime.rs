@@ -1,4 +1,6 @@
 //! Explicit owner-started, chat-only Codex host. No legacy execution fallback.
+#[cfg(test)]
+use super::owned_agents::ledger_path;
 mod drain;
 mod idle_turns;
 pub(in crate::console) mod messages;
@@ -21,7 +23,7 @@ use super::{
         DeviceOperation as Op, DeviceResponse as Response, HistorySnapshot, Lease, LeaseRef,
         MAX_LEASE_TTL_MS, Outcome, Takeover,
     },
-    owned_agents::{ledger_path, profile_identity},
+    owned_agents::{LedgerCache, profile_identity},
     server_login::OwnerOperation,
 };
 use hagency_agent_local::{
@@ -103,7 +105,12 @@ fn current_runtime_state(bytes: &[u8], identity: &str) -> Result<Option<serde_js
     if version != u64::from(RUNTIME_STATE_VERSION) { return Err(RuntimeError::Profile); }
     Ok(Some(value))
 }
-fn intent_location(
+// A long-lived worker owns its connection independently of short console reads.
+async fn open_worker_ledger(path: PathBuf, owner: String, profile: String) -> Result<Ledger, RuntimeError> {
+    tokio::task::spawn_blocking(move || local(Ledger::open_scoped(path, &owner, &profile)))
+        .await.map_err(|_| RuntimeError::Ledger)?
+}
+async fn intent_location(
     console: &Console,
     device: &AuthorizedDevice,
 ) -> Result<(PathBuf, String), RuntimeError> {
@@ -112,22 +119,13 @@ fn intent_location(
         .server_login
         .state_directory()
         .ok_or(RuntimeError::Profile)?;
-    let path = ledger_path(
-        &root,
-        device.origin(),
-        device.issuer(),
-        device.subject(),
-        device.owner_mxid(),
-    )
-    .map_err(|_| RuntimeError::Profile)?;
-    let identity = profile_identity(
-        device.origin(),
-        device.issuer(),
-        device.subject(),
-        device.owner_mxid(),
-    )
-    .map_err(|_| RuntimeError::Authorization)?;
-    Ok((path.with_file_name("runtime-intents.json"), identity))
+    let cache = console.0.owned_runtime.ledger.clone();
+    let device = device.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = cache.open(&root, device.origin(), device.issuer(), device.subject(), device.owner_mxid())
+            .map_err(|_| RuntimeError::Profile)?;
+        Ok((db.path.with_file_name("runtime-intents.json"), db.digest.clone()))
+    }).await.map_err(|_| RuntimeError::Profile)?
 }
 fn read_intents(path: &std::path::Path, identity: &str) -> Result<RuntimeIntents, RuntimeError> {
     use std::io::Read;
@@ -238,7 +236,7 @@ fn change_intent_checked(
     hagency_store::private::replace(path, &bytes)
         .map_err(|error| runtime_store_error("write_runtime_intents", error))
 }
-fn verify_recovery_intent(
+async fn verify_recovery_intent(
     console: &Console,
     device: &AuthorizedDevice,
     config: &StartConfig,
@@ -249,7 +247,7 @@ fn verify_recovery_intent(
     match (&config.recovery_device_id, &config.recovery_consent_id) {
         (None, None) => Ok(()),
         (Some(expected_device), Some(consent)) if expected_device == device.device_id() => {
-            let (path, identity) = intent_location(console, device)?;
+            let (path, identity) = intent_location(console, device).await?;
 
             let valid = read_intents(&path, &identity)?.intents.iter().any(|v| {
                 v.agent_id == config.agent_id
@@ -289,13 +287,13 @@ fn new_consent_id() -> Result<String, RuntimeError> {
     getrandom::fill(&mut bytes).map_err(|_| RuntimeError::Profile)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
-fn save_intent(
+async fn save_intent(
     console: &Console,
     device: &AuthorizedDevice,
     config: &StartConfig,
 ) -> Result<(), RuntimeError> {
 
-    let (path, identity) = intent_location(console, device)?;
+    let (path, identity) = intent_location(console, device).await?;
     change_intent_checked(
         &path,
         &identity,
@@ -618,6 +616,7 @@ fn lock_runtime_state(file: &std::fs::File, stage: &'static str) -> Result<(),Ru
 }
 #[derive(Default, Clone)]
 pub(super) struct OwnedRuntime {
+    pub(super) ledger: LedgerCache,
     tasks: TaskCustody,
     entries: Arc<Mutex<BTreeMap<String, Entry>>>,
     services: Arc<Mutex<BTreeMap<String, service::ServiceEntry>>>,
@@ -729,7 +728,7 @@ impl OwnedRuntime {
     ) -> Result<Vec<RuntimeIntent>, RuntimeError> {
         let device = console.authorized_device().await.map_err(device_error)?;
         device.bearer().map_err(|_| RuntimeError::Authorization)?;
-        let (path, identity) = intent_location(console, &device)?;
+        let (path, identity) = intent_location(console, &device).await?;
         Ok(intents_for_device(
             read_intents(&path, &identity)?,
             device.device_id(),
@@ -846,14 +845,6 @@ impl OwnedRuntime {
             .server_login
             .state_directory()
             .ok_or(RuntimeError::Profile)?;
-        let path = ledger_path(
-            &root,
-            device.origin(),
-            device.issuer(),
-            device.subject(),
-            device.owner_mxid(),
-        )
-        .map_err(|_| RuntimeError::Profile)?;
         // Paths are owner-specific, and must be initialized by the owner. A
         // caller cannot silently repurpose ~/.codex or another owner's login.
         let expected = super::owner_provider::external::paths_for_reference(
@@ -872,17 +863,6 @@ impl OwnedRuntime {
         {
             return Err(RuntimeError::Profile);
         }
-        let mut ledger = Ledger::open_scoped(
-            &path,
-            device.owner_mxid(),
-            &profile_identity(
-                device.origin(),
-                device.issuer(),
-                device.subject(),
-                device.owner_mxid(),
-            )
-            .map_err(|_| RuntimeError::Authorization)?,
-        ).map_err(|error| runtime_ledger_error("open_agent_runtime_ledger", error))?;
         let scope = Scope {
             agent: config.agent_id.clone(),
             binding: binding.id,
@@ -890,8 +870,16 @@ impl OwnedRuntime {
             requester: device.owner_mxid().into(),
             thread: "runtime-profile-validation".into(),
         };
-        local(ledger.register_binding(device.owner_mxid(), &scope))?;
-        match ledger.model_profile(&scope).map_err(|error|runtime_ledger_error("read_agent_model_profile",error))? {
+        let cache = self.ledger.clone();
+        let auth = device.clone();
+        let (path, profile) = tokio::task::spawn_blocking(move || {
+            let mut db = cache.open(&root, auth.origin(), auth.issuer(), auth.subject(), auth.owner_mxid())
+                .map_err(|_| RuntimeError::Profile)?;
+            local(db.ledger.register_binding(auth.owner_mxid(), &scope))?;
+            let profile = db.ledger.model_profile(&scope).map_err(|error|runtime_ledger_error("read_agent_model_profile",error))?;
+            Ok::<_, RuntimeError>((db.path.clone(), profile))
+        }).await.map_err(|_| RuntimeError::Ledger)??;
+        match profile {
             Some(p)
                 if p.model == config.profile.model
                     && p.workspace_root == config.profile.cwd.to_string_lossy()
@@ -904,7 +892,7 @@ impl OwnedRuntime {
         let key = identity(&device, &config.agent_id);
         let mut entries = self.entries_for(&device).await?;
         self.tasks.check_open().map_err(|_| RuntimeError::Stopped)?;
-        verify_recovery_intent(&console, &device, &config)?;
+        verify_recovery_intent(&console, &device, &config).await?;
         if let Some(entry) = entries
             .get_mut(&key)
             .filter(|entry| !entry.task.is_finished() && !*entry.cancel.borrow())
@@ -915,7 +903,7 @@ impl OwnedRuntime {
             if entry.binding_active(&config.binding_id) {
                 return Err(RuntimeError::AlreadyActive);
             }
-            save_intent(&console, &device, &config)?;
+            save_intent(&console, &device, &config).await?;
             let id = config.binding_id.clone();
             let (work, handle, status) = binding_work_in_batch(config, checks);
             entry
@@ -926,7 +914,7 @@ impl OwnedRuntime {
             return Ok(status);
         }
         let process_lock = lock_agent(&path, &config.agent_id)?;
-        save_intent(&console, &device, &config)?;
+        save_intent(&console, &device, &config).await?;
         let agent = config.agent_id.clone();
         let binding = config.binding_id.clone();
         let (initial, handle, status) = binding_work_in_batch(config, checks);
@@ -1112,13 +1100,16 @@ impl OwnedRuntime {
         let device = console.authorized_device().await.map_err(device_error)?;
         let entries = self.entries.lock().await;
         device.bearer().map_err(|_| RuntimeError::Authorization)?;
+        Self::status_for(&entries, &device, agent)
+    }
+    fn status_for(entries: &BTreeMap<String, Entry>, device: &AuthorizedDevice, agent: &str) -> Result<Option<RuntimeStatus>, RuntimeError> {
         if entries
-            .get(&identity(&device, agent))
-            .is_some_and(|entry| entry.device != DevicePin::from(&device))
+            .get(&identity(device, agent))
+            .is_some_and(|entry| entry.device != DevicePin::from(device))
         {
             return Err(RuntimeError::Authorization);
         }
-        Ok(entries.get(&identity(&device, agent)).map(|e| {
+        Ok(entries.get(&identity(device, agent)).map(|e| {
             let mut status = e.status.borrow().clone();
             if e.task.is_finished() && status.phase != "stopped" {
                 status.phase = "stopped";
@@ -1154,7 +1145,7 @@ impl OwnedRuntime {
         let mut receiver = {
             let mut entries = self.entries.lock().await;
             device.bearer().map_err(|_| RuntimeError::Authorization)?;
-            let (path, profile_id) = intent_location(console, &device)?;
+            let (path, profile_id) = intent_location(console, &device).await?;
             change_intent(&path, &profile_id, agent, binding, None)?;
             let Some(entry) = entries.get_mut(&identity(&device, agent)) else {
                 return Ok(());
@@ -1301,6 +1292,7 @@ impl OwnedRuntime {
             }
         }
         let _ = self.tasks.settle().await;
+        self.ledger.clear().await;
     }
 }
 async fn canceled(receiver: &mut watch::Receiver<bool>) {
@@ -2157,8 +2149,7 @@ async fn run_host(
     // A new host always checks before acquiring, even in the same discovery pass.
     let host = Arc::new(());
     initial.checks.verify(&host, &initial.config, &provider_tasks, &mut cancel, RuntimeError::Provider).await?;
-    let mut ledger = Ledger::open_scoped(&path, &owner, &profile_id)
-        .map_err(|error|runtime_ledger_error("open_agent_runtime_ledger",error))?;
+    let mut ledger = open_worker_ledger(path.clone(), owner.clone(), profile_id.clone()).await?;
     let (lease, history_snapshot, pre_covered) = acquire_for_start(
         &transport,
         &mut ledger,
@@ -2170,7 +2161,6 @@ async fn run_host(
         RecoveryLeaseWait::default(),
     )
     .await?;
-    drop(ledger);
     // A bounded recovery wait may outlive the initial device snapshot. Acquire
     // used a fresh bearer; heartbeat must begin from that current capability,
     // while preserving the original immutable identity/generation fence.
@@ -2191,7 +2181,6 @@ async fn run_host(
     ));
     let _heartbeat_guard = AbortHeartbeat(monitor.abort_handle());
     let result=async {
-        let mut ledger=local(Ledger::open_scoped(&path,&owner,&profile_id))?;
         let post_covered=post_acquire_coverage(&transport,&mut ledger,&owner,&agent,&history_snapshot,&mut cancel).await?;
         let models_allowed=pre_covered && post_covered;
         local(ledger.recover_agent_executions(&owner,&agent))?;
@@ -2210,7 +2199,7 @@ async fn run_host(
                     let checks=work.checks;
                     checks.verify(&host,&work.config,&provider_tasks,&mut work.receiver,RuntimeError::Profile).await?;
                     drop(checks);
-                    let mut ledger=local(Ledger::open_scoped(&path,&owner,&profile_id))?;
+                    let mut ledger=open_worker_ledger(path,owner.clone(),profile_id).await?;
                     let mut ready=RuntimeStatus::new(&work.config.agent_id,if models_allowed {if work.config.shared_workspace {"online"} else {"online_chat_only"}} else {"ledger_recovery_required"},if models_allowed{None}else{Some("ledger_recovery_required")}).with_capabilities(&work.config);ready.binding_id=Some(work.config.binding_id.clone());work.status.send_replace(ready);
                     if models_allowed && (work.config.owner_direct || transport.supports_group_crypto()) {e2ee::prepare(&transport,&reference,&work.config,&mut work.receiver).await;}
                     execution_loop_with_gate(&transport,&owner,&mut ledger,&work.config,&reference,&mut work.receiver,&work.status,models_allowed).await

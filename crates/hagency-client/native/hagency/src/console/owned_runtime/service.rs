@@ -318,6 +318,15 @@ fn assignment_error(error: super::super::server_login::OwnerError) -> RuntimeErr
     }
 }
 
+// Both reads use the same device pin. Return both outcomes in order so a
+// binding failure can never mask retirement or a reassigned execution device.
+// Neither future is detached from the watcher's cancellation scope.
+async fn discovery_reads<A: std::future::Future, B: std::future::Future>(
+    assignment: A, bindings: B,
+) -> (A::Output, B::Output) {
+    tokio::join!(assignment, bindings)
+}
+
 fn remove_agent_intents(
     path: &std::path::Path,
     identity: &str,
@@ -426,7 +435,7 @@ impl OwnedRuntime {
         if !services.values().any(|entry| entry.recoverable(&pin, &entry.intent)) {
             return Ok(None);
         }
-        let (path, profile_id) = intent_location(console, &device)?;
+        let (path, profile_id) = intent_location(console, &device).await?;
         for intent in intents_for_device(read_intents(&path, &profile_id)?, device.device_id()) {
             let Some(entry) = services.get_mut(&identity(&device, &intent.agent_id)) else { continue };
             if entry.claim_restart(&pin, &intent, Instant::now()) {
@@ -443,7 +452,7 @@ impl OwnedRuntime {
     ) -> Result<Option<ServiceOptions>, RuntimeError> {
         let device = console.authorized_device().await.map_err(device_error)?;
         device.bearer().map_err(|_| RuntimeError::Authorization)?;
-        let (path, identity) = intent_location(console, &device)?;
+        let (path, identity) = intent_location(console, &device).await?;
         Ok(options_for_device(
             read_options(
                 &path.with_file_name("agent-service-options.json"),
@@ -484,7 +493,7 @@ impl OwnedRuntime {
             self.fence_service_recovery(&key, &pin).await;
             // Recovery of an intent saved before the Agent was retired: drop
             // it so the next restart does not ask again.
-            let (path, profile_id) = intent_location(&console, &device)?;
+            let (path, profile_id) = intent_location(&console, &device).await?;
             let _ = remove_agent_intents(&path, &profile_id, &config.agent_id);
             return Err(RuntimeError::Execution("agent_retired"));
         }
@@ -513,12 +522,12 @@ impl OwnedRuntime {
             &config,
         ).await?;
         config.shared_workspace_pin = if config.shared_workspace { Some(shared_workspace_pin(&config.profile.cwd)?) } else { None };
-        let (path, profile_id) = intent_location(&console, &device)?;
+        let (path, profile_id) = intent_location(&console, &device).await?;
 
         let mut services = self.services.lock().await;
         self.tasks.check_open().map_err(|_| RuntimeError::Stopped)?;
         device.bearer().map_err(|_| RuntimeError::Authorization)?;
-        verify_recovery_intent(&console, &device, &config)?;
+        verify_recovery_intent(&console, &device, &config).await?;
         if services
             .get(&key)
             .is_some_and(|entry| !entry.task.is_finished() && !*entry.cancel.borrow())
@@ -607,8 +616,11 @@ impl OwnedRuntime {
                         // Another sign-in on this device: the service belonged
                         // to the one before it, so it ends.
                         if DevicePin::from(&current) != task_pin { stop_reason = "device_identity_changed"; return Err(RuntimeError::Stopped); }
-                        let assigned = host.owner_api_pinned(&task_pin, OwnerOperation::Agent { agent: intent.agent_id.clone() })
-                            .await.map_err(assignment_error)?;
+                        let (assigned, bindings) = discovery_reads(
+                            host.owner_api_pinned(&task_pin, OwnerOperation::Agent { agent: intent.agent_id.clone() }),
+                            host.owner_api_pinned(&task_pin, OwnerOperation::Bindings { agent: intent.agent_id.clone() }),
+                        ).await;
+                        let assigned = assigned.map_err(assignment_error)?;
                         if agent_retired(&assigned.value) {
                             task_fence.store(true, Ordering::Release);
                             if remove_agent_intents(&path, &profile_id, &intent.agent_id).is_err() {
@@ -618,8 +630,7 @@ impl OwnedRuntime {
                             return Err(RuntimeError::Stopped);
                         }
                         verify_execution_device(&assigned.value, &intent.agent_id, &intent.device_id)?;
-                        let reply = host.owner_api_pinned(&task_pin, OwnerOperation::Bindings { agent: intent.agent_id.clone() })
-                            .await.map_err(assignment_error)?;
+                        let reply = bindings.map_err(assignment_error)?;
                         let bindings: Vec<Binding> = serde_json::from_value(reply.value["bindings"].clone()).map_err(|_| RuntimeError::Profile)?;
                         let active = active_binding_ids(&bindings, &intent.agent_id);
                         // Work in progress keeps the next look at 2 seconds
@@ -798,6 +809,55 @@ impl OwnedRuntime {
             entry.fenced.store(true, Ordering::Release);
         }
     }
+    fn service_health(services: &BTreeMap<String, ServiceEntry>, device: &AuthorizedDevice, pin: &DevicePin, agent: &str, intent: Option<&RuntimeIntent>) -> (bool, ServiceHealth) {
+        let entry = services.get(&identity(device, agent));
+        let watcher_running =
+            entry.is_some_and(|entry| &entry.pin == pin && !entry.task.is_finished() && !*entry.cancel.borrow());
+        let mut health = entry
+            .map(|entry| entry.health.borrow().clone())
+            .unwrap_or_default();
+        if let Some(intent) = intent && !watcher_running {
+            health.phase = stopped_service_phase(entry, pin, intent);
+            health.last_error.get_or_insert("agent_service_not_running");
+        }
+        (watcher_running, health)
+    }
+    // List rows consume the binding workers already tracked by discovery.
+    // Only the single-Agent details view needs the remote Room roster.
+    pub(in crate::console) async fn agent_service_statuses(&self, console: &Console) -> Result<serde_json::Value, RuntimeError> {
+        let device = console.authorized_device().await.map_err(device_error)?;
+        device.bearer().map_err(|_| RuntimeError::Authorization)?;
+        let pin = DevicePin::from(&device);
+        let reply = console.owner_api_pinned(&pin, OwnerOperation::Agents).await.map_err(owner_error)?;
+        let agents: Vec<super::super::owned_agents::ServerAgent> = serde_json::from_value(reply.value["agents"].clone())
+            .map_err(|_| RuntimeError::Profile)?;
+        let (path, profile) = intent_location(console, &device).await?;
+        let intents = tokio::task::spawn_blocking(move || read_intents(&path, &profile))
+            .await.map_err(|_| RuntimeError::Profile)??.intents.into_iter()
+            .filter(|i| i.binding_id == ALL_ROOMS && i.device_id == device.device_id())
+            .map(|i| (i.agent_id.clone(), i)).collect::<BTreeMap<_, _>>();
+        let entries = self.entries.lock().await;
+        let mut snapshot = Vec::new();
+        for agent in agents {
+            if agent.owner_user_id != device.user_id() || agent.execution_device_id.as_deref() != Some(device.device_id())
+                || matches!(agent.state.as_str(), "retiring" | "retired") { continue; }
+            let runtime = Self::status_for(&entries, &device, &agent.id)?;
+            snapshot.push((agent.id, runtime));
+        }
+        drop(entries);
+        let services = self.services.lock().await;
+        device.bearer().map_err(|_| RuntimeError::Authorization)?;
+        let mut rows = serde_json::Map::new();
+        for (agent, runtime) in snapshot {
+            let intent = intents.get(&agent);
+            let (watcher, health) = Self::service_health(&services, &device, &pin, &agent, intent);
+            rows.insert(agent, serde_json::json!({"runtime":runtime,"service":{
+                "enabled":intent.is_some(),"watcherRunning":watcher,"phase":health.phase,
+                "lastError":health.last_error,"problems":health.problems,"deviceId":device.device_id()
+            }}));
+        }
+        Ok(serde_json::Value::Object(rows))
+    }
     pub(in crate::console) async fn agent_service_status(
         &self,
         console: &Console,
@@ -806,7 +866,7 @@ impl OwnedRuntime {
         let device = console.authorized_device().await.map_err(device_error)?;
         device.bearer().map_err(|_| RuntimeError::Authorization)?;
         let pin = DevicePin::from(&device);
-        let (path, profile_id) = intent_location(console, &device)?;
+        let (path, profile_id) = intent_location(console, &device).await?;
         let intent = read_intents(&path, &profile_id)?
             .intents
             .into_iter()
@@ -815,7 +875,8 @@ impl OwnedRuntime {
                     && intent.binding_id == ALL_ROOMS
                     && intent.device_id == device.device_id()
             });
-        let options_result = self.saved_service_options(console, agent).await;
+        let options_result = read_options(&path.with_file_name("agent-service-options.json"), &profile_id)
+            .map(|values| options_for_device(values, agent, device.device_id()));
         let options_warning = options_result
             .as_ref()
             .err()
@@ -831,16 +892,7 @@ impl OwnedRuntime {
             .await;
         let runtime = self.status(console, agent).await?;
         let services = self.services.lock().await;
-        let entry = services.get(&identity(&device, agent));
-        let watcher_running =
-            entry.is_some_and(|entry| entry.pin == pin && !entry.task.is_finished() && !*entry.cancel.borrow());
-        let mut health = entry
-            .map(|entry| entry.health.borrow().clone())
-            .unwrap_or_default();
-        if let Some(intent) = &intent && !watcher_running {
-            health.phase = stopped_service_phase(entry, &pin, intent);
-            health.last_error.get_or_insert("agent_service_not_running");
-        }
+        let (watcher_running, health) = Self::service_health(&services, &device, &pin, agent, intent.as_ref());
         let rooms = match reply {
             Ok(reply) => reply.value["bindings"].clone(),
             Err(error) => {
@@ -884,7 +936,7 @@ impl OwnedRuntime {
             Some(entry) => Some(entry.gate.lock().await),
             None => None,
         };
-        let (path, profile_id) = intent_location(console, &device)?;
+        let (path, profile_id) = intent_location(console, &device).await?;
         let preferences = async {
             let options_path = path.with_file_name("agent-service-options.json");
             if options_for_device(
@@ -1331,6 +1383,17 @@ mod tests {
     }
     /// Only "retired" is final; a paused, retiring or active Agent, or an answer
     /// without a state, keeps its service.
+    #[tokio::test]
+    async fn discovery_reads_overlap_and_return_assignment_first() {
+        let barrier = tokio::sync::Barrier::new(2);
+        let reads = discovery_reads(
+            async { barrier.wait().await; "retired" },
+            async { barrier.wait().await; "bindings unavailable" },
+        );
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(2), reads).await.unwrap(),
+            ("retired", "bindings unavailable"));
+    }
+
     #[test]
     fn only_a_retired_agent_ends_its_service() {
         let agent = |state: serde_json::Value| serde_json::json!({ "agent": { "id": "a", "state": state } });

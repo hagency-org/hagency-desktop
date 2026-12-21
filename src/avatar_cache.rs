@@ -14,6 +14,40 @@ thread_local! {
     static AVATAR_NEW_CACHE: RefCell<IndexMap<OwnedMxcUri, AvatarCacheEntry>> = RefCell::new(IndexMap::new());
 }
 
+// Room lists and profile snapshots keep weak handles to a small wrapper.
+// A Weak<[u8]> alone would still pin the inline allocation after eviction.
+type Photos = IndexMap<usize, Arc<Arc<[u8]>>>;
+static PHOTOS: std::sync::LazyLock<std::sync::Mutex<Photos>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(IndexMap::new()));
+
+pub(crate) fn remember(data: Arc<[u8]>) -> std::sync::Weak<Arc<[u8]>> {
+    if data.is_empty() || !crate::memory_budget::admit_encoded(&data) {
+        return std::sync::Weak::new();
+    }
+    retain_photo(&mut PHOTOS.lock().unwrap(), data)
+}
+
+fn retain_photo(photos: &mut Photos, data: Arc<[u8]>) -> std::sync::Weak<Arc<[u8]>> {
+    let key = data.as_ptr() as usize;
+    let photo = photos.shift_remove(&key).unwrap_or_else(|| Arc::new(data));
+    let handle = Arc::downgrade(&photo);
+    photos.insert(key, photo);
+    if photos.len() > 256 { photos.shift_remove_index(0); }
+    handle
+}
+
+pub(crate) fn photo_bytes(handle: &std::sync::Weak<Arc<[u8]>>) -> Option<Arc<[u8]>> {
+    let photo = handle.upgrade()?;
+    let key = photo.as_ref().as_ptr() as usize;
+    let mut photos = PHOTOS.lock().unwrap();
+    if let Some(entry) = photos.shift_remove(&key) { photos.insert(key, entry); }
+    Some(Arc::clone(&photo))
+}
+
+pub(crate) fn release_oldest_photo() -> bool {
+    PHOTOS.lock().unwrap().shift_remove_index(0).is_some()
+}
+
 /// An entry in the avatar cache.
 #[derive(Clone)]
 pub enum AvatarCacheEntry {
@@ -40,8 +74,21 @@ pub fn enqueue_avatar_update(mut update: AvatarUpdate) {
     if update.generation != generation() { return; }
     if let Ok(data) = &update.avatar_data {
         if !crate::memory_budget::admit_encoded(data) {
-            // A lightweight failure still completes the reservation.
-            update.avatar_data = Err(matrix_sdk::Error::UnknownError(anyhow::anyhow!("avatar memory budget exhausted").into()));
+            let limit = if data.len() > crate::memory_budget::IMAGE_FILE_BYTES {
+                crate::media_transport::PreviewLimit::TooLarge
+            } else {
+                crate::media_transport::PreviewLimit::Busy
+            };
+            update.avatar_data = Err(matrix_sdk::Error::UnknownError(Box::new(limit)));
+            if update.avatar_data.as_ref().is_err_and(crate::media_transport::retryable)
+                && let Ok(runtime) = tokio::runtime::Handle::try_current()
+            {
+                runtime.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    enqueue_avatar_update(update);
+                });
+                return;
+            }
         }
     }
     if PENDING_AVATAR_UPDATES.push(update).is_err() { OVERFLOW.store(true, Ordering::Release); }
@@ -134,10 +181,24 @@ pub fn clear_all_pending_and_failed_requests() {
 /// which acts as a guarantee that this function must only be called by the main UI thread.
 pub fn clear_avatar_cache(_cx: &mut Cx) {
     crate::profile::invalidate_display_cache();
+    PHOTOS.lock().unwrap().clear();
     GENERATION.fetch_add(1, Ordering::AcqRel);
     while PENDING_AVATAR_UPDATES.pop().is_some() {}
     AVATAR_NEW_CACHE.with_borrow_mut(|cache| {
         cache.clear();
+    });
+}
+
+pub(crate) fn trim_inactive() {
+    AVATAR_NEW_CACHE.with_borrow_mut(|cache| {
+        let mut quota = cache.len().div_ceil(4);
+        cache.retain(|_, entry| {
+            if quota > 0 && matches!(entry, AvatarCacheEntry::Loaded(data) if Arc::strong_count(data) == 1) {
+                quota -= 1;
+                return false;
+            }
+            true
+        });
     });
 }
 
@@ -159,6 +220,21 @@ fn trim(cache: &mut IndexMap<OwnedMxcUri, AvatarCacheEntry>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn room_photo_handles_do_not_pin_evicted_bytes() {
+        let mut photos = Photos::new();
+        let first = retain_photo(&mut photos, Arc::from([1u8]));
+        let second = retain_photo(&mut photos, Arc::from([2u8]));
+        let visible = photo_bytes(&first).unwrap();
+        retain_photo(&mut photos, visible.clone());
+        photos.shift_remove_index(0);
+        assert!(second.upgrade().is_none());
+        assert!(photo_bytes(&first).is_some());
+        photos.clear();
+        assert!(photo_bytes(&first).is_none());
+        assert_eq!(&*visible, &[1]);
+    }
+
     #[test]
     fn avatar_budget_retains_inflight_reservations_and_recent_data() {
         let mut cache = IndexMap::new();

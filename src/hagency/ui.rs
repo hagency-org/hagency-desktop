@@ -197,6 +197,16 @@ fn service_requires_restart(service:&Value)->bool {
     service["phase"] == "restart_required" || (service["phase"] == "enabled_not_running"
         && matches!(string(service,"lastError"), "agent_execution_device_required" | "device_identity_changed"))
 }
+fn runtime_list_results(agents:Vec<String>,mut result:Result<Value,String>)->Vec<(String,Result<Value,String>)> {
+    agents.into_iter().map(|agent|{
+        let row=match &mut result {
+            Ok(value)=>value.as_object_mut().and_then(|rows|rows.remove(&agent)).filter(Value::is_object)
+                .ok_or_else(||"runtime_status_unavailable".to_owned()),
+            Err(code)=>Err(code.clone()),
+        };
+        (agent,row)
+    }).collect()
+}
 pub(crate) fn runtime_list_label(runtime:Option<&Result<Value,String>>,agent:&str)->&'static str {
     let Some(runtime)=runtime else {return "Checking local processing…";};
     if runtime.as_ref().is_err_and(|code|code=="agent_retired") {return user_error("agent_retired");}
@@ -1369,10 +1379,10 @@ impl HagencyPanel {
         self.runtime_list_loading=true;self.view.redraw(cx);
         cx.stop_timer(self.runtime_list_timer);
         spawn_async_task(async move {
-            let states=futures::future::join_all(agents.into_iter().map(|agent|{let service=service.clone(); async move {
-                let result=tokio::time::timeout(std::time::Duration::from_secs(15),service.execute(Command::Local {agent_id:agent.clone(),action:LocalAction::AgentServiceStatus,input:None,binding_id:None,requester:None})).await.unwrap_or_else(|_|Err("runtime_status_unavailable".into()));
-                (agent,result)
-            }})).await;
+            let states=if agents.is_empty() {Vec::new()} else {
+                let result=tokio::time::timeout(std::time::Duration::from_secs(15),service.execute(Command::AgentServiceStatuses)).await.unwrap_or_else(|_|Err("runtime_status_unavailable".into()));
+                runtime_list_results(agents,result)
+            };
             Cx::post_action(RuntimeListCompleted {identity,request,states});
         });
     }
@@ -5772,6 +5782,16 @@ impl HagencyPanelRef {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn runtime_list_batch_keeps_visible_order_and_rejects_missing_rows() {
+        let agents=vec!["b".to_owned(),"a".to_owned()];
+        let rows=runtime_list_results(agents.clone(),Ok(serde_json::json!({"b":{"service":{"enabled":false}},"other":{}})));
+        assert_eq!(rows.len(),2);
+        assert_eq!(rows[0].0,"b");
+        assert_eq!(runtime_list_label(Some(&rows[0].1),"b"),"Not running on this device. Open Service to configure and start.");
+        assert_eq!(rows[1].1.as_ref().unwrap_err(),"runtime_status_unavailable");
+        assert!(runtime_list_results(agents,Err("offline".into())).iter().all(|(_,r)|r.as_ref().unwrap_err()=="offline"));
+    }
     #[test]
     fn runtime_start_button_body_matches_the_native_request_parser() {
         for takeover in [false, true] {

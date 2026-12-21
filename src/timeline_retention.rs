@@ -25,10 +25,23 @@ pub(crate) fn update_timeline_visibility(
                 .request_sender
                 .send_modify(|request| request.is_timeline_open = open);
             current.last_used = timeline_clock();
+            if !open { current.created_at = std::time::Instant::now(); }
         }
     }
     requests
         .send_if_modified(|request| std::mem::replace(&mut request.is_timeline_open, open) != open);
+}
+
+pub(crate) fn room_has_open_thread(id: &RoomId) -> bool {
+    ALL_JOINED_ROOMS.lock().unwrap().get(id).is_some_and(|room|
+        !room.pending_thread_timelines.is_empty() || room.thread_timelines.values()
+            .any(|details| details.request_sender.borrow().is_timeline_open))
+}
+
+fn reclaimable(kind: &TimelineKind, details: &PerTimelineDetails) -> bool {
+    let request = details.request_sender.borrow();
+    !request.is_timeline_open && request.backwards_paginate.is_empty()
+        && !has_timeline_interest(kind) && !details.timeline_update_sender.has_pending_operation()
 }
 
 fn reserve_timeline_slot() -> bool {
@@ -62,9 +75,8 @@ fn reserve_timeline_slot() -> bool {
             });
             main.chain(threads)
         })
-        .filter(|(_, details)| {
-            !details.request_sender.borrow().is_timeline_open
-                && details.timeline_singleton_endpoints.is_none()
+        .filter(|(kind, details)| {
+            details.timeline_singleton_endpoints.is_none() && reclaimable(kind, details)
         })
         .min_by_key(|(_, details)| details.last_used)
         .map(|(kind, _)| kind);
@@ -120,7 +132,7 @@ fn evict_cached_timeline(
 pub(crate) fn retire_hidden_timeline(kind: &TimelineKind) {
     let mut rooms = ALL_JOINED_ROOMS.lock().unwrap();
     let hidden = get_per_timeline_details(&mut rooms, kind)
-        .is_some_and(|details| !details.request_sender.borrow().is_timeline_open);
+        .is_some_and(|details| reclaimable(kind, details));
     if hidden {
         evict_cached_timeline(&mut rooms, kind);
     }
@@ -361,10 +373,9 @@ pub(crate) fn collect_unclaimed_timelines() {
             });
             main.chain(threads)
         })
-        .filter(|(_, details)| {
-            details.timeline_singleton_endpoints.is_some()
-                && !details.request_sender.borrow().is_timeline_open
-                && details.created_at.elapsed() >= Duration::from_secs(30)
+        .filter(|(kind, details)| {
+            let deadline = if details.timeline_singleton_endpoints.is_some() { 30 } else { 300 };
+            details.created_at.elapsed() >= Duration::from_secs(deadline) && reclaimable(kind, details)
         })
         .map(|(kind, _)| kind)
         .collect();
