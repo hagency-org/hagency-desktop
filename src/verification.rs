@@ -36,6 +36,9 @@ use crate::shared::popup_list::{enqueue_popup_notification, PopupKind};
 #[cfg(test)]
 #[path = "verification/cold_cache_tests.rs"]
 mod cold_cache_tests;
+#[cfg(test)]
+#[path = "verification/local_recovery_tests.rs"]
+mod local_recovery_tests;
 
 /// Verification request timestamp window matching the Matrix specification and `matrix-sdk-crypto`.
 const VERIFICATION_MAX_AGE_SECS: u64 = 600;
@@ -839,7 +842,8 @@ async fn recovered_to_device_request_handler(
             other_user_id: ev.sender.clone(),
             is_self_verification,
             we_started: false,
-            response_sender: sender,
+            local_recovery: None,
+            response_sender: Some(sender),
         }),
     );
 
@@ -1016,7 +1020,7 @@ async fn request_verification_handler(client: Client, request: VerificationReque
     let (sender, mut response_receiver) = tokio::sync::mpsc::unbounded_channel::<VerificationUserResponse>();
     post_verification(&scope,
         VerificationAction::RequestReceived(
-            VerificationRequestActionState::from_request(scope.clone(), &request, sender)
+            VerificationRequestActionState::from_request(scope.clone(), &request, sender, None)
         )
     );
 
@@ -1094,6 +1098,7 @@ async fn request_verification_handler(client: Client, request: VerificationReque
 
 
 /// Sends a self-verification request to the user's other logged-in sessions,
+/// or opens a local recovery/reset prompt when no other active session can verify this device.
 pub async fn request_self_verification_handler(client: Client) {
     let Some(user_id) = client.user_id() else {
         enqueue_popup_notification("Can't verify this device: you are not logged in.", PopupKind::Error, Some(5.0));
@@ -1118,28 +1123,22 @@ pub async fn request_self_verification_handler(client: Client) {
         }
     };
 
-    // If there's no other signed device to verify against, show an appropriate error or warning.
+    let recovery_configured = crate::settings::crypto_settings::has_recovery_key(&client).await;
+
+    // Check whether another logged-in session can verify this device.
+    let mut single_session = false;
     match client.encryption().get_user_devices(user_id).await {
         Ok(devices) => {
             let mut other_devices = devices.devices()
                 .filter(|d| Some(d.device_id()) != client.device_id() && !d.is_dehydrated())
                 .peekable();
             if other_devices.peek().is_none() {
-                enqueue_popup_notification(
-                    "Cannot verify this device because it's the only one logged into this account.\n\n\
-                    Sign in to this account on another device or Matrix client, and then unlock it \
-                    with your recovery key or security phrase, then use that to verify this device.",
-                    PopupKind::Error,
-                    None,
-                );
-                return;
-            }
-            // Signing this device needs cross-signing keys, so only a cross-signed session can do it.
-            if !other_devices.any(|d| d.is_cross_signed_by_owner()) {
+                single_session = true;
+            } else if !other_devices.any(|d| d.is_cross_signed_by_owner()) {
                 enqueue_popup_notification(
                     "You don't have any other devices/sessions with cross-signing keys. \
                     Verification might succeed, but this device will stay unverified.\n\n\
-                    Unlock another session with your recovery key or security phrase, then try again.",
+                    Use your recovery key on this device or unlock another session, then try again.",
                     PopupKind::Warning,
                     Some(20.0),
                 );
@@ -1148,7 +1147,28 @@ pub async fn request_self_verification_handler(client: Client) {
         Err(e) => error!("Couldn't list our own devices before self-verification: {e:?}"),
     }
 
-    outgoing_verification_request_handler(client, identity).await;
+    let local_recovery = LocalRecoveryOptions {
+        recovery_configured,
+        single_session,
+        can_reset_identity: true,
+    };
+
+    if single_session {
+        let Some(scope) = VerificationScope::capture_parts(&client, user_id, "local-recovery-prompt") else {
+            return;
+        };
+        post_verification(
+            &scope,
+            VerificationAction::RequestReceived(VerificationRequestActionState::local_recovery_prompt(
+                scope.clone(),
+                user_id.to_owned(),
+                local_recovery,
+            )),
+        );
+        return;
+    }
+
+    outgoing_verification_request_handler(client, identity, Some(local_recovery)).await;
 }
 
 
@@ -1183,12 +1203,16 @@ pub async fn request_user_verification_handler(client: Client, user_id: OwnedUse
         }
     };
 
-    outgoing_verification_request_handler(client, identity).await;
+    outgoing_verification_request_handler(client, identity, None).await;
 }
 
 
 /// Sends a verification request to the given identity, then runs that verification flow.
-async fn outgoing_verification_request_handler(client: Client, identity: UserIdentity) {
+async fn outgoing_verification_request_handler(
+    client: Client,
+    identity: UserIdentity,
+    local_recovery: Option<LocalRecoveryOptions>,
+) {
     // Now we try to start the verification flow.
     let Some(in_progress) = VerificationInProgress::start() else {
         enqueue_popup_notification(
@@ -1213,7 +1237,7 @@ async fn outgoing_verification_request_handler(client: Client, identity: UserIde
     let Some(scope)=VerificationScope::capture(&client,&request) else {return;};
     let (sender, mut response_receiver) = tokio::sync::mpsc::unbounded_channel::<VerificationUserResponse>();
     post_verification(&scope, VerificationAction::RequestReceived(
-        VerificationRequestActionState::from_request(scope.clone(), &request, sender)
+        VerificationRequestActionState::from_request(scope.clone(), &request, sender, local_recovery)
     ));
 
     // Wait for another session to respond, then start SAS verification.
@@ -1306,18 +1330,30 @@ pub enum VerificationAction {
     RequestCompleted,
 }
 
+/// Local recovery and identity reset options offered in a self-verification prompt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LocalRecoveryOptions {
+    /// Whether the account has secret-storage recovery configured.
+    pub recovery_configured: bool,
+    /// Whether this session is the only logged-in device on the account.
+    pub single_session: bool,
+    /// Whether an existing encryption identity exists and can be reset if keys are lost.
+    pub can_reset_identity: bool,
+}
+
 /// The state included in a verification request action.
 ///
 /// This is passed from the background async task to the main UI thread,
 /// where it is extracted from the `VerificationAction` and then stored
-/// in the `VerificationModal`` widget.
+/// in the `VerificationModal` widget.
 #[derive(Clone, Debug)]
 pub struct VerificationRequestActionState {
     pub(crate) scope: VerificationScope,
     pub(crate) other_user_id: OwnedUserId,
     pub(crate) is_self_verification: bool,
     pub(crate) we_started: bool,
-    pub response_sender: UnboundedSender<VerificationUserResponse>,
+    pub(crate) local_recovery: Option<LocalRecoveryOptions>,
+    pub response_sender: Option<UnboundedSender<VerificationUserResponse>>,
 }
 
 impl VerificationRequestActionState {
@@ -1325,13 +1361,30 @@ impl VerificationRequestActionState {
         scope: VerificationScope,
         request: &VerificationRequest,
         response_sender: UnboundedSender<VerificationUserResponse>,
+        local_recovery: Option<LocalRecoveryOptions>,
     ) -> Self {
         Self {
             scope,
             other_user_id: request.other_user_id().to_owned(),
             is_self_verification: request.is_self_verification(),
             we_started: request.we_started(),
-            response_sender,
+            local_recovery,
+            response_sender: Some(response_sender),
+        }
+    }
+
+    pub(crate) fn local_recovery_prompt(
+        scope: VerificationScope,
+        own_user_id: OwnedUserId,
+        local_recovery: LocalRecoveryOptions,
+    ) -> Self {
+        Self {
+            scope,
+            other_user_id: own_user_id,
+            is_self_verification: true,
+            we_started: true,
+            local_recovery: Some(local_recovery),
+            response_sender: None,
         }
     }
 
@@ -1345,6 +1398,10 @@ impl VerificationRequestActionState {
 
     pub fn we_started(&self) -> bool {
         self.we_started
+    }
+
+    pub fn local_recovery(&self) -> Option<LocalRecoveryOptions> {
+        self.local_recovery
     }
 }
 

@@ -7,7 +7,23 @@ mod pending;
 #[cfg(test)]
 pub(crate) mod test_support;
 use backend::{Operation, Progress, Snapshot, Update};
-pub(crate) use backend::{device_signed_in_query, device_signed_on_server};
+pub(crate) use backend::{device_signed_in_query, device_signed_on_server, has_recovery_key};
+
+/// Which local action inside `CryptoSettings` should be opened or focused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CryptoSettingsFocusTarget {
+    /// Focus the existing local recovery key form on this device.
+    RecoveryKey,
+    /// Open the explicitly confirmed encryption identity reset warning (never resets silently).
+    ResetIdentity,
+}
+
+/// Session-scoped request to navigate to and focus a local recovery or reset control.
+#[derive(Clone, Debug)]
+pub(crate) struct CryptoSettingsAction {
+    pub pin: SessionPin,
+    pub target: CryptoSettingsFocusTarget,
+}
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -143,6 +159,9 @@ pub struct CryptoSettings {
     /// The reset warning is open: the reset itself is a second, separate press.
     #[rust]
     confirming_reset: bool,
+    /// Deferred focus target waiting for the current session's snapshot to finish loading.
+    #[rust]
+    pending_focus: Option<CryptoSettingsFocusTarget>,
 }
 impl Widget for CryptoSettings {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
@@ -176,6 +195,7 @@ impl Widget for CryptoSettings {
                     }
                     Err(error) => {
                         self.state = None;
+                        self.pending_focus = None;
                         self.notice = format!(
                             "{}: {}",
                             crate::i18n::tr("Could not confirm encryption settings"),
@@ -184,6 +204,7 @@ impl Widget for CryptoSettings {
                     }
                 }
                 self.sync(cx);
+                self.apply_pending_focus(cx);
             } else if let Some(progress) = action.downcast_ref::<Progress>() {
                 if self.busy
                     && self.pin.as_ref() == Some(&progress.pin)
@@ -192,6 +213,10 @@ impl Widget for CryptoSettings {
                 {
                     self.notice = crate::i18n::tr(progress.notice).to_owned();
                     self.sync(cx);
+                }
+            } else if let Some(focus) = action.downcast_ref::<CryptoSettingsAction>() {
+                if focus.pin.is_current() {
+                    self.focus_target(cx, focus.pin.clone(), focus.target);
                 }
             }
         }
@@ -267,9 +292,54 @@ impl CryptoSettings {
         self.state = None;
         self.busy = false;
         self.notice.clear();
+        self.pending_focus = None;
         self.view.text_input(cx, ids!(key_input)).set_text(cx, "");
         self.close_reset(cx);
         self.sync(cx);
+    }
+    /// Focuses the local recovery key form or opens the confirmed reset warning for `pin`.
+    fn focus_target(&mut self, cx: &mut Cx, pin: SessionPin, target: CryptoSettingsFocusTarget) {
+        if !pin.is_current() {
+            return;
+        }
+        if self.pin.as_ref() != Some(&pin) {
+            self.clear(cx);
+            self.pin = Some(pin);
+        }
+        self.pending_focus = Some(target);
+        if self.state.is_none() && !self.busy {
+            self.start(cx, Operation::Refresh);
+        } else if !self.busy {
+            self.apply_pending_focus(cx);
+        }
+    }
+    fn apply_pending_focus(&mut self, cx: &mut Cx) {
+        if self.busy {
+            return;
+        }
+        let Some(target) = self.pending_focus else {
+            return;
+        };
+        let Some(state) = self.state.as_ref() else {
+            return;
+        };
+        self.pending_focus = None;
+        match target {
+            CryptoSettingsFocusTarget::RecoveryKey => {
+                if state.default_key.is_some() && !state.pending {
+                    self.close_reset(cx);
+                    self.sync(cx);
+                    self.view.text_input(cx, ids!(key_input)).set_key_focus(cx);
+                }
+            }
+            CryptoSettingsFocusTarget::ResetIdentity => {
+                if state.can_reset() {
+                    self.confirming_reset = true;
+                    self.sync(cx);
+                    self.view.text_input(cx, ids!(reset_password)).set_key_focus(cx);
+                }
+            }
+        }
     }
     /// Closes the reset warning and forgets a typed password.
     fn close_reset(&mut self, cx: &mut Cx) {
@@ -430,6 +500,11 @@ impl CryptoSettingsRef {
     pub(crate) fn clear(&self, cx: &mut Cx) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.clear(cx);
+        }
+    }
+    pub(crate) fn focus_target(&self, cx: &mut Cx, pin: SessionPin, target: CryptoSettingsFocusTarget) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.focus_target(cx, pin, target);
         }
     }
 }
@@ -752,5 +827,95 @@ mod tests {
         state.default_key = None;
         state.pending = true;
         assert!(!state.can_prepare());
+    }
+    #[test]
+    fn focus_actions_open_recovery_or_confirmed_reset_and_clear_on_account_switch() {
+        const NAME: &str = "settings::crypto_settings::tests::focus_actions_open_recovery_or_confirmed_reset_and_clear_on_account_switch";
+        if std::env::var("HAGENCY_CRYPTO_UI_TEST").as_deref() != Ok(NAME) {
+            let profile = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env("HAGENCY_CRYPTO_UI_TEST", NAME)
+                .env("HAGENCY_DESKTOP_DATA_DIR", profile.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use crate::settings::crypto_settings::test_support::{Server, install_link_client};
+            let server = Server::with_handler(false, std::sync::Arc::new(|_| None));
+            let first = server.room().await.client();
+            install_link_client(Some(first.clone()));
+            let first_pin = SessionPin::capture(&first).unwrap();
+
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let mut panel = cx.with_vm(|vm| {
+                makepad_widgets::script_mod(vm);
+                crate::app::register_widgets(vm);
+                let value = script_eval!(vm,{mod.widgets.CryptoSettings{}});
+                CryptoSettings::script_from_value(vm, value)
+            });
+
+            let send_focus = |panel: &mut CryptoSettings, cx: &mut Cx, pin: SessionPin, target: CryptoSettingsFocusTarget| {
+                let actions = cx.capture_actions(|cx| {
+                    cx.action(CryptoSettingsAction { pin, target });
+                });
+                panel.handle_event(cx, &Event::Actions(actions), &mut Scope::empty());
+            };
+
+            // Deferred focus while a refresh is in flight resolves when the snapshot arrives.
+            panel.pin = Some(first_pin.clone());
+            panel.request = 1;
+            panel.busy = true;
+            send_focus(&mut panel, &mut cx, first_pin.clone(), CryptoSettingsFocusTarget::RecoveryKey);
+            assert_eq!(panel.pending_focus, Some(CryptoSettingsFocusTarget::RecoveryKey));
+            assert!(!panel.confirming_reset);
+
+            let actions = cx.capture_actions(|cx| {
+                cx.action(Update {
+                    pin: first_pin.clone(),
+                    request: 1,
+                    result: Ok(Snapshot {
+                        identity: true,
+                        default_key: Some("existing-recovery-key".into()),
+                        backup: true,
+                        ..Default::default()
+                    }),
+                    notice: None,
+                });
+            });
+            panel.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
+            assert_eq!(panel.pending_focus, None);
+            assert!(!panel.confirming_reset);
+            assert!(panel.view.widget(&cx, ids!(restore_section)).visible());
+
+            // "Can't confirm" opens the explicit reset warning without running a reset.
+            send_focus(&mut panel, &mut cx, first_pin.clone(), CryptoSettingsFocusTarget::ResetIdentity);
+            assert!(panel.confirming_reset);
+            assert!(panel.view.widget(&cx, ids!(reset_confirm)).visible());
+            assert!(!panel.busy && panel.request == 1, "opening reset warning must never trigger reset silently");
+
+            // Switching to "Use recovery key" closes the reset warning again.
+            send_focus(&mut panel, &mut cx, first_pin.clone(), CryptoSettingsFocusTarget::RecoveryKey);
+            assert!(!panel.confirming_reset);
+            assert!(!panel.view.widget(&cx, ids!(reset_confirm)).visible());
+
+            // Switching accounts clears pending focus and rejects stale focus actions.
+            panel.pending_focus = Some(CryptoSettingsFocusTarget::ResetIdentity);
+            let second = server.room().await.client();
+            install_link_client(Some(second));
+            send_focus(&mut panel, &mut cx, first_pin, CryptoSettingsFocusTarget::ResetIdentity);
+            assert!(panel.pin.is_none());
+            assert!(panel.pending_focus.is_none());
+            assert!(!panel.confirming_reset);
+            install_link_client(None);
+        });
     }
 }

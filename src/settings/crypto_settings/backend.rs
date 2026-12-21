@@ -142,6 +142,11 @@ async fn default_key(client: &Client) -> Result<Option<String>> {
     ensure!(!value.key_id.is_empty(), "Invalid secret-storage key ID");
     Ok(Some(value.key_id))
 }
+
+/// Whether the account currently has a default secret-storage recovery key configured.
+pub(crate) async fn has_recovery_key(client: &Client) -> bool {
+    matches!(default_key(client).await, Ok(Some(_)))
+}
 /// Whether the server holds this device's signature by the account's current self-signing key:
 /// what other people's clients check. The local store counts the device as signed from the
 /// moment the signature is made, whether or not its upload arrived.

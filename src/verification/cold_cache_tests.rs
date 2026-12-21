@@ -322,6 +322,8 @@ fn cold_cache_first_verification_request_recovers_and_completes_sas() {
         // Receiver user clicks Yes -> sends m.key.verification.ready.
         request_state
             .response_sender
+            .as_ref()
+            .unwrap()
             .send(VerificationUserResponse::Accept)
             .unwrap();
         let accepted = tokio::time::timeout(Duration::from_secs(5), actions_rx.recv())
@@ -377,6 +379,8 @@ fn cold_cache_first_verification_request_recovers_and_completes_sas() {
         // Confirm on both sides and drive MAC + Done delivery.
         request_state
             .response_sender
+            .as_ref()
+            .unwrap()
             .send(VerificationUserResponse::Accept)
             .unwrap();
         sender_sas.confirm().await.unwrap();
