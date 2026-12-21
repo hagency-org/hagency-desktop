@@ -1738,6 +1738,7 @@ mod tests {
     fn helper_failures_are_classified_without_exposing_raw_output() {
         use helper::{failure_code, pending_registration};
         assert_eq!(failure_code("Error: daemon_other_owner_enrolled account=private"), "daemon_other_owner_enrolled");
+        assert_eq!(failure_code("Error: matrix_account_mismatch"), "matrix_account_mismatch");
         assert_eq!(failure_code("Error: owner_root_not_registered"), "owner_root_not_registered");
         assert_eq!(failure_code("daemon_install_location_unsupported: /private/account/path"), "daemon_install_location_unsupported");
         assert_eq!(failure_code("Error: another owner daemon is using this home"), "daemon_already_running");

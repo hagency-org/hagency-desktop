@@ -7,8 +7,11 @@ struct State {
     exchanges: AtomicUsize,
     refreshes: AtomicUsize,
     identities: AtomicUsize,
+    user: Mutex<String>,
     device: Mutex<String>,
     presented: Mutex<Vec<String>>,
+    logouts: Mutex<Vec<String>>,
+    revocations: Mutex<Vec<String>>,
 }
 /// Loopback OAuth server: discovery, metadata, token and whoami only.
 pub(crate) struct Fixture {
@@ -31,8 +34,11 @@ impl Fixture {
             exchanges: AtomicUsize::new(0),
             refreshes: AtomicUsize::new(0),
             identities: AtomicUsize::new(0),
+            user: Mutex::new("@owner:test".into()),
             device: Mutex::new("ORIGINAL_DEVICE".into()),
             presented: Mutex::new(Vec::new()),
+            logouts: Mutex::new(Vec::new()),
+            revocations: Mutex::new(Vec::new()),
         });
         let calls = state.clone();
         let task = tokio::spawn(async move {
@@ -104,9 +110,27 @@ impl Fixture {
                         } else {
                             (
                                 200,
-                                serde_json::json!({"user_id":"@owner:test","device_id":*calls.device.lock().unwrap()}),
+                                serde_json::json!({"user_id":*calls.user.lock().unwrap(),"device_id":*calls.device.lock().unwrap()}),
                             )
                         }
+                    } else if path.ends_with("/logout") {
+                        let presented = request
+                            .lines()
+                            .find_map(|line| {
+                                line.split_once(':')
+                                    .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                                    .map(|(_, value)| value.trim().to_owned())
+                            })
+                            .unwrap_or_default();
+                        calls.logouts.lock().unwrap().push(presented);
+                        (200, serde_json::json!({}))
+                    } else if path == "/auth/revoke" {
+                        let body_text = request
+                            .split_once("\r\n\r\n")
+                            .map(|(_, body)| body.to_owned())
+                            .unwrap_or_default();
+                        calls.revocations.lock().unwrap().push(body_text);
+                        (200, serde_json::json!({}))
                     } else if path == "/hagency/api/v1/discovery" {
                         (
                             200,
@@ -315,5 +339,230 @@ async fn browser_enrollment_persists_only_verified_original_grant_into_sdk_custo
     assert!(home.path().join(STORE).exists());
     assert!(custody.tokens().consume_explicit_reenrollment());
     fixture.assert_single_exchange();
+    custody.retire();
+}
+
+#[tokio::test]
+async fn wrong_account_authorization_revokes_stray_grant_and_retry_reopens_browser_with_login_hint() {
+    let fixture = Fixture::new(0).await;
+    let home = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let root = home
+        .path()
+        .parent()
+        .unwrap()
+        .join(format!("owner-root-{}", super::super::new_request_id()));
+    super::super::enrollment::Enrollment::prepare(
+        home.path(),
+        &fixture.origin,
+        "@owner:test",
+        None,
+        root,
+    )
+    .unwrap();
+    let matrix_dir = home.path().join(super::super::MATRIX);
+
+    // First attempt: browser signs in as another account (@admin:test).
+    *fixture.state.user.lock().unwrap() = "@admin:test".into();
+    let first_urls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_first = first_urls.clone();
+    let state = fixture.state.clone();
+    let first = SdkCustody::reauthenticate(
+        &matrix_dir,
+        &fixture.origin,
+        Some("@owner:test"),
+        Some("fixture-client"),
+        move |url| async move {
+            seen_first.lock().unwrap().push(url.clone());
+            let authorization = reqwest::Url::parse(&url).unwrap();
+            *state.device.lock().unwrap() = requested_device(&authorization).unwrap();
+            let fields: std::collections::HashMap<_, _> = authorization
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            assert_eq!(fields.get("prompt").map(String::as_str), Some("login"));
+            assert_eq!(
+                fields.get("login_hint").map(String::as_str),
+                Some("mxid:@owner:test")
+            );
+            let mut callback = reqwest::Url::parse(&fields["redirect_uri"]).unwrap();
+            callback
+                .query_pairs_mut()
+                .append_pair("code", "wrong-account-code")
+                .append_pair("state", &fields["state"]);
+            tokio::spawn(async move {
+                reqwest::Client::new().get(callback).send().await.unwrap();
+            });
+            Ok(())
+        },
+    )
+    .await;
+    assert_eq!(first.err(), Some(AuthError::AccountMismatch));
+    assert_eq!(first_urls.lock().unwrap().len(), 1);
+    assert!(
+        read_saved(&matrix_dir).unwrap().is_none(),
+        "wrong-account session must not persist"
+    );
+    assert!(
+        fixture
+            .state
+            .logouts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|auth| auth == "Bearer fixture-issued-token"),
+        "stray wrong-account Matrix device must be logged out"
+    );
+    assert!(
+        fixture
+            .state
+            .revocations
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|body| body.contains("token=fixture-issued-token") && body.contains("client_id=fixture-client")),
+        "stray wrong-account OAuth grant must be revoked"
+    );
+
+    // Retry: browser opens again with prompt=login and login_hint, now for @owner:test.
+    *fixture.state.user.lock().unwrap() = "@owner:test".into();
+    let second_urls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_second = second_urls.clone();
+    let state = fixture.state.clone();
+    let custody = SdkCustody::reauthenticate(
+        &matrix_dir,
+        &fixture.origin,
+        Some("@owner:test"),
+        Some("fixture-client"),
+        move |url| async move {
+            seen_second.lock().unwrap().push(url.clone());
+            let authorization = reqwest::Url::parse(&url).unwrap();
+            *state.device.lock().unwrap() = requested_device(&authorization).unwrap();
+            let fields: std::collections::HashMap<_, _> = authorization
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            assert_eq!(fields.get("prompt").map(String::as_str), Some("login"));
+            assert_eq!(
+                fields.get("login_hint").map(String::as_str),
+                Some("mxid:@owner:test")
+            );
+            let mut callback = reqwest::Url::parse(&fields["redirect_uri"]).unwrap();
+            callback
+                .query_pairs_mut()
+                .append_pair("code", "owner-account-code")
+                .append_pair("state", &fields["state"]);
+            tokio::spawn(async move {
+                reqwest::Client::new().get(callback).send().await.unwrap();
+            });
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(second_urls.lock().unwrap().len(), 1);
+    assert_eq!(custody.owner(), "@owner:test");
+    assert_eq!(read_saved(&matrix_dir).unwrap().unwrap().owner, "@owner:test");
+    custody.retire();
+}
+
+#[tokio::test]
+async fn preparing_enrollment_purges_stray_mismatched_session_and_reopens_browser() {
+    let fixture = Fixture::new(0).await;
+    let home = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let root = home
+        .path()
+        .parent()
+        .unwrap()
+        .join(format!("owner-root-{}", super::super::new_request_id()));
+    super::super::enrollment::Enrollment::prepare(
+        home.path(),
+        &fixture.origin,
+        "@owner:test",
+        None,
+        root,
+    )
+    .unwrap();
+    let matrix_dir = home.path().join(super::super::MATRIX);
+    hagency_store::private::directory(&matrix_dir).unwrap();
+    // Simulate a stray mismatched session left on disk before enrollment completed.
+    let stray = Saved {
+        version: 1,
+        homeserver: fixture.origin.clone(),
+        owner: "@admin:test".into(),
+        oauth_client_id: "fixture-client".into(),
+        user: serde_json::from_value(serde_json::json!({
+            "user_id": "@admin:test",
+            "device_id": "STRAY_ADMIN_DEVICE",
+            "access_token": "stray-admin-token",
+            "refresh_token": "stray-admin-refresh"
+        }))
+        .unwrap(),
+    };
+    write_saved(&matrix_dir, &stray).unwrap();
+
+    let opened = Arc::new(AtomicBool::new(false));
+    let seen = opened.clone();
+    let state = fixture.state.clone();
+    let custody = SdkCustody::reauthenticate(
+        &matrix_dir,
+        &fixture.origin,
+        Some("@owner:test"),
+        Some("fixture-client"),
+        move |url| async move {
+            seen.store(true, Ordering::Release);
+            let authorization = reqwest::Url::parse(&url).unwrap();
+            *state.device.lock().unwrap() = requested_device(&authorization).unwrap();
+            let fields: std::collections::HashMap<_, _> = authorization
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            assert_eq!(fields.get("prompt").map(String::as_str), Some("login"));
+            assert_eq!(
+                fields.get("login_hint").map(String::as_str),
+                Some("mxid:@owner:test")
+            );
+            let mut callback = reqwest::Url::parse(&fields["redirect_uri"]).unwrap();
+            callback
+                .query_pairs_mut()
+                .append_pair("code", "owner-retry-code")
+                .append_pair("state", &fields["state"]);
+            tokio::spawn(async move {
+                reqwest::Client::new().get(callback).send().await.unwrap();
+            });
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert!(opened.load(Ordering::Acquire));
+    assert!(
+        fixture
+            .state
+            .logouts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|auth| auth == "Bearer stray-admin-token")
+    );
+    assert!(
+        fixture
+            .state
+            .revocations
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|body| body.contains("token=stray-admin-token"))
+    );
+    assert_eq!(custody.owner(), "@owner:test");
     custody.retire();
 }

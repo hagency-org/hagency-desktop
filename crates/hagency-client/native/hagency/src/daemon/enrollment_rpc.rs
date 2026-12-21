@@ -225,13 +225,50 @@ impl Flow {
         Ok(status)
     }
 }
+/// Whitelist of static error codes allowed to cross the daemon enrollment RPC
+/// boundary without leaking arbitrary strings into the host UI.
+fn known_enrollment_error(code: &str, fallback: &'static str) -> &'static str {
+    const KNOWN: &[&str] = &[
+        "matrix_account_mismatch",
+        "matrix_authorization_required",
+        "matrix_authorization_unavailable",
+        "unsupported_hagency_server",
+        "daemon_other_owner_enrolled",
+        "daemon_logout_pending",
+        "daemon_sign_in_cancelled",
+        "daemon_enrollment_cancelled",
+        "daemon_enrollment_detached",
+        "daemon_enrollment_in_progress",
+        "daemon_enrollment_closing",
+        "daemon_enrollment_outcome_unknown",
+        "daemon_enrollment_storage_unavailable",
+        "daemon_session_storage_unavailable",
+        "daemon_owner_root_invalid",
+        "daemon_owner_scope_mismatch",
+        "daemon_stopping",
+        "owner_root_not_registered",
+        "owner_root_busy_or_invalid",
+        "owner_identity_invalid",
+        "native_resume_unavailable",
+        "native_owner_drain_required",
+    ];
+    KNOWN
+        .iter()
+        .copied()
+        .find(|known| *known == code)
+        .unwrap_or(fallback)
+}
+
 async fn request(home: &Path, id: &str, call: Call) -> Result<Status, HostError> {
     let mut client = DaemonClient::connect(home).await?;
     let reply = client
         .call(&Request::new(id, None, Command::Enrollment { call }))
         .await?;
-    if reply.error.is_some() {
-        return Err(HostError::Code("daemon_enrollment_unavailable"));
+    if let Some(error) = reply.error {
+        return Err(HostError::Code(known_enrollment_error(
+            &error.code,
+            "daemon_enrollment_unavailable",
+        )));
     }
     let result: Result<Status, String> = serde_json::from_value(
         reply
@@ -239,7 +276,12 @@ async fn request(home: &Path, id: &str, call: Call) -> Result<Status, HostError>
             .ok_or(HostError::Code("daemon_enrollment_unavailable"))?,
     )
     .map_err(|_| HostError::Code("daemon_enrollment_unavailable"))?;
-    result.map_err(|_| HostError::Code("daemon_enrollment_unavailable"))
+    result.map_err(|code| {
+        HostError::Code(known_enrollment_error(
+            &code,
+            "daemon_enrollment_unavailable",
+        ))
+    })
 }
 pub(super) async fn remote_enroll<F, Fut>(
     home: &Path,
@@ -281,8 +323,11 @@ where
         if let Some(result) = status.result {
             return Ok(result);
         }
-        if status.error.is_some() {
-            return Err(HostError::Code("daemon_enrollment_failed"));
+        if let Some(error) = status.error {
+            return Err(HostError::Code(known_enrollment_error(
+                &error,
+                "daemon_enrollment_failed",
+            )));
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(HostError::Code("daemon_enrollment_pending"));
@@ -379,6 +424,25 @@ mod tests {
         assert_eq!(
             flow.get("original").unwrap().error.as_deref(),
             Some("daemon_enrollment_outcome_unknown")
+        );
+    }
+    #[test]
+    fn known_enrollment_error_preserves_account_mismatch_and_filters_unknown_text() {
+        assert_eq!(
+            known_enrollment_error("matrix_account_mismatch", "daemon_enrollment_failed"),
+            "matrix_account_mismatch"
+        );
+        assert_eq!(
+            known_enrollment_error("daemon_sign_in_cancelled", "daemon_enrollment_failed"),
+            "daemon_sign_in_cancelled"
+        );
+        assert_eq!(
+            known_enrollment_error("daemon_other_owner_enrolled", "daemon_enrollment_failed"),
+            "daemon_other_owner_enrolled"
+        );
+        assert_eq!(
+            known_enrollment_error("raw provider error @admin:server", "daemon_enrollment_failed"),
+            "daemon_enrollment_failed"
         );
     }
 }

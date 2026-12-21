@@ -275,6 +275,156 @@ async fn complete_new_grant(
     })
 }
 
+fn direct_http() -> Result<&'static reqwest::Client, AuthError> {
+    // No redirects, retries, token refresh or credential replacement in this
+    // transport. Used only for read-only identity probes and best-effort
+    // cleanup of rejected provisional grants.
+    static DIRECT_HTTP: std::sync::LazyLock<reqwest::Result<reqwest::Client>> =
+        std::sync::LazyLock::new(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .build()
+        });
+    DIRECT_HTTP.as_ref().map_err(|_| AuthError::Unavailable)
+}
+
+async fn revoke_oauth_tokens_direct(
+    revocation_endpoint: &reqwest::Url,
+    client_id: Option<&str>,
+    tokens: &matrix_sdk::SessionTokens,
+) {
+    let Ok(http) = direct_http() else { return };
+    let mut pairs: Vec<(&str, &str)> = vec![(&tokens.access_token, "access_token")];
+    if let Some(refresh) = tokens.refresh_token.as_deref() {
+        pairs.push((refresh, "refresh_token"));
+    }
+    for (token, hint) in pairs {
+        let mut form = vec![("token", token), ("token_type_hint", hint)];
+        if let Some(id) = client_id {
+            form.push(("client_id", id));
+        }
+        let _ = tokio::time::timeout(
+            TIMEOUT,
+            http.post(revocation_endpoint.clone()).form(&form).send(),
+        )
+        .await;
+    }
+}
+
+async fn matrix_logout_direct(origin: &str, access_token: &str) {
+    let Ok(http) = direct_http() else { return };
+    let Ok(url) = reqwest::Url::parse(origin).and_then(|u| u.join("/_matrix/client/v3/logout"))
+    else {
+        return;
+    };
+    let _ = tokio::time::timeout(
+        TIMEOUT,
+        http.post(url)
+            .bearer_auth(access_token)
+            .json(&serde_json::json!({}))
+            .send(),
+    )
+    .await;
+}
+
+/// Best-effort cleanup of a newly issued grant rejected by identity checks:
+/// log out the Matrix device first (while the access token is still valid),
+/// then revoke the OAuth grant via SDK logout with a direct RFC 7009 fallback
+/// (for loopback HTTP servers or when the access token was just invalidated).
+async fn revoke_provisional_grant(
+    client: &Client,
+    origin: &str,
+    revocation_endpoint: &reqwest::Url,
+    tokens: &matrix_sdk::SessionTokens,
+) {
+    matrix_logout_direct(origin, &tokens.access_token).await;
+    let sdk_revoked = matches!(
+        tokio::time::timeout(TIMEOUT, client.oauth().logout()).await,
+        Ok(Ok(()))
+    );
+    let client_id = client
+        .oauth()
+        .client_id()
+        .map(|id| id.as_str().to_owned());
+    let client_id = client_id.as_deref();
+    if !sdk_revoked {
+        revoke_oauth_tokens_direct(revocation_endpoint, client_id, tokens).await;
+    } else if let Some(refresh) = tokens.refresh_token.as_deref() {
+        let Ok(http) = direct_http() else { return };
+        let mut form = vec![("token", refresh), ("token_type_hint", "refresh_token")];
+        if let Some(id) = client_id {
+            form.push(("client_id", id));
+        }
+        let _ = tokio::time::timeout(
+            TIMEOUT,
+            http.post(revocation_endpoint.clone()).form(&form).send(),
+        )
+        .await;
+    }
+}
+
+/// Best-effort cleanup of a stray uncommitted session left on disk during an
+/// unfinished (`Preparing`) setup.
+async fn revoke_saved_grant(
+    origin: &str,
+    client_id: &str,
+    tokens: &matrix_sdk::SessionTokens,
+) {
+    matrix_logout_direct(origin, &tokens.access_token).await;
+    let revocation_endpoint = match provisioning_client(origin).await {
+        Ok(client) => tokio::time::timeout(Duration::from_secs(3), client.oauth().server_metadata())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|meta| meta.revocation_endpoint),
+        Err(_) => None,
+    }
+    .or_else(|| reqwest::Url::parse(origin).and_then(|u| u.join("auth/revoke")).ok());
+    if let Some(endpoint) = revocation_endpoint {
+        revoke_oauth_tokens_direct(&endpoint, Some(client_id), tokens).await;
+    }
+}
+
+/// True only when `dir` is the `<home>/matrix` directory of an unfinished
+/// (`Preparing`) enrollment for `(origin, expected_owner)`. Never true for a
+/// hostable (`Enrolled`) owner or a standalone call without a journal.
+fn uncommitted_preparing_enrollment(
+    dir: &Path,
+    origin: &str,
+    expected_owner: Option<&str>,
+) -> bool {
+    let Some(owner) = expected_owner else {
+        return false;
+    };
+    if dir.file_name() != Some(std::ffi::OsStr::new(super::MATRIX)) {
+        return false;
+    }
+    let Some(home) = dir.parent() else {
+        return false;
+    };
+    matches!(
+        super::enrollment::Enrollment::load(home),
+        Ok(Some(enrollment))
+            if !enrollment.hostable()
+                && enrollment.owner == owner
+                && super::same_origin(&enrollment.origin, origin)
+    )
+}
+
+fn purge_uncommitted_session(dir: &Path) -> Result<(), AuthError> {
+    let _io = SESSION_IO.lock().map_err(|_| AuthError::Storage)?;
+    match std::fs::remove_file(dir.join(SESSION)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(AuthError::Storage),
+    }
+    if dir.join(STORE).exists() {
+        std::fs::remove_dir_all(dir.join(STORE)).map_err(|_| AuthError::Storage)?;
+    }
+    Ok(())
+}
+
 async fn fresh_identity(
     origin: &str,
     token: &str,
@@ -284,15 +434,7 @@ async fn fresh_identity(
     let url = reqwest::Url::parse(origin)
         .and_then(|url| url.join("/_matrix/client/v3/account/whoami"))
         .map_err(|_| AuthError::UnsupportedServer)?;
-    // No redirects, retries, token refresh or credential replacement in this
-    // transport. Only this read-only identity probe can repeat a fresh grant.
-    static WHOAMI_HTTP: std::sync::LazyLock<reqwest::Result<reqwest::Client>> = std::sync::LazyLock::new(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-    });
-    let http = WHOAMI_HTTP.as_ref().map_err(|_| AuthError::Unavailable)?;
+    let http = direct_http()?;
     tokio::time::timeout(budget, async {
         let mut delay = first_delay;
         for attempt in 0..9 {
@@ -630,6 +772,7 @@ impl SdkCustody {
         if !valid_origin(origin) {
             return Err(AuthError::UnsupportedServer);
         }
+        let preparing = uncommitted_preparing_enrollment(dir, origin, expected_owner);
         let Some(saved) = read_saved(dir)? else {
             return Self::enroll(dir, origin, expected_owner, existing_public_client, open).await;
         };
@@ -638,6 +781,20 @@ impl SdkCustody {
             || saved.user.meta.user_id.as_str() != saved.owner
             || existing_public_client.is_some_and(|id| id != saved.oauth_client_id)
         {
+            if preparing {
+                revoke_saved_grant(&saved.homeserver, &saved.oauth_client_id, &saved.user.tokens)
+                    .await;
+                purge_uncommitted_session(dir)?;
+                return Self::browser_authorize(
+                    dir,
+                    origin,
+                    expected_owner,
+                    existing_public_client,
+                    None,
+                    open,
+                )
+                .await;
+            }
             return Err(AuthError::AccountMismatch);
         }
         // Defer callbacks until the exact returned identity is verified. SDK
@@ -676,12 +833,30 @@ impl SdkCustody {
                 )
                 .await
             }
-            Err(error)
-                if matches!(
-                    error.code.as_str(),
-                    "matrix_account_mismatch" | "unsupported_hagency_issuer"
-                ) =>
-            {
+            Err(error) if error.code == "matrix_account_mismatch" => {
+                if preparing {
+                    drop(custody);
+                    drop(client);
+                    revoke_saved_grant(
+                        &saved.homeserver,
+                        &saved.oauth_client_id,
+                        &saved.user.tokens,
+                    )
+                    .await;
+                    purge_uncommitted_session(dir)?;
+                    return Self::browser_authorize(
+                        dir,
+                        origin,
+                        expected_owner,
+                        existing_public_client,
+                        None,
+                        open,
+                    )
+                    .await;
+                }
+                Err(AuthError::AccountMismatch)
+            }
+            Err(error) if error.code == "unsupported_hagency_issuer" => {
                 Err(AuthError::AccountMismatch)
             }
             Err(_) => Err(AuthError::Unavailable),
@@ -765,7 +940,7 @@ impl SdkCustody {
                 ),
             )
         };
-        let data = oauth
+        let mut login = oauth
             .login(
                 redirect,
                 previous
@@ -778,6 +953,16 @@ impl SdkCustody {
                 ),
                 None,
             )
+            .prompt(vec![
+                matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata::v1::Prompt::from(
+                    "login",
+                ),
+            ]);
+        if let Some(owner) = expected_owner.and_then(|id| matrix_sdk::ruma::UserId::parse(id).ok())
+        {
+            login = login.user_id_hint(&owner);
+        }
+        let data = login
             .build()
             .await
             .map_err(|_| AuthError::Unavailable)?;
@@ -827,12 +1012,18 @@ impl SdkCustody {
             Ok(custody) => Ok(custody),
             Err(error) => {
                 // Revoke only the grant this attempt created.
-                if client.access_token().is_some_and(|token| {
+                if let Some(tokens) = client.session_tokens().filter(|tokens| {
                     previous
                         .as_ref()
-                        .is_none_or(|saved| token != saved.user.tokens.access_token)
+                        .is_none_or(|saved| tokens.access_token != saved.user.tokens.access_token)
                 }) {
-                    let _ = tokio::time::timeout(TIMEOUT, client.oauth().logout()).await;
+                    revoke_provisional_grant(
+                        &client,
+                        origin,
+                        &metadata.revocation_endpoint,
+                        &tokens,
+                    )
+                    .await;
                 }
                 let _io = SESSION_IO.lock().map_err(|_| AuthError::Storage)?;
                 if let Some(previous) = &previous {
