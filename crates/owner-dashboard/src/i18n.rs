@@ -81,8 +81,8 @@ messages! {
     ConnectingTitle => "Connecting to hosting service…", "正在连接托管服务…";
     ConnectingBody => "Your Agents keep running in the background while this window opens.", "窗口打开期间，你的 Agent 会继续在后台运行。";
     DaemonAbsentTitle => "Hosting service isn't running", "托管服务未运行";
-    UnsupportedPlatformTitle => "Background hosting is available on macOS", "后台托管目前支持 macOS";
-    UnsupportedPlatformBody => "On this platform Hagency hosts your resource pool while it is running. You can still chat with Agents hosted on another device.", "在此平台上，Hagency 运行期间会托管你的资源池。你仍可与其他设备托管的 Agent 聊天。";
+    UnsupportedPlatformTitle => "Hosting is macOS-only for now", "托管服务目前仅支持 macOS";
+    UnsupportedPlatformBody => "Background hosting is macOS-only for now and isn't available on Windows or Linux. You can still use Hagency Desktop here and chat with Agents hosted on another device.", "后台托管服务目前仅支持 macOS，暂不支持 Windows 和 Linux。你仍可在此使用 Hagency Desktop，并与托管在其他设备上的 Agent 聊天。";
     DaemonAbsentBody => "The background service that hosts your resource pool isn't running on this Mac. Start it to keep your rented Agents working.", "这台 Mac 上托管资源池的后台服务未运行。启动后，出租的 Agent 才能继续工作。";
     IncompatibleTitle => "Update required", "需要更新";
     AuthExpiredTitle => "Sign-in needed", "需要重新登录";

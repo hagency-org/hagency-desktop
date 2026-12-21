@@ -146,9 +146,25 @@ fn error_codes_map_to_honest_states() {
     assert!(matches!(command_error(e("invalid_reply", false)), CommandResult::Uncertain { .. }));
     assert_eq!(command_error(e("busy", true)), CommandResult::Rejected { code: "busy".into(), message: "m".into(), retryable: true });
     assert_eq!(status_for_error(&e("owner_scope_mismatch", false)), ConnectionStatus::OwnerMismatch);
-    assert_eq!(status_for_transport(&TransportError::Unavailable), ConnectionStatus::DaemonUnavailable);
+    let expected_unavailable = if HOSTING_DAEMON_SUPPORTED {
+        ConnectionStatus::DaemonUnavailable
+    } else {
+        ConnectionStatus::UnsupportedPlatform
+    };
+    assert_eq!(status_for_transport(&TransportError::Unavailable), expected_unavailable);
     assert!(new_request_id("x").chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
     assert!(new_request_id(&"p".repeat(100)).len() <= 64);
+}
+
+#[test]
+fn non_macos_transport_and_error_report_unsupported_platform() {
+    let e = |code: &str| ErrorBody { code: code.into(), message: String::new(), retryable: false };
+    assert_eq!(status_for_transport_for_platform(&TransportError::Unavailable, true), ConnectionStatus::DaemonUnavailable);
+    assert_eq!(status_for_transport_for_platform(&TransportError::Unavailable, false), ConnectionStatus::UnsupportedPlatform);
+    assert_eq!(status_for_error_for_platform(&e("owner_daemon_unavailable"), true), ConnectionStatus::DaemonUnavailable);
+    assert_eq!(status_for_error_for_platform(&e("owner_daemon_unavailable"), false), ConnectionStatus::UnsupportedPlatform);
+    assert_eq!(status_for_error_for_platform(&e("owner_daemon_platform_unsupported"), true), ConnectionStatus::UnsupportedPlatform);
+    assert_eq!(status_for_error_for_platform(&e("owner_daemon_platform_unsupported"), false), ConnectionStatus::UnsupportedPlatform);
 }
 
 #[test]
@@ -310,7 +326,12 @@ fn absent_daemon_reports_unavailable_and_commands_are_not_sent() {
     let n = notified.clone();
     let connector = DaemonConnector::spawn(DaemonEndpoint::new(&home.0), OwnerScope::Discover, move || *n.lock().unwrap() += 1);
     connector.submit(Job::Snapshot { period: None, usage_filter: None });
-    assert_eq!(wait_events(&connector, 1), vec![ConnectorEvent::Connection(ConnectionStatus::DaemonUnavailable)]);
+    let expected_unavailable = if HOSTING_DAEMON_SUPPORTED {
+        ConnectionStatus::DaemonUnavailable
+    } else {
+        ConnectionStatus::UnsupportedPlatform
+    };
+    assert_eq!(wait_events(&connector, 1), vec![ConnectorEvent::Connection(expected_unavailable)]);
     connector.submit(Job::Command { kind: CommandKind::Resume, ticket: CommandTicket { request_id: "c".into(), expected_revision: None } });
     let events = wait_events(&connector, 2);
     assert!(matches!(&events[0], ConnectorEvent::CommandResult { result: CommandResult::NotSubmitted { code, retryable: true }, .. } if code == "not_connected"));

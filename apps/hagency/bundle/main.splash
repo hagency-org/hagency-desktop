@@ -284,6 +284,7 @@ A.error_text = fn(code){
     if code == "invalid_management_payload" { return A.t("This server rejected the request format. If you are publishing a newer provider such as Antigravity, upgrade the server first.", "服务器拒收了这个请求格式。如果你在发布 Antigravity 等新支持的模型服务，请先升级服务器后再试。") }
     if code == "management_outcome_unknown" { return A.t("The reply was interrupted. Your original request is saved; retry it to recover the recorded result.", "响应中断，原请求已保存。请重试原请求以恢复已记录的结果。") }
     if code == "management_permission_required" || code == "management_scope_changed" || code == "management_access_required" { return A.t("Authorization changed. Reopen Hagency from your signed-in account.", "授权已变化，请使用已登录的账号重新打开 Hagency。") }
+    if code == "owner_daemon_platform_unsupported" { return A.t("Background hosting is macOS-only for now and isn’t available on Windows or Linux. Open Hosting for details, or chat with Agents hosted on another device.", "后台托管服务目前仅支持 macOS，暂不支持 Windows 和 Linux。可打开「资源托管」查看详情，或与托管在其他设备上的 Agent 聊天。") }
     if code == "owner_daemon_unavailable" || code == "owner_daemon_management_required" { return A.t("The Hagency hosting service on this computer isn’t running. Click Hosting at the top right to start it, then try again.", "这台电脑上的 Hagency 托管服务未运行。请点击右上角「资源托管」启动服务后重试。") }
     if code == "owner_daemon_hosting_required" { return A.t("Hagency hosting on this computer isn’t ready or is paused. Open Hosting to check or resume it, then try again.", "这台电脑上的 Hagency 托管服务尚未就绪或已暂停。请打开「资源托管」查看或恢复托管后重试。") }
     if code == "owner_resource_registry_busy" || code == "native_owner_root_busy" { return A.t("Another Hagency background service or window is using this computer’s hosting data. Open Hosting and choose Take over hosting, or close the other window, then try again.", "另一个 Hagency 后台服务或窗口正在占用本机托管数据。请打开「资源托管」一键接管本机托管，或关闭另一个窗口后重试。") }
@@ -297,7 +298,7 @@ A.error_text = fn(code){
 }
 // Connect failures that the Hosting page explains and can fix.
 A.hosting_error = fn(code){
-    for known in ["owner_daemon_unavailable","owner_daemon_management_required","owner_daemon_hosting_required","owner_resource_registry_busy","native_owner_root_busy","daemon_setup_required","daemon_owner_root_unregistered","owner_root_not_registered","daemon_other_owner_enrolled","daemon_owner_root_conflict","daemon_owner_scope_mismatch","daemon_stopping","busy"] {if code==known {return true}}
+    for known in ["owner_daemon_platform_unsupported","owner_daemon_unavailable","owner_daemon_management_required","owner_daemon_hosting_required","owner_resource_registry_busy","native_owner_root_busy","daemon_setup_required","daemon_owner_root_unregistered","owner_root_not_registered","daemon_other_owner_enrolled","daemon_owner_root_conflict","daemon_owner_scope_mismatch","daemon_stopping","busy"] {if code==known {return true}}
     return false
 }
 // Navigation only: the host switches this surface to its Hosting page.
