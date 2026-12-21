@@ -47,6 +47,7 @@ pub mod system_browser;
 pub mod web_browser;
 pub mod web_browser_session;
 pub mod web_browser_window;
+pub(crate) mod secondary_window;
 
 
 pub fn script_mod(vm: &mut ScriptVm) {

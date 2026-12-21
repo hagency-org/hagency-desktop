@@ -148,22 +148,7 @@ impl Widget for MiniAppsWindowHost {
         if let Some(visible) = visibility {
             self.workspace(cx).set_host_visible(cx, visible);
         }
-        // `Window` records its own geometry as the app-wide display context, which
-        // drives the main window's desktop/mobile layout choice. This small window
-        // must not flip the main window into its mobile layout, so undo that.
-        let saved_display =
-            matches!(event, Event::WindowGeomChange(e) if Some(e.window_id) == window_id).then(
-                || {
-                    let dc = &cx.display_context;
-                    (dc.screen_size, dc.safe_area_insets, dc.updated_on_event_id)
-                },
-            );
-        window.handle_event(cx, event, scope);
-        if let Some((screen_size, safe_area_insets, updated_on_event_id)) = saved_display {
-            cx.display_context.screen_size = screen_size;
-            cx.display_context.safe_area_insets = safe_area_insets;
-            cx.display_context.updated_on_event_id = updated_on_event_id;
-        }
+        crate::shared::secondary_window::handle_event(cx, &window, event, scope, window_id);
         // A tab can close itself without closing its neighbours.
         if !closed && !self.closing && self.workspace(cx).tabs().is_empty() {
             self.close(cx);
@@ -180,8 +165,7 @@ impl Widget for MiniAppsWindowHost {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, _walk: Walk) -> DrawStep {
         if let Some(window) = self.window.as_ref() {
             self.workspace(cx).prepare_window(cx);
-            let walk = window.walk(cx);
-            window.draw_walk(cx, scope, walk)?;
+            crate::shared::secondary_window::draw(cx, window, scope)?;
         }
         DrawStep::done()
     }

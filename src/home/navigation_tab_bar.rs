@@ -85,12 +85,14 @@ impl ScriptHook for NavigationTabBar {
     }
     fn on_after_new(&mut self, vm: &mut ScriptVm) {
         vm.with_cx_mut(|cx| {
+            self.apply_view_mode(cx.global::<crate::settings::app_preferences::AppPreferencesGlobal>().0.view_mode);
             self.apply_selected_tab(cx, None);
         });
     }
 
     fn on_after_reload(&mut self, vm: &mut ScriptVm) {
         vm.with_cx_mut(|cx| {
+            self.apply_view_mode(cx.global::<crate::settings::app_preferences::AppPreferencesGlobal>().0.view_mode);
             self.mobile_palette = None;
             self.apply_selected_tab(cx, None);
         });

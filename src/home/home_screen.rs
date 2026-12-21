@@ -440,6 +440,22 @@ pub fn effective_is_desktop(cx: &mut Cx) -> bool {
         .unwrap_or(true) // Before the first selection, default to desktop mode
 }
 
+/// The rails occupy only a sliver of the pane. Follow the enclosing layout,
+/// even inside a narrow embedded pane on a wide screen. Standalone rails
+/// have no HomeScreen selection and use the display and preference directly.
+pub(super) fn rail_selector(mode: ViewModeOverride) -> impl FnMut(&mut Cx, &Vec2d) -> LiveId {
+    move |cx, parent_size| {
+        let desktop = cx.global::<MainViewIsDesktop>().0.unwrap_or_else(|| match mode {
+            ViewModeOverride::Automatic if !cx.display_context.is_screen_size_known() =>
+                cx.display_context.is_desktop_width(parent_size.x),
+            ViewModeOverride::Automatic => cx.display_context.is_desktop(),
+            ViewModeOverride::ForceWide => true,
+            ViewModeOverride::ForceNarrow => false,
+        });
+        if desktop { live_id!(Desktop) } else { live_id!(Mobile) }
+    }
+}
+
 /// Sets the layout [`effective_is_desktop()`] reports, as [`HomeScreen`] does on a selection.
 #[cfg(test)]
 pub(crate) fn set_effective_is_desktop_for_test(cx: &mut Cx, is_desktop: Option<bool>) {
@@ -1322,11 +1338,13 @@ pub(crate) mod responsive_layout_tests {
         let pass = DrawPass::new(cx);
         pass.set_size(cx, dvec2(1440.0, 900.0));
         let mut list = DrawList2d::new(cx);
+        let overlay = Overlay {draw_list: DrawList::new(cx)};
         let event = std::mem::take(&mut cx.new_draw_event);
         let mut draw = CxDraw::new(cx, &event);
         let mut cx2d = Cx2d::new(&mut draw);
         cx2d.begin_pass(&pass, None);
         list.begin_always(&mut cx2d);
+        overlay.begin(&mut cx2d);
         cx2d.begin_root_turtle(dvec2(1440.0, 900.0), Layout::flow_overlay());
         home.draw_walk_all(&mut cx2d, &mut Scope::with_data(state), Walk {
             width: Size::Fixed(width),
@@ -1334,6 +1352,7 @@ pub(crate) mod responsive_layout_tests {
             ..Walk::default()
         });
         cx2d.end_pass_sized_turtle();
+        overlay.end(&mut cx2d);
         list.end(&mut cx2d);
         cx2d.end_pass(&pass);
     }
@@ -1379,6 +1398,80 @@ pub(crate) mod responsive_layout_tests {
                 assert!(nav.size.x > 0.0 && nav.pos.x + nav.size.x <= width + 0.5,
                     "Mobile navigation must fit the Rinx pane: {nav:?}");
             }
+        }
+    }
+
+    fn check_rails(cx: &mut Cx, home: &HomeScreen, desktop: bool) {
+        assert_layout(cx, home, desktop);
+        let navigation = home.view.widget(cx, ids!(navigation_tab_bar));
+        let bar = navigation.borrow::<crate::home::navigation_tab_bar::NavigationTabBar>().unwrap();
+        assert_eq!(bar.active_variant(), Some(if desktop { id!(Desktop) } else { id!(Mobile) }));
+        drop(bar);
+        if desktop {
+            let spaces = home.view.widget(cx, ids!(root_spaces_bar));
+            let spaces = spaces.borrow::<crate::home::spaces_bar::SpacesBar>().unwrap();
+            assert_eq!(spaces.active_variant(), Some(id!(Desktop)));
+            let width = home.view.widget(cx, ids!(navigation_tab_bar.Desktop)).area().rect(cx).size.x;
+            assert!((width - 76.0).abs() < 1.0, "desktop rail width: {width}");
+        }
+    }
+
+    fn show_spaces(cx: &mut Cx, home: &mut HomeScreen, state: &mut AppState) {
+        use crate::shared::navigation_bar_button::NavigationBarButtonAction;
+        let uid = home.view.widget(cx, ids!(more_button)).widget_uid();
+        let actions = cx.capture_actions(|cx| cx.widget_action(uid, NavigationBarButtonAction::Clicked));
+        home.handle_event(cx, &Event::Actions(actions), &mut Scope::with_data(state));
+    }
+
+    #[test]
+    fn detached_mini_apps_resize_preserves_settings_and_mobile_navigation() {
+        use crate::miniapps::window::MiniAppsWindowHostWidgetRefExt;
+        for (width, desktop) in [(1280.0, true), (480.0, false)] {
+            let (mut cx, mut home, mut state) = home();
+            let main_size = dvec2(width, 800.0);
+            cx.display_context.screen_size = main_size;
+            state.selected_tab = if desktop { SelectedTab::Settings } else { SelectedTab::Home };
+            draw_pane(&mut cx, &mut home, &mut state, width);
+            if desktop { show_spaces(&mut cx, &mut home, &mut state); }
+            draw_pane(&mut cx, &mut home, &mut state, width);
+            check_rails(&mut cx, &home, desktop);
+            let settings_width = |cx: &mut Cx, home: &HomeScreen| {
+                home.view.widget(cx, ids!(settings_page)).area().rect(cx).size.x
+            };
+            let before = settings_width(&mut cx, &home);
+            if desktop { assert!(before > 1200.0, "settings width: {before}"); }
+            let host = cx.with_vm(|vm| {
+                let value = script_eval!(vm, {mod.widgets.MiniAppsWindowHost {}});
+                WidgetRef::script_from_value(vm, value)
+            });
+            let mini = host.as_mini_apps_window_host();
+            mini.action(&mut cx, &crate::miniapps::MiniAppsAction::Open);
+            for size in [dvec2(520.0, 700.0), dvec2(1100.0, 800.0)] {
+                let actions = crate::shared::secondary_window::tests::resize_and_draw(&mut cx, &host, &mut state, size);
+                home.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::with_data(&mut state));
+                draw_pane(&mut cx, &mut home, &mut state, width);
+                check_rails(&mut cx, &home, desktop);
+                if desktop {
+                    assert_eq!(state.selected_tab, SelectedTab::Settings);
+                    assert_eq!(settings_width(&mut cx, &home), before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_rails_follow_the_pane_after_forced_modes() {
+        let (mut cx, mut home, mut state) = home();
+        cx.display_context.screen_size = dvec2(1280.0, 800.0);
+        state.selected_tab = SelectedTab::Home;
+        draw_pane(&mut cx, &mut home, &mut state, 1280.0);
+        show_spaces(&mut cx, &mut home, &mut state);
+        for mode in [ViewModeOverride::ForceWide, ViewModeOverride::ForceNarrow, ViewModeOverride::Automatic] {
+            state.app_prefs.view_mode = mode;
+            let actions = cx.capture_actions(|cx| state.app_prefs.on_view_mode_changed(cx));
+            home.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::with_data(&mut state));
+            for _ in 0..3 { draw_pane(&mut cx, &mut home, &mut state, 1280.0); }
+            check_rails(&mut cx, &home, mode != ViewModeOverride::ForceNarrow);
         }
     }
 
