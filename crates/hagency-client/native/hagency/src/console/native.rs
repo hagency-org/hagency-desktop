@@ -1367,6 +1367,7 @@ struct Inner {
     cookie: Mutex<String>,
     nonce: Mutex<Option<String>>,
     calls: Mutex<()>,
+    session_gate: tokio::sync::RwLock<()>,
     runtime_recovery: Mutex<runtime_recovery::StartupRecovery>,
     matrix_sync: Mutex<()>,
     configuration_stopped: std::sync::atomic::AtomicBool,
@@ -1426,18 +1427,45 @@ enum MatrixStartup {
         initialization_id: String,
     },
 }
-/// Reading a local runtime's account and models only starts its CLI, and the
-/// provider layer locks each account's CLI itself. The create page reads all
-/// four runtimes at once, so these reads do not queue behind one another or
-/// behind a slow owner command.
-fn concurrent_probe(command: &Command) -> bool {
+/// Default to serialized dispatch. Provider processes have per-account locks,
+/// and decisions recheck the live binding and consume a pinned approval under
+/// the runtime's own lock. Neither needs to queue behind an unrelated write.
+fn concurrent_command(command: &Command) -> bool {
     matches!(
         command,
         Command::Provider { action: ProviderAction::Status | ProviderAction::Models }
             | Command::RuntimeProvider { action: ProviderAction::Status | ProviderAction::Models, .. }
+            | Command::Projects | Command::AgentCommands | Command::ScopeServiceState { .. }
+            | Command::Devices | Command::LocalApprovals | Command::AgentDetails { .. }
+            | Command::AgentOwnerDirectStatus { .. } | Command::ProjectRooms { .. }
+            | Command::RoomRoster { .. } | Command::SpaceCandidates { .. }
+            | Command::Agents | Command::RoomAgents | Command::Bindings { .. }
+            | Command::Binding { action: BindingAction::Status, .. }
+            | Command::Local {
+                action: LocalAction::AgentModel | LocalAction::AgentPolicy | LocalAction::Policy
+                    | LocalAction::Runtime | LocalAction::AgentServiceStatus | LocalAction::Approvals
+                    | LocalAction::IssueWatch | LocalAction::Decision { .. }, ..
+            }
     )
 }
 impl NativeOwner {
+    async fn command_guards(&self, command: &Command) -> (
+        Option<tokio::sync::MutexGuard<'_, ()>>,
+        Option<tokio::sync::RwLockReadGuard<'_, ()>>,
+        Option<tokio::sync::RwLockWriteGuard<'_, ()>>,
+    ) {
+        if concurrent_command(command) {
+            return (None, Some(self.0.session_gate.read().await), None);
+        }
+        // Acquire calls first so a queued login cannot block reads behind a slow write.
+        let calls = self.0.calls.lock().await;
+        let session = if matches!(command, Command::BeginLogin | Command::LoginStatus | Command::Logout) {
+            Some(self.0.session_gate.write().await)
+        } else {
+            None
+        };
+        (Some(calls), None, session)
+    }
     #[cfg(unix)]
     pub(crate) fn set_hosting_admission(&self, admission: Arc<super::hosting::Admission>) {
         *self.0.host.console.0.hosting.lock().unwrap_or_else(|p| p.into_inner()) = admission;
@@ -1557,6 +1585,7 @@ impl NativeOwner {
             cookie: Mutex::new(cookie),
             nonce: Mutex::new(None),
             calls: Mutex::new(()),
+            session_gate: tokio::sync::RwLock::new(()),
             runtime_recovery: Mutex::default(),
             matrix_sync: Mutex::new(()),
             configuration_stopped: std::sync::atomic::AtomicBool::new(false),
@@ -1855,7 +1884,7 @@ impl NativeOwner {
         if configuration::is_wrapper(&command) {
             return configuration::remote(self, command).await;
         }
-        let _guard = if concurrent_probe(&command) { None } else { Some(self.0.calls.lock().await) };
+        let _guard = self.command_guards(&command).await;
         self.execute_locked(command).await
     }
     /// Per-controller admission without retiring the shared owner. A queued
@@ -1866,7 +1895,7 @@ impl NativeOwner {
             if !admitted() { return Err(failure(401, "management_scope_changed")); }
             return configuration::remote(self, command).await;
         }
-        let _guard = if concurrent_probe(&command) { None } else { Some(self.0.calls.lock().await) };
+        let _guard = self.command_guards(&command).await;
         if !admitted() { return Err(failure(401, "management_scope_changed")); }
         self.execute_admitted_locked(command, Some(&admitted)).await
     }
@@ -2141,6 +2170,7 @@ async fn callback(req: &mut Request, depot: &Depot, res: &mut Response) {
                 .ok_or(failure(410, "native_owner_stopped"))?,
         );
         let _guard = native.0.calls.lock().await;
+        let _session = native.0.session_gate.write().await;
         if native
             .0
             .matrix_source
@@ -2203,6 +2233,24 @@ async fn callback(req: &mut Request, depot: &Depot, res: &mut Response) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reads_and_pinned_decisions_bypass_writes_but_session_changes_do_not() {
+        let local = |action| Command::Local {
+            action, agent_id: "agent".into(), binding_id: None, requester: None, input: None,
+        };
+        for read in [Command::Projects, Command::Agents, Command::Devices, Command::LocalApprovals,
+            Command::Bindings { agent_id: "agent".into() }, local(LocalAction::AgentServiceStatus),
+            local(LocalAction::Decision { approval_id: "approval".into() })]
+        {
+            assert!(concurrent_command(&read));
+        }
+        for write in [Command::LoginStatus, Command::BeginLogin, Command::Logout,
+            Command::Provider { action: ProviderAction::UseLocal },
+            local(LocalAction::SaveAgentModel), local(LocalAction::StartAgentService)]
+        {
+            assert!(!concurrent_command(&write));
+        }
+    }
     #[test]
     fn external_provider_commands_allow_only_fixed_runtime_routes_and_local_actions() {
         for runtime in ["claude", "octos"] {
