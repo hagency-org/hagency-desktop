@@ -9784,7 +9784,7 @@ mod desktop_information_columns_tests {
         let overlay = Overlay {draw_list: DrawList::new(&mut cx)};
         let mut render = |cx: &mut Cx, screen: &mut RoomScreen| {
             cx.redraw_all();
-            let event = DrawEvent::default();let mut draw = CxDraw::new(cx, &event);let mut cx = Cx2d::new(&mut draw);
+            let event = std::mem::take(&mut cx.new_draw_event);let mut draw = CxDraw::new(cx, &event);let mut cx = Cx2d::new(&mut draw);
             cx.begin_pass(&pass, None);list.begin_always(&mut cx);overlay.begin(&mut cx);
             cx.begin_root_turtle(dvec2(1280.0,900.0), Layout::flow_overlay());
             screen.view.draw_walk_all(&mut cx, &mut Scope::empty(), Walk {
@@ -10332,7 +10332,7 @@ pub(crate) mod crypto_recovery_resume_tests {
         });
         let sender=prepare(&mut cx,&screen);queue(&sender);
         let pass=DrawPass::new(&mut cx);pass.set_size(&mut cx,dvec2(560.0,700.0));
-        let mut list=DrawList2d::new(&mut cx);let event=DrawEvent::default();
+        let mut list=DrawList2d::new(&mut cx);let event=std::mem::take(&mut cx.new_draw_event);
         let mut draw=CxDraw::new(&mut cx,&event);let mut cx2d=Cx2d::new(&mut draw);
         cx2d.begin_pass(&pass,None);list.begin_always(&mut cx2d);
         cx2d.begin_root_turtle(dvec2(560.0,700.0),Layout::flow_overlay());

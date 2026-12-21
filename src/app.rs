@@ -2716,7 +2716,7 @@ mod session_state_tests {
             pass.set_size(cx, size);
             let mut list = DrawList2d::new(cx);
             let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
-            let event = DrawEvent::default();
+            let event = std::mem::take(&mut cx.new_draw_event);
             let mut draw = CxDraw::new(cx, &event);
             let mut cx2d = Cx2d::new(&mut draw);
             cx2d.begin_pass(&pass, None);
@@ -3633,7 +3633,7 @@ mod back_navigation_tests {
             let overlay = Overlay {
                 draw_list: DrawList::new(cx),
             };
-            let event = DrawEvent::default();
+            let event = std::mem::take(&mut cx.new_draw_event);
             let mut draw = CxDraw::new(cx, &event);
             let mut cx2d = Cx2d::new(&mut draw);
             cx2d.begin_pass(&pass, None);
