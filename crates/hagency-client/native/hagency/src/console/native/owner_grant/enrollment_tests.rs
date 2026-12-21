@@ -364,22 +364,12 @@ async fn native_owner_enrollment_rejects_malformed_foreign_and_unadmitted_centra
         *f.admission.lock().unwrap() = changed;
         let refused = f.factory().await.err();
         assert!(refused.is_some(), "{field}");
-        if field == "resourceRevision" {
-            assert_eq!(refused.unwrap().code, "owner_resource_revision_changed");
-            assert_eq!(
-                f.service
-                    .check_new_admission(&f.registry, "fixture_contribution".into())
-                    .await
-                    .unwrap_err()
-                    .code,
-                "owner_resource_revision_changed"
-            );
+        let expected = if field == "resourceRevision" {
+            "owner_resource_revision_changed"
         } else {
-            // Non-revision central state mismatches remain enrollment changes
-            // (including runtime mismatch, which is refused before observing
-            // any provider on the server's word).
-            assert_eq!(refused.unwrap().code, "management_enrollment_changed", "{field}");
-        }
+            "management_enrollment_changed"
+        };
+        assert_eq!(refused.unwrap().code, expected, "{field}");
         assert!(!f.enrollment_path().await.exists());
     }
     let mut changed = original;
@@ -387,6 +377,43 @@ async fn native_owner_enrollment_rejects_malformed_foreign_and_unadmitted_centra
     *f.admission.lock().unwrap() = changed;
     assert!(f.factory().await.is_err());
     assert_eq!(f.count("owner_capacity_grants"), 0);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn local_revision_drift_does_not_bypass_the_admission_receipt_gate() {
+    let mut f = Fixture::new().await;
+    f.enable_factory().await;
+    // Keep the admitted contribution and its request intact. Changing the
+    // local model changes the publication revision, not the seat or account.
+    let original = f.admission.lock().unwrap().clone();
+    {
+        let db = rusqlite::Connection::open(f.root.path().join("registry/domain.sqlite3")).unwrap();
+        assert_eq!(db.execute(
+            "UPDATE resources SET config=json_set(config,'$.model','other-model') WHERE id=?1",
+            [&f.resource],
+        ).unwrap(), 1);
+    }
+    let refused = f.factory().await.err().unwrap();
+    assert_eq!(refused.code, "owner_resource_revision_changed");
+    for (supported, expected) in [
+        (false, "management_admission_receipts_required"),
+        (true, "owner_resource_revision_changed"),
+    ] {
+        f.publications.lock().unwrap().admission_receipts = supported;
+        let reads = f.publications.lock().unwrap().contribution_reads;
+        let error = f.service.check_new_admission(&f.registry, "fixture_contribution".into())
+            .await.unwrap_err();
+        assert_eq!(error.code, expected);
+        assert_eq!(error.status, 409);
+        let after = f.publications.lock().unwrap().contribution_reads;
+        assert_eq!(after > reads, supported);
+    }
+    assert_eq!(*f.admission.lock().unwrap(), original);
+    assert!(!f.enrollment_path().await.exists());
+    assert_eq!(f.count("owner_capacity_grants"), 0);
+    assert_eq!(f.count("owner_capacity_receipts"), 0);
+    assert_eq!(f.publications.lock().unwrap().posts, 0);
     f.stop().await;
 }
 
