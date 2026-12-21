@@ -83,6 +83,7 @@ async fn ordinary_provider_stop_retains_entry_during_cancelled_wait() {
         .await
         .unwrap();
     let entry = Arc::new(Entry {
+        probe: None,
         process: Mutex::new(process),
         paths,
     });

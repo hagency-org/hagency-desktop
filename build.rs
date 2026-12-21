@@ -11,8 +11,20 @@ fn main() {
     let source = root.join(config["source"].as_str().expect("validated source"));
     for app in &catalog.apps {
         let bundle = source.join(&app.directory).join("bundle");
-        println!("cargo:rerun-if-changed={}", bundle.join("manifest.json").display());
         println!("cargo:rerun-if-changed={}", bundle.display());
+        let mut dirs = std::collections::BTreeSet::new();
+        for file in &app.files {
+            let mut path = bundle.clone();
+            for part in file.path.split('/') {
+                path.push(part);
+            }
+            if let Some(parent) = path.parent() {
+                if parent != bundle && dirs.insert(parent.to_path_buf()) {
+                    println!("cargo:rerun-if-changed={}", parent.display());
+                }
+            }
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
     }
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     embed_system_apps(&catalog, &out);
