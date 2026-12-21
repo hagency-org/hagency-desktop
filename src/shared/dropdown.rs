@@ -8,10 +8,12 @@ script_mod! {
     // A single item within a Rinx-styled settings DropDown popup menu.
     mod.widgets.RobrixSettingsPopupMenuItem = PopupMenuItem {
         width: Fill, height: Fit
-        align: Align{y: 0.5}
+        flow: Flow.Right{wrap: false, row_align: RowAlign.Top}
+        align: Align{x: 0.0, y: 0.5}
         padding: Inset{top: 8, bottom: 8, left: 28, right: 14}
 
         draw_text +: {
+            ink_centered: false
             color: (MESSAGE_TEXT_COLOR),
             color_hover: (MESSAGE_TEXT_COLOR),
             color_active: (COLOR_ACTIVE_PRIMARY_DARKER),
@@ -50,13 +52,15 @@ script_mod! {
     // A DropDown styled to match other Rinx settings controls.
     mod.widgets.RobrixSettingsDropDown = DropDownFlat {
         width: 218, height: (mod.widgets.SETTINGS_BUTTON_HEIGHT),
-        padding: Inset{top: 8, bottom: 8, left: 12, right: 30}
+        flow: Flow.Right{wrap: false, row_align: RowAlign.Top}
+        padding: Inset{top: 0, bottom: 0, left: 12, right: 30}
         margin: Inset{left: 5, top: 5, bottom: 5}
         align: Align{x: 0.0, y: 0.5}
 
         popup_menu: mod.widgets.RobrixSettingsPopupMenu {}
 
         draw_text +: {
+            ink_centered: false
             color: (MESSAGE_TEXT_COLOR),
             color_hover: (MESSAGE_TEXT_COLOR),
             color_focus: (MESSAGE_TEXT_COLOR),
@@ -109,12 +113,13 @@ script_mod! {
                 sdf.fill_keep(fill)
                 sdf.stroke(stroke, max(self.border_size, self.focus * (1.0 - self.disabled) * 2.0))
 
-                // Draw the down-arrow triangle on top of the filled box.
+                // Draw the down-arrow triangle centered vertically on the face.
                 let c = vec2(self.rect_size.x - 14.0, self.rect_size.y * 0.5)
                 let sz = 3.5
-                sdf.move_to(c.x - sz, c.y - sz * 0.5)
-                sdf.line_to(c.x + sz, c.y - sz * 0.5)
-                sdf.line_to(c.x, c.y + sz * 0.75)
+                let half_h = sz * 0.625
+                sdf.move_to(c.x - sz, c.y - half_h)
+                sdf.line_to(c.x + sz, c.y - half_h)
+                sdf.line_to(c.x, c.y + half_h)
                 sdf.close_path()
 
                 let arrow = self.arrow_color
@@ -140,7 +145,10 @@ pub(crate) fn fit_agent_menu(cx: &mut Cx, mut picker: DropDownRef, last_width: &
     script_apply_eval!(cx, picker, {
         popup_menu: mod.widgets.RobrixSettingsPopupMenu {
             width: #(width)
-            menu_item: mod.widgets.RobrixSettingsPopupMenuItem {height: 36}
+            menu_item: mod.widgets.RobrixSettingsPopupMenuItem {
+                height: 36
+                padding: Inset{top: 0, bottom: 0, left: 28, right: 14}
+            }
         }
     });
     *last_width = width;

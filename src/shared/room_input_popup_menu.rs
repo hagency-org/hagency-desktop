@@ -12,8 +12,9 @@ script_mod! {
     mod.widgets.RoomInputPopupMenuButton = RobrixIconButton {
         height: 38
         width: Fill
+        flow: Flow.Right{wrap: false, row_align: RowAlign.Top}
         margin: 0
-        padding: Inset{left: 10, right: 12, top: 9, bottom: 9}
+        padding: Inset{left: 10, right: 12, top: 0, bottom: 0}
         spacing: 10
         align: Align{x: 0, y: 0.5}
 

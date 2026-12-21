@@ -169,6 +169,11 @@ script_mod! {
         img := mod.widgets.InlineImage { }
         chatdiagram := #(ChatDiagram::register_widget(vm)) {
             ..mod.widgets.MarkdownDiagram
+            scroll_bars: ScrollBars {
+                show_scroll_x: true
+                show_scroll_y: false
+                scroll_bar_x: mod.widgets.ChatScrollBar {}
+            }
             draw_selection +: {color: mod.widgets.RINX_TEXT_SELECTION_BG}
             // A diagram is a straight-alpha PNG whose clear texels are black,
             // and it is drawn downscaled: filtering mixes that black into the
@@ -839,6 +844,7 @@ struct ChatDiagram {
     #[uid] uid: WidgetUid,
     #[source] source: ScriptObjectRef,
     #[walk] walk: Walk,
+    #[live] scroll_bars: ScrollBars,
     #[redraw] #[live] image: Image,
     #[live] fallback: Label,
     #[live] draw_selection: DrawQuad,
@@ -846,11 +852,16 @@ struct ChatDiagram {
     #[rust] payload: String,
     #[rust] plain: String,
     #[rust] dimensions: Option<(f64, f64)>,
+    #[rust] scrollable_x: bool,
+    #[rust] zoom_full: bool,
 }
 impl Widget for ChatDiagram {
     fn set_text(&mut self, cx: &mut Cx, text: &str) {
         if text == self.payload { return; }
         self.dimensions = None;
+        self.scrollable_x = false;
+        self.zoom_full = false;
+        self.scroll_bars.set_scroll_x(cx, 0.0);
         self.payload.clear();
         self.plain.clear();
         self.fallback.set_text(cx, "Invalid diagram payload");
@@ -868,14 +879,62 @@ impl Widget for ChatDiagram {
             self.fallback.set_text(cx, &self.plain);
         }
     }
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if self.dimensions.is_none() {
+            return;
+        }
+        if self.scrollable_x && !self.scroll_bars.handle_event(cx, event, scope).is_empty() {
+            self.redraw(cx);
+        }
+        let hit_area = if self.scrollable_x {
+            self.scroll_bars.area()
+        } else {
+            self.image.area()
+        };
+        match event.hits(cx, hit_area) {
+            Hit::FingerHoverIn(_) => {
+                if self.scrollable_x || self.zoom_full {
+                    cx.set_cursor(MouseCursor::Hand);
+                }
+            }
+            Hit::FingerUp(fe) if fe.is_over && fe.was_tap() && fe.is_primary_hit() => {
+                self.zoom_full = !self.zoom_full;
+                self.scroll_bars.set_scroll_x(cx, 0.0);
+                self.redraw(cx);
+            }
+            _ => {}
+        }
+    }
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, mut walk: Walk) -> DrawStep {
         let (step, area) = if let Some((width, height)) = self.dimensions {
             let available = cx.turtle().inner_rect().size.x;
-            let ratio = if available >= 1.0 { (available / width).min(1.0) } else { 1.0 };
-            walk.width = Size::Fixed(width * ratio);
-            walk.height = Size::Fixed(height * ratio);
-            (self.image.draw_walk(cx, scope, walk), self.image.area())
+            let layout = super::chat_mermaid::compute_viewport_layout(
+                width,
+                height,
+                available,
+                self.zoom_full,
+            );
+            self.scrollable_x = layout.scrollable_x;
+            if layout.scrollable_x {
+                let viewport_walk = Walk {
+                    width: Size::Fixed(layout.viewport_width),
+                    height: Size::Fixed(
+                        layout.content_height + super::chat_mermaid::SCROLLBAR_CLEARANCE,
+                    ),
+                    ..walk
+                };
+                self.scroll_bars.begin(cx, viewport_walk, Layout::flow_right());
+                let image_walk = Walk::fixed(layout.content_width, layout.content_height);
+                let step = self.image.draw_walk(cx, scope, image_walk);
+                self.scroll_bars.end(cx);
+                (step, self.scroll_bars.area())
+            } else {
+                walk.width = Size::Fixed(layout.content_width);
+                walk.height = Size::Fixed(layout.content_height);
+                (self.image.draw_walk(cx, scope, walk), self.image.area())
+            }
         } else {
+            self.scrollable_x = false;
             (self.fallback.draw_walk(cx, scope, walk), self.fallback.area())
         };
         self.selection.register(scope, area, &self.plain);

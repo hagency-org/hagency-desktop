@@ -17,8 +17,9 @@ script_mod! {
     mod.widgets.RobrixIconButton = RinxFocusButton {
         width: Fit,
         height: Fit,
+        flow: Flow.Right{wrap: false, row_align: RowAlign.Top}
         spacing: 10,
-        padding: 10,
+        padding: Inset{left: 10, right: 10, top: 6, bottom: 6},
         margin: 0,
         align: Align{x: 0.5, y: 0.5}
         grab_key_focus: false
@@ -49,6 +50,7 @@ script_mod! {
         icon_walk: Walk{width: 16, height: 16}
 
         draw_text +: {
+            ink_centered: false
             color: mod.widgets.RINX_ON_ACCENT
             color_hover: mod.widgets.RINX_ON_ACCENT
             color_down: mod.widgets.RINX_ON_ACCENT

@@ -530,6 +530,11 @@ pub fn script_mod(vm: &mut ScriptVm) {
     controls::script_mod(vm);
 }
 
+#[cfg(test)]
+pub(crate) fn reapply_controls(vm: &mut ScriptVm) {
+    controls::script_mod(vm);
+}
+
 fn luminance(c: Vec4f) -> f32 {
     let linear = |v: f32| {
         if v <= 0.04045 {
@@ -550,7 +555,19 @@ mod controls {
         mod.widgets.RinxPageTitle = mod.widgets.RinxLabel {draw_text.text_style: theme.font_bold{font_size: RINX_TITLE_SIZE}}
         mod.widgets.RinxHint = mod.widgets.RinxLabel {draw_text +: {color: RINX_MUTED text_style.font_size: RINX_META_SIZE}}
         let button_pixel = Button.draw_bg.pixel
+        // Unified shared button layout:
+        // - Use non-wrapping Flow.Right with RowAlign.Top so turtle align.y=0.5
+        //   centers every icon and text walk once without double-shifting shorter items.
+        // - Disable cap-height-only ink_centered shifting, which uses the primary
+        //   font's cap-height band (860/1000 in PingFang SC) and pushes lowercase
+        //   English and CJK fallback glyphs downward below center.
+        // - Keep zero vertical padding on fixed-height buttons so scaled labels
+        //   never overflow inner height and sink.
+        // Keep these on the canonical prototypes here rather than re-wrapping in
+        // another module so spreads like `RinxKeyButton` still copy `draw_bg`.
         mod.widgets.RinxFocusButton = Button {
+            flow: Flow.Right{wrap: false, row_align: RowAlign.Top}
+            align: Align{x: 0.5, y: 0.5}
             draw_bg +: {
                 button_pixel: button_pixel
                 focus_ring: instance(0.0)
@@ -586,6 +603,7 @@ mod controls {
                     return sdf.result + face * (1.0 - sdf.result.a)
                 }
             }
+            draw_text +: {ink_centered: false}
             animator +: {focus: {
                 default: @off
                 off: AnimatorState {from: {all: Snap} apply: {draw_bg: {focus_ring: 0.0}}}
@@ -593,7 +611,9 @@ mod controls {
             }}
         }
         mod.widgets.RinxButton = mod.widgets.RinxFocusButton {
-            height: RINX_CONTROL_HEIGHT padding: Inset{left: 14 * RINX_SPACING right: 14 * RINX_SPACING top: 8 bottom: 8}
+            flow: Flow.Right{wrap: false, row_align: RowAlign.Top}
+            align: Align{x: 0.5, y: 0.5}
+            height: RINX_CONTROL_HEIGHT padding: Inset{left: 14 * RINX_SPACING right: 14 * RINX_SPACING top: 0 bottom: 0}
             grab_key_focus: false
             animator.hover.off.from.all.duration: RINX_MOTION
             animator.hover.on.from.all.duration: RINX_MOTION
@@ -603,7 +623,7 @@ mod controls {
                 border_color: RINX_BORDER border_color_hover: RINX_BORDER border_color_down: RINX_BORDER
                 border_color_focus: RINX_BORDER border_size: 1 border_radius: theme.corner_radius
             }
-            draw_text +: {color: RINX_INK color_hover: RINX_INK color_down: RINX_INK color_focus: RINX_INK text_style: theme.font_regular{font_size: RINX_BODY_SIZE}}
+            draw_text +: {color: RINX_INK color_hover: RINX_INK color_down: RINX_INK color_focus: RINX_INK ink_centered: false text_style: theme.font_regular{font_size: RINX_BODY_SIZE}}
             draw_icon +: {color: RINX_INK}
         }
         mod.widgets.RinxPrimaryButton = mod.widgets.RinxButton {
