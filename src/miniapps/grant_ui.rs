@@ -893,6 +893,13 @@ fn unknown_failure(code: &str) -> bool {
                 | "contribution_not_admitted"
                 | "management_scope_changed"
                 | "management_access_required"
+                | "sign_in_required"
+                | "matrix_sign_in_required"
+                | "matrix_oauth_sign_in_required"
+                | "matrix_authorization_required"
+                | "matrix_authorization_unavailable"
+                | "matrix_account_mismatch"
+                | "matrix_account_changed"
         )
 }
 /// The collapsed technical details: who and where, for a server
@@ -2067,6 +2074,13 @@ fn grant_failure_code(code: &str) -> &'static str {
         "grant_successor_below_reserved" => "grant_successor_below_reserved",
         "grant_succession_window_closed" => "grant_succession_window_closed",
         "invalid_grant_succession" => "invalid_grant_succession",
+        "sign_in_required" => "sign_in_required",
+        "matrix_sign_in_required" => "matrix_sign_in_required",
+        "matrix_oauth_sign_in_required" => "matrix_oauth_sign_in_required",
+        "matrix_authorization_required" => "matrix_authorization_required",
+        "matrix_authorization_unavailable" => "matrix_authorization_unavailable",
+        "matrix_account_mismatch" => "matrix_account_mismatch",
+        "matrix_account_changed" => "matrix_account_changed",
         _ => "owner_grant_unclassified_failure",
     }
 }
@@ -2101,6 +2115,18 @@ fn failure_message(code: &str) -> &'static str {
         }
         "management_scope_changed" | "management_access_required" => {
             "The account or session changed. Sign in again, then open this again."
+        }
+        "sign_in_required"
+        | "matrix_sign_in_required"
+        | "matrix_oauth_sign_in_required"
+        | "matrix_authorization_required" => {
+            "Management authorization expired or is missing. Re-authorize this account in Agent → Hosting or sign in again, then retry."
+        }
+        "matrix_authorization_unavailable" => {
+            "Couldn’t verify your Matrix session with the server. Check your network and hosting service status, then tap Check Again."
+        }
+        "matrix_account_mismatch" | "matrix_account_changed" => {
+            "The hosting service’s authorized account does not match this account. Check Agent → Hosting and sign in with the matching account."
         }
         "invalid_grant_expiry" => "Choose when sharing ends under Sharing Period.",
         "invalid_grant_calendar" => "Enter a valid IANA time zone, such as America/Los_Angeles.",
@@ -5187,8 +5213,31 @@ mod diagnostic_tests {
             "grant_successor_below_reserved",
             "grant_succession_window_closed",
             "invalid_grant_succession",
+            "sign_in_required",
+            "matrix_sign_in_required",
+            "matrix_oauth_sign_in_required",
+            "matrix_authorization_required",
+            "matrix_authorization_unavailable",
+            "matrix_account_mismatch",
+            "matrix_account_changed",
         ] {
             assert_eq!(super::grant_failure_code(code), code);
+        }
+        for auth_code in [
+            "sign_in_required",
+            "matrix_sign_in_required",
+            "matrix_oauth_sign_in_required",
+            "matrix_authorization_required",
+            "matrix_authorization_unavailable",
+            "matrix_account_mismatch",
+            "matrix_account_changed",
+        ] {
+            assert!(!super::unknown_failure(auth_code), "{auth_code} should not show Not Confirmed Yet");
+            assert_ne!(
+                super::failure_message(auth_code),
+                "The result isn’t confirmed yet. Tap Check Again before trying anything else.",
+                "{auth_code} should provide actionable auth guidance"
+            );
         }
         for untrusted in [
             "",
