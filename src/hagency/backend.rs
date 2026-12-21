@@ -170,12 +170,25 @@ fn log_runtime_recovery(result: Result<Value, NativeError>) {
     }
 }
 
-type WhoamiOutcome = Result<(String, String), (u16, String)>;
-struct WhoamiInflight {
-    id: u64,
-    client_revision: u64,
-    token_snapshot: Option<String>,
-    rx: tokio::sync::watch::Receiver<Option<WhoamiOutcome>>,
+const MATRIX_PROOF_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+// The account-only matrix_checked timestamp cannot authorize a bearer. Keep
+// the stronger issuer/device proof and the single flight in one slot so a
+// waiter can never see a gap between completing a probe and caching it.
+type WhoamiOutcome = Result<(), (u16, String)>;
+enum TokenWhoami {
+    Inflight {
+        id: u64,
+        client_revision: u64,
+        token_snapshot: String,
+        rx: tokio::sync::watch::Receiver<Option<WhoamiOutcome>>,
+    },
+    Verified {
+        client_revision: u64,
+        access_token: String,
+        client_id: String,
+        expires_at: std::time::Instant,
+    },
 }
 
 struct SdkTokens(Weak<Inner>);
@@ -279,62 +292,62 @@ impl MatrixTokenSource for SdkTokens {
             let client = crate::sliding_sync::get_client()
                 .ok_or_else(|| source_error("matrix_sign_in_required"))?;
             let oauth = client.oauth();
-            if oauth.client_id().is_none() {
-                return Err(source_error("matrix_oauth_sign_in_required"));
-            }
-            let (leader_tx, leader_id) = loop {
+            let client_id = oauth.client_id()
+                .ok_or_else(|| source_error("matrix_oauth_sign_in_required"))?
+                .as_str();
+            let device_id = client.device_id()
+                .ok_or_else(|| source_error("matrix_account_mismatch"))?;
+            let checked_token = |access_token: String| {
+                service.check().map_err(|e| source_error(&e))?;
+                if client.access_token().as_deref() != Some(access_token.as_str()) {
+                    // A concurrent SDK rotation does not mean the owner was lost.
+                    return Err(source_error("matrix_authorization_unavailable"));
+                }
+                Ok(MatrixAccessToken { access_token, client_id: client_id.to_owned() })
+            };
+            let (leader_tx, leader_id, mut access_token) = loop {
                 service.check().map_err(|e|source_error(&e))?;
-                let token_snapshot = client.access_token();
                 let mut rx = {
-                    let mut slot = service
-                        .0
-                        .token_whoami_inflight
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if let Some(active) = slot.as_ref()
-                        && active.client_revision == service.0.client_revision
-                        && active.token_snapshot == token_snapshot
-                    {
-                        active.rx.clone()
-                    } else {
-                        let id = service
-                            .0
-                            .token_whoami_seq
-                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                            + 1;
-                        let (tx, rx) = tokio::sync::watch::channel(None);
-                        *slot = Some(WhoamiInflight {
-                            id,
-                            client_revision: service.0.client_revision,
-                            token_snapshot: token_snapshot.clone(),
-                            rx,
-                        });
-                        break (tx, id);
+                    let mut slot = service.0.token_whoami.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(token) = client.access_token() else {
+                        *slot = None;
+                        return Err(source_error("matrix_authorization_required"));
+                    };
+                    match slot.as_ref() {
+                        Some(TokenWhoami::Verified { client_revision, access_token, client_id: proved_id, expires_at })
+                            if *client_revision == service.0.client_revision && *access_token == token
+                                && proved_id == client_id && std::time::Instant::now() < *expires_at =>
+                        {
+                            drop(slot);
+                            return checked_token(token);
+                        }
+                        Some(TokenWhoami::Inflight { client_revision, token_snapshot, rx, .. })
+                            if *client_revision == service.0.client_revision && *token_snapshot == token =>
+                        {
+                            rx.clone()
+                        }
+                        _ => {
+                            let id = service.0.token_whoami_seq
+                                .fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                            let (tx, rx) = tokio::sync::watch::channel(None);
+                            *slot = Some(TokenWhoami::Inflight {
+                                id,
+                                client_revision: service.0.client_revision,
+                                token_snapshot: token.clone(),
+                                rx,
+                            });
+                            break (tx, id, token);
+                        }
                     }
                 };
-                loop {
-                    if let Some(outcome) = rx.borrow().clone() {
-                        service.check().map_err(|e| source_error(&e))?;
-                        return match outcome {
-                            Ok((access_token, client_id)) => {
-                                let live_client = crate::sliding_sync::get_client()
-                                    .ok_or_else(|| source_error("matrix_sign_in_required"))?;
-                                if live_client.access_token().as_deref() != Some(access_token.as_str()) {
-                                    return Err(source_error("matrix_account_changed"));
-                                }
-                                Ok(MatrixAccessToken {
-                                    access_token,
-                                    client_id,
-                                })
-                            }
-                            Err((status, code)) => Err(NativeError { status, code }),
-                        };
-                    }
-                    if rx.changed().await.is_err() {
-                        break;
-                    }
+                // Recheck the live account and token after success or cancellation.
+                // A notification alone never grants access to an old bearer.
+                if rx.changed().await.is_ok()
+                    && let Some(Err((status, code))) = rx.borrow().clone()
+                {
+                    service.check().map_err(|e| source_error(&e))?;
+                    return Err(NativeError { status, code });
                 }
-                // The next waiter joins or leads one new proof after cancellation.
             };
             struct WhoamiGuard<'a> {
                 service: &'a Service,
@@ -347,10 +360,10 @@ impl MatrixTokenSource for SdkTokens {
                         let mut slot = self
                             .service
                             .0
-                            .token_whoami_inflight
+                            .token_whoami
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        if slot.as_ref().is_some_and(|active| active.id == self.id) {
+                        if matches!(slot.as_ref(), Some(TokenWhoami::Inflight { id, .. }) if *id == self.id) {
                             *slot = None;
                         }
                     }
@@ -374,49 +387,52 @@ impl MatrixTokenSource for SdkTokens {
                 if metadata.issuer.as_str() != format!("{}auth/", service.0.origin) {
                     return Err(source_error("unsupported_hagency_issuer"));
                 }
-                let identity = retry_matrix_probe(matrix_proof_deadline(),check,||client.whoami(),matrix_probe_failure).await?;
-                service.check().map_err(|e| source_error(&e))?;
-                if identity.user_id.as_str() != service.0.owner
-                    || identity.device_id.as_deref() != client.device_id()
-                {
-                    return Err(source_error("matrix_account_mismatch"));
+                // The SDK may rotate the token during whoami. Prove the new
+                // bearer explicitly before publishing it, with one bounded retry.
+                let deadline = matrix_proof_deadline();
+                for attempt in 0..2 {
+                    let identity = retry_matrix_probe(deadline,check,||client.whoami(),matrix_probe_failure).await?;
+                    check()?;
+                    if identity.user_id.as_str() != service.0.owner
+                        || identity.device_id.as_deref() != Some(device_id)
+                    {
+                        return Err(source_error("matrix_account_mismatch"));
+                    }
+                    let live = client.access_token()
+                        .ok_or_else(|| source_error("matrix_authorization_required"))?;
+                    if live == access_token {
+                        return Ok(());
+                    }
+                    if attempt == 0 {
+                        access_token = live;
+                    }
                 }
-                let access_token = client
-                    .access_token()
-                    .ok_or_else(|| source_error("matrix_authorization_required"))?;
-                let client_id = oauth
-                    .client_id()
-                    .ok_or_else(|| source_error("matrix_oauth_sign_in_required"))?
-                    .as_str()
-                    .into();
-                Ok((access_token, client_id))
+                Err(source_error("matrix_authorization_unavailable"))
             }
             .await
             .map_err(|e| (e.status, e.code));
-            guard.done = true;
             {
-                let mut slot = service
-                    .0
-                    .token_whoami_inflight
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if slot.as_ref().is_some_and(|active| active.id == leader_id) {
-                    *slot = None;
+                let mut slot = service.0.token_whoami.lock().unwrap_or_else(|e| e.into_inner());
+                if !matches!(slot.as_ref(), Some(TokenWhoami::Inflight { id, .. }) if *id == leader_id) {
+                    drop(slot);
+                    service.check().map_err(|e| source_error(&e))?;
+                    return Err(source_error("matrix_authorization_unavailable"));
                 }
-            }
-            if outcome.is_ok()
-                && let Ok(mut checked) = service.0.matrix_checked.try_lock()
-            {
-                *checked = Some(std::time::Instant::now());
+                *slot = outcome.is_ok().then(|| TokenWhoami::Verified {
+                    client_revision: service.0.client_revision,
+                    access_token: access_token.clone(),
+                    client_id: client_id.to_owned(),
+                    expires_at: std::time::Instant::now() + MATRIX_PROOF_TTL,
+                });
+                guard.done = true;
             }
             let _ = leader_tx.send(Some(outcome.clone()));
-            match outcome {
-                Ok((access_token, client_id)) => Ok(MatrixAccessToken {
-                    access_token,
-                    client_id,
-                }),
-                Err((status, code)) => Err(NativeError { status, code }),
+            outcome.map_err(|(status, code)| NativeError { status, code })?;
+            let token = checked_token(access_token)?;
+            if let Ok(mut checked) = service.0.matrix_checked.try_lock() {
+                *checked = Some(std::time::Instant::now());
             }
+            Ok(token)
         })
     }
     fn refresh_access_token(
@@ -429,17 +445,10 @@ impl MatrixTokenSource for SdkTokens {
             if client.oauth().client_id().is_none() {
                 return Err(source_error("matrix_oauth_sign_in_required"));
             }
-            *service
-                .0
-                .token_whoami_inflight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            refresh_sdk_oauth(&client, || service.check().map_err(|e| source_error(&e))).await?;
-            *service
-                .0
-                .token_whoami_inflight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
+            service.invalidate_token_proof();
+            let result = refresh_sdk_oauth(&client, || service.check().map_err(|e| source_error(&e))).await;
+            service.invalidate_token_proof();
+            result?;
             // Fresh SDK whoami and issuer/device checks prove the rotated token.
             // A late account transition cannot authorize its old snapshot.
             self.access_token().await
@@ -473,6 +482,7 @@ struct Inner {
     shared_approvals_unconfigured: std::sync::atomic::AtomicBool,
     origin: String,
     owner: String,
+    device_id: Option<matrix_sdk::ruma::OwnedDeviceId>,
     epoch: u64,
     client_revision: u64,
     // A completed OAuth sign-in permits one native registration. Restoring an
@@ -497,7 +507,7 @@ struct Inner {
     retired: std::sync::atomic::AtomicBool,
     logout_requested: std::sync::atomic::AtomicBool,
     matrix_checked: tokio::sync::Mutex<Option<std::time::Instant>>,
-    token_whoami_inflight: Mutex<Option<WhoamiInflight>>,
+    token_whoami: Mutex<Option<TokenWhoami>>,
     token_whoami_seq: std::sync::atomic::AtomicU64,
 }
 #[derive(Clone)]
@@ -579,6 +589,7 @@ impl Service {
             shared_approvals_unconfigured: Default::default(),
             origin,
             owner,
+            device_id: client.device_id().map(ToOwned::to_owned),
             epoch,
             client_revision,
             explicit_reenrollment: std::sync::atomic::AtomicBool::new(
@@ -598,7 +609,7 @@ impl Service {
             retired: std::sync::atomic::AtomicBool::new(false),
             logout_requested: std::sync::atomic::AtomicBool::new(false),
             matrix_checked: tokio::sync::Mutex::new(None),
-            token_whoami_inflight: Mutex::new(None),
+            token_whoami: Mutex::new(None),
             token_whoami_seq: std::sync::atomic::AtomicU64::new(0),
         }));
         *current = Some(service.clone());
@@ -629,6 +640,7 @@ impl Service {
         let client = crate::sliding_sync::get_client().ok_or("matrix_sign_in_required")?;
         if self.0.client_revision != crate::sliding_sync::client_revision()
             || client.homeserver().as_str() != self.0.origin
+            || client.device_id() != self.0.device_id.as_deref()
             || client
                 .user_id()
                 .is_none_or(|id| id.as_str() != self.0.owner)
@@ -637,11 +649,14 @@ impl Service {
         }
         Ok(())
     }
+    fn invalidate_token_proof(&self) {
+        *self.0.token_whoami.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     pub(crate) async fn verify_matrix(&self, fresh: bool) -> Result<(), String> {
         self.check()?;
         let mut checked = self.0.matrix_checked.lock().await;
         self.check()?;
-        if !fresh && checked.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30)) {
+        if !fresh && checked.is_some_and(|t| t.elapsed() < MATRIX_PROOF_TTL) {
             return Ok(());
         }
         let client = crate::sliding_sync::get_client().ok_or("matrix_sign_in_required")?;
@@ -660,6 +675,7 @@ impl Service {
             }
             Err(error) => {
                 *checked = None;
+                self.invalidate_token_proof();
                 if matrix_proof_ends_session(&error) {
                     drop(checked);
                     self.shutdown().await;
@@ -1194,6 +1210,7 @@ impl Service {
         self.0
             .retired
             .store(true, std::sync::atomic::Ordering::Release);
+        self.invalidate_token_proof();
         self.retire_poll_clients();
         self.0.allocations.retire();
         #[cfg(feature = "shared-execution")]

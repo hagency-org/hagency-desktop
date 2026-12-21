@@ -84,6 +84,7 @@ impl Fixture {
             shared_approvals_unconfigured: Default::default(),
             origin: origin.clone(),
             owner: "@owner:test".into(),
+            device_id: None,
             epoch: 1,
             client_revision: 0,
             explicit_reenrollment: std::sync::atomic::AtomicBool::new(false),
@@ -102,7 +103,7 @@ impl Fixture {
             retired: std::sync::atomic::AtomicBool::new(false),
             logout_requested: std::sync::atomic::AtomicBool::new(false),
             matrix_checked: tokio::sync::Mutex::new(None),
-            token_whoami_inflight: Mutex::new(None),
+            token_whoami: Mutex::new(None),
             token_whoami_seq: std::sync::atomic::AtomicU64::new(0),
         }));
         let requests = Arc::new(AtomicUsize::new(0));
@@ -939,4 +940,140 @@ async fn owner_confirmed_device_reauthorization_rebinds_descriptor_and_restores_
     f.service.0.native_retirement.lock().unwrap().take();
     drop(owner);
     f.stop().await;
+}
+
+mod management_whoami {
+    use super::*;
+    use crate::persistence::credential_state::tests::isolated_case;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{method, path, path_regex}};
+
+    const WHOAMI: &str = "/_matrix/client/v3/account/whoami";
+
+    async fn setup() -> (Fixture, MockServer, matrix_sdk::Client, SdkTokens) {
+        let server = MockServer::start().await;
+        let origin = server.uri();
+        Mock::given(path("/_matrix/client/versions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"versions":["v1.15"]})))
+            .mount(&server).await;
+        Mock::given(path_regex("/auth_metadata$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer":format!("{origin}/auth/"),
+                "authorization_endpoint":format!("{origin}/auth/authorize"),
+                "token_endpoint":format!("{origin}/auth/token"),
+                "revocation_endpoint":format!("{origin}/auth/revoke"),
+                "response_types_supported":["code"],
+                "grant_types_supported":["authorization_code","refresh_token"],
+                "code_challenge_methods_supported":["S256"],
+                "token_endpoint_auth_methods_supported":["none"]
+            }))).mount(&server).await;
+        // Returning the same token on a second refresh tests forced revalidation.
+        Mock::given(method("POST")).and(path("/auth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token":"rotated","refresh_token":"replacement","token_type":"Bearer","expires_in":3600
+            }))).mount(&server).await;
+        Mock::given(path_regex("/account_data/"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"errcode":"M_NOT_FOUND","error":"missing"})))
+            .mount(&server).await;
+        Mock::given(method("GET")).and(path(WHOAMI))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "user_id":"@owner:test","device_id":"SYNTHETIC"
+            }))).with_priority(5).mount(&server).await;
+
+        let client = matrix_sdk::Client::builder().homeserver_url(&origin)
+            .handle_refresh_tokens().build().await.unwrap();
+        let saved: crate::persistence::PersistedUserSession = serde_json::from_value(json!({
+            "user_id":"@owner:test","device_id":"SYNTHETIC","access_token":"original",
+            "refresh_token":"refresh","oauth_client_id":"synthetic-client"
+        })).unwrap();
+        client.restore_session(saved.into_sdk()).await.unwrap();
+        crate::sliding_sync::test_set_current_client(Some(client.clone()));
+        let mut fixture = Fixture::new().await;
+        let inner = Arc::get_mut(&mut fixture.service.0).unwrap();
+        inner.origin = client.homeserver().to_string();
+        inner.epoch = crate::account_session::epoch();
+        inner.client_revision = crate::sliding_sync::client_revision();
+        inner.device_id = client.device_id().map(ToOwned::to_owned);
+        let tokens = SdkTokens(Arc::downgrade(&fixture.service.0));
+        (fixture, server, client, tokens)
+    }
+
+    async fn bearers(server: &MockServer) -> Vec<String> {
+        server.received_requests().await.unwrap().into_iter()
+            .filter(|r| r.url.path() == WHOAMI)
+            .map(|r| r.headers["authorization"].to_str().unwrap().to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn sequential_concurrent_expiry_and_retirement() {
+        const NAME: &str = "hagency::backend::retirement_tests::management_whoami::sequential_concurrent_expiry_and_retirement";
+        if isolated_case(NAME, "HAGENCY_WHOAMI_CACHE_CHILD") { return; }
+        let (fixture, server, _client, tokens) = setup().await;
+        // A recent account-only check cannot stand in for the first bearer proof.
+        *fixture.service.0.matrix_checked.lock().await = Some(std::time::Instant::now());
+        for _ in 0..3 {
+            let proved = tokens.access_token().await.unwrap();
+            assert_eq!(proved.access_token, "original");
+            assert_eq!(proved.client_id, "synthetic-client");
+        }
+        assert_eq!(bearers(&server).await, ["Bearer original"]);
+        {
+            let mut slot = fixture.service.0.token_whoami.lock().unwrap();
+            let Some(TokenWhoami::Verified { expires_at, .. }) = slot.as_mut() else { panic!() };
+            assert!(*expires_at <= std::time::Instant::now() + std::time::Duration::from_secs(30));
+            *expires_at = std::time::Instant::now();
+        }
+        let (a, b, c) = tokio::join!(tokens.access_token(), tokens.access_token(), tokens.access_token());
+        for result in [a, b, c] {
+            assert_eq!(result.unwrap().access_token, "original");
+        }
+        assert_eq!(bearers(&server).await, ["Bearer original"; 2]);
+
+        // An automatic SDK retry changes the token during the proof. Require
+        // a stable request with the replacement before allowing cache hits.
+        fixture.service.invalidate_token_proof();
+        Mock::given(path(WHOAMI))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                "errcode":"M_UNKNOWN_TOKEN","error":"expired"
+            }))).with_priority(1).up_to_n_times(1).mount(&server).await;
+        assert_eq!(tokens.access_token().await.unwrap().access_token, "rotated");
+        tokens.access_token().await.unwrap();
+        assert_eq!(bearers(&server).await, ["Bearer original", "Bearer original", "Bearer original",
+            "Bearer rotated", "Bearer rotated"]);
+        fixture.service.retire();
+        assert!(fixture.service.0.token_whoami.lock().unwrap().is_none());
+        assert_eq!(tokens.access_token().await.unwrap_err().code, "matrix_account_changed");
+        assert_eq!(bearers(&server).await.len(), 5);
+        fixture.stop().await;
+    }
+
+    #[tokio::test]
+    async fn rotation_forced_refresh_failure_and_client_replacement() {
+        const NAME: &str = "hagency::backend::retirement_tests::management_whoami::rotation_forced_refresh_failure_and_client_replacement";
+        if isolated_case(NAME, "HAGENCY_WHOAMI_ROTATION_CHILD") { return; }
+        let (fixture, server, client, tokens) = setup().await;
+        tokens.access_token().await.unwrap();
+        client.oauth().refresh_access_token().await.unwrap();
+        assert_eq!(tokens.access_token().await.unwrap().access_token, "rotated");
+        tokens.access_token().await.unwrap();
+        assert_eq!(bearers(&server).await, ["Bearer original", "Bearer rotated"]);
+
+        Mock::given(path(WHOAMI))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "user_id":"@owner:test","device_id":"WRONG"
+            }))).with_priority(1).up_to_n_times(1).mount(&server).await;
+        assert_eq!(tokens.refresh_access_token().await.unwrap_err().code, "matrix_account_mismatch");
+        assert_eq!(bearers(&server).await.len(), 3);
+        assert!(fixture.service.0.token_whoami.lock().unwrap().is_none());
+        tokens.access_token().await.unwrap();
+        assert_eq!(tokens.refresh_access_token().await.unwrap().access_token, "rotated");
+        tokens.access_token().await.unwrap();
+        assert_eq!(bearers(&server).await, ["Bearer original", "Bearer rotated", "Bearer rotated",
+            "Bearer rotated", "Bearer rotated"]);
+
+        // Even reinstalling the identical SDK client advances the revision.
+        crate::sliding_sync::test_set_current_client(Some(client));
+        assert_eq!(tokens.access_token().await.unwrap_err().code, "matrix_account_changed");
+        assert_eq!(bearers(&server).await.len(), 5);
+        fixture.stop().await;
+    }
 }
