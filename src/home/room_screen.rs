@@ -3016,7 +3016,16 @@ impl RoomScreen {
                         tl.profile_drawn_since_last_update.remove(changed_indices.clone());
                         // log!("process_timeline_updates(): changed_indices: {changed_indices:?}, items len: {}\ncontent drawn: {:#?}\nprofile drawn: {:#?}", items.len(), tl.content_drawn_since_last_update, tl.profile_drawn_since_last_update);
                     }
-                    tl.replace_items(new_items);
+                    if !clear_cache && tl.system_update_groups.is_some()
+                        && can_keep_system_groups(tl.items.len(), new_items.len(), changed_indices, |i| {
+                            tl.items.get(i).into_iter().chain(new_items.get(i)).any(|item| item.as_event()
+                                .is_some_and(|event| is_groupable_system_update(event.content())))
+                        })
+                    {
+                        tl.items = new_items;
+                    } else {
+                        tl.replace_items(new_items);
+                    }
                     items_changed = true;
                     done_loading = true;
                 }
@@ -3314,7 +3323,7 @@ impl RoomScreen {
                 }
                 TimelineUpdate::LocalEchoProgress { new_items } => {
                     // we don't have to do anything except update the timeline items and redraw.
-                    tl.replace_items(new_items);
+                    tl.items = new_items;
                     portal_list.redraw(cx);
                 }
                 TimelineUpdate::SendFailedBeforeBeingQueued { message, replied_to } => {
@@ -5801,6 +5810,29 @@ struct TimelineUiState {
     /// The absolute deadline (ms since epoch) that `agent_chat_expiry_timer` is armed for.
     #[cfg(feature = "agent_chat")]
     agent_chat_expiry_deadline_millis: Option<u64>,
+}
+
+// With stable indices, a replacement cannot split, join or rename a group
+// unless either the previous or the new row is a groupable system event.
+fn can_keep_system_groups(
+    old_len: usize, new_len: usize, mut changed: Range<usize>, touches_system: impl FnMut(usize) -> bool,
+) -> bool {
+    let stable = old_len == new_len || (old_len < new_len && changed.start <= old_len && changed.end == new_len);
+    stable && changed.end <= new_len && !changed.any(touches_system)
+}
+
+#[cfg(test)]
+#[test]
+fn system_group_cache_only_checks_the_edited_rows_and_rejects_shifts() {
+    let mut checked = Vec::new();
+    assert!(can_keep_system_groups(5000, 5000, 4321..4323, |i| { checked.push(i); false }));
+    assert_eq!(checked, [4321, 4322]);
+    assert!(!can_keep_system_groups(8, 8, 2..6, |i| i == 4));
+    assert!(can_keep_system_groups(8, 10, 8..10, |_| false));
+    assert!(!can_keep_system_groups(8, 10, 8..10, |i| i == 9));
+    assert!(!can_keep_system_groups(8, 9, 3..4, |_| false));
+    assert!(!can_keep_system_groups(8, 7, 3..4, |_| false));
+    assert!(!can_keep_system_groups(8, 8, 3..usize::MAX, |_| false));
 }
 
 impl TimelineUiState {

@@ -7401,6 +7401,45 @@ pub struct BackwardsPaginateUntilEventRequest {
     pub current_tl_len: usize,
 }
 
+// Queue snapshots immediately so other producers' control messages can
+// never overtake them. Only coalesce the signal that wakes the UI tree.
+#[derive(Default)]
+struct ContentWake {
+    next: Option<Instant>,
+    pending: bool,
+}
+impl ContentWake {
+    const PERIOD: Duration = Duration::from_millis(33);
+
+    fn request(&mut self, now: Instant, urgent: bool) -> bool {
+        if !urgent && self.next.is_some_and(|next| next > now) {
+            self.pending = true;
+            return false;
+        }
+        self.pending = false;
+        self.next = Some(now + Self::PERIOD);
+        true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn timeline_content_wake_preserves_a_fixed_tail_and_immediate_controls() {
+    let mut wake = ContentWake::default();
+    let start = Instant::now();
+    assert!(wake.request(start, false));
+    for i in 1..33 {
+        assert!(!wake.request(start + Duration::from_millis(i), false));
+        assert!(wake.pending);
+        assert_eq!(wake.next, Some(start + ContentWake::PERIOD));
+    }
+    assert!(wake.request(start + ContentWake::PERIOD, false));
+    assert!(!wake.pending);
+    assert!(!wake.request(start + Duration::from_millis(34), false));
+    assert!(wake.request(start + Duration::from_millis(35), true));
+    assert!(!wake.pending);
+}
+
 /// Whether to enable verbose logging of all timeline diff updates.
 const LOG_TIMELINE_DIFFS: bool = cfg!(feature = "log_timeline_diffs");
 /// Whether to enable verbose logging of all room list service diff updates.
@@ -7491,6 +7530,7 @@ async fn timeline_subscriber_handler(
     pin_mut!(decryption_reports);
     // When to send the pending late-decryption refresh, if one is pending.
     let mut late_decryption_refresh_at: Option<Instant> = None;
+    let mut wake = ContentWake::default();
 
     loop { tokio::select! {
         // we should check for new requests before handling new timeline updates,
@@ -7587,6 +7627,11 @@ async fn timeline_subscriber_handler(
             }
         }
 
+        // Higher priority than a perpetually ready SDK stream.
+        _ = tokio::time::sleep_until(wake.next.unwrap_or_else(Instant::now)), if wake.pending => {
+            if wake.request(Instant::now(), false) { SignalToUI::set_ui_signal(); }
+        }
+
         // Handle updates to the actual timeline content.
         batch_opt = subscriber.next() => {
             let Some(batch) = batch_opt else { break };
@@ -7603,7 +7648,16 @@ async fn timeline_subscriber_handler(
             // How many items were pushed at the front (back pagination).
             let mut num_pushed_front = 0;
 
+            let mut urgent = target_event_id.is_some();
+            let local = |item: &Arc<TimelineItem>| item.as_event().is_some_and(|event| event.is_local_echo());
             for diff in batch {
+                urgent |= match &diff {
+                    VectorDiff::Set { index, value } => local(value) || timeline_items.get(*index).is_some_and(local),
+                    VectorDiff::PushBack { value } => local(value),
+                    VectorDiff::Append { values } => values.iter().any(local),
+                    // Includes pagination, resets and index shifts.
+                    _ => true,
+                };
                 num_updates += 1;
                 match diff {
                     VectorDiff::Append { values } => {
@@ -7757,7 +7811,7 @@ async fn timeline_subscriber_handler(
                 // (meaning the entire timeline needs to be re-drawn),
                 // but there is a virtual event at index 0 (e.g., a day divider).
                 // When that happens, we want the RoomScreen to treat this as if *all* events changed.
-                if index_of_first_change == 1 && timeline_items.front().and_then(|item| item.as_virtual()).is_some() {
+                if index_of_last_change == usize::MAX && index_of_first_change == 1 && timeline_items.front().and_then(|item| item.as_virtual()).is_some() {
                     index_of_first_change = 0;
                     clear_cache = true;
                 }
@@ -7806,7 +7860,9 @@ async fn timeline_subscriber_handler(
                                 return;
                             }
                         }
-                        SignalToUI::set_ui_signal();
+                        if wake.request(Instant::now(), urgent || is_progress_only) {
+                            SignalToUI::set_ui_signal();
+                        }
                     }
                 } else {
                     // Closed: our local items are updated above; remember to catch the UI up on reopen.
@@ -7855,6 +7911,7 @@ async fn timeline_subscriber_handler(
             break;
         }
     } }
+    if wake.pending { SignalToUI::set_ui_signal(); }
 
     error!("Error: unexpectedly ended timeline subscriber for room {room_id}, thread {thread_root_event_id:?}.");
 }
