@@ -35,9 +35,10 @@ use tokio::{
 };
 #[cfg(target_os = "ios")]
 use url::Url;
-use std::{borrow::Cow, cmp::{max, min}, future::Future, hash::{BuildHasherDefault, DefaultHasher}, iter::Peekable, ops::{Deref, DerefMut}, path::{Path, PathBuf}, sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, SystemTime}};
+use std::{borrow::Cow, cmp::{max, min}, future::Future, hash::BuildHasherDefault, iter::Peekable, ops::{Deref, DerefMut}, path::{Path, PathBuf}, sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, SystemTime}};
 use std::io;
 use hashbrown::{HashMap, HashSet};
+use rustc_hash::FxHasher;
 use crate::{
     app::AppStateAction, app_data_dir, cache_dir, avatar_cache::AvatarUpdate, event_preview::{BeforeText, TextPreview, text_preview_of_raw_timeline_event}, home::{
         add_room::KnockResultAction, invite_screen::{JoinRoomResultAction, LeaveRoomResultAction}, link_preview::LinkPreviewData, room_screen::{InviteResultAction, TimelineUpdate, index_of_event}, rooms_list::{self, InvitedRoomInfo, InviterInfo, JoinedRoomInfo, LatestEventPreview, RoomsListUpdate, enqueue_rooms_list_update}, rooms_list_header::RoomsListHeaderAction, send_status_indicator::{stringify_send_error, upload_percent}, tombstone_footer::SuccessorRoomDetails
@@ -3858,7 +3859,7 @@ pub(crate) fn room_members_reloaded(room_id: &RoomId) {
 
 
 /// A const-compatible hasher, used for `static` items containing `HashMap`s or `HashSet`s.
-type ConstHasher = BuildHasherDefault<DefaultHasher>;
+type ConstHasher = BuildHasherDefault<FxHasher>;
 
 /// Information about all joined rooms that our client currently know about.
 /// We use a `HashMap` for O(1) lookups, as this is accessed frequently (e.g. every timeline update).
@@ -5686,6 +5687,11 @@ async fn room_list_service_loop(room_list_service: Arc<RoomListService>) -> Resu
     let mut subscribed_rooms: HashSet<OwnedRoomId, ConstHasher> = HashSet::default();
     let current_user_id = current_user_id();
 
+    // The previous session's rooms are still loaded if it ended without a full logout, e.g., an expired token.
+    ALL_JOINED_ROOMS.lock().unwrap().clear();
+    enqueue_rooms_list_update(RoomsListUpdate::ClearRooms);
+    enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(VecDiff::Clear));
+
     pin_mut!(room_diff_stream);
     let mut updates = room_list_service.client().subscribe_to_all_room_updates();
     let mut fallback = tokio::time::interval(Duration::from_secs(2));
@@ -5745,33 +5751,39 @@ async fn room_list_service_loop(room_list_service: Arc<RoomListService>) -> Resu
             match diff {
                 VectorDiff::Append { values: new_rooms }
                 | VectorDiff::Reset { values: new_rooms } => {
-                    // Append and Reset are identical, except for Reset first clears all rooms.
+                    // Append and Reset are identical, except that Reset replaces the list instead of adding to it.
                     let _num_new_rooms = new_rooms.len();
+                    let mut old_rooms: HashMap<OwnedRoomId, RoomListServiceRoomInfo, ConstHasher> = HashMap::default();
                     if is_reset {
                         if LOG_ROOM_LIST_DIFFS { log!("room_list: diff Reset, old length {}, new length {}", all_known_rooms.len(), new_rooms.len()); }
-                        // Iterate manually so we can know which rooms are being removed.
-                        while let Some(room) = all_known_rooms.pop_back() {
-                            remove_room(&room);
-                        }
-                        // ALL_JOINED_ROOMS should already be empty due to successive calls to `remove_room()`,
-                        // so this is just a sanity check.
-                        ALL_JOINED_ROOMS.lock().unwrap().clear();
-                        enqueue_rooms_list_update(RoomsListUpdate::ClearRooms);
-                        enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(VecDiff::Clear));
+                        // The SDK sends the whole list again whenever we fall behind on its updates,
+                        // so most of these rooms are ones we already have, and those stay loaded.
+                        old_rooms.extend(
+                            std::mem::take(&mut all_known_rooms)
+                                .into_iter()
+                                .map(|room| (room.room_id.clone(), room)),
+                        );
                     } else {
                         if LOG_ROOM_LIST_DIFFS { log!("room_list: diff Append, old length {}, adding {} new items", all_known_rooms.len(), _num_new_rooms); }
                     }
 
-                    // Parallelize creating each room's RoomListServiceRoomInfo and adding that new room.
-                    // We combine `from_room` and `add_new_room` into a single async task per room.
+                    // Parallelize creating each room's RoomListServiceRoomInfo and adding/updating that room.
                     // We limit concurrency to ensure that the CPUs don't get flooded by a huge initial sync.
                     let new_room_infos: Vec<RoomListServiceRoomInfo> = stream::iter(
-                        new_rooms.into_iter().map(|room| async {
-                            let room_info = RoomListServiceRoomInfo::from_room(room.into_inner(), &current_user_id, false).await;
-                            if let Err(e) = add_new_room(&room_info, &room_list_service).await {
-                                error!("Failed to add new room: {:?} ({}); error: {:?}", room_info.display_name, room_info.room_id, e);
+                        new_rooms.into_iter().map(|room| {
+                            let old_room = old_rooms.remove(room.room_id());
+                            async {
+                                let room_info = RoomListServiceRoomInfo::from_room(room.into_inner(), &current_user_id, old_room.is_some()).await;
+                                let result = match old_room {
+                                    // We may have missed updates to a room we already have, so we check it for changes.
+                                    Some(old_room) => update_room(&old_room, &room_info, &room_list_service).await,
+                                    None => add_new_room(&room_info, &room_list_service).await,
+                                };
+                                if let Err(e) = result {
+                                    error!("Failed to add/update room: {:?} ({}); error: {:?}", room_info.display_name, room_info.room_id, e);
+                                }
+                                room_info
                             }
-                            room_info
                         })
                     ).buffered(*MAX_CONCURRENCY).collect().await;
 
@@ -5779,12 +5791,21 @@ async fn room_list_service_loop(room_list_service: Arc<RoomListService>) -> Resu
                     let room_ids = new_room_infos.iter()
                         .map(|r| r.room_id.clone())
                         .collect::<Vec<_>>();
-                    if !room_ids.is_empty() {
+                    if is_reset {
+                        // Any old rooms left over aren't in the new list.
+                        for room in old_rooms.values() {
+                            remove_room(room);
+                        }
+                        // Replacing the order in one update means the rooms list never sees an empty one.
+                        enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(
+                            VecDiff::Reset { values: room_ids }
+                        ));
+                    } else if !room_ids.is_empty() {
                         enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(
                             VecDiff::Append { values: room_ids }
                         ));
-                        all_known_rooms.extend(new_room_infos);
                     }
+                    all_known_rooms.extend(new_room_infos);
                 }
                 VectorDiff::Clear => {
                     if LOG_ROOM_LIST_DIFFS { log!("room_list: diff Clear"); }
@@ -6038,6 +6059,10 @@ async fn update_room(
                 }
                 RoomState::Invited => {
                     log!("update_room(): adding new Invited room: {:?} ({new_room_id})", new_room.display_name);
+                    // We can get re-invited without ever seeing that we left, so the joined room has to go first.
+                    if old_room.state == RoomState::Joined {
+                        remove_room(old_room);
+                    }
                     return add_new_room(new_room, room_list_service).await;
                 }
                 RoomState::Knocked => {

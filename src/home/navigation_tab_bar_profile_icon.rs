@@ -6,7 +6,6 @@ use makepad_widgets::*;
 use matrix_sdk::ruma::{OwnedMxcUri, OwnedUserId};
 use super::get_own_profile;
 use crate::{
-    avatar_cache,
     login::login_screen::LoginAction,
     logout::logout_confirm_modal::LogoutAction,
     profile::{
@@ -151,18 +150,17 @@ impl Widget for ProfileIcon {
             self.own_profile = get_own_profile(cx);
         }
 
-        // A UI Signal indicates that a user profile or avatar may have been updated.
+        // A UI Signal indicates that a user profile or avatar may have been updated
+        // (top-level `App` drains the profile and avatar queues before widgets see `Signal`).
         if let Event::Signal = event {
             let mut needs_redraw = false;
             // Refetch our profile if we don't have it yet.
             if self.own_profile.is_none() {
-                user_profile_cache::process_user_profile_updates(cx);
                 self.own_profile = get_own_profile(cx);
                 needs_redraw = self.own_profile.is_some();
             }
-            // If we're waiting for an avatar image, process avatar updates.
+            // If we're waiting for an avatar image, pick it up from the cache.
             if let Some(p) = self.own_profile.as_mut() && p.avatar_state.uri().is_some() {
-                avatar_cache::process_avatar_updates(cx);
                 let new_data = p.avatar_state.update_from_cache(cx);
                 needs_redraw |= new_data.is_some();
                 if new_data.is_some() {

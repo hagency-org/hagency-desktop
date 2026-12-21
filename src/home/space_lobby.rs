@@ -8,7 +8,8 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
 use imbl::Vector;
 use makepad_widgets::*;
@@ -1200,12 +1201,6 @@ impl Widget for SpaceLobbyScreen {
             !handled
         });
         cx.extend_actions(inner_actions);
-
-        // Handle Signal events for avatar cache updates
-        if let Event::Signal = event {
-            // Process any pending avatar updates
-            avatar_cache::process_avatar_updates(cx);
-        }
 
         if let Event::Actions(actions) = event {
             for action in actions {

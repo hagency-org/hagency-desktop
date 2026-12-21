@@ -10552,6 +10552,7 @@ dependencies = [
  "robius-web-auth-session",
  "ruma",
  "rusqlite",
+ "rustc-hash",
  "same-file",
  "sanitize-filename",
  "serde",

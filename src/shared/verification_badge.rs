@@ -2,7 +2,11 @@ use crate::theme::Snapshot as ThemeSnapshot;
 use makepad_widgets::*;
 use matrix_sdk::encryption::VerificationState;
 
-use crate::{sliding_sync::get_client, verification::VerificationStateAction};
+use crate::{
+    shared::lazy_view::LazyViewWidgetExt,
+    sliding_sync::get_client,
+    verification::VerificationStateAction,
+};
 
 
 // First, define the verification icons component layout
@@ -112,9 +116,9 @@ script_mod! {
             align: Align{ x: 1.0, y: 0 }
             width: Fit, height: Fit
 
-            icon_yes := mod.widgets.IconYes {}
-            icon_no := mod.widgets.IconNo {}
-            icon_unk := mod.widgets.IconUnk {}
+            icon_yes := LazyView { template: mod.widgets.IconYes { visible: true } }
+            icon_no := LazyView { template: mod.widgets.IconNo { visible: true } }
+            icon_unk := LazyView { template: mod.widgets.IconUnk { visible: true } }
         }
     }
 }
@@ -180,9 +184,9 @@ impl VerificationBadge {
             VerificationState::Verified => (true, false, false),
         };
 
-        self.view(cx, ids!(icon_yes)).set_visible(cx, yes);
-        self.view(cx, ids!(icon_no)).set_visible(cx, no);
-        self.view(cx, ids!(icon_unk)).set_visible(cx, unk);
+        self.lazy_view(cx, ids!(icon_yes)).set_visible(cx, yes);
+        self.lazy_view(cx, ids!(icon_no)).set_visible(cx, no);
+        self.lazy_view(cx, ids!(icon_unk)).set_visible(cx, unk);
         self.redraw(cx);
     }
 }

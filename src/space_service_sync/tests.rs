@@ -125,7 +125,7 @@ fn only_a_change_of_which_children_a_space_has_is_a_change_of_its_children() {
     let space_id: OwnedRoomId = "!space:test".try_into().unwrap();
     let chain = ParentChain::new();
     let (requests, _requests_rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut known = HashSet::new();
+    let mut known = HashSet::default();
     let mut all = Vector::from(vec![space_room("!a:test", false, 1), space_room("!b:test", false, 1)]);
     let mut sets = space_children_to_hash_sets(&all);
     let same = |old: &(Arc<HashSet<OwnedRoomId>>, Arc<HashSet<OwnedRoomId>>), new: &(Arc<HashSet<OwnedRoomId>>, Arc<HashSet<OwnedRoomId>>)|

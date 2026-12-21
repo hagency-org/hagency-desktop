@@ -190,9 +190,6 @@ impl ScriptHook for Avatar {
 
 impl Widget for Avatar {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        if self.display_state == AvatarDisplayState::Members && matches!(event, Event::Signal) {
-            avatar_cache::process_avatar_updates(cx);
-        }
         self.view.handle_event(cx, event, scope);
 
         // A loading tile's Image is hidden and has no draw area to invalidate yet.

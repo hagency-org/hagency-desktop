@@ -47,7 +47,7 @@ use ruma::{OwnedUserId, api::client::receipt::create_receipt::v3::ReceiptType, e
 
 use matrix_sdk_ui::sync_service::State;
 use crate::{
-    app::{AppStateAction, SelectedRoom}, avatar_cache, event_preview::{plaintext_body_of_timeline_item, text_preview_of_encrypted_message, text_preview_of_member_profile_change, text_preview_of_other_message_like, text_preview_of_other_state, text_preview_of_room_membership_change, text_preview_of_timeline_item}, home::{edited_indicator::EditedIndicatorWidgetRefExt, link_preview::{LinkPreviewCache, LinkPreviewRef, LinkPreviewWidgetRefExt}, loading_pane::LoadingPaneWidgetExt, room_image_viewer::{fetch_full_image_for_viewer, get_image_name_and_filesize}, rooms_list::{RoomsListAction, RoomsListRef}, rooms_list_header::RoomsListHeaderAction, tombstone_footer::SuccessorRoomDetails}, media_cache::{MediaCache, MediaCacheEntry}, profile::{
+    app::{AppStateAction, SelectedRoom}, event_preview::{plaintext_body_of_timeline_item, text_preview_of_encrypted_message, text_preview_of_member_profile_change, text_preview_of_other_message_like, text_preview_of_other_state, text_preview_of_room_membership_change, text_preview_of_timeline_item}, home::{edited_indicator::EditedIndicatorWidgetRefExt, link_preview::{LinkPreviewCache, LinkPreviewRef, LinkPreviewWidgetRefExt}, loading_pane::LoadingPaneWidgetExt, room_image_viewer::{fetch_full_image_for_viewer, get_image_name_and_filesize}, rooms_list::{RoomsListAction, RoomsListRef}, rooms_list_header::RoomsListHeaderAction, tombstone_footer::SuccessorRoomDetails}, media_cache::{MediaCache, MediaCacheEntry}, profile::{
         user_profile::{ShowUserProfileAction, UserProfile, UserProfileAndRoomId, UserProfilePaneAction, UserProfilePaneInfo, UserProfileSlidingPaneRef, UserProfileSlidingPaneWidgetExt},
         user_profile_cache,
     },
@@ -72,6 +72,7 @@ use crate::{
         jump_to_bottom_button::{
             JumpToBottomButtonRef, JumpToBottomButtonWidgetExt, UnreadMessageCount, SCROLL_TO_BOTTOM_SPEED,
         },
+        lazy_view::{LazyViewRef, LazyViewWidgetExt, LazyViewWidgetRefExt},
         popup_list::{PopupKind, enqueue_popup_notification},
         restore_status_view::RestoreStatusViewWidgetExt,
         room_input_popup_menu::{
@@ -435,7 +436,7 @@ script_mod! {
                 timestamp := Timestamp {
                     margin: Inset{ top: 5.9 }
                 }
-                tsp_sign_indicator := TspSignIndicator { }
+                tsp_sign_indicator := LazyView { template: TspSignIndicator { visible: true } }
             }
 
             content := View {
@@ -484,7 +485,7 @@ script_mod! {
                 agent_usage := UsageSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 link_preview_view := mod.widgets.LinkPreview {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 download_section := DownloadSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                edited_indicator := EditedIndicator {}
+                edited_indicator := LazyView { template: EditedIndicator { visible: true } }
                 delivery_status := View {
                     width: Fill,
                     height: Fit
@@ -493,7 +494,7 @@ script_mod! {
                     avatar_row := mod.widgets.AvatarRow {}
                     send_status_indicator := mod.widgets.SendStatusIndicator {}
                 }
-                thread_root_summary := mod.widgets.ThreadRootSummary {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true width: Fill{max: mod.widgets.RINX_READING_WIDTH} } }
             }
         }
     }
@@ -501,7 +502,7 @@ script_mod! {
     let MobileMessageProfile = View {
         width: 40 height: Fit flow: Down spacing: 3
         avatar := MobileAvatar {width: 40 height: 40}
-        tsp_sign_indicator := TspSignIndicator {}
+        tsp_sign_indicator := LazyView { template: TspSignIndicator { visible: true } }
     }
     let MobileMessageContent = View {
         width: 250 height: Fit flow: Down spacing: 4
@@ -539,16 +540,16 @@ script_mod! {
             agent_usage := UsageSlot {}
             link_preview_view := mod.widgets.LinkPreview {font_size: mod.widgets.MOBILE_MESSAGE_FONT_SIZE}
             download_section := DownloadSlot {}
-            edited_indicator := EditedIndicator {}
+            edited_indicator := LazyView { template: EditedIndicator { visible: true } }
         }
-        mobile_reply_preview := mod.widgets.MobileRepliedToMessage {}
+        mobile_reply_preview := LazyView { template: mod.widgets.MobileRepliedToMessage { visible: true } }
         View {
             width: Fill height: Fit flow: Right
             reaction_list := mod.widgets.ReactionList {}
             avatar_row := mod.widgets.AvatarRow {}
             send_status_indicator := mod.widgets.SendStatusIndicator {}
         }
-        thread_root_summary := mod.widgets.ThreadRootSummary {}
+        thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
     }
     mod.widgets.MobileMessage = mod.widgets.MessageBase {
         mobile_bubble: true
@@ -584,7 +585,7 @@ script_mod! {
         margin: Inset{top: 4.5}
         avatar := Avatar {width: 32, height: 32}
         timestamp := Timestamp {margin: Inset{top: 5.9}}
-        tsp_sign_indicator := TspSignIndicator {}
+        tsp_sign_indicator := LazyView { template: TspSignIndicator { visible: true } }
     }
     mod.widgets.OwnMessage = mod.widgets.MessageBase {
         mobile_bubble: true
@@ -647,15 +648,15 @@ script_mod! {
             }
         }
         download_section := DownloadSlot {}
-        edited_indicator := EditedIndicator {}
-        mobile_reply_preview := mod.widgets.MobileRepliedToMessage {}
+        edited_indicator := LazyView { template: EditedIndicator { visible: true } }
+        mobile_reply_preview := LazyView { template: mod.widgets.MobileRepliedToMessage { visible: true } }
         View {
             width: Fill height: Fit flow: Right
             reaction_list := mod.widgets.ReactionList {}
             avatar_row := mod.widgets.AvatarRow {}
             send_status_indicator := mod.widgets.SendStatusIndicator {}
         }
-        thread_root_summary := mod.widgets.ThreadRootSummary {}
+        thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
     }
     mod.widgets.MobileImageMessage = mod.widgets.MessageBase {
         mobile_media: true
@@ -735,7 +736,7 @@ script_mod! {
                 timestamp := Timestamp {
                     margin: Inset{top: 2.5}
                 }
-                tsp_sign_indicator := TspSignIndicator { }
+                tsp_sign_indicator := LazyView { template: TspSignIndicator { visible: true } }
             }
             content := View {
                 width: Fill,
@@ -767,7 +768,7 @@ script_mod! {
                 agent_usage := UsageSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 link_preview_view := mod.widgets.LinkPreview {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 download_section := DownloadSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                edited_indicator := EditedIndicator {}
+                edited_indicator := LazyView { template: EditedIndicator { visible: true } }
                 delivery_status := View {
                     width: Fill,
                     height: Fit
@@ -776,7 +777,7 @@ script_mod! {
                     avatar_row := mod.widgets.AvatarRow {}
                     send_status_indicator := mod.widgets.SendStatusIndicator {}
                 }
-                thread_root_summary := mod.widgets.ThreadRootSummary {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true width: Fill{max: mod.widgets.RINX_READING_WIDTH} } }
             }
         }
     }
@@ -813,7 +814,7 @@ script_mod! {
                 timestamp := Timestamp {
                     margin: Inset{ top: 5.9 }
                 }
-                tsp_sign_indicator := TspSignIndicator { }
+                tsp_sign_indicator := LazyView { template: TspSignIndicator { visible: true } }
             }
 
             content := View {
@@ -861,7 +862,7 @@ script_mod! {
                     }
                 }
                 download_section := DownloadSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                edited_indicator := EditedIndicator {}
+                edited_indicator := LazyView { template: EditedIndicator { visible: true } }
                 delivery_status := View {
                     width: Fill,
                     height: Fit,
@@ -870,7 +871,7 @@ script_mod! {
                     avatar_row := mod.widgets.AvatarRow {}
                     send_status_indicator := mod.widgets.SendStatusIndicator {}
                 }
-                thread_root_summary := mod.widgets.ThreadRootSummary {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true width: Fill{max: mod.widgets.RINX_READING_WIDTH} } }
             }
         }
     }
@@ -902,7 +903,7 @@ script_mod! {
                 timestamp := Timestamp {
                     margin: Inset{top: 2.5}
                 }
-                tsp_sign_indicator := TspSignIndicator { }
+                tsp_sign_indicator := LazyView { template: TspSignIndicator { visible: true } }
             }
             content := View {
                 width: Fill,
@@ -933,7 +934,7 @@ script_mod! {
                     }
                 }
                 download_section := DownloadSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                edited_indicator := EditedIndicator {}
+                edited_indicator := LazyView { template: EditedIndicator { visible: true } }
                 delivery_status := View {
                     width: Fill,
                     height: Fit,
@@ -942,7 +943,7 @@ script_mod! {
                     avatar_row := mod.widgets.AvatarRow {}
                     send_status_indicator := mod.widgets.SendStatusIndicator {}
                 }
-                thread_root_summary := mod.widgets.ThreadRootSummary {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true width: Fill{max: mod.widgets.RINX_READING_WIDTH} } }
             }
         }
     }
@@ -2311,13 +2312,6 @@ impl Widget for RoomScreen {
 
         if let Event::Signal = event {
             self.process_timeline_updates(cx, &portal_list);
-
-            // Ideally we would do this elsewhere on the main thread, because it's not room-specific,
-            // but it doesn't hurt to do it here.
-            // TODO: move this up a layer to something higher in the UI tree,
-            //       and wrap it in a `if let Event::Signal` conditional.
-            user_profile_cache::process_user_profile_updates(cx);
-            avatar_cache::process_avatar_updates(cx);
         }
 
         if self.tl_state.is_some() && !matches!(event, Event::Draw(_)) {
@@ -7128,12 +7122,13 @@ fn populate_message_view(
             item_id,
         );
         populate_read_receipts(&item, cx, timeline_kind, event_tl_item);
-        let mobile_reply = item.widget(cx, ids!(mobile_reply_preview));
+        let mobile_reply = item.lazy_view(cx, ids!(mobile_reply_preview));
         let in_reply_to = msg_like_content.in_reply_to.as_ref();
         let reply = if mobile_reply.is_empty() {
             message_card_slot(cx, &item, ids!(quote_slot), in_reply_to.is_some())
         } else {
-            Some(mobile_reply)
+            mobile_reply.set_visible(cx, in_reply_to.is_some());
+            in_reply_to.is_some().then(|| mobile_reply.content())
         };
         let is_reply_fully_drawn = reply.is_none_or(|reply| {
             draw_replied_to_message(
@@ -7401,7 +7396,7 @@ fn populate_message_view(
 
     // Set the "edited" indicator if this message was edited, otherwise hide it
     // (this widget may be reused for a non-edited message at the same row).
-    let edited_indicator = item.edited_indicator(cx, ids!(edited_indicator));
+    let edited_indicator = item.lazy_view(cx, ids!(edited_indicator));
     if msg_like_content.as_message().is_some_and(|m| m.is_edited()) {
         #[cfg(feature = "agent_chat")]
         let streaming = crate::agent_chat::reply::event_is_live(event_tl_item)
@@ -7409,19 +7404,24 @@ fn populate_message_view(
             && crate::agent_chat::agents::is_agent_localpart(event_tl_item.sender().localpart());
         #[cfg(not(feature = "agent_chat"))]
         let streaming = false;
-        if streaming { edited_indicator.hide(cx); }
-        else { edited_indicator.set_latest_edit(cx, event_tl_item); }
+        if streaming {
+            edited_indicator.set_visible(cx, false);
+        } else {
+            edited_indicator.set_visible(cx, true);
+            edited_indicator.content().as_edited_indicator().set_latest_edit(cx, event_tl_item);
+        }
     } else {
-        edited_indicator.hide(cx);
+        edited_indicator.set_visible(cx, false);
     }
 
     #[cfg(feature = "tsp")] {
         use crate::tsp::{message_signature::timeline_signature, tsp_sign_indicator::TspSignIndicatorWidgetRefExt};
-        let indicator = item.tsp_sign_indicator(cx, ids!(profile.tsp_sign_indicator));
+        let indicator = item.lazy_view(cx, ids!(profile.tsp_sign_indicator));
         if let Some(state) = tsp_body_visible.then(|| timeline_signature(event_tl_item, msg_like_content)).flatten() {
-            indicator.show_with_state(cx, state);
+            indicator.set_visible(cx, true);
+            indicator.content().as_tsp_sign_indicator().show_with_state(cx, state);
         } else {
-            indicator.hide(cx);
+            indicator.set_visible(cx, false);
         }
     }
 
@@ -8538,7 +8538,7 @@ fn populate_thread_root_summary(
     fetched_thread_summaries: &HashMap<OwnedEventId, FetchedThreadSummary>,
     pending_thread_summary_fetches: &mut HashSet<OwnedEventId>,
 ) -> bool {
-    let thread_summary_view = item.view(cx, ids!(thread_root_summary));
+    let thread_summary_view = item.lazy_view(cx, ids!(thread_root_summary));
     thread_summary_view.set_visible(cx, false); // hide by default
     let fully_drawn: bool;
 
@@ -8621,9 +8621,10 @@ fn populate_thread_root_summary(
         1 => Cow::Borrowed(crate::i18n::tr("1 reply")),
         n => Cow::Owned(crate::i18n::format("{n} replies", &[("n", (n).to_string())]))
     };
-    item.label(cx, ids!(thread_summary_count))
+    let summary_content = thread_summary_view.content();
+    summary_content.label(cx, ids!(thread_summary_count))
         .set_text(cx, &replies_count_text);
-    item.html(cx, ids!(thread_summary_latest))
+    summary_content.html(cx, ids!(thread_summary_latest))
         .set_text(cx, &latest_preview);
     fully_drawn
 }
@@ -9124,8 +9125,9 @@ pub struct Message {
     view: View,
     #[apply_default]
     animator: Animator,
-    /// The floating hover toolbar; not part of `view`'s flow.
-    #[live] hover_toolbar: WidgetRef,
+    /// The floating hover toolbar template; built lazily on first hover so non-hovered rows pay zero widget cost.
+    #[live] hover_toolbar: Option<crate::LivePtr>,
+    #[rust] hover_toolbar_widget: WidgetRef,
 
     #[rust]
     details: Option<MessageDetails>,
@@ -9156,13 +9158,19 @@ pub struct Message {
 
     // Belowhere: cached references to child widgets, for efficiency.
     #[rust] replied_to_message_view: Option<CollapsiblePreviewRef>,
-    #[rust] thread_root_summary_view: Option<ViewRef>,
+    #[rust] thread_root_summary_view: Option<LazyViewRef>,
     #[rust] send_status_indicator: Option<SendStatusIndicatorRef>,
 }
 
 impl ScriptHook for Message {
-    fn on_after_apply(&mut self, vm: &mut ScriptVm, _: &Apply, _: &mut Scope, _: ScriptValue) {
+    fn on_after_apply(&mut self, vm: &mut ScriptVm, apply: &Apply, scope: &mut Scope, _: ScriptValue) {
         self.appearance = crate::theme::snapshot_for_vm(vm);
+        if apply.is_reload()
+            && !self.hover_toolbar_widget.is_empty()
+            && let Some(template) = self.hover_toolbar
+        {
+            self.hover_toolbar_widget.script_apply(vm, apply, scope, template);
+        }
     }
 
     fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
@@ -9196,7 +9204,7 @@ impl Widget for Message {
         let claim_before = event.pointer_claimed_area();
         self.track_toolbar_hover(cx, event, claim_before);
         if self.is_toolbar_shown {
-            self.hover_toolbar.handle_event(cx, event, scope);
+            self.hover_toolbar_widget.handle_event(cx, event, scope);
         }
 
         let Some(d) = self.details.as_ref() else { return };
@@ -9400,7 +9408,7 @@ impl Widget for Message {
             }
 
             if self.is_toolbar_shown
-                && let Some((button, rect)) = self.hover_toolbar.as_message_hover_toolbar().clicked(cx, actions)
+                && let Some((button, rect)) = self.hover_toolbar_widget.as_message_hover_toolbar().clicked(cx, actions)
             {
                 self.on_toolbar_click(cx, button, rect);
             }
@@ -9582,7 +9590,7 @@ impl Widget for Message {
         cx.update_area_refs(previous_area, self.view.area());
         if self.is_toolbar_shown && step.is_done() {
             let message_rect = self.view.area().rect(cx);
-            self.hover_toolbar.as_message_hover_toolbar().draw_over(cx, scope, message_rect);
+            self.hover_toolbar_widget.as_message_hover_toolbar().draw_over(cx, scope, message_rect);
         }
         step
     }
@@ -9628,10 +9636,10 @@ impl Message {
         if let Some(reply) = &self.replied_to_message_view {
             return reply.clone();
         }
-        let mobile_reply = self.view.widget(cx, ids!(mobile_reply_preview));
+        let mobile_reply = self.view.lazy_view(cx, ids!(mobile_reply_preview));
         let reply = if mobile_reply.is_empty() {
             self.view.widget(cx, ids!(quote_slot.card))
-        } else { mobile_reply }.as_collapsible_preview();
+        } else { mobile_reply.content() }.as_collapsible_preview();
         if !reply.is_empty() { self.replied_to_message_view = Some(reply.clone()); }
         reply
     }
@@ -9659,7 +9667,7 @@ impl Message {
             card.visible() && card.area().clipped_rect(cx).contains(abs)
         });
         in_card
-            || (self.is_toolbar_shown && self.hover_toolbar.as_message_hover_toolbar().contains(cx, abs))
+            || (self.is_toolbar_shown && self.hover_toolbar_widget.as_message_hover_toolbar().contains(cx, abs))
             || self
                 .view
                 .widget(cx, ids!(reaction_list)).as_reaction_list().contains_button(cx, abs)
@@ -9713,11 +9721,13 @@ impl Message {
 
     fn set_toolbar_shown(&mut self, cx: &mut Cx, shown: bool, abilities: MessageAbilities) {
         if shown == self.is_toolbar_shown { return; }
-        let toolbar = self.hover_toolbar.as_message_hover_toolbar();
         if shown {
-            toolbar.apply_abilities(cx, abilities);
-        } else {
-            toolbar.clear_tooltips(cx);
+            if self.hover_toolbar_widget.is_empty() {
+                self.hover_toolbar_widget = crate::widget_ref_from_live_ptr(cx, self.hover_toolbar);
+            }
+            self.hover_toolbar_widget.as_message_hover_toolbar().apply_abilities(cx, abilities);
+        } else if !self.hover_toolbar_widget.is_empty() {
+            self.hover_toolbar_widget.as_message_hover_toolbar().clear_tooltips(cx);
         }
         self.is_toolbar_shown = shown;
         self.redraw(cx);
@@ -9739,11 +9749,11 @@ impl Message {
 
     fn thread_root_summary_view(&mut self, cx: &mut Cx) -> ViewRef {
         if let Some(view) = &self.thread_root_summary_view {
-            return view.clone();
+            return view.content().as_view();
         }
-        let view = self.view(cx, ids!(thread_root_summary));
+        let view = self.lazy_view(cx, ids!(thread_root_summary));
         self.thread_root_summary_view = Some(view.clone());
-        view
+        view.content().as_view()
     }
 
     fn send_status_indicator(&mut self, cx: &mut Cx) -> SendStatusIndicatorRef {
@@ -9781,8 +9791,8 @@ impl Message {
         }
 
         // Abilities can change in place, e.g., when a local echo is sent.
-        if self.is_toolbar_shown {
-            self.hover_toolbar.as_message_hover_toolbar().apply_abilities(cx, details.abilities);
+        if self.is_toolbar_shown && !self.hover_toolbar_widget.is_empty() {
+            self.hover_toolbar_widget.as_message_hover_toolbar().apply_abilities(cx, details.abilities);
         }
         self.details = Some(details);
         self.is_own = event_tl_item.is_own();
@@ -10277,6 +10287,29 @@ mod desktop_information_columns_tests {
         assert!(message.page_flip(&cx, ids!(content.gitfab_stage_card)).has_page(id!(card)));
         assert!(message_card_slot(&mut cx, &message, ids!(content.gitfab_stage_card), false).is_some());
         assert!(message_card_slot(&mut cx, &message, ids!(content.gitfab_stage_card), false).is_none());
+
+        for lazy in [
+            ids!(edited_indicator).as_slice(),
+            ids!(profile.tsp_sign_indicator).as_slice(),
+            ids!(content.thread_root_summary).as_slice(),
+        ] {
+            let slot = message.lazy_view(&cx, lazy);
+            assert!(slot.content().is_empty(), "lazy slot {lazy:?} should stay unbuilt until shown");
+            slot.set_visible(&mut cx, false);
+            assert!(slot.content().is_empty());
+        }
+        assert!(
+            message.borrow::<Message>().unwrap().hover_toolbar_widget.is_empty(),
+            "hover_toolbar should stay unbuilt until first hover"
+        );
+        let own = cx.with_vm(|vm| {
+            let value = script_eval!(vm, { mod.widgets.OwnMessage {} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        assert!(
+            own.lazy_view(&cx, ids!(mobile_reply_preview)).content().is_empty(),
+            "mobile_reply_preview should stay unbuilt on non-reply OwnMessage"
+        );
     }
     #[test]
     fn real_desktop_room_draw_keeps_timeline_and_input_beside_information() {

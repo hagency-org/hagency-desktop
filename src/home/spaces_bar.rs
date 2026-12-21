@@ -5,7 +5,8 @@
 //! 1. a narrow vertical strip, when in Desktop (widescreen) mode,
 //! 2. a wide, short horizontal strip, when in Mobile (narrowscreen) mode.
 
-use std::{borrow::Cow, collections::HashMap};
+use std::borrow::Cow;
+use rustc_hash::FxHashMap as HashMap;
 
 use indexmap::IndexMap;
 
@@ -687,7 +688,7 @@ impl SpacesBar {
         // The matrix SDK frequently issues `Clear` + `Append` updates in one batch,
         // so we optimize for that. One thing we do is save avatars across a Clear + Append
         // to avoid briefly flickering between the placeholder text avatar and the space's real avatar image.
-        let mut cleared_space_avatars: HashMap<OwnedRoomId, FetchedRoomAvatar> = HashMap::new();
+        let mut cleared_space_avatars: HashMap<OwnedRoomId, FetchedRoomAvatar> = HashMap::default();
 
         let mut num_updates: usize = 0;
         let mut should_regenerate_displayed_spaces = false;
