@@ -153,6 +153,31 @@ mod tests {
     }
 
     #[test]
+    fn apple_fonts_theme_builds_share_packed_resources() {
+        use makepad_widgets::makepad_platform::script::res::CxScriptResourceData;
+        if !article_makepad::apple_fonts::installed() { return; }
+        let resources = || {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.with_vm(|vm| {
+                makepad_widgets::theme_mod(vm);
+                script_eval!(vm, { mod.theme = mod.themes.light });
+                install_over_theme_builds(vm);
+                install_over_theme_builds(vm);
+            });
+            let resources = cx.script_data.resources.resources.borrow();
+            resources.iter().filter_map(|r| {
+                if r.abs_path.starts_with("apple-system-font://")
+                    && let CxScriptResourceData::Loaded(bytes) = &r.data
+                { Some(bytes.clone()) } else { None }
+            }).collect::<Vec<_>>()
+        };
+        let first = resources();
+        let second = resources();
+        assert_eq!((first.len(), second.len()), (2, 2));
+        assert!(first.iter().zip(&second).all(|(a, b)| Rc::ptr_eq(a, b)));
+    }
+
+    #[test]
     fn apple_fonts_respect_explicit_monospaced_theme() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let style = cx.with_vm(|vm| {

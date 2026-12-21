@@ -21,16 +21,10 @@ const REGULAR: &str = "PingFangSC-Regular";
 const SEMIBOLD: &str = "PingFangSC-Semibold";
 
 pub fn install(vm: &mut ScriptVm) {
-    // Resolve both weights before changing any families. Missing system assets
-    // leave the existing cross-platform theme usable, including CJK and emoji.
-    let faces = [REGULAR, SEMIBOLD].map(|name| system_face_resource(vm, name));
-    let [Ok(regular), Ok(semibold)] = faces else {
-        log!(
-            "PingFang unavailable; keeping bundled fonts: {:?}",
-            faces.map(|face| face.err())
-        );
-        return;
-    };
+    // Resolve only weights used by a proportional role. Stage all changes
+    // so a missing system asset leaves the original fallback families intact.
+    let mut replacements = Vec::new();
+    let mut weights = [None, None];
     // widgets_mod selects the light/dark base before registering widgets.
     // Declare both bases so the chosen appearance inherits the same fonts.
     // A stylesheet's later explicit font choice (e.g. mono) still wins.
@@ -52,12 +46,12 @@ pub fn install(vm: &mut ScriptVm) {
         seen.push(theme);
         let code = vm.bx.heap.value(theme, id!(font_code).into(), NoTrap);
         let code = TextStyle::script_from_value(vm, code);
-        for (role, resource) in [
-            (id!(font_label), regular),
-            (id!(font_regular), regular),
-            (id!(font_bold), semibold),
-            (id!(font_italic), regular),
-            (id!(font_bold_italic), semibold),
+        for (role, weight) in [
+            (id!(font_label), 0),
+            (id!(font_regular), 0),
+            (id!(font_bold), 1),
+            (id!(font_italic), 0),
+            (id!(font_bold_italic), 1),
         ] {
             let previous = vm.bx.heap.value(theme, role.into(), NoTrap);
             let Some(previous_obj) = previous.as_object() else {
@@ -73,6 +67,20 @@ pub fn install(vm: &mut ScriptVm) {
             let Some(previous_family) = previous_family.as_object() else {
                 continue;
             };
+            if weights[weight].is_none() {
+                match system_face_resource(vm, [REGULAR, SEMIBOLD][weight]) {
+                    Ok(resource) => weights[weight] = Some(resource),
+                    Err(error) => {
+                        log!("PingFang unavailable; keeping bundled fonts: {error}");
+                        return;
+                    }
+                }
+            }
+            replacements.push((theme, role, previous, previous_family, weight));
+        }
+    }
+    for (theme, role, previous, previous_family, weight) in replacements {
+            let resource = weights[weight].expect("resolved system font");
             let family = vm.bx.heap.new_with_proto(family_proto);
             let primary = vm.bx.heap.new_with_proto(member_proto);
             vm.bx
@@ -96,7 +104,6 @@ pub fn install(vm: &mut ScriptVm) {
             vm.bx
                 .heap
                 .set_value(theme, role.into(), style.into(), NoTrap);
-        }
     }
     // PingFang has no italic face; prose uses the corresponding upright weight.
     log!(
@@ -123,6 +130,26 @@ pub fn pingfang(vm: &mut ScriptVm) -> Result<(ScriptValue, ScriptValue), String>
     ))
 }
 
+// Script resources require Rc<Vec<u8>>. Share the packed allocation across
+// heaps and contexts on this UI thread without keeping unused faces resident.
+fn packed_weight(name: &str) -> Result<Rc<Vec<u8>>, String> {
+    thread_local! {
+        static WEIGHTS: [std::cell::RefCell<std::rc::Weak<Vec<u8>>>; 2] = Default::default();
+    }
+    let index = match name {
+        REGULAR => 0,
+        SEMIBOLD => 1,
+        _ => return Err("Unknown system weight".into()),
+    };
+    WEIGHTS.with(|weights| {
+        let slot = &weights[index];
+        if let Some(bytes) = slot.borrow().upgrade() { return Ok(bytes); }
+        let bytes = Rc::new(face_at_index_zero(&load_system_face(name)?)?);
+        slot.replace(Rc::downgrade(&bytes));
+        Ok(bytes)
+    })
+}
+
 fn system_face_resource(vm: &mut ScriptVm, name: &str) -> Result<ScriptValue, String> {
     let path = format!("apple-system-font://{name}");
     let heap_key = vm.bx.heap.heap_key();
@@ -145,8 +172,7 @@ fn system_face_resource(vm: &mut ScriptVm, name: &str) -> Result<ScriptValue, St
     {
         None
     } else {
-        let face = load_system_face(name)?;
-        Some(Rc::new(face_at_index_zero(&face)?))
+        Some(packed_weight(name)?)
     };
     let resource_type = vm.handle_type(id_lut!(res));
     let resources = &vm.cx().script_data.resources;
@@ -195,9 +221,15 @@ fn face_at_index_zero(face: &FontDefinition) -> Result<Vec<u8>, String> {
     } else {
         source.to_vec()
     };
-    FontFace::from_data_and_index(SharedBytes::from_vec(data.clone()), 0)
-        .ok_or("invalid system font face")?;
-    Ok(data)
+    validate_packed(data)
+}
+
+fn validate_packed(data: Vec<u8>) -> Result<Vec<u8>, String> {
+    // FontFace borrows the slice through a shared HostBuf. Once the parser
+    // drops, move the original allocation straight into the script resource.
+    let mut bytes = SharedBytes::from_vec(data);
+    FontFace::from_data_and_index(bytes.clone(), 0).ok_or("invalid system font face")?;
+    Ok(std::mem::take(bytes.get_mut().ok_or("system font still borrowed")?))
 }
 
 fn be_u32(data: &[u8], at: usize) -> Option<u32> {
@@ -463,6 +495,17 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn validation_and_repeated_weight_requests_reuse_the_allocation() {
+        assert!(validate_packed(vec![0; 12]).is_err());
+        if !installed() { return; }
+        let regular = packed_weight(REGULAR).unwrap();
+        assert!(Rc::ptr_eq(&regular, &packed_weight(REGULAR).unwrap()));
+        let bytes = Rc::try_unwrap(regular).unwrap();
+        let ptr = bytes.as_ptr();
+        assert_eq!(validate_packed(bytes).unwrap().as_ptr(), ptr);
     }
 
     #[test]
