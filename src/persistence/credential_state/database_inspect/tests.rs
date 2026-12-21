@@ -324,3 +324,58 @@ async fn inspect_existing_account_identity_refuses_excessive_original_kdf_cost()
         ));
     }
 }
+
+#[tokio::test]
+async fn inspect_existing_account_identity_reads_hkdf_migrated_store_without_changes() {
+    let (directory, store) = original(Some("original-passphrase")).await;
+    store.close().await.unwrap();
+    assert!(crate::sliding_sync::migrate_store_ciphers_to_hkdf(
+        &path(&directory),
+        None,
+        "original-passphrase",
+    ));
+    let before = fs::read(path(&directory).join(DATABASE_NAME)).unwrap();
+    assert_original(
+        inspect_existing_account_identity(path(&directory), Some("original-passphrase")).unwrap(),
+    );
+    assert_eq!(
+        fs::read(path(&directory).join(DATABASE_NAME)).unwrap(),
+        before
+    );
+    assert!(matches!(
+        inspect_existing_account_identity(path(&directory), Some("wrong")),
+        Err(InspectAccountError::InvalidCipher)
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn migrate_store_ciphers_to_hkdf_reopens_through_symlinked_parent_dir() {
+    use std::os::unix::fs::symlink;
+
+    let (directory, store) = original(Some("original-passphrase")).await;
+    store.close().await.unwrap();
+
+    let link_parent = tempfile::tempdir().unwrap();
+    let symlinked_store = link_parent.path().join("linked-store");
+    symlink(directory.path(), &symlinked_store).unwrap();
+
+    // First call migrates PBKDF2 -> HKDF through the symlinked parent directory.
+    assert!(crate::sliding_sync::migrate_store_ciphers_to_hkdf(
+        &symlinked_store,
+        None,
+        "original-passphrase",
+    ));
+    // Second call (simulating app restart / session restore) must still recognize
+    // the already-migrated HKDF store through the symlinked parent directory.
+    assert!(crate::sliding_sync::migrate_store_ciphers_to_hkdf(
+        &symlinked_store,
+        None,
+        "original-passphrase",
+    ));
+    // Opening with the resulting SqliteStoreConfig must succeed without KdfMismatch.
+    let config =
+        crate::sliding_sync::build_sqlite_store_config(&symlinked_store, "original-passphrase");
+    let reopened = SqliteCryptoStore::open_with_config(&config).await.unwrap();
+    reopened.close().await.unwrap();
+}

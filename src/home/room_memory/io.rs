@@ -137,7 +137,21 @@ pub(super) fn scan_event(event: &TimelineEvent) -> (String, ScanKind) {
     scan_event_of(event, MEMORY_STATE_TYPE)
 }
 pub(crate) fn scan_event_of(event: &TimelineEvent, wanted: &str) -> (String, ScanKind) {
-    let Some(raw) = serde_json::from_str::<Value>(event.kind.raw().json().get()).ok() else {
+    let raw_str = event.kind.raw().json().get();
+    if !matches!(event.kind, TimelineEventKind::UnableToDecrypt { .. })
+        && !raw_str.contains(wanted)
+    {
+        #[derive(serde::Deserialize)]
+        struct EventIdOnly<'a> {
+            #[serde(default)]
+            event_id: &'a str,
+        }
+        return match serde_json::from_str::<EventIdOnly<'_>>(raw_str) {
+            Ok(parsed) => (parsed.event_id.to_owned(), ScanKind::Other),
+            Err(_) => (String::new(), ScanKind::Unreadable),
+        };
+    }
+    let Some(raw) = serde_json::from_str::<Value>(raw_str).ok() else {
         return (String::new(), ScanKind::Unreadable);
     };
     let id = raw["event_id"].as_str().unwrap_or_default().to_string();

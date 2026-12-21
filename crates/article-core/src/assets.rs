@@ -12,16 +12,16 @@ pub struct Asset {
     pub mime: String,
     pub bytes: u64,
 }
-pub fn prepare_image(bytes: &[u8], name: &str) -> Result<(Asset, Vec<u8>), String> {
+fn decode_and_normalize(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     if bytes.len() as u64 > MAX_FILE {
         return Err("Choose a JPEG or PNG image up to 12 MB.".into());
     }
     let format =
-        image::guess_format(&bytes).map_err(|_| "Choose a JPEG or PNG image up to 12 MB.")?;
+        image::guess_format(bytes).map_err(|_| "Choose a JPEG or PNG image up to 12 MB.")?;
     if !matches!(format, image::ImageFormat::Jpeg | image::ImageFormat::Png) {
         return Err("Choose a JPEG or PNG image up to 12 MB.".into());
     }
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(128 * 1024 * 1024);
     limits.max_image_width = Some(12000);
@@ -36,11 +36,15 @@ pub fn prepare_image(bytes: &[u8], name: &str) -> Result<(Asset, Vec<u8>), Strin
     let orientation = decoder.orientation().map_err(|e| e.to_string())?;
     let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     decoded.apply_orientation(orientation);
-    let resized = if decoded.width() > 2048 || decoded.height() > 2048 {
+    Ok(if decoded.width() > 2048 || decoded.height() > 2048 {
         decoded.resize(2048, 2048, image::imageops::FilterType::Lanczos3)
     } else {
         decoded
-    };
+    })
+}
+
+pub fn prepare_image(bytes: &[u8], name: &str) -> Result<(Asset, Vec<u8>), String> {
+    let resized = decode_and_normalize(bytes)?;
     let mut output = std::io::Cursor::new(Vec::new());
     resized
         .write_to(&mut output, image::ImageFormat::Png)
@@ -62,11 +66,12 @@ pub fn prepare_image(bytes: &[u8], name: &str) -> Result<(Asset, Vec<u8>), Strin
     Ok((asset, output))
 }
 
-pub fn crop_cover(bytes: &[u8], cover: &Cover, square: bool) -> Result<Vec<u8>, String> {
-    if cover.focal_x > 1000 || cover.focal_y > 1000 { return Err("Invalid cover focal point".into()); }
-    // Work from the same bounded, normalized asset representation used by import.
-    let (_, normalized) = prepare_image(bytes, "cover")?;
-    let image = image::load_from_memory(&normalized).map_err(|e| e.to_string())?;
+fn crop_cover_image(bytes: &[u8], cover: &Cover, square: bool) -> Result<image::DynamicImage, String> {
+    if cover.focal_x > 1000 || cover.focal_y > 1000 {
+        return Err("Invalid cover focal point".into());
+    }
+    // Work directly on the bounded, normalized image without intermediate PNG round-trips.
+    let image = decode_and_normalize(bytes)?;
     let ratio = if square { 1.0 } else { 2.35 };
     let (w, h) = (image.width(), image.height());
     let (cw, ch) = if w as f64 / h as f64 > ratio {
@@ -76,10 +81,20 @@ pub fn crop_cover(bytes: &[u8], cover: &Cover, square: bool) -> Result<Vec<u8>, 
     };
     let x = ((w - cw) as f64 * cover.focal_x as f64 / 1000.0) as u32;
     let y = ((h - ch) as f64 * cover.focal_y as f64 / 1000.0) as u32;
-    let cropped = image.crop_imm(x, y, cw.max(1), ch.max(1));
+    Ok(image.crop_imm(x, y, cw.max(1), ch.max(1)))
+}
+
+pub fn crop_cover(bytes: &[u8], cover: &Cover, square: bool) -> Result<Vec<u8>, String> {
+    let cropped = crop_cover_image(bytes, cover, square)?;
     let mut output = std::io::Cursor::new(Vec::new());
     cropped
         .write_to(&mut output, ::image::ImageFormat::Png)
         .map_err(|e| e.to_string())?;
     Ok(output.into_inner())
+}
+
+pub fn crop_cover_rgba(bytes: &[u8], cover: &Cover, square: bool) -> Result<(u32, u32, Vec<u8>), String> {
+    let rgba = crop_cover_image(bytes, cover, square)?.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok((width, height, rgba.into_raw()))
 }

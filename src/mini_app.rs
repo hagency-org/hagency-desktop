@@ -375,8 +375,29 @@ impl MiniAppCardRef {
             } else {
                 match fetch_cover(source) {
                     MediaCacheEntry::Loaded(bytes) => {
-                        let loaded = article_core::assets::crop_cover(&bytes, cover, false)
-                            .is_ok_and(|bytes| image.load_image_from_data(cx, &bytes).is_ok());
+                        let loaded = article_core::assets::crop_cover_rgba(&bytes, cover, false)
+                            .is_ok_and(|(width, height, rgba)| {
+                                let bgra: Vec<u32> = rgba
+                                    .chunks_exact(4)
+                                    .map(|px| {
+                                        ((px[3] as u32) << 24)
+                                            | ((px[0] as u32) << 16)
+                                            | ((px[1] as u32) << 8)
+                                            | (px[2] as u32)
+                                    })
+                                    .collect();
+                                let texture = Texture::new_with_format(
+                                    cx,
+                                    TextureFormat::VecBGRAu8_32 {
+                                        width: width as usize,
+                                        height: height as usize,
+                                        data: Some(bgra),
+                                        updated: TextureUpdated::Full,
+                                    },
+                                );
+                                image.set_texture(cx, Some(texture));
+                                true
+                            });
                         image.set_visible(cx, loaded);
                         if loaded { inner.cover_key = key; }
                     }

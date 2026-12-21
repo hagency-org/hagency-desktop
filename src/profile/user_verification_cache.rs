@@ -23,9 +23,19 @@ thread_local! {
     static CACHE_SESSION: RefCell<Option<SessionPin>> = const { RefCell::new(None) };
 }
 
+const MAX_USER_VERIFICATION_CACHE_ENTRIES: usize = 4096;
+
 /// Retire already-rendered trust as well as pending updates on SDK replacement,
 /// including a re-login with the very same Matrix user and device IDs.
 fn refresh_cache_session() -> bool {
+    let still_current = CACHE_SESSION.with_borrow(|session| {
+        session
+            .as_ref()
+            .is_some_and(SessionPin::matches_live_counters)
+    });
+    if still_current {
+        return false;
+    }
     let current = crate::sliding_sync::get_client()
         .and_then(|client| SessionPin::capture(&client))
         .filter(SessionPin::is_current);
@@ -73,6 +83,9 @@ pub fn get_or_fetch_user_verification_state(
     USER_VERIFICATION_CACHE.with_borrow_mut(|cache| {
         if let Some(state) = cache.get(user_id) {
             return *state;
+        }
+        if cache.len() >= MAX_USER_VERIFICATION_CACHE_ENTRIES {
+            cache.clear();
         }
         cache.insert(user_id.to_owned(), None);
         submit_async_request(MatrixRequest::GetUserVerificationState {
@@ -141,6 +154,9 @@ fn apply_update(
 ) {
     match update {
         UserVerificationUpdate::States(states) => {
+            if cache.len().saturating_add(states.len()) > MAX_USER_VERIFICATION_CACHE_ENTRIES {
+                cache.clear();
+            }
             cache.extend(states.into_iter().map(|(user, state)| (user, Some(state))))
         }
         UserVerificationUpdate::OwnIdentityChanged => cache.clear(),

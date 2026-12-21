@@ -58,13 +58,28 @@ impl SessionPin {
             origin: client.homeserver().to_string(),
         })
     }
-    pub(crate) fn is_current(&self) -> bool {
+    /// Lock-free check that the atomic session/client counters have not moved
+    /// since this pin was verified against the live client.
+    pub(crate) fn matches_live_counters(&self) -> bool {
         self.epoch == crate::account_session::epoch()
+            && self.revision == crate::sliding_sync::client_revision()
             && !crate::sliding_sync::account_changing()
             && !crate::account_session::is_closing()
             && !crate::logout::logout_state_machine::is_logout_in_progress()
-            && crate::sliding_sync::get_client()
-                .is_some_and(|client| Self::capture(&client).as_ref() == Some(self))
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        if !self.matches_live_counters() {
+            return false;
+        }
+        crate::sliding_sync::get_client().is_some_and(|client| {
+            client
+                .session_meta()
+                .is_some_and(|meta| std::ptr::from_ref(meta) as usize == self.instance)
+                && client.user_id() == Some(self.owner.as_ref())
+                && client.device_id() == Some(self.device.as_ref())
+                && client.homeserver().as_str() == self.origin.as_str()
+        })
     }
 }
 

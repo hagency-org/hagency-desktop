@@ -39,20 +39,28 @@ pub(crate) async fn ensure_ready(
         {
             return Ok(());
         }
+        let mentions = message
+            .mentions
+            .as_ref()
+            .map(|m| m.user_ids.clone())
+            .unwrap_or_default();
+        let has_agent_mention = mentions
+            .iter()
+            .any(|u| u.localpart().starts_with("_hagency_agt_"));
+        let targets = room.direct_targets();
+        // Fast-path ordinary encrypted group chats (> 3 joined members, not a 1-target DM,
+        // no agent mention): `recipients` and `unjoined_agent_dm` are guaranteed empty/false.
+        if !has_agent_mention && room.joined_members_count() > 3 && targets.len() != 1 {
+            return Ok(());
+        }
         let members = room.members(RoomMemberships::JOIN).await.map_err(|_| KEYS_UNAVAILABLE)?;
         let joined: Vec<_> = members.into_iter().map(|m| m.user_id().to_owned()).collect();
-        let targets = room.direct_targets();
         if targets.len() == 1 {
             let target = targets.iter().next().and_then(|id| matrix_sdk::ruma::UserId::parse(id.as_str()).ok());
             if unjoined_agent_dm(target.as_deref(), &joined) {
                 return Err(crate::agent_access::AGENT_CHAT_GUIDANCE);
             }
         }
-        let mentions = message
-            .mentions
-            .as_ref()
-            .map(|m| m.user_ids.clone())
-            .unwrap_or_default();
         let users = recipients(joined, &mentions);
         let client = room.client();
         for user in users {
