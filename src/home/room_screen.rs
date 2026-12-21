@@ -1596,6 +1596,7 @@ pub struct RoomScreen {
     #[find] #[deref] view: View,
     #[find] #[live] agent_status: WidgetRef,
     #[rust] agent_status_drawn: bool,
+    #[rust] pending_media_timer: Timer,
     #[rust] notice_selected: Option<bool>,
     #[rust] notice_session: Option<(u64, u64, bool)>,
 
@@ -1711,6 +1712,21 @@ impl Widget for RoomScreen {
         }
         if self.handle_room_restore(cx, event, _scope) {
             return;
+        }
+        // Normal completions signal the timeline immediately. Also recover
+        // when the worker was cancelled or the sender was replaced.
+        if self.pending_media_timer.is_event(event).is_some() {
+            self.pending_media_timer = Timer::empty();
+            if let Some(tl) = self.tl_state.as_mut() {
+                if tl.media_cache.settle_rows(&mut tl.content_drawn_since_last_update)
+                    | tl.link_preview_cache.settle_rows(&mut tl.content_drawn_since_last_update)
+                {
+                    self.view.redraw(cx);
+                }
+                if tl.media_cache.rows.pending() || tl.link_preview_cache.rows.pending() {
+                    self.pending_media_timer = cx.start_timeout(5.0);
+                }
+            }
         }
         let had_agent_status = self.has_agent_status(cx);
         let notice=self.agent_status.agent_runtime_notice(cx,ids!(agent_runtime_notice));
@@ -2433,7 +2449,9 @@ impl Widget for RoomScreen {
                                             let root_reactions = tl_state.thread_root_reactions.as_ref()
                                                 .filter(|_| is_thread_root)
                                                 .map(|live| crate::home::thread_root_reactions::merged(live, event_tl_item.reactions()));
-                                            populate_message_view(
+                                            tl_state.media_cache.rows.row = Some(tl_idx);
+                                            tl_state.link_preview_cache.rows.row = Some(tl_idx);
+                                            let populated = populate_message_view(
                                                 cx,
                                                 list,
                                                 item_id,
@@ -2458,7 +2476,15 @@ impl Widget for RoomScreen {
                                                 item_drawn_status,
                                                 room_screen_widget_uid,
                                                 root_reactions.as_ref(),
-                                            )
+                                            );
+                                            tl_state.media_cache.rows.row = None;
+                                            tl_state.link_preview_cache.rows.row = None;
+                                            if self.pending_media_timer.is_empty()
+                                                && (tl_state.media_cache.rows.pending() || tl_state.link_preview_cache.rows.pending())
+                                            {
+                                                self.pending_media_timer = cx.start_timeout(5.0);
+                                            }
+                                            populated
                                         },
                                         // TODO: properly implement `Poll` as a regular Message-like timeline item.
                                         MsgLikeKind::Poll(poll_state) => populate_small_state_event(
@@ -2946,6 +2972,9 @@ impl RoomScreen {
                         loading_pane.paginated_more_events(cx, new_items.len().saturating_sub(tl.items.len()));
                     }
 
+                    let invalid = if clear_cache { 0..usize::MAX } else { changed_indices.clone() };
+                    tl.media_cache.rows.forget(invalid.clone());
+                    tl.link_preview_cache.rows.forget(invalid);
                     if clear_cache {
                         tl.content_drawn_since_last_update.clear();
                         tl.profile_drawn_since_last_update.clear();
@@ -3169,9 +3198,7 @@ impl RoomScreen {
                         .set_room_context(cx, ui, tl.kind.clone(), tl.room_members.clone());
                 },
                 TimelineUpdate::MediaFetched(_request) => {
-                    log!("process_timeline_updates(): media fetched for room {}", tl.kind.room_id());
-                    // Here, to be most efficient, we could redraw only the media items in the timeline,
-                    // but for now we just fall through and let the final `redraw()` call re-draw the whole timeline view.
+                    tl.media_cache.settle_rows(&mut tl.content_drawn_since_last_update);
                 }
                 TimelineUpdate::MessageEdited { timeline_event_item_id: timeline_event_id, result } => {
                     self.view.room_input_bar(cx, ids!(room_input_bar))
@@ -3261,7 +3288,7 @@ impl RoomScreen {
                     }
                 }
                 TimelineUpdate::LinkPreviewFetched => {
-                    // fall through to this item being redrawn
+                    tl.link_preview_cache.settle_rows(&mut tl.content_drawn_since_last_update);
                 }
                 TimelineUpdate::ThreadRootReactions(reactions) => {
                     let root = tl.kind.thread_root_event_id().cloned();
@@ -7543,7 +7570,7 @@ fn populate_timeline_image_content(
             }
             MediaCacheEntry::Requested => {
                 show_card(cx, true);
-                (false, None)
+                (media_cache.rows.row.is_some(), None)
             }
             MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_) => {
                 show_card(cx, false);
@@ -7582,7 +7609,7 @@ fn populate_timeline_image_content(
             }
             (MediaCacheEntry::Requested, _) => {
                 show_card(cx, true);
-                (false, None)
+                (media_cache.rows.row.is_some(), None)
             }
             (MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_), _) => {
                 show_card(cx, false);
@@ -7620,7 +7647,7 @@ fn populate_timeline_image_content(
             } else {
                 show_card(cx, true);
             }
-            (false, None)
+            (media_cache.rows.row.is_some(), None)
         }
         MediaCacheEntry::NotCached => {
             show_card(cx, false);
@@ -7656,7 +7683,7 @@ fn populate_timeline_image_content(
                     }
                     (MediaCacheEntry::Requested, _) => {
                         show_card(cx, true);
-                        (false, None)
+                        (media_cache.rows.row.is_some(), None)
                     }
                     (MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_), _) => {
                         show_card(cx, false);
@@ -7683,7 +7710,7 @@ fn populate_timeline_image_content(
                 }
                 (MediaCacheEntry::Requested, _) => {
                     show_card(cx, true);
-                    (false, None)
+                    (media_cache.rows.row.is_some(), None)
                 }
                 (MediaCacheEntry::NotCached, _) => {
                     show_card(cx, false);
