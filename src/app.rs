@@ -1685,6 +1685,9 @@ impl AppMain for App {
                 return;
             }
         }
+        if matches!(event, Event::Timer(_) | Event::Foreground) {
+            crate::profile::flush_cache_redraw(cx, event);
+        }
         crate::memory_budget::collect_images_if_due(cx);
         // Before anything is asked whether it may scroll.
         if matches!(event, Event::Scroll(_)) { crate::shared::scroll_blocks::release_undrawn(cx); }
@@ -2713,7 +2716,7 @@ mod session_state_tests {
             pass.set_size(cx, size);
             let mut list = DrawList2d::new(cx);
             let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
-            let event = DrawEvent::default();
+            let event = std::mem::take(&mut cx.new_draw_event);
             let mut draw = CxDraw::new(cx, &event);
             let mut cx2d = Cx2d::new(&mut draw);
             cx2d.begin_pass(&pass, None);
@@ -3630,7 +3633,7 @@ mod back_navigation_tests {
             let overlay = Overlay {
                 draw_list: DrawList::new(cx),
             };
-            let event = DrawEvent::default();
+            let event = std::mem::take(&mut cx.new_draw_event);
             let mut draw = CxDraw::new(cx, &event);
             let mut cx2d = Cx2d::new(&mut draw);
             cx2d.begin_pass(&pass, None);

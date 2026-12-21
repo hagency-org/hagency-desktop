@@ -30,7 +30,7 @@ use makepad_widgets::*;
 use matrix_sdk::ruma::RoomId;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 /// Seconds between management polls. Requests expire after at most 120 s, so
@@ -126,6 +126,7 @@ impl State {
     fn for_identity(&mut self, identity: &str) {
         if self.identity != identity {
             *self = State { identity: identity.to_owned(), ..State::default() };
+            invalidate_counts();
         }
     }
     fn local(&self, id: &str) -> LocalDecision {
@@ -140,6 +141,7 @@ impl State {
             p.local = local.clone();
         }
         self.decisions.insert(id.to_owned(), (local, now));
+        invalidate_counts();
     }
     fn forget_old_decisions(&mut self, now: u64) {
         self.decisions.retain(|_, (_, at)| now.saturating_sub(*at) < KEEP_DECISIONS_MS);
@@ -401,6 +403,7 @@ pub fn apply_local(cx: &mut Cx, update: &LocalApprovalsUpdate) -> bool {
             .map(|row| state.pending(row.clone()))
             .collect();
         let after = shape(fresh.iter());
+        check_counts(state.rows.iter().filter(|p| p.is_local()), &fresh);
         state.rows.retain(|p| !p.is_local());
         state.rows.extend(fresh);
         notify_changes(cx, &before, &after);
@@ -474,6 +477,7 @@ pub fn apply(cx: &mut Cx, update: &PendingApprovalsUpdate) -> bool {
         let rows: Vec<PendingApproval> = fresh.into_iter().map(|row| state.pending(row)).collect();
         let after = shape(rows.iter());
         // The local Agents' requests come from their own reads.
+        check_counts(state.rows.iter().filter(|p| !p.is_local()), &rows);
         state.rows.retain(PendingApproval::is_local);
         state.rows.extend(rows);
         notify_changes(cx, &before, &after);
@@ -501,6 +505,7 @@ pub fn merge_room(identity: &str, room: &str, value: &Value, on_screen: bool) ->
             state.announced.insert(p.id().to_owned());
         }
     }
+    check_counts(state.rows.iter().filter(|p| p.room_id() == room && !p.is_local()), &fresh);
     state.rows.retain(|p| p.room_id() != room || p.is_local());
     state.rows.extend(fresh);
     before != after
@@ -633,10 +638,50 @@ pub fn sent_status(decision: &str) -> &'static str {
 
 /// Actionable requests in `room`, for list badges.
 pub fn count_for_room(room: &RoomId) -> u64 {
-    let now = now_ms();
-    STATE.lock().map_or(0, |s| {
-        s.rows.iter().filter(|p| p.room_id() == room.as_str() && p.actionable(now)).count() as u64
+    ROOM_COUNTS.with_borrow_mut(|snapshot| {
+        let epoch = COUNTS_EPOCH.load(Ordering::Acquire);
+        let now = now_ms();
+        if snapshot.epoch != epoch || now >= snapshot.until {
+            let Ok(state) = STATE.lock() else { return 0 };
+            snapshot.refresh(&state.rows, now, epoch);
+        }
+        snapshot.rooms.get(room.as_str()).copied().unwrap_or(0)
     })
+}
+
+// One snapshot per UI thread. Publish under STATE's lock so a concurrent
+// reader either sees the previous state or rebuilds after the writer exits.
+static COUNTS_EPOCH: AtomicU64 = AtomicU64::new(1);
+// An expiry extension changes the snapshot deadline but must not announce
+// a new card or interrupt a local decision already in flight.
+fn check_counts<'a>(old: impl Iterator<Item = &'a PendingApproval>, fresh: &'a [PendingApproval]) {
+    fn key(p: &PendingApproval) -> (&str, bool, Option<u64>) {
+        (p.room_id(), p.can_decide() && p.local == LocalDecision::None, p.expires_at_ms())
+    }
+    if old.map(key).ne(fresh.iter().map(key)) { invalidate_counts(); }
+}
+fn invalidate_counts() {
+    COUNTS_EPOCH.fetch_add(1, Ordering::Release);
+}
+thread_local! {
+    static ROOM_COUNTS: std::cell::RefCell<RoomCounts> = Default::default();
+}
+#[derive(Default)]
+struct RoomCounts {
+    epoch: u64,
+    until: u64,
+    rooms: HashMap<String, u64>,
+}
+impl RoomCounts {
+    fn refresh(&mut self, rows: &[PendingApproval], now: u64, epoch: u64) {
+        self.rooms.clear();
+        self.epoch = epoch;
+        self.until = u64::MAX;
+        for row in rows.iter().filter(|p| p.actionable(now)) {
+            *self.rooms.entry(row.room_id().to_owned()).or_default() += 1;
+            self.until = self.until.min(row.expires_at_ms().unwrap_or(u64::MAX));
+        }
+    }
 }
 /// Actionable requests anywhere, for the Agent tab.
 pub fn total() -> u64 {
@@ -662,6 +707,7 @@ pub fn for_room(room: &RoomId) -> Vec<PendingApproval> {
 pub fn forget_identity() {
     if let Ok(mut state) = STATE.lock() {
         *state = State::default();
+        invalidate_counts();
     }
 }
 
@@ -889,6 +935,17 @@ mod tests {
             assert_eq!(title, format!("小黄瓜 wants to use {tool}"));
             assert_eq!(summary, shown);
         }
+    }
+
+    #[test]
+    fn badge_counts_expire_without_a_poll() {
+        let mut p = PendingApproval { row: row("sap_a", "!a:x", "$reply", true), local: LocalDecision::None };
+        p.row["approval"]["expiresAtMs"] = json!(45);
+        let mut snapshot = RoomCounts::default();
+        snapshot.refresh(&[p.clone(), p.clone()], 44, 1);
+        assert_eq!((snapshot.until, snapshot.rooms["!a:x"]), (45, 2));
+        snapshot.refresh(&[p], 45, 1);
+        assert!(snapshot.rooms.is_empty());
     }
 
     #[test]

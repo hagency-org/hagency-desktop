@@ -287,8 +287,7 @@ pub fn process_user_profile_updates(cx: &mut Cx) {
         trim_cache(cache);
     });
     if changed {
-        crate::profile::invalidate_display_cache();
-        cx.redraw_all();
+        crate::profile::schedule_cache_redraw(cx);
     }
 }
 
@@ -445,6 +444,8 @@ mod tests_room_member_entry {
             avatar_state: AvatarState::Unknown,
         }));
         process_user_profile_updates(&mut cx);
+        assert!(!cx.new_draw_event.redraw_all);
+        crate::profile::fire_cache_timer(&mut cx);
         assert!(cx.new_draw_event.redraw_all);
         assert_eq!(with_user_profile(&mut cx, user_id.clone(), None, false, |p, _| p.username.clone()).flatten().as_deref(), Some("Updated profile"));
         cx.new_draw_event = Default::default();

@@ -1322,7 +1322,7 @@ pub(crate) mod responsive_layout_tests {
         let pass = DrawPass::new(cx);
         pass.set_size(cx, dvec2(1440.0, 900.0));
         let mut list = DrawList2d::new(cx);
-        let event = DrawEvent::default();
+        let event = std::mem::take(&mut cx.new_draw_event);
         let mut draw = CxDraw::new(cx, &event);
         let mut cx2d = Cx2d::new(&mut draw);
         cx2d.begin_pass(&pass, None);
@@ -1436,7 +1436,7 @@ mod mini_apps_side_tests {
             let pass = DrawPass::new(cx);
             pass.set_size(cx, dvec2(width, HEIGHT));
             let mut list = DrawList2d::new(cx);
-            let event = DrawEvent::default();
+            let event = std::mem::take(&mut cx.new_draw_event);
             let mut draw = CxDraw::new(cx, &event);
             let mut cx2d = Cx2d::new(&mut draw);
             cx2d.begin_pass(&pass, None);
@@ -1823,7 +1823,7 @@ mod mini_apps_side_tests {
             let pass = DrawPass::new(&mut cx);
             pass.set_size(&mut cx, dvec2(width, HEIGHT));
             let mut list = DrawList2d::new(&mut cx);
-            let event = DrawEvent::default();
+            let event = std::mem::take(&mut cx.new_draw_event);
             let mut draw = CxDraw::new(&mut cx, &event);
             let mut cx2d = Cx2d::new(&mut draw);
             cx2d.begin_pass(&pass, None);
@@ -1909,7 +1909,7 @@ mod mini_apps_side_tests {
             window.set_pass(cx, &pass);
             let mut list = DrawList2d::new(cx);
             let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
-            let event = DrawEvent::default();
+            let event = std::mem::take(&mut cx.new_draw_event);
             let mut draw = CxDraw::new(cx, &event);
             let mut cx2d = Cx2d::new(&mut draw);
             cx2d.begin_pass(&pass, None);

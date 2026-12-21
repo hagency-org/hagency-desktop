@@ -70,12 +70,18 @@ pub struct TypingNotice {
     #[deref] view: View,
     #[apply_default] animator: Animator,
     #[rust] expiry: Timer,
+    #[rust] renewed: bool,
     #[rust] expires_at: Option<std::time::Instant>,
 }
 
 impl Widget for TypingNotice {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        if self.expiry.is_event(event).is_some() { self.clear(cx); }
+        if self.expiry.is_event(event).is_some() {
+            if self.renewed && let Some(left) = self.expires_at.and_then(|at| at.checked_duration_since(std::time::Instant::now())) {
+                self.renewed = false;
+                self.expiry = cx.start_timeout(left.as_secs_f64());
+            } else { self.clear(cx); }
+        }
         if matches!(event, Event::Background | Event::Shutdown) { self.clear(cx); }
         if self.animator_handle_event(cx, event).must_redraw() {
             self.redraw(cx);
@@ -108,6 +114,7 @@ impl TypingNotice {
         cx.stop_timer(self.expiry);
         self.expiry = Timer::empty();
         self.expires_at = None;
+        self.renewed = false;
         self.animator_cut(cx, ids!(typing_notice_animator.hide));
         self.view.bouncing_dots(cx, ids!(bouncing_dots)).stop_animation(cx);
         self.view.label(cx, ids!(typing_label)).set_text(cx, "");
@@ -115,14 +122,18 @@ impl TypingNotice {
         self.redraw(cx);
     }
     fn show_or_hide(&mut self, cx: &mut Cx, typing_users: &[String]) {
-        cx.stop_timer(self.expiry);
-        self.expiry = Timer::empty();
         let Some(typing_notice_text) = typing_text(typing_users) else {
-            self.clear(cx);
+            if self.view.visible() || self.expires_at.is_some() { self.clear(cx); }
             return;
         };
-        self.expiry = cx.start_timeout(STALE_TYPING_SECS);
         self.expires_at = Some(std::time::Instant::now() + std::time::Duration::from_secs_f64(STALE_TYPING_SECS));
+        if self.view.visible() && self.view.label(cx, ids!(typing_label)).text() == typing_notice_text {
+            self.renewed = true;
+            return;
+        }
+        cx.stop_timer(self.expiry);
+        self.renewed = false;
+        self.expiry = cx.start_timeout(STALE_TYPING_SECS);
         // Set the typing notice text and make its view visible.
         self.view.label(cx, ids!(typing_label)).set_text(cx, &typing_notice_text);
         self.view.set_visible(cx, true);
@@ -182,6 +193,19 @@ mod expiry_tests {
         widget.handle_event(cx,&Event::Timer(TimerEvent {time:None,timer_id:id.0}),&mut Scope::empty());
     }
     #[test]
+    fn typing_heartbeat_reuses_animation_and_renews_the_expiry() {
+        let (mut cx, widget) = fixture();
+        let mut notice = widget.borrow_mut::<TypingNotice>().unwrap();
+        notice.show_or_hide(&mut cx, &["Alice".into()]);
+        let timer = notice.expiry;
+        notice.show_or_hide(&mut cx, &["Alice".into()]);
+        assert_eq!(timer.0, notice.expiry.0);
+        drop(notice);
+        timeout(&mut cx, &widget, timer);
+        assert!(widget.visible());
+        assert_ne!(timer.0, widget.borrow::<TypingNotice>().unwrap().expiry.0);
+    }
+    #[test]
     fn missing_stop_expires_but_old_timer_cannot_erase_a_fresh_update() {
         let (mut cx,widget)=fixture();
         let mut notice=widget.borrow_mut::<TypingNotice>().unwrap();
@@ -203,7 +227,7 @@ mod expiry_tests {
         {
             let mut notice=widget.borrow_mut::<TypingNotice>().unwrap();
             notice.show_or_hide(&mut cx,&["Old room".into()]);
-            notice.expires_at=Some(std::time::Instant::now()-std::time::Duration::from_secs(1));
+            notice.expires_at=Some(std::time::Instant::now());
         }
         // No timer event is sent. The first resumed draw must expire it.
         let pass=DrawPass::new(&mut cx);pass.set_size(&mut cx,dvec2(430.0,100.0));

@@ -128,8 +128,7 @@ pub fn process_avatar_updates(cx: &mut Cx) {
     });
     if !PENDING_AVATAR_UPDATES.is_empty() { SignalToUI::set_ui_signal(); }
     if should_redraw {
-        crate::profile::invalidate_display_cache();
-        cx.redraw_all();
+        crate::profile::schedule_cache_redraw(cx);
     }
 }
 
@@ -220,6 +219,25 @@ fn trim(cache: &mut IndexMap<OwnedMxcUri, AvatarCacheEntry>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn avatar_batches_share_the_display_timer_and_drain_the_tail() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.new_draw_event = Default::default();
+        for n in 0..65 {
+            let mxc_uri: OwnedMxcUri = format!("mxc://example.org/burst{n}").into();
+            AVATAR_NEW_CACHE.with_borrow_mut(|cache| cache.insert(mxc_uri.clone(), AvatarCacheEntry::Requested));
+            enqueue_avatar_update(AvatarUpdate { generation: generation(), mxc_uri, avatar_data: Ok(Arc::from([n as u8])) });
+        }
+        process_avatar_updates(&mut cx);
+        process_avatar_updates(&mut cx);
+        let tail: OwnedMxcUri = "mxc://example.org/burst64".into();
+        assert!(AVATAR_NEW_CACHE.with_borrow(|cache| matches!(cache.get(&tail), Some(AvatarCacheEntry::Loaded(_)))));
+        assert!(!cx.new_draw_event.redraw_all);
+        crate::profile::fire_cache_timer(&mut cx);
+        assert!(cx.new_draw_event.redraw_all);
+        AVATAR_NEW_CACHE.with_borrow_mut(|cache| cache.clear());
+    }
+
     #[test]
     fn room_photo_handles_do_not_pin_evicted_bytes() {
         let mut photos = Photos::new();

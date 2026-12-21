@@ -131,8 +131,7 @@ pub fn process_room_preview_updates(cx: &mut Cx) {
         trim_cache(cache);
     });
     if changed {
-        crate::profile::invalidate_display_cache();
-        cx.redraw_all();
+        crate::profile::schedule_cache_redraw(cx);
     }
 }
 
@@ -259,6 +258,8 @@ mod tests {
             },
         });
         process_room_preview_updates(&mut cx);
+        assert!(!cx.new_draw_event.redraw_all);
+        crate::profile::fire_cache_timer(&mut cx);
         assert!(cx.new_draw_event.redraw_all);
         assert!(matches!(get_or_fetch_room_preview(&mut cx, &key, &[]), CachedRoomPreview::Loaded { room_name_id, .. } if room_name_id.to_string() == "Loaded preview"));
         cx.new_draw_event = Default::default();

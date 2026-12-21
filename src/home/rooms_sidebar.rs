@@ -410,7 +410,7 @@ mod tests {
         let pass = DrawPass::new(cx);
         pass.set_size(cx, WINDOW);
         let mut list = DrawList2d::new(cx);
-        let event = DrawEvent::default();
+        let event = std::mem::take(&mut cx.new_draw_event);
         let list_id;
         {
             let mut draw = CxDraw::new(cx, &event);

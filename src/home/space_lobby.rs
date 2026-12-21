@@ -772,7 +772,7 @@ impl Widget for TreeLines {
 
 
 // Keep no extra strong reference to encoded data when rows are recycled.
-enum LobbyAvatar {
+pub(super) enum LobbyAvatar {
     Image(ruma::OwnedMxcUri, std::sync::Weak<Arc<[u8]>>),
     Initial(String),
 }
@@ -790,6 +790,13 @@ impl LobbyAvatar {
     fn bind(
         last: &mut Option<Self>, avatar: &crate::shared::avatar::AvatarRef, cx: &mut Cx,
         image: Option<&AvatarImage>, initial: &str,
+    ) {
+        Self::bind_with(last, avatar, cx, image, initial, |cx| avatar.show_text(cx, None, None, initial));
+    }
+
+    pub(super) fn bind_with(
+        last: &mut Option<Self>, avatar: &crate::shared::avatar::AvatarRef, cx: &mut Cx,
+        image: Option<&AvatarImage>, initial: &str, fallback: impl FnOnce(&mut Cx),
     ) {
         if last.as_ref().is_some_and(|old| old.matches(image, initial)) {
             let Some(image) = image else { return };
@@ -809,7 +816,7 @@ impl LobbyAvatar {
         {
             *last = Some(Self::Image(image.uri.clone(), image.data.clone()));
         } else {
-            avatar.show_text(cx, None, None, initial);
+            fallback(cx);
             *last = Some(Self::Initial(initial.to_owned()));
         }
     }

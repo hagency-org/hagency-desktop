@@ -1052,6 +1052,7 @@ script_mod! {
 
 
     mod.widgets.RoomScreen = #(RoomScreen::register_widget(vm)) {
+        new_batch: true
         width: Fill, height: Fill,
         cursor: MouseCursor.Default,
         flow: Down,
@@ -1660,7 +1661,14 @@ impl Drop for RoomScreen {
 }
 
 impl ScriptHook for RoomScreen {
-    fn on_after_apply(&mut self, _: &mut ScriptVm, _: &Apply, _: &mut Scope, _: ScriptValue) {
+    fn on_after_apply(&mut self, vm: &mut ScriptVm, apply: &Apply, _: &mut Scope, _: ScriptValue) {
+        if matches!(apply, Apply::Rebake | Apply::ScriptReapply) {
+            if let Some(state) = self.tl_state.as_mut() {
+                state.content_drawn_since_last_update.clear();
+                state.profile_drawn_since_last_update.clear();
+            }
+            vm.with_cx_mut(|cx| self.view.redraw_self(cx));
+        }
         // An apply (first build, theme change) puts the information toggle's icon back to its
         // declared look; the next layout gives it the current one again.
         self.chat_info_icon_open = None;
@@ -4790,6 +4798,7 @@ impl RoomScreen {
             self.tl_state.is_none() && self.timeline_kind.as_ref() == Some(&timeline_kind);
         if !retrying_same_conversation {
             self.hide_timeline();
+            self.view.redraw_self(cx);
             self.restore.clear(cx);
             self.is_loaded = false;
         }
@@ -6071,17 +6080,61 @@ enum ParsedCard {
 
 // Each immutable SDK item is a distinct version, including edits and
 // metadata updates. Fixed slots bound retention even on very long timelines.
-type ParsedCards<T> = HashMap<usize, (std::sync::Weak<T>, ParsedCard)>;
+type ParsedCards<T, V = MessageUi> = HashMap<usize, (std::sync::Weak<T>, crate::i18n::Language, V)>;
 
-fn cached_card<T>(cards: &mut ParsedCards<T>, index: usize, item: &Arc<T>, parse: impl FnOnce() -> ParsedCard) -> (ParsedCard, bool) {
+#[derive(Clone)]
+struct MessageUi {
+    card: ParsedCard,
+    proposal_candidate: bool,
+    // A byte boundary into the immutable body and the localized usage label.
+    // Never retain a second copy of the answer.
+    usage: Option<(usize, Arc<str>)>,
+}
+impl MessageUi {
+    fn parse(event: &EventTimelineItem, content: &MsgLikeContent, room: &matrix_sdk::ruma::RoomId) -> Self {
+        let sender = event.sender();
+        let proposal_candidate = event.original_json().is_some_and(|raw| {
+            let json = raw.json().get();
+            super::room_memory::model::may_carry_proposal(json, sender.as_str(), room.as_str())
+                || super::room_skills::model::may_carry_proposal(json, sender.as_str(), room.as_str())
+        });
+        let mut usage = None;
+        let card = match &content.kind {
+            MsgLikeKind::Message(msg) => match msg.msgtype() {
+                MessageType::Text(text) => {
+                    usage = crate::shared::agent_usage::parse_usage(sender.localpart(), &text.body, text.formatted.is_some())
+                        .map(|u| (u.answer.len(), Arc::from(u.details())));
+                    let article = event.latest_json().and_then(|raw| crate::article_app::backend::ArticleContent::from_event_json(raw.json().get()));
+                    match (article, event.event_id()) {
+                        (Some(article), Some(id)) => ParsedCard::App(Some(Arc::new(SharedMiniApp::published_article(
+                            article, room.to_owned(), id.to_owned(),
+                        )))),
+                        _ => ParsedCard::Text,
+                    }
+                }
+                message if message.msgtype() == crate::forwarding::MSGTYPE =>
+                    ParsedCard::Forward(ForwardBundle::from_message(message).map(Arc::new)),
+                message if matches!(message.msgtype(), crate::mini_app::MSGTYPE | crate::article_app::MSGTYPE) =>
+                    ParsedCard::App(SharedMiniApp::from_message(message).ok().map(Arc::new)),
+                _ => ParsedCard::Text,
+            },
+            _ => ParsedCard::Text,
+        };
+        Self { card, proposal_candidate, usage }
+    }
+}
+
+fn cached_card<T, V: Clone>(cards: &mut ParsedCards<T, V>, index: usize, item: &Arc<T>, parse: impl FnOnce() -> V) -> (V, bool) {
     let slot = index % 64;
-    if let Some((version, card)) = cards.get(&slot)
+    let language = crate::i18n::language();
+    if let Some((version, locale, card)) = cards.get(&slot)
+        && *locale == language
         && version.as_ptr() == Arc::as_ptr(item)
     {
         return (card.clone(), true);
     }
     let card = parse();
-    cards.insert(slot, (Arc::downgrade(item), card.clone()));
+    cards.insert(slot, (Arc::downgrade(item), language, card.clone()));
     (card, false)
 }
 
@@ -6158,6 +6211,21 @@ fn populate_message_view(
     #[cfg(feature = "agent_chat")]
     let mut agent_presentation = AgentMessagePresentation::for_sender_in_room(event_tl_item.sender(), timeline_kind.room_id());
 
+    let room = timeline_kind.room_id();
+    let (derived, same_version) = cached_card(parsed_cards, item_id, timeline_item, ||
+        MessageUi::parse(event_tl_item, msg_like_content, room));
+    // Only the candidate bit belongs to an immutable event. Device trust and
+    // room encryption can change independently and must always be rechecked.
+    let memory = derived.proposal_candidate.then(|| super::room_memory::proposal_of(event_tl_item, room)).flatten();
+    let skill = derived.proposal_candidate.then(|| super::room_skills::proposal_of(event_tl_item, room)).flatten();
+    let proposal_intro = || {
+        if memory.is_some() {
+            Some(super::room_memory::proposal_intro(&super::room_memory::sender_name(event_tl_item)))
+        } else {
+            skill.as_ref().map(|_| super::room_skills::proposal_intro(&super::room_memory::sender_name(event_tl_item)))
+        }
+    };
+
     let (item, used_cached_item) = match &msg_like_content.kind {
         MsgLikeKind::Message(msg) => {
             let room_mention_room_id = if msg.mentions().is_some_and(|m| m.room) {
@@ -6167,23 +6235,7 @@ fn populate_message_view(
                 None
             };
             let message = msg.msgtype();
-            let (card, same_version) = match message {
-                MessageType::Text(_) => cached_card(parsed_cards, item_id, timeline_item, || {
-                    let article = event_tl_item.latest_json()
-                        .and_then(|raw| crate::article_app::backend::ArticleContent::from_event_json(raw.json().get()));
-                    match (article, event_tl_item.event_id()) {
-                        (Some(article), Some(event)) => ParsedCard::App(Some(Arc::new(SharedMiniApp::published_article(
-                            article, timeline_kind.room_id().to_owned(), event.to_owned(),
-                        )))),
-                        _ => ParsedCard::Text,
-                    }
-                }),
-                _ if message.msgtype() == crate::forwarding::MSGTYPE => cached_card(parsed_cards, item_id, timeline_item, ||
-                    ParsedCard::Forward(ForwardBundle::from_message(message).map(Arc::new))),
-                _ if matches!(message.msgtype(), crate::mini_app::MSGTYPE | crate::article_app::MSGTYPE) => cached_card(parsed_cards, item_id, timeline_item, ||
-                    ParsedCard::App(SharedMiniApp::from_message(message).ok().map(Arc::new))),
-                _ => (ParsedCard::Text, false),
-            };
+            let card = derived.card;
             match message {
                 _ if !matches!(card, ParsedCard::Text) => {
                     has_html_body = false;
@@ -6251,7 +6303,7 @@ fn populate_message_view(
                             link_preview_ref.populate_below_message(cx, &[], media_cache, link_preview_cache, &populate_image_message_content);
                         }
                         // A memory proposal sent as text gives way to its intro too (the card shows it).
-                        let (body, formatted) = match proposal_card_intro(event_tl_item, timeline_kind.room_id()) {
+                        let (body, formatted) = match proposal_intro() {
                             Some(intro) => (Cow::Owned(intro), None),
                             None => (body, formatted),
                         };
@@ -6313,7 +6365,7 @@ fn populate_message_view(
                             formatted.as_ref(),
                         );
                         // A memory proposal shows as a card; its notice body gives way to one intro line.
-                        let memory_intro = proposal_card_intro(event_tl_item, timeline_kind.room_id());
+                        let memory_intro = proposal_intro();
                         let (body, formatted) = match memory_intro.as_deref() {
                             Some(intro) => (Cow::Borrowed(intro), None),
                             None => (body, formatted),
@@ -6869,7 +6921,7 @@ fn populate_message_view(
     // A proposal shows only its card and the intro line in `content.message`: the
     // Agent reply renderer would draw the raw proposal body again below the card.
     #[cfg(feature = "agent_chat")]
-    let agent_text = agent_reply_text(agent_text, proposal_card_intro(event_tl_item, timeline_kind.room_id()).is_some());
+    let agent_text = agent_reply_text(agent_text, memory.is_some() || skill.is_some());
     #[cfg(feature = "agent_chat")]
     let agent_reply = renders_as_agent_reply(
         agent_text.is_some(),
@@ -6974,7 +7026,7 @@ fn populate_message_view(
         })
         .unwrap_or_default();
     let is_reply_expanded = expanded_reply_previews.contains(&message_details.timeline_event_id);
-    let usage_identity = format!("{}|{}|{:?}", crate::sliding_sync::current_user_id().map(|id|id.to_string()).unwrap_or_default(), timeline_kind.room_id(), message_details.timeline_event_id);
+    let usage_identity = (!used_cached_item).then(|| format!("{}|{}|{:?}", crate::sliding_sync::current_user_id().map(|id|id.to_string()).unwrap_or_default(), timeline_kind.room_id(), message_details.timeline_event_id));
     item.as_message().set_data(
         cx,
         message_details,
@@ -6987,18 +7039,23 @@ fn populate_message_view(
         is_room_encrypted,
     );
 
-    let usage = match &msg_like_content.kind {
-        MsgLikeKind::Message(msg) => match msg.msgtype() {
-            MessageType::Text(text) => crate::shared::agent_usage::parse_usage(event_tl_item.sender().localpart(), &text.body, text.formatted.is_some()),
-            _ => None,
-        },
+    let usage = derived.usage.as_ref().map(|(_, details)| details.as_ref());
+    let answer = match (&msg_like_content.kind, &derived.usage) {
+        (MsgLikeKind::Message(msg), Some((end, _))) => msg.msgtype().body().get(..*end),
         _ => None,
     };
     {
         use crate::shared::agent_usage::AgentUsageWidgetRefExt;
-        item.agent_usage(cx,ids!(content.agent_usage)).populate(cx,usage_identity.clone(),usage.as_ref());
-        // Both placements share the same event key; only the name row has a button.
-        item.agent_usage(cx,ids!(content.username_view.agent_usage_toggle)).populate(cx,usage_identity,usage.as_ref());
+        let footer = item.agent_usage(cx,ids!(content.agent_usage));
+        let toggle = item.agent_usage(cx,ids!(content.username_view.agent_usage_toggle));
+        if let Some(identity) = usage_identity {
+            footer.populate_details(cx, identity.clone(), usage);
+            toggle.populate_details(cx, identity, usage);
+        } else if usage.is_some() {
+            // The name row and footer share the expanded state.
+            footer.refresh_expansion(cx);
+            toggle.refresh_expansion(cx);
+        }
         if !mobile && use_compact_view {
             item.view(cx,ids!(content.username_view)).set_visible(cx,usage.is_some());
             if usage.is_some() {
@@ -7006,9 +7063,9 @@ fn populate_message_view(
                 item.label(cx,ids!(content.username)).set_text(cx,&username);
             }
         }
-        if let Some(usage)=&usage && !used_cached_item {
+        if let Some(answer)=answer && !used_cached_item {
             let content=item.html_or_plaintext(cx,ids!(content.message));
-            populate_text_message_content(cx,&content,usage.answer,None,has_room_mention.then(||timeline_kind.room_id()),None,None,None);
+            populate_text_message_content(cx,&content,answer,None,has_room_mention.then(||timeline_kind.room_id()),None,None,None);
         }
     }
     #[cfg(feature = "agent_chat")]
@@ -7018,7 +7075,7 @@ fn populate_message_view(
         if let (Some((body, formatted)), Some(mut presentation), Some(event_id)) =
             (agent_text, agent_presentation.clone(), event_tl_item.event_id())
         {
-            let (body, formatted) = presentation.present(usage.as_ref().map_or(body.as_str(),|u|u.answer), formatted);
+            let (body, formatted) = presentation.present(answer.unwrap_or(body.as_str()), formatted);
             let identity = format!("{}|{}|{}", crate::sliding_sync::current_user_id().map(|id| id.to_string()).unwrap_or_default(), timeline_kind.room_id(), event_id);
             let fresh = crate::agent_chat::reply::event_is_fresh(event_tl_item);
             reply.populate(cx, identity, &body, formatted.as_deref(), crate::agent_chat::reply::event_is_live(event_tl_item), fresh);
@@ -7054,9 +7111,9 @@ fn populate_message_view(
         populate_agent_run_cards(cx, &item, event_tl_item, timeline_kind);
         // TODO(R4): this file is over budget; split message-card population into its own module.
         item.memory_proposal_card(cx, ids!(content.memory_proposal_card))
-            .show(cx, timeline_kind.room_id(), super::room_memory::proposal_of(event_tl_item, timeline_kind.room_id()));
+            .show(cx, timeline_kind.room_id(), memory);
         item.skill_proposal_card(cx, ids!(content.skill_proposal_card))
-            .show(cx, timeline_kind.room_id(), super::room_skills::proposal_of(event_tl_item, timeline_kind.room_id()));
+            .show(cx, timeline_kind.room_id(), skill);
     }
 
     // If `used_cached_item` is false, we should always redraw the profile, even if profile_drawn is true.
@@ -8673,13 +8730,6 @@ mod proposal_body_tests {
     }
 }
 
-/// The one line that replaces a proposal's body above its card.
-fn proposal_card_intro(event: &EventTimelineItem, room: &matrix_sdk::ruma::RoomId) -> Option<String> {
-    super::room_memory::proposal_intro_of(event, room).or_else(|| {
-        super::room_skills::proposal_of(event, room).map(|_| super::room_skills::proposal_intro(&super::room_memory::sender_name(event)))
-    })
-}
-
 /// Returns the display name of the sender of the given `event_tl_item`, if available.
 fn get_profile_display_name(event_tl_item: &EventTimelineItem) -> Option<String> {
     if let TimelineDetails::Ready(profile) = event_tl_item.sender_profile() {
@@ -9734,7 +9784,7 @@ mod desktop_information_columns_tests {
         let overlay = Overlay {draw_list: DrawList::new(&mut cx)};
         let mut render = |cx: &mut Cx, screen: &mut RoomScreen| {
             cx.redraw_all();
-            let event = DrawEvent::default();let mut draw = CxDraw::new(cx, &event);let mut cx = Cx2d::new(&mut draw);
+            let event = std::mem::take(&mut cx.new_draw_event);let mut draw = CxDraw::new(cx, &event);let mut cx = Cx2d::new(&mut draw);
             cx.begin_pass(&pass, None);list.begin_always(&mut cx);overlay.begin(&mut cx);
             cx.begin_root_turtle(dvec2(1280.0,900.0), Layout::flow_overlay());
             screen.view.draw_walk_all(&mut cx, &mut Scope::empty(), Walk {
@@ -9892,12 +9942,13 @@ mod desktop_information_columns_tests {
         (cx, screen)
     }
     fn draw(cx: &mut Cx, screen: &mut RoomScreen, width: f64) {
-        cx.redraw_all();
         screen.layout_desktop_chat_info(cx, width);
         let pass = DrawPass::new(cx); pass.set_size(cx, dvec2(1280.0, 900.0));
         let mut list = DrawList2d::new(cx);
         let overlay = Overlay {draw_list: DrawList::new(cx)};
-        let event = DrawEvent::default();
+        // Deliver the actual invalidations, including the history overlay's
+        // request to redraw its owning list at unchanged window dimensions.
+        let event = std::mem::take(&mut cx.new_draw_event);
         let mut draw = CxDraw::new(cx, &event); let mut cx2d = Cx2d::new(&mut draw);
         cx2d.begin_pass(&pass, None); list.begin_always(&mut cx2d); overlay.begin(&mut cx2d);
         cx2d.begin_root_turtle(dvec2(1280.0, 900.0), Layout::flow_overlay());
@@ -10212,6 +10263,65 @@ pub(crate) mod crypto_recovery_resume_tests {
         }).unwrap();
     }
     #[test]
+    fn pane_redraws_are_isolated_and_rebake_keeps_queued_updates() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut rooms, mut screen, left, right) = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let left = script_eval!(vm, {mod.widgets.RoomsList {}});
+            let right = script_eval!(vm, {mod.widgets.RoomScreen {}});
+            let rooms = WidgetRef::script_from_value(vm, left);
+            let screen = WidgetRef::script_from_value(vm, right);
+            assert!(vm.take_errors().is_empty());
+            (rooms, screen, left, right)
+        });
+        let sender = prepare(&mut cx, &screen.as_room_screen());
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, dvec2(960.0, 700.0));
+        let mut root = DrawList2d::new(&mut cx);
+        let overlay = Overlay {draw_list: DrawList::new(&mut cx)};
+        let mut frame = |cx: &mut Cx, event: DrawEvent, rooms: &WidgetRef, screen: &WidgetRef| {
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            root.begin_always(&mut cx2d);
+            overlay.begin(&mut cx2d);
+            cx2d.begin_root_turtle(dvec2(960.0, 700.0), Layout::flow_right());
+            let mut state = crate::app::AppState::default();
+            let mut scope = Scope::with_data(&mut state);
+            rooms.draw_walk_all(&mut cx2d, &mut scope, Walk {width: Size::Fixed(280.0), ..Walk::fill()});
+            screen.draw_walk_all(&mut cx2d, &mut scope, Walk::fill());
+            overlay.end(&mut cx2d);
+            cx2d.end_pass_sized_turtle();
+            root.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        };
+        frame(&mut cx, DrawEvent {redraw_all: true, ..Default::default()}, &rooms, &screen);
+        let sidebar = rooms.borrow::<crate::home::rooms_list::RoomsList>().unwrap().draw_list_id().unwrap();
+        let timeline = screen.borrow::<RoomScreen>().unwrap().view.draw_list_id().unwrap();
+        assert_ne!(sidebar, timeline);
+        for (dirty, clean) in [(sidebar, timeline), (timeline, sidebar)] {
+            let old = cx.draw_lists[clean].redraw_id;
+            let before = cx.draw_lists[dirty].redraw_id;
+            frame(&mut cx, DrawEvent {draw_lists: vec![dirty], ..Default::default()}, &rooms, &screen);
+            assert_eq!(cx.draw_lists[clean].redraw_id, old);
+            assert_ne!(cx.draw_lists[dirty].redraw_id, before);
+        }
+        queue(&sender);
+        let language = crate::i18n::language();
+        crate::i18n::set_language(&mut cx, crate::i18n::Language::Chinese).unwrap();
+        cx.with_vm(|vm| {
+            rooms.script_apply(vm, &Apply::Rebake, &mut Scope::empty(), left);
+            screen.script_apply(vm, &Apply::Rebake, &mut Scope::empty(), right);
+            assert!(vm.take_errors().is_empty());
+        });
+        frame(&mut cx, DrawEvent {redraw_all: true, ..Default::default()}, &rooms, &screen);
+        assert_updated(&screen.as_room_screen());
+        crate::i18n::set_language(&mut cx, language).unwrap();
+    }
+
+    #[test]
     fn recovery_resumed_draw_applies_queued_updates_without_signal() {
         let mut cx=Cx::new(Box::new(|_,_|{}));
         let screen=cx.with_vm(|vm| {
@@ -10222,7 +10332,7 @@ pub(crate) mod crypto_recovery_resume_tests {
         });
         let sender=prepare(&mut cx,&screen);queue(&sender);
         let pass=DrawPass::new(&mut cx);pass.set_size(&mut cx,dvec2(560.0,700.0));
-        let mut list=DrawList2d::new(&mut cx);let event=DrawEvent::default();
+        let mut list=DrawList2d::new(&mut cx);let event=std::mem::take(&mut cx.new_draw_event);
         let mut draw=CxDraw::new(&mut cx,&event);let mut cx2d=Cx2d::new(&mut draw);
         cx2d.begin_pass(&pass,None);list.begin_always(&mut cx2d);
         cx2d.begin_root_turtle(dvec2(560.0,700.0),Layout::flow_overlay());
