@@ -7444,8 +7444,32 @@ fn timeline_content_wake_preserves_a_fixed_tail_and_immediate_controls() {
 const LOG_TIMELINE_DIFFS: bool = cfg!(feature = "log_timeline_diffs");
 /// Whether to enable verbose logging of all room list service diff updates.
 const LOG_ROOM_LIST_DIFFS: bool = cfg!(feature = "log_room_list_diffs");
+fn decrypted_range<'a>(
+    ids: impl Iterator<Item = Option<&'a EventId>>,
+    resolved: &std::collections::BTreeSet<OwnedEventId>,
+) -> Option<std::ops::Range<usize>> {
+    let mut hits = ids.enumerate().filter_map(|(i, id)| resolved.contains(id?).then_some(i));
+    let first = hits.next()?;
+    Some(first..hits.last().unwrap_or(first) + 1)
+}
+
+#[cfg(test)]
+#[test]
+fn late_decryption_targets_only_current_rows_after_shifts() {
+    let a = ruma::event_id!("$a");
+    let b = ruma::event_id!("$b");
+    let other = ruma::event_id!("$other");
+    let mut resolved = std::collections::BTreeSet::from([a.to_owned()]);
+    let rows = [None, Some(other), Some(a), None, Some(b), Some(other)];
+    assert_eq!(decrypted_range(rows.into_iter(), &resolved), Some(2..3));
+    resolved.insert(b.to_owned());
+    assert_eq!(decrypted_range(rows.into_iter(), &resolved), Some(2..5));
+    assert_eq!(decrypted_range(rows[3..].iter().copied(), &resolved), Some(1..2));
+    assert_eq!(decrypted_range(rows[..2].iter().copied(), &resolved), None);
+}
+
 /// How long to wait after the event cache reports late-decrypted events in a room
-/// before sending that room's timeline a full refresh.
+/// before refreshing the affected range in each timeline.
 ///
 /// The redecryptor sends its report right after it updates the event cache,
 /// but the timeline applies that update in its own task, so we give it a moment
@@ -7518,11 +7542,12 @@ async fn timeline_subscriber_handler(
     // Whether any update changes have arrived since this timeline was last closed,
     // meaning that we need to send an cumulative update when the timeline gets re-opened.
     let mut has_unsent_changes = false;
+    let mut deferred_decryption: Option<std::ops::Range<usize>> = None;
     // The latest upload progress that was sent to the UI: `(item index, percent)`.
     let mut latest_progress_update: Option<(usize, usize)> = None;
     // Safety net for events whose room key arrived after the event itself:
     // when the event cache reports that it decrypted events in this room,
-    // we send the UI a full refresh of this timeline (after a short delay),
+    // we invalidate the matching rows in this timeline after a short delay,
     // so that the UI cannot keep showing a stale UTD placeholder or a pre-edit body.
     let client = timeline.room().client();
     let event_cache = crate::sliding_sync::event_cache(&client);
@@ -7530,6 +7555,7 @@ async fn timeline_subscriber_handler(
     pin_mut!(decryption_reports);
     // When to send the pending late-decryption refresh, if one is pending.
     let mut late_decryption_refresh_at: Option<Instant> = None;
+    let mut late_decrypted = std::collections::BTreeSet::<OwnedEventId>::new();
     let mut wake = ContentWake::default();
 
     loop { tokio::select! {
@@ -7552,12 +7578,15 @@ async fn timeline_subscriber_handler(
 
             // On reopen, send one catch-up snapshot, but only if something actually
             // changed while closed (otherwise the UI already has the current items).
-            if now_open && !is_timeline_open && has_unsent_changes {
-                let len = timeline_items.len();
+            if now_open && !is_timeline_open && (has_unsent_changes || deferred_decryption.is_some()) {
+                let changed_indices = match deferred_decryption.take() {
+                    Some(range) if !has_unsent_changes => range,
+                    _ => 0..timeline_items.len(),
+                };
                 if timeline_update_sender.send(TimelineUpdate::NewItems {
                     new_items: timeline_items.clone(),
-                    changed_indices: 0..len,
-                    clear_cache: true,
+                    changed_indices,
+                    clear_cache: has_unsent_changes,
                     is_append: false,
                 }).is_ok() {
                     SignalToUI::set_ui_signal();
@@ -7630,6 +7659,61 @@ async fn timeline_subscriber_handler(
         // Higher priority than a perpetually ready SDK stream.
         _ = tokio::time::sleep_until(wake.next.unwrap_or_else(Instant::now)), if wake.pending => {
             if wake.request(Instant::now(), false) { SignalToUI::set_ui_signal(); }
+        }
+
+        // Resolve indices at delivery time, after any intervening pagination.
+        _ = tokio::time::sleep_until(late_decryption_refresh_at.unwrap_or_else(Instant::now)),
+            if late_decryption_refresh_at.is_some() =>
+        {
+            late_decryption_refresh_at = None;
+            let resolved = std::mem::take(&mut late_decrypted);
+            let Some(changed_indices) = decrypted_range(
+                timeline_items.iter().map(|item| {
+                    let event = item.as_event()?;
+                    // An edit is folded into the original row by the SDK.
+                    if let Some(edit) = event.latest_edit_json()
+                        && let Ok(Some(id)) = edit.get_field::<OwnedEventId>("event_id")
+                        && let Some(hit) = resolved.get(&id)
+                    {
+                        return Some(hit.as_ref());
+                    }
+                    event.event_id()
+                }),
+                &resolved,
+            ) else { continue };
+            if is_timeline_open {
+                if timeline_update_sender.send(TimelineUpdate::NewItems {
+                    new_items: timeline_items.clone(),
+                    changed_indices,
+                    clear_cache: false,
+                    is_append: false,
+                }).is_err() {
+                    log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
+                        or recreated; ending this subscriber task.");
+                    return;
+                }
+                SignalToUI::set_ui_signal();
+            } else if !has_unsent_changes {
+                // Any actual SDK diff while closed supersedes this stable-index range.
+                deferred_decryption = Some(match deferred_decryption.take() {
+                    Some(old) => min(old.start, changed_indices.start)..max(old.end, changed_indices.end),
+                    None => changed_indices,
+                });
+            }
+        }
+
+        // The event cache decrypted events whose room key arrived late.
+        // Only reports for this timeline's room schedule a refresh; a refresh that is
+        // already pending is not pushed back, so a burst of reports yields one refresh.
+        Some(report) = decryption_reports.next() => {
+            if let Ok(RedecryptorReport::ResolvedUtds { room_id: report_room_id, events }) = report
+                && report_room_id == room_id
+                && !events.is_empty()
+            {
+                if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} late-decrypted {} events; scheduling a range refresh.", events.len()); }
+                late_decrypted.extend(events);
+                late_decryption_refresh_at.get_or_insert_with(|| Instant::now() + LATE_DECRYPTION_REFRESH_DELAY);
+            }
         }
 
         // Handle updates to the actual timeline content.
@@ -7868,42 +7952,6 @@ async fn timeline_subscriber_handler(
                     // Closed: our local items are updated above; remember to catch the UI up on reopen.
                     has_unsent_changes = true;
                 }
-            }
-        }
-
-        // The event cache decrypted events whose room key arrived late.
-        // Only reports for this timeline's room schedule a refresh; a refresh that is
-        // already pending is not pushed back, so a burst of reports yields one refresh.
-        Some(report) = decryption_reports.next() => {
-            if let Ok(RedecryptorReport::ResolvedUtds { room_id: report_room_id, events }) = report
-                && report_room_id == room_id
-                && late_decryption_refresh_at.is_none()
-            {
-                if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} late-decrypted {} events; scheduling a full refresh.", events.len()); }
-                late_decryption_refresh_at = Some(Instant::now() + LATE_DECRYPTION_REFRESH_DELAY);
-            }
-        }
-
-        // Send the full refresh scheduled by a late-decryption report.
-        _ = tokio::time::sleep_until(late_decryption_refresh_at.unwrap_or_else(Instant::now)),
-            if late_decryption_refresh_at.is_some() =>
-        {
-            late_decryption_refresh_at = None;
-            if is_timeline_open {
-                let len = timeline_items.len();
-                if timeline_update_sender.send(TimelineUpdate::NewItems {
-                    new_items: timeline_items.clone(),
-                    changed_indices: 0..len,
-                    clear_cache: true,
-                    is_append: false,
-                }).is_err() {
-                    log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
-                        or recreated; ending this subscriber task.");
-                    return;
-                }
-                SignalToUI::set_ui_signal();
-            } else {
-                has_unsent_changes = true;
             }
         }
 
