@@ -113,13 +113,13 @@ script_mod! {
         align: Align{ x: 0.5, y: 0.5 }
         padding: 15.0,
 
-        loading_spinner := LoadingSpinner {
+        loading_spinner := PacedLoadingSpinner {
             visible: false,
             width: 20,
             height: 20,
             draw_bg +: {
                 color: (RBX_ACCENT)
-                border_size: 3.0
+                stroke_width: 3.0
             }
         }
 

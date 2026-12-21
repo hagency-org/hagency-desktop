@@ -70,13 +70,13 @@ pub fn script_mod(vm: &mut ScriptVm) {
     room_input_popup_menu::script_mod(vm);
     avatar::script_mod(vm);
     mobile_details::script_mod(vm);
+    paced_spinner::script_mod(vm);
     text_or_image::script_mod(vm);
     article_makepad::diagram_view::script_mod(vm);
     inline_image::script_mod(vm);
     html_or_plaintext::script_mod(vm);
     agent_usage::script_mod(vm);
     bouncing_dots::script_mod(vm);
-    paced_spinner::script_mod(vm);
     jump_to_bottom_button::script_mod(vm);
     popup_list::script_mod(vm);
     verification_badge::script_mod(vm);

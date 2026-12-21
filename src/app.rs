@@ -74,7 +74,7 @@ mod embedded_content {
                 align: Align{x: 0.5, y: 0.5}
                 show_bg: true
                 draw_bg +: { color: (COLOR_SECONDARY) }
-                restoring_spinner := LoadingSpinner {
+                restoring_spinner := PacedLoadingSpinner {
                     width: 28, height: 28
                     draw_bg.color: (COLOR_ACTIVE_PRIMARY)
                 }

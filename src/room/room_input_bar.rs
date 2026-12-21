@@ -315,7 +315,7 @@ script_mod! {
                         visible: false
                         width: Fit, height: 60
                         flow: Right, align: Align{y: 0.5}, spacing: 6, padding: Inset{left: 4, right: 4}
-                        LoadingSpinner { width: 16, height: 16, draw_bg.color: (RBX_FG_SECONDARY) }
+                        PacedLoadingSpinner { width: 16, height: 16, draw_bg.color: (RBX_FG_SECONDARY) }
                         Label {
                             width: Fit, height: Fit
                             draw_text +: {

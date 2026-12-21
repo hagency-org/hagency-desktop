@@ -77,16 +77,21 @@ impl Fixture {
         let directory = Directory::new();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}/", listener.local_addr().unwrap());
+        let owner = "@owner:test".to_string();
+        let identity: Arc<str> = serde_json::to_string(&(1u64, 0u64, &origin, &owner))
+            .unwrap_or_default()
+            .into();
         let service = Service(Arc::new(Inner {
             admission_poll: Default::default(),
             approvals_poll: Default::default(),
             encrypted_approvals: None,
             shared_approvals_unconfigured: Default::default(),
             origin: origin.clone(),
-            owner: "@owner:test".into(),
+            owner,
             device_id: None,
             epoch: 1,
             client_revision: 0,
+            identity,
             explicit_reenrollment: std::sync::atomic::AtomicBool::new(false),
             // A private registry and daemon home: never the user's own.
             locations: crate::hagency::hosting::Locations::at(&directory.0),

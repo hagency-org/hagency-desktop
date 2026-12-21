@@ -106,8 +106,11 @@ fn line_from(
 
 /// The GitFab metadata of an event's original content.
 fn meta_of(event: &matrix_sdk_ui::timeline::EventTimelineItem) -> Option<Value> {
-    let content = event
-        .original_json()?
+    let raw = event.original_json()?;
+    if !raw.json().get().contains(META_KEY) {
+        return None;
+    }
+    let content = raw
         .get_field::<Value>("content")
         .ok()
         .flatten()?;
@@ -120,6 +123,8 @@ pub struct GitfabStageCard {
     source: ScriptObjectRef,
     #[deref]
     view: View,
+    #[rust]
+    applied_line: Option<String>,
 }
 impl Widget for GitfabStageCard {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
@@ -134,13 +139,20 @@ impl GitfabStageCardRef {
     pub fn populate(&self, cx: &mut Cx, event: &matrix_sdk_ui::timeline::EventTimelineItem) {
         let Some(mut inner) = self.borrow_mut() else { return };
         let viewer = crate::sliding_sync::current_user_id();
-        let line = line_from(crate::i18n::language(), event.sender(), viewer.as_deref(), meta_of(event));
-        inner.view.set_visible(cx, line.is_some());
+        let line = viewer
+            .as_deref()
+            .filter(|viewer| crate::home::mobile_chat_info::is_hagency_service(event.sender(), viewer))
+            .and_then(|viewer| line_from(crate::i18n::language(), event.sender(), Some(viewer), meta_of(event)));
+        let visible = line.is_some();
+        if inner.applied_line == line && inner.view.visible() == visible {
+            return;
+        }
+        inner.applied_line = line.clone();
+        inner.view.set_visible(cx, visible);
         inner
             .view
             .label(cx, ids!(gitfab_line))
             .set_text(cx, line.as_deref().unwrap_or_default());
-        inner.view.redraw(cx);
     }
 }
 

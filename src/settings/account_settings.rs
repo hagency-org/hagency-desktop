@@ -179,7 +179,7 @@ script_mod! {
                         text: #(crate::i18n::tr("Upload Avatar")) i18n_text: "Upload Avatar"
                     }
 
-                    upload_avatar_spinner := LoadingSpinner {
+                    upload_avatar_spinner := PacedLoadingSpinner {
                         width: 16, height: 16
                         visible: false
                         draw_bg.color: (COLOR_ACTIVE_PRIMARY)
@@ -202,7 +202,7 @@ script_mod! {
                         text: #(crate::i18n::tr("Delete Avatar")) i18n_text: "Delete Avatar"
                     }
 
-                    delete_avatar_spinner := LoadingSpinner {
+                    delete_avatar_spinner := PacedLoadingSpinner {
                         width: 16, height: 16
                         visible: false
                         draw_bg.color: (COLOR_ACTIVE_PRIMARY)
@@ -260,7 +260,7 @@ script_mod! {
                 text: #(crate::i18n::tr("Save Name")) i18n_text: "Save Name"
             }
 
-            save_name_spinner := LoadingSpinner {
+            save_name_spinner := PacedLoadingSpinner {
                 width: 16, height: 16
                 margin: Inset{left: 5, top: 13} // vertically center with buttons
                 visible: false

@@ -54,13 +54,20 @@ script_mod! {
 }
 
 /// A capsule-shaped progress bar widget.
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct ProgressBar {
     #[source] source: ScriptObjectRef,
     #[deref] view: View,
 
     /// Current progress value between 0.0 and 1.0
     #[rust] progress: f32,
+    #[rust] applied_progress: Option<f32>,
+}
+
+impl ScriptHook for ProgressBar {
+    fn on_after_apply(&mut self, _vm: &mut ScriptVm, _apply: &Apply, _scope: &mut Scope, _value: ScriptValue) {
+        self.applied_progress = None;
+    }
 }
 
 impl Widget for ProgressBar {
@@ -69,11 +76,14 @@ impl Widget for ProgressBar {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        // Update the progress uniform before drawing
+        // Update the progress uniform only when the value actually changed.
         let progress = self.progress.clamp(0.0, 1.0);
-        script_apply_eval!(cx, self.view, {
-            draw_bg.progress: #(progress as f64),
-        });
+        if self.applied_progress.map(f32::to_bits) != Some(progress.to_bits()) {
+            self.applied_progress = Some(progress);
+            script_apply_eval!(cx, self.view, {
+                draw_bg.progress: #(progress as f64),
+            });
+        }
         self.view.draw_walk(cx, scope, walk)
     }
 }
@@ -81,7 +91,11 @@ impl Widget for ProgressBar {
 impl ProgressBar {
     /// Sets the progress value (0.0 to 1.0).
     pub fn set_progress(&mut self, cx: &mut Cx, value: f32) {
-        self.progress = value.clamp(0.0, 1.0);
+        let clamped = value.clamp(0.0, 1.0);
+        if self.progress.to_bits() == clamped.to_bits() {
+            return;
+        }
+        self.progress = clamped;
         self.redraw(cx);
     }
 
@@ -120,5 +134,32 @@ impl ProgressBarRef {
         if let Some(mut inner) = self.borrow_mut() {
             inner.reset_progress_color(cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_progress_does_not_schedule_redraw() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            crate::theme::tests::install(vm, crate::theme::Selection::default());
+            crate::shared::styles::script_mod(vm);
+            crate::shared::design_tokens::script_mod(vm);
+            script_mod(vm);
+            let value = script_eval!(vm, { mod.widgets.ProgressBar {} });
+            let mut bar = ProgressBar::script_from_value(vm, value);
+            let cx = vm.cx_mut();
+            bar.set_progress(cx, 0.5);
+            cx.new_draw_event.redraw_all = false;
+            cx.new_draw_event.draw_lists.clear();
+            bar.set_progress(cx, 0.5);
+            assert!(
+                !cx.new_draw_event.redraw_all && cx.new_draw_event.draw_lists.is_empty(),
+                "setting unchanged progress must not schedule another redraw"
+            );
+        });
     }
 }

@@ -170,11 +170,11 @@ script_mod! {
                 image_viewer_loading_spinner_view := View {
                     width: Fit, height: Fit
 
-                    loading_spinner := LoadingSpinner {
+                    loading_spinner := PacedLoadingSpinner {
                         width: 40, height: 40,
                         draw_bg +: {
                             color: (COLOR_TEXT)
-                            border_size: 3.0
+                            stroke_width: 3.0
                         }
                     }
                 }
@@ -469,6 +469,8 @@ struct ImageViewer {
     #[rust] downloadable: Option<DownloadableAttachment>,
     /// A reference to the image being shown so we can easily save it to storage.
     #[rust] loaded_bytes: Option<Arc<[u8]>>,
+    /// Last overlay margins applied in `draw_walk`, avoiding per-frame script evals.
+    #[rust] applied_overlay_margins: Option<[u64; 6]>,
 }
 
 impl Widget for ImageViewer {
@@ -725,19 +727,27 @@ impl Widget for ImageViewer {
         let meta_bottom_visible = 20.0_f64.max(insets.bottom);
         let button_top = button_top_visible - (slide * 220.0); // visible → -200
         let meta_bottom = meta_bottom_visible - (slide * 320.0); // visible → -300
-        let mut bg = self.view(cx, ids!(button_group_view));
-        script_apply_eval!(cx, bg, {
-            margin +: { top: #(button_top), right: #(button_right) }
-        });
-        let mut mv = self.view(cx, ids!(metadata_view));
-        script_apply_eval!(cx, mv, {
-            margin +: {
-                top: #(meta_top),
-                left: #(meta_left),
-                right: #(meta_right),
-                bottom: #(meta_bottom),
+        let margins = [
+            button_top.to_bits(),
+            button_right.to_bits(),
+            meta_top.to_bits(),
+            meta_left.to_bits(),
+            meta_right.to_bits(),
+            meta_bottom.to_bits(),
+        ];
+        if self.applied_overlay_margins != Some(margins) {
+            self.applied_overlay_margins = Some(margins);
+            if let Some(mut bg) = self.view(cx, ids!(button_group_view)).borrow_mut() {
+                bg.walk.margin.top = button_top;
+                bg.walk.margin.right = button_right;
             }
-        });
+            if let Some(mut mv) = self.view(cx, ids!(metadata_view)).borrow_mut() {
+                mv.walk.margin.top = meta_top;
+                mv.walk.margin.left = meta_left;
+                mv.walk.margin.right = meta_right;
+                mv.walk.margin.bottom = meta_bottom;
+            }
+        }
 
         self.view.draw_walk(cx, scope, walk)
     }

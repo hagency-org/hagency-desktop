@@ -68,12 +68,12 @@ script_mod! {
             align: Align{y: 0.5}
             flow: Right
 
-            loading_spinner := LoadingSpinner {
+            loading_spinner := PacedLoadingSpinner {
                 width: 25,
                 height: 25,
                 draw_bg +: {
                     color: (COLOR_ACTIVE_PRIMARY)
-                    border_size: 3.0
+                    stroke_width: 3.0
                 }
             }
 

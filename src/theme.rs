@@ -60,6 +60,13 @@ pub struct Snapshot {
 #[derive(Default)]
 struct Runtime {
     heaps: HashMap<usize, State>,
+    snapshots: HashMap<usize, CachedSnapshot>,
+}
+struct CachedSnapshot {
+    sheet: Option<StyleSheet>,
+    resolved_key: [u64; 14],
+    font_family: String,
+    snapshot: Snapshot,
 }
 #[derive(Default)]
 struct State {
@@ -214,6 +221,11 @@ pub fn snapshot(cx: &mut Cx) -> Snapshot {
     cx.with_vm(snapshot_for_vm)
 }
 
+/// Cheaply returns the current theme snapshot revision without cloning the token map.
+pub fn revision(cx: &mut Cx) -> u64 {
+    cx.with_vm(|vm| snapshot_for_vm(vm).revision)
+}
+
 pub fn snapshot_for_vm(vm: &mut ScriptVm) -> Snapshot {
     let theme = vm.module(id!(theme));
     let color = |vm: &mut ScriptVm, name: &str, fallback| {
@@ -246,11 +258,56 @@ pub fn snapshot_for_vm(vm: &mut ScriptVm) -> Snapshot {
         .value(theme, id!(corner_radius).into(), NoTrap)
         .as_number()
         .unwrap_or(6.);
+    let number = |vm: &mut ScriptVm, name: &str, fallback: f64| {
+        vm.bx
+            .heap
+            .value(theme, LiveId::from_str(name).into(), NoTrap)
+            .as_number()
+            .unwrap_or(fallback)
+    };
+    let text_scale = number(vm, "octo_typography_scale", 1.);
+    let spacing_scale = number(vm, "octo_metrics_spacing", 1.);
+    let control_height = number(vm, "octo_control_height", 44.);
+    let reading_width = number(vm, "octo_reading_width", 760.);
+    let page_gutter = number(vm, "octo_page_gutter", 16.);
+    let motion_ms = number(vm, "octo_motion_ms", 150.);
+    let font_value = vm
+        .bx
+        .heap
+        .value(theme, id!(octo_typography_family).into(), NoTrap);
+    let mut font_family = String::new();
+    vm.bx.heap.cast_to_string(font_value, &mut font_family);
+    let resolved_key = [
+        argb(page) as u64,
+        argb(surface) as u64,
+        argb(field) as u64,
+        argb(ink) as u64,
+        argb(accent) as u64,
+        argb(on_accent) as u64,
+        argb(border) as u64,
+        radius.to_bits(),
+        text_scale.to_bits(),
+        spacing_scale.to_bits(),
+        control_height.to_bits(),
+        reading_width.to_bits(),
+        page_gutter.to_bits(),
+        motion_ms.to_bits(),
+    ];
+    let current_sheet = desktop_style::current(vm);
+    let heap_key = vm.bx.heap.heap_key();
+    if let Some(cached) = vm.cx_mut().global::<Runtime>().snapshots.get(&heap_key)
+        && cached.resolved_key == resolved_key
+        && cached.font_family == font_family
+        && cached.sheet == current_sheet
+    {
+        return cached.snapshot.clone();
+    }
     // Installation precedes widget reapply. Include resolved values so a read
     // between those steps cannot make consumers cache the old palette as new.
     let material = format!(
         "{}{page:?}{surface:?}{field:?}{ink:?}{accent:?}{on_accent:?}{border:?}{radius}",
-        desktop_style::current(vm)
+        current_sheet
+            .as_ref()
             .map(|s| s.to_json())
             .unwrap_or_default()
     );
@@ -288,19 +345,12 @@ pub fn snapshot_for_vm(vm: &mut ScriptVm) -> Snapshot {
             octosense_theme_contract::color(&format!("{:06x}", argb(value) & 0xffffff)).unwrap(),
         );
     }
-    let number = |vm: &mut ScriptVm, name: &str, fallback: f64| {
-        vm.bx
-            .heap
-            .value(theme, LiveId::from_str(name).into(), NoTrap)
-            .as_number()
-            .unwrap_or(fallback)
-    };
-    result.text_scale = number(vm, "octo_typography_scale", 1.);
-    result.spacing_scale = number(vm, "octo_metrics_spacing", 1.);
-    result.control_height = number(vm, "octo_control_height", 44.);
-    result.reading_width = number(vm, "octo_reading_width", 760.);
-    result.page_gutter = number(vm, "octo_page_gutter", 16.);
-    result.motion_ms = number(vm, "octo_motion_ms", 150.);
+    result.text_scale = text_scale;
+    result.spacing_scale = spacing_scale;
+    result.control_height = control_height;
+    result.reading_width = reading_width;
+    result.page_gutter = page_gutter;
+    result.motion_ms = motion_ms;
     for (key, n) in [
         ("shape.surface.radius", result.radius),
         ("metrics.control.height", result.control_height),
@@ -318,12 +368,6 @@ pub fn snapshot_for_vm(vm: &mut ScriptVm) -> Snapshot {
         octosense_theme_contract::number(result.spacing_scale),
     );
     tokens.get_mut("motion.duration").unwrap().value["value"] = serde_json::json!(result.motion_ms);
-    let font_value = vm
-        .bx
-        .heap
-        .value(theme, id!(octo_typography_family).into(), NoTrap);
-    let mut font_family = String::new();
-    vm.bx.heap.cast_to_string(font_value, &mut font_family);
     if matches!(font_family.as_str(), "system" | "mono") {
         tokens.get_mut("typography.family").unwrap().value = serde_json::json!(font_family);
     }
@@ -332,6 +376,15 @@ pub fn snapshot_for_vm(vm: &mut ScriptVm) -> Snapshot {
     result.hover = result.role("color.state.hover");
     result.pressed = result.role("color.state.pressed");
     result.selected = result.role("color.state.selected");
+    vm.cx_mut().global::<Runtime>().snapshots.insert(
+        heap_key,
+        CachedSnapshot {
+            sheet: current_sheet,
+            resolved_key,
+            font_family,
+            snapshot: result.clone(),
+        },
+    );
     result
 }
 

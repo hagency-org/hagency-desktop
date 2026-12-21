@@ -293,6 +293,11 @@ pub struct MobileHub {
     #[rust] request: u64,
     #[rust] search_timer: Timer,
     #[rust] status: String,
+    /// Last `(adding_friend, language)` applied to `search.empty_text`;
+    /// `TextInput::set_empty_text` unconditionally requests a redraw when empty.
+    #[rust] applied_search_placeholder: Option<(bool, crate::i18n::Language)>,
+    #[rust] contacts_filter_rev: u64,
+    #[rust] applied_contacts_filter: Option<(u64, String)>,
 }
 
 /// A username is relative to the signed-in account's homeserver; display-name
@@ -345,6 +350,7 @@ impl MobileHub {
             self.adding_friend = true;
             self.query.clear();
             self.contacts.clear();
+            self.contacts_filter_rev = self.contacts_filter_rev.wrapping_add(1);
             self.status = crate::i18n::tr("Type a username or display name to find people.").into();
             self.view.text_input(cx, ids!(search)).set_text(cx, "");
         }
@@ -358,6 +364,7 @@ impl MobileHub {
         self.search_timer = Timer::empty();
         self.owner = None;
         self.contacts.clear();
+        self.contacts_filter_rev = self.contacts_filter_rev.wrapping_add(1);
         self.visible_contacts.clear();
         self.selected_profile = None;
         self.adding_friend = false;
@@ -505,6 +512,7 @@ impl Widget for MobileHub {
                         match &loaded.result {
                             Ok(contacts) => {
                                 self.contacts = contacts.clone();
+                                self.contacts_filter_rev = self.contacts_filter_rev.wrapping_add(1);
                                 self.status = if contacts.is_empty() {
                                     if self.query.is_empty() { crate::i18n::tr("No contacts yet. Tap + to find a friend.") } else { crate::i18n::tr("No people found.") }
                                 } else { "" }.into();
@@ -536,6 +544,7 @@ impl Widget for MobileHub {
                     cx.stop_timer(self.search_timer);
                     self.search_timer = Timer::empty();
                     self.contacts.clear();
+                    self.contacts_filter_rev = self.contacts_filter_rev.wrapping_add(1);
                     self.visible_contacts.clear();
                     self.status = crate::i18n::tr(if self.query.trim().is_empty() {
                         "Type a username or display name to find people."
@@ -643,9 +652,13 @@ impl Widget for MobileHub {
         self.view.label(cx, ids!(title_bar.title)).set_text(cx, title);
         self.view.button(cx, ids!(title_bar.controls.left)).set_visible(cx, profile_open || self.adding_friend || self.groups_open);
         self.view.view(cx, ids!(shortcuts)).set_visible(cx, !self.adding_friend);
-        self.view.text_input(cx, ids!(search)).set_empty_text(cx, crate::i18n::tr(if self.adding_friend {
-            "Search by name or username"
-        } else { "Search" }).to_owned());
+        let placeholder_key = (self.adding_friend, crate::i18n::language());
+        if self.applied_search_placeholder != Some(placeholder_key) {
+            self.applied_search_placeholder = Some(placeholder_key);
+            self.view.text_input(cx, ids!(search)).set_empty_text(cx, crate::i18n::tr(if self.adding_friend {
+                "Search by name or username"
+            } else { "Search" }).to_owned());
+        }
         self.view.button(cx, ids!(title_bar.controls.right)).set_visible(cx, self.kind == 0 && !profile_open && !self.groups_open && !self.adding_friend);
         if let (Some(widget), Some(profile)) = (active.as_ref(), self.selected_profile.as_ref()) {
             Self::populate_profile(cx, widget, profile);
@@ -662,9 +675,13 @@ impl Widget for MobileHub {
         self.view.label(cx, ids!(group_status)).set_text(cx, &self.status);
         self.view.label(cx, ids!(group_status)).set_visible(cx, !self.status.is_empty());
         let query = self.query.trim().to_lowercase();
-        self.visible_contacts = self.contacts.iter().enumerate().filter(|(_, p)| {
-            p.displayable_name().to_lowercase().contains(&query) || p.user_id.as_str().to_lowercase().contains(&query)
-        }).map(|(i, _)| i).collect();
+        let filter_key = (self.contacts_filter_rev, query);
+        if self.applied_contacts_filter.as_ref() != Some(&filter_key) {
+            self.visible_contacts = self.contacts.iter().enumerate().filter(|(_, p)| {
+                p.displayable_name().to_lowercase().contains(&filter_key.1) || p.user_id.as_str().to_lowercase().contains(&filter_key.1)
+            }).map(|(i, _)| i).collect();
+            self.applied_contacts_filter = Some(filter_key);
+        }
         while let Some(item) = self.view.draw_walk(cx, scope, walk).step() {
             if let Some(mut list) = item.borrow_mut::<PortalList>() {
                 if self.groups_open {

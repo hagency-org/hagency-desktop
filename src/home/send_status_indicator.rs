@@ -26,7 +26,7 @@ script_mod! {
         align: Align{y: 0.0},
         spacing: 3,
 
-        sending_icon: LoadingSpinner {
+        sending_icon: PacedLoadingSpinner {
             width: 15,
             // a bit of a hack, but this moves it up a tiny bit without cutting anything off,
             // while the LoadingSpinner widget itself ensures it's still a perfect circle

@@ -1299,6 +1299,13 @@ pub struct HagencyPanel {
     /// The parallel account check now answering; any other is stale.
     #[rust] create_probe_request: u64,
     #[rust] create_probe_results: Vec<Option<Result<Value, String>>>,
+    /// Cached style states so `draw_walk` / `sync_navigation` only invoke
+    /// `script_apply_eval!` when an icon or badge color actually transitions.
+    #[rust] applied_service_toggle_active: Option<bool>,
+    #[rust] applied_execution_badge: Option<(u64, AgentDeviceState)>,
+    #[rust] applied_service_room_icons: std::collections::HashMap<WidgetUid, bool>,
+    #[rust] applied_agent_badges: std::collections::HashMap<WidgetUid, (u64, AgentDeviceState)>,
+    #[rust] applied_agent_controls: std::collections::HashMap<WidgetUid, bool>,
 }
 impl HagencyPanel {
     fn approval_scope(&self,cx:&mut Cx)->Option<(String,String,String)> {
@@ -2438,7 +2445,7 @@ impl HagencyPanel {
     fn no_local_host(&self) -> Option<&'static str> {
         no_local_host_text(self.local_host?)
     }
-    fn sync_navigation(&self, cx: &mut Cx) {
+    fn sync_navigation(&mut self, cx: &mut Cx) {
         self.render_owner_direct(cx);
         let selected_project_room = self.selected(cx, ids!(rooms), &self.rooms).is_some();
         for id in [ids!(room_members), ids!(open_room), ids!(room_permissions)] {self.view.button(cx, id).set_visible(cx, selected_project_room);}
@@ -2458,14 +2465,25 @@ impl HagencyPanel {
         let runtime_known=self.agent_service_state.is_object();
         let mut service_toggle=self.view.button(cx,ids!(service_toggle));
         service_toggle.set_text(cx,crate::i18n::tr(if self.runtime_pending_action==Some(true) {"Starting…"} else if self.runtime_pending_action==Some(false) {"Stopping…"} else if !runtime_known {"Checking…"} else if self.runtime_room_active {"Stop responding"} else {"Start responding"}));
-        if self.runtime_room_active {script_apply_eval!(cx,service_toggle,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_STOP}});} else {script_apply_eval!(cx,service_toggle,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_PLAY}});}
+        if self.applied_service_toggle_active != Some(self.runtime_room_active) {
+            self.applied_service_toggle_active = Some(self.runtime_room_active);
+            if self.runtime_room_active {script_apply_eval!(cx,service_toggle,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_STOP}});} else {script_apply_eval!(cx,service_toggle,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_PLAY}});}
+        }
         self.view.label(cx,ids!(runtime_restart_note)).set_visible(cx,self.runtime_room_active);
         let approval_selected=self.approval_checked && self.selected(cx,ids!(approvals),&self.approvals).is_some_and(|p| {
             !self.approval_blocked.contains(string(&p,"proposalId")) && self.approval_scope(cx).is_some_and(|(a,b,r)|super::approvals::matches(&p,&a,&b,&r,super::approvals::now()))
         });
         for id in [ids!(approve),ids!(reject)] {let enabled=assigned_here && approval_selected && !self.busy;self.view.button(cx,id).set_enabled(cx,enabled);self.view.widget(cx,id).set_disabled(cx,!enabled);}
         let badge = self.view.widget(cx, ids!(execution_badge));
-        render_device_badge(cx, &badge, agent_device_state(&self.execution_agent_record, &self.current_device_id, &self.execution_devices, self.devices_loaded), &self.device_badge(&self.execution_agent_record));
+        let exec_state = agent_device_state(&self.execution_agent_record, &self.current_device_id, &self.execution_devices, self.devices_loaded);
+        let exec_text = self.device_badge(&self.execution_agent_record);
+        let theme_rev = crate::theme::revision(cx);
+        if self.applied_execution_badge != Some((theme_rev, exec_state)) {
+            self.applied_execution_badge = Some((theme_rev, exec_state));
+            render_device_badge(cx, &badge, exec_state, &exec_text);
+        } else {
+            badge.label(cx, ids!(device_label)).set_text(cx, &exec_text);
+        }
         let no_host = self.no_local_host();
         self.view.view(cx, ids!(local_device_notice)).set_visible(cx, !assigned_here || no_host.is_some());
         self.view.label(cx, ids!(local_device_message)).set_text(cx, if let Some(text) = no_host {
@@ -2674,10 +2692,11 @@ impl HagencyPanel {
         self.view.view(cx,ids!(project_list_holder)).set_visible(cx,!detail && self.page==Page::Projects);
         self.view.view(cx,ids!(agent_list_holder)).set_visible(cx,!detail && self.page==Page::Agents);
         let members=self.page==Page::Projects && detail && self.view.view(cx,ids!(members_section)).visible();
+        let height=if members {Size::fill()} else {Size::fit()};
         for id in [ids!(projects_page),ids!(project_detail),ids!(members_section)] {
-            let mut view=self.view.view(cx,id);
-            let height=if members {Size::fill()} else {Size::fit()};
-            script_apply_eval!(cx,view,{height:#(height)});
+            if let Some(mut view)=self.view.view(cx,id).borrow_mut() {
+                view.walk.height = height;
+            }
         }
         // A local Agent is offered only where one can run.
         self.view
@@ -4181,13 +4200,16 @@ impl HagencyPanel {
 impl Widget for HagencyPanel {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
-        if !self.active {
+        if !self.active || matches!(event, Event::MouseMove(_) | Event::NextFrame(_)) {
             return;
         }
         let Ok(service) = Service::for_current() else {
             self.cancel_direct_retry(cx);
             self.cancel_read_retry(cx);
             self.cancel_read_wait(cx);
+            cx.stop_timer(self.approval_timer);
+            cx.stop_timer(self.runtime_list_timer);
+            cx.stop_timer(self.configuration_timer);
             self.active = false;
             self.request = nonce();
             self.policy_saving = None;
@@ -4200,10 +4222,13 @@ impl Widget for HagencyPanel {
             self.status(cx, "Sign in with a Matrix account to use Hagency.");
             return;
         };
-        if service.identity() != self.identity {
+        if service.identity_str() != self.identity {
             self.cancel_direct_retry(cx);
             self.cancel_read_retry(cx);
             self.cancel_read_wait(cx);
+            cx.stop_timer(self.approval_timer);
+            cx.stop_timer(self.runtime_list_timer);
+            cx.stop_timer(self.configuration_timer);
             self.active = false;
             self.busy = false;
             self.request = nonce();
@@ -4218,6 +4243,9 @@ impl Widget for HagencyPanel {
             return;
         }
         if self.approval_timer.is_event(event).is_some() {
+            if !self.approval_view_open(cx) || !self.local_agent(cx) {
+                return;
+            }
             if self.approval_started.is_some_and(|at|at.elapsed().as_secs()>=10) {
                 self.approval_checked=false;
                 self.view.label(cx,ids!(approval_count)).set_text(cx,crate::i18n::tr("Approvals could not be refreshed. Decisions are disabled until a fresh check succeeds."));
@@ -5463,7 +5491,14 @@ impl Widget for HagencyPanel {
                     row.button(cx,ids!(room_toggle)).set_visible(cx,can_pause);
                     row.button(cx,ids!(room_toggle)).set_enabled(cx,can_pause && !self.busy && (paused || binding["state"] == "active"));
                     let mut button=row.button(cx,ids!(room_toggle));
-                    if paused {script_apply_eval!(cx,button,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_PLAY}});} else {script_apply_eval!(cx,button,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_PAUSE}});}
+                    let btn_uid = button.widget_uid();
+                    if self.applied_service_room_icons.get(&btn_uid) != Some(&paused) {
+                        if self.applied_service_room_icons.len() > 256 {
+                            self.applied_service_room_icons.clear();
+                        }
+                        self.applied_service_room_icons.insert(btn_uid, paused);
+                        if paused {script_apply_eval!(cx,button,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_PLAY}});} else {script_apply_eval!(cx,button,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_PAUSE}});}
+                    }
                     row.draw_all(cx,scope);
                 }
                 continue;
@@ -5586,7 +5621,18 @@ impl Widget for HagencyPanel {
                 if self.page == Page::Agents {
                     let badge = row.widget(cx, ids!(device_badge));
                     let state=agent_device_state(value, &self.current_device_id, &self.execution_devices, self.devices_loaded);
-                    render_device_badge(cx, &badge, state, &self.device_badge(value));
+                    let badge_text = self.device_badge(value);
+                    let badge_uid = badge.widget_uid();
+                    let badge_key = (crate::theme::revision(cx), state);
+                    if self.applied_agent_badges.get(&badge_uid) != Some(&badge_key) {
+                        if self.applied_agent_badges.len() > 256 {
+                            self.applied_agent_badges.clear();
+                        }
+                        self.applied_agent_badges.insert(badge_uid, badge_key);
+                        render_device_badge(cx, &badge, state, &badge_text);
+                    } else {
+                        badge.label(cx, ids!(device_label)).set_text(cx, &badge_text);
+                    }
                     let runtime=row.view(cx,ids!(runtime_badge));runtime.set_visible(cx,state==AgentDeviceState::Here && !retired);
                     let label=runtime_list_label(self.runtime_list.get(string(value,"id")),string(value,"id"));
                     let badge=if label.starts_with("Not running") {"Not running"} else if label.starts_with("Running") || label.starts_with("Processing") {"Running"} else if label.starts_with("Service enabled") {"Enabled"} else if label.starts_with("Starting") {"Starting…"} else if label.starts_with("Checking") {"Checking…"} else if label=="Waiting for the previous runtime lease to be released…" {"Waiting for lease"} else {"Needs attention"};
@@ -5601,7 +5647,14 @@ impl Widget for HagencyPanel {
                 control.set_enabled(cx,here && status.is_some() && !self.busy && (enabled || string(value,"state")=="active"));
                 control.set_text(cx,crate::i18n::tr(if self.busy && self.list_service_pending_agent==string(value,"id") {"Working…"} else if enabled {"Stop"} else {"Start"}));
                 let mut control=control;
-                if enabled {script_apply_eval!(cx,control,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_STOP}});} else {script_apply_eval!(cx,control,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_PLAY}});}
+                let control_uid = control.widget_uid();
+                if self.applied_agent_controls.get(&control_uid) != Some(&enabled) {
+                    if self.applied_agent_controls.len() > 256 {
+                        self.applied_agent_controls.clear();
+                    }
+                    self.applied_agent_controls.insert(control_uid, enabled);
+                    if enabled {script_apply_eval!(cx,control,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_STOP}});} else {script_apply_eval!(cx,control,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_PLAY}});}
+                }
                 row.label(cx, ids!(summary)).set_text(cx, &summary);
                 row.label(cx, ids!(summary))
                     .set_visible(cx, !summary.is_empty());
@@ -5622,6 +5675,9 @@ impl HagencyPanelRef {
         if matches!(action,HagencyAction::AgentRun {..}|HagencyAction::OpenAgent {..}|HagencyAction::NewAgent {..}|HagencyAction::NewProject) {panel.reset_detail_scroll(cx);}
         panel.wanted_run=None;
         if matches!(action, HagencyAction::Close) {
+            cx.stop_timer(panel.approval_timer);
+            cx.stop_timer(panel.runtime_list_timer);
+            cx.stop_timer(panel.configuration_timer);
             panel.active = false;
             panel.request = nonce();
             return;

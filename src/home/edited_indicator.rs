@@ -92,18 +92,27 @@ impl Widget for EditedIndicator {
 impl EditedIndicator {
     /// Sets this indicator to show the timestamp of the latest edit of the given `EventTimelineItem`.
     pub fn set_latest_edit(&mut self, cx: &mut Cx, event_tl_item: &EventTimelineItem) {
-        if let Some(aste) = event_tl_item
+        let new_ts = event_tl_item
             .latest_edit_json()
             .and_then(|json| json.deserialize().ok())
-        {
-            self.latest_edit_ts = unix_time_millis_to_datetime(aste.origin_server_ts());
+            .and_then(|aste: matrix_sdk::ruma::events::AnySyncTimelineEvent| {
+                unix_time_millis_to_datetime(aste.origin_server_ts())
+            })
+            .or(self.latest_edit_ts);
+        if self.visible && self.latest_edit_ts == new_ts {
+            return;
         }
+        self.latest_edit_ts = new_ts;
         self.visible = true;
         self.redraw(cx);
     }
 
     /// Hides this indicator, e.g., for a message that has not been edited.
     pub fn hide(&mut self, cx: &mut Cx) {
+        self.latest_edit_ts = None;
+        if !self.visible {
+            return;
+        }
         self.visible = false;
         self.redraw(cx);
     }
@@ -134,4 +143,34 @@ pub enum EditedIndicatorAction {
     ShowEditHistory,
     #[default]
     None,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_hide_does_not_schedule_redraw_when_already_hidden() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            crate::theme::tests::install(vm, crate::theme::Selection::default());
+            crate::shared::styles::script_mod(vm);
+            crate::shared::design_tokens::script_mod(vm);
+            script_mod(vm);
+            let value = script_eval!(vm, { mod.widgets.EditedIndicator {} });
+            let mut widget = EditedIndicator::script_from_value(vm, value);
+            let cx = vm.cx_mut();
+            cx.new_draw_event.redraw_all = false;
+            cx.new_draw_event.draw_lists.clear();
+            assert!(!widget.visible);
+            widget.hide(cx);
+            assert!(
+                !cx.new_draw_event.redraw_all && cx.new_draw_event.draw_lists.is_empty(),
+                "hiding an already-hidden EditedIndicator must not request a redraw"
+            );
+            widget.visible = true;
+            widget.hide(cx);
+            assert!(!widget.visible);
+        });
+    }
 }
