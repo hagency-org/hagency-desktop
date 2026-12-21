@@ -54,8 +54,24 @@ impl OwnerOperation {
         matches!(self, Self::PrepareGrant | Self::PrepareSuccessor)
             && matches!(
                 (failure.status, failure.code.as_str()),
-                (401, "management_access_required" | "management_scope_changed")
-                    | (409, "native_confirmation_expired")
+                (
+                    401,
+                    "management_access_required"
+                        | "management_scope_changed"
+                        | "sign_in_required"
+                        | "matrix_sign_in_required"
+                        | "matrix_oauth_sign_in_required"
+                        | "matrix_authorization_required"
+                        | "matrix_account_mismatch"
+                        | "matrix_account_changed"
+                        | "daemon_bridge_lease_expired"
+                ) | (503, "matrix_authorization_unavailable")
+                    | (
+                        409,
+                        "native_confirmation_expired"
+                            | "management_enrollment_changed"
+                            | "owner_resource_revision_changed"
+                    )
             )
     }
 
@@ -564,9 +580,15 @@ impl RemoteAccess {
         let _call=self.calls.lock().await;
         let arguments=encode(args)?;
         let mut result=self.controller.owner_access(self.package.clone(),op,encode((self.id(),arguments.clone()))?).await;
-        // A read may reopen access after a daemon/controller restart. Native
-        // confirmations never migrate their old sealed review to a new access.
-        if !op.is_mutation() && result.as_ref().is_err_and(|e|e.code=="daemon_bridge_lease_expired") {
+        // A read, or a fresh prepare before any sealed review handle exists,
+        // may reopen access after a daemon/controller restart or lease expiry.
+        // Confirmations never migrate an old sealed review to a new access.
+        let reopenable = !op.is_mutation()
+            || matches!(
+                op,
+                OwnerOperation::PrepareGrant | OwnerOperation::PrepareSuccessor
+            );
+        if reopenable && result.as_ref().is_err_and(|e|e.code=="daemon_bridge_lease_expired") {
             let fresh:String=decode(self.controller.owner_access(self.package.clone(),OwnerOperation::AttachGrants,Value::Null).await?)?;
             if self.retired.load(Ordering::Acquire) {
                 self.controller.retire_owner_access(fresh);
@@ -1604,6 +1626,40 @@ mod tests {
         assert_eq!(probe.controller.load(Ordering::Acquire),2);
         assert_eq!(probe.access.load(Ordering::Acquire),2);
         server.stop().await;
+    }
+
+    #[test]
+    fn settled_prepare_denial_covers_auth_and_revision_failures_only_for_prepare() {
+        for (status, code) in [
+            (401, "sign_in_required"),
+            (401, "matrix_authorization_required"),
+            (503, "matrix_authorization_unavailable"),
+            (401, "daemon_bridge_lease_expired"),
+            (409, "management_enrollment_changed"),
+            (409, "owner_resource_revision_changed"),
+        ] {
+            let failure = super::super::Failure {
+                status,
+                code: code.into(),
+                terminal: false,
+            };
+            assert!(
+                OwnerOperation::PrepareGrant.settled_prepare_denial(&failure),
+                "{code} should settle PrepareGrant"
+            );
+            assert!(
+                OwnerOperation::PrepareSuccessor.settled_prepare_denial(&failure),
+                "{code} should settle PrepareSuccessor"
+            );
+            assert!(
+                !OwnerOperation::ConfirmGrant.settled_prepare_denial(&failure),
+                "{code} must never auto-settle ConfirmGrant"
+            );
+            assert!(
+                !OwnerOperation::ConfirmPublication.settled_prepare_denial(&failure),
+                "{code} must never auto-settle ConfirmPublication"
+            );
+        }
     }
 
 }

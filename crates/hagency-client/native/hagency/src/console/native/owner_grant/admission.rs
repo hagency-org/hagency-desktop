@@ -82,7 +82,12 @@ impl OwnerGrantIntents {
         }
         let resource = registry.resource(&io.profile, current.resource_id.clone()).await.map_err(storage)?;
         if resource.revision != current.resource_revision {
-            return Err(failure(409, "management_enrollment_changed"));
+            tracing::warn!(
+                stage = "check_new_admission",
+                code = "owner_resource_revision_changed",
+                "Local resource revision changed after the pool admission was created"
+            );
+            return Err(failure(409, "owner_resource_revision_changed"));
         }
         io.check().await
     }
@@ -156,13 +161,20 @@ impl OwnerGrantIntents {
         enrollment::validate_admission(reply, io, &binding.contribution_id)?;
         let c = &reply.admission.contribution;
         if c.resource_id != binding.resource_id
-            || c.resource_revision != binding.resource_revision
             || c.coordinator_mxid != binding.admitted_coordinator
             || c.executor_generation != binding.executor_generation
             || c.owner_mxid != binding.owner_mxid
             || c.executor_device_id != binding.executor_device_id
         {
             return Err(failure(409, "management_enrollment_changed"));
+        }
+        if c.resource_revision != binding.resource_revision {
+            tracing::warn!(
+                stage = "observe_grant_admission",
+                code = "owner_resource_revision_changed",
+                "Local resource revision changed after the pool admission was created"
+            );
+            return Err(failure(409, "owner_resource_revision_changed"));
         }
         enrollment::check_grant_enrollment(io, binding, reply)?;
         Ok(AdmissionRound::observed(reply))

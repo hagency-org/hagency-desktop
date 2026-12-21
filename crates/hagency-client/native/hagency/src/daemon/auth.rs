@@ -37,7 +37,22 @@ const STORE: &str = "sdk-store";
 const STORE_KEY: &str = "store-key";
 const LIMIT: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(8);
+const MATRIX_PROOF_TTL: Duration = Duration::from_secs(30);
 static SESSION_IO: Mutex<()> = Mutex::new(());
+
+type WhoamiOutcome = Result<(), (u16, String)>;
+enum TokenWhoami {
+    Inflight {
+        id: u64,
+        token_snapshot: String,
+        rx: tokio::sync::watch::Receiver<Option<WhoamiOutcome>>,
+    },
+    Verified {
+        access_token: String,
+        client_id: String,
+        expires_at: std::time::Instant,
+    },
+}
 
 /// Observed authorization state. Only `Authorized` permits hosting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +137,8 @@ pub struct SdkCustody {
     /// Set only by a fresh browser enrollment in this process, consumed once.
     explicit: AtomicBool,
     monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    proof: Mutex<Option<TokenWhoami>>,
+    proof_seq: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for SdkCustody {
@@ -634,6 +651,14 @@ impl SdkCustody {
                 )
                 .then_some(state.as_u8())
             });
+        if matches!(state, AuthState::SignInRequired | AuthState::Retired) {
+            self.clear_proof();
+        }
+    }
+    fn clear_proof(&self) {
+        if let Ok(mut slot) = self.proof.lock() {
+            *slot = None;
+        }
     }
     /// Gate used by every native worker. Temporary unavailability keeps
     /// custody; the native transports themselves fail closed per request.
@@ -685,6 +710,8 @@ impl SdkCustody {
             logout_home: Mutex::new(None),
             explicit: AtomicBool::new(explicit),
             monitor: Mutex::new(None),
+            proof: Mutex::new(None),
+            proof_seq: std::sync::atomic::AtomicU64::new(0),
         });
         let weak = Arc::downgrade(&custody);
         let mut changes = client.subscribe_to_session_changes();
@@ -701,6 +728,7 @@ impl SdkCustody {
                         break;
                     }
                     SessionChange::TokensRefreshed => {
+                        custody.clear_proof();
                         tracing::info!("Daemon SDK credentials refreshed and persisted");
                     }
                 }
@@ -1062,8 +1090,22 @@ impl SdkCustody {
         Ok(read_saved(dir)?.map(|s| (s.homeserver, s.owner)))
     }
 
+    /// Scheduled reads must establish liveness independently of controller
+    /// traffic. Join a current probe, but never use a completed proof for
+    /// this check. The resulting proof serves the rest of the read batch.
+    pub(super) async fn revalidate_for_monitor(&self) -> Result<(), NativeError> {
+        {
+            let mut slot = self.proof.lock().unwrap_or_else(|p| p.into_inner());
+            if matches!(slot.as_ref(), Some(TokenWhoami::Verified { .. })) {
+                *slot = None;
+            }
+        }
+        self.token().await.map(drop)
+    }
+
     async fn token(&self) -> Result<MatrixAccessToken, NativeError> {
         if !self.live() {
+            self.clear_proof();
             return Err(source_error("matrix_account_changed"));
         }
         let oauth = self.client.oauth();
@@ -1072,52 +1114,164 @@ impl SdkCustody {
             .ok_or_else(|| source_error("matrix_oauth_sign_in_required"))?
             .as_str()
             .to_owned();
-        let metadata = tokio::time::timeout(TIMEOUT, oauth.cached_server_metadata())
-            .await
-            .map_err(|_| source_error("matrix_authorization_unavailable"))?
-            .map_err(|_| source_error("matrix_authorization_unavailable"))?;
-        let issuer = reqwest::Url::parse(&self.origin)
-            .and_then(|url| url.join("auth/"))
-            .map_err(|_| source_error("unsupported_hagency_issuer"))?;
-        if metadata.issuer != issuer {
-            return Err(source_error("unsupported_hagency_issuer"));
-        }
-        // This real SDK request refreshes an expired access token.
-        let identity = match tokio::time::timeout(TIMEOUT, self.client.whoami()).await {
-            Err(_) => {
-                self.set_state(AuthState::Unavailable);
-                return Err(source_error("matrix_authorization_unavailable"));
+        let (leader_tx, leader_id) = loop {
+            if !self.live() {
+                self.clear_proof();
+                return Err(source_error("matrix_account_changed"));
             }
-            Ok(Err(error)) if http_requires_login(&error) => {
-                self.set_state(AuthState::SignInRequired);
-                return Err(source_error("matrix_authorization_required"));
+            let mut rx = {
+                let mut slot = self.proof.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(current_token) = self.client.access_token() else {
+                    *slot = None;
+                    return Err(source_error("matrix_authorization_required"));
+                };
+                if let Some(TokenWhoami::Verified {
+                    access_token,
+                    client_id: proved_id,
+                    expires_at,
+                }) = slot.as_ref()
+                    && *access_token == current_token
+                    && *proved_id == client_id
+                    && std::time::Instant::now() < *expires_at
+                {
+                    drop(slot);
+                    if !self.live() {
+                        self.clear_proof();
+                        return Err(source_error("matrix_account_changed"));
+                    }
+                    if self.client.access_token().as_deref() != Some(current_token.as_str()) {
+                        return Err(source_error("matrix_authorization_unavailable"));
+                    }
+                    return Ok(MatrixAccessToken {
+                        access_token: current_token,
+                        client_id,
+                    });
+                }
+                if let Some(TokenWhoami::Inflight {
+                    token_snapshot, rx, ..
+                }) = slot.as_ref()
+                    && *token_snapshot == current_token
+                {
+                    rx.clone()
+                } else {
+                    let id = self.proof_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    *slot = Some(TokenWhoami::Inflight {
+                        id,
+                        token_snapshot: current_token,
+                        rx,
+                    });
+                    break (tx, id);
+                }
+            };
+            let outcome = loop {
+                if let Some(outcome) = rx.borrow().clone() {
+                    break outcome;
+                }
+                if rx.changed().await.is_err() {
+                    break Err((503, "matrix_authorization_unavailable".into()));
+                }
+            };
+            match outcome {
+                Ok(()) => continue,
+                Err((status, code)) => return Err(NativeError { status, code }),
             }
-            Ok(Err(_)) => {
-                self.set_state(AuthState::Unavailable);
-                return Err(source_error("matrix_authorization_unavailable"));
-            }
-            Ok(Ok(identity)) => identity,
         };
-        if !self.live() {
-            return Err(source_error("matrix_account_changed"));
+
+        struct ProofLeaderGuard<'a> {
+            proof: &'a Mutex<Option<TokenWhoami>>,
+            id: u64,
         }
-        if identity.user_id.as_str() != self.owner
-            || identity.device_id.as_deref() != self.client.device_id()
-        {
-            self.set_state(AuthState::SignInRequired);
-            return Err(source_error("matrix_account_mismatch"));
+        impl Drop for ProofLeaderGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut slot) = self.proof.lock()
+                    && matches!(slot.as_ref(), Some(TokenWhoami::Inflight { id, .. }) if *id == self.id)
+                {
+                    *slot = None;
+                }
+            }
         }
-        self.set_state(AuthState::Authorized);
-        Ok(MatrixAccessToken {
-            access_token: self
+        let _leader_guard = ProofLeaderGuard {
+            proof: &self.proof,
+            id: leader_id,
+        };
+
+        let result: Result<MatrixAccessToken, NativeError> = async {
+            let metadata = tokio::time::timeout(TIMEOUT, oauth.cached_server_metadata())
+                .await
+                .map_err(|_| source_error("matrix_authorization_unavailable"))?
+                .map_err(|_| source_error("matrix_authorization_unavailable"))?;
+            let issuer = reqwest::Url::parse(&self.origin)
+                .and_then(|url| url.join("auth/"))
+                .map_err(|_| source_error("unsupported_hagency_issuer"))?;
+            if metadata.issuer != issuer {
+                return Err(source_error("unsupported_hagency_issuer"));
+            }
+            // This real SDK request refreshes an expired access token.
+            let identity = match tokio::time::timeout(TIMEOUT, self.client.whoami()).await {
+                Err(_) => {
+                    self.set_state(AuthState::Unavailable);
+                    return Err(source_error("matrix_authorization_unavailable"));
+                }
+                Ok(Err(error)) if http_requires_login(&error) => {
+                    self.set_state(AuthState::SignInRequired);
+                    return Err(source_error("matrix_authorization_required"));
+                }
+                Ok(Err(_)) => {
+                    self.set_state(AuthState::Unavailable);
+                    return Err(source_error("matrix_authorization_unavailable"));
+                }
+                Ok(Ok(identity)) => identity,
+            };
+            if !self.live() {
+                return Err(source_error("matrix_account_changed"));
+            }
+            if identity.user_id.as_str() != self.owner
+                || identity.device_id.as_deref() != self.client.device_id()
+            {
+                self.set_state(AuthState::SignInRequired);
+                return Err(source_error("matrix_account_mismatch"));
+            }
+            self.set_state(AuthState::Authorized);
+            let access_token = self
                 .client
                 .access_token()
-                .ok_or_else(|| source_error("matrix_authorization_required"))?,
-            client_id,
-        })
+                .ok_or_else(|| source_error("matrix_authorization_required"))?;
+            Ok(MatrixAccessToken {
+                access_token,
+                client_id: client_id.clone(),
+            })
+        }
+        .await;
+
+        let broadcast = match &result {
+            Ok(_) => Ok(()),
+            Err(error) => Err((error.status, error.code.clone())),
+        };
+        {
+            let mut slot = self.proof.lock().unwrap_or_else(|p| p.into_inner());
+            let still_owner = matches!(slot.as_ref(), Some(TokenWhoami::Inflight { id, .. }) if *id == leader_id);
+            if still_owner {
+                match &result {
+                    Ok(token) if self.live() => {
+                        *slot = Some(TokenWhoami::Verified {
+                            access_token: token.access_token.clone(),
+                            client_id: token.client_id.clone(),
+                            expires_at: std::time::Instant::now() + MATRIX_PROOF_TTL,
+                        });
+                    }
+                    _ => {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        let _ = leader_tx.send(Some(broadcast));
+        result
     }
 
     async fn refresh(&self) -> Result<MatrixAccessToken, NativeError> {
+        self.clear_proof();
         if !self.live() {
             return Err(source_error("matrix_account_changed"));
         }
@@ -1598,6 +1752,45 @@ mod reauthentication_tests {
             assert!(matches!(result, Err(AuthError::AccountMismatch)));
         }
         assert_eq!(std::fs::read(temp.path().join(SESSION)).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn monitor_revalidates_once_and_the_next_management_call_reuses_its_proof() {
+        let (origin, server) = server(true).await;
+        let (temp, saved, _) = fixture(&origin);
+        let custody = SdkCustody::restore(temp.path(), &origin, &saved.owner).await.unwrap();
+        let first = custody.token().await.unwrap();
+        let before = custody.proof_seq.load(Ordering::Acquire);
+        custody.revalidate_for_monitor().await.unwrap();
+        assert_eq!(custody.proof_seq.load(Ordering::Acquire), before + 1);
+        let next = custody.token().await.unwrap();
+        assert_eq!(next.access_token, first.access_token);
+        assert_eq!(next.client_id, first.client_id);
+        assert_eq!(custody.proof_seq.load(Ordering::Acquire), before + 1);
+        custody.retire();
+        assert_eq!(custody.revalidate_for_monitor().await.unwrap_err().code, "matrix_account_changed");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_token_proof_is_reused_for_unchanged_credentials_and_cleared_on_retire() {
+        let (origin, server) = server_identity(true, "@owner:test", "ORIGINAL_DEVICE").await;
+        let (temp, saved, _) = fixture(&origin);
+        let custody = SdkCustody::restore(temp.path(), &origin, &saved.owner)
+            .await
+            .unwrap();
+        let first = custody.token().await.unwrap();
+        assert_eq!(first.client_id, "original_public_client");
+        // Stop the mock server: a second token call with unchanged credentials
+        // within MATRIX_PROOF_TTL must reuse the cached proof instead of calling whoami.
+        server.abort();
+        let second = custody.token().await.unwrap();
+        assert_eq!(second.access_token, first.access_token);
+        assert_eq!(second.client_id, first.client_id);
+        // Retiring the custody immediately clears the proof and rejects reuse.
+        custody.retire();
+        let retired = custody.token().await.err().unwrap();
+        assert_eq!(retired.code, "matrix_account_changed");
     }
 }
 
