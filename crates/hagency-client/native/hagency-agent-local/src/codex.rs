@@ -925,6 +925,8 @@ pub struct Completed {
     /// A response may report denial/failure; it does not imply a successful effect.
     pub tool_requests: usize,
     pub tool_returns: usize,
+    /// Unique tool names denied by policy or owner during this turn, in order.
+    pub denied_tools: Vec<String>,
     /// The failure that ended the provider stream after this answer was read.
     /// The answer is delivered; the call's usage stays unknown.
     pub late_failure: Option<Error>,
@@ -933,8 +935,12 @@ pub struct Completed {
 struct TurnTools {
     requested: BTreeSet<String>,
     returned: BTreeSet<String>,
+    denied: Vec<String>,
 }
 impl TurnTools {
+    fn record_denied(&mut self, tool: &str) {
+        crate::runtime::claude_turn::record_denied_tool(&mut self.denied, tool);
+    }
     fn item(&mut self, item: &Value, completed: bool) {
         // Dynamic tools are counted at their actual host RPC boundary below;
         // their item events must not count the same request a second time.
@@ -1746,6 +1752,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                         elapsed_seconds: started.elapsed().as_secs(),
                         tool_requests: tools.requested.len(),
                         tool_returns: tools.returned.len(),
+                        denied_tools: tools.denied,
                         late_failure: None,
                     },
                     counters,
@@ -1762,6 +1769,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                         elapsed_seconds: started.elapsed().as_secs(),
                         tool_requests: tools.requested.len(),
                         tool_returns: tools.returned.len(),
+                        denied_tools: tools.denied,
                         late_failure: None,
                     },
                     None,
@@ -1796,7 +1804,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                                 tools.returned.insert(key);
                             }
                         } else if let Some(approved) = approval_answer.take() {
-                            if approved.active(&tree) { self.write(approved.response(ledger, owner)).await?; }
+                            if approved.active(&tree) {
+                                let tool = approved.tool().to_owned();
+                                let (response, allowed) = approved.response(ledger, owner);
+                                if !allowed {
+                                    tools.record_denied(&tool);
+                                }
+                                self.write(response).await?;
+                            }
                         } else if let Some(answer) = answer.take()
                             && tree.is_active(answer.request.thread_id(), answer.request.turn_id()) {
                     let response = match &answer.submitted {
@@ -1844,6 +1859,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                                     elapsed_seconds: started.elapsed().as_secs(),
                                     tool_requests: tools.requested.len(),
                                     tool_returns: tools.returned.len(),
+                                    denied_tools: tools.denied,
                                     late_failure: None,
                                 },
                                 None,
@@ -1973,6 +1989,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                     cwd,
                     queue,
                     &mut approvals,
+                    &mut tools,
                 )
                 .await?;
                 continue;
@@ -2055,6 +2072,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
         cwd: &str,
         queue: &ApprovalQueue,
         approvals: &mut approvals::Approvals,
+        tools: &mut TurnTools,
     ) -> Result<()> {
         let id = frame["id"].clone();
         let id_key = json(&id)?;
@@ -2066,6 +2084,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
         let method = frame["method"].as_str().unwrap_or("");
         // Test/host shutdown can disable callbacks without granting anything.
         if !self.callbacks_enabled || approvals.full() {
+            tools.record_denied(codex_approval_label(method, p));
             return self.declined(id, method, "approvals_unavailable").await;
         }
         // A shared project is changed only through the host file tools. No
@@ -2079,6 +2098,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                     | "item/permissions/requestApproval"
             )
         {
+            tools.record_denied(codex_approval_label(method, p));
             self.decline(id, method).await?;
             return Ok(());
         }
@@ -2240,6 +2260,18 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
             )
             .await
         }
+    }
+}
+fn codex_approval_label(method: &str, params: &Value) -> &'static str {
+    match method {
+        "item/commandExecution/requestApproval" if params["networkApprovalContext"].is_object() => {
+            "codex.network"
+        }
+        "item/commandExecution/requestApproval" => "codex.command",
+        "item/fileChange/requestApproval" => "codex.file_change",
+        "item/permissions/requestApproval" => "codex.permissions",
+        "mcpServer/elicitation/request" => "codex.mcp_tool_call",
+        _ => "codex.approval",
     }
 }
 use rusqlite::OptionalExtension;

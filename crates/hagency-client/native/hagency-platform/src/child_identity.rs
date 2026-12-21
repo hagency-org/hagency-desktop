@@ -16,6 +16,34 @@ use macos::Handle;
 mod windows;
 #[cfg(windows)]
 use windows::Handle;
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos", windows))))]
+pub(crate) mod unsupported {
+    use super::SignalOutcome;
+    use std::{io, process::Child};
+
+    pub(crate) struct Handle;
+
+    fn unsupported() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "child identity custody is unsupported on this platform",
+        )
+    }
+
+    impl Handle {
+        pub(crate) fn capture(_child: &Child) -> io::Result<(Self, u64)> {
+            Err(unsupported())
+        }
+        pub(crate) fn is_current(&self) -> io::Result<bool> {
+            Err(unsupported())
+        }
+        pub(crate) fn terminate(&self) -> io::Result<SignalOutcome> {
+            Err(unsupported())
+        }
+    }
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+use unsupported::Handle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChildIdentity {

@@ -450,11 +450,22 @@ pub(super) async fn run<T: Transport>(
     };
     // The final answer of a requested turn is its reply. Here nobody waits
     // for a reply: the answer is the last report of the turn.
-    if let Some(completed) = &completed
-        && !completed.text.is_empty()
-    {
-        if completed.text.len() > 65_536
-            || controls.live_text().message(&format!("answer:{turn}"), &completed.text).is_err()
+    if let Some(completed) = &completed {
+        let report_text = if !completed.text.is_empty() {
+            Some(std::borrow::Cow::Borrowed(completed.text.as_str()))
+        } else if !completed.denied_tools.is_empty() {
+            Some(std::borrow::Cow::Owned(super::denied_tools_reply(
+                &completed.denied_tools,
+            )))
+        } else {
+            None
+        };
+        if let Some(text) = report_text
+            && (text.len() > 65_536
+                || controls
+                    .live_text()
+                    .message(&format!("answer:{turn}"), text.as_ref())
+                    .is_err())
         {
             tracing::warn!(code = "agent_self_started_answer_dropped",
                 "The final answer of a self-started turn could not be recorded for delivery");

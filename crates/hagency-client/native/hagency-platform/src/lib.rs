@@ -92,18 +92,49 @@ pub use cgroup::CgroupRecovery;
 #[cfg(windows)]
 pub use windows::stdio::Pipe as WindowsPipe;
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(unsafe_code)]
 mod unix_spawn;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use unix::Process;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;
 #[cfg(windows)]
 use windows::Process;
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos", windows))))]
+mod unsupported_process {
+    use crate::{Launch, StopReport};
+    use std::{io, time::Duration};
+
+    pub(crate) struct Process(pub(crate) ());
+
+    fn unsupported() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "owned process custody is unsupported on this platform",
+        )
+    }
+
+    impl Process {
+        pub(crate) fn spawn(_launch: &Launch) -> io::Result<Self> {
+            Err(unsupported())
+        }
+        pub(crate) fn id(&self) -> u32 {
+            0
+        }
+        pub(crate) fn is_leader_running(&self) -> io::Result<bool> {
+            Err(unsupported())
+        }
+        pub(crate) fn stop(&mut self, _timeout: Duration) -> io::Result<StopReport> {
+            Err(unsupported())
+        }
+    }
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+use unsupported_process::Process;
 
 /// Explicit host configuration; no serde constructor and no environment inheritance.
 pub struct Launch {
@@ -180,7 +211,7 @@ impl OwnedProcess {
             inner: Process::spawn(launch)?,
         })
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn spawn_piped(launch: &Launch, pipes: stdio::ChildPipes) -> io::Result<Self> {
         launch.validate()?;
         Ok(Self {
@@ -215,5 +246,101 @@ impl OwnedProcess {
 impl Drop for OwnedProcess {
     fn drop(&mut self) {
         let _ = self.inner.stop(Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod mobile_custody_tests {
+    use super::*;
+
+    fn sample_launch(dir: &std::path::Path) -> Launch {
+        Launch {
+            executable: std::env::current_exe().unwrap(),
+            arguments: Vec::new(),
+            directory: dir.to_path_buf(),
+            environment: BTreeMap::new(),
+            require_crash_containment: false,
+        }
+    }
+
+    #[test]
+    fn mobile_custody_unsupported_primitives_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let launch = sample_launch(dir.path());
+        assert_eq!(
+            unsupported_process::Process::spawn(&launch)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::Unsupported)
+        );
+        let mut proc_stub = unsupported_process::Process(());
+        assert_eq!(proc_stub.id(), 0);
+        assert_eq!(
+            proc_stub.is_leader_running().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            proc_stub.stop(Duration::from_secs(1)).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+
+        let guardian = std::env::current_exe().unwrap();
+        assert_eq!(
+            supervisor::unsupported::run_guardian().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            supervisor::unsupported::Supervisor::spawn(&guardian, &launch)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::Unsupported)
+        );
+        assert_eq!(
+            supervisor::unsupported::Supervisor::spawn_piped(&guardian, &launch)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::Unsupported)
+        );
+        let mut sup_stub = supervisor::unsupported::Supervisor(());
+        assert_eq!(sup_stub.id(), 0);
+        assert_eq!(
+            sup_stub
+                .observe_leader(Duration::from_secs(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            sup_stub.wait(Duration::from_secs(1)).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            sup_stub.stop(Duration::from_secs(1)).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert!(sup_stub.guardian_stderr_tail().is_empty());
+
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            child_identity::unsupported::Handle::capture(&child)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::Unsupported)
+        );
+        let _ = child.wait();
+        let id_stub = child_identity::unsupported::Handle;
+        assert_eq!(
+            id_stub.is_current().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            id_stub.terminate().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
     }
 }

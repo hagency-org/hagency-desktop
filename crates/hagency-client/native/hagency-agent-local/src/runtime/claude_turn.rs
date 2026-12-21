@@ -84,6 +84,7 @@ pub struct Outcome {
     pub status: TurnStatus,
     pub requests: usize,
     pub returns: usize,
+    pub denied_tools: Vec<String>,
     pub cumulative: bool,
     /// The failure that ended the native stream after this answer was read.
     /// The answer is still delivered. The host leaves the call's usage as it
@@ -92,6 +93,26 @@ pub struct Outcome {
     /// Octos only: its records, charged against the counters kept after the
     /// previous dispatch (`octos_charge`) in place of `usage`.
     pub octos: Option<OctosCounters>,
+}
+
+/// Record one denied tool name for a turn, preserving first-seen order within
+/// a fixed bound so host diagnostics never grow unboundedly.
+pub(crate) fn record_denied_tool(denied: &mut Vec<String>, tool: &str) {
+    const MAX_DENIED_TOOLS: usize = 16;
+    const MAX_NAME_CHARS: usize = 64;
+    if denied.len() >= MAX_DENIED_TOOLS {
+        return;
+    }
+    let clean: String = tool
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(MAX_NAME_CHARS)
+        .collect();
+    if clean.is_empty() || denied.iter().any(|existing| existing == &clean) {
+        return;
+    }
+    denied.push(clean);
 }
 /// An Octos dispatch's usage records, in the ledger's units.
 #[derive(Clone, Debug, PartialEq)]
@@ -109,6 +130,7 @@ async fn unresolved<C: Capture>(
     completed: Option<(String, Usage, TurnStatus, bool)>,
     requests: usize,
     returns: usize,
+    denied_tools: Vec<String>,
 ) -> Result<TurnResult> {
     let (text, _, status, _) = completed.ok_or(Error::Unknown)?;
     let receipt = receipt.ok_or(Error::Unknown)?;
@@ -123,6 +145,7 @@ async fn unresolved<C: Capture>(
         },
         requests,
         returns,
+        denied_tools,
         cumulative: false,
         late_failure: None,
         octos: None,
@@ -141,6 +164,7 @@ async fn kept_answer<C: Capture>(
     controls: &mut claude_controls::Controls<'_, C>,
     requests: usize,
     returns: usize,
+    denied_tools: Vec<String>,
     error: Error,
 ) -> Result<TurnResult> {
     if wire.phase() != claude::session::Phase::Closed {
@@ -171,6 +195,7 @@ async fn kept_answer<C: Capture>(
         status: TurnStatus::Completed,
         requests,
         returns,
+        denied_tools,
         cumulative: false,
         late_failure: Some(error),
         octos: None,
@@ -241,6 +266,7 @@ pub async fn run<H: Host, C: Capture>(
     }
     let mut requests = std::collections::BTreeSet::new();
     let mut returns = std::collections::BTreeSet::new();
+    let mut denied_tools = Vec::new();
     let driven = drive(
         wire,
         profile,
@@ -251,10 +277,21 @@ pub async fn run<H: Host, C: Capture>(
         &mut controls,
         &mut requests,
         &mut returns,
+        &mut denied_tools,
     )
     .await;
     match driven {
-        Err(error) => kept_answer(wire, &mut controls, requests.len(), returns.len(), error).await,
+        Err(error) => {
+            kept_answer(
+                wire,
+                &mut controls,
+                requests.len(),
+                returns.len(),
+                denied_tools,
+                error,
+            )
+            .await
+        }
         // A command of the owner's CLI may print nothing (`/clear`). The room
         // still gets an answer: which command ran.
         Ok(mut done)
@@ -297,6 +334,7 @@ async fn drive<H: Host, C: Capture>(
     controls: &mut claude_controls::Controls<'_, C>,
     requests: &mut std::collections::BTreeSet<String>,
     returns: &mut std::collections::BTreeSet<String>,
+    denied_tools: &mut Vec<String>,
 ) -> Result<TurnResult> {
     let mut buffered = std::collections::VecDeque::new();
     let mut completed: Option<(String, Usage, TurnStatus, bool)> = None;
@@ -315,6 +353,7 @@ async fn drive<H: Host, C: Capture>(
                         completed.take(),
                         requests.len(),
                         returns.len(),
+                        std::mem::take(denied_tools),
                     )
                     .await;
                 }
@@ -330,6 +369,7 @@ async fn drive<H: Host, C: Capture>(
                     completed.take(),
                     requests.len(),
                     returns.len(),
+                    std::mem::take(denied_tools),
                 )
                 .await;
             }
@@ -346,6 +386,7 @@ async fn drive<H: Host, C: Capture>(
                 },
                 requests: requests.len(),
                 returns: returns.len(),
+                denied_tools: std::mem::take(denied_tools),
                 cumulative,
                 late_failure: None,
                 octos: None,
@@ -367,6 +408,7 @@ async fn drive<H: Host, C: Capture>(
                         completed.take(),
                         requests.len(),
                         returns.len(),
+                        std::mem::take(denied_tools),
                     )
                     .await;
                 }
@@ -525,16 +567,21 @@ async fn drive<H: Host, C: Capture>(
                         submitted = answer;
                         wire.prepare_question(&request_id, &answers)
                     }
-                    Decision::Tool(answer) => wire.prepare_approval(
-                        &request_id,
-                        match answer {
-                            ToolAnswer::Allow => claude::session::PermissionDecision::Allow,
-                            ToolAnswer::Deny => claude::session::PermissionDecision::Deny,
-                            ToolAnswer::Unanswered => {
-                                claude::session::PermissionDecision::Unanswered
-                            }
-                        },
-                    ),
+                    Decision::Tool(answer) => {
+                        if answer != ToolAnswer::Allow {
+                            record_denied_tool(denied_tools, &format!("claude.{tool_name}"));
+                        }
+                        wire.prepare_approval(
+                            &request_id,
+                            match answer {
+                                ToolAnswer::Allow => claude::session::PermissionDecision::Allow,
+                                ToolAnswer::Deny => claude::session::PermissionDecision::Deny,
+                                ToolAnswer::Unanswered => {
+                                    claude::session::PermissionDecision::Unanswered
+                                }
+                            },
+                        )
+                    }
                 }
                 .map_err(|_| Error::Protocol("Claude decision"))?;
                 loop {
@@ -630,6 +677,7 @@ async fn drive<H: Host, C: Capture>(
                                 completed.take(),
                                 requests.len(),
                                 returns.len(),
+                                std::mem::take(denied_tools),
                             )
                             .await;
                         }

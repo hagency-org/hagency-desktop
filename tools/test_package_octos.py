@@ -156,6 +156,41 @@ class PackagingTests(unittest.TestCase):
                 win_profile / ".makepad/android_33_windows_x64",
             )
 
+    def test_android_env_resolves_windows_and_posix_ndk_wrappers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            # Include "-clang" in an ancestor directory name to ensure CXX
+            # substitution only updates the compiler file name.
+            sdk = Path(temporary) / "sdk-clang-host"
+            bin_dir = sdk / "ndk/26.1.10909125/toolchains/llvm/prebuilt/windows-x86_64/bin"
+            bin_dir.mkdir(parents=True)
+            win_clang = bin_dir / "aarch64-linux-android33-clang.cmd"
+            win_clang.write_text("@echo off\n")
+            win_env = package.android_env(sdk, windows=True)
+            self.assertEqual(win_env["ANDROID_NDK_ROOT"], str(sdk / "ndk/26.1.10909125"))
+            self.assertEqual(win_env["CC_aarch64_linux_android"], str(win_clang))
+            self.assertEqual(
+                win_env["CXX_aarch64_linux_android"],
+                str(bin_dir / "aarch64-linux-android33-clang++.cmd"),
+            )
+            self.assertEqual(win_env["AR_aarch64_linux_android"], str(bin_dir / "llvm-ar.exe"))
+            self.assertEqual(win_env["RANLIB_aarch64_linux_android"], str(bin_dir / "llvm-ranlib.exe"))
+
+            posix_clang = bin_dir / "aarch64-linux-android33-clang"
+            posix_clang.write_text("#!/bin/sh\n")
+            posix_env = package.android_env(sdk, windows=False)
+            self.assertEqual(posix_env["CC_aarch64_linux_android"], str(posix_clang))
+            self.assertEqual(
+                posix_env["CXX_aarch64_linux_android"],
+                str(bin_dir / "aarch64-linux-android33-clang++"),
+            )
+            self.assertEqual(posix_env["AR_aarch64_linux_android"], str(bin_dir / "llvm-ar"))
+
+    def test_builds_workflow_uses_repo_root_packager(self):
+        workflow = (package.ROOT / ".github/workflows/builds.yml").read_text()
+        self.assertIn("python3 tools/package-octos.py android --", workflow)
+        self.assertNotIn("crates/hagency-app/tools/package-octos.py", workflow)
+        self.assertTrue((package.ROOT / "tools/package-octos.py").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

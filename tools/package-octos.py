@@ -87,16 +87,16 @@ def prepare_source(lock, root, offline=False):
     return source
 
 
-def android_env(sdk):
+def android_env(sdk, windows=None):
+    is_windows = (os.name == "nt") if windows is None else windows
     bins = list(sdk.glob("ndk/*/toolchains/llvm/prebuilt/*/bin"))
     if not bins:
         raise ValueError("No NDK found under " + str(sdk / "ndk"))
     bins.sort(key=lambda p: tuple(int(n) for n in re.findall(r"\d+", str(p.relative_to(sdk)))))
     ndk = bins[-1]
-    clang = ndk / (ANDROID + "33-clang")
-    if os.name == "nt":
-        clang = clang.with_suffix(".cmd")
-    suffix = ".exe" if os.name == "nt" else ""
+    clang = ndk / (ANDROID + "33-clang" + (".cmd" if is_windows else ""))
+    clangxx = clang.with_name(clang.name.replace("-clang", "-clang++"))
+    suffix = ".exe" if is_windows else ""
     if not clang.is_file():
         raise ValueError("Missing Android API 33 compiler: " + str(clang))
     return {
@@ -106,7 +106,7 @@ def android_env(sdk):
         "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER": str(clang),
         "CARGO_TARGET_AARCH64_LINUX_ANDROID_AR": str(ndk / ("llvm-ar" + suffix)),
         "CC_aarch64_linux_android": str(clang),
-        "CXX_aarch64_linux_android": str(clang).replace("-clang", "-clang++"),
+        "CXX_aarch64_linux_android": str(clangxx),
         "AR_aarch64_linux_android": str(ndk / ("llvm-ar" + suffix)),
         "RANLIB_aarch64_linux_android": str(ndk / ("llvm-ranlib" + suffix)),
     }

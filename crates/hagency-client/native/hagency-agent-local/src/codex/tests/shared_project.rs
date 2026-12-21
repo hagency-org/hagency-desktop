@@ -124,6 +124,7 @@ async fn shared_project_context_is_read_only_and_approves_nothing_native() {
         // permission is declined here and the owner is not asked.
         let (queue, mut owner_prompts) = approval_queue(4).unwrap();
         let mut waiting = crate::codex::approvals::Approvals::default();
+        let mut tools = TurnTools::default();
         let requests = [
             ("item/commandExecution/requestApproval", value!({"threadId":"thread-a","turnId":"turn-a","itemId":"command-a","command":"touch changed","cwd":cwd})),
             ("item/fileChange/requestApproval", value!({"threadId":"thread-a","turnId":"turn-a","itemId":"patch-a","grantRoot":cwd})),
@@ -132,10 +133,25 @@ async fn shared_project_context_is_read_only_and_approves_nothing_native() {
         for (index, (method, params)) in requests.iter().enumerate() {
             let frame = value!({"id":format!("native-{index}"),"method":method,"params":params});
             session
-                .approval(&mut ledger, &scope(), "dispatch", &frame, "thread-a", "turn-a", &cwd, &queue, &mut waiting)
+                .approval(
+                    &mut ledger,
+                    &scope(),
+                    "dispatch",
+                    &frame,
+                    "thread-a",
+                    "turn-a",
+                    &cwd,
+                    &queue,
+                    &mut waiting,
+                    &mut tools,
+                )
                 .await
                 .unwrap();
         }
+        assert_eq!(
+            tools.denied,
+            vec!["codex.command", "codex.file_change", "codex.permissions"]
+        );
         assert!(owner_prompts.try_recv().is_err());
         // The session stays a shared-project session while its workspace is
         // released between turns.
