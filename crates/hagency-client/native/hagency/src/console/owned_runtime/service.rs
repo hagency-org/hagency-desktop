@@ -318,6 +318,15 @@ fn assignment_error(error: super::super::server_login::OwnerError) -> RuntimeErr
     }
 }
 
+// Both reads use the same device pin. Return both outcomes in order so a
+// binding failure can never mask retirement or a reassigned execution device.
+// Neither future is detached from the watcher's cancellation scope.
+async fn discovery_reads<A: std::future::Future, B: std::future::Future>(
+    assignment: A, bindings: B,
+) -> (A::Output, B::Output) {
+    tokio::join!(assignment, bindings)
+}
+
 fn remove_agent_intents(
     path: &std::path::Path,
     identity: &str,
@@ -607,8 +616,11 @@ impl OwnedRuntime {
                         // Another sign-in on this device: the service belonged
                         // to the one before it, so it ends.
                         if DevicePin::from(&current) != task_pin { stop_reason = "device_identity_changed"; return Err(RuntimeError::Stopped); }
-                        let assigned = host.owner_api_pinned(&task_pin, OwnerOperation::Agent { agent: intent.agent_id.clone() })
-                            .await.map_err(assignment_error)?;
+                        let (assigned, bindings) = discovery_reads(
+                            host.owner_api_pinned(&task_pin, OwnerOperation::Agent { agent: intent.agent_id.clone() }),
+                            host.owner_api_pinned(&task_pin, OwnerOperation::Bindings { agent: intent.agent_id.clone() }),
+                        ).await;
+                        let assigned = assigned.map_err(assignment_error)?;
                         if agent_retired(&assigned.value) {
                             task_fence.store(true, Ordering::Release);
                             if remove_agent_intents(&path, &profile_id, &intent.agent_id).is_err() {
@@ -618,8 +630,7 @@ impl OwnedRuntime {
                             return Err(RuntimeError::Stopped);
                         }
                         verify_execution_device(&assigned.value, &intent.agent_id, &intent.device_id)?;
-                        let reply = host.owner_api_pinned(&task_pin, OwnerOperation::Bindings { agent: intent.agent_id.clone() })
-                            .await.map_err(assignment_error)?;
+                        let reply = bindings.map_err(assignment_error)?;
                         let bindings: Vec<Binding> = serde_json::from_value(reply.value["bindings"].clone()).map_err(|_| RuntimeError::Profile)?;
                         let active = active_binding_ids(&bindings, &intent.agent_id);
                         // Work in progress keeps the next look at 2 seconds
@@ -1372,6 +1383,17 @@ mod tests {
     }
     /// Only "retired" is final; a paused, retiring or active Agent, or an answer
     /// without a state, keeps its service.
+    #[tokio::test]
+    async fn discovery_reads_overlap_and_return_assignment_first() {
+        let barrier = tokio::sync::Barrier::new(2);
+        let reads = discovery_reads(
+            async { barrier.wait().await; "retired" },
+            async { barrier.wait().await; "bindings unavailable" },
+        );
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(2), reads).await.unwrap(),
+            ("retired", "bindings unavailable"));
+    }
+
     #[test]
     fn only_a_retired_agent_ends_its_service() {
         let agent = |state: serde_json::Value| serde_json::json!({ "agent": { "id": "a", "state": state } });
