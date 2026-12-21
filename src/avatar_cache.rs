@@ -63,6 +63,11 @@ pub fn process_avatar_updates(cx: &mut Cx) {
             // An old request may finish after account teardown; only accept a current reservation.
             if !matches!(cache.get(&update.mxc_uri), Some(AvatarCacheEntry::Requested)) { continue }
             cache.shift_remove(&update.mxc_uri);
+            if update.avatar_data.as_ref().is_err_and(crate::media_transport::retryable) {
+                // A visible avatar can reserve again after transport backoff.
+                should_redraw = true;
+                continue;
+            }
             cache.insert(
                 update.mxc_uri,
                 match update.avatar_data {
