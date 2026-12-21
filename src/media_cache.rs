@@ -52,13 +52,16 @@ impl<T> PendingRows<T> {
         self.waiting.retain(|row, _| !range.contains(row));
     }
     pub fn settle(&mut self, drawn: &mut rangemap::RangeSet<usize>, pending: impl Fn(&mut T, bool) -> bool) -> bool {
+        self.settle_with_deadline(drawn, Some(90), pending)
+    }
+    fn settle_with_deadline(&mut self, drawn: &mut rangemap::RangeSet<usize>, seconds: Option<u64>, pending: impl Fn(&mut T, bool) -> bool) -> bool {
         let mut changed = false;
         self.waiting.retain(|row, entries| {
             let ready = entries.iter().any(|(weak, since)| {
                 let Some(entry) = weak.upgrade() else { return true };
                 // Only the cache and this temporary reference remain after
                 // cancellation. A lost update or a hung worker also has a bound.
-                let abandoned = Arc::strong_count(&entry) <= 2 || since.elapsed().as_secs() >= 90;
+                let abandoned = Arc::strong_count(&entry) <= 2 || seconds.is_some_and(|limit| since.elapsed().as_secs() >= limit);
                 !pending(&mut *entry.lock().unwrap(), abandoned)
             });
             if ready {
@@ -166,9 +169,11 @@ impl MediaCache {
     }
 
     pub(crate) fn settle_rows(&mut self, drawn: &mut rangemap::RangeSet<usize>) -> bool {
-        self.rows.settle(drawn, |entry, abandoned| {
+        // A live media worker owns its deadline after acquiring a download
+        // slot. Only cancellation should release its reservation here.
+        self.rows.settle_with_deadline(drawn, None, |entry, abandoned| {
             if abandoned && matches!(entry, MediaCacheEntry::Requested) {
-                *entry = MediaCacheEntry::Failed(StatusCode::REQUEST_TIMEOUT);
+                *entry = MediaCacheEntry::NotCached;
             }
             matches!(entry, MediaCacheEntry::Requested)
         })
@@ -187,7 +192,15 @@ impl MediaCache {
 
         if !self.cache.contains_key(mxc_uri) && self.cache.len() >= 128 {
             return if allow_network {
-                (MediaCacheEntry::Failed(StatusCode::SERVICE_UNAVAILABLE), requested_format)
+                // Every slot is in flight after trim. Retry the skeleton
+                // when an existing reservation finishes, without growing the cache.
+                if let Some(pending) = self.cache.values().flat_map(|v| v.full_file.iter()
+                    .chain(v.thumbnail.iter().map(|(entry, _)| entry)))
+                    .find(|entry| matches!(*entry.lock().unwrap(), MediaCacheEntry::Requested))
+                {
+                    self.rows.watch(pending);
+                }
+                (MediaCacheEntry::Requested, requested_format)
             } else {
                 (MediaCacheEntry::NotCached, requested_format)
             };
@@ -448,6 +461,9 @@ impl MediaCache {
 
 /// Converts a Matrix SDK error to a MediaCacheEntry::Failed with appropriate status codes.
 pub(crate) fn error_to_media_cache_entry(error: Error, _request: &MediaRequestParameters) -> MediaCacheEntry {
+    // Transport already backed off. Let the next visible network-enabled
+    // lookup upgrade this entry instead of pinning a permanent error.
+    if crate::media_transport::retryable(&error) { return MediaCacheEntry::NotCached; }
     match error {
         Error::Http(http_error) => {
             // Sometimes http errors are wrapped in the `Cached` variant.
@@ -554,6 +570,25 @@ mod tests {
         drop(pending);
         assert!(cache.settle_rows(&mut drawn));
         assert!(!drawn.contains(&5) && drawn.contains(&2));
+    }
+
+    #[test]
+    fn capacity_waiters_redraw_when_a_slot_is_released() {
+        let mut cache = MediaCache::new(None);
+        let pending = Arc::new(Mutex::new(MediaCacheEntry::Requested));
+        for n in 0..128 {
+            cache.cache.insert(uri(n), MediaCacheValue { full_file: Some(pending.clone()), thumbnail: None, last_used: n as u64 });
+        }
+        cache.rows.row = Some(3);
+        let result = cache.try_get_media_or_fetch(&MediaSource::Plain(uri(128)), MediaFormat::File);
+        assert!(matches!(result.0, MediaCacheEntry::Requested));
+        assert_eq!(cache.cache.len(), 128);
+        let mut drawn = rangemap::RangeSet::new();
+        drawn.insert(0..6);
+        assert!(!cache.settle_rows(&mut drawn));
+        *pending.lock().unwrap() = MediaCacheEntry::NotCached;
+        assert!(cache.settle_rows(&mut drawn));
+        assert!(!drawn.contains(&3) && drawn.contains(&2));
     }
 
     #[test]

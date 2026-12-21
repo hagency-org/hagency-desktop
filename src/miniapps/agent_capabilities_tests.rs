@@ -55,7 +55,8 @@ fn fixture(source: &str) -> (Cx, SplashRef) {
     });
     // As the panel mounts a system app; see operator_tasks_tests.
     card.set_time_budget(&mut cx, Some(SYSTEM_APP_TIME_BUDGET));
-    card.set_text(&mut cx, &format!("{source}\n{OPEN}"));
+    // The offscreen fixture has no timer pump. Deliver a redraw at once.
+    card.set_text(&mut cx, &format!("{source}\nA.defer_redraw=fn(done){{done()}}\n{OPEN}"));
     // The app normally seeds this tree during its first frame. Materialize the
     // real children before entering a callback that mutably borrows Splash.
     assert!(

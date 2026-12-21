@@ -1305,6 +1305,7 @@ impl RoomInputBar {
                         }
                     )
                 );
+                crate::hagency::pending_approvals::activity(cx);
                 submit_async_request(MatrixRequest::SendMessage {
                     completion: None,
                     routing: None,
@@ -1357,6 +1358,7 @@ impl RoomInputBar {
                         };
                         let replied_to = self.build_reply_metadata(&timeline_kind);
                         let completion = self.track_composer_send(cx, &mentionable_text_input);
+                        crate::hagency::pending_approvals::activity(cx);
                         submit_async_request(MatrixRequest::SendMessage {
                             completion: Some(completion),
                             routing,
@@ -1424,6 +1426,7 @@ impl RoomInputBar {
                     self.sync_draft_attachment_strip(cx);
                     self.enable_send_message_button(cx, false);
                     text_input.set_key_focus(cx);
+                    crate::hagency::pending_approvals::activity(cx);
                     submit_async_request(MatrixRequest::SendComposerBatch {
                         completion,
                         timeline_kind: timeline_kind.clone(),
@@ -1494,6 +1497,7 @@ impl RoomInputBar {
                         self.sync_draft_attachment_strip(cx);
                         self.enable_send_message_button(cx, false);
                         text_input.set_key_focus(cx);
+                        crate::hagency::pending_approvals::activity(cx);
                         submit_async_request(MatrixRequest::SendComposerBatch {
                             completion,
                             timeline_kind: timeline_kind.clone(),

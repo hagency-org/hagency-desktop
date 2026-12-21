@@ -18,7 +18,7 @@
 //!
 //! The owner's own local Agents ask on this computer instead. The daemon that
 //! runs them lists their requests (never chat text) and this module reads that
-//! list on the same cadence, as rows of the same shape marked `"source":
+//! list more often during activity, as rows of the same shape marked `"source":
 //! "local"`. Their decisions go to the Agent's own decision route, where the
 //! daemon re-checks the owner, the exact request and its expiry. Nothing is
 //! posted to the room: only the owner's app shows them.
@@ -205,33 +205,96 @@ pub struct LocalApprovalsUpdate {
 /// next round asks again only after this one is answered.
 static LOCAL_READING: AtomicBool = AtomicBool::new(false);
 struct LocalReading;
+impl LocalReading {
+    fn begin() -> Option<Self> {
+        if LOCAL_READING.swap(true, Ordering::AcqRel) { None } else { Some(Self) }
+    }
+}
 impl Drop for LocalReading {
     fn drop(&mut self) {
         LOCAL_READING.store(false, Ordering::Release);
     }
 }
 
-/// Ask the management server for every request this account may read, and
-/// the owner running here for its local Agents' requests. Silently does
-/// nothing without a signed-in Hagency identity.
-pub fn poll() {
-    let Ok(service) = crate::hagency::backend::Service::for_current() else { return };
-    let identity = service.identity();
-    if !LOCAL_READING.swap(true, Ordering::AcqRel) {
-        let reading = LocalReading;
+#[derive(Default)]
+struct LocalCadence {
+    until: Option<std::time::Instant>,
+    unavailable: bool,
+    timer: Timer,
+}
+
+impl LocalCadence {
+    fn fast(&self, now: std::time::Instant) -> bool {
+        !self.unavailable && self.until.is_some_and(|until| now < until)
+    }
+}
+
+pub(crate) fn activity(cx: &mut Cx) {
+    let now = std::time::Instant::now();
+    cx.global::<LocalCadence>().until = Some(now + std::time::Duration::from_secs(120));
+    update_timer(cx, now);
+}
+
+fn update_timer(cx: &mut Cx, now: std::time::Instant) {
+    let cadence = cx.global::<LocalCadence>();
+    let timer = cadence.timer;
+    match (cadence.fast(now), timer.0 != 0) {
+        (true, false) => {
+            let next = cx.start_interval(2.0);
+            cx.global::<LocalCadence>().timer = next;
+        }
+        (false, true) => {
+            cx.stop_timer(timer);
+            cx.global::<LocalCadence>().timer = Timer::empty();
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn reset_cadence(cx: &mut Cx) {
+    let cadence = std::mem::take(cx.global::<LocalCadence>());
+    if cadence.timer.0 != 0 { cx.stop_timer(cadence.timer); }
+}
+
+pub(crate) fn handle_timer(cx: &mut Cx, event: &Event) {
+    if !matches!(event, Event::Timer(_)) || cx.global::<LocalCadence>().timer.is_event(event).is_none() { return; }
+    let now = std::time::Instant::now();
+    if !cx.global::<LocalCadence>().fast(now) {
+        update_timer(cx, now);
+        return;
+    }
+    if let Ok(service) = crate::hagency::backend::Service::for_current() {
+        poll_local(service);
+    } else {
+        reset_cadence(cx);
+    }
+}
+
+fn poll_local(service: crate::hagency::backend::Service) {
+    if let Some(reading) = LocalReading::begin() {
+        let identity = service.identity();
         let names = STATE
             .lock()
             .ok()
             .filter(|s| s.identity == identity)
             .map(|s| s.agent_names.clone())
             .unwrap_or_default();
-        let (service, identity) = (service.clone(), identity.clone());
         crate::sliding_sync::spawn_async_task(async move {
             let result = read_local(&service, names).await;
             drop(reading);
             Cx::post_action(LocalApprovalsUpdate { identity, result });
         });
     }
+}
+
+/// Ask the management server for every request this account may read, and
+/// the owner running here for its local Agents' requests. Silently does
+/// nothing without a signed-in Hagency identity.
+pub fn poll(cx: &mut Cx) {
+    let Ok(service) = crate::hagency::backend::Service::for_current() else { return };
+    let identity = service.identity();
+    // A fast timer replaces only the local portion of the idle tick.
+    if cx.global::<LocalCadence>().timer.0 == 0 { poll_local(service.clone()); }
     // A server without Agent management is not asked again in this session;
     // the local requests above do not depend on it.
     if service.shared_approvals_unconfigured() {
@@ -318,6 +381,12 @@ fn local_row(view: &Value, names: &HashMap<String, String>, owner: &str) -> Opti
 /// changed. New actionable requests are announced once.
 pub fn apply_local(cx: &mut Cx, update: &LocalApprovalsUpdate) -> bool {
     let Ok((rows, names)) = &update.result else { return false };
+    cx.global::<LocalCadence>().unavailable = rows.is_none();
+    if rows.as_ref().is_some_and(|rows| !rows.is_empty()) {
+        activity(cx);
+    } else {
+        update_timer(cx, std::time::Instant::now());
+    }
     let now = now_ms();
     let (changed, new) = {
         let Ok(mut state) = STATE.lock() else { return false };
@@ -948,6 +1017,41 @@ mod tests {
         let mut broken = shell;
         broken["proposal"]["expires"] = Value::Null;
         assert!(local_row(&broken, &names(), "@owner:x").is_none());
+    }
+
+    #[test]
+    fn fast_and_idle_ticks_share_one_local_read_until_completion_or_cancel() {
+        let _turn = TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let read = LocalReading::begin().unwrap();
+        assert!(LocalReading::begin().is_none());
+        drop(read);
+        assert!(LocalReading::begin().is_some());
+    }
+
+    #[test]
+    fn local_cadence_uses_one_timer_and_backs_off_when_idle_or_unavailable() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let now = std::time::Instant::now();
+        assert!(!cx.global::<LocalCadence>().fast(now));
+        activity(&mut cx);
+        let first = cx.global::<LocalCadence>().timer.0;
+        assert_ne!(first, 0);
+        activity(&mut cx);
+        assert_eq!(cx.global::<LocalCadence>().timer.0, first);
+        assert!(cx.global::<LocalCadence>().fast(now));
+        cx.global::<LocalCadence>().unavailable = true;
+        update_timer(&mut cx, now);
+        activity(&mut cx);
+        assert_eq!(cx.global::<LocalCadence>().timer.0, 0);
+        cx.global::<LocalCadence>().unavailable = false;
+        update_timer(&mut cx, now);
+        assert_ne!(cx.global::<LocalCadence>().timer.0, 0);
+        let end = cx.global::<LocalCadence>().until.unwrap();
+        update_timer(&mut cx, end);
+        assert_eq!(cx.global::<LocalCadence>().timer.0, 0);
+        activity(&mut cx);
+        reset_cadence(&mut cx);
+        assert!(!cx.global::<LocalCadence>().fast(now));
     }
 
     #[test]

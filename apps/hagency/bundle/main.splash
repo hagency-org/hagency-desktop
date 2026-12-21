@@ -3404,8 +3404,20 @@ A.scroll_route = fn(){
     return route + "/" + A.route_identity()
 }
 A.connect_pending = fn(){let {connecting=false,connect_hold=false}=H return !H.needs_signin && (connecting || connect_hold)}
+// Queue once per event turn. Read live state when the callback runs, never
+// a captured form, route or locale. Keep the queue local to this script load.
+A.redraw_pending=false
+A.defer_redraw=fn(done){start_timeout(0.001,done)}
 A.redraw = fn(){
     H.redraw_seq=H.redraw_seq+1
+    if A.redraw_pending {return}
+    A.redraw_pending=true
+    A.defer_redraw(||{
+        A.redraw_pending=false
+        A.paint()
+    })
+}
+A.paint=fn(){
     let {sig_head="",sig_nav="",vis_bar=true,vis_alert=true}=H
     let workspace=H.ready && H.entry_role!="" && !H.entry_choosing
     let bar_vis=A.page_bar_visible()
@@ -4095,6 +4107,30 @@ A.web_refresh_plan=fn(){let w=H.web let c=H.webConnection
     if H.page=="provider_account"{let q={id:H.account_id} if H.account_resource_after!=nil{q.after=H.account_resource_after} return {service:"hagency.accounts.get" args:q done:fn(v){if v.protocol=="hagency-management-v1" && v.account.id==H.account_id{H.account_detail=v}}}}
     return nil
 }
+// Only compare the fields written by this automatic observation. Never
+// suppress a user redraw. Unknown plans and multi-step form flows repaint.
+A.web_refresh_data=fn(){
+    let page=H.page let w=H.web let c=H.webConnection
+    if page=="web_overview" {return {data:w.data}.to_json()}
+    if page=="web_connections" {return {list:c.list}.to_json()}
+    if page=="web_connection" {return {detail:c.detail tokens:c.tokens}.to_json()}
+    if page=="web_catalog" {return {catalog:w.catalog rate:w.rate}.to_json()}
+    if page=="agent_control" {return {control:H.agent_control detail:H.pool_detail}.to_json()}
+    if page=="pool_agent" {return {detail:H.pool_detail calls:H.pool_calls}.to_json()}
+    if page=="connections" {return {items:H.connections after:H.connection_after}.to_json()}
+    if page=="resources" {return {items:H.resources ready:H.owner.poolsReady}.to_json()}
+    if page=="pools" {return {items:H.pool_rows}.to_json()}
+    if page=="pool_agents" {return {items:H.pool_agents after:H.pool_agent_after ready:H.ux.inboxReady}.to_json()}
+    if page=="projects" {return {items:H.projects after:H.project_after}.to_json()}
+    if page=="agents" {return {items:H.agents after:H.agent_after}.to_json()}
+    if page=="agent_action" {return {agent:H.agent_selected}.to_json()}
+    if page=="agent_status" {return {status:H.agent_status agent:H.agent_selected project:H.agent_project_id}.to_json()}
+    if page=="tool_approvals" && H.tools_resource=="" {return {rows:H.shared_approvals state:H.shared_state}.to_json()}
+    if page=="resource_alerts" {return {list:H.alert_page}.to_json()}
+    if page=="resource_alert" {return {detail:H.alert_detail}.to_json()}
+    if page=="provider_account" {return {detail:H.account_detail}.to_json()}
+    return nil
+}
 A.web_refresh_now=fn(){let r=H.webRefresh
     if !H.ready || H.needs_signin || !r.visible || H.busy || r.inFlight{return}
     let plan=A.web_refresh_plan() if plan==nil{return}
@@ -4107,7 +4143,12 @@ A.web_refresh_now=fn(){let r=H.webRefresh
         r.inFlight=false
         let current=A.web_refresh_plan()
         if r.epoch!=epoch || !r.visible || H.busy || H.read_epoch!=read_epoch || current==nil || signature!={page:H.page service:current.service args:current.args}.to_json(){return}
-        if reply.is_ok{H.ux.errorCode="" plan.done(reply.data)}else{
+        if reply.is_ok{
+            let before=if H.ux.errorCode=="" {A.web_refresh_data()} else {nil}
+            H.ux.errorCode=""
+            plan.done(reply.data)
+            if before!=nil && before==A.web_refresh_data() {return}
+        }else{
             H.ux.errorCode=reply.error
             if H.page=="overview"{H.ux.dashboardError=true}
             if H.page=="inbox"{H.ux.inboxReady=false H.ux.inboxError=true}
@@ -10079,7 +10120,7 @@ A.pool_catalog_observed=fn(v,rows,cursors,epoch,read_epoch,account){
     let {items=nil,nextAfter=nil}=v
     if items==nil {return}
     for p in items {rows.push(p)}
-    if nextAfter==nil {H.pool_rows=rows A.redraw() return}
+    if nextAfter==nil {if H.pool_rows.to_json()!=rows.to_json() {H.pool_rows=rows A.redraw()} return}
     for cursor in cursors {if cursor==nextAfter {return}}
     if cursors.len()>=15 {return}
     cursors.push(nextAfter)
@@ -10409,8 +10450,8 @@ A.pool_calls_load=fn(r){
     let agent=r.agentId
     host.request("hagency.agents.calls.list",{agentId:agent},fn(reply){
         if H.page!="pool_agent" || H.pool_detail==nil || H.pool_detail.agentId!=agent {return}
-        H.pool_calls=if reply.is_ok {reply.data} else {nil}
-        A.redraw()
+        let calls=if reply.is_ok {reply.data} else {nil}
+        if {calls:H.pool_calls}.to_json()!={calls:calls}.to_json() {H.pool_calls=calls A.redraw()}
     })
 }
 A.pool_call_state=fn(row){

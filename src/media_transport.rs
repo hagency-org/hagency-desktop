@@ -13,6 +13,8 @@ use matrix_sdk::{
 };
 use std::{io::Read, time::Duration};
 
+// Leave room in the SQLite worker's 16-job queue for writes and other readers.
+static CACHE_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 static FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 static REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
 
@@ -96,21 +98,38 @@ pub async fn fetch(
     client: &Client,
     request: &MediaRequestParameters,
 ) -> matrix_sdk::Result<Vec<u8>> {
-    fetch_with_timeout(client, request, Duration::from_secs(30)).await
+    fetch_with_retry(client, request, crate::media_cache_reader::scope(client)).await
 }
 
-async fn fetch_with_timeout(
+pub(crate) fn retryable(error: &Error) -> bool {
+    match error {
+        Error::UnknownError(e) => e.is::<tokio::time::error::Elapsed>()
+            || matches!(e.downcast_ref::<PreviewLimit>(), Some(PreviewLimit::Busy)),
+        Error::Http(error) => {
+            let mut http = error.as_ref();
+            while let matrix_sdk::HttpError::Cached(cached) = http { http = cached; }
+            matches!(http, matrix_sdk::HttpError::Reqwest(e) if e.is_timeout())
+        }
+        _ => false,
+    }
+}
+
+async fn fetch_with_retry(
     client: &Client,
     request: &MediaRequestParameters,
-    timeout: Duration,
+    current: crate::media_cache_reader::Current,
 ) -> matrix_sdk::Result<Vec<u8>> {
-    fetch_with_current(
-        client,
-        request,
-        timeout,
-        crate::media_cache_reader::scope(client),
-    )
-    .await
+    // No permit is held during backoff. Each retry also rechecks SQLite
+    // in case another reader has populated it in the meantime.
+    let mut delays = [250, 500, 1000].into_iter();
+    loop {
+        let result = fetch_with_current(client, request, Duration::from_secs(30), current.clone()).await;
+        if result.as_ref().is_err_and(retryable) && current() && let Some(ms) = delays.next() {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        } else {
+            return result;
+        }
+    }
 }
 
 async fn fetch_with_current(
@@ -119,29 +138,10 @@ async fn fetch_with_current(
     timeout: Duration,
     current: crate::media_cache_reader::Current,
 ) -> matrix_sdk::Result<Vec<u8>> {
-    tokio::time::timeout(timeout, fetch_inner(client, request, current))
-        .await
-        .map_err(|error| Error::UnknownError(Box::new(error)))?
-}
-
-fn cache_error(error: String) -> Error {
-    Error::UnknownError(Box::new(std::io::Error::other(error)))
-}
-async fn fetch_inner(
-    client: &Client,
-    request: &MediaRequestParameters,
-    current: crate::media_cache_reader::Current,
-) -> matrix_sdk::Result<Vec<u8>> {
+    let reader = CACHE_READS.acquire().await.map_err(|_| cache_error("Cache closed".into()))?;
     if !current() {
         return Err(cache_error("Matrix session changed".into()));
     }
-    let _request = REQUESTS
-        .try_acquire()
-        .map_err(|_| Error::UnknownError(Box::new(PreviewLimit::Busy)))?;
-    let _permit = FETCHES
-        .acquire()
-        .await
-        .map_err(|_| Error::UnknownError(Box::new(PreviewLimit::Busy)))?;
     let max = crate::memory_budget::IMAGE_FILE_BYTES;
     let uri = crate::shared::attachment_download::media_source_mxc(&request.source);
     // Pending local echoes exist only in the SDK cache and are stored as File.
@@ -184,6 +184,40 @@ async fn fetch_inner(
     if local {
         return Err(Error::InsufficientData);
     }
+    drop(reader);
+    let _request = REQUESTS.try_acquire()
+        .map_err(|_| Error::UnknownError(Box::new(PreviewLimit::Busy)))?;
+    let _permit = FETCHES.acquire().await
+        .map_err(|_| Error::UnknownError(Box::new(PreviewLimit::Busy)))?;
+    if !current() {
+        return Err(cache_error("Matrix session changed".into()));
+    }
+    let content = tokio::time::timeout(timeout, download(client, request, &current))
+        .await.map_err(|error| Error::UnknownError(Box::new(error)))??;
+    drop(_permit);
+    if !current() {
+        return Err(cache_error("Matrix session changed".into()));
+    }
+    crate::media_cache_reader::write(client.clone(), cached_request, &content, current.clone())
+        .await
+        .map_err(cache_error)?;
+    if !current() {
+        return Err(cache_error("Matrix session changed".into()));
+    }
+    Ok(content)
+}
+
+fn cache_error(error: String) -> Error {
+    Error::UnknownError(Box::new(std::io::Error::other(error)))
+}
+
+async fn download(
+    client: &Client,
+    request: &MediaRequestParameters,
+    current: &crate::media_cache_reader::Current,
+) -> matrix_sdk::Result<Vec<u8>> {
+    let max = crate::memory_budget::IMAGE_FILE_BYTES;
+    let uri = crate::shared::attachment_download::media_source_mxc(&request.source);
     let supported = client.supported_versions().await?;
     let authenticated =
         authenticated_media::get_content::v1::Request::PATH_BUILDER.is_supported(&supported);
@@ -298,12 +332,6 @@ async fn fetch_inner(
         }
         content = decrypted;
     }
-    if !current() {
-        return Err(cache_error("Matrix session changed".into()));
-    }
-    crate::media_cache_reader::write(client.clone(), cached_request, &content, current.clone())
-        .await
-        .map_err(cache_error)?;
     if !current() {
         return Err(cache_error("Matrix session changed".into()));
     }
