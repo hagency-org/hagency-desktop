@@ -858,6 +858,7 @@ fn unchanged_failure(code: &str) -> bool {
             | "management_admission_receipts_required"
             | "owner_grant_prior_intent_required"
             | "owner_grant_new_admission_required"
+            | "owner_resource_revision_changed"
             | "management_features_invalid"
     )
 }
@@ -2005,6 +2006,7 @@ fn grant_failure_code(code: &str) -> &'static str {
         "management_drain_outcome_unknown" => "management_drain_outcome_unknown",
         "management_drain_unavailable" => "management_drain_unavailable",
         "management_enrollment_changed" => "management_enrollment_changed",
+        "owner_resource_revision_changed" => "owner_resource_revision_changed",
         "management_enrollment_history_full" => "management_enrollment_history_full",
         "management_enrollment_history_required" => "management_enrollment_history_required",
         "management_model_unqualified" => "management_model_unqualified",
@@ -2102,6 +2104,9 @@ fn failure_message(code: &str) -> &'static str {
         "owner_grant_review_changed" => "This confirmation changed or expired. Check the record again.",
         "management_enrollment_changed" | "contribution_not_admitted" => {
             "The server’s approval of this pool changed. Check the record; an unfinished publish can still be discarded."
+        }
+        "owner_resource_revision_changed" => {
+            "This resource changed after the pool was created, so its pinned admission no longer matches. Withdraw or recreate this pool for the updated resource before publishing."
         }
         "owner_grant_prior_intent_required" => "Finish or discard earlier publishes first.",
         "management_admission_receipts_required" => {
@@ -5149,6 +5154,7 @@ mod diagnostic_tests {
             "management_drain_outcome_unknown",
             "management_drain_unavailable",
             "management_enrollment_changed",
+            "owner_resource_revision_changed",
             "management_enrollment_history_full",
             "management_enrollment_history_required",
             "management_model_unqualified",
@@ -5239,6 +5245,13 @@ mod diagnostic_tests {
                 "{auth_code} should provide actionable auth guidance"
             );
         }
+        assert!(super::unchanged_failure("owner_resource_revision_changed"));
+        assert!(!super::unknown_failure("owner_resource_revision_changed"));
+        assert!(
+            super::failure_message("owner_resource_revision_changed")
+                .contains("This resource changed after the pool was created"),
+            "revision drift copy should name the local resource change"
+        );
         for untrusted in [
             "",
             "/private/profile/provider.json",

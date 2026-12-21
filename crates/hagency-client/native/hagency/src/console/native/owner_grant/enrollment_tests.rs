@@ -364,10 +364,21 @@ async fn native_owner_enrollment_rejects_malformed_foreign_and_unadmitted_centra
         *f.admission.lock().unwrap() = changed;
         let refused = f.factory().await.err();
         assert!(refused.is_some(), "{field}");
-        if field == "runtime" {
-            // The central record names another tool than the local resource:
-            // refused by name, before any provider is observed on its word.
-            assert_eq!(refused.unwrap().code, "management_enrollment_changed");
+        if field == "resourceRevision" {
+            assert_eq!(refused.unwrap().code, "owner_resource_revision_changed");
+            assert_eq!(
+                f.service
+                    .check_new_admission(&f.registry, "fixture_contribution".into())
+                    .await
+                    .unwrap_err()
+                    .code,
+                "owner_resource_revision_changed"
+            );
+        } else {
+            // Non-revision central state mismatches remain enrollment changes
+            // (including runtime mismatch, which is refused before observing
+            // any provider on the server's word).
+            assert_eq!(refused.unwrap().code, "management_enrollment_changed", "{field}");
         }
         assert!(!f.enrollment_path().await.exists());
     }

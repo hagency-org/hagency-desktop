@@ -577,6 +577,15 @@ impl Bridge {
                     arguments,
                 )
                 .await;
+                if let Err(error) = &result {
+                    tracing::warn!(
+                        stage = "daemon_owner_grant",
+                        operation = ?operation,
+                        status = error.status,
+                        code = %error.code,
+                        "Daemon owner grant operation refused"
+                    );
+                }
                 if operation.is_mutation() {
                     let result = result.map_err(|error| {
                         let mut failure = Failure::from(error);
