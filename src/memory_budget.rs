@@ -199,6 +199,7 @@ struct ImageLease {
 /// At most this many let-go owners are remembered per lease.
 const LET_GO_LIMIT: usize = 32;
 struct ImageOwner {
+    avatar: bool,
     widget: WidgetWeakRef,
     bound: bool,
     bound_at_frame: Option<u64>,
@@ -207,6 +208,7 @@ struct ImageOwner {
 impl ImageOwner {
     fn new(widget: &WidgetRef, drawing_id: u64) -> Self {
         Self {
+            avatar: false,
             widget: widget.downgrade(),
             bound: false,
             bound_at_frame: None,
@@ -405,7 +407,7 @@ pub fn load_image(
     key: &Path,
     data: Arc<[u8]>,
 ) -> Result<(), ImageError> {
-    load_image_with_cost(img, cx, key, data, image_cost)
+    load_image_with_cost(img, cx, key, data, false, image_cost)
 }
 
 /// Loads an image into a widget whose `Image` downscales to its drawn thumbnail size
@@ -418,9 +420,54 @@ pub fn load_thumbnail_image(
     data: Arc<[u8]>,
     max_side: usize,
 ) -> Result<(), ImageError> {
-    load_image_with_cost(img, cx, key, data, |bytes, path| {
+    load_image_with_cost(img, cx, key, data, false, |bytes, path| {
         thumbnail_image_cost(bytes, path, max_side)
     })
+}
+
+pub(crate) const AVATAR_SIDE: usize = 192;
+
+// Makepad rounds each mip level up. Pick the largest level that fits
+// the avatar cap, including for panoramas and high-DPI profile views.
+fn avatar_level(mut size: (usize, usize)) -> (usize, usize) {
+    while size.0.max(size.1) > AVATAR_SIDE {
+        size = (size.0.div_ceil(2), size.1.div_ceil(2));
+    }
+    size
+}
+
+pub(crate) fn load_avatar_thumbnail(
+    img: &ImageRef, cx: &mut Cx, key: &Path, data: Arc<[u8]>,
+) -> Result<(), ImageError> {
+    load_image_with_cost(img, cx, key, data, true, avatar_cost)
+}
+
+fn avatar_cost(bytes: &[u8], path: &Path) -> Result<usize, ImageError> {
+    // Preserve full atlas accounting for animations and reject oversized sources.
+    match static_downscale_dimensions(bytes, path) {
+        Ok(size) => {
+            let (w, h) = avatar_level(size);
+            Ok(w * h * 4 * 6)
+        }
+        Err(_) => image_cost(bytes, path),
+    }
+}
+
+// Avatar images (including mosaic tiles) are hidden behind initials until
+// decoded. Waiting for draw_walk to size them would never start the decode.
+fn bind_image(img: &ImageRef, cx: &mut Cx, key: &Path, data: Arc<[u8]>, avatar: bool) -> Result<(), ImageError> {
+    if !avatar { return img.load_image_from_data_async(cx, key, data); }
+    if let Some(texture) = image_cache::load_image_from_cache(cx, key) {
+        img.set_texture(cx, Some(texture));
+        return Ok(());
+    }
+    img.set_texture(cx, None);
+    let size = avatar_level(image_cache::image_size_by_data(&data, key)?);
+    if matches!(image_cache::load_image_from_data_async_at_size(cx, key, data, Some(size))?, image_cache::AsyncLoadResult::Loaded) {
+        let texture = image_cache::load_image_from_cache(cx, key);
+        img.set_texture(cx, texture);
+    }
+    Ok(())
 }
 
 fn load_image_with_cost<F>(
@@ -428,6 +475,7 @@ fn load_image_with_cost<F>(
     cx: &mut Cx,
     key: &Path,
     data: Arc<[u8]>,
+    avatar: bool,
     cost_fn: F,
 ) -> Result<(), ImageError>
 where
@@ -466,8 +514,8 @@ where
         budget.detach(img);
         budget.images[index]
             .owners
-            .push(ImageOwner::new(img, drawing_id));
-        return img.load_image_from_data_async(cx, key, data);
+            .push(ImageOwner { avatar, ..ImageOwner::new(img, drawing_id) });
+        return bind_image(img, cx, key, data, avatar);
     }
     let bytes = cost_fn(&data, key)?;
     if !admit_encoded(&data) {
@@ -491,11 +539,11 @@ where
         scope,
         key: key.into(),
         _permit: ImagePermit::reserve(bytes)?,
-        owners: vec![ImageOwner::new(img, drawing_id)],
+        owners: vec![ImageOwner { avatar, ..ImageOwner::new(img, drawing_id) }],
         texture: None,
         let_go: Vec::new(),
     });
-    let result = img.load_image_from_data_async(cx, key, data);
+    let result = bind_image(img, cx, key, data, avatar);
     if result.is_err() {
         release_image(cx, img);
         collect_images(cx);
@@ -1100,6 +1148,18 @@ mod tests {
     }
 
     #[test]
+    fn avatar_mip_level_caps_large_files_and_charges_the_resident_pixels() {
+        assert_eq!(avatar_level((4000, 3000)), (125, 94));
+        assert_eq!(avatar_level((1, 8191)), (1, 128));
+        assert_eq!(avatar_level((192, 128)), (192, 128));
+        assert_eq!(avatar_level((193, 193)), (97, 97));
+        let large = synthetic_png_header(4000, 3000);
+        let bytes = avatar_cost(&large, Path::new("avatar.png")).unwrap();
+        assert_eq!(bytes, 125 * 94 * 4 * 6);
+        assert!(avatar_cost(&synthetic_png_header(16384, 16384), Path::new("bomb.png")).is_err());
+    }
+
+    #[test]
     fn thumbnail_cost_bounds_large_static_rasters_and_rejects_huge_bombs() {
         let uhd_4k = synthetic_png_header(3840, 2160);
         let cost_4k = thumbnail_image_cost(&uhd_4k, Path::new("4k.png"), TIMELINE_THUMBNAIL_MAX_SIDE).unwrap();
@@ -1403,6 +1463,19 @@ pub fn process_completed_decodes(cx: &mut Cx, actions: &Actions) {
                     result
                 };
                 image_cache::process_async_image_load(cx, image_path, result);
+                // Only the still-bound owners of this key may receive the
+                // texture. Recycled rows detach before their next binding.
+                if !retired && cx.has_global::<ImageBudget>()
+                    && let Some(texture) = image_cache::load_image_from_cache(cx, image_path)
+                    && let Some(lease) = cx.get_global::<ImageBudget>().images.iter().find(|lease| &lease.key == image_path)
+                {
+                    let targets: Vec<_> = lease.owners.iter().filter(|owner| owner.avatar)
+                        .filter_map(|owner| owner.widget.upgrade()).collect();
+                    for target in targets {
+                        target.as_image().set_texture(cx, Some(texture.clone()));
+                        target.redraw(cx);
+                    }
+                }
             }
         }
     }
@@ -1412,6 +1485,51 @@ pub fn process_completed_decodes(cx: &mut Cx, actions: &Actions) {
 mod completion_tests {
     use super::*;
     use std::cell::RefCell;
+    #[test]
+    fn avatar_completion_binds_only_live_owners() {
+        for (retired, recycled) in [(false, false), (true, false), (false, true)] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let image = cx.with_vm(|vm| {
+                makepad_widgets::theme_mod(vm);
+                makepad_widgets::widgets_mod(vm);
+                let value = script_eval!(vm, {mod.widgets.Image {}});
+                WidgetRef::new_with_inner(Box::new(Image::script_from_value(vm, value))).as_image()
+            });
+            let key = PathBuf::from("avatar.png");
+            let mut cache = ImageCache::new();
+            cache
+                .map
+                .insert(key.clone(), ImageCacheEntry::Loading(1, 1));
+            cx.set_global(cache);
+            cx.set_global(ImageBudget {
+                images: vec![ImageLease {
+                    scope: if retired {
+                        crate::media_cache::MediaFetchScope::stale_for_test()
+                    } else {
+                        crate::media_cache::MediaFetchScope::capture()
+                    },
+                    key: key.clone(),
+                    _permit: ImagePermit::reserve(24).unwrap(),
+                    owners: vec![ImageOwner { avatar: true, ..ImageOwner::new(&image, cx.drawing_id()) }],
+                    texture: None,
+                    let_go: Vec::new(),
+                }],
+                ..Default::default()
+            });
+            let actions: ActionsBuf = vec![Box::new(image_cache::AsyncImageLoad {
+                image_path: key.clone(),
+                result: RefCell::new(Some(Ok(image_cache::ImageBuffer::new(
+                    &[0, 0, 0, 255],
+                    1,
+                    1,
+                )
+                .unwrap()))),
+            })];
+            if recycled { release_image(&mut cx, &image); }
+            process_completed_decodes(&mut cx, &actions);
+            assert_eq!(image.has_content(), !retired && !recycled);
+        }
+    }
     #[test]
     fn orphaned_decode_completes_and_retired_plaintext_never_enters_another_account_cache() {
         for retired in [false, true] {

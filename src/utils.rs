@@ -336,7 +336,7 @@ pub fn load_avatar_image(
     cx: &mut Cx,
     avatar: &AvatarImage,
 ) -> Result<(), ImageError> {
-    load_image_with_cache_key(
+    crate::memory_budget::load_avatar_thumbnail(
         img,
         cx,
         std::path::Path::new(avatar.uri.as_str()),
@@ -917,8 +917,8 @@ pub const AVATAR_THUMBNAIL_FORMAT: MediaFormatConst = MediaFormatConst::Thumbnai
         method: Method::Scale,
         // while we typically show avatars at around 40x40,
         // fetching a higher quality one is needed for good downscaling.
-        width: 192,
-        height: 192,
+        width: crate::memory_budget::AVATAR_SIDE as u32,
+        height: crate::memory_budget::AVATAR_SIDE as u32,
         animated: false,
     }
 );
