@@ -757,6 +757,7 @@ struct ParkedPanel {
     digest: String,
     theme: u64,
     language: Language,
+    reads: Option<crate::host::hagency::SavedReads>,
     refresh: makepad_platform::script::timer::CxScriptTimer,
 }
 impl ParkedPanel {
@@ -774,7 +775,7 @@ impl ParkedPanel {
         let refresh = cx.script_data.timers.timers.remove(index);
         cx.stop_timer(refresh.timer);
         Some(Self {
-            old, digest, refresh, epoch: crate::account_session::epoch(),
+            old, digest, refresh, reads: None, epoch: crate::account_session::epoch(),
             theme: crate::theme::snapshot(cx).revision, language: crate::i18n::language(),
         })
     }
@@ -1141,6 +1142,10 @@ impl MiniAppsPanel {
             let card = self.view.splash(cx, ids!(card));
             ParkedPanel::suspend(cx, &card, old, self.package.as_ref().unwrap().manifest.integrity.bundle_blake3.clone())
         } else { None };
+        let mut parked = parked;
+        if let Some(panel) = &mut parked {
+            panel.reads = self.hagency.as_ref().and_then(|host| host.take_reads(&panel.old));
+        }
         self.parked = parked;
         self.end_instance(cx);
     }
@@ -1451,7 +1456,11 @@ impl MiniAppsPanel {
         if self.finish_ceiling(cx, approved) { return; }
         if approved && self.provider_confirmation.as_ref().is_some_and(|pending|!pending.consent.ready()) { return; }
         let Some(pending) = self.provider_confirmation.take() else { return; };
-        if let Some(h) = &self.hagency { h.invalidate_read_cache(); }
+        let service = if matches!(&pending.consent, resource_enrollment_ui::ProviderReview::Personal(_)) {
+            crate::host::hagency::personal_configuration::MODEL
+        } else { "" };
+        let host = self.hagency.clone();
+        if let Some(h) = &host { h.invalidate_write(service); }
         self.present_provider_confirmation(cx);
         self.show_approval(cx);
         self.view.view(cx, ids!(app_content)).set_visible(cx, true);
@@ -1466,6 +1475,7 @@ impl MiniAppsPanel {
             let (tx, receiver) = mpsc::sync_channel(1);
             crate::sliding_sync::spawn_async_task(async move {
                 let result = pending.consent.accept().await;
+                if let Some(h) = host { h.invalidate_write(service); }
                 let _ = tx.try_send(ServiceEvent::Complete(result));
                 SignalToUI::set_ui_signal();
             });
@@ -1718,8 +1728,11 @@ impl MiniAppsPanel {
             settings.serve_bundle(server.allowlist_entry(), !package.script);
         }
         let splash = self.view.splash(cx, ids!(card));
-        let resumed = self.parked.take().is_some_and(|parked| {
-            parked.resume(cx, &splash, &lease, &package.manifest.integrity.bundle_blake3)
+        let resumed = self.parked.take().is_some_and(|mut parked| {
+            let reads = parked.reads.take();
+            if !parked.resume(cx, &splash, &lease, &package.manifest.integrity.bundle_blake3) { return false; }
+            if let (Some(host), Some(reads)) = (&self.hagency, reads) { host.restore_reads(&lease, reads); }
+            true
         });
         super::sandbox::apply(&splash, cx, &settings);
         splash.set_host_tag(cx, Some(self.tag.clone()));
@@ -2247,7 +2260,7 @@ impl MiniAppsPanel {
                     if let Some(h) = &self.hagency { h.invalidate_read_cache(); }
                     self.begin_grant_confirmation(cx, args, (req.heap_key, req.req_id))
                 } else if crate::host::hagency::web_connections::is_consent(&req.service) || req.service == crate::host::hagency::enrollment::ENROLL || req.service == crate::host::hagency::resource_edit::EDIT || req.service == crate::host::hagency::resource_create::CREATE || [crate::host::hagency::personal_configuration::MODEL,crate::host::hagency::personal_configuration::WORKSPACE,crate::host::hagency::personal_configuration::RULES].contains(&req.service.as_str()) {
-                    if let Some(h) = &self.hagency { h.invalidate_read_cache(); }
+                    if let Some(h) = &self.hagency { h.invalidate_write(&req.service); }
                     self.begin_provider_confirmation(cx, &req.service, args, (req.heap_key, req.req_id))
                 } else if req.service == "palpo.projects.select_room" {
                     self.begin_room_picker(cx, args, (req.heap_key, req.req_id))
@@ -2274,8 +2287,7 @@ impl MiniAppsPanel {
                         .zip(self.lease.as_ref())
                         .and_then(|(host, lease)| host.try_read_cached_sync(lease, &req.service, &args))
                 {
-                    let text = cached.to_string();
-                    splash_host_respond(cx, req.heap_key, req.req_id, Ok(&text));
+                    splash_host_respond(cx, req.heap_key, req.req_id, Ok(&cached));
                     replied_inline = true;
                     Ok(())
                 } else {
