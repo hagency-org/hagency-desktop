@@ -522,7 +522,9 @@ impl MatchEvent for App {
                     self.ui.redraw(cx);
                 }
             }
-            if let Some(update) = action.downcast_ref::<crate::hagency::pending_approvals::LocalApprovalsUpdate>() {
+            if let Some(update) = action.downcast_ref::<crate::hagency::pending_approvals::LocalApprovalsUpdate>()
+                && crate::hagency::backend::Service::for_current().is_ok_and(|service| service.identity() == update.identity)
+            {
                 if crate::hagency::pending_approvals::apply_local(cx, update) {
                     self.ui.redraw(cx);
                 }
@@ -533,6 +535,7 @@ impl MatchEvent for App {
                 }
             }
             if let Some(decided) = action.downcast_ref::<crate::hagency::pending_approvals::PendingApprovalDecided>() {
+                crate::hagency::pending_approvals::activity(cx);
                 crate::hagency::pending_approvals::apply_decided(decided);
                 self.ui.redraw(cx);
             }
@@ -540,6 +543,7 @@ impl MatchEvent for App {
             // answer was sent (or not), or cards arrived from the room.
             if let Some(request) = action.downcast_ref::<crate::hagency::run_controls::Requested>()
             {
+                crate::hagency::pending_approvals::activity(cx);
                 crate::hagency::run_controls::send(request.clone());
             }
             if let Some(sent) = action.downcast_ref::<crate::hagency::run_controls::Sent>()
@@ -565,6 +569,7 @@ impl MatchEvent for App {
                 self.ui.redraw(cx);
             }
             if action.downcast_ref::<crate::hagency::pending_questions::PendingQuestionsChanged>().is_some() {
+                crate::hagency::pending_approvals::activity(cx);
                 for (_, agent_name) in crate::hagency::pending_questions::take_announcements() {
                     let text = crate::hagency::pending_questions::announcement(&agent_name);
                     enqueue_popup_notification(text.clone(), PopupKind::Info, Some(20.0));
@@ -1441,6 +1446,7 @@ impl App {
     }
 
     fn clear_session_ui(&mut self, cx: &mut Cx) {
+        crate::hagency::pending_approvals::reset_cadence(cx);
         self.ui_session = None;
         self.ui.work_review(cx,ids!(work_review_modal.content)).clear(cx);
         self.ui.modal(cx,ids!(work_review_modal)).close(cx);
@@ -1704,8 +1710,9 @@ impl AppMain for App {
         if self.restoring_timeout.is_event(event).is_some() {
             self.end_session_restore(cx);
         }
+        crate::hagency::pending_approvals::handle_timer(cx, event);
         if self.approvals_timer.is_event(event).is_some() {
-            crate::hagency::pending_approvals::poll();
+            crate::hagency::pending_approvals::poll(cx);
             // On the same timer; the module spaces its own reads.
             crate::hagency::pending_admissions::poll();
             // Starts once per account session; the poller spaces its own checks.
