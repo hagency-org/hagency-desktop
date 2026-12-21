@@ -134,15 +134,23 @@ impl Widget for GitfabStageCard {
         self.view.draw_walk(cx, scope, walk)
     }
 }
+/// Computes the rendered GitFab stage line for `event`, returning `None` for
+/// ordinary messages without constructing or mutating a `GitfabStageCard`.
+pub(crate) fn line_for_event(event: &matrix_sdk_ui::timeline::EventTimelineItem) -> Option<String> {
+    let viewer = crate::sliding_sync::current_user_id()?;
+    crate::home::mobile_chat_info::is_hagency_service(event.sender(), &viewer)
+        .then(|| line_from(crate::i18n::language(), event.sender(), Some(&viewer), meta_of(event)))
+        .flatten()
+}
+
 impl GitfabStageCardRef {
     /// Shows the line for `event`, or hides the card: a recycled message may have shown another's.
     pub fn populate(&self, cx: &mut Cx, event: &matrix_sdk_ui::timeline::EventTimelineItem) {
+        self.show_line(cx, line_for_event(event));
+    }
+
+    pub(crate) fn show_line(&self, cx: &mut Cx, line: Option<String>) {
         let Some(mut inner) = self.borrow_mut() else { return };
-        let viewer = crate::sliding_sync::current_user_id();
-        let line = viewer
-            .as_deref()
-            .filter(|viewer| crate::home::mobile_chat_info::is_hagency_service(event.sender(), viewer))
-            .and_then(|viewer| line_from(crate::i18n::language(), event.sender(), Some(viewer), meta_of(event)));
         let visible = line.is_some();
         if inner.applied_line == line && inner.view.visible() == visible {
             return;

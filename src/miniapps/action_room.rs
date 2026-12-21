@@ -22,12 +22,15 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
     mod.widgets.ActionRoomBoard = #(ActionRoomBoard::register_widget(vm)) {
-        visible: false width: Fill height: Fill flow: Down
+        visible: false width: Fill height: Fit flow: Down
         bar := View {width: Fill height: Fit padding: 12 spacing: 8 flow: Right align: Align{y: 0.5}
             RinxLabel {width: Fill text: #(crate::i18n::tr("My Actions")) i18n_text: "My Actions"}
             toggle := RinxButton {text: #(crate::i18n::tr("Chat history")) i18n_text: "Chat history"}
         }
-        panel := MiniAppsPanel {}
+        board_pages := PageFlip {
+            visible: false width: Fill height: Fill lazy_init: true active_page: @panel
+            panel := MiniAppsPanel {}
+        }
     }
 }
 
@@ -48,7 +51,9 @@ pub struct ActionRoomBoard {
 }
 impl ScriptHook for ActionRoomBoard {
     fn on_after_apply(&mut self, vm: &mut ScriptVm, _apply: &Apply, _scope: &mut Scope, _value: ScriptValue) {
-        vm.with_cx_mut(|cx| self.present(cx));
+        if self.verified.is_some() || self.active {
+            vm.with_cx_mut(|cx| self.present(cx));
+        }
     }
 }
 impl Drop for ActionRoomBoard {
@@ -69,7 +74,11 @@ impl ActionRoomBoard {
         self.consent = None;
         self.history = false;
         self.active = false;
-        self.view.mini_apps_panel(cx, ids!(panel)).close_board(cx);
+        let pages = self.view.page_flip(cx, ids!(board_pages));
+        if pages.has_page(id!(panel)) {
+            self.view.mini_apps_panel(cx, ids!(panel)).close_board(cx);
+        }
+        pages.set_visible(cx, false);
         self.view.set_visible(cx, false);
     }
     fn select(&mut self, cx: &mut Cx, room: Option<ruma::OwnedRoomId>) {
@@ -130,18 +139,22 @@ impl ActionRoomBoard {
     }
     fn present(&mut self, cx: &mut Cx) {
         let active = self.verified.is_some() && !self.history;
+        let pages = self.view.page_flip(cx, ids!(board_pages));
         if active && !self.active {
+            pages.ensure_page(cx, id!(panel));
             if self.view.mini_apps_panel(cx, ids!(panel)).open_board(cx, self.verified.clone().unwrap()).is_err() {
                 self.reset(cx);
                 return;
             }
         } else if !active && self.active {
             // Revokes requests too; returning to the board gets fresh state.
-            self.view.mini_apps_panel(cx, ids!(panel)).close_board(cx);
+            if pages.has_page(id!(panel)) {
+                self.view.mini_apps_panel(cx, ids!(panel)).close_board(cx);
+            }
         }
         self.active = active;
         self.view.set_visible(cx, self.verified.is_some());
-        self.view.widget(cx, ids!(panel)).set_visible(cx, active);
+        pages.set_visible(cx, active);
         self.view.button(cx, ids!(toggle)).set_text(cx, if active { "Chat history" } else { "Action board" });
         self.view.walk.height = if active { Size::fill() } else { Size::fit() };
         cx.redraw_all();
@@ -330,6 +343,7 @@ mod tests {
         assert!(board.room.is_none() && board.account.is_none() && board.consent.is_none());
         assert!(board.lease.is_none() && board.host.is_none() && board.pending.is_none());
         assert!(!board.view.visible());
+        assert!(!board.view.page_flip(&cx, ids!(board_pages)).has_page(id!(panel)));
     }
     #[test]
     fn consent_answers_off_the_ui_thread_and_only_for_the_current_selection() {
@@ -375,13 +389,18 @@ mod tests {
         board.present(&mut cx);
         assert!(!board.active);
         assert!(board.view.visible());
-        assert!(!board.view.widget(&mut cx, ids!(panel)).visible());
+        let pages = board.view.page_flip(&cx, ids!(board_pages));
+        assert!(!pages.visible());
+        assert!(!pages.has_page(id!(panel)));
+        assert!(pages.ensure_page(&mut cx, id!(panel)));
+        assert!(!board.view.widget(&cx, ids!(panel)).is_empty());
         let lease = super::super::AUTHORITY.issue(InstanceId { app: APP_ID.into(), account:"@owner:example.test".into(), room:None, generation:1 },
             ["palpo.actions.room.get".into()].into(), Default::default(), Instant::now() + Duration::from_secs(60));
         board.lease = Some(lease.clone());
         board.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
         assert!(lease.check("@owner:example.test").is_err());
         assert!(!board.view.visible());
+        assert!(!board.view.page_flip(&cx, ids!(board_pages)).visible());
         assert!(board.verified.is_none());
     }
 }

@@ -160,6 +160,10 @@ pub struct LinkPreview {
     /// The links that were last populated in this widget, to avoid unnecessary repopulation.
     #[rust]
     last_populated_links: Vec<Url>,
+    /// Index of the currently hovered preview card, so `Event::ClearHover` skips
+    /// `script_apply_eval!` on every non-hovered link preview across the timeline.
+    #[rust]
+    hovered_card: Option<usize>,
     /// `clear` has left this widget empty and nothing changed it since. Messages that never
     /// show previews clear theirs on every draw; a clear that changes nothing must not ask for
     /// a redraw, because one asked for while drawing is drawn in the next frame.
@@ -219,12 +223,16 @@ impl ScriptHook for LinkPreview {
 
 impl Widget for LinkPreview {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        // clear hovers on every link preview card and the show more/fewer buttons
+        // Clear hovers only when a preview card is actually hovered or toggle is visible.
         if let Event::ClearHover = event {
-            for item in self.children.iter() {
+            if let Some(index) = self.hovered_card.take()
+                && let Some(item) = self.children.get(index)
+            {
                 reset_hover(cx, item);
             }
-            self.reset_toggle_hover(cx);
+            if self.children.len() > 1 {
+                self.reset_toggle_hover(cx);
+            }
         }
 
         // Handle collapsible button clicks
@@ -234,24 +242,37 @@ impl Widget for LinkPreview {
             if expand_btn.clicked(actions) || collapse_btn.clicked(actions) {
                 self.is_expanded = !self.is_expanded;
                 self.update_button_and_visibility(cx);
-                cx.redraw_all();
+                self.redraw(cx);
             }
         }
 
         for (index, view) in self.children.iter().enumerate().filter(|(_, view)| view.visible()) {
             match event.hits(cx, view.area()) {
                 Hit::FingerHoverIn(_) | Hit::FingerDown(_) => {
-                    let mut view = view.clone();
-                    script_apply_eval!(cx, view, {
-                        draw_bg.color: mod.widgets.RINX_HOVER
-                    });
+                    if self.hovered_card != Some(index) {
+                        if let Some(prev) = self.hovered_card.replace(index)
+                            && let Some(prev_view) = self.children.get(prev)
+                        {
+                            reset_hover(cx, prev_view);
+                        }
+                        let mut view = view.clone();
+                        script_apply_eval!(cx, view, {
+                            draw_bg.color: mod.widgets.RINX_HOVER
+                        });
+                    }
                 }
                 Hit::FingerHoverOut(_) => {
-                    reset_hover(cx, view);
+                    if self.hovered_card == Some(index) {
+                        self.hovered_card = None;
+                        reset_hover(cx, view);
+                    }
                 }
                 Hit::FingerUp(fe) => {
                     // return to normal bg color
-                    reset_hover(cx, view);
+                    if self.hovered_card == Some(index) {
+                        self.hovered_card = None;
+                        reset_hover(cx, view);
+                    }
                     if fe.is_over && fe.is_primary_hit() && fe.was_tap() {
                         if let Some(link) = self.last_populated_links.get(index) {
                             cx.widget_action(

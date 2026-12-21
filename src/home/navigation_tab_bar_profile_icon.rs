@@ -3,6 +3,7 @@
 
 use crate::theme::Snapshot as ThemeSnapshot;
 use makepad_widgets::*;
+use matrix_sdk::ruma::{OwnedMxcUri, OwnedUserId};
 use super::get_own_profile;
 use crate::{
     avatar_cache,
@@ -104,13 +105,25 @@ pub struct ProfileIcon {
     pub inner: NavigationBarButton,
     #[rust]
     own_profile: Option<UserProfile>,
+    /// Last avatar binding applied in `draw_walk` so every window redraw doesn't
+    /// re-invoke `memory_budget::load_image_with_cost` -> `collect_images(cx)`.
+    #[rust]
+    bound_avatar: Option<BoundProfileAvatar>,
+}
+
+enum BoundProfileAvatar {
+    Image(OwnedMxcUri, std::sync::Weak<std::sync::Arc<[u8]>>),
+    Text(OwnedUserId, String),
+    Unknown(u64),
 }
 
 impl ScriptHook for ProfileIcon {
     fn on_after_apply(&mut self, vm: &mut ScriptVm, _: &Apply, _: &mut Scope, _: ScriptValue) {
         self.appearance = crate::theme::snapshot_for_vm(vm);
+        self.bound_avatar = None;
     }
     fn on_after_reload(&mut self, vm: &mut ScriptVm) {
+        self.bound_avatar = None;
         vm.with_cx_mut(|cx| {
             if self.own_profile.is_none() {
                 self.own_profile = get_own_profile(cx);
@@ -293,25 +306,50 @@ impl Widget for ProfileIcon {
         let our_own_avatar = self.inner.view.avatar(cx, ids!(our_own_avatar));
         let Some(own_profile) = self.own_profile.as_ref() else {
             // If we don't have a profile, default to an unknown avatar.
-            our_own_avatar.show_text(
-                cx,
-                Some(self.appearance.role("color.content.disabled")),
-                None, // don't make this avatar clickable; we handle clicks on this ProfileIcon widget directly.
-                "",
-            );
+            if !matches!(self.bound_avatar, Some(BoundProfileAvatar::Unknown(rev)) if rev == self.appearance.revision) {
+                our_own_avatar.show_text(
+                    cx,
+                    Some(self.appearance.role("color.content.disabled")),
+                    None, // don't make this avatar clickable; we handle clicks on this ProfileIcon widget directly.
+                    "",
+                );
+                self.bound_avatar = Some(BoundProfileAvatar::Unknown(self.appearance.revision));
+            }
             return self.inner.draw_walk(cx, scope, walk);
         };
 
         let mut drew_avatar = false;
         if let Some(avatar_image) = own_profile.avatar_state.image() {
-            drew_avatar = our_own_avatar.show_image(
+            let already_bound = matches!(
+                &self.bound_avatar,
+                Some(BoundProfileAvatar::Image(uri, data))
+                    if uri == &avatar_image.uri && std::sync::Weak::ptr_eq(data, &avatar_image.data)
+            ) && (our_own_avatar.borrow().is_some_and(|inner| inner.image(cx, ids!(img_view.img)).has_content())
+                || {
+                    let key = crate::media_cache::MediaFetchScope::capture()
+                        .cache_key(std::path::Path::new(avatar_image.uri.as_str()));
+                    makepad_widgets::makepad_draw::image_cache::is_decoding_image(cx, &key, Some((1, 1)))
+                });
+            if already_bound {
+                drew_avatar = true;
+            } else if our_own_avatar.show_image(
                 cx,
                 None, // don't make this avatar clickable; we handle clicks on this ProfileIcon widget directly.
                 |cx, img| utils::load_avatar_image(&img, cx, avatar_image),
-            ).is_ok();
+            ).is_ok() {
+                self.bound_avatar = Some(BoundProfileAvatar::Image(avatar_image.uri.clone(), avatar_image.data.clone()));
+                drew_avatar = true;
+            }
         }
         if !drew_avatar {
-            our_own_avatar.show_user_text(cx, &own_profile.user_id, own_profile.displayable_name());
+            let name = own_profile.displayable_name();
+            if !matches!(
+                &self.bound_avatar,
+                Some(BoundProfileAvatar::Text(uid, prev_name)) if uid == &own_profile.user_id && prev_name == name
+            ) {
+                our_own_avatar.show_user_text(cx, &own_profile.user_id, name);
+                self.bound_avatar = Some(BoundProfileAvatar::Text(own_profile.user_id.clone(), name.to_owned()));
+            }
         }
 
         self.inner.draw_walk(cx, scope, walk)

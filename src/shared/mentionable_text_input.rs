@@ -95,8 +95,20 @@ impl Widget for MentionableTextInput {
             return;
         }
         let uid = self.widget_uid();
-        // External edits (dictation, toolbar insertions) use TextInput directly.
-        self.sync_mentions();
+        let may_mutate_text = !matches!(
+            event,
+            Event::MouseMove(_)
+                | Event::Scroll(_)
+                | Event::NextFrame(_)
+                | Event::Timer(_)
+                | Event::Signal
+                | Event::Draw(_)
+                | Event::ClearHover
+        );
+        if may_mutate_text {
+            // External edits (dictation, toolbar insertions) use TextInput directly.
+            self.sync_mentions();
+        }
 
         let popup_ref = self.popup_ref(cx);
         // Handle events/actions that are relevant to a currently-open mention popup.
@@ -164,6 +176,11 @@ impl Widget for MentionableTextInput {
             }
         }
 
+        if !may_mutate_text {
+            self.view.handle_event(cx, event, scope);
+            return;
+        }
+
         let selection = self.text_input_ref().selection();
         let movement = match event {
             Event::KeyDown(key) if key.key_code == KeyCode::KeyZ && key.modifiers.is_primary() => {
@@ -173,7 +190,10 @@ impl Widget for MentionableTextInput {
         };
         let forward_delete = matches!(event, Event::KeyDown(key) if key.key_code == KeyCode::Delete);
         self.view.handle_event(cx, event, scope);
-        self.mention_text.sync(&self.text_input_ref().text(), Some(selection.start().index..selection.end().index), forward_delete, movement);
+        if let Some(input) = self.text_input_ref().borrow() {
+            let current = input.text();
+            self.mention_text.sync(&current, Some(selection.start().index..selection.end().index), forward_delete, movement);
+        }
 
         if let Event::Actions(actions) = event {
             for action in actions {
@@ -236,7 +256,10 @@ impl Widget for MentionableTextInput {
 
 impl MentionableTextInput {
     fn sync_mentions(&mut self) {
-        self.mention_text.sync(&self.text_input_ref().text(), None, false, HistoryMove::Edit);
+        if let Some(input) = self.text_input_ref().borrow() {
+            let current = input.text();
+            self.mention_text.sync(&current, None, false, HistoryMove::Edit);
+        }
     }
 
     fn text_input_ref(&self) -> TextInputRef {

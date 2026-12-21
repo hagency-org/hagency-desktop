@@ -291,8 +291,30 @@ script_mod! {
         }
     }
 
+    // Each row has several optional controls. Construct only the ones used by
+    // this message, keeping each slot's size and visibility in the bubble layout.
+    let CardSlot = PageFlip {
+        width: Fill height: Fit visible: false lazy_init: true active_page: @card
+    }
+    let MiniAppSlot = CardSlot {card := mod.widgets.MiniAppCard {}}
+    let ForwardSlot = CardSlot {card := mod.widgets.ForwardCard {}}
+    let ApprovalSlot = CardSlot {card := mod.widgets.AgentApprovalCard {}}
+    let QuestionSlot = CardSlot {card := mod.widgets.AgentQuestionCard {}}
+    let GitfabSlot = CardSlot {card := mod.widgets.GitfabStageCard {}}
+    let MemoryProposalSlot = CardSlot {card := mod.widgets.MemoryProposalCard {}}
+    let SkillProposalSlot = CardSlot {card := mod.widgets.SkillProposalCard {}}
+    let DownloadSlot = CardSlot {card := mod.widgets.MessageDownloadSection {visible: true}}
+    let ReplySlot = CardSlot {card := mod.widgets.AgentReply {width: Fill}}
+    let UsageSlot = CardSlot {card := mod.widgets.AgentUsage {show_toggle: false}}
+    let UsageToggleSlot = CardSlot {width: Fit card := mod.widgets.AgentUsage {width: Fit show_details: false}}
+    let RunSlot = CardSlot {card := mod.widgets.AgentRunCard {}}
+
     // The view used for each text-based message event in a room's timeline.
-    mod.widgets.Message = set_type_default() do #(Message::register_widget(vm)) {
+    // Keep the Rust type default free of child trees so derived layouts
+    // (`OwnMessage`, `CondensedMessage`, `ImageMessage`, `Mobile*Message`)
+    // construct only their own body once without first building and retaining
+    // the full desktop `Message` subtree.
+    mod.widgets.MessageBase = set_type_default() do #(Message::register_widget(vm)) {
 
         width: Fill,
         height: Fit,
@@ -379,14 +401,18 @@ script_mod! {
 
         // Floats at the top-right while the mouse hovers; drawn by `Message::draw_walk`.
         hover_toolbar: mod.widgets.MessageHoverToolbar {}
+    }
 
+    mod.widgets.Message = mod.widgets.MessageBase {
         // A preview of the earlier message that this message was in reply to.
-        replied_to_message := mod.widgets.RepliedToMessage {
-            flow: Down
-            margin: Inset{ bottom: 3, top: 10 }
-            preview_content +: {
-                margin +: { left: 29 }
-                padding +: { bottom: 10 }
+        quote_slot := CardSlot {
+            card := mod.widgets.RepliedToMessage {
+                flow: Down
+                margin: Inset{ bottom: 3, top: 10 }
+                preview_content +: {
+                    margin +: { left: 29 }
+                    padding +: { bottom: 10 }
+                }
             }
         }
 
@@ -437,27 +463,27 @@ script_mod! {
                         text: #(crate::i18n::tr("<Username not available>"))
                     }
                     agent_badge := mod.widgets.AgentBadge {}
-                    agent_usage_toggle := mod.widgets.AgentUsage {width: Fit show_details: false}
+                    agent_usage_toggle := UsageToggleSlot {}
                 }
 
                 message := HtmlOrPlaintext { width: Fill{max: mod.widgets.RINX_READING_WIDTH} selectable: true }
-                mini_app_card := mod.widgets.MiniAppCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                forward_card := mod.widgets.ForwardCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_approval_card := mod.widgets.AgentApprovalCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_question_card := mod.widgets.AgentQuestionCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_question_card_1 := mod.widgets.AgentQuestionCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_question_card_2 := mod.widgets.AgentQuestionCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_run_card := mod.widgets.AgentRunCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_run_card_1 := mod.widgets.AgentRunCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_run_card_2 := mod.widgets.AgentRunCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                mini_app_card := MiniAppSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                forward_card := ForwardSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_approval_card := ApprovalSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_question_card := QuestionSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_question_card_1 := QuestionSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_question_card_2 := QuestionSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_run_card := RunSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_run_card_1 := RunSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_run_card_2 := RunSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 octos_action_card := mod.widgets.OctosActionCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                gitfab_stage_card := mod.widgets.GitfabStageCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                memory_proposal_card := mod.widgets.MemoryProposalCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                skill_proposal_card := mod.widgets.SkillProposalCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_reply := mod.widgets.AgentReply {width: Fill}
-                agent_usage := mod.widgets.AgentUsage {width: Fill{max: mod.widgets.RINX_READING_WIDTH} show_toggle: false}
+                gitfab_stage_card := GitfabSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                memory_proposal_card := MemoryProposalSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                skill_proposal_card := SkillProposalSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_reply := ReplySlot {}
+                agent_usage := UsageSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 link_preview_view := mod.widgets.LinkPreview {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                download_section := mod.widgets.MessageDownloadSection {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                download_section := DownloadSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 edited_indicator := EditedIndicator {}
                 delivery_status := View {
                     width: Fill,
@@ -486,7 +512,7 @@ script_mod! {
                 draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (9 * mod.widgets.RINX_TEXT_SCALE)}}
             }
             agent_badge := mod.widgets.AgentBadge {}
-            agent_usage_toggle := mod.widgets.AgentUsage {width: Fit show_details: false}
+            agent_usage_toggle := UsageToggleSlot {}
         }
         bubble := RoundedView {
             width: Fill height: Fit flow: Down padding: 10
@@ -496,23 +522,23 @@ script_mod! {
                 plaintext_view +: {pt_label +: {draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: mod.widgets.MOBILE_MESSAGE_FONT_SIZE}}}}
                 html_view +: {html +: {font_size: mod.widgets.MOBILE_MESSAGE_FONT_SIZE font_color: mod.widgets.RINX_INK}}
             }
-            mini_app_card := mod.widgets.MiniAppCard {}
-                forward_card := mod.widgets.ForwardCard {}
-                agent_approval_card := mod.widgets.AgentApprovalCard {}
-                agent_question_card := mod.widgets.AgentQuestionCard {}
-                agent_question_card_1 := mod.widgets.AgentQuestionCard {}
-                agent_question_card_2 := mod.widgets.AgentQuestionCard {}
-                agent_run_card := mod.widgets.AgentRunCard {}
-                agent_run_card_1 := mod.widgets.AgentRunCard {}
-                agent_run_card_2 := mod.widgets.AgentRunCard {}
-                octos_action_card := mod.widgets.OctosActionCard {}
-                gitfab_stage_card := mod.widgets.GitfabStageCard {}
-                memory_proposal_card := mod.widgets.MemoryProposalCard {}
-                skill_proposal_card := mod.widgets.SkillProposalCard {}
-                agent_reply := mod.widgets.AgentReply {}
-                agent_usage := mod.widgets.AgentUsage {show_toggle: false}
+            mini_app_card := MiniAppSlot {}
+            forward_card := ForwardSlot {}
+            agent_approval_card := ApprovalSlot {}
+            agent_question_card := QuestionSlot {}
+            agent_question_card_1 := QuestionSlot {}
+            agent_question_card_2 := QuestionSlot {}
+            agent_run_card := RunSlot {}
+            agent_run_card_1 := RunSlot {}
+            agent_run_card_2 := RunSlot {}
+            octos_action_card := mod.widgets.OctosActionCard {}
+            gitfab_stage_card := GitfabSlot {}
+            memory_proposal_card := MemoryProposalSlot {}
+            skill_proposal_card := SkillProposalSlot {}
+            agent_reply := ReplySlot {}
+            agent_usage := UsageSlot {}
             link_preview_view := mod.widgets.LinkPreview {font_size: mod.widgets.MOBILE_MESSAGE_FONT_SIZE}
-            download_section := mod.widgets.MessageDownloadSection {}
+            download_section := DownloadSlot {}
             edited_indicator := EditedIndicator {}
         }
         mobile_reply_preview := mod.widgets.MobileRepliedToMessage {}
@@ -524,7 +550,7 @@ script_mod! {
         }
         thread_root_summary := mod.widgets.ThreadRootSummary {}
     }
-    mod.widgets.MobileMessage = mod.widgets.Message {
+    mod.widgets.MobileMessage = mod.widgets.MessageBase {
         mobile_bubble: true
         draw_bg +: {color: mod.widgets.RINX_PAGE mentions_bar_color: mod.widgets.RINX_PAGE mentions_bar_width: 0}
         body := View {
@@ -534,7 +560,7 @@ script_mod! {
             View {width: Fill height: 1}
         }
     }
-    mod.widgets.MobileOwnMessage = mod.widgets.Message {
+    mod.widgets.MobileOwnMessage = mod.widgets.MessageBase {
         mobile_bubble: true
         draw_bg +: {color: mod.widgets.RINX_PAGE mentions_bar_color: mod.widgets.RINX_PAGE mentions_bar_width: 0}
         body := View {
@@ -560,7 +586,7 @@ script_mod! {
         timestamp := Timestamp {margin: Inset{top: 5.9}}
         tsp_sign_indicator := TspSignIndicator {}
     }
-    mod.widgets.OwnMessage = mod.widgets.Message {
+    mod.widgets.OwnMessage = mod.widgets.MessageBase {
         mobile_bubble: true
         body := View {
             width: Fill height: Fit flow: Right spacing: 10
@@ -620,7 +646,7 @@ script_mod! {
                 } }
             }
         }
-        download_section := mod.widgets.MessageDownloadSection {}
+        download_section := DownloadSlot {}
         edited_indicator := EditedIndicator {}
         mobile_reply_preview := mod.widgets.MobileRepliedToMessage {}
         View {
@@ -631,7 +657,7 @@ script_mod! {
         }
         thread_root_summary := mod.widgets.ThreadRootSummary {}
     }
-    mod.widgets.MobileImageMessage = mod.widgets.Message {
+    mod.widgets.MobileImageMessage = mod.widgets.MessageBase {
         mobile_media: true
         draw_bg +: {color: mod.widgets.RINX_PAGE mentions_bar_color: mod.widgets.RINX_PAGE mentions_bar_width: 0}
         body := View {
@@ -641,7 +667,7 @@ script_mod! {
             View {width: Fill height: 1}
         }
     }
-    mod.widgets.MobileOwnImageMessage = mod.widgets.Message {
+    mod.widgets.MobileOwnImageMessage = mod.widgets.MessageBase {
         mobile_media: true
         draw_bg +: {color: mod.widgets.RINX_PAGE mentions_bar_color: mod.widgets.RINX_PAGE mentions_bar_width: 0}
         body := View {
@@ -661,7 +687,7 @@ script_mod! {
             profile := MobileMessageProfile {}
         }
     }
-    mod.widgets.OwnImageMessage = mod.widgets.Message {
+    mod.widgets.OwnImageMessage = mod.widgets.MessageBase {
         mobile_media: true
         body := View {
             width: Fill height: Fit flow: Right spacing: 10
@@ -685,11 +711,15 @@ script_mod! {
 
     // The view used for a condensed message that came right after another message
     // from the same sender, and thus doesn't need to display the sender's profile again.
-    mod.widgets.CondensedMessage = mod.widgets.Message {
+    mod.widgets.CondensedMessage = mod.widgets.MessageBase {
         padding: Inset{ top: 2.0, bottom: 2.0 }
-        replied_to_message +: {
-            preview_content +: {
-                margin: Inset{ left: 58, bottom: 5.0 }
+        quote_slot := CardSlot {
+            card := mod.widgets.RepliedToMessage {
+                flow: Down
+                margin: Inset{ bottom: 3, top: 10 }
+                preview_content +: {
+                    margin: Inset{ left: 58, bottom: 5.0 }
+                }
             }
         }
         body := View {
@@ -716,27 +746,27 @@ script_mod! {
                 username_view := View {
                     visible: false width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 5
                     username := Label {width: Fit{max: FitBound.Rel{base: Base.Line, factor: 0.8}} max_lines: 1 text_overflow: Ellipsis draw_text +: {text_style: USERNAME_TEXT_STYLE {} color: (USERNAME_TEXT_COLOR)}}
-                    agent_usage_toggle := mod.widgets.AgentUsage {width: Fit show_details: false}
+                    agent_usage_toggle := UsageToggleSlot {}
                 }
 
                 message := HtmlOrPlaintext { width: Fill{max: mod.widgets.RINX_READING_WIDTH} selectable: true }
-                mini_app_card := mod.widgets.MiniAppCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                forward_card := mod.widgets.ForwardCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_approval_card := mod.widgets.AgentApprovalCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_question_card := mod.widgets.AgentQuestionCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_question_card_1 := mod.widgets.AgentQuestionCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_question_card_2 := mod.widgets.AgentQuestionCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_run_card := mod.widgets.AgentRunCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_run_card_1 := mod.widgets.AgentRunCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_run_card_2 := mod.widgets.AgentRunCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                mini_app_card := MiniAppSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                forward_card := ForwardSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_approval_card := ApprovalSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_question_card := QuestionSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_question_card_1 := QuestionSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_question_card_2 := QuestionSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_run_card := RunSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_run_card_1 := RunSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_run_card_2 := RunSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 octos_action_card := mod.widgets.OctosActionCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                gitfab_stage_card := mod.widgets.GitfabStageCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                memory_proposal_card := mod.widgets.MemoryProposalCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                skill_proposal_card := mod.widgets.SkillProposalCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_reply := mod.widgets.AgentReply {width: Fill}
-                agent_usage := mod.widgets.AgentUsage {width: Fill{max: mod.widgets.RINX_READING_WIDTH} show_toggle: false}
+                gitfab_stage_card := GitfabSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                memory_proposal_card := MemoryProposalSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                skill_proposal_card := SkillProposalSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_reply := ReplySlot {}
+                agent_usage := UsageSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 link_preview_view := mod.widgets.LinkPreview {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                download_section := mod.widgets.MessageDownloadSection {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                download_section := DownloadSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 edited_indicator := EditedIndicator {}
                 delivery_status := View {
                     width: Fill,
@@ -753,9 +783,67 @@ script_mod! {
 
     // The view used for each static image-based message event in a room's timeline.
     // This excludes stickers and other animated GIFs, video clips, audio clips, etc.
-    mod.widgets.ImageMessage = mod.widgets.Message {
-        body +: {
-            content +: {
+    mod.widgets.ImageMessage = mod.widgets.MessageBase {
+        quote_slot := CardSlot {
+            card := mod.widgets.RepliedToMessage {
+                flow: Down
+                margin: Inset{ bottom: 3, top: 10 }
+                preview_content +: {
+                    margin +: { left: 29 }
+                    padding +: { bottom: 10 }
+                }
+            }
+        }
+        body := View {
+            width: Fill,
+            height: Fit
+            flow: Right,
+            padding: Inset{top: 0, bottom: 10, left: (1.5 * mod.widgets.RINX_GUTTER), right: (1.5 * mod.widgets.RINX_GUTTER)},
+
+            profile := View {
+                align: Align{x: 0.5, y: 0.0}
+                width: 49.0,
+                height: Fit,
+                margin: Inset{top: 4.5, right: 10}
+                flow: Down,
+                avatar := Avatar {
+                    width: 32,
+                    height: 32,
+                }
+                timestamp := Timestamp {
+                    margin: Inset{ top: 5.9 }
+                }
+                tsp_sign_indicator := TspSignIndicator { }
+            }
+
+            content := View {
+                width: Fill,
+                height: Fit
+                flow: Down,
+                padding: 0.0
+
+                username_view := View {
+                    flow: Right,
+                    width: Fill,
+                    height: Fit,
+                    align: Align{y: 0.5} spacing: 5 padding: Inset{top: 8 bottom: 7}
+                    username := Label {
+                        width: Fit{max: FitBound.Rel{base: Base.Line, factor: 0.8}},
+                        flow: Flow.Right { wrap: false },
+                        padding: 0,
+                        margin: 0,
+                        max_lines: 1
+                        text_overflow: Ellipsis
+                        draw_text +: {
+                            text_style: USERNAME_TEXT_STYLE {},
+                            color: (USERNAME_TEXT_COLOR)
+                        }
+                        text: #(crate::i18n::tr("<Username not available>"))
+                    }
+                    agent_badge := mod.widgets.AgentBadge {}
+                    agent_usage_toggle := UsageToggleSlot {}
+                }
+
                 message := View {
                     width: Fill{max: mod.widgets.RINX_READING_WIDTH}, height: Fit,
                     flow: Down,
@@ -772,7 +860,7 @@ script_mod! {
                         } }
                     }
                 }
-                download_section := mod.widgets.MessageDownloadSection {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                download_section := DownloadSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 edited_indicator := EditedIndicator {}
                 delivery_status := View {
                     width: Fill,
@@ -784,16 +872,50 @@ script_mod! {
                 }
                 thread_root_summary := mod.widgets.ThreadRootSummary {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
             }
-
         }
     }
 
     // The view used for a condensed image message that came right after another message
     // from the same sender, and thus doesn't need to display the sender's profile again.
     // This excludes stickers and other animated GIFs, video clips, audio clips, etc.
-    mod.widgets.CondensedImageMessage = mod.widgets.CondensedMessage {
-        body +: {
-            content +: {
+    mod.widgets.CondensedImageMessage = mod.widgets.MessageBase {
+        padding: Inset{ top: 2.0, bottom: 2.0 }
+        quote_slot := CardSlot {
+            card := mod.widgets.RepliedToMessage {
+                flow: Down
+                margin: Inset{ bottom: 3, top: 10 }
+                preview_content +: {
+                    margin: Inset{ left: 58, bottom: 5.0 }
+                }
+            }
+        }
+        body := View {
+            width: Fill,
+            height: Fit
+            flow: Right,
+            padding: Inset{ top: 0, bottom: 2.5, left: (1.5 * mod.widgets.RINX_GUTTER), right: (1.5 * mod.widgets.RINX_GUTTER) },
+            profile := View {
+                align: Align{x: 0.5, y: 0.0}
+                width: 49.0,
+                height: Fit,
+                flow: Down,
+                timestamp := Timestamp {
+                    margin: Inset{top: 2.5}
+                }
+                tsp_sign_indicator := TspSignIndicator { }
+            }
+            content := View {
+                width: Fill,
+                height: Fit,
+                flow: Down,
+                padding: Inset{ left: 10.0 }
+
+                username_view := View {
+                    visible: false width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 5
+                    username := Label {width: Fit{max: FitBound.Rel{base: Base.Line, factor: 0.8}} max_lines: 1 text_overflow: Ellipsis draw_text +: {text_style: USERNAME_TEXT_STYLE {} color: (USERNAME_TEXT_COLOR)}}
+                    agent_usage_toggle := UsageToggleSlot {}
+                }
+
                 message := View {
                     width: Fill{max: mod.widgets.RINX_READING_WIDTH}, height: Fit,
                     flow: Down,
@@ -810,7 +932,7 @@ script_mod! {
                         } }
                     }
                 }
-                download_section := mod.widgets.MessageDownloadSection {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                download_section := DownloadSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 edited_indicator := EditedIndicator {}
                 delivery_status := View {
                     width: Fill,
@@ -1160,7 +1282,10 @@ script_mod! {
             // stay in view. Its cursor keeps presses off the timeline. A member's profile
             // and the panes after it lie on top of it.
             history_overlay := View {visible: false width: Fill height: Fill cursor: MouseCursor.Default
-                history_panel := RoomHistoryPanel {padding: Inset{top: 0 bottom: 0}}
+                history_pages := PageFlip {
+                    width: Fill height: Fill lazy_init: true active_page: @history_panel
+                    history_panel := RoomHistoryPanel {padding: Inset{top: 0 bottom: 0}}
+                }
             }
 
             // The user profile sliding pane should be displayed on top of other "static" subviews
@@ -1198,12 +1323,20 @@ script_mod! {
                 }
                 desktop_chat_info_panel := SolidView {visible: false width: 280 height: Fill flow: Right draw_bg.color: mod.widgets.RINX_BORDER
                     View {width: 1 height: Fill}
-                    desktop_chat_info_card := View {width: Fill height: Fill desktop_chat_info := MobileChatInfo {history_in_room: true summary.summary_details.visible: false}}
+                    desktop_chat_info_card := View {width: Fill height: Fill
+                        info_pages := PageFlip {
+                            width: Fill height: Fill lazy_init: true active_page: @desktop_chat_info
+                            desktop_chat_info := MobileChatInfo {history_in_room: true summary.summary_details.visible: false}
+                        }
+                    }
                 }
             }
             compact_chat_info_panel := View {visible: false width: Fill height: Fill flow: Right align: Align{x: 1.0}
                 compact_chat_info_card := SolidView {width: 280 height: Fill draw_bg.color: mod.widgets.RINX_SURFACE
-                    compact_chat_info := MobileChatInfo {history_in_room: true summary.summary_details.visible: false}
+                    info_pages := PageFlip {
+                        width: Fill height: Fill lazy_init: true active_page: @compact_chat_info
+                        compact_chat_info := MobileChatInfo {history_in_room: true summary.summary_details.visible: false}
+                    }
                 }
             }
         }
@@ -4599,20 +4732,19 @@ impl RoomScreen {
         if search || media {
             return Some((self.room_name_id.clone()?, if search {HistoryFilter::Messages} else {HistoryFilter::Media}));
         }
-        let panels = [
-            self.view.widget(cx, ids!(desktop_chat_info)).widget_uid(),
-            self.view.widget(cx, ids!(compact_chat_info)).widget_uid(),
-        ];
         let own_room = match &self.timeline_kind {
             Some(TimelineKind::MainRoom {room_id}) => Some(room_id),
             _ => None,
         };
         actions.iter().find_map(|action| match action.as_widget_action() {
-            Some(action) if panels.contains(&action.widget_uid) => match action.action.downcast_ref() {
-                Some(RoomHistoryAction::Open {room, filter}) => Some((room.clone(), *filter)),
-                _ => None,
-            },
-            Some(_) => None,
+            Some(action) => {
+                let RoomHistoryAction::Open {room, filter} = action.action.downcast_ref()? else { return None };
+                // An unopened page has no widget of its own to send requests.
+                [ids!(desktop_chat_info), ids!(compact_chat_info)].into_iter().any(|id| {
+                    let panel = self.view.widget(cx, id);
+                    !panel.is_empty() && panel.widget_uid() == action.widget_uid
+                }).then(|| (room.clone(), *filter))
+            }
             None => match action.downcast_ref() {
                 Some(RoomHistoryAction::OpenInRoom {room, filter}) if own_room == Some(room.room_id()) => Some((room.clone(), *filter)),
                 _ => None,
@@ -4624,6 +4756,7 @@ impl RoomScreen {
     /// covers the whole window would also cover the room list beside the chat.
     fn open_room_history(&mut self, cx: &mut Cx, room: &RoomNameId, filter: super::room_history::HistoryFilter) {
         use super::room_history::RoomHistoryPanelWidgetExt;
+        self.view.page_flip(cx, ids!(history_pages)).ensure_page(cx, id!(history_panel));
         self.view.room_history_panel(cx, ids!(history_overlay.history_panel)).open_in_place(cx, room, filter);
         self.view.view(cx, ids!(history_overlay)).set_visible(cx, true);
         self.view.redraw(cx);
@@ -4646,7 +4779,8 @@ impl RoomScreen {
         if let Event::Actions(actions) = event {
             use super::room_history::RoomHistoryPanelWidgetExt;
             // Only the panel of this screen closes this screen's history.
-            if self.view.room_history_panel(cx, ids!(history_overlay.history_panel)).take_close_request() {
+            if self.view.view(cx, ids!(history_overlay)).visible()
+                && self.view.room_history_panel(cx, ids!(history_overlay.history_panel)).take_close_request() {
                 self.close_room_history(cx);
             }
             if let Some((room, filter)) = self.room_history_request(cx, actions) {
@@ -4718,13 +4852,19 @@ impl RoomScreen {
                 });
             }
         }
+        // Single-pane mode creates a new RoomScreen on each switch. Build only
+        // the requested information panel, before it receives its first room.
         for (panel_id, info_id, visible) in [
-            (ids!(desktop_chat_info_panel), ids!(desktop_chat_info), show && inline),
-            (ids!(compact_chat_info_panel), ids!(compact_chat_info), show && !inline),
+            (ids!(desktop_chat_info_panel), id!(desktop_chat_info), show && inline),
+            (ids!(compact_chat_info_panel), id!(compact_chat_info), show && !inline),
         ] {
             let panel = self.view.view(cx, panel_id);
             let was_visible = panel.visible();
-            let info = self.view.mobile_chat_info(cx, info_id);
+            if !was_visible && !visible { continue; }
+            if visible && !was_visible {
+                panel.page_flip(cx, ids!(info_pages)).ensure_page(cx, info_id);
+            }
+            let info = self.view.mobile_chat_info(cx, &[info_id]);
             if was_visible && !visible {
                 info.close_picker(cx);
             }
@@ -6226,6 +6366,29 @@ fn populate_message_view(
         }
     };
 
+    // Decide whether an agent's text/notice renders in `content.agent_reply`
+    // *before* populating `content.message`, so agent replies do not parse and
+    // sanitize Markdown/HTML twice on every room open, scroll, or live edit.
+    #[cfg(feature = "agent_chat")]
+    let agent_text = match &msg_like_content.kind {
+        MsgLikeKind::Message(msg) => match msg.msgtype() {
+            MessageType::Text(text) => Some((&text.body, text.formatted.as_ref())),
+            MessageType::Notice(text) => Some((&text.body, text.formatted.as_ref())),
+            _ => None,
+        },
+        _ => None,
+    };
+    #[cfg(feature = "agent_chat")]
+    let agent_text = agent_reply_text(agent_text, memory.is_some() || skill.is_some());
+    #[cfg(feature = "agent_chat")]
+    let agent_reply = renders_as_agent_reply(
+        agent_text.is_some(),
+        event_tl_item.event_id().is_some(),
+        agent_presentation.is_some(),
+    );
+    #[cfg(not(feature = "agent_chat"))]
+    let agent_reply = false;
+
     let (item, used_cached_item) = match &msg_like_content.kind {
         MsgLikeKind::Message(msg) => {
             let room_mention_room_id = if msg.mentions().is_some_and(|m| m.room) {
@@ -6279,6 +6442,10 @@ fn populate_message_view(
                     let (item, existed) = list.item_with_existed(cx, item_id, template);
                     if existed && item_drawn_status.content_drawn {
                         (item, true)
+                    } else if agent_reply {
+                        item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
+                        new_drawn_status.content_drawn = true;
+                        (item, false)
                     } else {
                         let html_or_plaintext_ref =
                             item.html_or_plaintext(cx, ids!(content.message));
@@ -6337,6 +6504,10 @@ fn populate_message_view(
                     let (item, existed) = list.item_with_existed(cx, item_id, template);
                     if existed && item_drawn_status.content_drawn {
                         (item, true)
+                    } else if agent_reply {
+                        item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
+                        new_drawn_status.content_drawn = true;
+                        (item, false)
                     } else {
                         let html_or_plaintext_ref = item.html_or_plaintext(cx, ids!(content.message));
                         // Apply gray color to all text styles for notice messages.
@@ -6546,6 +6717,10 @@ fn populate_message_view(
                     let (item, existed) = list.item_with_existed(cx, item_id, template);
                     if existed && item_drawn_status.content_drawn {
                         (item, true)
+                    } else if agent_reply {
+                        item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
+                        new_drawn_status.content_drawn = true;
+                        (item, false)
                     } else {
                         let html_or_plaintext_ref =
                             item.html_or_plaintext(cx, ids!(content.message));
@@ -6677,6 +6852,10 @@ fn populate_message_view(
                     let (item, existed) = list.item_with_existed(cx, item_id, template);
                     if existed && item_drawn_status.content_drawn {
                         (item, true)
+                    } else if agent_reply {
+                        item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
+                        new_drawn_status.content_drawn = true;
+                        (item, false)
                     } else {
                         let html_or_plaintext_ref =
                             item.html_or_plaintext(cx, ids!(content.message));
@@ -6709,6 +6888,10 @@ fn populate_message_view(
                     let (item, existed) = list.item_with_existed(cx, item_id, template);
                     if existed && item_drawn_status.content_drawn {
                         (item, true)
+                    } else if agent_reply {
+                        item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
+                        new_drawn_status.content_drawn = true;
+                        (item, false)
                     } else {
                         let html_or_plaintext_ref =
                             item.html_or_plaintext(cx, ids!(content.message));
@@ -6904,42 +7087,20 @@ fn populate_message_view(
         }
     };
 
-    // An agent's text reply renders in `content.agent_reply` (below), not in
-    // `content.message`. Give `content.message` its final visibility once:
-    // showing it here and hiding it again below changed it twice per draw, and
-    // each change redrew the timeline, so an agent reply on screen redrew the
-    // window every frame.
-    #[cfg(feature = "agent_chat")]
-    let agent_text = match &msg_like_content.kind {
-        MsgLikeKind::Message(msg) => match msg.msgtype() {
-            MessageType::Text(text) => Some((&text.body, text.formatted.as_ref())),
-            MessageType::Notice(text) => Some((&text.body, text.formatted.as_ref())),
-            _ => None,
-        },
-        _ => None,
-    };
-    // A proposal shows only its card and the intro line in `content.message`: the
-    // Agent reply renderer would draw the raw proposal body again below the card.
-    #[cfg(feature = "agent_chat")]
-    let agent_text = agent_reply_text(agent_text, memory.is_some() || skill.is_some());
-    #[cfg(feature = "agent_chat")]
-    let agent_reply = renders_as_agent_reply(
-        agent_text.is_some(),
-        event_tl_item.event_id().is_some(),
-        agent_presentation.is_some(),
-    );
-    #[cfg(not(feature = "agent_chat"))]
-    let agent_reply = false;
     // Alternative card renderers can source their body from another event.
     #[cfg(feature = "tsp")]
     let tsp_body_visible = web_mini_app.is_none() && forward_bundle.is_none() && !agent_reply;
     if !used_cached_item {
         item.widget(cx, ids!(content.message)).set_visible(cx, web_mini_app.is_none() && forward_bundle.is_none() && !agent_reply);
-        item.forward_card(cx, ids!(content.forward_card)).set_bundle(cx, forward_bundle);
-        new_drawn_status.content_drawn &= item.mini_app_card(cx, ids!(content.mini_app_card)).set_app(
-            cx, web_mini_app, timeline_kind,
-            |source| media_cache.try_get_media_or_fetch(source, MediaFormat::File).0,
-        );
+        if let Some(card) = message_card_slot(cx, &item, ids!(content.forward_card), forward_bundle.is_some()) {
+            card.as_forward_card().set_bundle(cx, forward_bundle);
+        }
+        if let Some(card) = message_card_slot(cx, &item, ids!(content.mini_app_card), web_mini_app.is_some()) {
+            new_drawn_status.content_drawn &= card.as_mini_app_card().set_app(
+                cx, web_mini_app, timeline_kind,
+                |source| media_cache.try_get_media_or_fetch(source, MediaFormat::File).0,
+            );
+        }
     }
 
     let timeline_event_id = event_tl_item.identifier();
@@ -6968,14 +7129,21 @@ fn populate_message_view(
         );
         populate_read_receipts(&item, cx, timeline_kind, event_tl_item);
         let mobile_reply = item.widget(cx, ids!(mobile_reply_preview));
-        let reply = if mobile_reply.is_empty() { item.widget(cx, ids!(replied_to_message)) } else { mobile_reply };
-        let is_reply_fully_drawn = draw_replied_to_message(
-            cx,
-            &reply,
-            timeline_kind,
-            msg_like_content.in_reply_to.as_ref(),
-            event_tl_item.event_id(),
-        );
+        let in_reply_to = msg_like_content.in_reply_to.as_ref();
+        let reply = if mobile_reply.is_empty() {
+            message_card_slot(cx, &item, ids!(quote_slot), in_reply_to.is_some())
+        } else {
+            Some(mobile_reply)
+        };
+        let is_reply_fully_drawn = reply.is_none_or(|reply| {
+            draw_replied_to_message(
+                cx,
+                &reply,
+                timeline_kind,
+                in_reply_to,
+                event_tl_item.event_id(),
+            )
+        });
         let is_thread_summary_fully_drawn = populate_thread_root_summary(
             cx,
             &item,
@@ -7026,7 +7194,15 @@ fn populate_message_view(
         })
         .unwrap_or_default();
     let is_reply_expanded = expanded_reply_previews.contains(&message_details.timeline_event_id);
-    let usage_identity = (!used_cached_item).then(|| format!("{}|{}|{:?}", crate::sliding_sync::current_user_id().map(|id|id.to_string()).unwrap_or_default(), timeline_kind.room_id(), message_details.timeline_event_id));
+    let usage = derived.usage.as_ref().map(|(_, details)| details.as_ref());
+    let usage_identity = (!used_cached_item && usage.is_some()).then(|| {
+        format!(
+            "{}|{}|{:?}",
+            crate::sliding_sync::current_user_id().map(|id| id.to_string()).unwrap_or_default(),
+            timeline_kind.room_id(),
+            message_details.timeline_event_id,
+        )
+    });
     item.as_message().set_data(
         cx,
         message_details,
@@ -7039,22 +7215,18 @@ fn populate_message_view(
         is_room_encrypted,
     );
 
-    let usage = derived.usage.as_ref().map(|(_, details)| details.as_ref());
     let answer = match (&msg_like_content.kind, &derived.usage) {
         (MsgLikeKind::Message(msg), Some((end, _))) => msg.msgtype().body().get(..*end),
         _ => None,
     };
     {
-        use crate::shared::agent_usage::AgentUsageWidgetRefExt;
-        let footer = item.agent_usage(cx,ids!(content.agent_usage));
-        let toggle = item.agent_usage(cx,ids!(content.username_view.agent_usage_toggle));
-        if let Some(identity) = usage_identity {
-            footer.populate_details(cx, identity.clone(), usage);
-            toggle.populate_details(cx, identity, usage);
+        if !used_cached_item {
+            populate_usage_cards(cx, &item, usage_identity.unwrap_or_default(), usage);
         } else if usage.is_some() {
             // The name row and footer share the expanded state.
-            footer.refresh_expansion(cx);
-            toggle.refresh_expansion(cx);
+            use crate::shared::agent_usage::AgentUsageWidgetRefExt;
+            item.agent_usage(cx, ids!(content.agent_usage.card)).refresh_expansion(cx);
+            item.agent_usage(cx, ids!(content.username_view.agent_usage_toggle.card)).refresh_expansion(cx);
         }
         if !mobile && use_compact_view {
             item.view(cx,ids!(content.username_view)).set_visible(cx,usage.is_some());
@@ -7063,17 +7235,19 @@ fn populate_message_view(
                 item.label(cx,ids!(content.username)).set_text(cx,&username);
             }
         }
-        if let Some(answer)=answer && !used_cached_item {
+        if let Some(answer)=answer && !used_cached_item && !agent_reply {
             let content=item.html_or_plaintext(cx,ids!(content.message));
             populate_text_message_content(cx,&content,answer,None,has_room_mention.then(||timeline_kind.room_id()),None,None,None);
         }
     }
     #[cfg(feature = "agent_chat")]
-    if !used_cached_item {
+    if !used_cached_item
+        && let Some(card) = message_card_slot(cx, &item, ids!(content.agent_reply), agent_reply)
+    {
         use crate::agent_chat::reply::AgentReplyWidgetRefExt;
-        let reply = item.agent_reply(cx, ids!(content.agent_reply));
-        if let (Some((body, formatted)), Some(mut presentation), Some(event_id)) =
-            (agent_text, agent_presentation.clone(), event_tl_item.event_id())
+        let reply = card.as_agent_reply();
+        if let (Some((body, formatted)), Some(presentation), Some(event_id)) =
+            (agent_text, agent_presentation.as_mut(), event_tl_item.event_id())
         {
             let (body, formatted) = presentation.present(answer.unwrap_or(body.as_str()), formatted);
             let identity = format!("{}|{}|{}", crate::sliding_sync::current_user_id().map(|id| id.to_string()).unwrap_or_default(), timeline_kind.room_id(), event_id);
@@ -7091,8 +7265,11 @@ fn populate_message_view(
         use crate::agent_chat::octos_card::OctosActionCardWidgetRefExt;
         item.octos_action_card(cx, ids!(content.octos_action_card)).populate(cx, timeline_kind.room_id(), event_tl_item);
         {
-            use crate::agent_chat::gitfab_card::GitfabStageCardWidgetRefExt;
-            item.gitfab_stage_card(cx, ids!(content.gitfab_stage_card)).populate(cx, event_tl_item);
+            use crate::agent_chat::gitfab_card::{GitfabStageCardWidgetRefExt, line_for_event};
+            let line = line_for_event(event_tl_item);
+            if let Some(card) = message_card_slot(cx, &item, ids!(content.gitfab_stage_card), line.is_some()) {
+                card.as_gitfab_stage_card().show_line(cx, line);
+            }
         }
         populate_agent_chat_approval_card(
             cx,
@@ -7110,10 +7287,12 @@ fn populate_message_view(
     if !used_cached_item {
         populate_agent_run_cards(cx, &item, event_tl_item, timeline_kind);
         // TODO(R4): this file is over budget; split message-card population into its own module.
-        item.memory_proposal_card(cx, ids!(content.memory_proposal_card))
-            .show(cx, timeline_kind.room_id(), memory);
-        item.skill_proposal_card(cx, ids!(content.skill_proposal_card))
-            .show(cx, timeline_kind.room_id(), skill);
+        if let Some(card) = message_card_slot(cx, &item, ids!(content.memory_proposal_card), memory.is_some()) {
+            card.as_memory_proposal_card().show(cx, timeline_kind.room_id(), memory);
+        }
+        if let Some(card) = message_card_slot(cx, &item, ids!(content.skill_proposal_card), skill.is_some()) {
+            card.as_skill_proposal_card().show(cx, timeline_kind.room_id(), skill);
+        }
     }
 
     // If `used_cached_item` is false, we should always redraw the profile, even if profile_drawn is true.
@@ -7284,15 +7463,15 @@ fn populate_agent_chat_approval_card(
     message: Option<&ApprovalMessage>,
     approvals: &mut ApprovalUiState,
 ) {
-    let card = item.agent_approval_card(cx, ids!(content.agent_approval_card));
     let (Some(ApprovalMessage::Request(request)), Some(event_id)) = (message, event_tl_item.event_id()) else {
-        card.set_state(cx, None);
-        if event_tl_item.event_id().is_some()
+        let pending = event_tl_item.event_id().is_some()
             && event_tl_item.original_json()
+                .filter(|raw| raw.json().get().contains("waiting_for_owner"))
                 .and_then(|raw| raw.get_field::<serde_json::Value>("content").ok()).flatten()
-                .is_some_and(|content| crate::agent_chat::approval::public_approval_notice_agent(&content).is_some())
-        {
-            card.show_pending(cx, room_id);
+                .is_some_and(|content| crate::agent_chat::approval::public_approval_notice_agent(&content).is_some());
+        if let Some(card) = message_card_slot(cx, item, ids!(content.agent_approval_card), pending) {
+            let card = card.as_agent_approval_card();
+            if pending { card.show_pending(cx, room_id); } else { card.set_state(cx, None); }
         }
         return;
     };
@@ -7302,7 +7481,14 @@ fn populate_agent_chat_approval_card(
     } else {
         approvals.untrack_live(event_id);
     }
-    card.set_state(cx, Some(&ApprovalCardState::new(request, decision)));
+    show_message_approval(cx, item, &ApprovalCardState::new(request, decision));
+}
+
+#[cfg(feature = "agent_chat")]
+fn show_message_approval(cx: &mut Cx, item: &WidgetRef, state: &ApprovalCardState) {
+    if let Some(card) = message_card_slot(cx, item, ids!(content.agent_approval_card), true) {
+        card.as_agent_approval_card().set_state(cx, Some(state));
+    }
 }
 
 /// Shows a pending shared-execution permission request on the message that
@@ -7319,7 +7505,6 @@ fn populate_shared_permission_card(
 ) -> bool {
     use crate::agent_chat::approval::{ActionStyle, ApprovalAction, ApprovalDecisionState};
     use crate::hagency::pending_approvals::{self, LocalDecision};
-    let card = item.agent_approval_card(cx, ids!(content.agent_approval_card));
     let Some(event_id) = event_tl_item.event_id() else { return false };
     let in_room_timeline = matches!(timeline_kind, TimelineKind::MainRoom { .. });
     let Some(pending) = pending_approvals::for_event(timeline_kind.room_id(), event_id.as_str(), in_room_timeline) else {
@@ -7345,9 +7530,7 @@ fn populate_shared_permission_card(
         LocalDecision::None if !pending.can_decide() => ApprovalDecisionState::Confirmed(crate::i18n::format("Waiting for resource owner {owner}", &[("owner", pending.owner_mxid().to_owned())])),
         LocalDecision::None => ApprovalDecisionState::Pending,
     };
-    card.set_state(cx, Some(&crate::agent_chat::approval_card::ApprovalCardState { title, summary, decision, actions,
-        }),
-    );
+    show_message_approval(cx, item, &ApprovalCardState { title, summary, decision, actions });
     true
 }
 
@@ -7379,7 +7562,34 @@ fn populate_resend_card(
         .and_then(|id| crate::profile::user_profile_cache::get_user_display_name_for_room(cx, id, Some(room), true).into_option())
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| agent.to_owned()));
-    item.agent_approval_card(cx, ids!(content.agent_approval_card)).set_state(cx, Some(&state));
+    show_message_approval(cx, item, &state);
+}
+
+/// The name-row toggle and the details below the answer share an event key.
+fn populate_usage_cards(
+    cx: &mut Cx,
+    item: &WidgetRef,
+    identity: String,
+    usage: Option<&str>,
+) {
+    use crate::shared::agent_usage::AgentUsageWidgetRefExt;
+    let show = usage.is_some();
+    if let Some(card) = message_card_slot(cx, item, ids!(content.agent_usage), show) {
+        card.as_agent_usage().populate_details(cx, identity.clone(), usage);
+    }
+    if let Some(card) = message_card_slot(cx, item, ids!(content.username_view.agent_usage_toggle), show) {
+        card.as_agent_usage().populate_details(cx, identity, usage);
+    }
+}
+
+/// Skip empty slots on ordinary messages. Return an already-built card once
+/// when hiding it, so it can clear its old event, draft and preview state.
+fn message_card_slot(cx: &mut Cx, item: &WidgetRef, path: &[LiveId], show: bool) -> Option<WidgetRef> {
+    let slot = item.page_flip(cx, path);
+    if !show && !slot.visible() { return None; }
+    let card = slot.page(cx, id!(card))?;
+    slot.set_visible(cx, show);
+    Some(card)
 }
 
 /// A valid Agent run status event (`im.hagency.agent_run`); the run card
@@ -7427,8 +7637,10 @@ fn populate_agent_run_cards(
     .into_iter()
     .enumerate()
     {
-        item.agent_run_card(cx, path)
-            .set_entry(cx, entries.get(index));
+        let entry = entries.get(index);
+        if let Some(card) = message_card_slot(cx, item, path, entry.is_some()) {
+            card.as_agent_run_card().set_entry(cx, entry);
+        }
     }
 }
 
@@ -7452,7 +7664,9 @@ fn populate_agent_question_card(
     debug_assert_eq!(paths.len(), crate::hagency::pending_questions::MAX_CARDS_PER_MESSAGE);
     for (index, path) in paths.into_iter().enumerate() {
         let view = shown.get(index).map(|q| crate::hagency::pending_questions::view(q, current_unix_time_millis()));
-        item.agent_question_card(cx, path).set_view(cx, view.as_ref());
+        if let Some(card) = message_card_slot(cx, item, path, view.is_some()) {
+            card.as_agent_question_card().set_view(cx, view.as_ref());
+        }
     }
 }
 
@@ -8934,6 +9148,11 @@ pub struct Message {
     #[rust] pressed_touch_uid: Option<u64>,
     /// `True` while the mouse hovers this message and its toolbar is drawn.
     #[rust] is_toolbar_shown: bool,
+    /// `True` while the thread-root summary chip has hover styling applied.
+    #[rust] summary_hovered: bool,
+    /// Cached plaintext width `(text_hash, text_len, font_scale_bits, natural_width)`
+    /// for desktop `OwnMessage` and mobile bubbles, avoiding HarfBuzz shaping every frame.
+    #[rust] cached_bubble_width: Option<(u64, usize, u32, f64)>,
 
     // Belowhere: cached references to child widgets, for efficiency.
     #[rust] replied_to_message_view: Option<CollapsiblePreviewRef>,
@@ -8948,6 +9167,8 @@ impl ScriptHook for Message {
 
     fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
         self.applied_highlight = false;
+        self.cached_bubble_width = None;
+        self.summary_hovered = false;
         #[cfg(feature = "agent_chat")]
         {
             self.applied_badge_style = None;
@@ -9064,23 +9285,29 @@ impl Widget for Message {
             match summary_hit {
                 Hit::FingerDown(_) => {
                     self.animator_play(cx, ids!(bg_hover.on));
+                    self.summary_hovered = true;
                     apply_hover(cx, self.appearance.hover);
                 }
                 Hit::FingerHoverIn(_) => {
                     self.animator_play(cx, ids!(bg_hover.on));
+                    self.summary_hovered = true;
                     apply_hover(cx, self.appearance.hover);
                 }
                 Hit::FingerHoverOut(_) => {
+                    self.summary_hovered = false;
                     apply_hover(cx, self.appearance.field);
                 }
                 Hit::FingerMove(fe) if !fe.is_over => {
+                    self.summary_hovered = false;
                     apply_hover(cx, self.appearance.field);
                 }
                 Hit::FingerLongPress(_) => {
+                    self.summary_hovered = true;
                     apply_hover(cx, self.appearance.hover);
                 }
                 Hit::FingerUp(fe) => {
                     let still_hovered = fe.device.has_hovers() && fe.is_over;
+                    self.summary_hovered = still_hovered;
                     apply_hover(
                         cx,
                         if still_hovered {
@@ -9147,7 +9374,8 @@ impl Widget for Message {
         }
 
         // TODO: use regular animator states for the thread root summary hover too.
-        if let Event::ClearHover = event && thread_root_event_id.is_some() {
+        if let Event::ClearHover = event && self.summary_hovered && thread_root_event_id.is_some() {
+            self.summary_hovered = false;
             let mut summary = self.thread_root_summary_view(cx);
             script_apply_eval!(cx, summary, {
                 draw_bg.color: #(self.appearance.field)
@@ -9171,14 +9399,16 @@ impl Widget for Message {
                 }
             }
 
-            if let Some((button, rect)) = self.hover_toolbar.as_message_hover_toolbar().clicked(cx, actions) {
+            if self.is_toolbar_shown
+                && let Some((button, rect)) = self.hover_toolbar.as_message_hover_toolbar().clicked(cx, actions)
+            {
                 self.on_toolbar_click(cx, button, rect);
             }
 
             #[cfg(feature = "agent_chat")]
             if let Some(action) = {
                 use crate::agent_chat::reply::AgentReplyWidgetExt;
-                self.view.agent_reply(cx, ids!(content.agent_reply)).clicked_action(cx, actions)
+                self.view.agent_reply(cx, ids!(content.agent_reply.card)).clicked_action(cx, actions)
             } {
                 use crate::agent_chat::reply::AnswerAction;
                 let details = self.details.clone().unwrap();
@@ -9194,7 +9424,7 @@ impl Widget for Message {
             // Handle clicks on an agent-chat approval card's decision buttons.
             #[cfg(feature = "agent_chat")]
             if let Some(action) = self.view
-                .widget(cx, ids!(content.agent_approval_card))
+                .widget(cx, ids!(content.agent_approval_card.card))
                 .as_agent_approval_card()
                 .clicked_action(cx, actions)
             {
@@ -9227,7 +9457,7 @@ impl Widget for Message {
                 if (info.kind.can_preview() || info.kind.can_play())
                     && self
                         .view
-                        .button(cx, ids!(content.download_section.open_attachment_button))
+                        .button(cx, ids!(content.download_section.card.open_attachment_button))
                         .clicked(actions)
                 {
                     cx.widget_action(
@@ -9235,19 +9465,19 @@ impl Widget for Message {
                         MessageAction::PreviewAttachment(info.clone()),
                     );
                 }
-                if self.view.button(cx, ids!(content.download_section.download_button)).clicked(actions) {
+                if self.view.button(cx, ids!(content.download_section.card.download_button)).clicked(actions) {
                     cx.widget_action(
                         room_screen_widget_uid,
                         MessageAction::DownloadAttachment(info.clone()),
                     );
                 }
-                if self.view.button(cx, ids!(content.download_section.share_button)).clicked(actions) {
+                if self.view.button(cx, ids!(content.download_section.card.share_button)).clicked(actions) {
                     cx.widget_action(
                         room_screen_widget_uid,
                         MessageAction::ShareAttachment(info.clone()),
                     );
                 }
-                if self.view.button(cx, ids!(content.download_section.downloading_view.cancel_button)).clicked(actions) {
+                if self.view.button(cx, ids!(content.download_section.card.downloading_view.cancel_button)).clicked(actions) {
                     cx.widget_action(
                         room_screen_widget_uid,
                         MessageAction::CancelDownload(media_source_mxc(&info.media_source).clone()),
@@ -9287,7 +9517,6 @@ impl Widget for Message {
             let max_width = (available - 100.0).min(available * 0.72).clamp(44.0, 640.0);
             let plaintext = self.view.view(cx, ids!(content.message.plaintext_view));
             let label = self.view.label(cx, ids!(content.message.plaintext_view.pt_label));
-            let text = label.text();
             let mini_app = self.view.widget(cx, ids!(content.mini_app_card)).visible()
                 || self.view.widget(cx, ids!(content.forward_card)).visible();
             // A card under the text (a run, an approval, a question, usage, a download) needs
@@ -9303,15 +9532,30 @@ impl Widget for Message {
                 ids!(content.octos_action_card).as_slice(),
                 ids!(content.memory_proposal_card).as_slice(),
                 ids!(content.skill_proposal_card).as_slice(),
+                ids!(content.gitfab_stage_card).as_slice(),
                 ids!(content.agent_reply).as_slice(),
-                ids!(content.agent_usage).as_slice(),
+                ids!(content.agent_usage.card).as_slice(),
                 ids!(content.download_section).as_slice(),
             ].into_iter().any(|path| self.view.widget(cx, path).visible());
             let natural_width = if mini_app { max_width.min(280.0) } else if card { max_width } else if plaintext.visible() {
                 label.borrow().map(|label| {
-                    label.draw_text.layout(cx, 0.0, 0.0, None, false, Align::default(), &text)
+                    let text = label.text();
+                    let scale_bits = label.draw_text.font_scale.to_bits();
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    std::hash::Hash::hash(text.as_str(), &mut hasher);
+                    let hash = std::hash::Hasher::finish(&hasher);
+                    if let Some((cached_hash, cached_len, cached_scale, cached_w)) = self.cached_bubble_width
+                        && cached_hash == hash
+                        && cached_len == text.len()
+                        && cached_scale == scale_bits
+                    {
+                        return cached_w;
+                    }
+                    let measured = label.draw_text.layout(cx, 0.0, 0.0, None, false, Align::default(), &text)
                         .rows.iter().map(|row| (row.width_in_lpxs * label.draw_text.font_scale) as f64)
-                        .fold(0.0, f64::max).ceil() + 22.0
+                        .fold(0.0, f64::max).ceil() + 22.0;
+                    self.cached_bubble_width = Some((hash, text.len(), scale_bits, measured));
+                    measured
                 }).unwrap_or(max_width)
             } else { max_width };
             let bubble_width = natural_width.clamp(44.0, max_width);
@@ -9378,14 +9622,17 @@ impl Message {
     }
 
     fn replied_to_message_view(&mut self, cx: &mut Cx) -> CollapsiblePreviewRef {
+        if self.details.as_ref().is_none_or(|d| d.related_event_id.is_none()) {
+            return CollapsiblePreviewRef::default();
+        }
         if let Some(reply) = &self.replied_to_message_view {
             return reply.clone();
         }
         let mobile_reply = self.view.widget(cx, ids!(mobile_reply_preview));
         let reply = if mobile_reply.is_empty() {
-            self.view.widget(cx, ids!(replied_to_message))
+            self.view.widget(cx, ids!(quote_slot.card))
         } else { mobile_reply }.as_collapsible_preview();
-        self.replied_to_message_view = Some(reply.clone());
+        if !reply.is_empty() { self.replied_to_message_view = Some(reply.clone()); }
         reply
     }
 
@@ -9394,40 +9641,29 @@ impl Message {
     /// This currently includes: reactions, download/share buttons, the read receipts row.
     /// On long-presses specifically, it also excludes timestamps, edited indicators, and TSP sign indicators.
     fn is_within_excluded_child(&self, cx: &mut Cx, abs: DVec2, is_long_press: bool) -> bool {
-        #[cfg(feature = "agent_chat")]
-        let in_approval_card = self.view.widget(cx, ids!(content.agent_approval_card))
-            .area().clipped_rect(cx).contains(abs)
-            || self.view.widget(cx, ids!(content.agent_question_card)).area().clipped_rect(cx).contains(abs)
-            || self.view.widget(cx, ids!(content.agent_question_card_1)).area().clipped_rect(cx).contains(abs)
-            || self.view.widget(cx, ids!(content.agent_question_card_2)).area().clipped_rect(cx).contains(abs)
-            || self.view.widget(cx, ids!(content.octos_action_card)).area().clipped_rect(cx).contains(abs)
-            || self.view.widget(cx, ids!(content.memory_proposal_card)).area().clipped_rect(cx).contains(abs)
-            || self.view.widget(cx, ids!(content.skill_proposal_card)).area().clipped_rect(cx).contains(abs);
-        #[cfg(not(feature = "agent_chat"))]
-        let in_approval_card = false;
-        in_approval_card
+        // A recycled row can still have the last drawn area of a now-hidden card.
+        let in_card = [
+            ids!(content.download_section),
+            ids!(content.agent_approval_card),
+            ids!(content.agent_question_card),
+            ids!(content.agent_question_card_1),
+            ids!(content.agent_question_card_2),
+            ids!(content.octos_action_card),
+            ids!(content.memory_proposal_card),
+            ids!(content.skill_proposal_card),
+            ids!(content.agent_run_card),
+            ids!(content.agent_run_card_1),
+            ids!(content.agent_run_card_2),
+        ].into_iter().any(|path| {
+            let card = self.view.widget(cx, path);
+            card.visible() && card.area().clipped_rect(cx).contains(abs)
+        });
+        in_card
             || (self.is_toolbar_shown && self.hover_toolbar.as_message_hover_toolbar().contains(cx, abs))
-            || self.view.widget(cx, ids!(content.agent_run_card))
-                .area()
-                .clipped_rect(cx)
-                .contains(abs)
-            || self
-                .view
-                .widget(cx, ids!(content.agent_run_card_1))
-                .area()
-                .clipped_rect(cx)
-                .contains(abs)
-            || self
-                .view
-                .widget(cx, ids!(content.agent_run_card_2))
-                .area()
-                .clipped_rect(cx)
-                .contains(abs)
             || self
                 .view
                 .widget(cx, ids!(reaction_list)).as_reaction_list().contains_button(cx, abs)
             || self.view.widget(cx, ids!(avatar_row)).area().clipped_rect(cx).contains(abs)
-            || self.view.widget(cx, ids!(content.download_section)).area().clipped_rect(cx).contains(abs)
             || (is_long_press && (
                 Inset::rect_contains_with_inset(
                     abs,
@@ -9442,7 +9678,7 @@ impl Message {
 
     fn open_context_menu(&mut self, cx: &mut Cx, room_screen_widget_uid: WidgetUid, mut details: MessageDetails, abs_pos: DVec2) {
         let selected = if self.view.widget(cx, ids!(content.agent_reply)).visible() {
-            self.view.html_or_plaintext(cx, ids!(content.agent_reply.agent_reply_body)).selected_text(cx)
+            self.view.html_or_plaintext(cx, ids!(content.agent_reply.card.agent_reply_body)).selected_text(cx)
         } else {
             let body = self.view.html_or_plaintext(cx, ids!(content.message));
             let caption = self.view.html_or_plaintext(cx, ids!(content.message.caption_view.caption));
@@ -9533,9 +9769,6 @@ impl Message {
         is_blocked_by_failed_send: bool,
         is_room_encrypted: bool,
     ) {
-        let prev_section_visible = self.download_info.is_some();
-        let prev_state = self.download_state;
-
         // If the message details changed, reset any UI state that belongs to the old message.
         if self.details.as_ref().is_none_or(|d| d.timeline_event_id != details.timeline_event_id) {
             self.is_context_menu_open = false;
@@ -9543,7 +9776,7 @@ impl Message {
             self.set_toolbar_shown(cx, false, MessageAbilities::empty());
             self.view.html_or_plaintext(cx, ids!(content.message)).clear_selection(cx);
             self.view.html_or_plaintext(cx, ids!(content.message.caption_view.caption)).clear_selection(cx);
-            self.view.html_or_plaintext(cx, ids!(content.agent_reply.agent_reply_body)).clear_selection(cx);
+            self.view.html_or_plaintext(cx, ids!(content.agent_reply.card.agent_reply_body)).clear_selection(cx);
             self.animator_cut(cx, ids!(bg_hover.off));
         }
 
@@ -9553,46 +9786,38 @@ impl Message {
         }
         self.details = Some(details);
         self.is_own = event_tl_item.is_own();
-        self.download_info = download_info;
         self.send_status_indicator(cx).set_from_event(cx, event_tl_item, is_newest_sent, is_blocked_by_failed_send, is_room_encrypted);
 
         // Re-apply this every time to ensure a re-used portallist item is still correctly expanded.
         self.replied_to_message_view(cx).set_expanded(is_reply_expanded);
+        self.set_download_controls(cx, download_info, download_state);
+    }
 
+    fn set_download_controls(
+        &mut self,
+        cx: &mut Cx,
+        download_info: Option<DownloadableAttachment>,
+        download_state: DownloadDisplayState,
+    ) {
+        let prev_section_visible = self.download_info.is_some();
+        let prev_state = self.download_state;
+        self.download_info = download_info;
         let section_visible = self.download_info.is_some();
-        self.view.view(cx, ids!(content.download_section)).set_visible(cx, section_visible);
-        if section_visible {
-            self.view
-                .button(cx, ids!(content.download_section.open_attachment_button))
-                .set_visible(
-                    cx,
-                    matches!(download_state, DownloadDisplayState::Idle)
-                        && self.download_info.as_ref().is_some_and(|info| {
-                            info.kind.can_preview() || info.kind.can_play()
-                        }),
-                );
-            self.view.button(cx,ids!(content.download_section.open_attachment_button)).set_text(cx,
-                crate::i18n::tr(if self.download_info.as_ref().is_some_and(|info|info.kind.can_play()){"Save and play"}else{"Open"}));
-            let download_button = self
-                .view
-                .button(cx, ids!(content.download_section.download_button));
-            let share_button = self
-                .view
-                .button(cx, ids!(content.download_section.share_button));
-            let downloading_view = self
-                .view
-                .view(cx, ids!(content.download_section.downloading_view));
-            let cancel_button = self.view.button(
-                cx,
-                ids!(content.download_section.downloading_view.cancel_button),
-            );
-            let success_button = self
-                .view
-                .button(cx, ids!(content.download_section.success_button));
-            let failure_button = self
-                .view
-                .button(cx, ids!(content.download_section.failure_button));
+        let slot = self.view.page_flip(cx, ids!(content.download_section));
+        slot.set_visible(cx, section_visible);
+        if let Some(info) = &self.download_info
+            && let Some(section) = slot.page(cx, id!(card))
+        {
             let is_idle = matches!(download_state, DownloadDisplayState::Idle);
+            let open = section.button(cx, ids!(open_attachment_button));
+            open.set_visible(cx, is_idle && (info.kind.can_preview() || info.kind.can_play()));
+            open.set_text(cx, crate::i18n::tr(if info.kind.can_play() { "Save and play" } else { "Open" }));
+            let download_button = section.button(cx, ids!(download_button));
+            let share_button = section.button(cx, ids!(share_button));
+            let downloading_view = section.view(cx, ids!(downloading_view));
+            let cancel_button = section.button(cx, ids!(downloading_view.cancel_button));
+            let success_button = section.button(cx, ids!(success_button));
+            let failure_button = section.button(cx, ids!(failure_button));
             download_button.set_visible(cx, is_idle);
             share_button.set_visible(cx, is_idle);
             downloading_view.set_visible(cx, matches!(download_state, DownloadDisplayState::InProgress));
@@ -9883,7 +10108,7 @@ mod desktop_information_columns_tests {
                 message
             });
             message.widget(&mut cx, ids!(content.message)).set_visible(&mut cx, false);
-            message.agent_reply(&mut cx, ids!(content.agent_reply))
+            message_card_slot(&mut cx, &message, ids!(content.agent_reply), true).unwrap().as_agent_reply()
                 .populate(&mut cx, "width-fixture".into(), &body, rich.as_ref(), false, false);
             let mut heights = Vec::new();
             for width in [520.0, 1400.0, 520.0] {
@@ -9906,7 +10131,7 @@ mod desktop_information_columns_tests {
                     cx2d.end_pass(&pass);
                 }
                 let content = message.widget(&mut cx, ids!(body.content)).area().rect(&cx);
-                let text = message.widget(&mut cx, ids!(content.agent_reply.agent_reply_body)).area().rect(&cx);
+                let text = message.widget(&mut cx, ids!(content.agent_reply.card.agent_reply_body)).area().rect(&cx);
                 assert!((text.pos.x + text.size.x - content.pos.x - content.size.x).abs() < 1.0,
                     "Agent text must reach the content edge after its leading inset: {width} {text:?} {content:?}");
                 assert!(text.pos.x + text.size.x <= width && text.size.y > 0.0);
@@ -9990,6 +10215,68 @@ mod desktop_information_columns_tests {
         assert!(!screen.view.navigation_bar_button(&mut cx,ids!(desktop_thread_back)).visible());
         screen.room_name_id=None;screen.update_desktop_chat_header(&mut cx);
         assert!(!screen.view.navigation_bar_button(&mut cx,ids!(desktop_thread_back)).visible());
+    }
+    #[test]
+    fn ordinary_chat_draws_skip_unopened_panels() {
+        use super::super::room_history::HistoryFilter;
+        let (mut cx, mut screen) = screen();
+        let room = RoomNameId::empty(matrix_sdk::ruma::room_id!("!current:server").to_owned());
+        screen.room_name_id = Some(room.clone());
+        for width in [840.0, 500.0, 840.0] {
+            draw(&mut cx, &mut screen, width);
+            for id in [ids!(desktop_chat_info), ids!(compact_chat_info), ids!(history_panel)] {
+                assert!(screen.view.widget(&cx, id).is_empty(), "unexpected page {id:?}");
+            }
+        }
+        screen.open_room_history(&mut cx, &room, HistoryFilter::Messages);
+        let history = screen.view.widget(&cx, ids!(history_panel));
+        assert!(!history.is_empty());
+        assert!(screen.view.widget(&cx, ids!(desktop_chat_info)).is_empty());
+        assert!(screen.view.widget(&cx, ids!(compact_chat_info)).is_empty());
+        screen.close_room_history(&mut cx);
+        screen.open_room_history(&mut cx, &room, HistoryFilter::Media);
+        assert_eq!(history.widget_uid(), screen.view.widget(&cx, ids!(history_panel)).widget_uid());
+        screen.close_room_history(&mut cx);
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    }
+    #[test]
+    fn ordinary_message_defers_optional_card_slots() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let message = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, { mod.widgets.Message {} });
+            let message = WidgetRef::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            message
+        });
+        for slot in [
+            ids!(quote_slot).as_slice(),
+            ids!(content.mini_app_card).as_slice(),
+            ids!(content.forward_card).as_slice(),
+            ids!(content.agent_approval_card).as_slice(),
+            ids!(content.agent_question_card).as_slice(),
+            ids!(content.agent_run_card).as_slice(),
+            ids!(content.gitfab_stage_card).as_slice(),
+            ids!(content.memory_proposal_card).as_slice(),
+            ids!(content.skill_proposal_card).as_slice(),
+            ids!(content.agent_reply).as_slice(),
+            ids!(content.agent_usage).as_slice(),
+            ids!(content.username_view.agent_usage_toggle).as_slice(),
+            ids!(content.download_section).as_slice(),
+        ] {
+            assert!(
+                !message.page_flip(&cx, slot).has_page(id!(card)),
+                "optional card slot {slot:?} should stay unbuilt until needed"
+            );
+            assert!(message_card_slot(&mut cx, &message, slot, false).is_none());
+            assert!(!message.page_flip(&cx, slot).has_page(id!(card)));
+        }
+        assert!(message_card_slot(&mut cx, &message, ids!(content.gitfab_stage_card), true).is_some());
+        assert!(message.page_flip(&cx, ids!(content.gitfab_stage_card)).has_page(id!(card)));
+        assert!(message_card_slot(&mut cx, &message, ids!(content.gitfab_stage_card), false).is_some());
+        assert!(message_card_slot(&mut cx, &message, ids!(content.gitfab_stage_card), false).is_none());
     }
     #[test]
     fn real_desktop_room_draw_keeps_timeline_and_input_beside_information() {
@@ -10085,14 +10372,20 @@ mod desktop_information_columns_tests {
         assert!(overlay.visible());
         screen.close_room_history(&mut cx);
 
-        for panel in [ids!(desktop_chat_info), ids!(compact_chat_info)] {
-            let info = screen.view.widget(&mut cx, panel).widget_uid();
-            let asked = cx.capture_actions(|cx| cx.widget_action(info, request.clone()));
+        for (panel, width) in [(ids!(desktop_chat_info), 840.0), (ids!(compact_chat_info), 500.0)] {
+            screen.layout_desktop_chat_info(&mut cx, width);
+            screen.chat_info_requested = true;
+            screen.layout_desktop_chat_info(&mut cx, width);
+            let info = screen.view.widget(&mut cx, panel);
+            assert!(!info.is_empty());
+            let asked = cx.capture_actions(|cx| cx.widget_action(info.widget_uid(), request.clone()));
             assert_eq!(screen.room_history_request(&mut cx, &asked).map(|(room, filter)| (room.room_id().clone(), filter)), Some((room.room_id().clone(), HistoryFilter::Media)));
             screen.handle_desktop_chat_info(&mut cx, &Event::Actions(asked));
             assert!(overlay.visible());
             screen.close_room_history(&mut cx);
             assert!(!overlay.visible());
+            screen.chat_info_requested = false;
+            screen.layout_desktop_chat_info(&mut cx, width);
         }
 
         screen.open_room_history(&mut cx, &room, HistoryFilter::Messages);

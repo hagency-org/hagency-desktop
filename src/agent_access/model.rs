@@ -80,17 +80,12 @@ impl AgentRegistry {
 
     /// Returns `true` if an agent with the given MXID is registered.
     pub fn contains(&self, user_id: &UserId) -> bool {
-        self.agents
-            .keys()
-            .any(|registered| registered.as_str() == user_id.as_str())
+        self.agents.contains_key(user_id)
     }
 
     /// Returns the entry for the given MXID, if registered.
     pub fn get(&self, user_id: &UserId) -> Option<&AgentEntry> {
-        self.agents
-            .iter()
-            .find(|(registered, _)| registered.as_str() == user_id.as_str())
-            .map(|(_, entry)| entry)
+        self.agents.get(user_id)
     }
 
     /// Registers an agent, keeping any existing entry for the same MXID (idempotent).
