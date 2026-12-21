@@ -2461,6 +2461,8 @@ impl Widget for RoomScreen {
                                                 prev_event,
                                                 &mut tl_state.media_cache,
                                                 &mut tl_state.link_preview_cache,
+                                                timeline_item,
+                                                &mut tl_state.parsed_cards,
                                                 &tl_state.fetched_thread_summaries,
                                                 &mut tl_state.pending_thread_summary_fetches,
                                                 &tl_state.user_power,
@@ -4234,6 +4236,7 @@ impl RoomScreen {
                     request_sender,
                     media_cache: MediaCache::new(Some(update_sender.clone())),
                     link_preview_cache: LinkPreviewCache::new(Some(update_sender)),
+                    parsed_cards: HashMap::new(),
                     fetched_thread_summaries: HashMap::new(),
                     pending_thread_summary_fetches: HashSet::new(),
                     saved_state: SavedState::default(),
@@ -5735,6 +5738,7 @@ struct TimelineUiState {
 
     /// Cache for link preview data indexed by URL to avoid redundant network requests.
     link_preview_cache: LinkPreviewCache,
+    parsed_cards: ParsedCards<TimelineItem>,
     /// MXC URIs the user explicitly clicked to load in-place during this session.
     explicitly_requested_images: HashSet<OwnedMxcUri>,
     /// Cached fetched thread-summary details, keyed by thread-root event ID.
@@ -5963,6 +5967,29 @@ fn own_send_indices(
     (None, first_failed)
 }
 
+#[derive(Clone)]
+enum ParsedCard {
+    Forward(Option<Arc<ForwardBundle>>),
+    App(Option<Arc<SharedMiniApp>>),
+    Text,
+}
+
+// Each immutable SDK item is a distinct version, including edits and
+// metadata updates. Fixed slots bound retention even on very long timelines.
+type ParsedCards<T> = HashMap<usize, (std::sync::Weak<T>, ParsedCard)>;
+
+fn cached_card<T>(cards: &mut ParsedCards<T>, index: usize, item: &Arc<T>, parse: impl FnOnce() -> ParsedCard) -> (ParsedCard, bool) {
+    let slot = index % 64;
+    if let Some((version, card)) = cards.get(&slot)
+        && version.as_ptr() == Arc::as_ptr(item)
+    {
+        return (card.clone(), true);
+    }
+    let card = parse();
+    cards.insert(slot, (Arc::downgrade(item), card.clone()));
+    (card, false)
+}
+
 /// Creates, populates, and adds a Message liveview widget to the given `PortalList`
 /// with the given `item_id`.
 ///
@@ -5978,6 +6005,8 @@ fn populate_message_view(
     prev_event: Option<&Arc<TimelineItem>>,
     media_cache: &mut MediaCache,
     link_preview_cache: &mut LinkPreviewCache,
+    timeline_item: &Arc<TimelineItem>,
+    parsed_cards: &mut ParsedCards<TimelineItem>,
     fetched_thread_summaries: &HashMap<OwnedEventId, FetchedThreadSummary>,
     pending_thread_summary_fetches: &mut HashSet<OwnedEventId>,
     user_power_levels: &UserPowerLevels,
@@ -6042,58 +6071,52 @@ fn populate_message_view(
             } else {
                 None
             };
-            // Only a text message can be an article; checked before its JSON is read.
-            let article = matches!(msg.msgtype(), MessageType::Text(_))
-                .then(|| event_tl_item.latest_json())
-                .flatten()
-                .and_then(|raw| crate::article_app::backend::ArticleContent::from_event_json(raw.json().get()));
-            match msg.msgtype() {
-                MessageType::Text(_) if article.is_some() && event_tl_item.event_id().is_some() => {
-                    has_html_body = false;
-                    let template = if mobile {
-                        if event_tl_item.is_own() { id!(MobileOwnMiniAppMessage) } else { id!(MobileMiniAppMessage) }
-                    } else if own_on_right { id!(OwnMiniAppMessage) } else { id!(MiniAppMessage) };
-                    let (item, _) = list.item_with_existed(cx, item_id, template);
-                    item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
-                    web_mini_app = Some(SharedMiniApp::published_article(
-                        article.unwrap(),
-                        timeline_kind.room_id().to_owned(),
-                        event_tl_item.event_id().unwrap().to_owned(),
-                    ));
-                    new_drawn_status.content_drawn = true;
-                    (item, false)
-                }
-                message if message.msgtype() == crate::forwarding::MSGTYPE => {
-                    has_html_body = false;
-                    let template = if mobile {
-                        if event_tl_item.is_own() { id!(MobileOwnMiniAppMessage) } else { id!(MobileMiniAppMessage) }
-                    } else if own_on_right { id!(OwnMiniAppMessage) } else { id!(MiniAppMessage) };
-                    let (item, _) = list.item_with_existed(cx, item_id, template);
-                    item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
-                    forward_bundle = ForwardBundle::from_message(message);
-                    if forward_bundle.is_none() {
-                        let content = item.html_or_plaintext(cx, ids!(content.message));
-                        populate_text_message_content(cx, &content, message.body(), None, None, None, None, None);
+            let message = msg.msgtype();
+            let (card, same_version) = match message {
+                MessageType::Text(_) => cached_card(parsed_cards, item_id, timeline_item, || {
+                    let article = event_tl_item.latest_json()
+                        .and_then(|raw| crate::article_app::backend::ArticleContent::from_event_json(raw.json().get()));
+                    match (article, event_tl_item.event_id()) {
+                        (Some(article), Some(event)) => ParsedCard::App(Some(Arc::new(SharedMiniApp::published_article(
+                            article, timeline_kind.room_id().to_owned(), event.to_owned(),
+                        )))),
+                        _ => ParsedCard::Text,
                     }
-                    new_drawn_status.content_drawn = true;
-                    (item, false)
-                }
-                message if matches!(message.msgtype(), crate::mini_app::MSGTYPE | crate::article_app::MSGTYPE) => {
+                }),
+                _ if message.msgtype() == crate::forwarding::MSGTYPE => cached_card(parsed_cards, item_id, timeline_item, ||
+                    ParsedCard::Forward(ForwardBundle::from_message(message).map(Arc::new))),
+                _ if matches!(message.msgtype(), crate::mini_app::MSGTYPE | crate::article_app::MSGTYPE) => cached_card(parsed_cards, item_id, timeline_item, ||
+                    ParsedCard::App(SharedMiniApp::from_message(message).ok().map(Arc::new))),
+                _ => (ParsedCard::Text, false),
+            };
+            match message {
+                _ if !matches!(card, ParsedCard::Text) => {
                     has_html_body = false;
                     let template = if mobile {
                         if event_tl_item.is_own() { id!(MobileOwnMiniAppMessage) } else { id!(MobileMiniAppMessage) }
                     } else if own_on_right { id!(OwnMiniAppMessage) } else { id!(MiniAppMessage) };
-                    let (item, _) = list.item_with_existed(cx, item_id, template);
-                    item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
-                    match SharedMiniApp::from_message(message) {
-                        Ok(app) => { web_mini_app = Some(app); }
-                        Err(_) => {
+                    let (item, existed) = list.item_with_existed(cx, item_id, template);
+                    let cached = same_version && existed && item_drawn_status.content_drawn;
+                    let fallback = match card {
+                        ParsedCard::Forward(bundle) => {
+                            forward_bundle = bundle;
+                            forward_bundle.is_none().then(|| message.body())
+                        }
+                        ParsedCard::App(app) => {
+                            web_mini_app = app;
+                            web_mini_app.is_none().then(|| crate::i18n::tr("This mini-app card is unsupported or invalid."))
+                        }
+                        ParsedCard::Text => unreachable!(),
+                    };
+                    if !cached {
+                        item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
+                        if let Some(body) = fallback {
                             let content = item.html_or_plaintext(cx, ids!(content.message));
-                            populate_text_message_content(cx, &content, crate::i18n::tr("This mini-app card is unsupported or invalid."), None, None, None, None, None);
+                            populate_text_message_content(cx, &content, body, None, None, None, None, None);
                         }
                     }
                     new_drawn_status.content_drawn = true;
-                    (item, false)
+                    (item, cached)
                 }
                 MessageType::Text(TextMessageEventContent { body, formatted, .. }) => {
                     has_html_body = formatted.as_ref().is_some_and(|f| f.format == MessageFormat::Html);
@@ -6763,12 +6786,14 @@ fn populate_message_view(
     // Alternative card renderers can source their body from another event.
     #[cfg(feature = "tsp")]
     let tsp_body_visible = web_mini_app.is_none() && forward_bundle.is_none() && !agent_reply;
-    item.widget(cx, ids!(content.message)).set_visible(cx, web_mini_app.is_none() && forward_bundle.is_none() && !agent_reply);
-    item.forward_card(cx, ids!(content.forward_card)).set_bundle(cx, forward_bundle);
-    new_drawn_status.content_drawn &= item.mini_app_card(cx, ids!(content.mini_app_card)).set_app(
-        cx, web_mini_app, timeline_kind,
-        |source| media_cache.try_get_media_or_fetch(source, MediaFormat::File).0,
-    );
+    if !used_cached_item {
+        item.widget(cx, ids!(content.message)).set_visible(cx, web_mini_app.is_none() && forward_bundle.is_none() && !agent_reply);
+        item.forward_card(cx, ids!(content.forward_card)).set_bundle(cx, forward_bundle);
+        new_drawn_status.content_drawn &= item.mini_app_card(cx, ids!(content.mini_app_card)).set_app(
+            cx, web_mini_app, timeline_kind,
+            |source| media_cache.try_get_media_or_fetch(source, MediaFormat::File).0,
+        );
+    }
 
     let timeline_event_id = event_tl_item.identifier();
 
@@ -9519,6 +9544,21 @@ mod desktop_information_columns_tests {
     use makepad_widgets::makepad_draw::cx_draw::CxDraw;
 
     #[test]
+    fn parsed_cards_keep_invalid_results_but_never_reuse_an_edit_or_another_row() {
+        let mut cards = HashMap::new();
+        let original = Arc::new("v1");
+        assert!(!cached_card(&mut cards, 0, &original, || ParsedCard::Forward(None)).1);
+        assert!(matches!(cached_card(&mut cards, 0, &original, || panic!()), (ParsedCard::Forward(None), true)));
+        let edit = Arc::new("v2");
+        assert!(!cached_card(&mut cards, 0, &edit, || ParsedCard::App(None)).1);
+        assert!(matches!(cached_card(&mut cards, 0, &edit, || panic!()), (ParsedCard::App(None), true)));
+        for row in 1..100 {
+            assert!(!cached_card(&mut cards, row, &Arc::new("other"), || ParsedCard::Text).1);
+        }
+        assert_eq!(cards.len(), 64);
+    }
+
+    #[test]
     fn card_changes_target_the_trigger_and_root_only_in_their_room() {
         let room = matrix_sdk::ruma::room_id!("!room:test");
         let mut drawn = RangeSet::new();
@@ -10029,6 +10069,7 @@ pub(crate) mod crypto_recovery_resume_tests {
                     request_sender,
                     media_cache: MediaCache::new(Some(update_sender.clone())),
                     link_preview_cache: LinkPreviewCache::new(Some(update_sender)),
+                    parsed_cards: HashMap::new(),
                     fetched_thread_summaries: HashMap::new(),
                     pending_thread_summary_fetches: HashSet::new(),
                     saved_state: SavedState::default(),

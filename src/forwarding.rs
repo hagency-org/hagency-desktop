@@ -244,7 +244,7 @@ pub struct ForwardCard {
     #[deref]
     view: View,
     #[rust]
-    bundle: Option<ForwardBundle>,
+    bundle: Option<std::sync::Arc<ForwardBundle>>,
 }
 impl Widget for ForwardCard {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
@@ -258,7 +258,7 @@ impl Widget for ForwardCard {
                 .clicked(actions)
             {
                 if let Some(bundle) = &self.bundle {
-                    cx.action(ForwardAction::View(bundle.clone()));
+                    cx.action(ForwardAction::View(bundle.as_ref().clone()));
                 }
             }
         }
@@ -268,7 +268,7 @@ impl Widget for ForwardCard {
     }
 }
 impl ForwardCardRef {
-    pub fn set_bundle(&self, cx: &mut Cx, bundle: Option<ForwardBundle>) {
+    pub fn set_bundle(&self, cx: &mut Cx, bundle: Option<std::sync::Arc<ForwardBundle>>) {
         let Some(mut s) = self.borrow_mut() else {
             return;
         };
