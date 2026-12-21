@@ -687,6 +687,8 @@ pub struct MiniAppsPanel {
     #[rust]
     lease: Option<Lease>,
     #[rust]
+    parked: Option<ParkedPanel>,
+    #[rust]
     pulse_session: super::space_pulse::SessionCache,
     #[rust]
     provider: Option<Provider>,
@@ -747,8 +749,64 @@ pub struct MiniAppsPanel {
     #[rust]
     header_cache: Option<(bool, Language)>,
 }
+// Only the sealed Hagency panel has a single, self-rescheduling 15s refresh
+// after connection. Never suspend a busy panel or replay transient timers.
+struct ParkedPanel {
+    old: Lease,
+    epoch: u64,
+    digest: String,
+    theme: u64,
+    language: Language,
+    refresh: makepad_platform::script::timer::CxScriptTimer,
+}
+impl ParkedPanel {
+    fn suspend(cx: &mut Cx, card: &SplashRef, old: Lease, digest: String) -> Option<Self> {
+        let heap = card.isolate_heap_key(cx)?;
+        let mut timers = cx.script_data.timers.timers.iter().enumerate()
+            .filter(|(_, timer)| timer.callback.heap_key() == heap);
+        let (index, timer) = timers.next()?;
+        if timer.repeat || timers.next().is_some() || !card.last_errors().is_empty()
+            || !take_splash_host_requests_for(&[heap]).is_empty() { return None; }
+        old.revoke();
+        card.set_host_tag(cx, None);
+        card.set_host_caps(cx, Vec::new());
+        card.set_host_prompts(cx, false);
+        let refresh = cx.script_data.timers.timers.remove(index);
+        cx.stop_timer(refresh.timer);
+        Some(Self {
+            old, digest, refresh, epoch: crate::account_session::epoch(),
+            theme: crate::theme::snapshot(cx).revision, language: crate::i18n::language(),
+        })
+    }
+    fn current(&self) -> bool {
+        self.epoch == crate::account_session::epoch() && !crate::account_session::is_closing()
+            && self.old.same_session(&self.old)
+            && self.language == crate::i18n::language()
+    }
+    fn resume(mut self, cx: &mut Cx, card: &SplashRef, lease: &Lease, digest: &str) -> bool {
+        let heap = self.refresh.callback.heap_key();
+        if !self.current() || self.theme != crate::theme::snapshot(cx).revision || digest != self.digest || !self.old.same_session(lease)
+            || self.old.identity().generation == lease.identity().generation
+            || lease.check(&lease.identity().account).is_err()
+            || card.isolate_heap_key(cx) != Some(heap)
+            || cx.script_data.timers.timers.iter().any(|t| t.callback.heap_key() == heap)
+            || !take_splash_host_requests_for(&[heap]).is_empty()
+        {
+            card.set_text(cx, "");
+            return false;
+        }
+        self.refresh.timer = cx.start_timeout(15.0);
+        cx.script_data.timers.timers.push(self.refresh);
+        true
+    }
+}
+
 impl ScriptHook for MiniAppsPanel {
     fn on_before_apply(&mut self, vm: &mut ScriptVm, apply: &Apply, _scope: &mut Scope, _value: ScriptValue) {
+        if self.parked.is_some() && matches!(apply, Apply::Rebake | Apply::ScriptReapply) {
+            self.parked = None;
+            self.view.splash(vm.cx_mut(), ids!(card)).set_text(vm.cx_mut(), "");
+        }
         // The outer Splash prototype owns its slot size; the running script
         // owns its root layout. A host rebake otherwise applies View's default
         // horizontal flow over that live root without re-evaluating its source.
@@ -1016,7 +1074,7 @@ impl MiniAppsPanel {
             cx.action(MiniAppsAction::Close);
             crate::system_apps::launch_native(cx, app);
         } else {
-            self.stop(cx);
+            if self.parked.is_none() || app.manifest.id != super::palpo::APP_ID { self.stop(cx); }
             self.package = None;
             let package = Package::load_builtin(&app.manifest.id, &crate::app_data_dir().join("miniapps/imports"))?;
             self.show_import(cx);
@@ -1068,7 +1126,29 @@ impl MiniAppsPanel {
                     || !message.is_empty()),
         );
     }
+    fn close_panel(&mut self, cx: &mut Cx) {
+        let parked = if self.is_builtin_panel() && self.hagency.is_some() && self.board.is_none()
+            && self.pending.is_empty() && self.approvals.is_empty() && self.assets.is_none()
+            && self.owner_approvals.is_none() && self.project_room_reply.is_none()
+            && self.reauthentication.is_none() && self.provider_confirmation.is_none()
+            && self.grant_confirmation.is_none() && self.execution_confirmation.is_none()
+            && self.adoption_confirmation.is_none() && !self.restyle_card
+            && self.language == crate::i18n::language()
+            && let Some(old) = self.lease.clone() && old.identity().room.is_none()
+            && crate::sliding_sync::current_user_id().is_some_and(|id| old.check(id.as_str()).is_ok())
+        {
+            self.notify_script_visibility(cx, false);
+            let card = self.view.splash(cx, ids!(card));
+            ParkedPanel::suspend(cx, &card, old, self.package.as_ref().unwrap().manifest.integrity.bundle_blake3.clone())
+        } else { None };
+        self.parked = parked;
+        self.end_instance(cx);
+    }
     fn stop(&mut self, cx: &mut Cx) {
+        self.parked = None;
+        self.end_instance(cx);
+    }
+    fn end_instance(&mut self, cx: &mut Cx) {
         self.finish_pending_owner_approvals(cx, false);
         self.launching_saved_import = None;
         self.view.view(cx, ids!(hagency_review)).set_visible(cx, false);
@@ -1100,7 +1180,7 @@ impl MiniAppsPanel {
         self.assets = None;
         self.approvals.clear();
         self.view.view(cx, ids!(approval)).set_visible(cx, false);
-        self.view.splash(cx, ids!(card)).set_text(cx, "");
+        if self.parked.is_none() { self.view.splash(cx, ids!(card)).set_text(cx, ""); }
         self.view.view(cx, ids!(import_form)).set_visible(cx, true);
         self.publish_to_assistant();
     }
@@ -1532,7 +1612,7 @@ impl MiniAppsPanel {
     fn run(&mut self, cx: &mut Cx) -> Result<(), String> {
         let owner_approvals = self.owner_approvals.take();
         let saved_import_id = self.launching_saved_import.take();
-        self.stop(cx);
+        if self.parked.is_none() { self.stop(cx); }
         self.owner_approvals = owner_approvals;
         let package = self.package.as_ref().ok_or("Review a bundle first")?;
         package.unchanged()?;
@@ -1638,13 +1718,20 @@ impl MiniAppsPanel {
             settings.serve_bundle(server.allowlist_entry(), !package.script);
         }
         let splash = self.view.splash(cx, ids!(card));
+        let resumed = self.parked.take().is_some_and(|parked| {
+            parked.resume(cx, &splash, &lease, &package.manifest.integrity.bundle_blake3)
+        });
         super::sandbox::apply(&splash, cx, &settings);
         splash.set_host_tag(cx, Some(self.tag.clone()));
         self.assets = server;
         self.pulse_session = Default::default();
         self.lease = Some(lease);
         self.publish_to_assistant();
-        self.render(cx)?;
+        if resumed {
+            self.notify_script_visibility(cx, true);
+        } else {
+            self.render(cx)?;
+        }
         let calls = self.package.as_ref().unwrap().bindings.on_open.clone();
         for call in calls {
             self.binding(cx, call, "root", &Value::Null)?;
@@ -2140,6 +2227,7 @@ impl MiniAppsPanel {
         }
         let mut replied_inline = false;
         for req in requests {
+            if req.app_tag != self.tag { continue; }
             let result = rinx_miniapp_core::parse_arguments(&req.args_json).and_then(|args| {
                 if pool_needs_a_computer(&req.service, PHONE) {
                     return Err("pool_needs_computer".into());
@@ -2382,6 +2470,7 @@ impl MiniAppsPanel {
 impl Widget for MiniAppsPanel {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         if !self.open {
+            if self.parked.as_ref().is_some_and(|p| !p.current()) { self.stop(cx); }
             return;
         }
         // Desktop focus is routed by the exact mini-app window host. On mobile
@@ -2789,6 +2878,9 @@ impl MiniAppsPanelRef {
         inner.package.as_ref().map(|package| (package.manifest.id.clone(), package.manifest.name.clone()))
     }
 
+    pub(super) fn parked_for_reopen(&self) -> bool {
+        self.borrow().is_some_and(|panel| panel.parked.as_ref().is_some_and(ParkedPanel::current))
+    }
     /// Whether the panel is open: closing it stops its app and revokes its lease.
     pub fn is_open(&self) -> bool {
         self.borrow().is_some_and(|inner| inner.open)
@@ -2899,7 +2991,7 @@ impl MiniAppsPanelRef {
                 }
                 MiniAppsAction::Close => {
                     inner.view.mini_app_library(cx, ids!(library)).deactivate(cx);
-                    inner.stop(cx);
+                    inner.close_panel(cx);
                     inner.open = false;
                     modal.close(cx);
                 }
@@ -3258,6 +3350,44 @@ fn agent_entry(first_run: bool) -> AgentEntry {
 #[cfg(test)]
 mod agent_entry_tests {
     use super::*;
+    #[test]
+    fn parked_panel_reuses_the_heap_only_after_revocation_and_fresh_authority() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let card = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::i18n::install(vm);
+            let value = vm.eval(script! {use mod.prelude.widgets.* use mod.widgets.* Splash{}});
+            let widget = WidgetRef::script_from_value(vm, value);
+            widget.register_as_ui_root(vm);
+            widget.as_splash()
+        });
+        let authority = rinx_miniapp_core::SessionAuthority::default();
+        let issue = |generation| authority.issue(InstanceId {
+            app: super::super::palpo::APP_ID.into(), account: "alice".into(), room: None, generation,
+        }, ["read".to_owned()].into_iter().collect(), Default::default(), Instant::now() + Duration::from_secs(60));
+        card.set_host_tag(&mut cx, Some("old".to_owned()));
+        card.set_text(&mut cx, r#"let probe=fn(state){host.request("read",{},fn(r){})}
+            start_timeout(15,||{}) value := Label{text:"draft"}"#);
+        assert!(card.last_errors().is_empty(), "{:?}", card.last_errors());
+        let heap = card.isolate_heap_key(&mut cx).unwrap();
+        let old = issue(1);
+        let parked = ParkedPanel::suspend(&mut cx, &card, old.clone(), "digest".into()).unwrap();
+        assert!(old.authorize("alice", "read", None).is_err());
+        assert!(!cx.script_data.timers.timers.iter().any(|t| t.callback.heap_key() == heap));
+        assert!(card.call_script_fn_with_strings(&mut cx, id!(probe), &[""]));
+        let requests = take_splash_host_requests_for(&[heap]);
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].app_tag.is_empty());
+        let fresh = issue(2);
+        assert!(parked.resume(&mut cx, &card, &fresh, "digest"));
+        assert_eq!(card.isolate_heap_key(&mut cx), Some(heap));
+        assert_eq!(cx.script_data.timers.timers.iter().filter(|t| t.callback.heap_key() == heap).count(), 1);
+        let parked = ParkedPanel::suspend(&mut cx, &card, fresh, "digest".into()).unwrap();
+        authority.invalidate();
+        assert!(!parked.resume(&mut cx, &card, &issue(3), "digest"));
+        assert!(card.isolate_heap_key(&mut cx).is_none());
+    }
+
     #[test]
     fn renewal_preserves_instance_and_never_revives_old_work_or_widens_grants() {
         let authority = rinx_miniapp_core::SessionAuthority::default();

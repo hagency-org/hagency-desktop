@@ -97,6 +97,14 @@ impl Lease {
     }
     /// Fixed host-issued expiry. Reading it never renews package authority.
     pub fn expires(&self) -> Instant { self.expires }
+    /// Compare the issuing session without reviving a revoked instance.
+    pub fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.authority, &other.authority) && self.epoch == other.epoch
+            && self.authority.load(Ordering::Acquire) == self.epoch
+            && self.identity.account == other.identity.account
+            && self.identity.app == other.identity.app && self.identity.room == other.identity.room
+            && self.services == other.services && self.rooms == other.rooms
+    }
     pub fn revoke(&self) {
         self.alive.store(false, Ordering::Release);
     }
