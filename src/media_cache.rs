@@ -30,6 +30,37 @@ pub enum MediaCacheEntry {
 pub type MediaCacheEntryRef = Arc<Mutex<MediaCacheEntry>>;
 
 
+// Evict the least recently accessed completed previews across room caches.
+// A renderer, decoder or viewer holding another Arc keeps its bytes charged.
+type Previews = indexmap::IndexMap<usize, std::sync::Weak<Mutex<MediaCacheEntry>>>;
+static PREVIEWS: std::sync::LazyLock<Mutex<Previews>> =
+    std::sync::LazyLock::new(|| Mutex::new(Previews::new()));
+
+fn touch(entry: &MediaCacheEntryRef) {
+    let key = Arc::as_ptr(entry) as usize;
+    let mut previews = PREVIEWS.lock().unwrap();
+    previews.shift_remove(&key);
+    if previews.len() >= 512 { previews.retain(|_, entry| entry.strong_count() != 0); }
+    previews.insert(key, Arc::downgrade(entry));
+}
+
+fn evict(previews: &mut Previews) -> bool {
+    for index in 0..previews.len() {
+        let Some(entry) = previews[index].upgrade() else { continue };
+        let Ok(mut value) = entry.try_lock() else { continue };
+        if matches!(&*value, MediaCacheEntry::Loaded(data) if Arc::strong_count(data) == 1) {
+            *value = MediaCacheEntry::NotCached;
+            previews.shift_remove_index(index);
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn release_oldest_preview() -> bool {
+    evict(&mut PREVIEWS.lock().unwrap())
+}
+
 /// A skeleton is cacheable once its row watches the actual in-flight entry.
 /// Weak references neither extend media lifetimes nor count as fetch owners.
 pub(crate) struct PendingRows<T> {
@@ -153,6 +184,15 @@ impl MediaCache {
     ) -> (MediaCacheEntry, MediaFormat) {
         let full = matches!(requested_format, MediaFormat::File);
         let result = self.lookup(source, requested_format, allow_network);
+        if matches!(result.0, MediaCacheEntry::Loaded(_))
+            && let Some(value) = self.cache.get(media_source_mxc(source))
+        {
+            let entry = match result.1 {
+                MediaFormat::File => value.full_file.as_ref(),
+                MediaFormat::Thumbnail(_) => value.thumbnail.as_ref().map(|(entry, _)| entry),
+            };
+            if let Some(entry) = entry { touch(entry); }
+        }
         if self.rows.row.is_some() && let Some(value) = self.cache.get(media_source_mxc(source)) {
             // A file request can return an already loaded thumbnail while it waits.
             let entry = match result.1 {
@@ -507,7 +547,7 @@ pub(crate) fn error_to_media_cache_entry(error: Error, _request: &MediaRequestPa
 
 /// Insert data into a previously-requested media cache entry.
 fn insert_into_cache<D: Into<Arc<[u8]>>>(
-    value_ref: &Mutex<MediaCacheEntry>,
+    value_ref: &MediaCacheEntryRef,
     request: MediaRequestParameters,
     data: matrix_sdk::Result<D>,
     update_sender: Option<crate::timeline_updates::Sender>,
@@ -519,12 +559,31 @@ fn insert_into_cache<D: Into<Arc<[u8]>>>(
             let data = data.into();
             if crate::memory_budget::admit_encoded(&data) {
                 MediaCacheEntry::Loaded(data)
-            } else { MediaCacheEntry::Failed(StatusCode::PAYLOAD_TOO_LARGE) }
+            } else if data.len() > crate::memory_budget::IMAGE_FILE_BYTES {
+                MediaCacheEntry::Failed(StatusCode::PAYLOAD_TOO_LARGE)
+            } else {
+                // Leave the skeleton reserved during backoff. Never retain the
+                // rejected bytes or issue network requests from this timer.
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    let destination = Arc::clone(value_ref);
+                    runtime.spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        if !scope.is_current() { return; }
+                        *destination.lock().unwrap() = MediaCacheEntry::NotCached;
+                        if let Some(sender) = update_sender { let _ = sender.send(TimelineUpdate::MediaFetched(request)); }
+                        SignalToUI::set_ui_signal();
+                    });
+                    return;
+                }
+                MediaCacheEntry::NotCached
+            }
         }
         Err(e) => error_to_media_cache_entry(e, &request)
     };
 
+    let loaded = matches!(new_value, MediaCacheEntry::Loaded(_));
     *value_ref.lock().unwrap() = new_value;
+    if loaded { touch(value_ref); }
 
     if let Some(sender) = update_sender {
         let _ = sender.send(TimelineUpdate::MediaFetched(request));
@@ -540,6 +599,26 @@ mod tests {
         MediaCacheValue { full_file: Some(Arc::new(Mutex::new(MediaCacheEntry::Loaded(vec![0; bytes].into())))),
             thumbnail: None, last_used: used }
     }
+    #[test]
+    fn global_pressure_releases_oldest_unbound_preview_and_keeps_fetches() {
+        let active = loaded(10, 1).full_file.unwrap();
+        let pinned = active.lock().unwrap().clone();
+        let pending = Arc::new(Mutex::new(MediaCacheEntry::Requested));
+        let oldest = loaded(10, 2).full_file.unwrap();
+        let latest = loaded(10, 3).full_file.unwrap();
+        let mut previews = Previews::new();
+        for entry in [&active, &pending, &oldest, &latest] {
+            previews.insert(Arc::as_ptr(entry) as usize, Arc::downgrade(entry));
+        }
+        assert!(evict(&mut previews));
+        assert!(matches!(*oldest.lock().unwrap(), MediaCacheEntry::NotCached));
+        assert!(matches!(*latest.lock().unwrap(), MediaCacheEntry::Loaded(_)));
+        assert!(matches!(*pending.lock().unwrap(), MediaCacheEntry::Requested));
+        drop(pinned);
+        assert!(evict(&mut previews));
+        assert!(matches!(*active.lock().unwrap(), MediaCacheEntry::NotCached));
+    }
+
     #[test]
     fn byte_budget_evicts_old_media_and_pins_the_current_asset() {
         let mut cache = MediaCache::new(None);

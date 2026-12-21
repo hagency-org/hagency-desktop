@@ -59,9 +59,24 @@ impl EncodedLedger {
 }
 static ENCODED: Mutex<EncodedLedger> = Mutex::new(EncodedLedger(Vec::new()));
 
+static PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Weak accounting follows the last Arc, including callbacks, decoders and viewers.
 pub fn admit_encoded(data: &Arc<[u8]>) -> bool {
-    ENCODED.lock().unwrap().admit(data)
+    if data.len() > IMAGE_FILE_BYTES { return false; }
+    let try_admit = || ENCODED.lock().unwrap().admit(data);
+    if try_admit() { return true; }
+    // UI-local caches are available here on the UI thread. A download
+    // completion on a worker also asks the UI to release parked rows.
+    crate::home::room_screen::trim_parked_media();
+    if try_admit() { return true; }
+    if !PRESSURE.swap(true, Ordering::AcqRel) { SignalToUI::set_ui_signal(); }
+    // Never hold the accounting mutex while touching an entry or dropping bytes.
+    for _ in 0..512 {
+        if !crate::avatar_cache::release_oldest_photo() && !crate::media_cache::release_oldest_preview() { break; }
+        if try_admit() { return true; }
+    }
+    false
 }
 
 static IMAGE_WORKING: AtomicUsize = AtomicUsize::new(0);
@@ -173,10 +188,9 @@ pub fn reserve_viewer_with_downscale(
         }
     }
 
-    Err(too_large(
-        w.saturating_mul(h).saturating_mul(4),
-        IMAGE_PIXELS_BYTES,
-    ))
+    // The source passed the dimensions and format checks. Only the transient
+    // CPU/GPU working set prevented even the smallest permitted decode.
+    Err(ImageError::Worker("Image memory is busy".into()))
 }
 
 fn gpu_image_fits(allocated: u64, held: usize, next: usize) -> bool {
@@ -261,6 +275,10 @@ impl Sweep {
 // Widget destruction and the last encoded Arc dropping need not notify us.
 // Check those weak references periodically even without a binding change.
 pub(crate) fn collect_images_if_due(cx: &mut Cx) {
+    if PRESSURE.swap(false, Ordering::AcqRel) {
+        crate::home::room_screen::trim_parked_media();
+        crate::avatar_cache::trim_inactive();
+    }
     if cx.global::<Sweep>().due(std::time::Instant::now()) {
         collect_images(cx);
     }
@@ -561,7 +579,7 @@ where
     }
     let bytes = cost_fn(&data, key)?;
     if !admit_encoded(&data) {
-        return Err(too_large(data.len(), ENCODED_BYTES));
+        return Err(ImageError::Worker("Image memory is busy".into()));
     }
     cx.get_global::<ImageBudget>().detach(img);
     collect_images(cx);
@@ -572,7 +590,7 @@ where
         || cx.get_global::<ImageBudget>().images.len() >= 256
     {
         cx.get_global::<ImageBudget>().refused += 1;
-        return Err(too_large(held.saturating_add(bytes), IMAGE_WORKING_BYTES));
+        return Err(ImageError::Worker("Image memory is busy".into()));
     }
     let drawing_id = cx.drawing_id();
     let budget = cx.get_global::<ImageBudget>();

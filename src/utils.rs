@@ -336,11 +336,18 @@ pub fn load_avatar_image(
     cx: &mut Cx,
     avatar: &AvatarImage,
 ) -> Result<(), ImageError> {
+    let data = match crate::avatar_cache::photo_bytes(&avatar.data) {
+        Some(bytes) => bytes,
+        None => match crate::avatar_cache::get_or_fetch_avatar(cx, &avatar.uri) {
+            crate::avatar_cache::AvatarCacheEntry::Loaded(bytes) => bytes,
+            _ => return Err(ImageError::Worker("Avatar pending".into())),
+        },
+    };
     crate::memory_budget::load_avatar_thumbnail(
         img,
         cx,
         std::path::Path::new(avatar.uri.as_str()),
-        std::sync::Arc::clone(&avatar.data),
+        data,
     )
 }
 

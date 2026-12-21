@@ -36,9 +36,7 @@ mod avatar_reuse_tests {
         );
         let a = name(ruma::room_id!("!a:test").to_owned(), "Alpha");
         let b = name(ruma::room_id!("!b:test").to_owned(), "Beta");
-        let bad_image = FetchedRoomAvatar::Image(AvatarImage {
-            uri: "mxc://test/invalid-avatar".into(), data: std::sync::Arc::from(&b"invalid image"[..]),
-        });
+        let bad_image = FetchedRoomAvatar::Image(AvatarImage::from(("mxc://test/invalid-avatar", &b"invalid image"[..])));
         row.draw_common(&mut cx, &FetchedRoomAvatar::Text("Alpha".into()), &a, false);
         for room in [&b, &name(b.room_id().clone(), "Gamma")] {
             row.draw_common(&mut cx, &bad_image, room, false);
@@ -822,7 +820,12 @@ impl RoomsListEntryContent {
             let avatar = self.view.avatar(cx, ids!(avatar));
             avatar.show_text(cx, None, None, room_name_id.to_string());
             avatar.show_room_avatar(cx, room_avatar);
-            self.last_avatar = Some(room_avatar.clone());
+            // Do not cache the initial while an evicted photo is being fetched again.
+            self.last_avatar = match room_avatar {
+                FetchedRoomAvatar::Image(image) if image.data.strong_count() == 0
+                    && !matches!(crate::avatar_cache::get_or_fetch_avatar(cx, &image.uri), crate::avatar_cache::AvatarCacheEntry::Loaded(_)) => None,
+                _ => Some(room_avatar.clone()),
+            };
             self.last_avatar_room_name = Some((room_name_id.room_id().clone(), room_name_id.to_string()));
         }
 

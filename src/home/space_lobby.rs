@@ -773,7 +773,7 @@ impl Widget for TreeLines {
 
 // Keep no extra strong reference to encoded data when rows are recycled.
 enum LobbyAvatar {
-    Image(ruma::OwnedMxcUri, std::sync::Weak<[u8]>),
+    Image(ruma::OwnedMxcUri, std::sync::Weak<Arc<[u8]>>),
     Initial(String),
 }
 
@@ -781,7 +781,7 @@ impl LobbyAvatar {
     fn matches(&self, image: Option<&AvatarImage>, initial: &str) -> bool {
         match (self, image) {
             (Self::Image(uri, bytes), Some(image)) => uri == &image.uri
-                && std::ptr::eq(bytes.as_ptr(), Arc::as_ptr(&image.data)),
+                && bytes.ptr_eq(&image.data),
             (Self::Initial(text), None) => text == initial,
             _ => false,
         }
@@ -807,7 +807,7 @@ impl LobbyAvatar {
         if let Some(image) = image
             && avatar.show_image(cx, None, |cx, img| utils::load_avatar_image(&img, cx, image)).is_ok()
         {
-            *last = Some(Self::Image(image.uri.clone(), Arc::downgrade(&image.data)));
+            *last = Some(Self::Image(image.uri.clone(), image.data.clone()));
         } else {
             avatar.show_text(cx, None, None, initial);
             *last = Some(Self::Initial(initial.to_owned()));
@@ -818,18 +818,18 @@ impl LobbyAvatar {
 #[cfg(test)]
 #[test]
 fn lobby_avatar_tracks_async_completion_uri_and_replaced_bytes() {
-    let mut image = AvatarImage { uri: ruma::owned_mxc_uri!("mxc://example.org/a"), data: Arc::from([7u8]) };
+    let mut image = AvatarImage::from((ruma::owned_mxc_uri!("mxc://example.org/a"), vec![7u8]));
     let fallback = LobbyAvatar::Initial("A".to_owned());
     assert!(fallback.matches(None, "A"));
     assert!(!fallback.matches(None, "B"));
     assert!(!fallback.matches(Some(&image), "A"));
-    let loaded = LobbyAvatar::Image(image.uri.clone(), Arc::downgrade(&image.data));
+    let loaded = LobbyAvatar::Image(image.uri.clone(), image.data.clone());
     assert!(loaded.matches(Some(&image.clone()), "B"));
     assert!(!loaded.matches(None, "A"));
     image.uri = ruma::owned_mxc_uri!("mxc://example.org/b");
     assert!(!loaded.matches(Some(&image), "A"));
     image.uri = ruma::owned_mxc_uri!("mxc://example.org/a");
-    image.data = Arc::from([8u8]);
+    image.data = crate::avatar_cache::remember(Arc::from([8u8]));
     assert!(!loaded.matches(Some(&image), "A"));
 }
 

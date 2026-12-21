@@ -5518,6 +5518,19 @@ mod timeline_state_store {
         static TIMELINE_STATES: RefCell<HashMap<TimelineKind, StateEntry>> = RefCell::new(HashMap::new());
     }
 
+    pub(crate) fn trim_parked_media() {
+        TIMELINE_STATES.with(|states| {
+            let Ok(mut states) = states.try_borrow_mut() else { return };
+            for state in states.values_mut() {
+                if let StateEntry::Stored(tl) = state {
+                    tl.media_cache.clear();
+                    tl.link_preview_cache.clear();
+                    tl.content_drawn_since_last_update.clear();
+                }
+            }
+        });
+    }
+
     pub(super) fn release_history(kind: &TimelineKind, channel: usize) {
         TIMELINE_STATES.with_borrow_mut(|states| {
             if let Some(StateEntry::Stored(state)) = states.get_mut(kind) {
@@ -10185,6 +10198,8 @@ use system_updates::{SystemUpdateGroups, is_groupable_system_update, present_sys
 pub fn review_system_update_group(cx: &mut Cx, item: &WidgetRef, group: Option<(usize, bool)>) {
     present_system_update_group(cx, item, group);
 }
+
+pub(crate) fn trim_parked_media() { timeline_state_store::trim_parked_media(); }
 
 pub(crate) fn release_cached_timeline_history(kind: &TimelineKind, channel: usize) {
     timeline_state_store::release_history(kind, channel);
