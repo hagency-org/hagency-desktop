@@ -516,11 +516,10 @@ impl Active {
     ) -> Result<T, NativeError> {
         wait(self, cancel, future).await
     }
-    /// A successful acknowledgement is followed by more work under this
-    /// lease. Keep polling a renewal already in flight across the ACK, even
-    /// when the server answered the ACK first. A final provider answer must
-    /// still be returned immediately by the ordinary wait.
-    pub async fn wait_for_ack<T>(
+    /// Poll, binding and ACK each lead to more work under this lease.
+    /// Settle a renewal that overlaps their success before the next step.
+    /// A terminal provider answer still returns immediately via `wait`.
+    pub async fn wait_for_intake<T>(
         &mut self,
         cancel: &mut watch::Receiver<bool>,
         future: impl std::future::Future<Output = Result<T, NativeError>>,
@@ -579,6 +578,10 @@ trait LeaseDriver: Send {
     fn wall_end_ms(&self) -> Option<u64> {
         None
     }
+    // A previous wait may have returned while a renewal was unanswered.
+    fn pending_renewal(&self) -> bool {
+        false
+    }
     fn transient(&self, error: &NativeError) -> bool;
     fn renew(&mut self) -> impl std::future::Future<Output = Result<(), NativeError>> + Send;
 }
@@ -611,6 +614,7 @@ mod tests {
             /// stays made ready and without its answer, as `Active::renew`
             /// leaves it after any failure.
             lost_after: Option<Duration>,
+            refuse: bool,
             /// How many times the renewal was sent.
             sends: u32,
         }
@@ -624,11 +628,15 @@ mod tests {
                     sent: Arc::default(),
                     answer_after: Duration::from_millis(200),
                     lost_after: None,
+                    refuse: false,
                     sends: 0,
                 }
             }
         }
         impl LeaseDriver for Renewing {
+            fn pending_renewal(&self) -> bool {
+                self.sent.load(Ordering::SeqCst)
+            }
             fn times(&self) -> (Instant, Instant) {
                 (self.until, self.renew_at)
             }
@@ -638,6 +646,10 @@ mod tests {
             }
             async fn renew(&mut self) -> Result<(), NativeError> {
                 self.sends += 1;
+                if self.refuse {
+                    tokio::time::sleep(self.answer_after).await;
+                    return Err(failure(409, io::EPOCH_REPLACED));
+                }
                 if !self.sent.swap(true, Ordering::SeqCst) {
                     self.server.fetch_add(1, Ordering::SeqCst);
                 }
@@ -767,6 +779,52 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
+        async fn intake_settles_an_unanswered_renewal_inherited_from_an_ordinary_wait() {
+            let (_send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::ZERO);
+            wait(&mut driver, &mut cancel, async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(())
+            }).await.unwrap();
+            assert!(driver.pending_renewal());
+            wait_step(&mut driver, &mut cancel, async { Ok(()) }, Completion::SettleRenewal)
+                .await.unwrap();
+            assert_eq!(driver.sends, 2);
+            assert_eq!(driver.server.load(Ordering::SeqCst), 2);
+            assert_eq!(driver.here.load(Ordering::SeqCst), 2);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn renewal_first_leaves_the_original_ack_running() {
+            let (_send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::ZERO);
+            let here = driver.here.clone();
+            let ack = async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Ok(here.load(Ordering::SeqCst))
+            };
+            let epoch = wait_step(&mut driver, &mut cancel, ack, Completion::SettleRenewal)
+                .await.unwrap();
+            assert_eq!(epoch, 2);
+            assert_eq!(driver.sends, 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn refused_ack_does_not_wait_for_a_pending_renewal() {
+            let (_send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::ZERO);
+            let ack = async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Err::<(), _>(failure(409, io::EPOCH_REPLACED))
+            };
+            let error = wait_step(&mut driver, &mut cancel, ack, Completion::SettleRenewal)
+                .await.unwrap_err();
+            assert_eq!(error.code, io::EPOCH_REPLACED);
+            assert_eq!(driver.sends, 1);
+            assert_eq!(driver.here.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test(start_paused = true)]
         async fn ack_first_keeps_the_original_renewal_until_its_answer() {
             let (_send, mut cancel) = watch::channel(false);
             let mut driver = Renewing::due_in(Duration::ZERO);
@@ -800,6 +858,23 @@ mod tests {
             assert_eq!(driver.sends, 2);
             assert_eq!(driver.server.load(Ordering::SeqCst), 2);
             assert_eq!(driver.here.load(Ordering::SeqCst), 2);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_decided_renewal_refusal_wins_over_a_saved_ack() {
+            let (_send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::ZERO);
+            driver.refuse = true;
+            let ack = async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(())
+            };
+            let error = wait_step(&mut driver, &mut cancel, ack, Completion::SettleRenewal)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, io::EPOCH_REPLACED);
+            assert_eq!(driver.sends, 1);
+            assert_eq!(driver.here.load(Ordering::SeqCst), 1);
         }
 
         #[tokio::test(start_paused = true)]
@@ -1297,6 +1372,9 @@ mod tests {
     }
 }
 impl LeaseDriver for Active {
+    fn pending_renewal(&self) -> bool {
+        self.renewal.is_some()
+    }
     fn times(&self) -> (Instant, Instant) {
         let state = self.live.state();
         (state.until, state.renew_at)
@@ -1331,8 +1409,10 @@ async fn wait_step<T>(
     future: impl std::future::Future<Output = Result<T, NativeError>>,
     completion: Completion,
 ) -> Result<T, NativeError> {
+    // A poll result can contain the entire work item. Allocate only if
+    // the exchange wins the race, keeping ordinary provider waits small.
     let mut accepted = None;
-    let mut retrying = false;
+    let mut retrying = driver.pending_renewal();
     tokio::pin!(future);
     let mut retry_at = Instant::now();
     let mut look = Instant::now();
@@ -1345,7 +1425,7 @@ async fn wait_step<T>(
         tokio::select! {biased;
             result = &mut future, if accepted.is_none() => {
                 if retrying && matches!(completion, Completion::SettleRenewal) {
-                    accepted = Some(result?);
+                    accepted = Some(Box::new(result?));
                     continue;
                 }
                 return result;
@@ -1372,9 +1452,9 @@ async fn wait_step<T>(
                         if matches!(completion, Completion::Immediate) {
                             return result;
                         }
-                        // Never poll the completed ACK again. Keep this exact
+                        // Never poll the completed exchange again. Keep this exact
                         // renewal future, including its response and proof.
-                        accepted = Some(result?);
+                        accepted = Some(Box::new(result?));
                     }
                     _ = cancel.changed() => return Err(failure(409, "shared_execution_closed")),
                     _ = tokio::time::sleep_until(until.into()) => return Err(lapsed(wall_end_ms)),
@@ -1403,7 +1483,7 @@ async fn wait_step<T>(
             );
             retry_at = Instant::now() + Duration::from_millis(500);
         } else if let Some(value) = accepted {
-            return Ok(value);
+            return Ok(*value);
         }
     }
 }

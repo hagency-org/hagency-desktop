@@ -558,8 +558,8 @@ impl Io {
         ask_again(|error: &NativeError| self.transient(error), |_: &P| None, || false, until, first, next, step).await
     }
     /// `asked_again` for a driver that renews the lease beside these
-    /// exchanges: the Claude and Octos drivers poll, bind, acknowledge and
-    /// take the context inside `claude_run::authority::Active::wait`. Each
+    /// exchanges. Claude, Antigravity and Octos use `Active::wait_for_intake`
+    /// for poll, binding and ACK, and `Active::wait` for context. Each
     /// renewal moves the lease's epoch, and the server takes these exchanges
     /// only under the epoch in force (`shared_activity_expired_or_changed`).
     /// So one is refused when a renewal is applied while it is under way.
