@@ -125,6 +125,7 @@ async fn renew(
     control: &SharedTextActivityControl,
     a: &mut Activity,
 ) -> Result<(), NativeError> {
+    let mut trace = io::RenewalTrace::new(a.lease.authority.epoch, a.until);
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).map_err(|_| failure(503, "native_random_unavailable"))?;
     let id = format!(
@@ -148,6 +149,7 @@ async fn renew(
             Ok(b)
         })
         .await?;
+    trace.mark("upload");
     let started = Instant::now();
     let renewal = SharedActivityRenewInput {
         authority: a.lease.authority.clone(),
@@ -161,6 +163,7 @@ async fn renew(
             a.lease.expires_at_ms,
         )
         .await?;
+    trace.mark("validate");
     let next = activity(
         sink,
         reply.value.activity,
@@ -176,6 +179,7 @@ async fn renew(
         .map_err(|_| failure(409, "shared_execution_expired"))?;
     a.held.renewed(next.until, next.lease.expires_at_ms);
     *a = Activity { held: a.held.clone(), ..next };
+    trace.mark("applied");
     Ok(())
 }
 async fn maybe_renew(

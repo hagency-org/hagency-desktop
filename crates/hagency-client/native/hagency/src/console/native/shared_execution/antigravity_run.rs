@@ -544,7 +544,7 @@ async fn work(
                 .await
                 .inspect_err(|error| io::ended_before_its_turn("accept_work", error))?;
             active
-                .wait(cancel, async {
+                .wait_for_ack(cancel, async {
                     let live = &live;
                     let first = live.proof().await?;
                     let ack: Timed<io::AckReply> = live

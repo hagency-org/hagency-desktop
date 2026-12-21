@@ -293,7 +293,7 @@ async fn intake_work(
     }).await.inspect_err(failed("work_intake", "owner_host"))?;
 
     let (work_id, work_digest) = (work.id.clone(), digest(&work)?);
-    let ack: Timed<io::AckReply> = active.wait(cancel, async {
+    let ack: Timed<io::AckReply> = active.wait_for_ack(cancel, async {
         let first = live.proof().await?;
         live.io.asked_again_renewed(
             first.2.until, first, |held| held.2.lease.authority.epoch,

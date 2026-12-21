@@ -710,6 +710,55 @@ impl Io {
 
 pub(super) const RETRY_GAP: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Trace a local renewal even when the enclosing lease timer drops its
+/// future. Never log the authority token, the message or the reply body.
+pub(super) struct RenewalTrace {
+    from_epoch: u64,
+    until: Instant,
+    began: Instant,
+    phase: &'static str,
+}
+
+impl RenewalTrace {
+    pub(super) fn new(from_epoch: u64, until: Instant) -> Self {
+        Self { from_epoch, until, began: Instant::now(), phase: "proof" }
+    }
+
+    pub(super) fn mark(&mut self, phase: &'static str) {
+        self.phase = phase;
+        tracing::debug!(
+            from_epoch = self.from_epoch,
+            phase,
+            elapsed_ms = self.began.elapsed().as_millis() as u64,
+            old_lease_left_ms = self.until.saturating_duration_since(Instant::now()).as_millis() as u64,
+            "Shared activity renewal progress"
+        );
+    }
+}
+
+impl Drop for RenewalTrace {
+    fn drop(&mut self) {
+        if self.phase == "applied" {
+            return;
+        }
+        if Instant::now() >= self.until {
+            tracing::warn!(
+                from_epoch = self.from_epoch,
+                phase = self.phase,
+                elapsed_ms = self.began.elapsed().as_millis() as u64,
+                "Shared activity renewal reached the local deadline before application"
+            );
+        } else {
+            tracing::debug!(
+                from_epoch = self.from_epoch,
+                phase = self.phase,
+                elapsed_ms = self.began.elapsed().as_millis() as u64,
+                "Shared activity renewal ended before local application"
+            );
+        }
+    }
+}
+
 /// Whether the wall clock says that a lease ending at `wall_end_ms` has
 /// ended. It is the clock the store judges the lease by
 /// (`authorize_activity`), so that both see a sleep of the computer alike.
