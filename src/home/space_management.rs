@@ -177,6 +177,12 @@ async fn fresh_state(client: &Client, room: &Room) -> Result<FreshState> {
     })
 }
 
+pub(super) async fn may_encrypt(room: &Room) -> Result<bool> {
+    let state = fresh_state(&room.client(), room).await?;
+    Ok(!state.space && room.state() == RoomState::Joined
+        && state.levels.user_can_send_state(room.own_user_id(), StateEventType::RoomEncryption))
+}
+
 async fn editable_space(client: &Client, id: &RoomId, event: StateEventType) -> Result<Room> {
     matrix_context::ensure_current(client)?;
     let room = client
@@ -767,6 +773,7 @@ async fn confirmed_leave(
 #[derive(Clone, Debug)]
 pub enum SpaceManagementAction {
     Open { parent: Option<RoomNameId> },
+    ProjectRoom { space: OwnedRoomId, project: String, name: String, identity: String },
     Close,
 }
 #[derive(Clone, Debug)]
@@ -1025,6 +1032,7 @@ script_mod! {
                             }
                             encrypted := Switch {}
                         }
+                        agent_encryption_hint := Hint {visible: false}
                         private_note := View {visible: false width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
                             Icon {icon_walk: Walk{width: 18 height: 18} draw_icon +: {svg: ICON_LOCK color: mod.widgets.RINX_MUTED}}
                             Hint {text: #(crate::i18n::tr("Private space · members join by invitation.")) i18n_text: "Private space · members join by invitation."}
@@ -1114,6 +1122,7 @@ pub struct SpaceManagementPanel {
     #[rust]
     owner: Option<OwnedUserId>,
     #[rust] session: Option<matrix_context::SessionPin>,
+    #[rust] requested_project: Option<(OwnedRoomId, String)>,
     #[rust]
     request: u64,
     #[rust]
@@ -1201,7 +1210,11 @@ impl SpaceManagementPanel {
     }
 
     fn can_register_rooms(&self) -> bool {
-        self.data.projects_known && self.choice().is_some_and(SpaceChoice::can_register_rooms)
+        self.data.projects_known && self.choice().is_some_and(|choice| {
+            choice.can_register_rooms() && self.requested_project.as_ref().is_none_or(|(space, project)| {
+                choice.name.room_id() == space && choice.project_id.as_ref() == Some(project)
+            })
+        })
     }
     fn room_registration(&self, room: &RoomId) -> Option<&'static str> {
         if self.parent.is_none() { return None }
@@ -1275,6 +1288,10 @@ impl SpaceManagementPanel {
             self.view.view(cx, &[actions]).set_visible(cx, self.wizard_step == step);
         }
         self.view.view(cx, ids!(parent_controls)).set_visible(cx, self.manage || (room && self.wizard_step == 1));
+        self.view.label(cx, ids!(agent_encryption_hint)).set_visible(cx, room && self.choice().is_some_and(|s| s.project_id.is_some()));
+        self.view.label(cx, ids!(agent_encryption_hint)).set_text(cx, if crate::i18n::language() == crate::i18n::Language::Chinese {
+            "托管智能体只能在未加密的房间中回复。"
+        } else { "Hosted agents only answer in unencrypted rooms." });
         self.view.check_box(cx, ids!(encrypted)).set_visible(cx, room);
         self.view.view(cx, ids!(encrypted_row)).set_visible(cx, room);
         let agent_room = room && self.choice().is_some_and(|s| s.project_id.is_some());
@@ -1295,7 +1312,7 @@ impl SpaceManagementPanel {
         if self.wizard_step == 1 && room {
             let guidance = if self.choice().is_some_and(|s| s.remote_kind == Some(RemoteKind::Agent)) {
                 "Ask a project manager on the home server to add rooms to this Agent space."
-            } else if !self.data.projects_known || self.choice().is_some_and(|s| !s.can_register_rooms()) {
+            } else if !self.data.projects_known || self.choice().is_some() && !self.can_register_rooms() {
                 "Space types could not be checked. Refresh before creating a room."
             } else if self.choice().is_none() {
                 "Choose a space to continue."
@@ -1413,6 +1430,7 @@ impl SpaceManagementPanel {
     }
 
     fn restore_creation(&mut self,cx:&mut Cx,intent:&super::creation_journal::Intent) {
+        self.requested_project = None;
         self.saved_creation=Some(intent.clone());self.setup_config=Some(intent.config.clone());
         self.setup_agent_space=intent.agent_space;self.setup_project=intent.project.clone();
         self.setup_project_folder=intent.project_folder.clone();
@@ -1688,6 +1706,7 @@ impl Widget for SpaceManagementPanel {
             return;
         }
         if self.view.button(cx, ids!(wizard_back)).clicked(actions) {
+            self.requested_project = None;
             self.wizard_step = 0;
             self.view.view(cx, ids!(create_form)).set_scroll_pos(cx, dvec2(0.0, 0.0));
             self.sync(cx);
@@ -1914,6 +1933,11 @@ impl Widget for SpaceManagementPanel {
                 if let Some(parent) = &config.parent {
                     if remote_parent { ensure_remote_ordinary(&client, parent).await?; }
                     editable_space(&client, parent, StateEventType::SpaceChild).await?;
+                    if let Some(expected) = &project {
+                        let service = crate::hagency::backend::Service::for_current().map_err(|e| anyhow!(e))?;
+                        let projects = service.execute(crate::hagency::model::Command::Projects).await.map_err(|e| anyhow!(e))?;
+                        ensure!(project_for_space(&projects, parent)?.as_ref() == Some(expected), "The Project registration is unavailable.");
+                    }
                 }
                 matrix_context::ensure_current(&client)?;
                 let intent=super::creation_journal::create(&client,config,agent_space,project,project_folder).await?;
@@ -2182,7 +2206,14 @@ impl SpaceManagementPanelRef {
         };
         inner.request = next_request();
         match action {
-            SpaceManagementAction::Open { parent } => {
+            SpaceManagementAction::Open { .. } | SpaceManagementAction::ProjectRoom { .. } => {
+                let parent = match action {
+                    SpaceManagementAction::Open { parent } => parent.as_ref(),
+                    SpaceManagementAction::ProjectRoom { identity, .. }
+                        if crate::hagency::backend::Service::for_current().is_ok_and(|s| s.identity() == *identity) => None,
+                    _ => return,
+                };
+                inner.requested_project = None;
                 inner.active = true;
                 #[cfg(feature = "onboarding-test-support")]
                 { inner.review_room_registration = false; }
@@ -2227,6 +2258,14 @@ impl SpaceManagementPanelRef {
                 inner.view.text_input(cx, ids!(topic)).set_text(cx, "");
                 inner.name_touched = false;
                 inner.view.text_input(cx, ids!(search)).set_text(cx, "");
+                if let SpaceManagementAction::ProjectRoom { space, project, name, .. } = action {
+                    inner.requested_project = Some((space.clone(), project.clone()));
+                    inner.parent = Some(space.clone());
+                    inner.wizard_step = 1;
+                    inner.view.drop_down(cx, ids!(kind)).set_selected_item(cx, 2);
+                    inner.view.text_input(cx, ids!(name)).set_text(cx, name);
+                    inner.view.view(cx, ids!(create_form)).set_scroll_pos(cx, dvec2(0.0, 0.0));
+                }
                 inner.status(cx, StatusTone::Info, "");
                 inner.load(cx);
                 modal.open(cx);
@@ -2571,13 +2610,34 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_project_room_cannot_fall_back_to_another_project() {
+        let (_, mut panel) = panel();
+        let parent = space("!parent:s", Some("selected"), true);
+        panel.parent = Some(parent.name.room_id().clone());
+        panel.requested_project = Some((panel.parent.clone().unwrap(), "selected".into()));
+        panel.data.projects_known = true;
+        panel.data.spaces.push(parent);
+        assert!(panel.can_register_rooms());
+        panel.data.spaces[0].project_id = Some("another".into());
+        assert!(!panel.can_register_rooms());
+        panel.data.spaces[0].project_id = None;
+        assert!(!panel.can_register_rooms());
+    }
+    #[test]
     fn private_room_encryption_and_invalid_names() {
         let mut config = CreateRoomConfig {
             name: "Team".into(),
             encrypted: true,
             ..Default::default()
         };
-        assert_eq!(config.request().unwrap().initial_state.len(), 1);
+        let request = config.request().unwrap();
+        assert_eq!(request.initial_state.len(), 1);
+        let event: serde_json::Value = serde_json::from_str(request.initial_state[0].json().get()).unwrap();
+        assert_eq!(event["type"], "m.room.encryption");
+        assert_eq!(event["content"]["algorithm"], "m.megolm.v1.aes-sha2");
+        config.encrypted = false;
+        assert!(config.request().unwrap().initial_state.is_empty());
+        config.encrypted = true;
         config.public = true;
         assert!(config.request().is_err());
         config.public = false;
