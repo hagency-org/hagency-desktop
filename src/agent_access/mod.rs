@@ -25,8 +25,12 @@ pub fn publish(owner: Option<OwnedUserId>, settings: &AgentAccessSettings) {
 }
 
 pub fn current() -> AgentAccessSettings {
+    settings_for(crate::sliding_sync::current_user_id().as_deref())
+}
+
+fn settings_for(viewer: Option<&UserId>) -> AgentAccessSettings {
     let state = SETTINGS.read().unwrap();
-    if state.0.is_some() && state.0 == crate::sliding_sync::current_user_id() {
+    if state.0.is_some() && state.0.as_deref() == viewer {
         state.1.clone()
     } else {
         AgentAccessSettings::default()
@@ -46,15 +50,21 @@ pub fn is_registered_agent(user: &UserId) -> bool {
 }
 
 pub fn framework_label(user: &UserId) -> Option<&'static str> {
-    let settings = current();
-    settings
+    framework_labels()(user)
+}
+
+/// Resolve a whole roster against one account snapshot.
+pub(crate) fn framework_labels() -> impl Fn(&UserId) -> Option<&'static str> {
+    let viewer = crate::sliding_sync::current_user_id();
+    let settings = settings_for(viewer.as_deref());
+    move |user| settings
         .agent_registry
         .get(user)
         .map(|entry| entry.framework.label())
         .or_else(|| {
             settings
                 .bot_settings
-                .is_identified_bot(user, crate::sliding_sync::current_user_id().as_deref())
+                .is_identified_bot(user, viewer.as_deref())
                 .then_some("AppService")
         })
 }

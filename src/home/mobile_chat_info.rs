@@ -24,7 +24,7 @@ use crate::{
     sliding_sync::{
         current_user_id, get_client, spawn_async_task, submit_async_request, MatrixRequest,
     },
-    utils::{self, RoomNameId},
+    utils::RoomNameId,
 };
 // TODO(R4): over budget; the Add agent picker (request_agents, finish_agent_request,
 // the agent_picker_modal) belongs in add_agent_picker, split along that seam.
@@ -557,6 +557,34 @@ fn room_service_status(service: &serde_json::Value) -> String {
     crate::hagency::ui::runtime_summary(&service["runtime"], service["agentId"].as_str().unwrap_or(""), service["bindingId"].as_str())
 }
 
+// Data shared by the full and compact layouts. Column count and editing
+// state still select cells at draw time, without re-reading the registry.
+struct MemberRows {
+    language: crate::i18n::Language,
+    count: String,
+    nickname: String,
+    agents: bool,
+    labels: Vec<(String, &'static str)>,
+}
+impl MemberRows {
+    fn new(data: &ChatInfoData, owner: Option<&OwnedUserId>, owners: &HashMap<OwnedUserId, OwnedUserId>) -> Self {
+        let framework_label = crate::agent_access::framework_labels();
+        Self {
+            language: crate::i18n::language(),
+            count: member_count(data),
+            nickname: shown_name(owner.map_or("", |owner| own_nickname(&data.members, owner))),
+            agents: owner.is_some_and(|owner| has_own_agent(&data.members, owners, owner)),
+            labels: data.members.iter().map(|profile| {
+                let name = service_label(&profile.user_id, owner).unwrap_or_else(|| profile.displayable_name().to_owned());
+                let note = if data.banned_members.contains(&profile.user_id) {crate::i18n::tr("Banned")}
+                    else if data.invited.contains(&profile.user_id) {crate::i18n::tr("Invited, not joined yet")}
+                    else {framework_label(&profile.user_id).unwrap_or("")};
+                (name, note)
+            }).collect(),
+        }
+    }
+}
+
 #[derive(Script, Widget)]
 pub struct MobileChatInfo {
     #[source]
@@ -606,7 +634,9 @@ pub struct MobileChatInfo {
     #[rust] focus_input: Option<LiveId>,
     #[rust] rendered_rows: HashMap<WidgetUid, InfoRow>,
     /// What each cell of a drawn grid row stood for, by the row's widget and in cell order.
-    #[rust] rendered_cells: HashMap<WidgetUid, Vec<Option<CellTarget>>>,
+    #[rust] rendered_cells: HashMap<WidgetUid, Vec<Option<InfoCell>>>,
+    #[rust] member_rows: Option<MemberRows>,
+    #[rust] last_avatar: HashMap<WidgetUid, (usize, Option<super::space_lobby::LobbyAvatar>)>,
     #[rust] agent_request: u64,
     #[rust] agent_busy: bool,
     #[rust] agent_added: bool,
@@ -674,6 +704,7 @@ impl MobileChatInfo {
     fn fail_load(&mut self, cx: &mut Cx, error: &str) {
         self.finish_load(cx);
         self.data = None;
+        self.invalidate_members();
         self.close_agent_picker(cx);
         self.failed = true;
         self.status = crate::i18n::format(
@@ -864,6 +895,7 @@ impl MobileChatInfo {
         self.nick_busy = false;
         match &set.result {
             Ok(name) => {
+                self.invalidate_members();
                 if let Some(data) = self.data.as_mut() {
                     if let Some(own) = data.members.iter_mut().find(|member| member.user_id == set.owner) {
                         own.username = name.clone();
@@ -932,6 +964,7 @@ impl MobileChatInfo {
             // The hidden pane can miss membership events. Keep its invitation
             // state, but fetch the roster before showing member actions again.
             self.data = None;
+            self.invalidate_members();
             self.adding = false;
             self.removing = false;
             self.renaming = false;
@@ -963,6 +996,7 @@ impl MobileChatInfo {
         let epoch = self.epoch;
         let room_id = room.room_id().clone();
         self.member_owners.clear();
+        self.invalidate_members();
         if let Some(data)=self.data.as_mut() {group_members(&mut data.members,&self.member_owners);}
         let ownership_owner=owner.clone();let ownership_origin=origin.clone();let ownership_room=room_id.clone();
         spawn_async_task(async move {
@@ -1212,6 +1246,7 @@ impl MobileChatInfo {
         self.request = 0;
         self.load_deadline = None;
         self.data = None;
+        self.invalidate_members();
         self.member_owners.clear();
         self.status.clear();
         self.failed = false;
@@ -1244,7 +1279,19 @@ impl MobileChatInfo {
     }
 }
 
-impl ScriptHook for MobileChatInfo {}
+impl ScriptHook for MobileChatInfo {
+    fn on_after_apply(&mut self, _: &mut ScriptVm, apply: &Apply, _: &mut Scope, _: ScriptValue) {
+        if !apply.is_animate() { self.invalidate_members(); }
+    }
+    fn on_after_reload(&mut self, _: &mut ScriptVm) { self.invalidate_members(); }
+}
+impl MobileChatInfo {
+    fn invalidate_members(&mut self) {
+        self.member_rows = None;
+        self.rendered_cells.clear();
+        self.last_avatar.clear();
+    }
+}
 
 impl Widget for MobileChatInfo {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
@@ -1270,6 +1317,17 @@ impl Widget for MobileChatInfo {
         }
         if let Event::Actions(actions) = event {
             for action in actions {
+                #[cfg(feature = "agent_chat")]
+                let roster_changed = action.downcast_ref::<crate::agent_access::room_roster::RoomRosterChanged>()
+                    .is_some_and(|update| update.epoch == self.epoch && self.room.as_ref().is_some_and(|r| &update.room == r.room_id()));
+                #[cfg(not(feature = "agent_chat"))]
+                let roster_changed = false;
+                if roster_changed || matches!(action.downcast_ref::<crate::agent_access::AgentAccessAction>(),
+                    Some(crate::agent_access::AgentAccessAction::Changed(id)) if id.as_ref().is_none_or(|id| self.room.as_ref().is_some_and(|r| id == r.room_id())))
+                {
+                    self.invalidate_members();
+                    self.view.redraw(cx);
+                }
                 if let Some(verified) = action.downcast_ref::<crate::verification::VerificationStateAction>()
                     && verified.state == matrix_sdk::encryption::VerificationState::Verified
                     && verified.pin.is_current() && self.pin_is_current()
@@ -1332,6 +1390,7 @@ impl Widget for MobileChatInfo {
                 }
                 if let Some(loaded) = action.downcast_ref::<MemberOwnershipLoaded>() {
                     if self.pin_is_current() && self.ownership_response_matches(loaded) {
+                        self.invalidate_members();
                         self.member_owners = loaded.result.as_ref().map(|(owners, _)| owners.clone()).unwrap_or_default();
                         if let Some(data)=self.data.as_mut() {group_members(&mut data.members,&self.member_owners);}
                         self.view.redraw(cx);
@@ -1348,6 +1407,7 @@ impl Widget for MobileChatInfo {
                                 self.removing &= !data.removable.is_empty();
                                 self.adding &= data.can_invite;
                                 self.renaming &= data.can_rename;
+                                self.invalidate_members();
                                 self.data = Some(data);
                                 self.failed = false;
                                 self.status.clear();
@@ -1430,6 +1490,14 @@ impl Widget for MobileChatInfo {
                                 target.as_ref().filter(|_| widget.navigation_bar_button(cx, id).clicked(actions)).cloned()
                             })
                         }) else {continue;};
+                        let target = match target {
+                            InfoCell::Add => CellTarget::Add,
+                            InfoCell::Remove => CellTarget::Remove,
+                            InfoCell::Member(index) => {
+                                let Some(member) = self.data.as_ref().and_then(|d| d.members.get(index)) else {continue};
+                                CellTarget::Member(member.clone())
+                            }
+                        };
                         self.tap_cell(cx, target);
                     }
                     InfoRow::AddChoice => {
@@ -1509,9 +1577,13 @@ impl Widget for MobileChatInfo {
         }
         let summary_room = self.data.as_ref().map(|data|&data.room).or(self.room.as_ref());
         self.view.label(cx, ids!(summary_name)).set_text(cx, &summary_room.map_or_else(|| crate::i18n::tr("Chat information").to_owned(), |room|room.display().into_owned()));
-        let count = self.data.as_ref().map_or_else(|| crate::i18n::tr("Loading members…").to_owned(), member_count);
+        if self.member_rows.as_ref().is_none_or(|rows| rows.language != crate::i18n::language()) {
+            self.member_rows = self.data.as_ref().map(|data| MemberRows::new(data, self.owner.as_ref(), &self.member_owners));
+            self.last_avatar.clear();
+        }
+        let count = self.member_rows.as_ref().map_or(crate::i18n::tr("Loading members…"), |rows| rows.count.as_str());
         let summary_count = self.view.label(cx, ids!(summary_count));
-        summary_count.set_text(cx, &count);
+        summary_count.set_text(cx, count);
         summary_count.set_visible(cx, self.data.is_some() || (self.request != 0 && !self.failed));
         let selected=self.view.drop_down(cx,ids!(my_agents)).selected_item().checked_sub(1).is_some_and(|i|i<self.agents.len()) && !self.selected_agent_in_room(cx);
         self.view.button(cx,ids!(invite_selected_agent)).set_enabled(cx,selected && !self.agent_busy && !self.agent_added);
@@ -1529,9 +1601,10 @@ impl Widget for MobileChatInfo {
         let page = self.data.as_ref().map(|data| InfoPage {
             members: data.members.len(), can_remove: !data.removable.is_empty(), columns,
             adding: self.adding, topic: !data.topic.is_empty(), choosing: self.choosing_notifications,
-            agents: self.owner.as_ref().is_some_and(|owner| has_own_agent(&data.members, &self.member_owners, owner)),
+            agents: self.member_rows.as_ref().is_some_and(|rows| rows.agents),
         });
         self.rendered_rows.clear(); self.rendered_cells.clear();
+        let mut previous = std::mem::take(&mut self.last_avatar);
         while let Some(item) = self.view.draw_walk(cx, scope, walk).step() {
             if let Some(mut list) = item.borrow_mut::<PortalList>() {
                 let count = page.map_or(0, |page| page.rows());
@@ -1560,32 +1633,28 @@ impl Widget for MobileChatInfo {
                                 cell.view(cx, ids!(photo)).set_visible(cx, member.is_some());
                                 cell.view(cx, ids!(tile)).set_visible(cx, matches!(kind, Some(InfoCell::Add | InfoCell::Remove)));
                                 cell.view(cx, ids!(upright)).set_visible(cx, kind == Some(InfoCell::Add));
-                                let (name, note, marked, target) = match (kind, member) {
-                                    (Some(InfoCell::Member(_)), Some(profile)) => {
-                                        let name = service_label(&profile.user_id, self.owner.as_ref()).unwrap_or_else(|| profile.displayable_name().to_owned());
-                                        let note = if data.banned_members.contains(&profile.user_id) {crate::i18n::tr("Banned")}
-                                            else if data.invited.contains(&profile.user_id) {crate::i18n::tr("Invited, not joined yet")}
-                                            else {crate::agent_access::framework_label(&profile.user_id).unwrap_or("")};
+                                let (name, note, marked) = match (kind, member) {
+                                    (Some(InfoCell::Member(index)), Some(profile)) => {
+                                        let (name, note) = &self.member_rows.as_ref().unwrap().labels[index];
                                         let avatar = cell.avatar(cx, ids!(avatar));
-                                        let loaded = profile.avatar_state.update_from_cache(cx).is_some_and(|image| {
-                                            avatar.show_image(cx, None, |cx, img| utils::load_avatar_image(&img, cx, image)).is_ok()
-                                        });
-                                        if !loaded {
+                                        let uid = cell.widget_uid();
+                                        let mut last = previous.remove(&uid).filter(|(old, _)| *old == index).and_then(|(_, key)| key);
+                                        profile.avatar_state.update_from_cache(cx);
+                                        let image = profile.avatar_state.image();
+                                        super::space_lobby::LobbyAvatar::bind_with(&mut last, &avatar, cx, image, "", |cx| {
                                             avatar.show_user_text(cx, &profile.user_id, profile.displayable_name());
-                                        }
-                                        let marked = self.removing && data.removable.contains(&profile.user_id);
-                                        (name, note, marked, Some(CellTarget::Member(profile.clone())))
+                                        });
+                                        self.last_avatar.insert(uid, (index, last));
+                                        (name.as_str(), *note, self.removing && data.removable.contains(&profile.user_id))
                                     }
-                                    (Some(InfoCell::Add), _) => (crate::i18n::tr("Add").to_owned(), "", false, Some(CellTarget::Add)),
-                                    (Some(InfoCell::Remove), _) => (
-                                        crate::i18n::tr(if self.removing {"Done"} else {"Kick"}).to_owned(), "", false, Some(CellTarget::Remove),
-                                    ),
-                                    _ => (String::new(), "", false, None),
+                                    (Some(InfoCell::Add), _) => (crate::i18n::tr("Add"), "", false),
+                                    (Some(InfoCell::Remove), _) => (crate::i18n::tr(if self.removing {"Done"} else {"Kick"}), "", false),
+                                    _ => ("", "", false),
                                 };
                                 cell.view(cx, ids!(badge)).set_visible(cx, marked);
-                                cell.label(cx, ids!(name)).set_text(cx, &name);
+                                cell.label(cx, ids!(name)).set_text(cx, name);
                                 cell.label(cx, ids!(note)).set_text(cx, note);
-                                targets.push(target);
+                                targets.push(kind);
                             }
                             self.rendered_cells.insert(widget.widget_uid(), targets);
                             widget
@@ -1607,7 +1676,7 @@ impl Widget for MobileChatInfo {
                         _ => {
                             let widget = list.item(cx, index, id!(Action));
                             let name = shown_name(&data.room.display());
-                            let nick = shown_name(self.owner.as_ref().map_or("", |owner| own_nickname(&data.members, owner)));
+                            let nick = &self.member_rows.as_ref().unwrap().nickname;
                             // The arrow promises that a tap leads somewhere.
                             widget.view(cx, ids!(chevron)).set_visible(cx, row != InfoRow::Name || data.can_rename);
                             let (title, value) = match row {
@@ -1756,6 +1825,14 @@ mod information_target_tests {
         let mut cx=Cx::new(Box::new(|_,_|{}));
         let mut info=new_panel(&mut cx);
         info.data=Some(ChatInfoData {can_invite:true,room:RoomNameId::empty(OwnedRoomId::try_from("!r:s").unwrap()),topic:String::new(),members,banned_members:HashSet::from([user("@carol:s")]),removable:HashSet::new(),can_rename:false,invited:HashSet::new(),mode:None});
+        draw_information(&mut info,&mut cx);
+        let names = info.member_rows.as_ref().unwrap().labels.as_ptr();
+        assert_eq!(info.last_avatar.len(), 5);
+        draw_information(&mut info,&mut cx);
+        assert_eq!(info.member_rows.as_ref().unwrap().labels.as_ptr(), names);
+        assert_eq!(info.last_avatar.len(), 5);
+        info.invalidate_members();
+        assert!(info.last_avatar.is_empty() && info.rendered_cells.is_empty());
         draw_information(&mut info,&mut cx);
         let list=info.view.portal_list(&mut cx,ids!(list));
         // What a cell shows: (shown at all, photo, tile, the tile's upright bar, badge, name, note).
