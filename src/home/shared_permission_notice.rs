@@ -869,7 +869,7 @@ impl SharedPermissionNotice {
             Err(code)=>{
                 // Nothing here depends on the service yet: wait for it without
                 // a warning and read once it is there.
-                if !manual && !self.concerned(){return;}
+                if !manual && !self.concerned(){self.timer=cx.start_timeout(2.0);return;}
                 let error=if crate::sliding_sync::token_expired(){PermissionFailure::from("matrix_authorization_required")}else{code.into()};
                 self.failed(cx,error);
                 return;
@@ -931,8 +931,8 @@ impl SharedPermissionNotice {
             else if self.retry.due(Instant::now()) {self.poll(cx,false);}
             else {self.arm_timer(cx);}
             self.sync_animation(cx);
+            if !active {self.room_allowances=RoomAllowances::default();self.render(cx);}
         }
-        if !active {self.room_allowances=RoomAllowances::default();self.render(cx);}
     }
     /// What some message offers changed. When the card on the message sent
     /// this notice's message again, this offer is gone too; when a newer read
@@ -1039,13 +1039,26 @@ impl SharedPermissionNoticeRef {
         let Some(mut this)=self.borrow_mut()else{return};
         let account=PermissionScope::capture();
         if this.account_scope!=account || this.room!=room || this.thread!=thread {
-            this.interrupt(cx);this.execution_busy=false;this.waiting=false;this.sync_animation(cx);this.room_allowances=RoomAllowances::default();this.original_request=None;this.execution_source=None;this.execution_thread_filter=false;this.tracked=false;this.identity.clear();this.account_scope=account;this.room=room.into();this.thread=thread.into();this.error.clear();this.failure=None;this.retry=PermissionRetry::default();this.dismissed_unknown.clear();this.execution_lines.clear();this.listed.clear();this.message.clear();this.resend=None;this.rows.clear();this.selected=0;this.seen.clear();this.last_decision=None;this.active=true;this.view.set_visible(cx,false);this.poll(cx,false);
-        }else if this.active && !this.loading {this.poll(cx,false);}
+            this.interrupt(cx);this.execution_busy=false;this.waiting=false;this.sync_animation(cx);this.room_allowances=RoomAllowances::default();this.original_request=None;this.execution_source=None;this.execution_thread_filter=false;this.tracked=false;this.identity.clear();this.account_scope=account;this.room=room.into();this.thread=thread.into();this.error.clear();this.failure=None;this.retry=PermissionRetry::default();this.dismissed_unknown.clear();this.execution_lines.clear();this.listed.clear();this.message.clear();this.resend=None;this.rows.clear();this.selected=0;this.seen.clear();this.last_decision=None;this.view.set_visible(cx,false);this.poll(cx,false);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hidden_room_binding_does_not_activate_or_schedule_a_permission_read() {
+        let mut cx=Cx::new(Box::new(|_,_|{}));
+        let widget=notice(&mut cx);
+        widget.set_active(&mut cx,false);
+        widget.set_room(&mut cx,"!room:x","$root");
+        let nonce=widget.borrow().unwrap().nonce;
+        widget.set_room(&mut cx,"!room:x","$root");
+        let n=widget.borrow().unwrap();
+        assert_eq!(n.nonce,nonce);
+        assert!(!n.active && !n.loading && n.timer.is_empty() && n.task.is_none());
+    }
+
     #[test]
     fn permission_read_failures_follow_work_in_the_selected_room() {
         let mut cx=Cx::new(Box::new(|_,_|{}));

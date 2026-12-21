@@ -1596,6 +1596,8 @@ pub struct RoomScreen {
     #[find] #[deref] view: View,
     #[find] #[live] agent_status: WidgetRef,
     #[rust] agent_status_drawn: bool,
+    #[rust] notice_selected: Option<bool>,
+    #[rust] notice_session: Option<(u64, u64, bool)>,
 
     /// The name and ID of the currently-shown room, if any.
     #[rust] room_name_id: Option<RoomNameId>,
@@ -1712,12 +1714,27 @@ impl Widget for RoomScreen {
         }
         let had_agent_status = self.has_agent_status(cx);
         let notice=self.agent_status.agent_runtime_notice(cx,ids!(agent_runtime_notice));
-        if let Some(app)=_scope.data.get::<crate::app::AppState>() {
-            let selected=app.selected_room.as_ref().is_some_and(|r|Some(r.room_id())==self.room_name_id.as_ref().map(|r|r.room_id()))
-                && matches!(app.selected_tab,crate::home::navigation_tab_bar::SelectedTab::Home | crate::home::navigation_tab_bar::SelectedTab::Space {..});
-            notice.set_active(cx,selected);
-            self.agent_status.shared_permission_notice(cx,ids!(shared_permission_notice)).set_active(cx,selected);
-            if !selected {self.agent_status_drawn = false;}
+        let permissions=self.agent_status.shared_permission_notice(cx,ids!(shared_permission_notice));
+        let selected=_scope.data.get::<crate::app::AppState>().map_or(self.notice_selected.unwrap_or(true),|app|
+            app.selected_room.as_ref().is_some_and(|r|Some(r.room_id())==self.room_name_id.as_ref().map(|r|r.room_id()))
+                && matches!(app.selected_tab,crate::home::navigation_tab_bar::SelectedTab::Home | crate::home::navigation_tab_bar::SelectedTab::Space {..}));
+        self.notice_selected=Some(selected);
+        let session=(crate::account_session::epoch(),crate::sliding_sync::client_revision(),crate::sliding_sync::token_expired() || crate::sliding_sync::account_changing());
+        if !selected || self.notice_session!=Some(session) {
+            notice.set_active(cx,false);
+            permissions.set_active(cx,false);
+            self.agent_status_drawn=false;
+        }
+        if selected && self.notice_session!=Some(session) {
+            let room=self.room_name_id.as_ref().map(|r|r.room_id().as_str()).unwrap_or("");
+            let thread=self.timeline_kind.as_ref().and_then(|k|k.thread_root_event_id()).map(|id|id.as_str()).unwrap_or("");
+            notice.set_room(cx,room);
+            permissions.set_room(cx,room,thread);
+            self.notice_session=Some(session);
+        }
+        if selected {
+            notice.set_active(cx,true);
+            permissions.set_active(cx,true);
         }
         // Continue polling while scrolled into history, but do not let stale
         // off-screen hit areas receive input. MouseUp still releases capture.
@@ -2303,8 +2320,6 @@ impl Widget for RoomScreen {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        self.agent_status.agent_runtime_notice(cx,ids!(agent_runtime_notice)).set_room(cx,self.room_name_id.as_ref().map(|r|r.room_id().as_str()).unwrap_or(""));
-        self.agent_status.shared_permission_notice(cx,ids!(shared_permission_notice)).set_room(cx,self.room_name_id.as_ref().map(|r|r.room_id().as_str()).unwrap_or(""),self.timeline_kind.as_ref().and_then(|k|k.thread_root_event_id()).map(|id|id.as_str()).unwrap_or(""));
         self.update_desktop_chat_header(cx);
         let available = cx.peek_walk_turtle(walk).size.x;
         self.layout_desktop_chat_info(cx, available);
@@ -4750,6 +4765,7 @@ impl RoomScreen {
 
         self.room_name_id = Some(room_name_id.clone());
         self.timeline_kind = Some(timeline_kind.clone());
+        self.notice_session = None;
         #[cfg(feature = "agent_chat")]
         crate::agent_access::room_roster::request(room_name_id.room_id());
         self.view.action_room_board(cx, ids!(actions_board)).select(cx,
@@ -4778,6 +4794,10 @@ impl RoomScreen {
         self.loading_pane(cx, ids!(loading_pane)).hide(cx);
         self.room_name_id = None;
         self.timeline_kind = None;
+        self.notice_selected = None;
+        self.notice_session = None;
+        self.agent_status.agent_runtime_notice(cx,ids!(agent_runtime_notice)).set_active(cx,false);
+        self.agent_status.shared_permission_notice(cx,ids!(shared_permission_notice)).set_active(cx,false);
         self.pinned_events.clear();
         self.is_loaded = false;
         self.restore.clear(cx);
