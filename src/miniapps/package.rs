@@ -39,13 +39,16 @@ pub struct Package {
     original: PathBuf,
     verified: Option<rinx_miniapp_catalog::VerifiedBundle>,
     snapshot: Option<std::sync::Arc<Snapshot>>,
+    #[cfg(unix)]
     stamps: Option<std::sync::Arc<(TreeStamp, TreeStamp)>>,
     builtin: Option<&'static crate::system_apps::PackedApp>,
 }
 // One saved bundle per UI thread. Directory entries are included so additions,
 // removals and replacements invalidate both the source and the frozen copy.
 // On systems without a change timestamp we keep full verification on open.
+#[cfg(unix)]
 type TreeStamp = BTreeMap<PathBuf, (bool, u64, std::time::SystemTime, u64, u64, i64, i64)>;
+#[cfg(unix)]
 thread_local! {
     static LAST_SAVED: std::cell::RefCell<Option<Package>> = const { std::cell::RefCell::new(None) };
 }
@@ -172,6 +175,7 @@ impl Package {
             original: root.to_owned(),
             verified: None,
             snapshot: snapshot.map(std::sync::Arc::new),
+            #[cfg(unix)]
             stamps: None,
             builtin: Some(app),
         })
@@ -182,6 +186,7 @@ impl Package {
         self.builtin.is_none_or(|app| app.has_bundle_assets())
     }
     pub(super) fn forget_saved() {
+        #[cfg(unix)]
         LAST_SAVED.with(|slot| slot.replace(None));
     }
     pub(super) fn load_saved(root: &Path, snapshots: &Path) -> Result<Self, String> {
@@ -203,9 +208,18 @@ impl Package {
         }
     }
     fn load_inner(root: &Path, snapshots: &Path, builtin: Option<&'static crate::system_apps::PackedApp>, verified: Option<rinx_miniapp_catalog::VerifiedBundle>) -> Result<Self, String> {
-        Self::freeze(root, snapshots, builtin, verified, None)
+        #[cfg(unix)]
+        return Self::freeze(root, snapshots, builtin, verified, None);
+        #[cfg(not(unix))]
+        Self::freeze(root, snapshots, builtin, verified)
     }
-    fn freeze(root: &Path, snapshots: &Path, builtin: Option<&'static crate::system_apps::PackedApp>, verified: Option<rinx_miniapp_catalog::VerifiedBundle>, before: Option<TreeStamp>) -> Result<Self, String> {
+    fn freeze(
+        root: &Path,
+        snapshots: &Path,
+        builtin: Option<&'static crate::system_apps::PackedApp>,
+        verified: Option<rinx_miniapp_catalog::VerifiedBundle>,
+        #[cfg(unix)] before: Option<TreeStamp>,
+    ) -> Result<Self, String> {
         std::fs::create_dir_all(snapshots).map_err(|e| e.to_string())?;
         // Freeze the admitted bytes. Source edits cannot change a running app's
         // kit, images or bindings after the user reviews its grants.
@@ -222,8 +236,6 @@ impl Package {
             Some(original) => Some(std::sync::Arc::new((original, stamp(root)?))),
             None => None,
         };
-        #[cfg(not(unix))]
-        let stamps = { let _ = before; None };
         let manifest = AppManifest::parse(
             &std::fs::read_to_string(root.join("manifest.json")).map_err(|e| e.to_string())?,
         )?;
@@ -306,6 +318,7 @@ impl Package {
             original,
             verified,
             snapshot: Some(std::sync::Arc::new(snapshot)),
+            #[cfg(unix)]
             stamps,
             builtin,
         })
