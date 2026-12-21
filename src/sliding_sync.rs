@@ -4697,6 +4697,66 @@ fn username_to_full_user_id(
 }
 
 
+const ROOM_METADATA_TTL: Duration = Duration::from_secs(180);
+
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+struct RoomMetadataChanges {
+    tags: bool,
+    power: bool,
+    members: bool,
+}
+impl RoomMetadataChanges {
+    fn observe(&mut self, kind: &str) {
+        match kind {
+            "m.tag" => self.tags = true,
+            "m.room.power_levels" => self.power = true,
+            "m.room.member" | "m.room.avatar" | "m.room.name" | "m.room.canonical_alias" => self.members = true,
+            "m.room.redaction" => *self = Self::all(),
+            _ => {}
+        }
+    }
+    fn all() -> Self { Self { tags: true, power: true, members: true } }
+
+    fn from_update(update: &matrix_sdk::sync::JoinedRoomUpdate) -> Self {
+        use matrix_sdk::sync::State;
+        let mut changed = Self::default();
+        changed.members = update.avatar_changes.as_ref().is_some_and(|changes| !changes.is_empty())
+            || !update.ambiguity_changes.is_empty();
+        let (State::Before(events) | State::After(events)) = &update.state;
+        for event in events {
+            if let Ok(Some(kind)) = event.get_field::<String>("type") { changed.observe(&kind); }
+        }
+        for event in &update.timeline.events {
+            if let Ok(Some(kind)) = event.raw().get_field::<String>("type") { changed.observe(&kind); }
+        }
+        for event in &update.account_data {
+            if let Ok(Some(kind)) = event.get_field::<String>("type") { changed.observe(&kind); }
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn room_metadata_reads_follow_state_not_message_traffic() {
+    let mut changes = RoomMetadataChanges::default();
+    for kind in ["m.room.message", "m.room.encrypted", "m.receipt", "m.typing"] {
+        changes.observe(kind);
+    }
+    assert_eq!(changes, RoomMetadataChanges::default());
+    changes.observe("m.tag");
+    assert!(changes.tags && !changes.power && !changes.members);
+    changes.observe("m.room.power_levels");
+    assert!(changes.power && !changes.members);
+    changes.observe("m.room.member");
+    assert_eq!(changes, RoomMetadataChanges::all());
+    for kind in ["m.room.avatar", "m.room.name", "m.room.canonical_alias"] {
+        let mut change = RoomMetadataChanges::default();
+        change.observe(kind);
+        assert!(change.members);
+    }
+}
+
 /// Info we store about a room received by the room list service.
 ///
 /// This struct is necessary in order for us to track the previous state
@@ -4707,6 +4767,9 @@ fn username_to_full_user_id(
 /// the room list service.
 #[derive(Clone)]
 struct RoomListServiceRoomInfo {
+    metadata_at: Instant,
+    heroes: Vec<matrix_sdk::RoomHero>,
+    notable_tags: (bool, bool),
     room_id: OwnedRoomId,
     state: RoomState,
     is_direct: bool,
@@ -4736,15 +4799,43 @@ impl RoomListServiceRoomInfo {
         current_user_id: &Option<OwnedUserId>,
         fetch_power_levels: bool,
     ) -> Self {
+        Self::refresh(room, current_user_id, fetch_power_levels, None, RoomMetadataChanges::all()).await
+    }
+
+    async fn refresh(
+        room: matrix_sdk::Room,
+        current_user_id: &Option<OwnedUserId>,
+        fetch_power_levels: bool,
+        previous: Option<&Self>,
+        mut changes: RoomMetadataChanges,
+    ) -> Self {
+        let now = Instant::now();
+        let previous = previous.filter(|old| old.room_id == room.room_id()
+            && old.state == RoomState::Joined && room.state() == RoomState::Joined
+            && now.duration_since(old.metadata_at) < ROOM_METADATA_TTL);
+        let heroes = room.clone_info().heroes().to_vec();
+        let notable_tags = (room.is_favourite(), room.is_low_priority());
+        let member_count = room.active_members_count();
+        let room_avatar = room.avatar_url();
+        if let Some(old) = previous {
+            changes.tags |= old.notable_tags != notable_tags;
+            changes.members |= old.heroes != heroes || old.member_count != member_count
+                || old.room_avatar != room_avatar || old.is_direct != (room.direct_targets_length() > 0);
+        }
+        // Joined-room DM state and cached display names already live in the SDK.
         // Parallelize fetching of independent room data.
         // Only joined rooms actually use tags and power levels.
         let (is_direct, tags, display_name, user_power_levels, inviter_info) = tokio::join!(
             room.is_direct(),
             async {
+                if !changes.tags && let Some(old) = previous { return Ok(old.tags.clone()); }
                 if room.state() == RoomState::Joined { room.tags().await } else { Ok(None) }
             },
             room.display_name(),
             async {
+                if !changes.power && let Some(levels) = previous.and_then(|old| old.user_power_levels) {
+                    return Some(levels);
+                }
                 if !fetch_power_levels || room.state() != RoomState::Joined { return None; }
                 let Some(user_id) = current_user_id else { return None; };
                 UserPowerLevels::from_room(&room, user_id.deref()).await
@@ -4764,6 +4855,9 @@ impl RoomListServiceRoomInfo {
         );
 
         Self {
+            metadata_at: previous.map_or(now, |old| old.metadata_at),
+            heroes,
+            notable_tags,
             room_id: room.room_id().to_owned(),
             state: room.state(),
             is_direct: is_direct.unwrap_or(false),
@@ -4778,11 +4872,15 @@ impl RoomListServiceRoomInfo {
             num_unread_messages: room.num_unread_messages(),
             num_unread_mentions: room.num_unread_mentions(),
             display_name: display_name.ok(),
-            room_avatar: room.avatar_url(),
-            avatar_members: if room.avatar_url().is_none() && !room.is_space() {
+            avatar_members: if room_avatar.is_some() || room.is_space() {
+                Vec::new()
+            } else if !changes.members && let Some(old) = previous {
+                old.avatar_members.clone()
+            } else {
                 room_avatar_member_profiles(&room).await
-            } else { Vec::new() },
-            member_count: room.active_members_count(),
+            },
+            room_avatar,
+            member_count,
             canonical_alias: room.canonical_alias(),
             alt_aliases: room.alt_aliases(),
             inviter_info,
@@ -4790,13 +4888,7 @@ impl RoomListServiceRoomInfo {
         }
     }
 
-    async fn from_room_ref(
-        room: &matrix_sdk::Room,
-        current_user_id: &Option<OwnedUserId>,
-        fetch_power_levels: bool,
-    ) -> Self {
-        Self::from_room(room.clone(), current_user_id, fetch_power_levels).await
-    }
+
 }
 
 /// Aborts all handles in parallel, then awaits each so their Drop chain
@@ -5356,7 +5448,48 @@ async fn room_list_service_loop(room_list_service: Arc<RoomListService>) -> Resu
     let current_user_id = current_user_id();
 
     pin_mut!(room_diff_stream);
-    while let Some(batch) = room_diff_stream.next().await {
+    let mut updates = room_list_service.client().subscribe_to_all_room_updates();
+    let mut fallback = tokio::time::interval(Duration::from_secs(2));
+    fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut cursor = 0usize;
+    loop {
+        // State and account data may arrive before or after a list diff, or
+        // without one. Apply them independently to the current indexed row.
+        let batch = tokio::select! {
+            batch = room_diff_stream.next() => match batch { Some(batch) => batch, None => break },
+            result = updates.recv() => {
+                match result {
+                    Ok(batch) => for (id, update) in &batch.joined {
+                        let changes = RoomMetadataChanges::from_update(update);
+                        if changes == RoomMetadataChanges::default() { continue; }
+                        let Some(index) = all_known_rooms.iter().position(|old| &old.room_id == id) else { continue };
+                        let old = &all_known_rooms[index];
+                        if old.state != RoomState::Joined || old.room.state() != old.state { continue; }
+                        let new = RoomListServiceRoomInfo::refresh(old.room.clone(), &current_user_id, true, Some(old), changes).await;
+                        update_room(old, &new, &room_list_service).await?;
+                        all_known_rooms.set(index, new);
+                    },
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        for old in all_known_rooms.iter_mut() { old.metadata_at = Instant::now() - ROOM_METADATA_TTL; }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+                continue;
+            }
+            _ = fallback.tick() => {
+                // Bound fallback work even when many quiet rooms expire together.
+                if !all_known_rooms.is_empty() {
+                    cursor = (cursor + 1) % all_known_rooms.len();
+                    let old = &all_known_rooms[cursor];
+                    if old.state == RoomState::Joined && old.room.state() == old.state && old.metadata_at.elapsed() >= ROOM_METADATA_TTL {
+                        let new = RoomListServiceRoomInfo::from_room(old.room.clone(), &current_user_id, true).await;
+                        update_room(old, &new, &room_list_service).await?;
+                        all_known_rooms.set(cursor, new);
+                    }
+                }
+                continue;
+            }
+        };
         // A batch that moves a room removes it and inserts it again: the UI applies such a
         // batch at once, so the room never vanishes. Others (the first load) still stream in.
         let moves_rooms = batch.iter().any(|diff| matches!(diff,
@@ -5481,7 +5614,7 @@ async fn room_list_service_loop(room_list_service: Arc<RoomListService>) -> Resu
                 }
                 VectorDiff::Set { index, value: changed_room } => {
                     if LOG_ROOM_LIST_DIFFS { log!("room_list: diff Set at {index}"); }
-                    let changed_room = RoomListServiceRoomInfo::from_room(changed_room.into_inner(), &current_user_id, true).await;
+                    let changed_room = RoomListServiceRoomInfo::refresh(changed_room.into_inner(), &current_user_id, true, all_known_rooms.get(index), RoomMetadataChanges::default()).await;
                     if let Some(old_room) = all_known_rooms.get(index) {
                         update_room(old_room, &changed_room, &room_list_service).await?;
                     } else {
@@ -5576,7 +5709,7 @@ async fn optimize_remove_then_add_into_update(
             if LOG_ROOM_LIST_DIFFS {
                 log!("Optimizing {remove_diff:?} + Insert({insert_index}) into Update for room {}", room.room_id);
             }
-            let new_room = RoomListServiceRoomInfo::from_room_ref(new_room.deref(), current_user_id, true).await;
+            let new_room = RoomListServiceRoomInfo::refresh(new_room.deref().clone(), current_user_id, true, Some(room), RoomMetadataChanges::default()).await;
             update_room(room, &new_room, room_list_service).await?;
             // Send order update for the insert
             enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(
@@ -5591,7 +5724,7 @@ async fn optimize_remove_then_add_into_update(
             if LOG_ROOM_LIST_DIFFS {
                 log!("Optimizing {remove_diff:?} + PushFront into Update for room {}", room.room_id);
             }
-            let new_room = RoomListServiceRoomInfo::from_room_ref(new_room.deref(), current_user_id, true).await;
+            let new_room = RoomListServiceRoomInfo::refresh(new_room.deref().clone(), current_user_id, true, Some(room), RoomMetadataChanges::default()).await;
             update_room(room, &new_room, room_list_service).await?;
             // Send order update for the push front
             enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(
@@ -5606,7 +5739,7 @@ async fn optimize_remove_then_add_into_update(
             if LOG_ROOM_LIST_DIFFS {
                 log!("Optimizing {remove_diff:?} + PushBack into Update for room {}", room.room_id);
             }
-            let new_room = RoomListServiceRoomInfo::from_room_ref(new_room.deref(), current_user_id, true).await;
+            let new_room = RoomListServiceRoomInfo::refresh(new_room.deref().clone(), current_user_id, true, Some(room), RoomMetadataChanges::default()).await;
             update_room(room, &new_room, room_list_service).await?;
             // Send order update for the push back
             enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(
