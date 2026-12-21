@@ -9,6 +9,61 @@ use makepad_widgets::{
 const MAX_SOURCE: usize = 16 * 1024;
 const MAX_DIAGRAMS: usize = 8;
 
+use article_makepad::content::PreviewImage;
+use std::{cell::RefCell, collections::VecDeque, rc::{Rc, Weak}};
+
+// The pinned renderer can discard all its entries at capacity. Keep the
+// chat working set (including failures) across both promotion and display.
+#[derive(Default)]
+struct DiagramCache {
+    entries: VecDeque<(String, Option<PreviewImage>)>,
+    bytes: usize,
+}
+impl DiagramCache {
+    fn get(&mut self, source: &str, render: impl FnOnce() -> Option<PreviewImage>) -> Option<PreviewImage> {
+        if source.len() > MAX_SOURCE { return None; }
+        if let Some(index) = self.entries.iter().position(|(key, _)| key == source) {
+            let entry = self.entries.remove(index).unwrap();
+            let image = entry.1.clone();
+            self.entries.push_back(entry);
+            return image;
+        }
+        let image = render();
+        let size = |key: &str, image: &Option<PreviewImage>| key.len() + image.as_ref().map_or(0, |i| i.png.len());
+        let bytes = size(source, &image);
+        const LIMIT: usize = 16 * 1024 * 1024;
+        if bytes <= LIMIT {
+            while self.entries.len() >= 32 || self.bytes + bytes > LIMIT {
+                let (key, evicted) = self.entries.pop_front().unwrap();
+                self.bytes -= size(&key, &evicted);
+            }
+            self.entries.push_back((source.to_owned(), image.clone()));
+            self.bytes += bytes;
+        }
+        image
+    }
+}
+thread_local! {
+    static DIAGRAMS: RefCell<DiagramCache> = RefCell::new(DiagramCache::default());
+}
+
+pub(super) fn preview(source: &str) -> Option<PreviewImage> {
+    DIAGRAMS.with_borrow_mut(|cache| cache.get(source, || article_makepad::diagram::render("mermaid", source).ok()))
+}
+
+/// Html replaces its Rc on edits and style reparses. A weak identity also
+/// remembers a negative scan without keeping the old document alive.
+pub(super) fn promote_once(scanned: &mut Weak<HtmlDoc>, doc: &mut Rc<HtmlDoc>) -> Option<usize> {
+    if scanned.as_ptr() == Rc::as_ptr(doc) { return None; }
+    let promoted = if Rc::get_mut(doc).is_some() || has_mermaid_block(doc) {
+        promote(Rc::make_mut(doc))
+    } else {
+        0
+    };
+    *scanned = Rc::downgrade(doc);
+    Some(promoted)
+}
+
 /// JIT PORT: whether `doc` still has a `<code class="language-mermaid">`
 /// block, the only thing [`promote`] rewrites. A promoted block's `<code>`
 /// becomes `<chatdiagram>`, so a fully promoted document answers false and a
@@ -83,12 +138,12 @@ pub(super) fn promote(doc: &mut HtmlDoc) -> usize {
             match &doc.nodes[i] {
                 HtmlNode::Attribute { .. } => (),
                 HtmlNode::Text { start, end, .. } => {
-                    source.push_str(&doc.decoded[*start..*end]);
-                    text_nodes.push(i);
-                    if source.len() > MAX_SOURCE {
+                    if end - start > MAX_SOURCE - source.len() {
                         plain = false;
                         break;
                     }
+                    source.push_str(&doc.decoded[*start..*end]);
+                    text_nodes.push(i);
                 }
                 _ => {
                     plain = false;
@@ -98,7 +153,7 @@ pub(super) fn promote(doc: &mut HtmlDoc) -> usize {
         }
         if !plain
             || text_nodes.is_empty()
-            || article_makepad::diagram::render("mermaid", &source).is_err()
+            || preview(&source).is_none()
         {
             // Invalid, incomplete, oversized or non-text blocks keep the full
             // normal code presentation. The shared renderer bounds and caches
@@ -171,6 +226,32 @@ mod tests {
                 article_makepad::content::unhex(text.split_once(':').unwrap().1)
             })
             .collect()
+    }
+
+    #[test]
+    fn document_identity_remembers_negative_scans_and_rechecks_replacements() {
+        let mut scanned = Weak::new();
+        let mut doc = Rc::new(parse(&html("not a diagram")));
+        assert_eq!(promote_once(&mut scanned, &mut doc), Some(0));
+        assert_eq!(promote_once(&mut scanned, &mut doc), None);
+        doc = Rc::new(parse(&html(GRAPHENE_OS.trim_end())));
+        let original = doc.clone();
+        assert_eq!(promote_once(&mut scanned, &mut doc), Some(1));
+        assert_eq!(promote_once(&mut scanned, &mut doc), None);
+        assert!(has_mermaid_block(&original));
+    }
+
+    #[test]
+    fn negative_entries_follow_lru_and_oversized_sources_do_not_displace_them() {
+        let mut cache = DiagramCache::default();
+        for i in 0..32 { cache.get(&i.to_string(), || None); }
+        assert!(cache.get("0", || panic!()).is_none());
+        cache.get("32", || None);
+        assert_eq!(cache.entries.len(), 32);
+        assert!(!cache.entries.iter().any(|(key, _)| key == "1"));
+        assert!(cache.get("0", || panic!()).is_none());
+        assert!(cache.get(&"x".repeat(MAX_SOURCE + 1), || panic!()).is_none());
+        assert_eq!(cache.entries.len(), 32);
     }
 
     #[test]

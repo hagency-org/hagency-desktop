@@ -167,7 +167,8 @@ script_mod! {
         span := mod.widgets.MatrixHtmlSpan { }
         a := mod.widgets.RobrixHtmlLink { }
         img := mod.widgets.InlineImage { }
-        chatdiagram := mod.widgets.MarkdownDiagram {
+        chatdiagram := #(ChatDiagram::register_widget(vm)) {
+            ..mod.widgets.MarkdownDiagram
             draw_selection +: {color: mod.widgets.RINX_TEXT_SELECTION_BG}
             // A diagram is a straight-alpha PNG whose clear texels are black,
             // and it is drawn downscaled: filtering mixes that black into the
@@ -831,6 +832,60 @@ impl Widget for MatrixHtmlSpan {
 }
 
 
+/// Chat diagrams use the same cached image as promotion and expose the
+/// decoded Mermaid source to TextFlow selection, including on PNG failure.
+#[derive(Script, ScriptHook, Widget)]
+struct ChatDiagram {
+    #[uid] uid: WidgetUid,
+    #[source] source: ScriptObjectRef,
+    #[walk] walk: Walk,
+    #[redraw] #[live] image: Image,
+    #[live] fallback: Label,
+    #[live] draw_selection: DrawQuad,
+    #[rust] selection: article_makepad::selection_slot::SelectionSlot,
+    #[rust] payload: String,
+    #[rust] plain: String,
+    #[rust] dimensions: Option<(f64, f64)>,
+}
+impl Widget for ChatDiagram {
+    fn set_text(&mut self, cx: &mut Cx, text: &str) {
+        if text == self.payload { return; }
+        self.dimensions = None;
+        self.payload.clear();
+        self.plain.clear();
+        self.fallback.set_text(cx, "Invalid diagram payload");
+        if text.len() > 33 * 1024 { return; }
+        self.payload.push_str(text);
+        let Some((language, source)) = text.split_once(':') else { return };
+        if article_makepad::content::unhex(language).as_deref() != Some("mermaid") { return; }
+        let Some(source) = article_makepad::content::unhex(source) else { return };
+        self.plain = source;
+        if let Some(image) = super::chat_mermaid::preview(&self.plain)
+            && self.image.load_png_from_data(cx, &image.png, 0).is_ok()
+        {
+            self.dimensions = Some((image.width as f64, image.height as f64));
+        } else {
+            self.fallback.set_text(cx, &self.plain);
+        }
+    }
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, mut walk: Walk) -> DrawStep {
+        let (step, area) = if let Some((width, height)) = self.dimensions {
+            let available = cx.turtle().inner_rect().size.x;
+            let ratio = if available >= 1.0 { (available / width).min(1.0) } else { 1.0 };
+            walk.width = Size::Fixed(width * ratio);
+            walk.height = Size::Fixed(height * ratio);
+            (self.image.draw_walk(cx, scope, walk), self.image.area())
+        } else {
+            (self.fallback.draw_walk(cx, scope, walk), self.fallback.area())
+        };
+        self.selection.register(scope, area, &self.plain);
+        if self.selection.selected(0, self.plain.len()) {
+            self.draw_selection.draw_abs(cx, area.rect(cx));
+        }
+        step
+    }
+}
+
 #[derive(ScriptHook, Script, Widget)]
 pub struct HtmlOrPlaintext {
     #[source] source: ScriptObjectRef,
@@ -838,6 +893,7 @@ pub struct HtmlOrPlaintext {
     /// Only full chat bodies opt in; previews remain non-interactive labels.
     #[live] selectable: bool,
     #[rust] mouse_selection: Option<MessageSelection>,
+    #[rust] scanned_doc: std::rc::Weak<makepad_html::HtmlDoc>,
 }
 
 struct MessageSelection {
@@ -929,21 +985,7 @@ impl Widget for HtmlOrPlaintext {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         if self.view(cx, ids!(html_view)).visible() {
             if let Some(mut html) = self.html(cx, ids!(html_view.html)).borrow_mut() {
-                // Html can reparse after style updates as well as message edits.
-                // Promote its view document just before drawing; body stays exact.
-                // JIT PORT: upstream Html keeps its document in an `Rc`, and
-                // its text flow holds a second handle between draws when the
-                // message ends in a max-lines ellipsis. Edit in place when this
-                // is the only handle; otherwise copy it, but only while a
-                // Mermaid block is still waiting to be promoted.
-                let unique = std::rc::Rc::get_mut(&mut html.doc).is_some();
-                let promoted = if unique || super::chat_mermaid::has_mermaid_block(&html.doc) {
-                    // `make_mut` copies only a shared document.
-                    super::chat_mermaid::promote(std::rc::Rc::make_mut(&mut html.doc))
-                } else {
-                    0
-                };
-                if promoted > 0 {
+                if super::chat_mermaid::promote_once(&mut self.scanned_doc, &mut html.doc).is_some_and(|n| n > 0) {
                     html.text_flow.clear_items();
                 }
             }
@@ -1156,15 +1198,32 @@ mod tests {
     }
 
     #[test]
+    fn chat_diagram_template_loads_the_promoted_image_and_keeps_selectable_source() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut html = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, { mod.widgets.MessageHtml {} });
+            let html = Html::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            html
+        });
+        let item = html.text_flow.item(&mut cx, id!(graph), id!(chatdiagram));
+        let source = "graph TD; A-->B; B-->C;";
+        let text = format!("{}:{}", article_makepad::content::hex("mermaid"), article_makepad::content::hex(source));
+        item.set_text(&mut cx, &text);
+        let diagram = item.borrow::<ChatDiagram>().expect("chat diagram template");
+        assert_eq!(diagram.plain, source);
+        assert!(diagram.dimensions.is_some());
+    }
+
+    #[test]
     fn plaintext_widget_exposes_document_semantics() {
         makepad_widgets::test_cx::on_test_cx(|| {
             let mut cx = makepad_widgets::test_cx::checkout_test_cx(|vm| {
                 makepad_widgets::script_mod(vm);
-                crate::theme::script_mod(vm);
-                crate::shared::styles::script_mod(vm);
-                crate::shared::avatar::script_mod(vm);
-                article_makepad::diagram_view::script_mod(vm);
-                script_mod(vm);
+                crate::app::register_widgets(vm);
             });
             let widget = cx.with_vm(|vm| {
                 let value = makepad_widgets::script_eval!(vm, {
