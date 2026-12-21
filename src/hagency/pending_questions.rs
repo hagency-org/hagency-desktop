@@ -140,9 +140,17 @@ pub struct QuestionAnswerSent {
     pub key: String,
     pub result: Result<(), String>,
 }
+pub fn changed(key: &str) -> PendingQuestionsChanged {
+    if let Some(entry) = get(key) {
+        PendingQuestionsChanged(crate::hagency::CardChange::message(&entry.room_id, &entry.card.trigger_event_id, &entry.card.thread_root))
+    } else {
+        super::run_controls::changed(key)
+    }
+}
+
 /// Posted whenever cards arrive or change, so open timelines repopulate.
-#[derive(Debug, Clone, Copy)]
-pub struct PendingQuestionsChanged;
+#[derive(Debug, Clone)]
+pub struct PendingQuestionsChanged(pub crate::hagency::CardChange);
 
 /// An event to try again: undecryptable so far, or from a sender device this
 /// client did not know yet.
@@ -192,7 +200,14 @@ pub fn attach(client: &Client) {
                 return;
             };
             if consider(generation, &client, &room, &value, info.as_ref()).await {
-                Cx::post_action(PendingQuestionsChanged);
+                let target = value["content"]["m.relates_to"]["event_id"].as_str()
+                    .filter(|_| value["content"]["m.relates_to"]["rel_type"] == "m.replace")
+                    .or_else(|| value["event_id"].as_str()).unwrap_or_default();
+                let mut change = changed(target);
+                if change.0.room.as_deref() != Some(room.room_id()) {
+                    change.0 = crate::hagency::CardChange::room(room.room_id().as_str());
+                }
+                Cx::post_action(change);
             }
         },
     );
@@ -209,8 +224,8 @@ pub fn attach(client: &Client) {
     crate::sliding_sync::spawn_async_task(async move {
         while current(generation) {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if expiry_changed(generation, now_ms()) {
-                Cx::post_action(PendingQuestionsChanged);
+            for change in expired_changes(generation, now_ms()).into_values() {
+                Cx::post_action(PendingQuestionsChanged(change));
             }
         }
     });
@@ -225,21 +240,28 @@ fn with_state<T>(generation: u64, f: impl FnOnce(&mut State) -> T) -> Option<T> 
     (state.generation == generation).then(|| f(&mut state))
 }
 
+#[cfg(test)]
 fn expiry_changed(generation: u64, now: u64) -> bool {
+    !expired_changes(generation, now).is_empty()
+}
+
+fn expired_changes(generation: u64, now: u64) -> BTreeMap<String, crate::hagency::CardChange> {
     with_state(generation, |state| {
-        let mut changed = false;
+        let mut changed = BTreeMap::new();
         for card in &mut state.cards {
             if card.card.state == CardState::Pending
                 && now >= card.card.expires_at_ms
                 && !card.expiry_notified
             {
                 card.expiry_notified = true;
-                changed = true;
+                let change = changed.entry(card.room_id.clone()).or_insert_with(|| crate::hagency::CardChange::room(&card.room_id));
+                change.events.push(card.card.trigger_event_id.clone());
+                if !card.card.thread_root.is_empty() { change.events.push(card.card.thread_root.clone()); }
             }
         }
         changed
     })
-    .unwrap_or(false)
+    .unwrap_or_default()
 }
 
 /// The homeserver the room's own Agents are on: the room's, else this user's.
@@ -441,7 +463,7 @@ async fn retry_with<F, Fut, N>(generation: u64, timeout: Duration, mut notify: N
 where
     F: Fn(Parked) -> Fut,
     Fut: std::future::Future<Output = bool>,
-    N: FnMut(),
+    N: FnMut(&str),
 {
     let due = with_state(generation, |state| {
         state.parked.retain(|p| p.since.elapsed() < PARKED_FOR);
@@ -450,12 +472,13 @@ where
     .unwrap_or_default();
     let mut attempts = stream::iter(due)
         .map(|parked| {
+            let room = parked.room_id.clone();
             let future = fetch(parked);
             async move {
                 if !current(generation) {
-                    return false;
+                    return None;
                 }
-                tokio::time::timeout(timeout, future).await.unwrap_or(false)
+                tokio::time::timeout(timeout, future).await.unwrap_or(false).then_some(room)
             }
         })
         .buffer_unordered(RETRY_CONCURRENCY);
@@ -464,13 +487,13 @@ where
         if !current(generation) {
             return false;
         }
-        if result {
+        if let Some(room) = result {
             // Make a recovered card visible immediately. Other attempts may
             // still be blocked for many batches of network timeouts, longer
             // than the recovered card has left for an answer. Reset holds
             // this same lock, so an old login cannot enqueue a notification
             // after a new login has replaced its state.
-            if with_state(generation, |_| notify()).is_none() {
+            if with_state(generation, |_| notify(&room)).is_none() {
                 return false;
             }
             changed = true;
@@ -483,7 +506,7 @@ async fn retry(client: &Client, generation: u64) -> bool {
     retry_with(
         generation,
         RETRY_TIMEOUT,
-        || Cx::post_action(PendingQuestionsChanged),
+        |room| Cx::post_action(PendingQuestionsChanged(crate::hagency::CardChange::room(room))),
         |parked| retry_event(client, generation, parked),
     )
     .await
@@ -1520,7 +1543,7 @@ mod tests {
             !retry_with(
                 generation,
                 RETRY_TIMEOUT,
-                || {},
+                |_| {},
                 |_| async { accept(generation, &value, Some(&unknown), false) }
             )
             .await
@@ -1541,7 +1564,7 @@ mod tests {
             retry_with(
                 generation,
                 RETRY_TIMEOUT,
-                || {},
+                |_| {},
                 |_| async { accept(generation, &value, Some(&known), false) }
             )
             .await
@@ -1573,7 +1596,7 @@ mod tests {
             retry_with(
                 generation,
                 RETRY_TIMEOUT,
-                || {},
+                |_| {},
                 |_| async { accept(generation, &original, Some(&known), false) }
             )
             .await
@@ -1599,7 +1622,7 @@ mod tests {
         let running = retry_with(
             old,
             RETRY_TIMEOUT,
-            || {},
+            |_| {},
             |_| async {
                 started.notify_one();
                 resume.notified().await;
@@ -1782,7 +1805,7 @@ mod tests {
             !retry_with(
                 generation,
                 RETRY_TIMEOUT,
-                || {},
+                |_| {},
                 |_| async { panic!("expired entries are not fetched") }
             )
             .await
@@ -1795,7 +1818,7 @@ mod tests {
             retry_with(
                 generation,
                 Duration::from_millis(20),
-                || {},
+                |_| {},
                 |p| {
                     let value = &value;
                     let known = &known;
@@ -1834,7 +1857,7 @@ mod tests {
         let running = retry_with(
             generation,
             Duration::from_secs(30),
-            || {
+            |_| {
                 notify.send(()).unwrap();
             },
             |p| {
@@ -1883,7 +1906,7 @@ mod tests {
             !retry_with(
                 old,
                 RETRY_TIMEOUT,
-                || {
+                |_| {
                     notifications.fetch_add(1, Ordering::SeqCst);
                 },
                 |_| async {

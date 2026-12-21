@@ -2,7 +2,6 @@ use makepad_widgets::*;
 use crate::shared::html_or_plaintext::HtmlOrPlaintextWidgetExt;
 use crate::hagency::{
     run_controls::{self, Entry},
-    pending_questions::PendingQuestionsChanged,
 };
 
 script_mod! {
@@ -126,13 +125,13 @@ impl Widget for AgentRunCard {
         if self.view.button(cx, ids!(buttons.restore)).clicked(actions)
             && run_controls::restore_draft(key)
         {
-            cx.action(PendingQuestionsChanged);
+            cx.action(run_controls::changed(key));
         }
         if stop || append {
             if let Some(request) = run_controls::request(key, stop) {
                 cx.action(request);
             }
-            cx.action(PendingQuestionsChanged);
+            cx.action(run_controls::changed(key));
         }
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {

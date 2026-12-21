@@ -85,41 +85,46 @@ fn claim_key(owner: &str, key: &Key, digest: &str) -> model::ApprovalClaimKey {
 
 /// Original event contents only. Edited bodies, local echoes and arbitrary
 /// agent registrations cannot establish approval authority.
-pub fn ingest(client: &Client, room: &RoomId, event: &EventTimelineItem) {
+pub fn ingest_batch<'a>(client: &Client, room: &RoomId, events: impl Iterator<Item = &'a EventTimelineItem>) {
+    // Status events and conflicting aliases can change other requests in this room.
+    let mut changed = false;
+    for event in events {
+        changed |= ingest(client, room, event);
+    }
+    if changed {
+        makepad_widgets::Cx::post_action(ApprovalStateChanged { room: room.to_owned() });
+    }
+}
+
+fn ingest(client: &Client, room: &RoomId, event: &EventTimelineItem) -> bool {
     if !crate::matrix_context::is_current(client) {
-        return;
+        return false;
     }
     let Some(owner) = client.user_id() else {
-        return;
+        return false;
     };
     let Some(event_id) = event.event_id() else {
-        return;
+        return false;
     };
     let Some(content) = event
         .original_json()
         .and_then(|raw| raw.get_field::<Value>("content").ok())
         .flatten()
     else {
-        return;
+        return false;
     };
     let mut state = STATE.lock().unwrap();
     if state.owner.as_deref() != Some(owner) {
-        return;
+        return false;
     }
-    let changed = ingest_original(
+    ingest_original(
         &mut state,
         room,
         event_id,
         event.sender(),
         &content,
         current_unix_time_millis(),
-    );
-    drop(state);
-    if changed {
-        makepad_widgets::Cx::post_action(ApprovalStateChanged {
-            room: room.to_owned(),
-        });
-    }
+    )
 }
 
 fn ingest_original(

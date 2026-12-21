@@ -25,3 +25,28 @@ mod approvals;
 pub(crate) mod permission_failure;
 
 pub mod work_review;
+
+/// A card can be shown on the triggering message and on its thread root.
+#[derive(Clone, Debug, Default)]
+pub struct CardChange {
+    pub room: Option<matrix_sdk::ruma::OwnedRoomId>,
+    pub events: Vec<String>,
+}
+impl CardChange {
+    pub fn room(room: &str) -> Self {
+        Self { room: room.try_into().ok(), events: Vec::new() }
+    }
+    pub fn message(room: &str, event: &str, root: &str) -> Self {
+        let mut change = Self::room(room);
+        if !event.is_empty() {
+            change.events.push(event.to_owned());
+            if !root.is_empty() && root != event {
+                change.events.push(root.to_owned());
+            }
+        }
+        change
+    }
+    pub fn matches(&self, room: &matrix_sdk::ruma::RoomId) -> bool {
+        self.room.as_deref().is_none_or(|id| id == room)
+    }
+}

@@ -72,8 +72,8 @@ pub fn agents_of(content: &Value) -> Option<Vec<&matrix_sdk::ruma::UserId>> {
 
 /// What some message offers changed: the cards on the messages are drawn
 /// again.
-#[derive(Clone, Copy, Debug)]
-pub struct ResendOffersChanged;
+#[derive(Debug, Clone)]
+pub struct ResendOffersChanged(pub crate::hagency::CardChange);
 
 /// The Agent a row is about, when the server names it.
 pub fn row_agent(row: &Value) -> Option<&str> {
@@ -413,7 +413,7 @@ fn read_own_scope(room: String, event: String) {
         let Ok(Ok(value)) = tokio::time::timeout(Duration::from_secs(30), read).await else { return };
         // A missing list is not a fresh empty one.
         if value["approvals"].is_array() && merge_message_read(&service.identity(), &room, &event, &value) {
-            makepad_widgets::Cx::post_action(ResendOffersChanged);
+            makepad_widgets::Cx::post_action(ResendOffersChanged(crate::hagency::CardChange::message(&room, &event, "")));
         }
     });
 }

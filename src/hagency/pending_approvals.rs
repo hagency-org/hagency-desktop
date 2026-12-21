@@ -183,11 +183,12 @@ pub struct PendingApprovalsUpdate {
 }
 /// Posted by the app after a poll changed the pending set, so open timelines
 /// re-populate the messages that carry a request.
-#[derive(Debug, Clone, Copy)]
-pub struct PendingApprovalsChanged;
+#[derive(Debug, Clone)]
+pub struct PendingApprovalsChanged(pub crate::hagency::CardChange);
 /// Posted from a decide task once the server answered.
 #[derive(Debug)]
 pub struct PendingApprovalDecided {
+    pub change: crate::hagency::CardChange,
     pub id: String,
     pub decision: String,
     pub result: Result<(), String>,
@@ -333,6 +334,7 @@ pub fn apply_local(cx: &mut Cx, update: &LocalApprovalsUpdate) -> bool {
         let after = shape(fresh.iter());
         state.rows.retain(|p| !p.is_local());
         state.rows.extend(fresh);
+        notify_changes(cx, &before, &after);
         (before != after, state.take_announcements(now))
     };
     announce(cx, new);
@@ -366,10 +368,27 @@ fn open_rows(value: &Value, now: u64) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// What the cards show of a set of requests: which ones, and whether each can
-/// be decided yet (the encrypted details may still be on their way).
-fn shape<'a>(rows: impl Iterator<Item = &'a PendingApproval>) -> Vec<(String, bool)> {
-    rows.map(|p| (p.id().to_owned(), p.can_decide())).collect()
+pub fn approval_change(row: &Value) -> crate::hagency::CardChange {
+    let a = &row["approval"];
+    crate::hagency::CardChange::message(a["roomId"].as_str().unwrap_or_default(),
+        a["eventId"].as_str().unwrap_or_default(), a["threadRoot"].as_str().unwrap_or_default())
+}
+
+fn notify_changes(cx: &mut Cx, before: &HashSet<ApprovalShape>, after: &HashSet<ApprovalShape>) {
+    if before == after { return; }
+    let mut rooms = HashMap::new();
+    for (_, _, room, event, root) in before.symmetric_difference(after) {
+        let change = rooms.entry(room).or_insert_with(|| crate::hagency::CardChange::room(room));
+        change.events.extend([event, root].into_iter().filter(|id| !id.is_empty()).cloned());
+    }
+    for change in rooms.into_values() {
+        cx.action(PendingApprovalsChanged(change));
+    }
+}
+
+type ApprovalShape = (String, bool, String, String, String);
+fn shape<'a>(rows: impl Iterator<Item = &'a PendingApproval>) -> HashSet<ApprovalShape> {
+    rows.map(|p| (p.id().to_owned(), p.can_decide(), p.room_id().into(), p.event_id().into(), p.thread_root().into())).collect()
 }
 
 /// Record a poll answer. Returns true when the pending set changed, so callers
@@ -388,6 +407,7 @@ pub fn apply(cx: &mut Cx, update: &PendingApprovalsUpdate) -> bool {
         // The local Agents' requests come from their own reads.
         state.rows.retain(PendingApproval::is_local);
         state.rows.extend(rows);
+        notify_changes(cx, &before, &after);
         (before != after, state.take_announcements(now))
     };
     announce(cx, new);
@@ -463,6 +483,7 @@ pub fn decide(row: &Value, decision: &str) -> bool {
         }
         state.record(&id, LocalDecision::Sending(decision.to_owned()), now_ms());
     }
+    let change = approval_change(row);
     let decision = decision.to_owned();
     let service = crate::hagency::backend::Service::for_current();
     crate::sliding_sync::spawn_async_task(async move {
@@ -490,7 +511,7 @@ pub fn decide(row: &Value, decision: &str) -> bool {
                 .map(|_| ()),
             (Err(error), _) => Err(error),
         };
-        Cx::post_action(PendingApprovalDecided { id, decision, result });
+        Cx::post_action(PendingApprovalDecided { change, id, decision, result });
     });
     true
 }
@@ -824,7 +845,7 @@ mod tests {
         assert!(!has_pending_in_scope("me", "!a:x", "$other"));
         assert!(!has_pending_in_scope("other-account", "!a:x", "$root"));
         assert!(!has_pending_in_scope("me", "!other:x", "$root"));
-        apply_decided(&PendingApprovalDecided { id: "sap_a".into(), decision: "deny".into(), result: Ok(()) });
+        apply_decided(&PendingApprovalDecided { change: Default::default(), id: "sap_a".into(), decision: "deny".into(), result: Ok(()) });
         assert_eq!((count_for_room(&a), total()), (0, 0), "a sent decision no longer counts as pending");
         assert!(!has_pending_in_scope("me", "!a:x", "$root"));
         assert_eq!(for_event(&a, "$reply", false).unwrap().local, LocalDecision::Sent("deny".into()));
@@ -852,7 +873,7 @@ mod tests {
         assert!(!apply(&mut cx, &answer(vec![row("sap_new", "!a:x", "$reply", true)])));
         assert_eq!(for_event(&a, "$reply", false).unwrap().local, LocalDecision::Sending("approve_once".into()));
         assert_eq!(total(), 0);
-        apply_decided(&PendingApprovalDecided { id: "sap_new".into(), decision: "approve_once".into(), result: Ok(()) });
+        apply_decided(&PendingApprovalDecided { change: Default::default(), id: "sap_new".into(), decision: "approve_once".into(), result: Ok(()) });
         assert_eq!(local_decision("sap_new"), LocalDecision::Sent("approve_once".into()));
         // Once used, the request leaves the list; the next one is a new request.
         assert!(merge_room("me", "!a:x", &json!({"approvals":[row("sap_next", "!a:x", "$reply", true)]}), true));
@@ -860,7 +881,7 @@ mod tests {
         assert_eq!((next.id(), next.local.clone()), ("sap_next", LocalDecision::None));
         assert_eq!(local_decision("sap_new"), LocalDecision::Sent("approve_once".into()));
         // A failed send makes the request answerable again.
-        apply_decided(&PendingApprovalDecided { id: "sap_next".into(), decision: "deny".into(), result: Err("approval_expired".into()) });
+        apply_decided(&PendingApprovalDecided { change: Default::default(), id: "sap_next".into(), decision: "deny".into(), result: Err("approval_expired".into()) });
         assert!(matches!(local_decision("sap_next"), LocalDecision::Failed(..)));
         forget_identity();
     }

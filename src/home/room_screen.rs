@@ -1571,6 +1571,23 @@ pub(crate) fn index_of_event(
         .map(|position| max_idx.saturating_sub(position).saturating_sub(1))
 }
 
+fn invalidate_cards(
+    change: &crate::hagency::CardChange, room: &RoomId, drawn: &mut RangeSet<usize>,
+    locate: impl Fn(&str) -> Option<usize>,
+) -> bool {
+    if !change.matches(room) { return false; }
+    if change.events.is_empty() {
+        drawn.clear();
+        return true;
+    }
+    let mut found = false;
+    for index in change.events.iter().filter_map(|id| locate(id)) {
+        drawn.remove(index..index + 1);
+        found = true;
+    }
+    found
+}
+
 /// The main widget that displays a single Matrix room.
 #[derive(Script, Widget)]
 pub struct RoomScreen {
@@ -1983,7 +2000,9 @@ impl Widget for RoomScreen {
                     }
                 }
 
-                if matches!(action.downcast_ref::<crate::agent_access::AgentAccessAction>(), Some(crate::agent_access::AgentAccessAction::Changed)) {
+                if let Some(crate::agent_access::AgentAccessAction::Changed(room)) = action.downcast_ref::<crate::agent_access::AgentAccessAction>()
+                    && (room.is_none() || room.as_ref() == self.room_id())
+                {
                     if let Some(tl)=self.tl_state.as_mut() {tl.profile_drawn_since_last_update.clear();tl.content_drawn_since_last_update.clear();}
                     self.view.redraw(cx);
                 }
@@ -2011,16 +2030,20 @@ impl Widget for RoomScreen {
                 // Shared-execution requests and Agent questions arrive and resolve
                 // outside the timeline: re-populate so their cards appear, update and
                 // disappear in place.
-                if action.downcast_ref::<crate::hagency::pending_approvals::PendingApprovalsChanged>().is_some()
-                    || action.downcast_ref::<crate::hagency::pending_approvals::PendingApprovalDecided>().is_some()
-                    || action.downcast_ref::<crate::hagency::pending_questions::PendingQuestionsChanged>().is_some()
-                    || action.downcast_ref::<crate::hagency::resend_offers::ResendOffersChanged>().is_some()
-                    || action.downcast_ref::<crate::sliding_sync::SendAgainFailed>().is_some()
+                let failed = action.downcast_ref::<crate::sliding_sync::SendAgainFailed>()
+                    .map(|a| crate::hagency::CardChange::message(a.room_id.as_str(), a.event_id.as_str(), ""));
+                let change = action.downcast_ref::<crate::hagency::pending_approvals::PendingApprovalsChanged>().map(|a| &a.0)
+                    .or_else(|| action.downcast_ref::<crate::hagency::pending_approvals::PendingApprovalDecided>().map(|a| &a.change))
+                    .or_else(|| action.downcast_ref::<crate::hagency::pending_questions::PendingQuestionsChanged>().map(|a| &a.0))
+                    .or_else(|| action.downcast_ref::<crate::hagency::resend_offers::ResendOffersChanged>().map(|a| &a.0))
+                    .or(failed.as_ref());
+                if let Some(change) = change && let Some(tl) = self.tl_state.as_mut()
+                    && invalidate_cards(change, tl.kind.room_id(), &mut tl.content_drawn_since_last_update, |id| {
+                        let event = <&EventId>::try_from(id).ok()?;
+                        index_of_event(&tl.items, event, tl.items.len(), tl.items.len())
+                    })
                 {
-                    if let Some(tl) = self.tl_state.as_mut() {
-                        tl.content_drawn_since_last_update.clear();
-                        self.view.redraw(cx);
-                    }
+                    self.view.redraw(cx);
                 }
                 // Handle the outcome of sending an agent-chat approval verdict.
                 #[cfg(feature = "agent_chat")]
@@ -4984,7 +5007,7 @@ impl RoomScreen {
                     enqueue_popup_notification(crate::i18n::tr("This message can no longer be sent again."), PopupKind::Error, Some(5.0));
                 }
                 // The notice at the end of the timeline offers the same message.
-                cx.action(crate::hagency::resend_offers::ResendOffersChanged);
+                cx.action(crate::hagency::resend_offers::ResendOffersChanged(crate::hagency::CardChange::message(&room, event_id.as_str(), "")));
             }
             tl.content_drawn_since_last_update.remove(details.item_id .. details.item_id + 1);
             self.view.portal_list(cx, ids!(timeline.list)).redraw(cx);
@@ -5004,7 +5027,7 @@ impl RoomScreen {
             };
             if crate::hagency::pending_approvals::decide(&pending.row, decision) {
                 // The notice at the end of the timeline shows the same request.
-                cx.action(crate::hagency::pending_approvals::PendingApprovalsChanged);
+                cx.action(crate::hagency::pending_approvals::PendingApprovalsChanged(crate::hagency::pending_approvals::approval_change(&pending.row)));
             }
             tl.content_drawn_since_last_update.remove(details.item_id .. details.item_id + 1);
             self.view.portal_list(cx, ids!(timeline.list)).redraw(cx);
@@ -9440,6 +9463,20 @@ mod agent_chat_selection_tests;
 mod desktop_information_columns_tests {
     use super::*;
     use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+
+    #[test]
+    fn card_changes_target_the_trigger_and_root_only_in_their_room() {
+        let room = matrix_sdk::ruma::room_id!("!room:test");
+        let mut drawn = RangeSet::new();
+        drawn.insert(0..4);
+        let change = crate::hagency::CardChange::message(room.as_str(), "$event", "$root");
+        assert!(!invalidate_cards(&change, matrix_sdk::ruma::room_id!("!other:test"), &mut drawn, |_| panic!()));
+        assert!(invalidate_cards(&change, room, &mut drawn, |id| Some(if id == "$event" { 1 } else { 3 })));
+        assert!(drawn.contains(&0) && drawn.contains(&2));
+        assert!(!drawn.contains(&1) && !drawn.contains(&3));
+        assert!(invalidate_cards(&Default::default(), room, &mut drawn, |_| panic!()));
+        assert!(drawn.is_empty());
+    }
 
     #[test]
     fn message_background_elision_respects_marker_animation_and_page_opacity() {

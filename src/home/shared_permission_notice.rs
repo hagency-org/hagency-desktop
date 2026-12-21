@@ -565,7 +565,7 @@ impl SharedPermissionNotice {
             self.render(cx);
             return;
         }
-        cx.action(resend_offers::ResendOffersChanged);
+        cx.action(resend_offers::ResendOffersChanged(crate::hagency::CardChange::message(&self.room,&resend.event,"")));
         self.render(cx);
         // The new message has rows of its own: read them soon.
         if self.active {self.retry.sooner(Instant::now()+Duration::from_millis(500));self.arm_timer(cx);}
@@ -911,11 +911,11 @@ impl SharedPermissionNotice {
                 let changed=resend_offers::merge_read(&self.identity,&self.room,&self.thread,value);
                 let room=self.room.clone();
                 self.read_status(value,|event|crate::hagency::run_controls::stopped(&room,event));
-                if changed {cx.action(resend_offers::ResendOffersChanged);}
+                if changed {cx.action(resend_offers::ResendOffersChanged(crate::hagency::CardChange::room(&self.room)));}
                 if self.thread.is_empty() {resend_offers::read_own_scopes(&self.room);}
                 // The cards on the messages read the same requests.
                 if crate::hagency::pending_approvals::merge_room(&self.identity,&self.room,value,self.active){
-                    cx.action(crate::hagency::pending_approvals::PendingApprovalsChanged);
+                    cx.action(crate::hagency::pending_approvals::PendingApprovalsChanged(crate::hagency::CardChange::room(&self.room)));
                 }
                 self.render(cx);
                 self.arm_timer(cx);
@@ -951,7 +951,7 @@ impl SharedPermissionNotice {
         let id=row["approval"]["id"].as_str().unwrap_or_default().to_owned();
         if crate::hagency::pending_approvals::decide(row,decision) {
             self.last_decision=Some((id,decision.to_owned()));
-            cx.action(crate::hagency::pending_approvals::PendingApprovalsChanged);
+            cx.action(crate::hagency::pending_approvals::PendingApprovalsChanged(crate::hagency::pending_approvals::approval_change(row)));
             self.render(cx);
         }
     }
@@ -977,8 +977,8 @@ impl Widget for SharedPermissionNotice {
                     // A failed read keeps its own schedule.
                     if self.active && !self.loading {self.retry.sooner(Instant::now()+Duration::from_millis(500));self.arm_timer(cx);}
                 }
-                if action.downcast_ref::<PendingApprovalsChanged>().is_some(){self.render(cx);}
-                if action.downcast_ref::<resend_offers::ResendOffersChanged>().is_some(){
+                if action.downcast_ref::<PendingApprovalsChanged>().is_some_and(|a|a.0.room.as_ref().is_none_or(|r|r.as_str()==self.room)){self.render(cx);}
+                if action.downcast_ref::<resend_offers::ResendOffersChanged>().is_some_and(|a|a.0.room.as_ref().is_none_or(|r|r.as_str()==self.room)){
                     self.offers_changed(cx);
                     // A timeline here may have read a message for an Agent
                     // that the room's read leaves out: its own scope is read.

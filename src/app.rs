@@ -519,13 +519,11 @@ impl MatchEvent for App {
             }
             if let Some(update) = action.downcast_ref::<crate::hagency::pending_approvals::PendingApprovalsUpdate>() {
                 if crate::hagency::pending_approvals::apply(cx, update) {
-                    cx.action(crate::hagency::pending_approvals::PendingApprovalsChanged);
                     self.ui.redraw(cx);
                 }
             }
             if let Some(update) = action.downcast_ref::<crate::hagency::pending_approvals::LocalApprovalsUpdate>() {
                 if crate::hagency::pending_approvals::apply_local(cx, update) {
-                    cx.action(crate::hagency::pending_approvals::PendingApprovalsChanged);
                     self.ui.redraw(cx);
                 }
             }
@@ -547,7 +545,7 @@ impl MatchEvent for App {
             if let Some(sent) = action.downcast_ref::<crate::hagency::run_controls::Sent>()
                 && crate::hagency::run_controls::sent(sent)
             {
-                cx.action(crate::hagency::pending_questions::PendingQuestionsChanged);
+                cx.action(crate::hagency::run_controls::changed(sent.key()));
                 self.ui.redraw(cx);
             }
             if let Some(request) = action.downcast_ref::<crate::hagency::pending_questions::QuestionAnswerRequested>() {
@@ -563,7 +561,7 @@ impl MatchEvent for App {
                         Some(8.0),
                     );
                 }
-                cx.action(crate::hagency::pending_questions::PendingQuestionsChanged);
+                cx.action(crate::hagency::pending_questions::changed(&sent.key));
                 self.ui.redraw(cx);
             }
             if action.downcast_ref::<crate::hagency::pending_questions::PendingQuestionsChanged>().is_some() {
@@ -731,7 +729,7 @@ impl MatchEvent for App {
             if let Some(action) = action.downcast_ref::<AgentAccessAction>() {
                 let modal = self.ui.modal(cx, ids!(agent_access_modal));
                 self.ui.agent_access_panel(cx, ids!(agent_access_modal.content)).action(cx, modal, action, &self.app_state.agent_access);
-                if matches!(action, AgentAccessAction::Changed) {self.persist_runtime_state(cx, "agent access");cx.redraw_all();}
+                if matches!(action, AgentAccessAction::Changed(_)) {self.persist_runtime_state(cx, "agent access");cx.redraw_all();}
             }
             if let Some(action) = action.downcast_ref::<crate::home::new_room_dialog::NewRoomAction>() {
                 use crate::home::new_room_dialog::NewRoomDialogWidgetRefExt;
