@@ -355,6 +355,9 @@ pub(super) enum RuntimeError {
     Stopped,
 }
 pub(super) const STORAGE_UNAVAILABLE: &str = "storage_unavailable";
+const AGENT_EMPTY_REPLY: &str = "agent_empty_reply";
+const AGENT_REPLY_TOO_LARGE: &str = "agent_reply_too_large";
+const MAX_REPLY_BYTES: usize = 65_536;
 fn server_storage_unavailable(status: u16, code: &str) -> bool {
     status == 503 && code == STORAGE_UNAVAILABLE
 }
@@ -3476,6 +3479,10 @@ async fn run_turn<T: Transport>(
         Err(codex::Error::Failed)=>{if let Some(controls) = &controls { controls.finish(crate::agent_run_controls::State::Failed); } provider.stop().await.map_err(|_|RuntimeError::Provider)?;return Ok(Some(Finish::Failed));},
         Err(error)=>Err(provider_failure("agent_turn_result", &error)),
     }};
+    let resolved_reply = match &result {
+        Ok(Ok(completed)) => Some(resolve_turn_reply(completed)),
+        _ => None,
+    };
     if let Some(controls) = &controls {
         if !matches!(tokio::time::timeout(Duration::from_secs(30),
             controls.flush_messages(transport, lease, config, &prepared, cancel)).await, Ok(Ok(())))
@@ -3483,21 +3490,25 @@ async fn run_turn<T: Transport>(
             tracing::warn!(code = "agent_message_delivery_pending", "Native messages remain in encrypted local custody");
         }
         use crate::agent_run_controls::State;
-        controls.finish(match &result {
-            Ok(Ok(completed)) if completed.status == codex::TurnStatus::Interrupted => {
+        controls.finish(match (&result, &resolved_reply) {
+            (Ok(Ok(completed)), Some(Ok(_))) if completed.status == codex::TurnStatus::Interrupted => {
                 State::Interrupted
             }
-            Ok(Ok(_)) => State::Completed,
-            Ok(Err(_)) => State::Failed,
-            Err(_) => State::Unknown,
+            (Ok(Ok(_)), Some(Ok(_))) => State::Completed,
+            (Ok(Err(_)), _) => State::Failed,
+            _ => State::Unknown,
         });
     }
-    let retain = matches!(&result, Ok(Ok(completed)) if completed.usage.is_reported())
+    let retain = matches!((&result, &resolved_reply), (Ok(Ok(completed)), Some(Ok(_))) if completed.usage.is_reported())
         && provider.session.can_continue();
     // Failed/cancelled/unknown work never enters the idle-session cache.
     if !retain { provider.stop().await.map_err(|_| RuntimeError::Provider)?; }
-    let completed = match result? {
-        Ok(completed) => completed,
+    let reply = match result? {
+        Ok(_) => match resolved_reply {
+            Some(Ok(reply)) => reply,
+            Some(Err(error)) => return Err(error),
+            None => return Err(RuntimeError::Execution(AGENT_EMPTY_REPLY)),
+        },
         Err(reason) => {
             local(ledger.persist_no_provider_reply(
                 owner,
@@ -3508,21 +3519,13 @@ async fn run_turn<T: Transport>(
             return Ok(None);
         }
     };
-    let reply = if completed.status == codex::TurnStatus::Interrupted && completed.text.is_empty() {
-        "⏹️ 本次运行已停止。"
-    } else {
-        &completed.text
-    };
-    if reply.is_empty() || reply.len() > 65_536 {
-        return Err(RuntimeError::Profile);
-    }
     // Like shared Agents, a chat reply is only the answer. Turn usage and the
     // Agent budget stay in the ledger and the owner's Agent limits page.
     local(ledger.persist_execution_reply(
         owner,
         &prepared.dispatch.id,
         &prepared.execution_id,
-        reply,
+        &reply,
     ))?;
     if retain {
         sessions.retain(session_key, provider, provider_custody::Anchor {
@@ -3716,6 +3719,79 @@ async fn send_reply<T: Transport>(
 fn uses_room_prompt(credential_ref: &str, owner: &str, scope: &Scope, input: &str) -> bool {
     !(runtime::kind(credential_ref) == runtime::Kind::Claude
         && hagency_agent_local::runtime::owner_command(owner, scope, input))
+}
+
+fn format_denied_tool_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("antigravity.")
+        .or_else(|| trimmed.strip_prefix("claude."))
+        .or_else(|| trimmed.strip_prefix("codex."))
+        .or_else(|| trimmed.strip_prefix("octos."))
+        .unwrap_or(trimmed);
+    stripped
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(64)
+        .collect()
+}
+
+pub(super) fn denied_tools_reply(denied_tools: &[String]) -> String {
+    const MAX_DISPLAY: usize = 5;
+    let mut names: Vec<String> = Vec::new();
+    for raw in denied_tools {
+        let name = format_denied_tool_name(raw);
+        if !name.is_empty() && !names.iter().any(|existing| existing == &name) {
+            names.push(name);
+        }
+    }
+    let summary = if names.is_empty() {
+        "tool action".to_owned()
+    } else if names.len() <= MAX_DISPLAY {
+        names.join(", ")
+    } else {
+        let overflow = names.len() - MAX_DISPLAY;
+        format!("{} (+{overflow} more)", names[..MAX_DISPLAY].join(", "))
+    };
+    format!(
+        "⏸️ The Agent did not reply because its tool permission policy blocked: {summary}. Update this Agent's tool permissions if you want to allow these actions.\n本次请求未获得回复，因权限策略拦截了工具调用：{summary}。如需允许执行，请在 Agent 设置中调整工具权限。"
+    )
+}
+
+fn resolve_turn_reply(completed: &codex::Completed) -> Result<String, RuntimeError> {
+    if completed.status == codex::TurnStatus::Interrupted && completed.text.is_empty() {
+        return Ok("⏹️ 本次运行已停止。".to_owned());
+    }
+    if completed.text.is_empty() {
+        if !completed.denied_tools.is_empty() {
+            tracing::info!(
+                code = "agent_turn_tools_denied",
+                denied_tools = ?completed.denied_tools,
+                tool_requests = completed.tool_requests,
+                tool_returns = completed.tool_returns,
+                "Agent turn ended without assistant text after tool permission denial"
+            );
+            return Ok(denied_tools_reply(&completed.denied_tools));
+        }
+        tracing::warn!(
+            code = AGENT_EMPTY_REPLY,
+            status = ?completed.status,
+            tool_requests = completed.tool_requests,
+            tool_returns = completed.tool_returns,
+            elapsed_seconds = completed.elapsed_seconds,
+            "Agent turn completed without a text reply"
+        );
+        return Err(RuntimeError::Execution(AGENT_EMPTY_REPLY));
+    }
+    if completed.text.len() > MAX_REPLY_BYTES {
+        tracing::warn!(
+            code = AGENT_REPLY_TOO_LARGE,
+            reply_bytes = completed.text.len(),
+            "Agent turn reply exceeded the maximum byte limit"
+        );
+        return Err(RuntimeError::Execution(AGENT_REPLY_TOO_LARGE));
+    }
+    Ok(completed.text.clone())
 }
 
 #[cfg(test)]
@@ -7525,5 +7601,66 @@ mod device_assignment_tests {
         assert!(uses_room_prompt(&claude, "@owner:example.org", &scope, mention));
         assert!(uses_room_prompt(&agy, "@owner:example.org", &scope, "/status"));
         assert!(!uses_room_prompt(&claude, "@owner:example.org", &scope, "/status"));
+    }
+
+    #[test]
+    fn denied_tool_empty_turn_returns_actionable_reply_without_profile_error() {
+        let completed = codex::Completed {
+            text: String::new(),
+            usage: hagency_agent_local::unreported_usage(),
+            status: codex::TurnStatus::Completed,
+            elapsed_seconds: 2,
+            tool_requests: 2,
+            tool_returns: 2,
+            denied_tools: vec![
+                "antigravity.run_command".into(),
+                "antigravity.write_to_file".into(),
+                "antigravity.run_command".into(),
+            ],
+            late_failure: None,
+        };
+        let reply = resolve_turn_reply(&completed).expect("denied-tool turn produces room notice");
+        assert!(reply.contains("run_command, write_to_file"), "{reply}");
+        assert!(reply.len() <= MAX_REPLY_BYTES);
+    }
+
+    #[test]
+    fn empty_and_oversized_replies_use_distinct_execution_codes_not_profile_error() {
+        let empty = codex::Completed {
+            text: String::new(),
+            usage: hagency_agent_local::unreported_usage(),
+            status: codex::TurnStatus::Completed,
+            elapsed_seconds: 1,
+            tool_requests: 0,
+            tool_returns: 0,
+            denied_tools: Vec::new(),
+            late_failure: None,
+        };
+        let empty_err = resolve_turn_reply(&empty).unwrap_err();
+        assert_eq!(failure_code(&Err(empty_err)), Some(AGENT_EMPTY_REPLY));
+
+        let oversized = codex::Completed {
+            text: "x".repeat(MAX_REPLY_BYTES + 1),
+            ..empty
+        };
+        let oversized_err = resolve_turn_reply(&oversized).unwrap_err();
+        assert_eq!(failure_code(&Err(oversized_err)), Some(AGENT_REPLY_TOO_LARGE));
+
+        let interrupted = codex::Completed {
+            text: String::new(),
+            usage: hagency_agent_local::unreported_usage(),
+            status: codex::TurnStatus::Interrupted,
+            elapsed_seconds: 1,
+            tool_requests: 0,
+            tool_returns: 0,
+            denied_tools: Vec::new(),
+            late_failure: None,
+        };
+        let stopped_reply = resolve_turn_reply(&interrupted).unwrap();
+        assert!(!stopped_reply.is_empty());
+
+        let many_denied: Vec<String> = (1..=8).map(|i| format!("antigravity.tool_{i}")).collect();
+        let capped = denied_tools_reply(&many_denied);
+        assert!(capped.contains("tool_1, tool_2, tool_3, tool_4, tool_5 (+3 more)"), "{capped}");
     }
 }

@@ -114,7 +114,10 @@ impl Answer {
     pub fn withdrawn(&self, params: &Value) -> bool {
         self.request.withdrawn(params)
     }
-    pub fn response(self, ledger: &mut Ledger, owner: &str) -> Value {
+    pub fn tool(&self) -> &str {
+        &self.request.proposal.tool
+    }
+    pub fn response(self, ledger: &mut Ledger, owner: &str) -> (Value, bool) {
         let request = self.request;
         let allow = match self.decision {
             Decision::Rules => ledger
@@ -133,6 +136,6 @@ impl Answer {
         } else {
             json!({"decision":if allow {"accept"} else {"decline"}})
         };
-        json!({"id":request.id,"result":result})
+        (json!({"id":request.id,"result":result}), allow)
     }
 }

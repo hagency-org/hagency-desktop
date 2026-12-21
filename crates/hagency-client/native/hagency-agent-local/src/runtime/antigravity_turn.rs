@@ -302,6 +302,7 @@ pub async fn run<H: Host, C: Capture>(
     let live_item = format!("antigravity:{dispatch}");
     let mut requests = BTreeSet::new();
     let mut returns = BTreeSet::new();
+    let mut denied_tools = Vec::new();
     let mut buffered: VecDeque<SessionEvent> = VecDeque::new();
     let mut stopping = false;
 
@@ -375,6 +376,7 @@ pub async fn run<H: Host, C: Capture>(
                 } else {
                     format!("antigravity.{raw_name}")
                 };
+                let tool_label = tool_name.clone();
                 let arguments = request.tool_call.effective_input();
                 let directory = approval_directory(&profile.cwd, &arguments);
                 let req_id_str = request_id.as_key();
@@ -427,6 +429,12 @@ pub async fn run<H: Host, C: Capture>(
                     } else {
                         select_permission_outcome(&request, answer)
                     };
+                    if !stopping
+                        && (!matches!(answer, claude_turn::ToolAnswer::Allow)
+                            || matches!(outcome, RequestPermissionOutcome::Cancelled))
+                    {
+                        claude_turn::record_denied_tool(&mut denied_tools, &tool_label);
+                    }
                     wire.respond_permission(&request_id, outcome)
                         .await
                         .map_err(|_| Error::Protocol("Antigravity permission response"))?;
@@ -547,6 +555,7 @@ pub async fn run<H: Host, C: Capture>(
                     status,
                     requests: requests.len(),
                     returns: returns.len(),
+                    denied_tools,
                     cumulative: true,
                     late_failure: None,
                     octos: None,
@@ -955,6 +964,23 @@ mod tests {
         assert!(!is_progress(&update(SessionUpdate::CurrentModeUpdate {
             current_mode_id: "code".into(),
         })));
+    }
+
+    #[test]
+    fn denied_tool_recorder_deduplicates_sanitizes_and_bounds() {
+        let mut denied = Vec::new();
+        claude_turn::record_denied_tool(&mut denied, "antigravity.run_command");
+        claude_turn::record_denied_tool(&mut denied, "antigravity.run_command");
+        claude_turn::record_denied_tool(&mut denied, "  antigravity.write\n\tfile  ");
+        claude_turn::record_denied_tool(&mut denied, "   \n\r\t  ");
+        assert_eq!(
+            denied,
+            vec!["antigravity.run_command", "antigravity.writefile"]
+        );
+        for index in 0..32 {
+            claude_turn::record_denied_tool(&mut denied, &format!("tool_{index}"));
+        }
+        assert_eq!(denied.len(), 16);
     }
 
 }

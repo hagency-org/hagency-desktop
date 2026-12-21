@@ -1273,6 +1273,7 @@ impl Session {
             status,
             requests,
             returns,
+            denied_tools,
             cumulative,
             late_failure,
             octos,
@@ -1288,6 +1289,7 @@ impl Session {
                 elapsed_seconds: began.elapsed().as_secs(),
                 tool_requests: requests,
                 tool_returns: returns,
+                denied_tools,
                 late_failure,
             });
         }
@@ -1375,6 +1377,7 @@ impl Session {
             elapsed_seconds: began.elapsed().as_secs(),
             tool_requests: requests,
             tool_returns: returns,
+            denied_tools,
             late_failure: None,
         })
     }
@@ -2593,6 +2596,7 @@ async fn run_octos(
     }
     let mut requests = std::collections::BTreeSet::new();
     let mut returns = std::collections::BTreeSet::new();
+    let mut denied_tools = Vec::new();
     let mut buffered = std::collections::VecDeque::new();
     let mut stopping = false;
     let mut steers = OctosSteers::default();
@@ -2621,6 +2625,7 @@ async fn run_octos(
                 ..
             } => {
                 if stopping { continue; }
+                let tool_label = octos_turn::octos_approval_label(&params);
                 let directory = approval_directory(&profile.cwd, &params);
                 let decision = permission(
                     ledger,
@@ -2660,6 +2665,9 @@ async fn run_octos(
                 let Some(allow) = allow else {
                     continue;
                 };
+                if !allow && !stopping {
+                    claude_turn::record_denied_tool(&mut denied_tools, &tool_label);
+                }
                 let mut prepared = wire
                     .prepare_approval(
                         &approval_id,
@@ -2767,6 +2775,7 @@ async fn run_octos(
                     },
                     requests: requests.len(),
                     returns: returns.len(),
+                    denied_tools,
                     cumulative: false,
                     late_failure: None,
                     octos: Some(counters),

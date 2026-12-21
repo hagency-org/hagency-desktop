@@ -198,6 +198,7 @@ pub async fn run<H: Host, C: Capture>(
     let mut steers = OctosSteers::default();
     let mut stopping = false;
     let (mut requests, mut returns) = (BTreeSet::new(), BTreeSet::new());
+    let mut denied_tools = Vec::new();
     for _ in 0..16384 {
         let (event, observation) = loop {
             if let Some(event) = buffered.pop_front() {
@@ -221,6 +222,7 @@ pub async fn run<H: Host, C: Capture>(
         match event {
             Event::Approval { approval_id, params, .. } => {
                 if stopping { continue; }
+                let tool_label = octos_approval_label(&params);
                 let deadline = wire.approval_deadline(&approval_id)
                     .map_err(|_| Error::Protocol("Octos approval deadline"))?;
                 let decision = async {
@@ -250,6 +252,9 @@ pub async fn run<H: Host, C: Capture>(
                     }
                 };
                 let Some(allow) = allow else { continue; };
+                if !allow && !stopping {
+                    super::claude_turn::record_denied_tool(&mut denied_tools, &tool_label);
+                }
                 let mut prepared = wire.prepare_approval(&approval_id, if allow {
                     octos::session::PermissionDecision::Allow
                 } else { octos::session::PermissionDecision::Deny })
@@ -537,6 +542,7 @@ pub async fn run<H: Host, C: Capture>(
                     },
                     requests: requests.len(),
                     returns: returns.len(),
+                    denied_tools,
                     cumulative: false,
                     late_failure: None,
                     octos: None,
@@ -546,4 +552,21 @@ pub async fn run<H: Host, C: Capture>(
         }
     }
     Err(Error::Protocol("Octos turn exceeded its event limit"))
+}
+
+pub(super) fn octos_approval_label(params: &Value) -> String {
+    for key in ["tool", "tool_name", "name", "action"] {
+        if let Some(name) = params
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return if name.starts_with("octos.") {
+                name.to_owned()
+            } else {
+                format!("octos.{name}")
+            };
+        }
+    }
+    "octos.approval".into()
 }
