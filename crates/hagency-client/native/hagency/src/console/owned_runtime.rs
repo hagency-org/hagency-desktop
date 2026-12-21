@@ -7603,11 +7603,22 @@ mod device_assignment_tests {
         assert!(!uses_room_prompt(&claude, "@owner:example.org", &scope, "/status"));
     }
 
+    fn unreported_usage() -> hagency_agent_local::Usage {
+        hagency_agent_local::Usage {
+            input: 0,
+            output: 0,
+            cached_input: 0,
+            cache_write_input: None,
+            reasoning_output: 0,
+            accounting_version: "unreported-v2".into(),
+        }
+    }
+
     #[test]
     fn denied_tool_empty_turn_returns_actionable_reply_without_profile_error() {
         let completed = codex::Completed {
             text: String::new(),
-            usage: hagency_agent_local::unreported_usage(),
+            usage: unreported_usage(),
             status: codex::TurnStatus::Completed,
             elapsed_seconds: 2,
             tool_requests: 2,
@@ -7628,7 +7639,7 @@ mod device_assignment_tests {
     fn empty_and_oversized_replies_use_distinct_execution_codes_not_profile_error() {
         let empty = codex::Completed {
             text: String::new(),
-            usage: hagency_agent_local::unreported_usage(),
+            usage: unreported_usage(),
             status: codex::TurnStatus::Completed,
             elapsed_seconds: 1,
             tool_requests: 0,
@@ -7648,7 +7659,7 @@ mod device_assignment_tests {
 
         let interrupted = codex::Completed {
             text: String::new(),
-            usage: hagency_agent_local::unreported_usage(),
+            usage: unreported_usage(),
             status: codex::TurnStatus::Interrupted,
             elapsed_seconds: 1,
             tool_requests: 0,
