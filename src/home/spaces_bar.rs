@@ -460,7 +460,7 @@ pub fn enqueue_spaces_list_update(update: SpacesListUpdate) {
 ///
 /// * In the "desktop" (wide) layout, this is a vertical bar on the left.
 /// * In the "mobile" (narrow) layout, this is a horizontal bar on the bottom.
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct SpacesBar {
     #[deref] view: AdaptiveView,
 
@@ -499,9 +499,19 @@ pub struct SpacesBar {
     #[rust] applied_view_mode: ViewModeOverride,
 }
 
+impl ScriptHook for SpacesBar {
+    fn on_after_new(&mut self, vm: &mut ScriptVm) {
+        vm.with_cx_mut(|cx| self.apply_view_mode(cx.global::<crate::settings::app_preferences::AppPreferencesGlobal>().0.view_mode));
+    }
+
+    fn on_after_reload(&mut self, vm: &mut ScriptVm) {
+        self.on_after_new(vm);
+    }
+}
+
 impl SpacesBar {
     fn apply_view_mode(&mut self, mode: ViewModeOverride) {
-        self.view.set_variant_selector(mode.variant_selector());
+        self.view.set_variant_selector(super::home_screen::rail_selector(mode));
         self.applied_view_mode = mode;
     }
 }

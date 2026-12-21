@@ -1833,9 +1833,13 @@ impl AppMain for App {
         }
 
         // Sync up our UI zoom override with the OS's DPI factor when it changes.
-        if let Event::WindowGeomChange(_) = event {
-            self.app_state.app_prefs.refresh_ui_zoom_override(cx);
-        }
+        let main_resize = match event {
+            Event::WindowGeomChange(e) if self.ui.window(cx, ids!(main_window)).window_id() == Some(e.window_id) => {
+                self.app_state.app_prefs.refresh_ui_zoom_override(cx);
+                Some(e.window_id)
+            }
+            _ => None,
+        };
 
         self.handle_ui_zoom_shortcuts(cx, event);
         if let Event::MacosMenuCommand(command) = event {
@@ -1852,7 +1856,12 @@ impl AppMain for App {
         self.sync_native_browser_overlays(cx);
         crate::agent_access::publish(current_user_id(), &self.app_state.agent_access);
         let scope = &mut Scope::with_data(&mut self.app_state);
-        self.ui.handle_event(cx, event, scope);
+        if let Some(id) = main_resize {
+            let main = self.ui.widget(cx, ids!(main_window));
+            crate::shared::secondary_window::handle_geometry(cx, &main, event, scope, id);
+        } else {
+            self.ui.handle_event(cx, event, scope);
+        }
         // Outside-click dismissal happens inside Modal, without a Hide action.
         self.sync_native_browser_overlays(cx);
         owner_dashboard::accessibility::after_event(&self.ui, cx, event);

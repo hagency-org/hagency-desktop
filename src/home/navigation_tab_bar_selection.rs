@@ -11,10 +11,9 @@ use super::{NavigationBarAction, NavigationTabBar, SelectedTab, profile_icon::Pr
 
 impl NavigationTabBar {
     /// Installs a variant selector on our root `AdaptiveView` that honors the
-    /// given [`ViewModeOverride`] preference. `Automatic` falls back to the
-    /// default width-based selector.
+    /// given [`ViewModeOverride`] preference and the enclosing pane.
     pub(super) fn apply_view_mode(&mut self, mode: ViewModeOverride) {
-        self.view.set_variant_selector(mode.variant_selector());
+        self.view.set_variant_selector(crate::home::home_screen::rail_selector(mode));
         self.applied_view_mode = mode;
     }
 
