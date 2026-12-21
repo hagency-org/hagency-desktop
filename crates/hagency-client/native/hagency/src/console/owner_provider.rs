@@ -1015,7 +1015,35 @@ impl Process {
         self.status(paths).await
     }
 }
+// A shared credential reference names the home, not the executable or
+// credentials inside it. Do not reuse a probe across replacements of either.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProbeIdentity {
+    executable: PathBuf,
+    binary: ExecutableIdentity,
+    auth: Option<ExecutableIdentity>,
+    config: Option<ExecutableIdentity>,
+    credential: String,
+    home: PathBuf,
+}
+impl ProbeIdentity {
+    fn read(paths: &ProviderPaths, exe: &Path) -> Option<Self> {
+        let optional = |name: &str| {
+            let file = paths.codex_home.join(name);
+            match std::fs::symlink_metadata(&file) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+                _ => executable_identity(&file).map(Some),
+            }
+        };
+        Some(Self {
+            executable: exe.into(), binary: executable_identity(exe)?,
+            auth: optional("auth.json")?, config: optional("config.toml")?,
+            credential: paths.credential_ref.clone(), home: paths.home.clone(),
+        })
+    }
+}
 struct Entry {
+    probe: Option<ProbeIdentity>,
     process: Mutex<Process>,
     paths: ProviderPaths,
 }
@@ -1024,7 +1052,7 @@ pub(super) struct OwnerProvider {
     tasks: TaskCustody,
     entries: Arc<Mutex<BTreeMap<String, Arc<Entry>>>>,
     /// Codex model lists, per account scope ([`probe_cache`]).
-    models: Arc<probe_cache::ProbeCache<ProviderStatus>>,
+    models: Arc<probe_cache::ProbeCache<(ProbeIdentity, ProviderStatus)>>,
     /// The other local runtimes' CLI probes: their models and sign-in.
     external: Arc<probe_cache::ProbeCache<(Vec<Value>, bool)>>,
 }
@@ -1084,10 +1112,23 @@ impl OwnerProvider {
         // Only a listing reads the kept models; checking the account now
         // (Status, which the manual refresh asks) and every change of the
         // connection forget them.
-        if !matches!(operation, Operation::Models) {
+        let reselect = if paths.shared && matches!(operation, Operation::UseLocal) {
+            let exe = executable().await?;
+            let probe = ProbeIdentity::read(&paths, &exe);
+            let entry = self.entries.lock().await.get(&paths.credential_ref).cloned();
+            if let Some(entry) = entry {
+                probe.is_some() && entry.paths.shared && entry.probe == probe
+                    && matches!(entry.process.lock().await.child.try_wait(), Ok(None))
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !matches!(operation, Operation::Models) && !reselect {
             self.models.invalidate(&cached);
         }
-        if matches!(operation, Operation::UseLocal | Operation::Disconnect) {
+        if !reselect && matches!(operation, Operation::UseLocal | Operation::Disconnect) {
             console
                 .0
                 .owned_runtime
@@ -1226,9 +1267,12 @@ impl OwnerProvider {
         // A model list probed moments ago for this same login, rechecked
         // like a fresh answer before it is delivered.
         let listing = matches!(operation, Operation::Models);
+        let exe = executable().await?;
+        let probe = ProbeIdentity::read(&paths, &exe);
         if listing
-            && let Some(kept) = self.models.get(&cached)
-                .filter(|kept| kept.credential_ref == paths.credential_ref && kept.shared == paths.shared)
+            && let Some((_, kept)) = self.models.get(&cached)
+                .filter(|(identity, kept)| Some(identity) == probe.as_ref()
+                    && kept.credential_ref == paths.credential_ref && kept.shared == paths.shared)
         {
             device
                 .bearer()
@@ -1252,6 +1296,19 @@ impl OwnerProvider {
             device
                 .bearer()
                 .map_err(|_| failure(401, "owner_authorization_required"))?;
+            let stale = if let Some(entry) = entries.get(&key) {
+                entry.paths.shared != paths.shared
+                    || (paths.shared && (probe.is_none() || entry.probe != probe
+                        || !matches!(entry.process.lock().await.child.try_wait(), Ok(None))))
+            } else {
+                false
+            };
+            if stale {
+                self.models.invalidate(&cached);
+                if let Some(old) = entries.remove(&key) {
+                    let _ = old.process.lock().await.child.kill().await;
+                }
+            }
             if let Some(entry) = entries.get(&key) {
                 entry.clone()
             } else {
@@ -1259,12 +1316,13 @@ impl OwnerProvider {
                     .check_open()
                     .map_err(|_| failure(409, "provider_closing"))?;
                 let mut process =
-                    Process::spawn_inner(&paths, &executable().await?, false, &self.tasks).await?;
+                    Process::spawn_inner(&paths, &exe, false, &self.tasks).await?;
                 if device.bearer().is_err() {
                     let _ = process.child.kill().await;
                     return Err(failure(401, "owner_authorization_required"));
                 }
                 let entry = Arc::new(Entry {
+                    probe: probe.clone(),
                     process: Mutex::new(process),
                     paths,
                 });
@@ -1277,9 +1335,9 @@ impl OwnerProvider {
             .bearer()
             .map_err(|_| failure(401, "owner_authorization_required"))?;
         let result = match operation {
-            Operation::Status => process.status(&entry.paths).await,
+            Operation::Status | Operation::UseLocal => process.status(&entry.paths).await,
             Operation::Models => process.models(&entry.paths).await,
-            Operation::UseLocal | Operation::Disconnect => unreachable!("handled above"),
+            Operation::Disconnect => unreachable!("handled above"),
             Operation::PrepareWorkspace { .. } => unreachable!("handled before provider process"),
             Operation::Login => process.start(&entry.paths).await,
             Operation::Cancel => {
@@ -1310,8 +1368,27 @@ impl OwnerProvider {
         {
             return Err(failure(401, "owner_authorization_required"));
         }
-        if listing && let Ok(status) = &result {
-            self.models.put(&cached, status.clone());
+        if reselect {
+            if let Ok(status) = &result {
+                if !status.authenticated {
+                    self.models.invalidate(&cached);
+                    return Err(failure(409, "local_codex_account_not_signed_in"));
+                }
+                device.bearer().map_err(|_| failure(401, "owner_authorization_required"))?;
+                hagency_store::private::replace(
+                    &choice_path(&entry.paths),
+                    &serde_json::to_vec(&json!({"version":1,"home":entry.paths.codex_home.to_string_lossy()}))
+                        .map_err(|_| failure(503, "provider_choice_unavailable"))?,
+                ).map_err(|_| failure(503, "provider_choice_unavailable"))?;
+                if self.models.get(&cached).is_some_and(|(_, kept)| !kept.authenticated) {
+                    self.models.invalidate(&cached);
+                }
+            } else {
+                self.models.invalidate(&cached);
+            }
+        }
+        if listing && let Ok(status) = &result && let Some(identity) = probe {
+            self.models.put(&cached, (identity, status.clone()));
         }
         if result.is_err() {
             let _ = process.child.kill().await;
@@ -1498,6 +1575,25 @@ pub(crate) fn record_disconnected(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_probe_identity_tracks_binary_credentials_and_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let exe = home.join("cli");
+        std::fs::write(&exe, "v1").unwrap();
+        let mut paths = ProviderPaths {
+            home: home.into(), codex_home: home.into(), credential_ref: "first".into(), shared: true,
+        };
+        let initial = ProbeIdentity::read(&paths, &exe).unwrap();
+        assert_eq!(ProbeIdentity::read(&paths, &exe).unwrap(), initial);
+        paths.credential_ref = "second".into();
+        assert_ne!(ProbeIdentity::read(&paths, &exe).unwrap(), initial);
+        for file in [home.join("auth.json"), home.join("config.toml"), exe.clone()] {
+            let before = ProbeIdentity::read(&paths, &exe).unwrap();
+            std::fs::write(file, "changed").unwrap();
+            assert_ne!(ProbeIdentity::read(&paths, &exe).unwrap(), before);
+        }
+    }
     #[cfg(unix)]
     #[test]
     fn codex_discovery_skips_outdated_path_candidates() {
@@ -1961,6 +2057,7 @@ for line in sys.stdin:
             let mut process = Process::spawn(&paths, &exe).await.unwrap();
             assert_eq!(process.start(&paths).await.unwrap().state, "signing_in");
             let entry = Arc::new(Entry {
+                probe: None,
                 process: Mutex::new(process),
                 paths,
             });
