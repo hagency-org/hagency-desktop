@@ -798,6 +798,55 @@ impl OwnedRuntime {
             entry.fenced.store(true, Ordering::Release);
         }
     }
+    fn service_health(services: &BTreeMap<String, ServiceEntry>, device: &AuthorizedDevice, pin: &DevicePin, agent: &str, intent: Option<&RuntimeIntent>) -> (bool, ServiceHealth) {
+        let entry = services.get(&identity(device, agent));
+        let watcher_running =
+            entry.is_some_and(|entry| &entry.pin == pin && !entry.task.is_finished() && !*entry.cancel.borrow());
+        let mut health = entry
+            .map(|entry| entry.health.borrow().clone())
+            .unwrap_or_default();
+        if let Some(intent) = intent && !watcher_running {
+            health.phase = stopped_service_phase(entry, pin, intent);
+            health.last_error.get_or_insert("agent_service_not_running");
+        }
+        (watcher_running, health)
+    }
+    // List rows consume the binding workers already tracked by discovery.
+    // Only the single-Agent details view needs the remote Room roster.
+    pub(in crate::console) async fn agent_service_statuses(&self, console: &Console) -> Result<serde_json::Value, RuntimeError> {
+        let device = console.authorized_device().await.map_err(device_error)?;
+        device.bearer().map_err(|_| RuntimeError::Authorization)?;
+        let pin = DevicePin::from(&device);
+        let reply = console.owner_api_pinned(&pin, OwnerOperation::Agents).await.map_err(owner_error)?;
+        let agents: Vec<super::super::owned_agents::ServerAgent> = serde_json::from_value(reply.value["agents"].clone())
+            .map_err(|_| RuntimeError::Profile)?;
+        let (path, profile) = intent_location(console, &device).await?;
+        let intents = tokio::task::spawn_blocking(move || read_intents(&path, &profile))
+            .await.map_err(|_| RuntimeError::Profile)??.intents.into_iter()
+            .filter(|i| i.binding_id == ALL_ROOMS && i.device_id == device.device_id())
+            .map(|i| (i.agent_id.clone(), i)).collect::<BTreeMap<_, _>>();
+        let entries = self.entries.lock().await;
+        let mut snapshot = Vec::new();
+        for agent in agents {
+            if agent.owner_user_id != device.user_id() || agent.execution_device_id.as_deref() != Some(device.device_id())
+                || matches!(agent.state.as_str(), "retiring" | "retired") { continue; }
+            let runtime = Self::status_for(&entries, &device, &agent.id)?;
+            snapshot.push((agent.id, runtime));
+        }
+        drop(entries);
+        let services = self.services.lock().await;
+        device.bearer().map_err(|_| RuntimeError::Authorization)?;
+        let mut rows = serde_json::Map::new();
+        for (agent, runtime) in snapshot {
+            let intent = intents.get(&agent);
+            let (watcher, health) = Self::service_health(&services, &device, &pin, &agent, intent);
+            rows.insert(agent, serde_json::json!({"runtime":runtime,"service":{
+                "enabled":intent.is_some(),"watcherRunning":watcher,"phase":health.phase,
+                "lastError":health.last_error,"problems":health.problems,"deviceId":device.device_id()
+            }}));
+        }
+        Ok(serde_json::Value::Object(rows))
+    }
     pub(in crate::console) async fn agent_service_status(
         &self,
         console: &Console,
@@ -832,16 +881,7 @@ impl OwnedRuntime {
             .await;
         let runtime = self.status(console, agent).await?;
         let services = self.services.lock().await;
-        let entry = services.get(&identity(&device, agent));
-        let watcher_running =
-            entry.is_some_and(|entry| entry.pin == pin && !entry.task.is_finished() && !*entry.cancel.borrow());
-        let mut health = entry
-            .map(|entry| entry.health.borrow().clone())
-            .unwrap_or_default();
-        if let Some(intent) = &intent && !watcher_running {
-            health.phase = stopped_service_phase(entry, &pin, intent);
-            health.last_error.get_or_insert("agent_service_not_running");
-        }
+        let (watcher_running, health) = Self::service_health(&services, &device, &pin, agent, intent.as_ref());
         let rooms = match reply {
             Ok(reply) => reply.value["bindings"].clone(),
             Err(error) => {

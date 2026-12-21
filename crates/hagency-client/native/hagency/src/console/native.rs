@@ -450,6 +450,7 @@ pub enum Command {
     /// The tool requests of every local Agent running here that wait for
     /// this owner. A read; deciding one is `Local` with `Decision`.
     LocalApprovals,
+    AgentServiceStatuses,
     Provider {
         action: ProviderAction,
     },
@@ -1110,6 +1111,7 @@ fn request(command: Command) -> Result<(&'static str, String, Option<Value>), Na
             ("POST", format!("{root}/owner-projects/{scope}/{suffix}"))
         }
         Command::Devices => ("GET", format!("{root}/owned-agents/devices")),
+        Command::AgentServiceStatuses => ("GET", format!("{root}/owned-agents/service-statuses")),
         Command::LocalApprovals => ("GET", format!("{root}/owned-agents/pending-approvals")),
         Command::AgentDetails { agent_id } => {
             key(&agent_id)?;
@@ -1436,7 +1438,7 @@ fn concurrent_command(command: &Command) -> bool {
         Command::Provider { action: ProviderAction::Status | ProviderAction::Models }
             | Command::RuntimeProvider { action: ProviderAction::Status | ProviderAction::Models, .. }
             | Command::Projects | Command::AgentCommands | Command::ScopeServiceState { .. }
-            | Command::Devices | Command::LocalApprovals | Command::AgentDetails { .. }
+            | Command::Devices | Command::AgentServiceStatuses | Command::LocalApprovals | Command::AgentDetails { .. }
             | Command::AgentOwnerDirectStatus { .. } | Command::ProjectRooms { .. }
             | Command::RoomRoster { .. } | Command::SpaceCandidates { .. }
             | Command::Agents | Command::RoomAgents | Command::Bindings { .. }
@@ -2059,6 +2061,7 @@ impl NativeOwner {
         }
         let is_logout = matches!(command, Command::Logout);
         let explicit_start = runtime_recovery::explicit_runtime_start(&command);
+        let batch_status = matches!(&command, Command::AgentServiceStatuses);
         let service_status = match &command {
             Command::Local {agent_id,action:LocalAction::AgentServiceStatus,..} => Some(agent_id.clone()),
             _ => None,
@@ -2112,6 +2115,11 @@ impl NativeOwner {
         }
         if let Some((agent,binding)) = explicit_start && result.is_ok() {
             self.0.runtime_recovery.lock().await.explicit_start(agent,binding);
+        }
+        if batch_status && let Ok(Value::Object(rows)) = &mut result {
+            for (agent, value) in rows {
+                self.show_queued_startup_recovery(agent,value).await;
+            }
         }
         if let (Some(agent), Ok(value)) = (service_status, &mut result) {
             self.show_queued_startup_recovery(&agent,value).await;
@@ -2238,7 +2246,7 @@ mod tests {
         let local = |action| Command::Local {
             action, agent_id: "agent".into(), binding_id: None, requester: None, input: None,
         };
-        for read in [Command::Projects, Command::Agents, Command::Devices, Command::LocalApprovals,
+        for read in [Command::Projects, Command::Agents, Command::Devices, Command::AgentServiceStatuses, Command::LocalApprovals,
             Command::Bindings { agent_id: "agent".into() }, local(LocalAction::AgentServiceStatus),
             local(LocalAction::Decision { approval_id: "approval".into() })]
         {
@@ -2540,6 +2548,8 @@ mod owner_scope_command_tests {
             request(Command::Devices).unwrap().1,
             "/console/api/owned-agents/devices"
         );
+        let (method, path, body) = request(Command::AgentServiceStatuses).unwrap();
+        assert_eq!((method, path.as_str(), body), ("GET", "/console/api/owned-agents/service-statuses", None));
         let (method, path, body) = request(Command::LocalApprovals).unwrap();
         assert_eq!((method, path.as_str(), body), ("GET", "/console/api/owned-agents/pending-approvals", None));
         let (method, path, body) = request(Command::AssignAgentToCurrentDevice {

@@ -265,7 +265,7 @@ fn owner_mutation(command: &crate::native_owner::Command) -> bool {
             | Command::RoomAgents
             | Command::Bindings { .. }
             | Command::Devices
-            | Command::LocalApprovals
+            | Command::AgentServiceStatuses | Command::LocalApprovals
             | Command::AgentDetails { .. }
             | Command::AgentConfigurationStatus { .. }
             | Command::AgentOwnerDirectStatus { .. }
@@ -378,7 +378,7 @@ mod mutation_tests {
             assert!(!repeatable_owner_command(&command), "{command:?}");
         }
         // Reading the requests that wait is no write; deciding one is.
-        for read in [Command::LocalApprovals, local(LocalAction::Approvals)] {
+        for read in [Command::AgentServiceStatuses, Command::LocalApprovals, local(LocalAction::Approvals)] {
             assert!(!owner_mutation(&read), "{read:?}");
         }
         // The issue watcher reads every Agent's watch each minute: no receipt

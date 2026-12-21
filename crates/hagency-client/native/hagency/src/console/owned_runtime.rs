@@ -1100,13 +1100,16 @@ impl OwnedRuntime {
         let device = console.authorized_device().await.map_err(device_error)?;
         let entries = self.entries.lock().await;
         device.bearer().map_err(|_| RuntimeError::Authorization)?;
+        Self::status_for(&entries, &device, agent)
+    }
+    fn status_for(entries: &BTreeMap<String, Entry>, device: &AuthorizedDevice, agent: &str) -> Result<Option<RuntimeStatus>, RuntimeError> {
         if entries
-            .get(&identity(&device, agent))
-            .is_some_and(|entry| entry.device != DevicePin::from(&device))
+            .get(&identity(device, agent))
+            .is_some_and(|entry| entry.device != DevicePin::from(device))
         {
             return Err(RuntimeError::Authorization);
         }
-        Ok(entries.get(&identity(&device, agent)).map(|e| {
+        Ok(entries.get(&identity(device, agent)).map(|e| {
             let mut status = e.status.borrow().clone();
             if e.task.is_finished() && status.phase != "stopped" {
                 status.phase = "stopped";

@@ -730,6 +730,13 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
         .filter(|s| !s.is_empty())
         .collect();
     let method = req.method().clone();
+    if parts.as_slice() == ["service-statuses"] {
+        if method != Method::GET || req.uri().query().is_some() { return Err(error(400, "invalid_arguments")); }
+        let host = console(depot).map_err(|_| error(503, "local_state_unavailable"))?;
+        let statuses = host.0.owned_runtime.agent_service_statuses(host).await.map_err(runtime_error)?;
+        recheck(depot).map_err(|_| error(401, "sign_in_required"))?;
+        return Ok(statuses);
+    }
     if parts.as_slice()==["room-candidates"] {
         if method!=Method::GET || req.uri().query().is_some(){return Err(error(400,"invalid_arguments"));}
         let reply=api(req,depot,OwnerOperation::RoomAgents).await?;
