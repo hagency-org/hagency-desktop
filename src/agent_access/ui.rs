@@ -18,7 +18,7 @@ use super::model::*;
 pub enum AgentAccessAction {
     Open,
     Close,
-    Changed,
+    Changed(Option<OwnedRoomId>),
 }
 #[derive(Debug)]
 struct Completed {
@@ -186,9 +186,9 @@ impl AgentAccessPanel {
             .unwrap_or_default();
         self.view.label(cx, ids!(bindings)).set_text(cx, &text);
     }
-    fn changed(&mut self, cx: &mut Cx, settings: &AgentAccessSettings) {
+    fn changed(&mut self, cx: &mut Cx, settings: &AgentAccessSettings, room: Option<OwnedRoomId>) {
         super::publish(self.owner.clone(), settings);
-        cx.action(AgentAccessAction::Changed);
+        cx.action(AgentAccessAction::Changed(room));
         self.refresh(cx, settings);
     }
     fn run(
@@ -274,7 +274,7 @@ impl Widget for AgentAccessPanel {
                         settings
                             .agent_registry
                             .register(user.clone(), entry.clone());
-                        self.changed(cx, settings);
+                        self.changed(cx, settings, None);
                         self.status(cx, "Agent profile checked and saved.");
                     }
                     Ok(Outcome::Health(message)) => self.status(cx, message),
@@ -288,7 +288,7 @@ impl Widget for AgentAccessPanel {
                             botfather,
                             true,
                         );
-                        self.changed(cx, settings);
+                        self.changed(cx, settings, Some(room.room_id().clone()));
                         cx.action(AgentAccessAction::Close);
                         cx.action(crate::app::AppStateAction::NavigateToRoom {
                             room_to_close: None,
@@ -303,7 +303,7 @@ impl Widget for AgentAccessPanel {
             {
                 settings
                     .unregister_agent_and_clear_bot_identity(&unbind.user, self.owner.as_deref());
-                self.changed(cx, settings);
+                self.changed(cx, settings, None);
                 self.status(cx, "Agent unbound.");
             }
             if let Some(delete) = action.downcast_ref::<DeleteBot>()
@@ -452,7 +452,7 @@ impl Widget for AgentAccessPanel {
             settings.bot_settings.enabled = enabled;
             settings.bot_settings.botfather_user_id = botfather;
             settings.bot_settings.octos_service_url = endpoint;
-            self.changed(cx, settings);
+            self.changed(cx, settings, None);
             self.status(cx, "AppService settings saved.");
         }
         if self.view.button(cx, ids!(health)).clicked(actions) {
@@ -525,7 +525,7 @@ impl Widget for AgentAccessPanel {
                     self.view.text_input(cx, ids!(remark)).text(),
                 );
             }
-            self.changed(cx, settings);
+            self.changed(cx, settings, Some(room));
             self.status(cx, "Room binding saved.");
         }
         let command = if self.view.button(cx, ids!(list)).clicked(actions) {
@@ -640,7 +640,7 @@ impl AgentAccessPanelRef {
                 inner.request = nonce();
                 modal.close(cx);
             }
-            AgentAccessAction::Changed => {}
+            AgentAccessAction::Changed(_) => {}
         }
     }
 }

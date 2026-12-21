@@ -30,6 +30,47 @@ pub enum MediaCacheEntry {
 pub type MediaCacheEntryRef = Arc<Mutex<MediaCacheEntry>>;
 
 
+/// A skeleton is cacheable once its row watches the actual in-flight entry.
+/// Weak references neither extend media lifetimes nor count as fetch owners.
+pub(crate) struct PendingRows<T> {
+    pub row: Option<usize>,
+    waiting: std::collections::BTreeMap<usize, Vec<(std::sync::Weak<Mutex<T>>, std::time::Instant)>>,
+}
+impl<T> PendingRows<T> {
+    pub const fn new() -> Self {
+        Self { row: None, waiting: std::collections::BTreeMap::new() }
+    }
+    pub fn watch(&mut self, entry: &Arc<Mutex<T>>) {
+        let Some(row) = self.row else { return };
+        let entries = self.waiting.entry(row).or_default();
+        if !entries.iter().any(|(weak, _)| weak.as_ptr() == Arc::as_ptr(entry)) {
+            entries.push((Arc::downgrade(entry), std::time::Instant::now()));
+        }
+    }
+    pub fn pending(&self) -> bool { !self.waiting.is_empty() }
+    pub fn forget(&mut self, range: std::ops::Range<usize>) {
+        self.waiting.retain(|row, _| !range.contains(row));
+    }
+    pub fn settle(&mut self, drawn: &mut rangemap::RangeSet<usize>, pending: impl Fn(&mut T, bool) -> bool) -> bool {
+        let mut changed = false;
+        self.waiting.retain(|row, entries| {
+            let ready = entries.iter().any(|(weak, since)| {
+                let Some(entry) = weak.upgrade() else { return true };
+                // Only the cache and this temporary reference remain after
+                // cancellation. A lost update or a hung worker also has a bound.
+                let abandoned = Arc::strong_count(&entry) <= 2 || since.elapsed().as_secs() >= 90;
+                !pending(&mut *entry.lock().unwrap(), abandoned)
+            });
+            if ready {
+                drawn.remove(*row..*row + 1);
+                changed = true;
+            }
+            !ready
+        });
+        changed
+    }
+}
+
 /// A cache of fetched media, indexed by Matrix URI.
 ///
 /// A single Matrix URI may have multiple media formats associated with it,
@@ -42,6 +83,7 @@ pub struct MediaCache {
     /// A channel to send updates to a particular timeline when a media request has completed.
     timeline_update_sender: Option<crate::timeline_updates::Sender>,
     clock: u64,
+    pub(crate) rows: PendingRows<MediaCacheEntry>,
 }
 impl Deref for MediaCache {
     type Target = HashMap<OwnedMxcUri, MediaCacheValue>;
@@ -63,6 +105,7 @@ impl MediaCache {
             cache: HashMap::new(),
             timeline_update_sender,
             clock: 0,
+            rows: PendingRows::new(),
         }
     }
 
@@ -105,6 +148,33 @@ impl MediaCache {
         requested_format: MediaFormat,
         allow_network: bool,
     ) -> (MediaCacheEntry, MediaFormat) {
+        let full = matches!(requested_format, MediaFormat::File);
+        let result = self.lookup(source, requested_format, allow_network);
+        if self.rows.row.is_some() && let Some(value) = self.cache.get(media_source_mxc(source)) {
+            // A file request can return an already loaded thumbnail while it waits.
+            let entry = match result.1 {
+                MediaFormat::File => value.full_file.as_ref(),
+                MediaFormat::Thumbnail(_) if full => value.full_file.as_ref(),
+                MediaFormat::Thumbnail(_) => value.thumbnail.as_ref().map(|(entry, _)| entry),
+            };
+            if let Some(entry) = entry && (matches!(result.0, MediaCacheEntry::Requested)
+                || (full && matches!(result.1, MediaFormat::Thumbnail(_)))) {
+                self.rows.watch(entry);
+            }
+        }
+        result
+    }
+
+    pub(crate) fn settle_rows(&mut self, drawn: &mut rangemap::RangeSet<usize>) -> bool {
+        self.rows.settle(drawn, |entry, abandoned| {
+            if abandoned && matches!(entry, MediaCacheEntry::Requested) {
+                *entry = MediaCacheEntry::Failed(StatusCode::REQUEST_TIMEOUT);
+            }
+            matches!(entry, MediaCacheEntry::Requested)
+        })
+    }
+
+    fn lookup(&mut self, source: &MediaSource, requested_format: MediaFormat, allow_network: bool) -> (MediaCacheEntry, MediaFormat) {
         let requested_format = crate::media_transport::canonical_format(source, &requested_format);
         let mxc_uri = media_source_mxc(source);
         self.clock = self.clock.saturating_add(1);
@@ -117,7 +187,7 @@ impl MediaCache {
 
         if !self.cache.contains_key(mxc_uri) && self.cache.len() >= 128 {
             return if allow_network {
-                post_request_retval
+                (MediaCacheEntry::Failed(StatusCode::SERVICE_UNAVAILABLE), requested_format)
             } else {
                 (MediaCacheEntry::NotCached, requested_format)
             };
@@ -366,7 +436,7 @@ impl MediaCache {
         }
         candidates.sort_unstable_by_key(|(used, _, _)| *used);
         for (_, uri, size) in candidates {
-            if bytes <= MAX_BYTES && self.cache.len() <= MAX_ENTRIES { break }
+            if bytes <= MAX_BYTES && self.cache.len() + usize::from(pinned.is_some_and(|uri| !self.cache.contains_key(uri))) <= MAX_ENTRIES { break }
             self.cache.remove(&uri);
             bytes = bytes.saturating_sub(size);
         }
@@ -463,6 +533,29 @@ mod tests {
         assert!(!cache.cache.contains_key(&uri(1)));
         assert!(cache.cache.contains_key(&uri(2)));
     }
+    #[test]
+    fn pending_rows_release_only_their_consumers_on_completion_failure_or_cancellation() {
+        let mut cache = MediaCache::new(None);
+        let mut drawn = rangemap::RangeSet::new();
+        drawn.insert(0..6);
+        let pending = Arc::new(Mutex::new(MediaCacheEntry::Requested));
+        cache.cache.insert(uri(200), MediaCacheValue { full_file: Some(pending.clone()), thumbnail: None, last_used: 0 });
+        for row in [1, 3, 5] {
+            cache.rows.row = Some(row);
+            cache.try_get_media_or_fetch(&MediaSource::Plain(uri(200)), MediaFormat::File);
+        }
+        cache.rows.forget(5..6);
+        assert!(!cache.settle_rows(&mut drawn));
+        *pending.lock().unwrap() = MediaCacheEntry::Failed(StatusCode::NOT_FOUND);
+        assert!(cache.settle_rows(&mut drawn));
+        assert!(!drawn.contains(&1) && !drawn.contains(&3) && drawn.contains(&5));
+        *pending.lock().unwrap() = MediaCacheEntry::Requested;
+        cache.rows.watch(&pending);
+        drop(pending);
+        assert!(cache.settle_rows(&mut drawn));
+        assert!(!drawn.contains(&5) && drawn.contains(&2));
+    }
+
     #[test]
     fn pending_media_stays_deduplicated_and_completed_entries_are_bounded() {
         let mut cache = MediaCache::new(None);

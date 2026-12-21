@@ -276,7 +276,7 @@ pub struct MiniAppCard {
     #[deref]
     view: View,
     #[rust]
-    app: Option<SharedMiniApp>,
+    app: Option<std::sync::Arc<SharedMiniApp>>,
     #[rust]
     timeline: Option<TimelineKind>,
     #[rust]
@@ -286,7 +286,7 @@ pub struct MiniAppCard {
 impl MiniAppCard {
     fn sync_metadata(&mut self, cx: &mut Cx) {
         self.visible = self.app.is_some();
-        let (article, kind) = match &self.app {
+        let (article, kind) = match self.app.as_deref() {
             Some(SharedMiniApp::PublishedArticle { .. }) => (true, "Blog"),
             Some(SharedMiniApp::Article(_)) => (true, "Article editor"),
             _ => (false, "Mini app"),
@@ -294,7 +294,7 @@ impl MiniAppCard {
         self.widget(cx, ids!(mini_app_icon)).set_visible(cx, !article);
         self.widget(cx, ids!(blog_icon)).set_visible(cx, article);
         self.label(cx, ids!(kind_label)).set_text(cx, crate::i18n::tr(kind));
-        let summary = match &self.app {
+        let summary = match self.app.as_deref() {
             Some(SharedMiniApp::PublishedArticle { summary, .. }) => summary.trim(),
             _ => "",
         };
@@ -330,7 +330,7 @@ impl Widget for MiniAppCard {
                 .navigation_bar_button(cx, ids!(open_mini_app))
                 .clicked(actions)
             {
-                if let (Some(app), Some(timeline)) = (&self.app, &self.timeline) {
+                if let (Some(app), Some(timeline)) = (self.app.as_deref(), &self.timeline) {
                     match app {
                         SharedMiniApp::Web(app) => cx.action(MiniAppAction::Open { app: app.clone(), timeline: timeline.clone() }),
                         SharedMiniApp::Article(_) => cx.action(crate::article_app::ArticleAction::Open),
@@ -346,7 +346,7 @@ impl MiniAppCardRef {
     pub fn set_app(
         &self,
         cx: &mut Cx,
-        app: Option<SharedMiniApp>,
+        app: Option<std::sync::Arc<SharedMiniApp>>,
         timeline: &TimelineKind,
         fetch_cover: impl FnOnce(&ruma::events::room::MediaSource) -> MediaCacheEntry,
     ) -> bool {
@@ -354,7 +354,7 @@ impl MiniAppCardRef {
             return true;
         };
         let image = inner.image(cx, ids!(card_cover));
-        let cover = match &app {
+        let cover = match app.as_deref() {
             Some(SharedMiniApp::PublishedArticle { cover, .. }) => cover.as_ref(),
             _ => None,
         };
@@ -369,7 +369,6 @@ impl MiniAppCardRef {
             image.set_texture(cx, None);
             inner.cover_key = None;
         }
-        let mut fully_drawn = true;
         if let Some((cover, source)) = cover {
             if inner.cover_key == key {
                 image.set_visible(cx, true);
@@ -381,7 +380,8 @@ impl MiniAppCardRef {
                         image.set_visible(cx, loaded);
                         if loaded { inner.cover_key = key; }
                     }
-                    MediaCacheEntry::Requested => fully_drawn = false,
+                    // The timeline watches this cover and invalidates the row when it settles.
+                    MediaCacheEntry::Requested => {},
                     MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_) => {}
                 }
             }
@@ -389,7 +389,7 @@ impl MiniAppCardRef {
         inner.app = app;
         inner.timeline = Some(timeline.clone());
         inner.sync_metadata(cx);
-        fully_drawn
+        true
     }
 }
 

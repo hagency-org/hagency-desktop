@@ -3943,7 +3943,7 @@ fn watch_first_sync(mut states: Subscriber<matrix_sdk_ui::room_list_service::Sta
         loop {
             if room_list_synced(&states.get()) {
                 SENT_AGAIN.lock().unwrap().set_synced(true);
-                Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
+                Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged(Default::default()));
                 break;
             }
             if states.next().await.is_none() { break; }
@@ -4112,14 +4112,14 @@ pub fn copies_read(room_id: &RoomId, thread: Option<&EventId>) -> bool {
 
 /// A timeline that reads copies, for as long as its subscriber runs. While
 /// it does, the record keeps every entry of its room.
-struct CopyReader(u64);
+struct CopyReader(u64, OwnedRoomId);
 
 impl CopyReader {
     fn start(room_id: &RoomId, thread: Option<OwnedEventId>) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         SENT_AGAIN.lock().unwrap().start_reading(id, room_id, thread);
-        Self(id)
+        Self(id, room_id.to_owned())
     }
 
     /// It has read the copies it started with: its messages can be offered.
@@ -4135,7 +4135,7 @@ impl Drop for CopyReader {
         SENT_AGAIN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).readings.retain(|reading| reading.id != self.0);
         crate::hagency::addressing::forget(self.0);
         // A notice that offered a message of this timeline drops the offer.
-        Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
+        Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged(crate::hagency::CardChange::room(self.1.as_str())));
     }
 }
 
@@ -4314,7 +4314,7 @@ async fn note_first_copies(timeline: &Timeline, thread: Option<OwnedEventId>, it
     note_addressing(&reader, room_id, items, 0, 0);
     reader.ready();
     // The cards and the notice offer what this timeline's messages offer now.
-    Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
+    Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged(crate::hagency::CardChange::room(room_id.as_str())));
     reader
 }
 
@@ -6220,7 +6220,7 @@ fn handle_send_queue_subscriber(client: Client) -> JoinHandle<()> {
                 // The cards and the notice follow the copies of messages
                 // sent again as they wait in a queue and leave it.
                 res = updates.recv() => match res.inspect(|SendQueueUpdate { room_id, update }| if note_copies_in(room_id, update) {
-                    Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
+                    Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged(crate::hagency::CardChange::room(room_id.as_str())));
                 }) {
                     Ok(SendQueueUpdate { room_id, update }) => match update {
                         RoomSendQueueUpdate::NewLocalEvent(echo) => {
@@ -7320,7 +7320,7 @@ async fn timeline_subscriber_handler(
     log!("Received initial timeline update of {} items for room {room_id}, thread {thread_root_event_id:?}.", timeline_items.len());
 
     #[cfg(feature = "agent_chat")]
-    for event in timeline_items.iter().filter_map(|item| item.as_event()) {crate::agent_chat::approval_runtime::ingest(&timeline.room().client(), &room_id, event);}
+    crate::agent_chat::approval_runtime::ingest_batch(&timeline.room().client(), &room_id, timeline_items.iter().filter_map(|item| item.as_event()));
     // Copies of messages sent again that the timeline already holds (sent
     // from another device, or before a restart) and that still wait in the
     // room's send queue: their first messages are not offered again. Read
@@ -7609,9 +7609,7 @@ async fn timeline_subscriber_handler(
                 if !is_progress_only {
                     let first = if clear_cache { 0 } else { index_of_first_change };
                     #[cfg(feature = "agent_chat")]
-                    for event in timeline_items.iter().skip(first).filter_map(|item| item.as_event()) {
-                        crate::agent_chat::approval_runtime::ingest(&timeline.room().client(), &room_id, event);
-                    }
+                    crate::agent_chat::approval_runtime::ingest_batch(&timeline.room().client(), &room_id, timeline_items.iter().skip(first).filter_map(|item| item.as_event()));
                     // The card on that message and the notice drop the offer,
                     // and show what they say of a message that this timeline
                     // has now read whom it is for.
@@ -7619,7 +7617,7 @@ async fn timeline_subscriber_handler(
                     // A batch of back pagination alone reads only the items it added.
                     let front = if num_pushed_front == num_updates { num_pushed_front } else { 0 };
                     if note_addressing(&copies, &room_id, &timeline_items, first, front) || sent_again {
-                        Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
+                        Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged(crate::hagency::CardChange::room(room_id.as_str())));
                     }
                 }
                 // Handle the case where back pagination inserts items at the beginning of the timeline

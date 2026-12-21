@@ -9,7 +9,7 @@
 
 use makepad_widgets::*;
 
-use crate::hagency::pending_questions::{self, PendingQuestionsChanged, QuestionRow, QuestionView};
+use crate::hagency::pending_questions::{self, QuestionRow, QuestionView};
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -220,7 +220,7 @@ impl Widget for AgentQuestionBlock {
         if input.returned(actions).is_some() && let Some(request)=pending_questions::submit(key) {
             cx.action(request); changed=true;
         }
-        if changed {cx.action(PendingQuestionsChanged);}
+        if changed {cx.action(pending_questions::changed(key));}
     }
     fn draw_walk(&mut self,cx:&mut Cx2d,scope:&mut Scope,walk:Walk)->DrawStep {
         self.view.draw_walk(cx,scope,walk)
@@ -289,7 +289,7 @@ impl Widget for AgentQuestionCard {
             changed = true;
         }
         if changed {
-            cx.action(PendingQuestionsChanged);
+            cx.action(pending_questions::changed(&card_id));
         }
     }
 

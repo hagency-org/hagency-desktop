@@ -450,6 +450,17 @@ impl Drop for TestCards {
         STORE.lock().unwrap_or_else(|e| e.into_inner()).entries.retain(|e| !self.keys.contains(&e.key));
     }
 }
+impl Sent {
+    pub fn key(&self) -> &str { &self.request.key }
+}
+
+pub fn changed(key: &str) -> super::pending_questions::PendingQuestionsChanged {
+    let store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    super::pending_questions::PendingQuestionsChanged(store.entries.iter().find(|e| e.key == key)
+        .map(|e| crate::hagency::CardChange::message(&e.card.room_id, &e.card.event_id, &e.card.thread_root))
+        .unwrap_or_default())
+}
+
 pub fn draft(key: &str, value: String) {
     if value.len() > protocol::MAX_INPUT_BYTES {
         return;

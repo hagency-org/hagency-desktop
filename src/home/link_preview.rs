@@ -400,7 +400,9 @@ impl LinkPreviewRef {
         let mut all_drawn = true;
         let accepted_links: Vec<Url> = previewable_links(links).into_iter().filter(|link| {
             let entry = link_preview_cache.get_or_fetch_link_preview(link.as_str());
-            all_drawn &= !matches!(entry, LinkPreviewCacheEntry::Requested);
+            if matches!(entry, LinkPreviewCacheEntry::Requested) {
+                all_drawn &= link_preview_cache.rows.row.is_some();
+            }
             is_preview_worth_showing(&entry)
         }).collect();
 
@@ -572,6 +574,7 @@ where
 
 /// The cache for link previews, specific to a given timeline.
 pub struct LinkPreviewCache {
+    pub(crate) rows: crate::media_cache::PendingRows<TimestampedCacheEntry>,
     /// The actual cached data.
     cache: BTreeMap<String, Arc<Mutex<TimestampedCacheEntry>>>,
     /// A channel to send updates to a particular timeline when a link preview request has completed.
@@ -588,6 +591,7 @@ impl LinkPreviewCache {
     ) -> Self {
         Self {
             cache: BTreeMap::new(),
+            rows: crate::media_cache::PendingRows::new(),
             timeline_update_sender,
         }
     }
@@ -624,12 +628,15 @@ impl LinkPreviewCache {
         }
 
         if let Some(entry) = self.cache.get(url) {
-            return entry.lock().unwrap().entry.clone();
+            let state = entry.lock().unwrap().entry.clone();
+            if matches!(state, LinkPreviewCacheEntry::Requested) { self.rows.watch(entry); }
+            return state;
         }
         let entry_ref = Arc::new(Mutex::new(TimestampedCacheEntry {
             entry: LinkPreviewCacheEntry::Requested,
             timestamp: Instant::now(),
         }));
+        self.rows.watch(&entry_ref);
         self.cache.insert(url.to_owned(), entry_ref.clone());
         submit_async_request(MatrixRequest::GetUrlPreview {
             url: url.to_owned(),
@@ -638,6 +645,15 @@ impl LinkPreviewCache {
             update_sender: self.timeline_update_sender.clone(),
         });
         LinkPreviewCacheEntry::Requested
+    }
+
+    pub(crate) fn settle_rows(&mut self, drawn: &mut rangemap::RangeSet<usize>) -> bool {
+        self.rows.settle(drawn, |entry, abandoned| {
+            if abandoned && matches!(entry.entry, LinkPreviewCacheEntry::Requested) {
+                entry.entry = LinkPreviewCacheEntry::Failed;
+            }
+            matches!(entry.entry, LinkPreviewCacheEntry::Requested)
+        })
     }
 
     /// Removes all `Requested` and `Failed` entries from the link preview cache,
@@ -792,6 +808,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn preview_completion_invalidates_only_rows_waiting_for_the_document() {
+        let mut cache = LinkPreviewCache::new(None);
+        let entry = Arc::new(Mutex::new(TimestampedCacheEntry {
+            entry: LinkPreviewCacheEntry::Requested, timestamp: Instant::now(),
+        }));
+        cache.cache.insert("url".into(), entry.clone());
+        cache.rows.row = Some(2);
+        cache.get_or_fetch_link_preview("url");
+        let mut drawn = rangemap::RangeSet::new();
+        drawn.insert(0..4);
+        assert!(!cache.settle_rows(&mut drawn));
+        insert_into_cache(entry, Ok(LinkPreviewData::default()), None);
+        assert!(cache.settle_rows(&mut drawn));
+        assert!(!drawn.contains(&2) && drawn.contains(&1) && drawn.contains(&3));
+        assert!(!cache.rows.pending());
     }
 
     #[test]

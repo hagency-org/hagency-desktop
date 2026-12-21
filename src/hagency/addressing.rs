@@ -305,7 +305,7 @@ fn ask_members(room: String, epoch: u64) {
         if kept.members != members {
             kept.members = members;
             drop(read);
-            Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
+            Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged(crate::hagency::CardChange::room(&room)));
         }
     });
 }

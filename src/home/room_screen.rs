@@ -311,13 +311,15 @@ script_mod! {
 
             mentions_bar_color: instance((COLOR_PRIMARY))
             mentions_bar_width: instance(4.0)
+            mentioned: instance(0.0)
 
             pixel: fn() {
                 // Multiply rather than replace, so a mention-highlighted message
                 // keeps its yellow on hover, just darker.
+                let color = mix(self.color, mod.widgets.RINX_MENTION, self.mentioned);
                 let base_color = mix(
-                    self.color,
-                    self.color * self.color_hover,
+                    color,
+                    color * self.color_hover,
                     self.hover
                 );
 
@@ -337,7 +339,7 @@ script_mod! {
                 // across the whole message when the marker has zero width.
                 if self.mentions_bar_width > 0.0 {
                     sdf.rect(0., 0., self.mentions_bar_width, self.rect_size.y);
-                    sdf.fill(self.mentions_bar_color);
+                    sdf.fill(mix(self.mentions_bar_color, mod.widgets.RINX_ACCENT, self.mentioned));
                 }
 
                 return sdf.result;
@@ -1571,12 +1573,32 @@ pub(crate) fn index_of_event(
         .map(|position| max_idx.saturating_sub(position).saturating_sub(1))
 }
 
+fn invalidate_cards(
+    change: &crate::hagency::CardChange, room: &RoomId, drawn: &mut RangeSet<usize>,
+    locate: impl Fn(&str) -> Option<usize>,
+) -> bool {
+    if !change.matches(room) { return false; }
+    if change.events.is_empty() {
+        drawn.clear();
+        return true;
+    }
+    let mut found = false;
+    for index in change.events.iter().filter_map(|id| locate(id)) {
+        drawn.remove(index..index + 1);
+        found = true;
+    }
+    found
+}
+
 /// The main widget that displays a single Matrix room.
 #[derive(Script, Widget)]
 pub struct RoomScreen {
     #[find] #[deref] view: View,
     #[find] #[live] agent_status: WidgetRef,
     #[rust] agent_status_drawn: bool,
+    #[rust] pending_media_timer: Timer,
+    #[rust] notice_selected: Option<bool>,
+    #[rust] notice_session: Option<(u64, u64, bool)>,
 
     /// The name and ID of the currently-shown room, if any.
     #[rust] room_name_id: Option<RoomNameId>,
@@ -1691,14 +1713,44 @@ impl Widget for RoomScreen {
         if self.handle_room_restore(cx, event, _scope) {
             return;
         }
+        // Normal completions signal the timeline immediately. Also recover
+        // when the worker was cancelled or the sender was replaced.
+        if self.pending_media_timer.is_event(event).is_some() {
+            self.pending_media_timer = Timer::empty();
+            if let Some(tl) = self.tl_state.as_mut() {
+                if tl.media_cache.settle_rows(&mut tl.content_drawn_since_last_update)
+                    | tl.link_preview_cache.settle_rows(&mut tl.content_drawn_since_last_update)
+                {
+                    self.view.redraw(cx);
+                }
+                if tl.media_cache.rows.pending() || tl.link_preview_cache.rows.pending() {
+                    self.pending_media_timer = cx.start_timeout(5.0);
+                }
+            }
+        }
         let had_agent_status = self.has_agent_status(cx);
         let notice=self.agent_status.agent_runtime_notice(cx,ids!(agent_runtime_notice));
-        if let Some(app)=_scope.data.get::<crate::app::AppState>() {
-            let selected=app.selected_room.as_ref().is_some_and(|r|Some(r.room_id())==self.room_name_id.as_ref().map(|r|r.room_id()))
-                && matches!(app.selected_tab,crate::home::navigation_tab_bar::SelectedTab::Home | crate::home::navigation_tab_bar::SelectedTab::Space {..});
-            notice.set_active(cx,selected);
-            self.agent_status.shared_permission_notice(cx,ids!(shared_permission_notice)).set_active(cx,selected);
-            if !selected {self.agent_status_drawn = false;}
+        let permissions=self.agent_status.shared_permission_notice(cx,ids!(shared_permission_notice));
+        let selected=_scope.data.get::<crate::app::AppState>().map_or(self.notice_selected.unwrap_or(true),|app|
+            app.selected_room.as_ref().is_some_and(|r|Some(r.room_id())==self.room_name_id.as_ref().map(|r|r.room_id()))
+                && matches!(app.selected_tab,crate::home::navigation_tab_bar::SelectedTab::Home | crate::home::navigation_tab_bar::SelectedTab::Space {..}));
+        self.notice_selected=Some(selected);
+        let session=(crate::account_session::epoch(),crate::sliding_sync::client_revision(),crate::sliding_sync::token_expired() || crate::sliding_sync::account_changing());
+        if !selected || self.notice_session!=Some(session) {
+            notice.set_active(cx,false);
+            permissions.set_active(cx,false);
+            self.agent_status_drawn=false;
+        }
+        if selected && self.notice_session!=Some(session) {
+            let room=self.room_name_id.as_ref().map(|r|r.room_id().as_str()).unwrap_or("");
+            let thread=self.timeline_kind.as_ref().and_then(|k|k.thread_root_event_id()).map(|id|id.as_str()).unwrap_or("");
+            notice.set_room(cx,room);
+            permissions.set_room(cx,room,thread);
+            self.notice_session=Some(session);
+        }
+        if selected {
+            notice.set_active(cx,true);
+            permissions.set_active(cx,true);
         }
         // Continue polling while scrolled into history, but do not let stale
         // off-screen hit areas receive input. MouseUp still releases capture.
@@ -1983,7 +2035,9 @@ impl Widget for RoomScreen {
                     }
                 }
 
-                if matches!(action.downcast_ref::<crate::agent_access::AgentAccessAction>(), Some(crate::agent_access::AgentAccessAction::Changed)) {
+                if let Some(crate::agent_access::AgentAccessAction::Changed(room)) = action.downcast_ref::<crate::agent_access::AgentAccessAction>()
+                    && (room.is_none() || room.as_ref() == self.room_id())
+                {
                     if let Some(tl)=self.tl_state.as_mut() {tl.profile_drawn_since_last_update.clear();tl.content_drawn_since_last_update.clear();}
                     self.view.redraw(cx);
                 }
@@ -2011,16 +2065,20 @@ impl Widget for RoomScreen {
                 // Shared-execution requests and Agent questions arrive and resolve
                 // outside the timeline: re-populate so their cards appear, update and
                 // disappear in place.
-                if action.downcast_ref::<crate::hagency::pending_approvals::PendingApprovalsChanged>().is_some()
-                    || action.downcast_ref::<crate::hagency::pending_approvals::PendingApprovalDecided>().is_some()
-                    || action.downcast_ref::<crate::hagency::pending_questions::PendingQuestionsChanged>().is_some()
-                    || action.downcast_ref::<crate::hagency::resend_offers::ResendOffersChanged>().is_some()
-                    || action.downcast_ref::<crate::sliding_sync::SendAgainFailed>().is_some()
+                let failed = action.downcast_ref::<crate::sliding_sync::SendAgainFailed>()
+                    .map(|a| crate::hagency::CardChange::message(a.room_id.as_str(), a.event_id.as_str(), ""));
+                let change = action.downcast_ref::<crate::hagency::pending_approvals::PendingApprovalsChanged>().map(|a| &a.0)
+                    .or_else(|| action.downcast_ref::<crate::hagency::pending_approvals::PendingApprovalDecided>().map(|a| &a.change))
+                    .or_else(|| action.downcast_ref::<crate::hagency::pending_questions::PendingQuestionsChanged>().map(|a| &a.0))
+                    .or_else(|| action.downcast_ref::<crate::hagency::resend_offers::ResendOffersChanged>().map(|a| &a.0))
+                    .or(failed.as_ref());
+                if let Some(change) = change && let Some(tl) = self.tl_state.as_mut()
+                    && invalidate_cards(change, tl.kind.room_id(), &mut tl.content_drawn_since_last_update, |id| {
+                        let event = <&EventId>::try_from(id).ok()?;
+                        index_of_event(&tl.items, event, tl.items.len(), tl.items.len())
+                    })
                 {
-                    if let Some(tl) = self.tl_state.as_mut() {
-                        tl.content_drawn_since_last_update.clear();
-                        self.view.redraw(cx);
-                    }
+                    self.view.redraw(cx);
                 }
                 // Handle the outcome of sending an agent-chat approval verdict.
                 #[cfg(feature = "agent_chat")]
@@ -2278,8 +2336,6 @@ impl Widget for RoomScreen {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        self.agent_status.agent_runtime_notice(cx,ids!(agent_runtime_notice)).set_room(cx,self.room_name_id.as_ref().map(|r|r.room_id().as_str()).unwrap_or(""));
-        self.agent_status.shared_permission_notice(cx,ids!(shared_permission_notice)).set_room(cx,self.room_name_id.as_ref().map(|r|r.room_id().as_str()).unwrap_or(""),self.timeline_kind.as_ref().and_then(|k|k.thread_root_event_id()).map(|id|id.as_str()).unwrap_or(""));
         self.update_desktop_chat_header(cx);
         let available = cx.peek_walk_turtle(walk).size.x;
         self.layout_desktop_chat_info(cx, available);
@@ -2393,7 +2449,9 @@ impl Widget for RoomScreen {
                                             let root_reactions = tl_state.thread_root_reactions.as_ref()
                                                 .filter(|_| is_thread_root)
                                                 .map(|live| crate::home::thread_root_reactions::merged(live, event_tl_item.reactions()));
-                                            populate_message_view(
+                                            tl_state.media_cache.rows.row = Some(tl_idx);
+                                            tl_state.link_preview_cache.rows.row = Some(tl_idx);
+                                            let populated = populate_message_view(
                                                 cx,
                                                 list,
                                                 item_id,
@@ -2403,6 +2461,8 @@ impl Widget for RoomScreen {
                                                 prev_event,
                                                 &mut tl_state.media_cache,
                                                 &mut tl_state.link_preview_cache,
+                                                timeline_item,
+                                                &mut tl_state.parsed_cards,
                                                 &tl_state.fetched_thread_summaries,
                                                 &mut tl_state.pending_thread_summary_fetches,
                                                 &tl_state.user_power,
@@ -2418,7 +2478,15 @@ impl Widget for RoomScreen {
                                                 item_drawn_status,
                                                 room_screen_widget_uid,
                                                 root_reactions.as_ref(),
-                                            )
+                                            );
+                                            tl_state.media_cache.rows.row = None;
+                                            tl_state.link_preview_cache.rows.row = None;
+                                            if self.pending_media_timer.is_empty()
+                                                && (tl_state.media_cache.rows.pending() || tl_state.link_preview_cache.rows.pending())
+                                            {
+                                                self.pending_media_timer = cx.start_timeout(5.0);
+                                            }
+                                            populated
                                         },
                                         // TODO: properly implement `Poll` as a regular Message-like timeline item.
                                         MsgLikeKind::Poll(poll_state) => populate_small_state_event(
@@ -2906,6 +2974,9 @@ impl RoomScreen {
                         loading_pane.paginated_more_events(cx, new_items.len().saturating_sub(tl.items.len()));
                     }
 
+                    let invalid = if clear_cache { 0..usize::MAX } else { changed_indices.clone() };
+                    tl.media_cache.rows.forget(invalid.clone());
+                    tl.link_preview_cache.rows.forget(invalid);
                     if clear_cache {
                         tl.content_drawn_since_last_update.clear();
                         tl.profile_drawn_since_last_update.clear();
@@ -3129,9 +3200,7 @@ impl RoomScreen {
                         .set_room_context(cx, ui, tl.kind.clone(), tl.room_members.clone());
                 },
                 TimelineUpdate::MediaFetched(_request) => {
-                    log!("process_timeline_updates(): media fetched for room {}", tl.kind.room_id());
-                    // Here, to be most efficient, we could redraw only the media items in the timeline,
-                    // but for now we just fall through and let the final `redraw()` call re-draw the whole timeline view.
+                    tl.media_cache.settle_rows(&mut tl.content_drawn_since_last_update);
                 }
                 TimelineUpdate::MessageEdited { timeline_event_item_id: timeline_event_id, result } => {
                     self.view.room_input_bar(cx, ids!(room_input_bar))
@@ -3221,7 +3290,7 @@ impl RoomScreen {
                     }
                 }
                 TimelineUpdate::LinkPreviewFetched => {
-                    // fall through to this item being redrawn
+                    tl.link_preview_cache.settle_rows(&mut tl.content_drawn_since_last_update);
                 }
                 TimelineUpdate::ThreadRootReactions(reactions) => {
                     let root = tl.kind.thread_root_event_id().cloned();
@@ -4167,6 +4236,7 @@ impl RoomScreen {
                     request_sender,
                     media_cache: MediaCache::new(Some(update_sender.clone())),
                     link_preview_cache: LinkPreviewCache::new(Some(update_sender)),
+                    parsed_cards: HashMap::new(),
                     fetched_thread_summaries: HashMap::new(),
                     pending_thread_summary_fetches: HashSet::new(),
                     saved_state: SavedState::default(),
@@ -4725,6 +4795,7 @@ impl RoomScreen {
 
         self.room_name_id = Some(room_name_id.clone());
         self.timeline_kind = Some(timeline_kind.clone());
+        self.notice_session = None;
         #[cfg(feature = "agent_chat")]
         crate::agent_access::room_roster::request(room_name_id.room_id());
         self.view.action_room_board(cx, ids!(actions_board)).select(cx,
@@ -4753,6 +4824,10 @@ impl RoomScreen {
         self.loading_pane(cx, ids!(loading_pane)).hide(cx);
         self.room_name_id = None;
         self.timeline_kind = None;
+        self.notice_selected = None;
+        self.notice_session = None;
+        self.agent_status.agent_runtime_notice(cx,ids!(agent_runtime_notice)).set_active(cx,false);
+        self.agent_status.shared_permission_notice(cx,ids!(shared_permission_notice)).set_active(cx,false);
         self.pinned_events.clear();
         self.is_loaded = false;
         self.restore.clear(cx);
@@ -4984,7 +5059,7 @@ impl RoomScreen {
                     enqueue_popup_notification(crate::i18n::tr("This message can no longer be sent again."), PopupKind::Error, Some(5.0));
                 }
                 // The notice at the end of the timeline offers the same message.
-                cx.action(crate::hagency::resend_offers::ResendOffersChanged);
+                cx.action(crate::hagency::resend_offers::ResendOffersChanged(crate::hagency::CardChange::message(&room, event_id.as_str(), "")));
             }
             tl.content_drawn_since_last_update.remove(details.item_id .. details.item_id + 1);
             self.view.portal_list(cx, ids!(timeline.list)).redraw(cx);
@@ -5004,7 +5079,7 @@ impl RoomScreen {
             };
             if crate::hagency::pending_approvals::decide(&pending.row, decision) {
                 // The notice at the end of the timeline shows the same request.
-                cx.action(crate::hagency::pending_approvals::PendingApprovalsChanged);
+                cx.action(crate::hagency::pending_approvals::PendingApprovalsChanged(crate::hagency::pending_approvals::approval_change(&pending.row)));
             }
             tl.content_drawn_since_last_update.remove(details.item_id .. details.item_id + 1);
             self.view.portal_list(cx, ids!(timeline.list)).redraw(cx);
@@ -5663,6 +5738,7 @@ struct TimelineUiState {
 
     /// Cache for link preview data indexed by URL to avoid redundant network requests.
     link_preview_cache: LinkPreviewCache,
+    parsed_cards: ParsedCards<TimelineItem>,
     /// MXC URIs the user explicitly clicked to load in-place during this session.
     explicitly_requested_images: HashSet<OwnedMxcUri>,
     /// Cached fetched thread-summary details, keyed by thread-root event ID.
@@ -5891,6 +5967,29 @@ fn own_send_indices(
     (None, first_failed)
 }
 
+#[derive(Clone)]
+enum ParsedCard {
+    Forward(Option<Arc<ForwardBundle>>),
+    App(Option<Arc<SharedMiniApp>>),
+    Text,
+}
+
+// Each immutable SDK item is a distinct version, including edits and
+// metadata updates. Fixed slots bound retention even on very long timelines.
+type ParsedCards<T> = HashMap<usize, (std::sync::Weak<T>, ParsedCard)>;
+
+fn cached_card<T>(cards: &mut ParsedCards<T>, index: usize, item: &Arc<T>, parse: impl FnOnce() -> ParsedCard) -> (ParsedCard, bool) {
+    let slot = index % 64;
+    if let Some((version, card)) = cards.get(&slot)
+        && version.as_ptr() == Arc::as_ptr(item)
+    {
+        return (card.clone(), true);
+    }
+    let card = parse();
+    cards.insert(slot, (Arc::downgrade(item), card.clone()));
+    (card, false)
+}
+
 /// Creates, populates, and adds a Message liveview widget to the given `PortalList`
 /// with the given `item_id`.
 ///
@@ -5906,6 +6005,8 @@ fn populate_message_view(
     prev_event: Option<&Arc<TimelineItem>>,
     media_cache: &mut MediaCache,
     link_preview_cache: &mut LinkPreviewCache,
+    timeline_item: &Arc<TimelineItem>,
+    parsed_cards: &mut ParsedCards<TimelineItem>,
     fetched_thread_summaries: &HashMap<OwnedEventId, FetchedThreadSummary>,
     pending_thread_summary_fetches: &mut HashSet<OwnedEventId>,
     user_power_levels: &UserPowerLevels,
@@ -5970,58 +6071,52 @@ fn populate_message_view(
             } else {
                 None
             };
-            // Only a text message can be an article; checked before its JSON is read.
-            let article = matches!(msg.msgtype(), MessageType::Text(_))
-                .then(|| event_tl_item.latest_json())
-                .flatten()
-                .and_then(|raw| crate::article_app::backend::ArticleContent::from_event_json(raw.json().get()));
-            match msg.msgtype() {
-                MessageType::Text(_) if article.is_some() && event_tl_item.event_id().is_some() => {
-                    has_html_body = false;
-                    let template = if mobile {
-                        if event_tl_item.is_own() { id!(MobileOwnMiniAppMessage) } else { id!(MobileMiniAppMessage) }
-                    } else if own_on_right { id!(OwnMiniAppMessage) } else { id!(MiniAppMessage) };
-                    let (item, _) = list.item_with_existed(cx, item_id, template);
-                    item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
-                    web_mini_app = Some(SharedMiniApp::published_article(
-                        article.unwrap(),
-                        timeline_kind.room_id().to_owned(),
-                        event_tl_item.event_id().unwrap().to_owned(),
-                    ));
-                    new_drawn_status.content_drawn = true;
-                    (item, false)
-                }
-                message if message.msgtype() == crate::forwarding::MSGTYPE => {
-                    has_html_body = false;
-                    let template = if mobile {
-                        if event_tl_item.is_own() { id!(MobileOwnMiniAppMessage) } else { id!(MobileMiniAppMessage) }
-                    } else if own_on_right { id!(OwnMiniAppMessage) } else { id!(MiniAppMessage) };
-                    let (item, _) = list.item_with_existed(cx, item_id, template);
-                    item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
-                    forward_bundle = ForwardBundle::from_message(message);
-                    if forward_bundle.is_none() {
-                        let content = item.html_or_plaintext(cx, ids!(content.message));
-                        populate_text_message_content(cx, &content, message.body(), None, None, None, None, None);
+            let message = msg.msgtype();
+            let (card, same_version) = match message {
+                MessageType::Text(_) => cached_card(parsed_cards, item_id, timeline_item, || {
+                    let article = event_tl_item.latest_json()
+                        .and_then(|raw| crate::article_app::backend::ArticleContent::from_event_json(raw.json().get()));
+                    match (article, event_tl_item.event_id()) {
+                        (Some(article), Some(event)) => ParsedCard::App(Some(Arc::new(SharedMiniApp::published_article(
+                            article, timeline_kind.room_id().to_owned(), event.to_owned(),
+                        )))),
+                        _ => ParsedCard::Text,
                     }
-                    new_drawn_status.content_drawn = true;
-                    (item, false)
-                }
-                message if matches!(message.msgtype(), crate::mini_app::MSGTYPE | crate::article_app::MSGTYPE) => {
+                }),
+                _ if message.msgtype() == crate::forwarding::MSGTYPE => cached_card(parsed_cards, item_id, timeline_item, ||
+                    ParsedCard::Forward(ForwardBundle::from_message(message).map(Arc::new))),
+                _ if matches!(message.msgtype(), crate::mini_app::MSGTYPE | crate::article_app::MSGTYPE) => cached_card(parsed_cards, item_id, timeline_item, ||
+                    ParsedCard::App(SharedMiniApp::from_message(message).ok().map(Arc::new))),
+                _ => (ParsedCard::Text, false),
+            };
+            match message {
+                _ if !matches!(card, ParsedCard::Text) => {
                     has_html_body = false;
                     let template = if mobile {
                         if event_tl_item.is_own() { id!(MobileOwnMiniAppMessage) } else { id!(MobileMiniAppMessage) }
                     } else if own_on_right { id!(OwnMiniAppMessage) } else { id!(MiniAppMessage) };
-                    let (item, _) = list.item_with_existed(cx, item_id, template);
-                    item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
-                    match SharedMiniApp::from_message(message) {
-                        Ok(app) => { web_mini_app = Some(app); }
-                        Err(_) => {
+                    let (item, existed) = list.item_with_existed(cx, item_id, template);
+                    let cached = same_version && existed && item_drawn_status.content_drawn;
+                    let fallback = match card {
+                        ParsedCard::Forward(bundle) => {
+                            forward_bundle = bundle;
+                            forward_bundle.is_none().then(|| message.body())
+                        }
+                        ParsedCard::App(app) => {
+                            web_mini_app = app;
+                            web_mini_app.is_none().then(|| crate::i18n::tr("This mini-app card is unsupported or invalid."))
+                        }
+                        ParsedCard::Text => unreachable!(),
+                    };
+                    if !cached {
+                        item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
+                        if let Some(body) = fallback {
                             let content = item.html_or_plaintext(cx, ids!(content.message));
-                            populate_text_message_content(cx, &content, crate::i18n::tr("This mini-app card is unsupported or invalid."), None, None, None, None, None);
+                            populate_text_message_content(cx, &content, body, None, None, None, None, None);
                         }
                     }
                     new_drawn_status.content_drawn = true;
-                    (item, false)
+                    (item, cached)
                 }
                 MessageType::Text(TextMessageEventContent { body, formatted, .. }) => {
                     has_html_body = formatted.as_ref().is_some_and(|f| f.format == MessageFormat::Html);
@@ -6691,12 +6786,14 @@ fn populate_message_view(
     // Alternative card renderers can source their body from another event.
     #[cfg(feature = "tsp")]
     let tsp_body_visible = web_mini_app.is_none() && forward_bundle.is_none() && !agent_reply;
-    item.widget(cx, ids!(content.message)).set_visible(cx, web_mini_app.is_none() && forward_bundle.is_none() && !agent_reply);
-    item.forward_card(cx, ids!(content.forward_card)).set_bundle(cx, forward_bundle);
-    new_drawn_status.content_drawn &= item.mini_app_card(cx, ids!(content.mini_app_card)).set_app(
-        cx, web_mini_app, timeline_kind,
-        |source| media_cache.try_get_media_or_fetch(source, MediaFormat::File).0,
-    );
+    if !used_cached_item {
+        item.widget(cx, ids!(content.message)).set_visible(cx, web_mini_app.is_none() && forward_bundle.is_none() && !agent_reply);
+        item.forward_card(cx, ids!(content.forward_card)).set_bundle(cx, forward_bundle);
+        new_drawn_status.content_drawn &= item.mini_app_card(cx, ids!(content.mini_app_card)).set_app(
+            cx, web_mini_app, timeline_kind,
+            |source| media_cache.try_get_media_or_fetch(source, MediaFormat::File).0,
+        );
+    }
 
     let timeline_event_id = event_tl_item.identifier();
 
@@ -7498,7 +7595,7 @@ fn populate_timeline_image_content(
             }
             MediaCacheEntry::Requested => {
                 show_card(cx, true);
-                (false, None)
+                (media_cache.rows.row.is_some(), None)
             }
             MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_) => {
                 show_card(cx, false);
@@ -7537,7 +7634,7 @@ fn populate_timeline_image_content(
             }
             (MediaCacheEntry::Requested, _) => {
                 show_card(cx, true);
-                (false, None)
+                (media_cache.rows.row.is_some(), None)
             }
             (MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_), _) => {
                 show_card(cx, false);
@@ -7575,7 +7672,7 @@ fn populate_timeline_image_content(
             } else {
                 show_card(cx, true);
             }
-            (false, None)
+            (media_cache.rows.row.is_some(), None)
         }
         MediaCacheEntry::NotCached => {
             show_card(cx, false);
@@ -7611,7 +7708,7 @@ fn populate_timeline_image_content(
                     }
                     (MediaCacheEntry::Requested, _) => {
                         show_card(cx, true);
-                        (false, None)
+                        (media_cache.rows.row.is_some(), None)
                     }
                     (MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_), _) => {
                         show_card(cx, false);
@@ -7638,7 +7735,7 @@ fn populate_timeline_image_content(
                 }
                 (MediaCacheEntry::Requested, _) => {
                     show_card(cx, true);
-                    (false, None)
+                    (media_cache.rows.row.is_some(), None)
                 }
                 (MediaCacheEntry::NotCached, _) => {
                     show_card(cx, false);
@@ -8658,6 +8755,7 @@ pub struct Message {
 
     #[rust]
     details: Option<MessageDetails>,
+    #[rust] applied_highlight: bool,
     #[rust]
     is_own: bool,
     /// `True` while a context menu that we opened is being shown.
@@ -8687,6 +8785,7 @@ impl ScriptHook for Message {
     }
 
     fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
+        self.applied_highlight = false;
         // A script reload changes the Message's children; invalidate the ones we cached.
         self.replied_to_message_view = None;
         self.thread_root_summary_view = None;
@@ -9060,14 +9159,7 @@ impl Widget for Message {
                 bubble.walk.width = Size::Fixed(bubble_width);
             }
         }
-        if self.details.as_ref().is_some_and(|d| d.should_be_highlighted) {
-            script_apply_eval!(cx, self, {
-                draw_bg +: {
-                    color: mod.widgets.RINX_MENTION,
-                    mentions_bar_color: mod.widgets.RINX_ACCENT
-                }
-            });
-        }
+        self.apply_mention(cx, self.details.as_ref().is_some_and(|d| d.should_be_highlighted));
 
         let show_bg = self.view.show_bg;
         let previous_area = self.view.area();
@@ -9087,7 +9179,17 @@ impl Widget for Message {
 }
 
 impl Message {
+    fn apply_mention(&mut self, cx: &Cx, highlighted: bool) -> bool {
+        if highlighted == self.applied_highlight { return false; }
+        if !self.view.draw_bg.draw_vars.set_dyn_instance(cx, id!(mentioned), &[if highlighted { 1.0 } else { 0.0 }]) {
+            return false;
+        }
+        self.applied_highlight = highlighted;
+        true
+    }
+
     fn background_matches_page(&self, cx: &mut Cx) -> bool {
+        if self.applied_highlight { return false; }
         let page = self.appearance.page;
         if page.w != 1.0 {
             return false;
@@ -9440,6 +9542,52 @@ mod agent_chat_selection_tests;
 mod desktop_information_columns_tests {
     use super::*;
     use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+
+    #[test]
+    fn parsed_cards_keep_invalid_results_but_never_reuse_an_edit_or_another_row() {
+        let mut cards = HashMap::new();
+        let original = Arc::new("v1");
+        assert!(!cached_card(&mut cards, 0, &original, || ParsedCard::Forward(None)).1);
+        assert!(matches!(cached_card(&mut cards, 0, &original, || panic!()), (ParsedCard::Forward(None), true)));
+        let edit = Arc::new("v2");
+        assert!(!cached_card(&mut cards, 0, &edit, || ParsedCard::App(None)).1);
+        assert!(matches!(cached_card(&mut cards, 0, &edit, || panic!()), (ParsedCard::App(None), true)));
+        for row in 1..100 {
+            assert!(!cached_card(&mut cards, row, &Arc::new("other"), || ParsedCard::Text).1);
+        }
+        assert_eq!(cards.len(), 64);
+    }
+
+    #[test]
+    fn card_changes_target_the_trigger_and_root_only_in_their_room() {
+        let room = matrix_sdk::ruma::room_id!("!room:test");
+        let mut drawn = RangeSet::new();
+        drawn.insert(0..4);
+        let change = crate::hagency::CardChange::message(room.as_str(), "$event", "$root");
+        assert!(!invalidate_cards(&change, matrix_sdk::ruma::room_id!("!other:test"), &mut drawn, |_| panic!()));
+        assert!(invalidate_cards(&change, room, &mut drawn, |id| Some(if id == "$event" { 1 } else { 3 })));
+        assert!(drawn.contains(&0) && drawn.contains(&2));
+        assert!(!drawn.contains(&1) && !drawn.contains(&3));
+        assert!(invalidate_cards(&Default::default(), room, &mut drawn, |_| panic!()));
+        assert!(drawn.is_empty());
+    }
+
+    #[test]
+    fn mention_instance_changes_only_on_transitions_and_resets_on_reuse() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut message = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.MobileMessage {} });
+            Message::script_from_value(vm, value)
+        });
+        assert!(!message.apply_mention(&cx, false));
+        assert!(message.apply_mention(&cx, true));
+        assert!(!message.apply_mention(&cx, true));
+        assert!(!message.background_matches_page(&mut cx));
+        assert!(message.apply_mention(&cx, false));
+        assert!(message.background_matches_page(&mut cx));
+    }
 
     #[test]
     fn message_background_elision_respects_marker_animation_and_page_opacity() {
@@ -9921,6 +10069,7 @@ pub(crate) mod crypto_recovery_resume_tests {
                     request_sender,
                     media_cache: MediaCache::new(Some(update_sender.clone())),
                     link_preview_cache: LinkPreviewCache::new(Some(update_sender)),
+                    parsed_cards: HashMap::new(),
                     fetched_thread_summaries: HashMap::new(),
                     pending_thread_summary_fetches: HashSet::new(),
                     saved_state: SavedState::default(),
