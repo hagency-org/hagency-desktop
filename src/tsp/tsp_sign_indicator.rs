@@ -36,7 +36,7 @@ script_mod! {
 }
 
 /// The state of a TSP signature.
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TspSignState {
     /// The sender is unknown to the current user.
     #[default]
