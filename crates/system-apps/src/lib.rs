@@ -212,6 +212,11 @@ pub fn pack(root: &Path) -> Result<PackedCatalog, String> {
     })
 }
 impl PackedApp {
+    pub fn has_bundle_assets(&self) -> bool {
+        self.files.iter().any(|file| !matches!(file.path.as_str(),
+            "manifest.json" | "main.splash" | "page.card" | "page.data.json" | "bindings.json"))
+    }
+
     /// Caller chooses a fresh private directory; never overlays another app.
     pub fn materialize(&self, destination: &Path) -> Result<(), String> {
         fs::create_dir(destination).map_err(|e| e.to_string())?;

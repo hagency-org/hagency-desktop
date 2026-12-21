@@ -31,13 +31,13 @@ pub struct Package {
     pub root: PathBuf,
     pub manifest: AppManifest,
     pub policy: AppPolicy,
-    pub source: String,
+    pub source: std::borrow::Cow<'static, str>,
     pub script: bool,
     pub data: Value,
     pub bindings: Bindings,
     original: PathBuf,
     verified: Option<rinx_miniapp_catalog::VerifiedBundle>,
-    _snapshot: Snapshot,
+    snapshot: Option<Snapshot>,
     builtin: Option<&'static crate::system_apps::PackedApp>,
 }
 struct Snapshot(PathBuf);
@@ -46,6 +46,24 @@ impl Drop for Snapshot {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+// Match the contract's digest_dir framing for the fixed, flat set of
+// embedded script files. The build owns the manifest and excludes it from
+// the digest. No path supplied by an imported package reaches this code.
+fn verify_embedded(app: &crate::system_apps::PackedApp) -> Result<(), String> {
+    let mut files: Vec<_> = app.files.iter().filter(|file| file.path != "manifest.json").collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut hash = blake3::Hasher::new();
+    for file in files {
+        hash.update(file.path.as_bytes());
+        hash.update(&[0]);
+        hash.update(&(file.bytes.len() as u64).to_le_bytes());
+        hash.update(&file.bytes);
+    }
+    octosense_app_contract::admit_digest(
+        &app.manifest, &hash.finalize().to_hex(), &octosense_app_contract::RefuseAllSignatures,
+    )
+}
+
 impl Package {
     #[cfg(test)]
     pub fn load(root: &Path) -> Result<Self, String> {
@@ -60,13 +78,16 @@ impl Package {
     pub fn load_builtin(id: &str, snapshots: &Path) -> Result<Self, String> {
         let app = crate::system_apps::get(id).ok_or("Unknown built-in app")?;
         if app.native.is_some() { return Err("Native apps use the host registry".into()); }
-        std::fs::create_dir_all(snapshots).map_err(|e| e.to_string())?;
-        // Materialize directly into the single frozen snapshot directory and
-        // verify once (instead of writing twice and hashing three times).
-        let path = snapshots.join(format!("rinx-miniapp-{}", uuid::Uuid::new_v4()));
-        app.materialize(&path)?;
-        let snapshot = Snapshot(path);
-        let root = &snapshot.0;
+        let script = app.files.iter().any(|f| f.path == octosense_app_contract::SCRIPT_ENTRY);
+        let root = snapshots.join(format!("rinx-miniapp-{}", uuid::Uuid::new_v4()));
+        let snapshot = if !app.has_bundle_assets() {
+            verify_embedded(app)?;
+            None
+        } else {
+            std::fs::create_dir_all(snapshots).map_err(|e| e.to_string())?;
+            app.materialize(&root)?;
+            Some(Snapshot(root.clone()))
+        };
         let find_file = |name: &str| {
             app.files
                 .iter()
@@ -88,7 +109,6 @@ impl Package {
             &manifest,
             &octosense_app_contract::HostLimits::default().with_require_signature(false),
         )?;
-        let script = find_file(octosense_app_contract::SCRIPT_ENTRY).is_some();
         let entry = if script {
             octosense_app_contract::SCRIPT_ENTRY
         } else {
@@ -96,8 +116,7 @@ impl Package {
         };
         let source_bytes = find_file(entry).ok_or_else(|| format!("{entry}: missing embedded entry"))?;
         let source = std::str::from_utf8(source_bytes)
-            .map_err(|e| format!("{entry}: {e}"))?
-            .to_owned();
+            .map_err(|e| format!("{entry}: {e}"))?;
         let data = match find_file("page.data.json") {
             Some(bytes) => serde_json::from_slice(bytes).map_err(|e| format!("page.data.json: {e}"))?,
             None => object(),
@@ -118,28 +137,20 @@ impl Package {
             root: root.to_owned(),
             manifest,
             policy,
-            source,
+            source: source.into(),
             script,
             data,
             bindings,
             original: root.to_owned(),
             verified: None,
-            _snapshot: snapshot,
+            snapshot,
             builtin: Some(app),
         })
     }
     /// Whether this bundle ships any files besides manifest/script/data/bindings
     /// that require the loopback asset server.
     pub fn has_bundle_assets(&self) -> bool {
-        if let Some(app) = self.builtin {
-            return app.files.iter().any(|f| {
-                !matches!(
-                    f.path.as_str(),
-                    "manifest.json" | "main.splash" | "page.card" | "page.data.json" | "bindings.json"
-                )
-            });
-        }
-        true
+        self.builtin.is_none_or(|app| app.has_bundle_assets())
     }
     fn load_inner(root: &Path, snapshots: &Path, builtin: Option<&'static crate::system_apps::PackedApp>, verified: Option<rinx_miniapp_catalog::VerifiedBundle>) -> Result<Self, String> {
         std::fs::create_dir_all(snapshots).map_err(|e| e.to_string())?;
@@ -228,18 +239,21 @@ impl Package {
             root: root.to_owned(),
             manifest,
             policy,
-            source,
+            source: source.into(),
             script,
             data,
             bindings,
             original,
             verified,
-            _snapshot: snapshot,
+            snapshot: Some(snapshot),
             builtin,
         })
     }
     pub fn unchanged(&self) -> Result<(), String> {
-        if let Some(app) = self.builtin { return app.verify(&self.root); }
+        if let Some(app) = self.builtin {
+            // Only immutable build-owned bytes have no disk snapshot.
+            return if self.snapshot.is_none() { Ok(()) } else { app.verify(&self.root) };
+        }
         let current = Self::load_inner(
             &self.original,
             self.root.parent().ok_or("Missing bundle cache")?,
@@ -479,6 +493,24 @@ mod tests {
                 "Developer import must fail closed on publisher-github-v1 bundles"
             );
         }
+    }
+
+    #[test]
+    fn embedded_scripts_borrow_verified_bytes_without_creating_a_snapshot() {
+        let root = std::env::temp_dir().join(format!("rinx-memory-{}", uuid::Uuid::new_v4()));
+        for id in [octosense_app_contract::hagency::APP_ID, crate::system_apps::SPACE_PULSE_ID] {
+            let app = crate::system_apps::get(id).unwrap();
+            let package = Package::load_builtin(id, &root).unwrap();
+            assert!(!package.has_bundle_assets());
+            assert!(!root.exists());
+            let script = app.files.iter().find(|file| file.path == "main.splash").unwrap();
+            assert_eq!(package.source.as_ptr(), script.bytes.as_ptr());
+            package.unchanged().unwrap();
+            let mut changed = app.clone();
+            changed.files.retain(|file| file.path != "main.splash");
+            assert!(verify_embedded(&changed).is_err());
+        }
+        assert!(crate::system_apps::get(crate::system_apps::ARTICLE_ID).unwrap().has_bundle_assets());
     }
 
     #[test]

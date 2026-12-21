@@ -1596,7 +1596,7 @@ impl MiniAppsPanel {
                     .set_cell(octoscript_ui_l0::CARD_STATE_KEY, &field, value);
             }
         }
-        let server = if package.has_bundle_assets() || !package.script {
+        let server = if package.has_bundle_assets() {
             let server = octosense_app_contract::AssetServer::start(&package.root)?;
             octosense_app_contract::rewrite_assets(&mut self.data, server.origin());
             Some(server)
@@ -1693,7 +1693,7 @@ impl MiniAppsPanel {
         if package.script {
             let source = if let Some(server) = self.assets.as_ref() {
                 octosense_app_contract::script_source(&package.root, server.origin())
-                    .ok_or("Missing main.splash")??
+                    .ok_or("Missing main.splash")??.into()
             } else {
                 package.source.clone()
             };
