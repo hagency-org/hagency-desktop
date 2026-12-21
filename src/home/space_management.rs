@@ -20,7 +20,10 @@ use matrix_sdk::ruma::{
     serde::Raw,
 };
 use crate::{
+    join_leave_room_modal::{JoinLeaveModalKind, JoinLeaveRoomModalAction},
     matrix_context,
+    room::BasicRoomDetails,
+    space_service_sync::{SpaceRequest, SpaceRoomListAction},
     shared::navigation_bar_button::NavigationBarButtonWidgetExt,
     sliding_sync::{current_user_id, get_client, spawn_async_task},
     utils::RoomNameId,
@@ -666,6 +669,25 @@ async fn snapshot(client: &Client, parent: Option<&OwnedRoomId>) -> Result<Snaps
     Ok(data)
 }
 
+// The confirmation can outlive the management panel. Keep the original
+// account's sender and recheck membership before forwarding the one decision.
+async fn confirmed_leave(
+    mut confirmation: tokio::sync::mpsc::UnboundedReceiver<SpaceRequest>,
+    target: OwnedRoomId,
+    sender: tokio::sync::mpsc::UnboundedSender<SpaceRequest>,
+    membership: impl FnOnce(&RoomId) -> Option<bool>,
+) {
+    let Some(SpaceRequest::LeaveSpace { space_name_id }) = confirmation.recv().await else { return };
+    if space_name_id.room_id() != &target { return; }
+    let Some(joined) = membership(&target) else { return };
+    if !joined || sender.send(SpaceRequest::LeaveSpace { space_name_id: space_name_id.clone() }).is_err() {
+        Cx::post_action(SpaceRoomListAction::LeaveSpaceResult {
+            space_name_id,
+            result: Err(matrix_sdk_ui::spaces::Error::RoomNotFound(target)),
+        });
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum SpaceManagementAction {
     Open { parent: Option<RoomNameId> },
@@ -976,16 +998,22 @@ script_mod! {
                 }
             }
             manage_form := View {visible: false width: Fill height: Fill flow: Down spacing: 12
-                space_name := Input {empty_text: #(crate::i18n::tr("Space name")) i18n_empty_text: "Space name"}
-                space_topic := Input {empty_text: #(crate::i18n::tr("Topic")) i18n_empty_text: "Topic"}
-                save := Primary {text: #(crate::i18n::tr("Save space details")) i18n_text: "Save space details"}
-                existing_setup := Section {visible: false spacing: 8
-                    Text {text: #(crate::i18n::tr("Register this space as an Agent project")) i18n_text: "Register this space as an Agent project"}
-                    existing_folder := Input {empty_text: #(crate::i18n::tr("Shared project folder (optional)")) i18n_empty_text: "Shared project folder (optional)"}
-                    existing_folder_error := Hint {visible: false text: #(crate::i18n::tr("Use up to 64 characters, with no slashes or colons, not starting with a dot.")) i18n_text: "Use up to 64 characters, with no slashes or colons, not starting with a dot."}
-                    finish_space_setup := Primary {text: #(crate::i18n::tr("Finish setup")) i18n_text: "Finish setup"}
+                leave_row := View {visible: false width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                    leave_hint := Hint {}
+                    leave_space := Quiet {width: Fit draw_text +: {color: mod.widgets.RINX_DANGER_FG}}
                 }
-                registered_folder := Hint {visible: false}
+                manage_fields := ScrollYView {width: Fill height: Fit{max: FitBound.Rel{base: Base.Full, factor: 0.55}} flow: Down spacing: 12 padding: Inset{right: 10}
+                    space_name := Input {empty_text: #(crate::i18n::tr("Space name")) i18n_empty_text: "Space name"}
+                    space_topic := Input {empty_text: #(crate::i18n::tr("Topic")) i18n_empty_text: "Topic"}
+                    save := Primary {text: #(crate::i18n::tr("Save space details")) i18n_text: "Save space details"}
+                    existing_setup := Section {visible: false spacing: 8
+                        Text {text: #(crate::i18n::tr("Register this space as an Agent project")) i18n_text: "Register this space as an Agent project"}
+                        existing_folder := Input {empty_text: #(crate::i18n::tr("Shared project folder (optional)")) i18n_empty_text: "Shared project folder (optional)"}
+                        existing_folder_error := Hint {visible: false text: #(crate::i18n::tr("Use up to 64 characters, with no slashes or colons, not starting with a dot.")) i18n_text: "Use up to 64 characters, with no slashes or colons, not starting with a dot."}
+                        finish_space_setup := Primary {text: #(crate::i18n::tr("Finish setup")) i18n_text: "Finish setup"}
+                    }
+                    registered_folder := Hint {visible: false}
+                }
                 search := Input {empty_text: #(crate::i18n::tr("Filter rooms")) i18n_empty_text: "Filter rooms"}
                 rooms := PortalList {width: Fill height: Fill
                     Row := View {width: Fill height: Fit flow: Down padding: 8 spacing: 4
@@ -1009,6 +1037,7 @@ pub struct SpaceManagementPanel {
     view: View,
     #[rust]
     owner: Option<OwnedUserId>,
+    #[rust] session: Option<matrix_context::SessionPin>,
     #[rust]
     request: u64,
     #[rust]
@@ -1090,6 +1119,11 @@ impl SpaceManagementPanel {
             .iter()
             .find(|space| Some(space.name.room_id()) == self.parent.as_ref())
     }
+    fn leave_target(&self) -> Option<&RoomNameId> {
+        if !self.manage || self.busy { return None; }
+        self.choice().map(|space| &space.name)
+    }
+
     fn can_register_rooms(&self) -> bool {
         self.data.projects_known && self.choice().is_some_and(SpaceChoice::can_register_rooms)
     }
@@ -1256,6 +1290,16 @@ impl SpaceManagementPanel {
         if let Some(folder) = &self.data.confirmed_folder {
             label.set_text(cx, &crate::i18n::format("Server-confirmed shared folder: {folder}", &[("folder", folder.clone())]));
         }
+        self.view.view(cx, ids!(leave_row)).set_visible(cx, self.manage && self.choice().is_some());
+        let chinese = crate::i18n::language() == crate::i18n::Language::Chinese;
+        let leave = self.view.button(cx, ids!(leave_space));
+        leave.set_text(cx, if chinese { "退出空间" } else { "Leave space" });
+        leave.set_enabled(cx, self.leave_target().is_some());
+        self.view.label(cx, ids!(leave_hint)).set_text(cx, if chinese {
+            "此空间将从你的列表中移除，你也会退出其中的房间和子空间。其他成员和项目记录不受影响。"
+        } else {
+            "Remove this space from your list and leave its rooms and subspaces. Other members and the server project are unaffected."
+        });
         self.view.button(cx, ids!(save)).set_enabled(cx, !self.busy && self.choice().is_some_and(|c| c.can_edit));
         self.view.button(cx, ids!(created)).set_visible(cx, self.created.is_some());
         self.filtered = self.data.rooms.iter().filter(|room| {
@@ -1311,6 +1355,7 @@ impl SpaceManagementPanel {
             return;
         };
         self.owner = Some(owner.clone());
+        self.session = matrix_context::SessionPin::capture(&client);
         self.request = next_request();
         let request = self.request;
         let parent = self.parent.clone();
@@ -1392,7 +1437,7 @@ impl Widget for SpaceManagementPanel {
         if !self.active {
             return;
         }
-        if self.owner != current_user_id() {
+        if self.owner != current_user_id() || self.session.as_ref().is_some_and(|s| !s.is_current()) {
             self.active = false;
             cx.action(SpaceManagementAction::Close);
             return;
@@ -1599,6 +1644,7 @@ impl Widget for SpaceManagementPanel {
             self.sync(cx);
         }
         if let Some(index) = self.view.drop_down(cx, ids!(parent)).selected(actions) {
+            self.view.view(cx, ids!(manage_fields)).set_scroll_pos(cx, dvec2(0.0, 0.0));
             self.parent = index
                 .checked_sub(1)
                 .and_then(|i| self.data.spaces.get(i))
@@ -1608,6 +1654,31 @@ impl Widget for SpaceManagementPanel {
             self.data.can_register_project = false;
             self.data.confirmed_folder = None;
             self.load(cx);
+            return;
+        }
+        if self.view.button(cx, ids!(leave_space)).clicked(actions)
+            && let Some(space) = self.leave_target().cloned()
+            && let Some(session) = self.session.clone().filter(matrix_context::SessionPin::is_current)
+        {
+            let Some(sender) = cx.get_global_ref::<super::rooms_list::RoomsListRef>()
+                .and_then(|rooms| rooms.get_space_request_sender()).filter(|s| !s.is_closed())
+            else {
+                self.status(cx, StatusTone::Error, crate::i18n::tr("Failed to send leave space request.\n\nPlease restart Hagency Desktop."));
+                return;
+            };
+            let (space_request_sender, confirmation) = tokio::sync::mpsc::unbounded_channel();
+            spawn_async_task(confirmed_leave(confirmation, space.room_id().clone(), sender, move |id| {
+                let joined = get_client().and_then(|client| client.get_room(id))
+                    .is_some_and(|room| room.is_space() && room.state() == RoomState::Joined);
+                session.is_current().then_some(joined)
+            }));
+            self.active = false;
+            cx.action(SpaceManagementAction::Close);
+            cx.action(JoinLeaveRoomModalAction::Open {
+                kind: JoinLeaveModalKind::LeaveSpace { details: BasicRoomDetails::Name(space), space_request_sender },
+                show_tip: false,
+            });
+            return;
         }
         if self.view.check_box(cx, ids!(public)).changed(actions) == Some(true) {
             self.view.check_box(cx, ids!(encrypted)).set_active(cx, false, Animate::Yes);
@@ -2040,6 +2111,7 @@ impl SpaceManagementPanelRef {
                 inner.view.text_input(cx, ids!(folder_name)).set_text(cx, "");
                 inner.data = Snapshot::default();
                 inner.query.clear();
+                inner.view.view(cx, ids!(manage_fields)).set_scroll_pos(cx, dvec2(0.0, 0.0));
                 inner
                     .view
                     .drop_down(cx, ids!(kind))
@@ -2102,6 +2174,37 @@ mod tests {
             project_id: project.map(str::to_owned),
         }
     }
+    #[tokio::test]
+    async fn leave_space_requires_the_same_joined_space_and_session_at_confirmation() {
+        let (mut cx, mut panel) = panel();
+        let project = space("!project:test", Some("p"), false);
+        let id = project.name.room_id().clone();
+        panel.data.spaces.push(project.clone());
+        panel.parent = Some(id.clone());
+        panel.manage = true;
+        panel.sync(&mut cx);
+        assert!(panel.view.view(&mut cx, ids!(leave_row)).visible());
+        assert!(panel.view.button(&mut cx, ids!(leave_space)).borrow().unwrap().enabled());
+        assert_eq!(panel.leave_target().unwrap().room_id(), &id);
+        panel.busy = true;
+        assert!(panel.leave_target().is_none());
+        panel.busy = false;
+        panel.parent = None;
+        assert!(panel.leave_target().is_none());
+        for (confirmed, same_room, current) in [(false,true,true), (true,false,true), (true,true,false), (true,true,true)] {
+            let (decision, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (sender, mut sent) = tokio::sync::mpsc::unbounded_channel();
+            if confirmed {
+                let name = if same_room { project.name.clone() } else { space("!other:test", None, true).name };
+                assert!(decision.send(SpaceRequest::LeaveSpace { space_name_id: name }).is_ok());
+            }
+            drop(decision);
+            confirmed_leave(rx, id.clone(), sender, |_| current.then_some(true)).await;
+            assert_eq!(matches!(sent.recv().await, Some(SpaceRequest::LeaveSpace { space_name_id }) if space_name_id.room_id() == &id),
+                confirmed && same_room && current);
+        }
+    }
+
     #[test]
     fn federated_labels_do_not_grant_local_project_management() {
         let mut choice = space("!space:example.org", None, true);
