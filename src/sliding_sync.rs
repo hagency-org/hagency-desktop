@@ -6461,18 +6461,45 @@ fn is_invalid_token_error(e: &sync_service::Error) -> bool {
 /// When the homeserver rejects the access token with a 401 `M_UNKNOWN_TOKEN` error
 /// (e.g., the token was revoked or expired), this emits a [`LoginAction::LoginFailure`]
 /// so the user is prompted to log in again.
+static APP_FOREGROUND: AtomicBool = AtomicBool::new(true);
+static SESSION_CHECK_WAKE: LazyLock<Notify> = LazyLock::new(Notify::new);
+
+/// Tracks whether the desktop app is currently in the foreground so background
+/// health loops (such as `handle_session_changes`) avoid unnecessary wakeups.
+pub(crate) fn set_app_foreground(foreground: bool) {
+    let was = APP_FOREGROUND.swap(foreground, Ordering::AcqRel);
+    if foreground && !was {
+        SESSION_CHECK_WAKE.notify_waiters();
+    }
+}
+
 fn handle_session_changes(client: Client) -> JoinHandle<()> {
     let epoch = crate::account_session::epoch();
     let mut receiver = client.subscribe_to_session_changes();
     crate::account_session::spawn(async move {
-        let mut check = tokio::time::interval(Duration::from_secs(15));
-        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        const HEALTHY_CHECK_INTERVAL: Duration = Duration::from_secs(120);
+        const UNAVAILABLE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
         let mut unavailable = false;
+        let mut next_check = tokio::time::Instant::now() + HEALTHY_CHECK_INTERVAL;
         loop {
+            let sleep_fut = async {
+                if !unavailable && !APP_FOREGROUND.load(Ordering::Acquire) {
+                    // Healthy and backgrounded: stay asleep until foregrounded (or push event).
+                    SESSION_CHECK_WAKE.notified().await;
+                    return;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep_until(next_check) => {}
+                    _ = SESSION_CHECK_WAKE.notified() => {}
+                }
+            };
             let change = tokio::select! {
                 change = receiver.recv() => change,
-                _ = check.tick() => {
+                _ = sleep_fut => {
                     if TOKEN_EXPIRED.load(Ordering::Acquire) { break }
+                    if !unavailable && !APP_FOREGROUND.load(Ordering::Acquire) {
+                        continue;
+                    }
                     let _ = persistence::credential_state::retry_latest(&client, epoch).await;
                     let started = std::time::Instant::now();
                     match tokio::time::timeout(Duration::from_secs(8), client.whoami()).await {
@@ -6484,6 +6511,7 @@ fn handle_session_changes(client: Client) -> JoinHandle<()> {
                                     apply_sync_service_desired_state("Matrix authorization recovery").await;
                                 }
                             }
+                            next_check = tokio::time::Instant::now() + HEALTHY_CHECK_INTERVAL;
                         }
                         Ok(Err(error)) if crate::session_auth::http_requires_login(&error) => {
                             error!("Matrix authorization requires a new login (SDK refresh rejected).");
@@ -6496,6 +6524,7 @@ fn handle_session_changes(client: Client) -> JoinHandle<()> {
                                 warning!("Matrix authorization temporarily unavailable; will retry in 15s (elapsed_ms={})",started.elapsed().as_millis());
                             }
                             unavailable = true;
+                            next_check = tokio::time::Instant::now() + UNAVAILABLE_CHECK_INTERVAL;
                         }
                     }
                     continue;
@@ -6806,16 +6835,33 @@ fn handle_sync_indicator_subscriber(sync_service: &SyncService) -> JoinHandle<()
             SYNC_INDICATOR_DELAY,
             SYNC_INDICATOR_HIDE_DELAY
         );
+    let mut state_stream = sync_service.state();
 
     crate::account_session::spawn(async move {
-       let mut sync_indicator_stream = std::pin::pin!(sync_indicator_stream);
+        let mut sync_indicator_stream = std::pin::pin!(sync_indicator_stream);
+        let mut last_is_syncing: Option<bool> = None;
 
-        while let Some(indicator) = sync_indicator_stream.next().await {
-            let is_syncing = match indicator {
-                SyncIndicator::Show => true,
-                SyncIndicator::Hide => false,
-            };
-            Cx::post_action(RoomsListHeaderAction::SetSyncStatus(is_syncing));
+        loop {
+            tokio::select! {
+                indicator = sync_indicator_stream.next() => {
+                    let Some(indicator) = indicator else { break };
+                    let is_syncing = match indicator {
+                        SyncIndicator::Show => true,
+                        SyncIndicator::Hide => false,
+                    };
+                    if last_is_syncing == Some(is_syncing) {
+                        continue;
+                    }
+                    last_is_syncing = Some(is_syncing);
+                    Cx::post_action(RoomsListHeaderAction::SetSyncStatus(is_syncing));
+                }
+                state = state_stream.next() => {
+                    let Some(state) = state else { break };
+                    if matches!(state, matrix_sdk_ui::sync_service::State::Offline) {
+                        last_is_syncing = None;
+                    }
+                }
+            }
         }
     })
 }

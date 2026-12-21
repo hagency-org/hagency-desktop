@@ -36,6 +36,25 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+static RETRY_WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+static EXPIRY_WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+
+fn has_parked(generation: u64) -> bool {
+    with_state(generation, |state| !state.parked.is_empty()).unwrap_or(false)
+}
+
+fn next_pending_expiry_ms(generation: u64) -> Option<u64> {
+    with_state(generation, |state| {
+        state
+            .cards
+            .iter()
+            .filter(|c| c.card.state == CardState::Pending && !c.expiry_notified)
+            .map(|c| c.card.expires_at_ms)
+            .min()
+    })
+    .flatten()
+}
+
 /// Cards kept for presentation, oldest dropped first.
 const MAX_CARDS: usize = 256;
 /// Cards drawn under one message: every open one first, in the order posted.
@@ -221,7 +240,17 @@ pub fn attach(client: &Client) {
     let client = client.clone();
     crate::sliding_sync::spawn_async_task(async move {
         while current(generation) {
-            tokio::time::sleep(RETRY_EVERY).await;
+            if !has_parked(generation) {
+                RETRY_WAKE.notified().await;
+                continue;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(RETRY_EVERY) => {}
+                _ = RETRY_WAKE.notified() => {
+                    if !current(generation) { break; }
+                    continue;
+                }
+            }
             retry(&client, generation).await;
         }
     });
@@ -230,7 +259,17 @@ pub fn attach(client: &Client) {
     // authenticated edit can still tell us which answer it accepted.
     crate::sliding_sync::spawn_async_task(async move {
         while current(generation) {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            let Some(earliest_ms) = next_pending_expiry_ms(generation) else {
+                EXPIRY_WAKE.notified().await;
+                continue;
+            };
+            let wait_ms = earliest_ms.saturating_sub(now_ms()).min(60_000);
+            if wait_ms > 0 {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                    _ = EXPIRY_WAKE.notified() => continue,
+                }
+            }
             for change in expired_changes(generation, now_ms()).into_values() {
                 Cx::post_action(PendingQuestionsChanged(change));
             }
@@ -455,6 +494,7 @@ fn park(generation: u64, room_id: &str, event_id: &str, decrypted: Option<(Value
         let excess = state.parked.len().saturating_sub(MAX_PARKED);
         state.parked.drain(..excess);
     });
+    RETRY_WAKE.notify_waiters();
 }
 fn unpark(generation: u64, room_id: &str, event_id: &str) {
     with_state(generation, |state| {
@@ -593,6 +633,9 @@ fn reset(owner: String) -> u64 {
         generation,
         ..Default::default()
     };
+    drop(state);
+    RETRY_WAKE.notify_waiters();
+    EXPIRY_WAKE.notify_waiters();
     generation
 }
 pub fn forget_identity() {
@@ -688,6 +731,7 @@ fn posted_in(
     for key in dropped {
         state.announced.remove(&key);
     }
+    EXPIRY_WAKE.notify_waiters();
     true
 }
 

@@ -2,24 +2,36 @@
 //! The origin is not trusted: a catalog is verified against the anchor and a
 //! pack is unpacked and hashed before anything of it is used.
 use super::pack::Pack;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
+static SHARED_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .build()
+        .new_agent()
+});
 
 /// A hub reachable as `<base>/catalog.json` and `<base>/<artifact>.pack.json`.
 pub struct Remote {
     base: String,
+    cached_catalogs: Mutex<HashMap<String, (String, String)>>,
 }
 
 impl Remote {
     pub fn new(base: &str) -> Self {
-        Remote { base: base.trim_end_matches('/').to_string() }
+        Remote {
+            base: base.trim_end_matches('/').to_string(),
+            cached_catalogs: Mutex::new(HashMap::new()),
+        }
     }
 
     fn get(&self, path: &str) -> Result<String, String> {
         let url = format!("{}/{}", self.base, path.trim_start_matches('/'));
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(30)))
-            .build()
-            .new_agent();
-        let mut response = agent.get(&url).call().map_err(|e| format!("{url}: {e}"))?;
+        let mut response = SHARED_AGENT
+            .get(&url)
+            .call()
+            .map_err(|e| format!("{url}: {e}"))?;
         response
             .body_mut()
             .with_config()
@@ -28,15 +40,51 @@ impl Remote {
             .map_err(|e| format!("{url}: {e}"))
     }
 
+    fn get_conditional(&self, path: &str) -> Result<String, String> {
+        let url = format!("{}/{}", self.base, path.trim_start_matches('/'));
+        let prev = self
+            .cached_catalogs
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&url).cloned());
+        let mut request = SHARED_AGENT.get(&url);
+        if let Some((etag, _)) = &prev {
+            request = request.header("If-None-Match", etag);
+        }
+        let mut response = request.call().map_err(|e| format!("{url}: {e}"))?;
+        if response.status().as_u16() == 304
+            && let Some((_, body)) = prev
+        {
+            return Ok(body);
+        }
+        let etag = response
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(64 * 1024 * 1024)
+            .read_to_string()
+            .map_err(|e| format!("{url}: {e}"))?;
+        if let Some(etag) = etag
+            && let Ok(mut map) = self.cached_catalogs.lock()
+        {
+            map.insert(url, (etag, body.clone()));
+        }
+        Ok(body)
+    }
+
     /// The legacy catalog's text, unverified.
     pub fn catalog(&self) -> Result<String, String> {
-        self.get("catalog.json")
+        self.get_conditional("catalog.json")
     }
 
     /// The GitHub-attested v2 catalog's text, unverified. A missing or invalid
     /// response must never cause a caller to fall back to the legacy catalog.
     pub fn github_catalog(&self) -> Result<String, String> {
-        self.get("catalog-v2.json")
+        self.get_conditional("catalog-v2.json")
     }
 
     /// An artifact's pack, unverified.

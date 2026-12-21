@@ -119,7 +119,11 @@ pub fn ensure_running() {
     crate::account_session::spawn(run(epoch));
 }
 async fn run(epoch: u64) {
-    let client = Client::new();
+    let client = Client::builder()
+        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap_or_else(|_| Client::new());
     while still_current(epoch).is_ok() {
         check_all(epoch, &client).await;
         tokio::time::sleep(POLL_INTERVAL).await;
@@ -130,11 +134,15 @@ async fn check_all(epoch: u64, client: &Client) {
     // Signed out or switching accounts: there is no Agent to watch yet, and
     // the next tick tries again.
     let Ok(service) = Service::for_current() else { return };
-    let listed = match service.execute(Command::Agents).await.and_then(|listed| active_agents(&listed)) {
+    let (agents_res, devices_res) = tokio::join!(
+        service.execute(Command::Agents),
+        service.execute(Command::Devices),
+    );
+    let listed = match agents_res.and_then(|listed| active_agents(&listed)) {
         Ok(agents) => agents,
         Err(error) => return report(epoch, ALL_AGENTS, Some(failed_line(&now(), &error))),
     };
-    let agents = match service.execute(Command::Devices).await.and_then(|devices| run_here(listed, &devices)) {
+    let agents = match devices_res.and_then(|devices| run_here(listed, &devices)) {
         Ok(agents) => agents,
         Err(error) => return report(epoch, ALL_AGENTS, Some(failed_line(&now(), &error))),
     };

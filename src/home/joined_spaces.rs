@@ -91,7 +91,7 @@ script_mod! {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Node {
     name: RoomNameId,
     space: bool,
@@ -287,12 +287,17 @@ impl Widget for JoinedSpaces {
                     if loaded.request == self.request
                         && Some(&loaded.owner) == current_user_id().as_ref()
                     {
-                        self.nodes = loaded.nodes.clone();
                         self.pending = false;
-                        self.loaded = true;
-                        self.incomplete = loaded.incomplete;
-                        self.expanded.retain(|id| self.nodes.contains_key(id));
-                        self.rebuild(cx);
+                        let unchanged = self.loaded
+                            && self.incomplete == loaded.incomplete
+                            && self.nodes == loaded.nodes;
+                        if !unchanged {
+                            self.nodes = loaded.nodes.clone();
+                            self.loaded = true;
+                            self.incomplete = loaded.incomplete;
+                            self.expanded.retain(|id| self.nodes.contains_key(id));
+                            self.rebuild(cx);
+                        }
                     }
                 } else if let Some(MainFilterAction::Changed(query)) = action.downcast_ref() {
                     self.query = query.trim().to_lowercase();
@@ -307,6 +312,13 @@ impl Widget for JoinedSpaces {
                     self.rebuild(cx);
                 }
             }
+        }
+        if matches!(event, Event::Background) {
+            cx.stop_timer(self.timer);
+            self.timer = Timer::empty();
+        } else if matches!(event, Event::Foreground) && self.active && self.timer.is_empty() {
+            self.timer = cx.start_interval(3.0);
+            self.refresh(cx);
         }
         if self.timer.is_event(event).is_some() {
             self.refresh(cx);

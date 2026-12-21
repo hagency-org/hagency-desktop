@@ -2199,6 +2199,9 @@ impl App {
                     log!("App entered background; persisting state and stopping Matrix sync.");
                     self.lifecycle.is_foreground = false;
                 }
+                cx.stop_timer(self.approvals_timer);
+                self.approvals_timer = Timer::empty();
+                crate::sliding_sync::set_app_foreground(false);
                 self.persist_runtime_state(cx, "background");
                 crate::sliding_sync::set_sync_service_desired_running(false, "app background");
             }
@@ -2228,6 +2231,10 @@ impl App {
                     log!("App entered foreground; starting Matrix sync.");
                     self.lifecycle.is_foreground = true;
                 }
+                if self.started && self.approvals_timer.is_empty() {
+                    self.approvals_timer = cx.start_interval(crate::hagency::pending_approvals::POLL_SECONDS);
+                }
+                crate::sliding_sync::set_app_foreground(true);
                 crate::sliding_sync::set_sync_service_desired_running(true, "app foreground");
             }
             Event::Shutdown => {

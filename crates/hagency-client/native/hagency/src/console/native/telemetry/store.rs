@@ -132,8 +132,10 @@ impl Store {
              CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS checkpoint(singleton INTEGER PRIMARY KEY CHECK(singleton=1), payload BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS bindings(id TEXT PRIMARY KEY, execution_id TEXT NOT NULL, payload BLOB NOT NULL, at_ms INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS bindings_at_id ON bindings(at_ms, id);
              CREATE TABLE IF NOT EXISTS usage_events(id TEXT PRIMARY KEY, execution_id TEXT NOT NULL, epoch TEXT NOT NULL, payload BLOB NOT NULL, at_ms INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS usage_events_at ON usage_events(at_ms);
+             CREATE INDEX IF NOT EXISTS usage_events_at_id ON usage_events(at_ms, id);
              CREATE TABLE IF NOT EXISTS archives(id INTEGER PRIMARY KEY, payload BLOB NOT NULL, min_ms INTEGER NOT NULL, max_ms INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS archive_range ON archives(max_ms,min_ms);
              CREATE TABLE IF NOT EXISTS quarantined_telemetry(kind TEXT NOT NULL,id TEXT NOT NULL,payload BLOB NOT NULL,PRIMARY KEY(kind,id));
@@ -159,6 +161,10 @@ impl Store {
         db.execute(
             "INSERT INTO meta SELECT 'usage_event_count', (SELECT COUNT(*) FROM usage_events)
              WHERE NOT EXISTS (SELECT 1 FROM meta WHERE key='usage_event_count')", [],
+        )?;
+        db.execute(
+            "INSERT INTO meta SELECT 'binding_count', (SELECT COUNT(*) FROM bindings)
+             WHERE NOT EXISTS (SELECT 1 FROM meta WHERE key='binding_count')", [],
         )?;
         Ok(Self { db, path })
     }
@@ -200,14 +206,27 @@ impl Store {
         }
         let payload = encode(binding)?;
         let id = key("binding", &payload);
-        let count: i64 = self.db.query_row("SELECT COUNT(*) FROM bindings", [], |r| r.get(0))?;
+        let tx = self.db.unchecked_transaction()?;
+        let count: i64 = tx.query_row(
+            "SELECT value FROM meta WHERE key='binding_count'",
+            [],
+            |r| r.get(0),
+        )?;
         if count >= MAX_BINDING_ROWS {
             return Err(StoreError::Capacity);
         }
-        Ok(self.db.execute(
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO bindings VALUES(?1,?2,?3,?4)",
             params![id, binding.execution_id, payload, at_ms as i64],
-        )? == 1)
+        )? == 1;
+        if inserted {
+            tx.execute(
+                "UPDATE meta SET value=value+1 WHERE key='binding_count'",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        Ok(inserted)
     }
 
     pub(super) fn put_event(&self, event: &UsageEvent, epoch: &str) -> Result<bool, StoreError> {
@@ -239,6 +258,7 @@ impl Store {
         tx.execute("DELETE FROM usage_events", [])?;
         tx.execute("UPDATE meta SET value=0 WHERE key='usage_event_count'", [])?;
         tx.execute("DELETE FROM bindings", [])?;
+        tx.execute("UPDATE meta SET value=0 WHERE key='binding_count'", [])?;
         Ok(())
     }
 

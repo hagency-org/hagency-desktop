@@ -2292,54 +2292,80 @@ async fn supervise_bindings<F>(
 where
     F: FnMut(BindingWork) -> tokio::task::JoinHandle<()>,
 {
-    let mut workers: BTreeMap<String, (watch::Sender<bool>, tokio::task::JoinHandle<()>)> =
+    let mut stops: BTreeMap<String, (u64, watch::Sender<bool>, tokio::sync::oneshot::Receiver<()>)> =
         BTreeMap::new();
-    let id = initial.config.binding_id.clone();
-    let stop = initial.cancel.clone();
-    workers.insert(id, (stop, spawn(initial)));
+    let mut tasks: tokio::task::JoinSet<(String, u64)> = tokio::task::JoinSet::new();
+    let mut next_gen: u64 = 1;
+    let mut start_worker = |work: BindingWork,
+                            stops: &mut BTreeMap<
+                                String,
+                                (u64, watch::Sender<bool>, tokio::sync::oneshot::Receiver<()>),
+                            >,
+                            tasks: &mut tokio::task::JoinSet<(String, u64)>,
+                            next_gen: &mut u64| {
+        let id = work.config.binding_id.clone();
+        let stop = work.cancel.clone();
+        let gen_id = *next_gen;
+        *next_gen = next_gen.wrapping_add(1);
+        let task = spawn(work);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let done_id = id.clone();
+        tasks.spawn(async move {
+            let _ = task.await;
+            let _ = done_tx.send(());
+            (done_id, gen_id)
+        });
+        stops.insert(id, (gen_id, stop, done_rx));
+    };
+    start_worker(initial, &mut stops, &mut tasks, &mut next_gen);
     loop {
         if *cancel.borrow() {
             break;
         }
-        let finished: Vec<_> = workers
-            .iter()
-            .filter(|(_, (_, task))| task.is_finished())
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in finished {
-            if let Some((_, task)) = workers.remove(&id) {
-                let _ = task.await;
+        while let Some(res) = tasks.try_join_next() {
+            if let Ok((done_id, done_gen)) = res
+                && stops.get(&done_id).is_some_and(|(g, _, _)| *g == done_gen)
+            {
+                stops.remove(&done_id);
             }
         }
-        if workers.is_empty() {
+        if stops.is_empty() {
             // A start accepted before the last worker ended must still run.
             if let Ok(work) = commands.try_recv() {
-                let id = work.config.binding_id.clone();
-                let stop = work.cancel.clone();
-                workers.insert(id, (stop, spawn(work)));
+                start_worker(work, &mut stops, &mut tasks, &mut next_gen);
                 continue;
             }
             // Close before the final drain: concurrent senders either fail or
             // have their accepted work receive a terminal status.
             commands.close();
             finish_queued_starts(&mut commands);
+            while tasks.join_next().await.is_some() {}
             return Ok(());
         }
         tokio::select! {biased;
             _=canceled(cancel)=>break,
-            work=commands.recv()=>{let Some(work)=work else {break;};let id=work.config.binding_id.clone();
-                if let Some((old_stop,old))=workers.remove(&id) {old_stop.send_replace(true);let _=old.await;}
-                let stop=work.cancel.clone();workers.insert(id,(stop,spawn(work)));
+            done = tasks.join_next() => {
+                if let Some(Ok((done_id, done_gen))) = done
+                    && stops.get(&done_id).is_some_and(|(g, _, _)| *g == done_gen)
+                {
+                    stops.remove(&done_id);
+                }
             },
-            _=tokio::time::sleep(Duration::from_millis(100))=>{}
+            work=commands.recv()=>{
+                let Some(work)=work else {break;};
+                let id=work.config.binding_id.clone();
+                if let Some((_, old_stop, old_done)) = stops.remove(&id) {
+                    old_stop.send_replace(true);
+                    let _ = old_done.await;
+                }
+                start_worker(work, &mut stops, &mut tasks, &mut next_gen);
+            },
         }
     }
-    for (stop, _) in workers.values() {
+    for (_, stop, _) in stops.values() {
         stop.send_replace(true);
     }
-    for (_, (_, task)) in workers {
-        let _ = task.await;
-    }
+    while tasks.join_next().await.is_some() {}
     commands.close();
     finish_queued_starts(&mut commands);
     Err(RuntimeError::Stopped)

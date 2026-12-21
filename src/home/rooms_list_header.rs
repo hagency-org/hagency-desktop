@@ -148,6 +148,9 @@ pub struct RoomsListHeader {
     view: View,
 
     #[rust(State::Idle)] sync_state: State,
+    /// Last applied sync indicator visibility so repeated `SetSyncStatus`
+    /// actions with the same value do not trigger idle redraws.
+    #[rust] is_syncing: Option<bool>,
 
     /// Used for updating the name of the currently-selected space.
     #[rust] displayed_space: Option<OwnedRoomId>,
@@ -169,6 +172,10 @@ impl Widget for RoomsListHeader {
                         if matches!(self.sync_state, State::Offline) {
                             continue;
                         }
+                        if self.is_syncing == Some(*is_syncing) {
+                            continue;
+                        }
+                        self.is_syncing = Some(*is_syncing);
                         self.view.widget(cx, ids!(loading_spinner)).set_visible(cx, *is_syncing);
                         self.view.view(cx, ids!(synced_icon)).set_visible(cx, !*is_syncing);
                         self.view.view(cx, ids!(offline_icon)).set_visible(cx, false);
@@ -180,6 +187,7 @@ impl Widget for RoomsListHeader {
                             continue;
                         }
                         if matches!(new_state, State::Offline) {
+                            self.is_syncing = None;
                             self.view.widget(cx, ids!(loading_spinner)).set_visible(cx, false);
                             self.view.view(cx, ids!(synced_icon)).set_visible(cx, false);
                             self.view.view(cx, ids!(offline_icon)).set_visible(cx, true);
@@ -193,6 +201,7 @@ impl Widget for RoomsListHeader {
                         } else if matches!(self.sync_state, State::Offline) {
                             // Transitioning away from Offline: reset to the default
                             // loading state so the sync indicator can take over again.
+                            self.is_syncing = Some(true);
                             self.view.widget(cx, ids!(loading_spinner)).set_visible(cx, true);
                             self.view.view(cx, ids!(synced_icon)).set_visible(cx, false);
                             self.view.view(cx, ids!(offline_icon)).set_visible(cx, false);

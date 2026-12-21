@@ -356,6 +356,12 @@ impl OwnerDashboardHost {
 
 impl Widget for OwnerDashboardHost {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if matches!(event, Event::Background) {
+            cx.stop_timer(self.refresh);
+            self.refresh = Timer::empty();
+        } else if matches!(event, Event::Foreground) && self.active && self.refresh.is_empty() {
+            self.refresh = cx.start_interval(2.0);
+        }
         let may_change_host = matches!(
             event,
             Event::Signal

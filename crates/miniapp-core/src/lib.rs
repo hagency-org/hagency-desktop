@@ -167,6 +167,39 @@ pub fn parse_arguments(json: &str) -> Result<Value, String> {
     Ok(value)
 }
 
+/// Validates an already-parsed argument `Value` (must be a JSON object whose
+/// serialized size fits within `MAX_REQUEST_BYTES`) without allocating a `String`
+/// or re-parsing JSON.
+pub fn validate_arguments(value: &Value) -> Result<(), String> {
+    if !value.is_object() {
+        return Err("Service arguments must be an object".into());
+    }
+    struct LimitCounter {
+        len: usize,
+        limit: usize,
+    }
+    impl std::io::Write for LimitCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.len = self.len.saturating_add(buf.len());
+            if self.len > self.limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Mini-app request is too large",
+                ));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = LimitCounter {
+        len: 0,
+        limit: MAX_REQUEST_BYTES,
+    };
+    serde_json::to_writer(&mut counter, value).map_err(|_| "Mini-app request is too large".to_owned())
+}
+
 pub fn bounded_reply(value: Value) -> Result<Value, String> {
     if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > MAX_REPLY_BYTES {
         return Err("Mini-app response is too large".into());

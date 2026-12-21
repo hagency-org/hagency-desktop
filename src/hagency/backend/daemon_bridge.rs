@@ -226,11 +226,24 @@ impl Service {
         let weak = Arc::downgrade(&self.0);
         crate::sliding_sync::backend_runtime().spawn(async move {
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let already_attached = weak.upgrade().is_some_and(|inner| {
+                    inner.remote.lock().ok().is_some_and(|slot| slot.is_some())
+                });
+                let delay = if already_attached {
+                    std::time::Duration::from_secs(15)
+                } else {
+                    std::time::Duration::from_secs(1)
+                };
+                tokio::time::sleep(delay).await;
                 let Some(inner) = weak.upgrade() else { break };
                 let service = Service(inner);
                 if service.check().is_err() {
                     break;
+                }
+                // Once attached to the daemon with no local fallback pending, avoid
+                // repeating 1 Hz disk/JSON reads + canonicalize on Tokio workers.
+                if already_attached {
+                    continue;
                 }
                 if service.daemon_home().ok().flatten().is_some() {
                     let _ = service.remote_client().await;
