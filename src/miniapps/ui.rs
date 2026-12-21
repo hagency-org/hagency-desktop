@@ -1907,7 +1907,7 @@ impl MiniAppsPanel {
         let lease = self.lease.clone().ok_or("Mini app is closed")?;
         let account = crate::sliding_sync::current_user_id().ok_or("Not logged in")?;
         lease.authorize(account.as_str(), service, None)?;
-        rinx_miniapp_core::parse_arguments(&args.to_string())?;
+        rinx_miniapp_core::validate_arguments(&args)?;
         let (tx, rx) = mpsc::sync_channel(128);
         if service.starts_with("matrix.") {
             let service = service.to_owned();

@@ -414,10 +414,14 @@ impl MiniAppLibrary {
         {
             return;
         }
-        let worker = Worker::new(account_library_root(account));
-        let _ = worker.request(0, Command::Record(id.into()));
-        // Dropping `worker` queues CheckIdle after Record, so recent.json is
-        // saved and `.lock` is released once no other panel is open.
+        // Recording a recent app click when the library worker is not open only
+        // needs `recent.json` under the account root — avoid opening and
+        // Sigstore-verifying the entire catalog cache on every click.
+        let root = account_library_root(account);
+        let id = id.to_owned();
+        crate::sliding_sync::backend_runtime().spawn_blocking(move || {
+            let _ = rinx_miniapp_catalog::Client::record_recent_only(root, &id);
+        });
     }
     fn back(&mut self, cx: &mut Cx) {
         if self.selected.take().is_some() {

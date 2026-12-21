@@ -586,18 +586,18 @@ impl ServerLogin {
         }
         let weak = std::sync::Arc::downgrade(&console.0);
         tokio::spawn(async move {
-            let mut last_revocations = Instant::now() - Duration::from_secs(10);
-            let mut interval = tokio::time::interval(Duration::from_secs(1));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            const CHECK_PERIOD: Duration = Duration::from_secs(10);
+            let mut last_revocations = Instant::now() - CHECK_PERIOD;
             loop {
-                interval.tick().await;
                 let Some(inner) = weak.upgrade() else { break };
                 let login = &inner.server_login;
                 if login.stopped.load(Ordering::Acquire) {
                     break;
                 }
+                let now = Instant::now();
                 // Read against the wall clock as well, a proof that a sleep
                 // ran out is renewed on the first tick after it.
+                let mut next_wake = now + CHECK_PERIOD;
                 let keys: Vec<_> = login
                     .sessions
                     .lock()
@@ -605,19 +605,37 @@ impl ServerLogin {
                     .iter_mut()
                     .filter_map(|(key, s)| {
                         s.follow_wall_clock();
-                        (!s.invalidated
-                            && (s.checked.elapsed() >= Duration::from_secs(10)
-                                || s.authorized_until <= Instant::now()))
-                        .then(|| key.clone())
+                        if s.invalidated {
+                            return None;
+                        }
+                        if s.checked.elapsed() >= CHECK_PERIOD || s.authorized_until <= now {
+                            Some(key.clone())
+                        } else {
+                            let due = (s.checked + CHECK_PERIOD).min(s.authorized_until);
+                            if due < next_wake {
+                                next_wake = due;
+                            }
+                            None
+                        }
                     })
                     .collect();
                 for key in keys {
                     let _ = login.renew_session(&key).await;
                 }
-                if last_revocations.elapsed() >= Duration::from_secs(10) {
+                if last_revocations.elapsed() >= CHECK_PERIOD {
                     login.flush_revocations().await;
                     last_revocations = Instant::now();
+                } else {
+                    let rev_due = last_revocations + CHECK_PERIOD;
+                    if rev_due < next_wake {
+                        next_wake = rev_due;
+                    }
                 }
+                drop(inner);
+                let sleep_for = next_wake
+                    .saturating_duration_since(Instant::now())
+                    .clamp(Duration::from_secs(1), CHECK_PERIOD);
+                tokio::time::sleep(sleep_for).await;
             }
         });
     }

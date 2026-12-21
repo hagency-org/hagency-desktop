@@ -260,6 +260,7 @@ struct Job {
 struct Service {
     queue: Mutex<VecDeque<Job>>,
     wake: Condvar,
+    cleanup_wake: Condvar,
     root: OnceLock<Result<Arc<files::Root>, String>>,
     creates: Arc<files::CreateOwner>,
     cache: std::path::PathBuf,
@@ -286,6 +287,7 @@ impl Service {
         let service = Arc::new(Self {
             queue: Mutex::default(),
             wake: Condvar::new(),
+            cleanup_wake: Condvar::new(),
             root: OnceLock::new(),
             creates: Arc::default(),
             cache,
@@ -338,7 +340,37 @@ impl Service {
         let join = std::thread::Builder::new()
             .name("attachment-cleanup".into())
             .spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(100));
+                {
+                    let mut records = cleanup.records.lock().unwrap();
+                    loop {
+                        let stopped = cleanup.stopped.load(Ordering::Acquire);
+                        let failures = cleanup.creates.failures();
+                        if stopped {
+                            break;
+                        }
+                        if records.is_empty() && failures == 0 {
+                            records = cleanup.cleanup_wake.wait(records).unwrap();
+                            continue;
+                        }
+                        let now = Instant::now();
+                        let next_due = if failures != 0 {
+                            Some(Duration::from_millis(100))
+                        } else {
+                            records
+                                .iter()
+                                .map(|r| r.expires_at().saturating_duration_since(now))
+                                .min()
+                                .map(|d| d.min(Duration::from_millis(500)))
+                        };
+                        match next_due {
+                            Some(wait) if !wait.is_zero() => {
+                                let _ = cleanup.cleanup_wake.wait_timeout(records, wait).unwrap();
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
                 cleanup.clean();
                 if cleanup.stopped.load(Ordering::Acquire)
                     && cleanup.active.load(Ordering::Acquire) == 0
@@ -391,6 +423,8 @@ impl Service {
             ready_expires: OnceLock::new(),
         });
         records.push(record.clone());
+        drop(records);
+        self.cleanup_wake.notify_all();
         Ok((
             record.clone(),
             Writer {
@@ -622,6 +656,7 @@ impl Service {
 pub(crate) fn retire() {
     if let Some(service) = SERVICE.get() {
         service.wake.notify_all();
+        service.cleanup_wake.notify_all();
     }
 }
 pub(crate) fn shutdown() {
@@ -651,6 +686,7 @@ impl Service {
         service.stopped.store(true, Ordering::Release);
         queue.clear();
         service.wake.notify_all();
+        service.cleanup_wake.notify_all();
         loop {
             if service
                 .joins

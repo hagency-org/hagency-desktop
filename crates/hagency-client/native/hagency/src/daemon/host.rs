@@ -74,13 +74,17 @@ pub async fn run(
     observers.spawn(legacy.clone().observe());
     // Enrollment can finish offline. Discover durable accounts at boot and
     // retry homes that an offline enrollment helper still holds exclusively.
-    let mut scan = tokio::time::interval(Duration::from_secs(1));
+    // Run `read_dir` on the blocking pool and relax polling to 5 s after boot.
+    let mut scan_delay = Duration::ZERO;
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
-            _ = scan.tick() => {
-                match super::accounts::directories(home) {
-                    Ok(directories) => for (key, path) in directories {
+            _ = tokio::time::sleep(scan_delay) => {
+                scan_delay = Duration::from_secs(5);
+                let scan_home = home.to_path_buf();
+                let listed = tokio::task::spawn_blocking(move || super::accounts::directories(&scan_home)).await;
+                match listed {
+                    Ok(Ok(directories)) => for (key, path) in directories {
                         if accounts.read().unwrap().contains_key(&key) { continue; }
                         match AccountHost::open(&path) {
                             Ok(host) => {
@@ -91,7 +95,8 @@ pub async fn run(
                             Err(error) => tracing::warn!(%error, "Could not open a hosting account"),
                         }
                     },
-                    Err(error) => tracing::warn!(%error, "Could not read the hosting account directory"),
+                    Ok(Err(error)) => tracing::warn!(%error, "Could not read the hosting account directory"),
+                    Err(error) => tracing::warn!(%error, "Could not join hosting account scan task"),
                 }
             }
         }

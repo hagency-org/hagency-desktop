@@ -289,7 +289,8 @@ impl Client {
         };
         match fs::read_to_string(client.cache_path()) {
             Ok(json) => {
-                if let Err(error) = client.accept(&json) {
+                // Loading from the local cache must not rewrite/fsync the identical file on read.
+                if let Err(error) = client.accept_inner(&json, false) {
                     client.warning = Some(error);
                 }
             }
@@ -297,6 +298,32 @@ impl Client {
             Err(e) => client.warning = Some(e.to_string()),
         }
         Ok(client)
+    }
+    /// Appends `id` to `recent.json` under `root` without opening, parsing, or
+    /// Sigstore-verifying the catalog cache.
+    pub fn record_recent_only(root: impl AsRef<Path>, id: &str) -> Result<(), String> {
+        valid_id(id)?;
+        let root = root.as_ref();
+        fs::create_dir_all(root).map_err(err)?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(root.join(".lock"))
+            .map_err(err)?;
+        lock.try_lock()
+            .map_err(|_| "Another Rinx window is using this app library".to_string())?;
+        let mut history: History = fs::read(root.join("recent.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        history.recent.retain(|known| known != id);
+        history.recent.insert(0, id.into());
+        history.recent.truncate(24);
+        atomic_write(
+            &root.join("recent.json"),
+            &serde_json::to_vec(&history).map_err(err)?,
+        )
     }
     fn make_store(anchor: &str, root: &Path, channel: Channel) -> Store {
         let store = Store::new(anchor, root, HostLimits::default());
@@ -309,6 +336,12 @@ impl Client {
         self.root.join(self.channel.cache_file())
     }
     fn accept(&mut self, json: &str) -> Result<(), String> {
+        self.accept_inner(json, true)
+    }
+    fn accept_inner(&mut self, json: &str, persist: bool) -> Result<(), String> {
+        if self.store.catalog_json() == Some(json) && (!persist || self.durable) {
+            return Ok(());
+        }
         let mut next = self.store.clone();
         next.accept_catalog(json)?;
         let catalog = next.catalog().unwrap();
@@ -318,9 +351,11 @@ impl Client {
         }
         // Keep a verified withdrawal in memory even if disk persistence fails.
         self.store = next;
-        self.durable = false;
-        atomic_write(&self.cache_path(), json.as_bytes())?;
-        self.durable = true;
+        if persist {
+            self.durable = false;
+            atomic_write(&self.cache_path(), json.as_bytes())?;
+            self.durable = true;
+        }
         Ok(())
     }
     pub fn refresh(&mut self) -> Snapshot {

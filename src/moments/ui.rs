@@ -894,6 +894,12 @@ impl Widget for MomentsPanel {
             self.back(cx);
             return;
         }
+        if matches!(event, Event::Background) {
+            cx.stop_timer(self.timer);
+            self.timer = Timer::empty();
+        } else if matches!(event, Event::Foreground) && self.owner.is_some() && self.timer.is_empty() {
+            self.timer = cx.start_interval(12.0);
+        }
         if self.timer.is_event(event).is_some()
             && !self.busy
             && matches!(self.page, Page::Feed | Page::Details)

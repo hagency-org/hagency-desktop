@@ -70,17 +70,19 @@ pub struct Index {
     // event allows decryption to recover when missing keys subsequently arrive.
     events: BTreeMap<OwnedEventId, Value>,
     redacted: BTreeSet<OwnedEventId>,
+    encrypted_ids: BTreeSet<OwnedEventId>,
+    unsupported_ids: BTreeSet<OwnedEventId>,
+    post_candidates: BTreeSet<OwnedEventId>,
+    edits_by_target: BTreeMap<OwnedEventId, BTreeSet<OwnedEventId>>,
+    comments_by_post: BTreeMap<OwnedEventId, BTreeSet<OwnedEventId>>,
+    likes_by_post: BTreeMap<OwnedEventId, BTreeSet<OwnedEventId>>,
 }
 impl Index {
     pub fn contains(&self, id: &ruma::EventId) -> bool {
         self.events.contains_key(id)
     }
     pub fn unavailable_ids(&self) -> Vec<OwnedEventId> {
-        self.events
-            .iter()
-            .filter(|(_, e)| e["type"] == "m.room.encrypted")
-            .map(|(id, _)| id.clone())
-            .collect()
+        self.encrypted_ids.iter().cloned().collect()
     }
     pub fn insert(&mut self, room: &ruma::RoomId, value: Value) {
         if value
@@ -118,23 +120,59 @@ impl Index {
         {
             return;
         }
+        if value["type"] == "m.room.encrypted" {
+            self.encrypted_ids.insert(id.clone());
+        } else {
+            self.encrypted_ids.remove(&id);
+        }
+        if value["content"]
+            .get(super::ROOM_TYPE)
+            .is_some_and(|v| v["version"] != 1)
+        {
+            self.unsupported_ids.insert(id.clone());
+        } else {
+            self.unsupported_ids.remove(&id);
+        }
+        if value["type"] == "m.room.message" {
+            let rel_type = value["content"]
+                .pointer("/m.relates_to/rel_type")
+                .and_then(Value::as_str);
+            let rel_target = value["content"]
+                .pointer("/m.relates_to/event_id")
+                .and_then(Value::as_str)
+                .and_then(|s| OwnedEventId::try_from(s).ok());
+            match (rel_type, rel_target) {
+                (Some("m.replace"), Some(target)) => {
+                    self.edits_by_target.entry(target).or_default().insert(id.clone());
+                }
+                (Some("m.thread"), Some(target)) => {
+                    self.comments_by_post.entry(target).or_default().insert(id.clone());
+                }
+                _ if value["content"].get("m.relates_to").is_none()
+                    && value["content"][super::ROOM_TYPE]["version"] == 1 =>
+                {
+                    self.post_candidates.insert(id.clone());
+                }
+                _ => {}
+            }
+        } else if value["type"] == "m.reaction" {
+            let relation = &value["content"]["m.relates_to"];
+            if relation["rel_type"] == "m.annotation"
+                && relation["key"] == LIKE
+                && let Some(target) = relation["event_id"]
+                    .as_str()
+                    .and_then(|s| OwnedEventId::try_from(s).ok())
+            {
+                self.likes_by_post.entry(target).or_default().insert(id.clone());
+            }
+        }
         self.events.insert(id, value);
     }
     pub fn unavailable(&self) -> usize {
-        self.events
-            .values()
-            .filter(|e| e["type"] == "m.room.encrypted")
-            .count()
+        self.encrypted_ids.len()
     }
     pub fn unsupported(&self) -> usize {
-        self.events
-            .values()
-            .filter(|e| {
-                e["content"]
-                    .get(super::ROOM_TYPE)
-                    .is_some_and(|v| v["version"] != 1)
-            })
-            .count()
+        self.unsupported_ids.len()
     }
     fn original(&self, room: &ruma::RoomId, id: &ruma::EventId) -> Option<Entry> {
         if self.redacted.contains(id) {
@@ -149,15 +187,28 @@ impl Index {
         let sender = OwnedUserId::try_from(raw["sender"].as_str()?).ok()?;
         let mut content = raw["content"].clone();
         let mut edited = false;
-        let latest = self.events.iter().filter(|(edit_id, e)| {
-            !self.redacted.contains(*edit_id) && e["type"] == "m.room.message" && e["sender"] == sender.as_str()
-                && e["content"].pointer("/m.relates_to/rel_type") == Some(&json!("m.replace"))
-                && e["content"].pointer("/m.relates_to/event_id") == Some(&json!(id))
-                && e["content"]["m.new_content"]["body"].is_string()
-                // An edit cannot change an entry from a comment into a root post.
-                && e["content"]["m.new_content"]["m.relates_to"] == content["m.relates_to"]
-                && e["content"]["m.new_content"][super::ROOM_TYPE]["version"] == content[super::ROOM_TYPE]["version"]
-        }).max_by_key(|(id,e)| (e["origin_server_ts"].as_u64().unwrap_or(0), (*id).clone()));
+        let latest = self.edits_by_target.get(id).and_then(|edit_ids| {
+            edit_ids
+                .iter()
+                .filter_map(|edit_id| {
+                    if self.redacted.contains(edit_id) {
+                        return None;
+                    }
+                    let e = self.events.get(edit_id)?;
+                    (e["type"] == "m.room.message"
+                        && e["sender"] == sender.as_str()
+                        && e["content"].pointer("/m.relates_to/rel_type")
+                            == Some(&json!("m.replace"))
+                        && e["content"].pointer("/m.relates_to/event_id") == Some(&json!(id))
+                        && e["content"]["m.new_content"]["body"].is_string()
+                        // An edit cannot change an entry from a comment into a root post.
+                        && e["content"]["m.new_content"]["m.relates_to"] == content["m.relates_to"]
+                        && e["content"]["m.new_content"][super::ROOM_TYPE]["version"]
+                            == content[super::ROOM_TYPE]["version"])
+                        .then_some((edit_id, e))
+                })
+                .max_by_key(|(edit_id, e)| (e["origin_server_ts"].as_u64().unwrap_or(0), (*edit_id).clone()))
+        });
         if let Some((_, edit)) = latest {
             content = edit["content"]["m.new_content"].clone();
             edited = true;
@@ -173,8 +224,8 @@ impl Index {
     }
     pub fn posts(&self, room: &ruma::RoomId, author: &ruma::UserId) -> Vec<Entry> {
         let mut posts: Vec<_> = self
-            .events
-            .keys()
+            .post_candidates
+            .iter()
             .filter_map(|id| self.original(room, id))
             .filter(|e| {
                 e.sender == author
@@ -188,8 +239,10 @@ impl Index {
     }
     pub fn comments(&self, post: &Entry) -> Vec<Entry> {
         let mut comments: Vec<_> = self
-            .events
-            .keys()
+            .comments_by_post
+            .get(&post.id)
+            .into_iter()
+            .flatten()
             .filter_map(|id| self.original(&post.room, id))
             .filter(|e| {
                 e.content.pointer("/m.relates_to/rel_type") == Some(&json!("m.thread"))
@@ -202,8 +255,14 @@ impl Index {
     }
     pub fn likes(&self, post: &Entry) -> BTreeMap<OwnedUserId, Vec<OwnedEventId>> {
         let mut likes: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for (id, e) in &self.events {
-            if self.redacted.contains(id) || e["type"] != "m.reaction" {
+        for id in self.likes_by_post.get(&post.id).into_iter().flatten() {
+            if self.redacted.contains(id) {
+                continue;
+            }
+            let Some(e) = self.events.get(id) else {
+                continue;
+            };
+            if e["type"] != "m.reaction" {
                 continue;
             }
             let relation = &e["content"]["m.relates_to"];

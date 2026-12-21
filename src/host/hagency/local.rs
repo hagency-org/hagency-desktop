@@ -133,6 +133,86 @@ fn room_name(room: &matrix_sdk::Room) -> String {
         .unwrap_or_default()
 }
 
+struct SweepCache {
+    identity: String,
+    epoch: u64,
+    fetched_at: std::time::Instant,
+    payload: Value,
+}
+
+static DEVICES_SWEEP_CACHE: std::sync::LazyLock<tokio::sync::Mutex<Option<SweepCache>>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(None));
+
+static SERVICE_STATUSES_SWEEP_CACHE: std::sync::LazyLock<tokio::sync::Mutex<Option<SweepCache>>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(None));
+
+/// Reuses a single `Command::Devices` read across parallel status calls fired
+/// during one My Agents refresh sweep (2 s TTL, keyed by service identity & epoch).
+async fn cached_devices(service: &Service) -> Result<Value, String> {
+    let identity = service.identity_str();
+    let epoch = crate::account_session::epoch();
+    let mut slot = DEVICES_SWEEP_CACHE.lock().await;
+    if let Some(entry) = slot.as_ref()
+        && entry.identity == identity
+        && entry.epoch == epoch
+        && entry.fetched_at.elapsed() < std::time::Duration::from_secs(2)
+    {
+        return Ok(entry.payload.clone());
+    }
+    let devices = service.execute(Command::Devices).await?;
+    *slot = Some(SweepCache {
+        identity: identity.to_owned(),
+        epoch,
+        fetched_at: std::time::Instant::now(),
+        payload: devices.clone(),
+    });
+    Ok(devices)
+}
+
+/// Reuses one batch `Command::AgentServiceStatuses` read across parallel My Agents
+/// status calls during one 2 s sweep, falling back to single-agent status if omitted.
+async fn cached_service_status(service: &Service, id: &str) -> Result<Value, String> {
+    let identity = service.identity_str();
+    let epoch = crate::account_session::epoch();
+    let batch_entry = {
+        let mut slot = SERVICE_STATUSES_SWEEP_CACHE.lock().await;
+        let fresh = slot.as_ref().is_some_and(|entry| {
+            entry.identity == identity
+                && entry.epoch == epoch
+                && entry.fetched_at.elapsed() < std::time::Duration::from_secs(2)
+        });
+        if !fresh {
+            if let Ok(statuses) = service.execute(Command::AgentServiceStatuses).await {
+                *slot = Some(SweepCache {
+                    identity: identity.to_owned(),
+                    epoch,
+                    fetched_at: std::time::Instant::now(),
+                    payload: statuses,
+                });
+            }
+        }
+        slot.as_ref()
+            .filter(|entry| {
+                entry.identity == identity
+                    && entry.epoch == epoch
+                    && entry.fetched_at.elapsed() < std::time::Duration::from_secs(2)
+            })
+            .and_then(|entry| entry.payload.as_object()?.get(id).filter(|v| v.is_object()).cloned())
+    };
+    if let Some(value) = batch_entry {
+        return Ok(value);
+    }
+    service
+        .execute(Command::Local {
+            agent_id: id.into(),
+            action: LocalAction::AgentServiceStatus,
+            input: None,
+            binding_id: None,
+            requester: None,
+        })
+        .await
+}
+
 struct Agent {
     /// The Agent record's own lifecycle state (`active`, `retiring`, `retired`).
     state: String,
@@ -141,12 +221,15 @@ struct Agent {
     bindings: Vec<Value>,
 }
 async fn agent(service: &Service, id: &str) -> Result<Agent, String> {
-    let details = service.execute(Command::AgentDetails { agent_id: id.into() }).await?;
+    let (details, devices, bindings) = tokio::try_join!(
+        service.execute(Command::AgentDetails { agent_id: id.into() }),
+        cached_devices(service),
+        service.execute(Command::Bindings { agent_id: id.into() }),
+    )?;
     let record = &details["agent"];
     if text(record, "id") != id {
         return Err("personal_agent_not_found".into());
     }
-    let devices = service.execute(Command::Devices).await?;
     let current = text(&devices, "currentDeviceId");
     let device = text(record, "executionDeviceId");
     let state = text(record, "state").to_owned();
@@ -155,7 +238,6 @@ async fn agent(service: &Service, id: &str) -> Result<Agent, String> {
         .and_then(|all| all.iter().find(|d| text(d, "id") == device && d["revoked"] == false));
     let here = !current.is_empty() && device == current && record.is_some();
     let device_name = record.map(|d| text(d, "name").to_owned()).unwrap_or_default();
-    let bindings = service.execute(Command::Bindings { agent_id: id.into() }).await?;
     let bindings = bindings["bindings"]
         .as_array()
         .cloned()
@@ -209,15 +291,7 @@ async fn status(account: &str, id: &str) -> Result<Value, String> {
         // hosting is not set up). Its saved service state would only mislead.
         "no_host"
     } else if agent.here {
-        let status = service
-            .execute(Command::Local {
-                agent_id: id.into(),
-                action: LocalAction::AgentServiceStatus,
-                input: None,
-                binding_id: None,
-                requester: None,
-            })
-            .await;
+        let status = cached_service_status(&service, id).await;
         match status {
             Ok(value) => {
                 detail = service_detail(&value, id);
@@ -279,6 +353,7 @@ impl Call {
                         requester: None,
                     })
                     .await?;
+                *SERVICE_STATUSES_SWEEP_CACHE.lock().await = None;
                 status(account, &id).await
             }
             Self::ChatOpen(id) => {

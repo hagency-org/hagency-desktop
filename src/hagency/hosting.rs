@@ -754,11 +754,12 @@ fn shared() -> std::sync::MutexGuard<'static, Shared> {
     SHARED.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Status reads while a page is visible.
-const READ_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+/// Status reads while a page is visible: faster during active jobs, relaxed when steady.
+const READ_EVERY_ACTIVE: std::time::Duration = std::time::Duration::from_secs(2);
+const READ_EVERY_IDLE: std::time::Duration = std::time::Duration::from_secs(6);
 
-/// The page state for `account`, scheduling a background status read when
-/// the last one is older than two seconds. Reads only memory.
+/// The page state for `account`, scheduling a background status read on the
+/// blocking pool when stale. Reads only memory.
 pub fn view(account: &Account) -> View {
     let mut state = shared();
     if state.account.as_ref() != Some(account) {
@@ -772,10 +773,13 @@ pub fn view(account: &Account) -> View {
         state.view = View { generation, ..View::default() };
         state.read_at = None;
     }
-    if !state.reading && state.read_at.is_none_or(|at| at.elapsed() >= READ_EVERY) {
+    let active_work = state.view.job.as_ref().is_some_and(|(_, p)| !p.finished())
+        || state.containers_running;
+    let interval = if active_work { READ_EVERY_ACTIVE } else { READ_EVERY_IDLE };
+    if !state.reading && state.read_at.is_none_or(|at| at.elapsed() >= interval) {
         state.reading = true;
         let account = account.clone();
-        let spawned = std::thread::Builder::new().name("owner-hosting-status".into()).spawn(move || {
+        crate::sliding_sync::backend_runtime().spawn_blocking(move || {
             let execution = Locations::system().and_then(|l| execution(&l, &account.origin, &account.owner));
             let service = installed_service();
             let read = read_containers(&account);
@@ -796,9 +800,6 @@ pub fn view(account: &Account) -> View {
                 makepad_widgets::SignalToUI::set_ui_signal();
             }
         });
-        if spawned.is_err() {
-            state.reading = false;
-        }
     }
     state.view.clone()
 }

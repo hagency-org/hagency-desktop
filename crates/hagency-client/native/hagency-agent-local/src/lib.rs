@@ -377,6 +377,13 @@ impl Ledger {
         // The last revision of a layer the owner cleared, so a later save
         // never reuses a revision (see `clear_policy`).
         db.execute_batch("CREATE TABLE IF NOT EXISTS cleared_policies (scope TEXT PRIMARY KEY, revision INTEGER NOT NULL) STRICT")?;
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS local_inbox_binding_state_id
+             ON local_inbox (binding, state, id) WHERE state != 'replied';
+             CREATE INDEX IF NOT EXISTS local_inbox_pending_received_id
+             ON local_inbox (state, received_at, id)
+             WHERE state IN ('received', 'acknowledged', 'prepared', 'reply_ready', 'unknown');",
+        )?;
         db.execute_batch("COMMIT")?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
