@@ -637,7 +637,7 @@ impl Service {
         }
         Ok(())
     }
-    async fn verify_matrix(&self, fresh: bool) -> Result<(), String> {
+    pub(crate) async fn verify_matrix(&self, fresh: bool) -> Result<(), String> {
         self.check()?;
         let mut checked = self.0.matrix_checked.lock().await;
         self.check()?;
