@@ -5,7 +5,6 @@
 use std::borrow::Cow;
 use makepad_widgets::*;
 use crate::{
-    avatar_cache,
     block_user_modal::BlockUserRequest,
     shared::{avatar::{AvatarState, AvatarWidgetRefExt}, popup_list::{enqueue_popup_notification, PopupKind}},
     sliding_sync::{current_user_id, is_user_blocked},
@@ -122,11 +121,8 @@ pub fn fill_member_from_cache(cx: &mut Cx, info: &mut UserProfilePaneInfo) {
 }
 
 /// Re-reads `info` from the caches after a background update (a UI Signal).
-/// The caches invalidate their consumers when data arrives, so callers do not
-/// redraw for a Signal themselves: GPU completion signals carry no new data.
+/// Top-level `App` drains the profile and avatar queues on `Signal` before widgets run.
 pub fn refresh_info(cx: &mut Cx, info: &mut UserProfilePaneInfo) {
-    user_profile_cache::process_user_profile_updates(cx);
-    avatar_cache::process_avatar_updates(cx);
     let room_id = info.room_id.clone();
     let Some((new_profile, room_member)) = user_profile_cache::with_user_profile(
         cx, info.user_id.clone(), Some(&room_id), false,

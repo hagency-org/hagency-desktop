@@ -8,7 +8,8 @@ use matrix_sdk::{
     encryption::identities::UserIdentity,
     ruma::{OwnedUserId, UserId},
 };
-use std::{cell::RefCell, collections::BTreeMap};
+use rustc_hash::FxHashMap;
+use std::cell::RefCell;
 
 use crate::{
     matrix_context::SessionPin,
@@ -19,7 +20,7 @@ thread_local! {
     /// Whether we've verified each user that the UI has asked about.
     /// The key is a user ID,
     /// and the value is that user's verification state, or `None` while it's being fetched.
-    static USER_VERIFICATION_CACHE: RefCell<BTreeMap<OwnedUserId, Option<UserVerificationState>>> = const { RefCell::new(BTreeMap::new()) };
+    static USER_VERIFICATION_CACHE: RefCell<FxHashMap<OwnedUserId, Option<UserVerificationState>>> = RefCell::new(FxHashMap::default());
     static CACHE_SESSION: RefCell<Option<SessionPin>> = const { RefCell::new(None) };
 }
 
@@ -149,7 +150,7 @@ pub fn clear_user_verification_cache(_cx: &mut Cx) {
 }
 
 fn apply_update(
-    cache: &mut BTreeMap<OwnedUserId, Option<UserVerificationState>>,
+    cache: &mut FxHashMap<OwnedUserId, Option<UserVerificationState>>,
     update: UserVerificationUpdate,
 ) {
     match update {
@@ -169,7 +170,7 @@ mod tests {
     #[test]
     fn identity_reset_replaces_trust() {
         let user = ruma::user_id!("@bob:test").to_owned();
-        let mut cache = BTreeMap::new();
+        let mut cache = FxHashMap::default();
         let update = |state| UserVerificationUpdate::States(vec![(user.clone(), state)]);
         apply_update(&mut cache, update(UserVerificationState::Verified));
         assert_eq!(cache[&user], Some(UserVerificationState::Verified));

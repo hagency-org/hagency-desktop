@@ -19,7 +19,8 @@
 use crate::persistence::space_graph::{SavedSpace, SavedSpaceGraph};
 use super::room_filter_bubbles::{BubbleSelection, BubbleFilters, RoomFilterBubblesAction};
 use crate::sliding_sync::UserPowerLevels;
-use std::{cell::RefCell, collections::{HashMap, HashSet, VecDeque, hash_map::Entry}, rc::Rc, sync::Arc};
+use std::{cell::RefCell, collections::{VecDeque, hash_map::Entry}, rc::Rc, sync::Arc};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crossbeam_queue::SegQueue;
 use makepad_widgets::*;
 use matrix_sdk_ui::spaces::room_list::SpaceRoomListPaginationState;
@@ -64,7 +65,7 @@ thread_local! {
     /// because the backend doesn't need to track any info about them.
     ///
     /// This must only be accessed by the main UI thread.
-    static ALL_INVITED_ROOMS: Rc<RefCell<HashMap<OwnedRoomId, InvitedRoomInfo>>> = Rc::new(RefCell::new(HashMap::new()));
+    static ALL_INVITED_ROOMS: Rc<RefCell<HashMap<OwnedRoomId, InvitedRoomInfo>>> = Rc::new(RefCell::new(HashMap::default()));
 }
 
 /// Returns a reference to the list of all invited rooms.
@@ -658,11 +659,12 @@ fn flat_order_keeps_invites_first_and_tracks_filtered_moves() {
     let a = ruma::room_id!("!a:test").to_owned();
     let b = ruma::room_id!("!b:test").to_owned();
     let mut order = VecDeque::from([b.clone(), invite.clone(), a.clone()]);
-    let joined = HashSet::from([a.clone(), b.clone()]);
+    let joined: HashSet<_> = [a.clone(), b.clone()].into_iter().collect();
     assert_eq!(flat_room_order(std::slice::from_ref(&invite), &order, &joined), [invite, b.clone(), a.clone()]);
     order.rotate_right(1);
     assert_eq!(flat_room_order(&[], &order, &joined), [a.clone(), b]);
-    assert_eq!(flat_room_order(&[], &order, &HashSet::from([a.clone()])), [a]);
+    let only_a: HashSet<_> = [a.clone()].into_iter().collect();
+    assert_eq!(flat_room_order(&[], &order, &only_a), [a]);
 }
 
 impl RoomsList {
@@ -1353,6 +1355,10 @@ impl RoomsList {
                             self.all_known_rooms_order.truncate(length);
                             needs_sort = true;
                         }
+                        VecDiff::Reset { values } => {
+                            self.all_known_rooms_order = values.into();
+                            needs_sort = true;
+                        }
                     }
                 }
             }
@@ -1425,7 +1431,7 @@ impl RoomsList {
         self.update_with_hidden(cx, reset_scroll, &super::chat_actions::hidden_rooms());
     }
 
-    fn update_with_hidden(&mut self, cx: &mut Cx, reset_scroll: bool, hidden: &HashSet<OwnedRoomId>) {
+    fn update_with_hidden(&mut self, cx: &mut Cx, reset_scroll: bool, hidden: &std::collections::HashSet<OwnedRoomId>) {
         let generated = self.generate_displayed_rooms(hidden);
         self.displayed_invited_rooms = generated.invited;
         self.displayed_regular_rooms = generated.regular;
@@ -1452,11 +1458,11 @@ impl RoomsList {
     ///
     /// If `self.sort_fn` is `Some`, the rooms are ordered based on that function.
     /// Otherwise, the rooms are ordered based on `self.all_known_rooms_order` (the default).
-    fn generate_displayed_rooms(&self, hidden: &HashSet<OwnedRoomId>) -> GeneratedDisplayedRooms {
+    fn generate_displayed_rooms(&self, hidden: &std::collections::HashSet<OwnedRoomId>) -> GeneratedDisplayedRooms {
         let mut new_displayed_invited_rooms = Vec::new();
         let mut new_displayed_regular_rooms = Vec::new();
         let mut new_displayed_direct_rooms = Vec::new();
-        let mut new_displayed_joined_room_ids = HashSet::new();
+        let mut new_displayed_joined_room_ids = HashSet::default();
         let mut regular_unread_mentions = 0_u64;
         let mut regular_unread_messages = 0_u64;
         let mut direct_unread_mentions = 0_u64;
@@ -2491,8 +2497,8 @@ impl SpaceMapValue {
 /// Every room in `parent` and in the spaces within it: a room is in it exactly
 /// when `room_in_space_graph` says so. Walked once for a whole list, not per room.
 fn rooms_in_space_graph<'a>(graph: &'a HashMap<OwnedRoomId, SpaceMapValue>, parent: &'a OwnedRoomId) -> HashSet<&'a OwnedRoomId> {
-    let mut rooms = HashSet::new();
-    let mut visited = HashSet::new();
+    let mut rooms = HashSet::default();
+    let mut visited = HashSet::default();
     let mut pending = vec![parent];
     while let Some(id) = pending.pop() {
         if !visited.insert(id) {continue;}
@@ -2508,7 +2514,7 @@ fn rooms_in_space_graph<'a>(graph: &'a HashMap<OwnedRoomId, SpaceMapValue>, pare
 }
 
 fn room_in_space_graph(graph: &HashMap<OwnedRoomId, SpaceMapValue>, parent: &OwnedRoomId, target: &OwnedRoomId) -> bool {
-    let mut visited = HashSet::new();
+    let mut visited = HashSet::default();
     let mut pending = vec![parent];
     while let Some(id) = pending.pop() {
         if !visited.insert(id) {continue;}
@@ -2527,12 +2533,12 @@ mod cached_space_tests {
     fn partial_refresh_retains_cached_paths_until_complete_and_cycles_terminate() {
         let a = ruma::room_id!("!a:test").to_owned(); let b = ruma::room_id!("!b:test").to_owned();
         let old = ruma::room_id!("!old:test").to_owned(); let fresh = ruma::room_id!("!fresh:test").to_owned();
-        let mut graph = HashMap::from([
-            (a.clone(), SpaceMapValue {cached_children: Some(SavedSpace {subspaces: HashSet::from([b.clone()]), ..Default::default()}), ..Default::default()}),
-            (b.clone(), SpaceMapValue {cached_children: Some(SavedSpace {rooms: HashSet::from([old.clone()]), subspaces: HashSet::from([a.clone()]), ..Default::default()}), ..Default::default()}),
-        ]);
-        let fresh_rooms = Arc::new(HashSet::from([fresh.clone()]));
-        let no_subspaces = Arc::new(HashSet::new());
+        let mut graph: HashMap<_, _> = [
+            (a.clone(), SpaceMapValue {cached_children: Some(SavedSpace {subspaces: [b.clone()].into_iter().collect(), ..Default::default()}), ..Default::default()}),
+            (b.clone(), SpaceMapValue {cached_children: Some(SavedSpace {rooms: [old.clone()].into_iter().collect(), subspaces: [a.clone()].into_iter().collect(), ..Default::default()}), ..Default::default()}),
+        ].into_iter().collect();
+        let fresh_rooms = Arc::new([fresh.clone()].into_iter().collect::<HashSet<_>>());
+        let no_subspaces = Arc::new(HashSet::default());
         graph.get_mut(&b).unwrap().set_children(&fresh_rooms, &no_subspaces, false);
         assert!(room_in_space_graph(&graph, &a, &old));
         assert!(room_in_space_graph(&graph, &a, &fresh));
@@ -2550,12 +2556,12 @@ mod cached_space_tests {
         let rooms = ["!r1:test", "!r2:test", "!r3:test", "!r4:test", "!outside:test"].map(id);
         let sets = |ids: &[&OwnedRoomId]| Arc::new(ids.iter().map(|id| (*id).clone()).collect::<HashSet<_>>());
         // a holds r1 and b; b holds r2, c and (saved) r3 and a again; c holds r4; nothing holds outside.
-        let graph = HashMap::from([
+        let graph: HashMap<_, _> = [
             (a.clone(), SpaceMapValue {direct_child_rooms: sets(&[&rooms[0]]), direct_subspaces: sets(&[&b]), ..Default::default()}),
             (b.clone(), SpaceMapValue {direct_child_rooms: sets(&[&rooms[1]]), direct_subspaces: sets(&[&c]),
-                cached_children: Some(SavedSpace {rooms: HashSet::from([rooms[2].clone()]), subspaces: HashSet::from([a.clone()]), ..Default::default()}), ..Default::default()}),
+                cached_children: Some(SavedSpace {rooms: [rooms[2].clone()].into_iter().collect(), subspaces: [a.clone()].into_iter().collect(), ..Default::default()}), ..Default::default()}),
             (c.clone(), SpaceMapValue {direct_child_rooms: sets(&[&rooms[3]]), ..Default::default()}),
-        ]);
+        ].into_iter().collect();
         for parent in [&a, &b, &c, &id("!unknown:test")] {
             let flat = rooms_in_space_graph(&graph, parent);
             for room in &rooms {
@@ -2566,8 +2572,8 @@ mod cached_space_tests {
 
     #[test]
     fn the_same_children_sent_again_are_known_by_their_pointers() {
-        let rooms = Arc::new(HashSet::from([OwnedRoomId::try_from("!r:test").unwrap()]));
-        let subspaces = Arc::new(HashSet::new());
+        let rooms = Arc::new([OwnedRoomId::try_from("!r:test").unwrap()].into_iter().collect::<HashSet<_>>());
+        let subspaces = Arc::new(HashSet::default());
         let mut space = SpaceMapValue::default();
         space.set_children(&rooms, &subspaces, false);
         assert!(space.has_children(&rooms, &subspaces, false));

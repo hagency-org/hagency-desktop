@@ -1,7 +1,8 @@
 //! Background tasks that subscribe to the Matrix SpaceService in order to
 //! track changes to the user's joined spaces and send updates the UI.
 
-use std::{collections::{HashMap, HashSet}, iter::Peekable, sync::Arc};
+use std::{iter::Peekable, sync::Arc};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use eyeball_im::VectorDiff;
 use futures_util::{FutureExt, StreamExt};
 use imbl::Vector;
@@ -162,7 +163,7 @@ pub async fn space_service_loop(client: Client) -> anyhow::Result<()> {
 
     // The set of async tasks that are handling room list requests for each top-level joined space,
     // along with a sender to send `SpaceRoomListRequest`s to those tasks.
-    let mut space_room_list_tasks: HashMap<OwnedRoomId, SpaceRoomListTask> = HashMap::new();
+    let mut space_room_list_tasks: HashMap<OwnedRoomId, SpaceRoomListTask> = HashMap::default();
     // A closure to make it easier to use/spawn a `space_room_list_loop` task.
     let get_or_spawn_space_room_list = async |
         space_room_list_tasks: &mut HashMap<OwnedRoomId, SpaceRoomListTask>,
@@ -311,7 +312,7 @@ pub async fn space_service_loop(client: Client) -> anyhow::Result<()> {
                         let top_level_spaces = space_service.top_level_joined_spaces().await;
                         let mut dock_space = None;
                         let mut current_id = space_name_id.room_id().clone();
-                        let mut visited = HashSet::new();
+                        let mut visited = HashSet::default();
                         while visited.insert(current_id.clone()) {
                             if let Some(ancestor) = top_level_spaces.iter().find(|s| s.room_id == current_id) {
                                 dock_space = Some(RoomNameId::new(
@@ -810,7 +811,7 @@ async fn space_room_list_loop(
     paginate_once().await;
 
     // The set of subspaces within this `space_id` that are already known to us.
-    let mut known_subspaces = HashSet::new();
+    let mut known_subspaces = HashSet::default();
 
     let (mut all_rooms_in_space, mut space_room_stream) = space_room_list.subscribe_to_room_updates().await;
     handle_subspaces(&space_id, &parent_chain, &mut known_subspaces, all_rooms_in_space.iter(), &request_sender);
@@ -1028,8 +1029,8 @@ fn handle_subspaces<'a>(
 fn space_children_to_hash_sets(
     all_rooms_in_space: &Vector<SpaceRoom>
 ) -> (Arc<HashSet<OwnedRoomId>>, Arc<HashSet<OwnedRoomId>>) {
-    let mut direct_child_rooms = HashSet::new();
-    let mut direct_subspaces = HashSet::new();
+    let mut direct_child_rooms = HashSet::default();
+    let mut direct_subspaces = HashSet::default();
     for sr in all_rooms_in_space.iter() {
         if sr.is_space() {
             direct_subspaces.insert(sr.room_id.clone());

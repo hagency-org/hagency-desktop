@@ -450,10 +450,7 @@ pub struct InviteScreen {
 impl Widget for InviteScreen {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         if let Event::Signal = event {
-            // We use the avatar cache to populate the inviter's avatar.
-            avatar_cache::process_avatar_updates(cx);
-
-            // Otherwise, a Signal just means that the room might've been received from the homeserver.
+            // A Signal may mean that the room has been received from the homeserver.
             if let (false, Some(room_name_id), true) = (self.is_loaded, self.room_name_id.as_ref(), cx.has_global::<RoomsListRef>()) {
                 let rooms_list_ref = cx.get_global::<RoomsListRef>();
                 if !rooms_list_ref.is_room_loaded(room_name_id.room_id()) {

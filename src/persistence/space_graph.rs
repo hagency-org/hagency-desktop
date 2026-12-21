@@ -3,10 +3,10 @@
 //! joined-room state and all authorization still come from the Matrix client.
 
 use std::{
-    collections::{HashMap, HashSet},
     io::{Read, Write},
     path::{Path, PathBuf},
 };
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use matrix_sdk::{Client, RoomState};
 use ruma::{OwnedRoomId, OwnedUserId, UserId};
 use serde::{Deserialize, Serialize};
@@ -88,7 +88,7 @@ pub async fn load_space_graph(client: &Client, user_id: &UserId) -> SavedSpaceGr
     tokio::task::spawn_blocking(move || -> anyhow::Result<SavedSpaceGraph> {
         let file = match std::fs::File::open(&path) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SavedSpaceGraph::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SavedSpaceGraph::default()),
             Err(e) => return Err(e.into()),
         };
         let mut bytes = Vec::new();
@@ -162,13 +162,15 @@ mod tests {
     #[test]
     fn cache_roundtrip_rejects_wrong_account_version_and_corruption() {
         let user = user_id!("@alice:example.org");
-        let graph = HashMap::from([(
+        let graph: SavedSpaceGraph = [(
             room_id!("!space:example.org").to_owned(),
             SavedSpace {
-                rooms: HashSet::from([room_id!("!room:example.org").to_owned()]),
+                rooms: [room_id!("!room:example.org").to_owned()].into_iter().collect(),
                 ..Default::default()
             },
-        )]);
+        )]
+        .into_iter()
+        .collect();
         let mut file = CacheFile {
             version: VERSION,
             user_id: user.to_owned(),
@@ -189,11 +191,11 @@ mod tests {
         let b = room_id!("!b:example.org").to_owned();
         let c = room_id!("!c:example.org").to_owned();
         let abandoned = room_id!("!left:example.org").to_owned();
-        let mut graph = HashMap::from([
+        let mut graph: SavedSpaceGraph = [
             (
                 a.clone(),
                 SavedSpace {
-                    subspaces: HashSet::from([b.clone()]),
+                    subspaces: [b.clone()].into_iter().collect(),
                     ..Default::default()
                 },
             ),
@@ -201,7 +203,7 @@ mod tests {
                 b.clone(),
                 SavedSpace {
                     parent_chain: vec![abandoned.clone()],
-                    subspaces: HashSet::from([c.clone()]),
+                    subspaces: [c.clone()].into_iter().collect(),
                     ..Default::default()
                 },
             ),
@@ -209,12 +211,14 @@ mod tests {
                 c.clone(),
                 SavedSpace {
                     parent_chain: vec![abandoned.clone()],
-                    subspaces: HashSet::from([b.clone()]),
+                    subspaces: [b.clone()].into_iter().collect(),
                     ..Default::default()
                 },
             ),
             (abandoned.clone(), SavedSpace::default()),
-        ]);
+        ]
+        .into_iter()
+        .collect();
         prune_left_spaces(&mut graph, |id| {
             Some(if id == &a {
                 RoomState::Joined
@@ -237,7 +241,7 @@ mod tests {
         ));
         let path = dir.join("graph.json");
         let user = user_id!("@alice:example.org");
-        let graph = SavedSpaceGraph::new();
+        let graph = SavedSpaceGraph::default();
         save_at(&path, &graph, user).unwrap();
         assert_eq!(decode(&std::fs::read(&path).unwrap(), user).unwrap(), graph);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);

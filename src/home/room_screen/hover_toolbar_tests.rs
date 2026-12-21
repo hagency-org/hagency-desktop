@@ -120,7 +120,7 @@ fn hovering_a_message_shows_the_toolbar_at_its_top_right_and_leaving_hides_it() 
     draw_message(&mut cx, &mut message, size);
 
     // With no message details, only "…" applies: one button, inside the top-right corner.
-    let toolbar = message.hover_toolbar.as_message_hover_toolbar();
+    let toolbar = message.hover_toolbar_widget.as_message_hover_toolbar();
     let drawn = toolbar.borrow().unwrap().view.area().rect(&cx);
     let expected = toolbar_size(1);
     assert_eq!(drawn.size, expected, "the DSL sizes must match toolbar_size()");

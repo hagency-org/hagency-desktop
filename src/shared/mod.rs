@@ -19,6 +19,7 @@ pub mod html_or_plaintext;
 mod chat_mermaid;
 pub mod icon_button;
 pub mod jump_to_bottom_button;
+pub mod lazy_view;
 pub mod mention_popup;
 pub mod mentionable_text_input;
 mod mention_text;
@@ -59,6 +60,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     design_tokens::script_mod(vm);
     pane_splitter::script_mod(vm);
     helpers::script_mod(vm);
+    lazy_view::script_mod(vm);
     navigation_bar_button::script_mod(vm);
     icon_button::script_mod(vm);
     context_menu::script_mod(vm);

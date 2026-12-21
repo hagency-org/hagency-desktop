@@ -15,8 +15,11 @@ use url::Url;
 use crate::{
     home::room_screen::TimelineUpdate,
     media_cache::MediaCache,
-    shared::text_or_image::{TextOrImageRef, TextOrImageWidgetRefExt},
-    shared::navigation_bar_button::NavigationBarButtonWidgetExt,
+    shared::{
+        lazy_view::LazyViewWidgetExt,
+        navigation_bar_button::NavigationBarButtonWidgetRefExt,
+        text_or_image::{TextOrImageRef, TextOrImageWidgetRefExt},
+    },
     sliding_sync::{submit_async_request, MatrixRequest, UrlPreviewError},
 };
 use super::link_preview_policy::is_preview_worth_showing;
@@ -69,15 +72,16 @@ script_mod! {
             width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: #(PREVIEW_GAP)
         }
 
-        collapsible_buttons := View {
-            width: Fill, height: Fit,
-            flow: Right,
-            align: Align{x: 0.5, y: 0.5},
-            padding: Inset{top: 4},
-            visible: false,
+        collapsible_buttons := LazyView {
+            template: View {
+                width: Fill, height: Fit,
+                flow: Right,
+                align: Align{x: 0.5, y: 0.5},
+                padding: Inset{top: 4},
 
-            expand_button := PreviewToggle {icon.draw_icon.svg: ICON_CHEVRON_DOWN}
-            collapse_button := PreviewToggle {visible: false icon.draw_icon.svg: ICON_CHEVRON_UP}
+                expand_button := PreviewToggle {icon.draw_icon.svg: ICON_CHEVRON_DOWN}
+                collapse_button := PreviewToggle {visible: false icon.draw_icon.svg: ICON_CHEVRON_UP}
+            }
         }
 
         preview_template: RoundedView {
@@ -237,12 +241,15 @@ impl Widget for LinkPreview {
 
         // Handle collapsible button clicks
         if let Event::Actions(actions) = event {
-            let expand_btn = self.view.navigation_bar_button(cx, ids!(collapsible_buttons.expand_button));
-            let collapse_btn = self.view.navigation_bar_button(cx, ids!(collapsible_buttons.collapse_button));
-            if expand_btn.clicked(actions) || collapse_btn.clicked(actions) {
-                self.is_expanded = !self.is_expanded;
-                self.update_button_and_visibility(cx);
-                self.redraw(cx);
+            let buttons = self.view.lazy_view(cx, ids!(collapsible_buttons)).content();
+            if !buttons.is_empty() {
+                let expand_btn = buttons.navigation_bar_button(cx, ids!(expand_button));
+                let collapse_btn = buttons.navigation_bar_button(cx, ids!(collapse_button));
+                if expand_btn.clicked(actions) || collapse_btn.clicked(actions) {
+                    self.is_expanded = !self.is_expanded;
+                    self.update_button_and_visibility(cx);
+                    self.redraw(cx);
+                }
             }
         }
 
@@ -334,10 +341,12 @@ impl LinkPreview {
             child.set_visible(cx, self.is_expanded || index < self.columns.max(1));
         }
         let hidden = self.children.len().saturating_sub(self.columns.max(1));
+        let collapsible = self.view.lazy_view(cx, ids!(collapsible_buttons));
         if hidden > 0 {
-            self.view.view(cx, ids!(collapsible_buttons)).set_visible(cx, true);
-            let expand_btn = self.view.navigation_bar_button(cx, ids!(collapsible_buttons.expand_button));
-            let collapse_btn = self.view.navigation_bar_button(cx, ids!(collapsible_buttons.collapse_button));
+            collapsible.set_visible(cx, true);
+            let buttons = collapsible.content();
+            let expand_btn = buttons.navigation_bar_button(cx, ids!(expand_button));
+            let collapse_btn = buttons.navigation_bar_button(cx, ids!(collapse_button));
             if self.is_expanded {
                 expand_btn.set_visible(cx, false);
                 collapse_btn.set_visible(cx, true);
@@ -353,13 +362,17 @@ impl LinkPreview {
             }
             self.reset_toggle_hover(cx);
         } else {
-            self.view.view(cx, ids!(collapsible_buttons)).set_visible(cx, false);
+            collapsible.set_visible(cx, false);
         }
     }
 
     fn reset_toggle_hover(&self, cx: &mut Cx) {
-        for path in [ids!(collapsible_buttons.expand_button), ids!(collapsible_buttons.collapse_button)] {
-            if let Some(mut button) = self.view.navigation_bar_button(cx, path).borrow_mut() {
+        let buttons = self.view.lazy_view(cx, ids!(collapsible_buttons)).content();
+        if buttons.is_empty() {
+            return;
+        }
+        for path in [ids!(expand_button), ids!(collapse_button)] {
+            if let Some(mut button) = buttons.navigation_bar_button(cx, path).borrow_mut() {
                 button.animator_play(cx, ids!(hover.off));
                 cx.widget_action(button.widget_uid(), TooltipAction::HoverOut);
             }

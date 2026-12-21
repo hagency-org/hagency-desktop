@@ -1301,9 +1301,6 @@ impl Widget for MobileChatInfo {
         if self.load_timer.is_event(event).is_some() && self.load_deadline.is_some() {
             self.fail_load(cx, crate::i18n::tr("The chat information request timed out."));
         }
-        if matches!(event, Event::Signal) {
-            crate::avatar_cache::process_avatar_updates(cx);
-        }
         if !self.agent_picker_open {
             self.close_agent_picker(cx);
         }
