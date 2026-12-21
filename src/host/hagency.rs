@@ -522,6 +522,16 @@ impl Host {
     pub fn retire(&self) {
         self.0.retired.store(true, Ordering::Release);
         self.invalidate_read_cache();
+        self.retire_clients();
+    }
+    pub(crate) fn renew(&self, lease: &Lease, digest: &str) -> bool {
+        if self.0.digest != digest || self.check(lease).is_err() { return false; }
+        // The native clients have hard deadlines. Acquire fresh clients on
+        // demand while keeping this instance and its read cache intact.
+        self.retire_clients();
+        true
+    }
+    fn retire_clients(&self) {
         if let Ok(mut access) = self.0.grant_access.lock()
             && let Some(access) = access.take() { access.retire(); }
         if let Ok(mut manager) = self.0.manager.lock()

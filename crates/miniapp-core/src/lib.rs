@@ -39,6 +39,24 @@ pub struct Lease {
 #[derive(Clone, Debug, Default)]
 pub struct SessionAuthority(Arc<AtomicU64>);
 impl SessionAuthority {
+    /// Only the issuing authority may extend a naturally expired grant.
+    /// Work already dispatched keeps its original deadline. Both copies
+    /// share revocation, and the new one cannot widen the reviewed scope.
+    pub fn renew_expired(
+        &self, lease: &Lease, account: &str, services: &BTreeSet<String>,
+        rooms: &BTreeSet<String>, expires: Instant,
+    ) -> Option<Lease> {
+        let now = Instant::now();
+        if !Arc::ptr_eq(&self.0, &lease.authority) || now < lease.expires || expires <= now
+            || services != &lease.services || rooms != &lease.rooms
+        {
+            return None;
+        }
+        let renewed = Lease { expires, ..lease.clone() };
+        renewed.check(account).ok()?;
+        Some(renewed)
+    }
+
     pub fn invalidate(&self) {
         self.0.fetch_add(1, Ordering::AcqRel);
     }

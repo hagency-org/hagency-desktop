@@ -679,7 +679,7 @@ pub struct MiniAppsPanel {
     import_rooms: Vec<(String, String)>,
     #[rust]
     review_notice: String,
-    /// When the built-in panel's session was last started again by itself.
+    /// Last attempted renewal of the built-in panel.
     #[rust]
     renewed: Option<Instant>,
     #[rust]
@@ -1951,35 +1951,34 @@ impl MiniAppsPanel {
     }
     fn pump(&mut self, cx: &mut Cx) {
         self.pump_owner_approvals(cx);
-        let Some(lease) = self.lease.clone() else {
+        let Some(mut lease) = self.lease.clone() else {
             return;
         };
-        if lease
-            .check(
-                &crate::sliding_sync::current_user_id()
-                    .map(|u| u.to_string())
-                    .unwrap_or_default(),
-            )
-            .is_err()
-        {
-            // The built-in panel's session lasts an hour, and ends when the
-            // account changes. It is started again as the account now signed
-            // in; a second end within a minute stays ended, so a fault cannot
-            // restart it in a loop.
-            let renew = self.is_builtin_panel()
+        let account = crate::sliding_sync::current_user_id();
+        let account = account.as_deref().map(|id| id.as_str()).unwrap_or_default();
+        if lease.check(account).is_err() {
+            let renewed = self.is_builtin_panel() && Instant::now() >= lease.expires()
                 && self.renewed.is_none_or(|at| at.elapsed() >= Duration::from_secs(60));
-            if renew {
-                self.renewed = Some(Instant::now());
-                if let Err(error) = self.run(cx) {
-                    self.stop(cx);
-                    self.notice(cx, &error);
-                }
+            if renewed { self.renewed = Some(Instant::now()); }
+            let next = self.package.as_ref().filter(|p| renewed && p.unchanged().is_ok())
+                .and_then(|package| {
+                    if lease.identity().room.is_some() || !self.reviewed_room.is_empty()
+                        || lease.identity().app != package.manifest.id { return None; }
+                    let next = super::AUTHORITY.renew_expired(
+                        &lease, account, &package.manifest.capabilities.iter().cloned().collect(),
+                        &Default::default(), Instant::now() + Duration::from_secs(3600),
+                    )?;
+                    self.hagency.as_ref()?.renew(&next, &package.manifest.integrity.bundle_blake3).then_some(next)
+                });
+            if let Some(next) = next {
+                lease = next;
+                self.lease = Some(lease.clone());
             } else {
                 self.stop(cx);
                 self.notice(cx, crate::i18n::tr(if self.is_builtin_panel() {"Session ended."} else {"Session ended. Review and run again."}));
+                self.present_review_controls(cx);
+                return;
             }
-            self.present_review_controls(cx);
-            return;
         }
         let heap = self.view.splash(cx, ids!(card)).isolate_heap_key(cx);
         if self.provider_confirmation.as_mut().is_some_and(|pending|pending.consent.poll()) {
@@ -3259,6 +3258,30 @@ fn agent_entry(first_run: bool) -> AgentEntry {
 #[cfg(test)]
 mod agent_entry_tests {
     use super::*;
+    #[test]
+    fn renewal_preserves_instance_and_never_revives_old_work_or_widens_grants() {
+        let authority = rinx_miniapp_core::SessionAuthority::default();
+        let services = ["read".to_string()].into_iter().collect::<std::collections::BTreeSet<_>>();
+        let expired = authority.issue(InstanceId {
+            app: super::super::palpo::APP_ID.into(), account: "alice".into(), room: None, generation: 9,
+        }, services.clone(), Default::default(), Instant::now());
+        let until = Instant::now() + Duration::from_secs(3600);
+        let renew = || authority.renew_expired(&expired, "alice", &services, &Default::default(), until);
+        let fresh = renew().unwrap();
+        assert_eq!(expired.identity(), fresh.identity());
+        assert!(expired.check("alice").is_err());
+        assert!(fresh.authorize("alice", "read", None).is_ok());
+        assert!(authority.renew_expired(&expired, "bob", &services, &Default::default(), until).is_none());
+        assert!(authority.renew_expired(&expired, "alice", &Default::default(), &Default::default(), until).is_none());
+        assert!(authority.renew_expired(&expired, "alice", &services, &services, until).is_none());
+        authority.invalidate();
+        assert!(renew().is_none());
+        assert!(fresh.check("alice").is_err());
+        let revoked = authority.issue(fresh.identity().clone(), services.clone(), Default::default(), Instant::now());
+        revoked.revoke();
+        assert!(authority.renew_expired(&revoked, "alice", &services, &Default::default(), until).is_none());
+    }
+
     #[test]
     fn first_run_opens_create_agent_without_granting_permissions() {
         assert_eq!(agent_entry(true), AgentEntry::CreateDialog);
