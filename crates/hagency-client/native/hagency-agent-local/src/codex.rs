@@ -2020,6 +2020,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                     }
                     self.items.insert(key, item.clone());
                     tools.item(item, method == "item/completed");
+                    if event_scope.root && let Some(output) = &queue.live_text {
+                        output.observe_tool(id, || hagency_runtime::progress::activity::Activity::codex(item));
+                    }
                     if event_scope.root
                         && method == "item/started"
                         && let (Some(output), Some(step)) =

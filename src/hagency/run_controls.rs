@@ -49,11 +49,9 @@ impl Entry {
             self.pending_drafts.iter().map(|draft| draft.text.as_str()).collect::<Vec<_>>().join("\n\n")
         )
     }
-    /// A run that completed and holds no instruction of the person's: none being
-    /// written, sent, retried, unconfirmed or left unexecuted. Its result is the
-    /// Agent's reply, so its card has nothing to add. A note on an action the
-    /// Agent already answered, such as a stop request, does not keep the card.
-    fn completed_quietly(&self) -> bool {
+    /// An activity-only card must never displace a pending instruction,
+    /// an unfinished run or a failure from the three available slots.
+    fn completed_without_instructions(&self) -> bool {
         self.card.state == RunState::Completed
             && self.draft.is_empty()
             && !self.sending
@@ -276,8 +274,8 @@ pub fn for_event(room: &RoomId, event: &str, include_thread: bool) -> Vec<Entry>
 /// it goes on (`told_end`), the store keeps that (`Entry::told`), as a read
 /// merged since did (`read_merged`), and the card shows it (`shown_state`),
 /// with the hint the Agent's end would give an action of the reader's that
-/// has no receipt; the card in the store keeps the Agent's state. A run that
-/// a read said completed shows no card, as one whose Agent said so.
+/// has no receipt; the card in the store keeps the Agent's state. Completed
+/// runs remain visible only for pending instructions or tool history.
 pub fn shown_for_event(
     room: &RoomId,
     event: &str,
@@ -299,11 +297,13 @@ pub fn shown_for_event(
         {
             shown.hint = ended_unconfirmed().into();
         }
-        if !shown.completed_quietly() {
+        if !shown.completed_without_instructions()
+            || shown.card.progress.as_ref().is_some_and(|p| !p.activity.is_empty())
+        {
             entries.push(shown);
         }
     }
-    entries.sort_by_key(|e| !e.card.state.active());
+    entries.sort_by_key(|e| (!e.card.state.active(), e.completed_without_instructions()));
     entries.truncate(3);
     entries
 }
@@ -613,6 +613,60 @@ pub fn send(request: Requested) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn activity_is_optional_bounded_and_outside_the_closed_card() {
+        use protocol::{Activity, Progress, MAX_ACTIVITY, MSGTYPE, PROGRESS_KEY};
+        let mut card = entry().card;
+        card.preview = "\\".repeat(4096);
+        let activity = (0..MAX_ACTIVITY).map(|i| Activity::tool("Write",
+            &serde_json::json!({"file_path":format!("src/{i}-{}", "\u{1f980}".repeat(80))}), &[])).collect();
+        card.progress = Some(Progress { steps: 15, activity, ..Default::default() });
+        let mut edit = card.edit_content("$card").unwrap();
+        assert!(serde_json::to_vec(&edit).unwrap().len() <= 20 * 1024);
+        assert_eq!(edit[PROGRESS_KEY], edit["m.new_content"][PROGRESS_KEY]);
+        assert!(edit[MSGTYPE].get("activity").is_none());
+        assert!(serde_json::from_value::<Card>(edit[MSGTYPE].clone()).unwrap().progress.is_none());
+        let parsed = Card::from_content(&edit).unwrap().progress.unwrap();
+        assert!(!parsed.activity.is_empty() && parsed.activity.len() < MAX_ACTIVITY);
+        assert_eq!(parsed.activity.last(), card.progress.as_ref().unwrap().activity.last());
+        for bad in [
+            serde_json::json!([{"summary":"broken\nentry","atSecs":10}]),
+            serde_json::json!(vec![parsed.activity[0].clone(); MAX_ACTIVITY + 1]),
+        ] {
+            edit[PROGRESS_KEY]["activity"] = bad;
+            let parsed = Card::from_content(&edit).unwrap().progress.unwrap();
+            assert!(parsed.activity.is_empty());
+            assert_eq!(parsed.steps, 15);
+        }
+    }
+
+    #[test]
+    fn activity_does_not_displace_controls_or_pending_instructions() {
+        let room = matrix_sdk::ruma::room_id!("!activity:test");
+        let guard = test_cards(&[
+            (room.as_str(), "$request", RunState::Running),
+            (room.as_str(), "$request", RunState::Completed),
+            (room.as_str(), "$request", RunState::Failed),
+            (room.as_str(), "$request", RunState::Running),
+        ]);
+        {
+            let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+            let first = store.entries.iter_mut().find(|e| e.key == guard.keys[0]).unwrap();
+            let mut update = first.card.clone();
+            update.revision += 1;
+            update.state = RunState::Completed;
+            update.progress = Some(protocol::Progress {
+                activity: vec![protocol::Activity::tool("Read", &Value::Null, &[])],
+                ..Default::default()
+            });
+            let edit = update.edit_content("$card").unwrap();
+            assert!(apply(first, Card::from_content(&edit["m.new_content"]).unwrap()));
+            store.entries.iter_mut().find(|e| e.key == guard.keys[1]).unwrap().draft = "unsent".into();
+        }
+        let cards = for_event(room, "$request", false);
+        assert_eq!(cards.iter().map(|e| &e.key).collect::<Vec<_>>(), [&guard.keys[3], &guard.keys[1], &guard.keys[2]]);
+    }
+
     fn entry() -> Entry {
         let card: Card = serde_json::from_value(serde_json::json!({
             "version":1,"id":"run_fixture","dispatchId":"dispatch","executionId":"execution",
@@ -1013,12 +1067,13 @@ mod tests {
     /// Agent's reply. A run that ended otherwise keeps its card, and so does a
     /// completed one that still holds an instruction of the person's.
     #[test]
-    fn a_completed_run_shows_no_card_unless_it_still_holds_an_instruction() {
+    fn a_completed_run_stays_visible_for_activity_or_pending_instructions() {
         let _guard = super::super::pending_questions::test_serial();
         let mut cards = Vec::new();
         for (key, event, state) in [
             ("$card-done", "$done", RunState::Completed),
             ("$card-done-noted", "$done-noted", RunState::Completed),
+            ("$card-activity", "$activity", RunState::Completed),
             ("$card-done-draft", "$done-draft", RunState::Completed),
             ("$card-done-recovered", "$done-recovered", RunState::Completed),
             ("$card-done-unconfirmed", "$done-unconfirmed", RunState::Completed),
@@ -1033,6 +1088,10 @@ mod tests {
             e.draft.clear();
             match event {
                 "$done-noted" => e.hint = crate::i18n::tr("The Agent accepted this action.").into(),
+                "$activity" => e.card.progress = Some(protocol::Progress {
+                    activity: vec![protocol::Activity::tool("Read", &Value::Null, &[])],
+                    ..Default::default()
+                }),
                 "$done-draft" => e.draft = "not sent yet".into(),
                 "$done-recovered" => e.recovered_drafts.push("left unexecuted".into()),
                 "$done-unconfirmed" => e.pending_drafts.push(PendingDraft {
@@ -1048,7 +1107,7 @@ mod tests {
         let shown = cards.iter().map(|card| for_event(room, &card.card.event_id, true).len()).collect::<Vec<_>>();
         STORE.lock().unwrap_or_else(|e| e.into_inner()).entries
             .retain(|entry| cards.iter().all(|card| card.key != entry.key));
-        assert_eq!(shown, [0, 0, 1, 1, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(shown, [0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
     }
 
     #[test]

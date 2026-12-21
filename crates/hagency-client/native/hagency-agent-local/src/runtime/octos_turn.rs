@@ -273,11 +273,16 @@ pub async fn run<H: Host, C: Capture>(
             Event::Tool {
                 tool_call_id,
                 ended,
-                ..
+                name,
             } => {
                 if ended {
                     returns.insert(tool_call_id);
                 } else {
+                    if let (Some(live), Some(name)) = (&queue.live_text, name.as_deref())
+                        && !name.starts_with("hagency.")
+                    {
+                        live.observe_tool(&tool_call_id, || Some(hagency_runtime::progress::activity::Activity::tool(name, &Value::Null, &[])));
+                    }
                     requests.insert(tool_call_id);
                 }
             }
@@ -415,6 +420,9 @@ pub async fn run<H: Host, C: Capture>(
                 }
                 if matches!(call.name.as_str(), "hagency.shell" | "hagency.exec_command" | "hagency.write_stdin" | "hagency.apply_patch") && policy.tools() {
                     if stopping { continue; }
+                    if let Some(live) = &queue.live_text {
+                        live.observe_tool(&call.call_id, || Some(hagency_runtime::progress::activity::Activity::tool(&call.name, &call.args, &[])));
+                    }
                     let tool = call.name.clone();
                     let call_id = call.call_id.clone();
                     let args = call.args.clone();
@@ -463,6 +471,9 @@ pub async fn run<H: Host, C: Capture>(
                 };
                 if stopping {
                     continue;
+                }
+                if let Some(live) = &queue.live_text {
+                    live.observe_tool(&call.call_id, || Some(hagency_runtime::progress::activity::Activity::tool(&call.name, &Value::Null, &[])));
                 }
                 let work = room.call(
                     operation,

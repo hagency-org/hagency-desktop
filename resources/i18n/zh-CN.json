@@ -3429,6 +3429,8 @@
   "Add instruction…": "追加指令…",
   "Add to current run": "追加到当前运行",
   "Stop this run": "停止本次运行",
+  "Activity": "运行活动",
+  "Recent tool calls. Results are not verified.": "最近的工具调用。执行结果未经验证。",
   "Restore unsent instructions": "恢复未执行指令",
   "The result of the following instructions is unconfirmed. The original text can be copied. Check it first to avoid running it twice.": "以下指令结果未确认，原文可复制。请先核对，避免重复执行。",
   "Running. Added instructions join the current run.": "运行中。追加指令会加入当前运行。",

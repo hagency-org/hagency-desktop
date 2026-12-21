@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+pub use hagency_runtime::progress::activity::{Activity, MAX_ACTIVITY};
 
 pub const MSGTYPE: &str = "im.hagency.agent_run";
 pub const ACTION_EVENT: &str = "im.hagency.agent_run.action";
@@ -109,7 +110,44 @@ pub struct Progress {
     pub steps: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_secs: Option<u64>,
+    /// Recent observed calls, oldest first. A bad optional list must not
+    /// discard the step, summary or the controls on the underlying card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "read_activity")]
+    pub activity: Vec<Activity>,
 }
+fn read_activity<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Activity>, D::Error> {
+    let value = Value::deserialize(d)?;
+    if !value.as_array().is_some_and(|a| a.len() <= MAX_ACTIVITY) {
+        return Ok(Vec::new());
+    }
+    Ok(serde_json::from_value::<Vec<Activity>>(value).ok()
+        .filter(|entries| entries.iter().all(Activity::valid)).unwrap_or_default())
+}
+
+/// Keep both copies of an edit identical. Existing cards can already use the
+/// full receipt budget. Activity never evicts a receipt or increases an
+/// oversized event, even when a preview contains many JSON escapes.
+fn fit_activity(event: &mut Value, edit: bool) {
+    let Some(rows) = event[PROGRESS_KEY]["activity"].as_array() else { return };
+    let mut size = serde_json::to_vec(event).map_or(usize::MAX, |b| b.len());
+    let mut remove = 0;
+    while size > MAX_CARD_BYTES && remove < rows.len() {
+        let bytes = serde_json::to_vec(&rows[remove]).map_or(0, |b| b.len());
+        size = size.saturating_sub((bytes + 1) * if edit {2} else {1});
+        remove += 1;
+    }
+    if remove == 0 { return; }
+    let trim = |content: &mut Value| {
+        let Some(progress) = content[PROGRESS_KEY].as_object_mut() else { return };
+        if let Some(entries) = progress.get_mut("activity").and_then(Value::as_array_mut) {
+            entries.drain(..remove);
+            if entries.is_empty() { progress.remove("activity"); }
+        }
+    };
+    trim(event);
+    if edit { trim(&mut event["m.new_content"]); }
+}
+
 /// Longest step text a card carries.
 pub const MAX_STEP_BYTES: usize = 256;
 impl Progress {
@@ -304,6 +342,10 @@ impl Card {
         let mut content = json!({"msgtype":MSGTYPE,"body":body,MSGTYPE:self,"m.relates_to":{"rel_type":"m.thread","event_id":root,"is_falling_back":true,"m.in_reply_to":{"event_id":self.event_id}}});
         if let Some(progress) = &self.progress {
             content[PROGRESS_KEY] = json!(progress);
+            if progress.activity.len() > MAX_ACTIVITY || !progress.activity.iter().all(Activity::valid) {
+                content[PROGRESS_KEY].as_object_mut().unwrap().remove("activity");
+            }
+            fit_activity(&mut content, false);
         }
         content
     }
@@ -313,8 +355,9 @@ impl Card {
         }
         let content = self.content();
         let mut edit = json!({"msgtype":MSGTYPE,"body":content["body"],MSGTYPE:self,"m.new_content":content,"m.relates_to":{"rel_type":"m.replace","event_id":card_event}});
-        if let Some(progress) = &self.progress {
-            edit[PROGRESS_KEY] = json!(progress);
+        if self.progress.is_some() {
+            edit[PROGRESS_KEY] = edit["m.new_content"][PROGRESS_KEY].clone();
+            fit_activity(&mut edit, true);
         }
         Ok(edit)
     }
@@ -415,7 +458,7 @@ pub(crate) mod tests {
     #[test]
     fn progress_rides_beside_the_card_so_earlier_desktops_still_parse_it() {
         let mut card = card();
-        card.progress = Some(Progress { step: "running gh pr create".into(), steps: 3, elapsed_secs: None });
+        card.progress = Some(Progress { step: "running gh pr create".into(), steps: 3, elapsed_secs: None, activity: Vec::new() });
         let content = card.content();
         assert!(content[MSGTYPE].get("progress").is_none(), "{content}");
         assert_eq!(content[PROGRESS_KEY]["step"], "running gh pr create");
