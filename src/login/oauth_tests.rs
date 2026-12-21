@@ -31,6 +31,9 @@ impl Fixture {
         Self::with_discovery_statuses(registration, vec![])
     }
     fn with_discovery_statuses(registration: bool, statuses: Vec<u16>) -> Self {
+        Self::discovery_fixture(registration, statuses, false)
+    }
+    fn discovery_fixture(registration: bool, statuses: Vec<u16>, pair_probes: bool) -> Self {
         let registration = Arc::new(AtomicBool::new(registration));
         let registration_enabled = registration.clone();
         let refresh_error = Arc::new(Mutex::new(None::<String>));
@@ -53,6 +56,7 @@ impl Fixture {
         let current_device = device.clone();
         let thread = std::thread::spawn(move || {
             let mut discovery_statuses = statuses.into_iter();
+            let mut waiting: Option<(std::net::TcpStream, String)> = None;
             while !done.load(Ordering::Acquire) {
                 let Ok((mut stream, _)) = socket.accept() else {
                     std::thread::sleep(std::time::Duration::from_millis(2));
@@ -189,12 +193,20 @@ impl Fixture {
                 };
                 let response = failure.map(|code| json!({"error":code,"error_description":"fixture detail must never enter diagnostics"})).unwrap_or(response);
                 let body = response.to_string();
-                let _ = write!(
-                    stream,
+                let reply = format!(
                     "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
+                if pair_probes && (route.contains("/auth_metadata ") || route.contains("/hagency/api/v1/discovery ")) {
+                    // Neither public request gets a response until both have arrived.
+                    let Some((mut first, response)) = waiting.take() else {
+                        waiting = Some((stream, reply));
+                        continue;
+                    };
+                    first.write_all(response.as_bytes()).unwrap();
+                }
+                let _ = stream.write_all(reply.as_bytes());
             }
         });
         Self {
@@ -219,15 +231,37 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn saved_account_public_probes_overlap_before_any_credentials() {
+    let fixture = Fixture::discovery_fixture(false, vec![], true);
+    let client = Client::builder().homeserver_url(&fixture.origin).build().await.unwrap();
+    check_saved_account_server(&client).await.unwrap();
+    let requests = fixture.requests.lock().unwrap();
+    for endpoint in ["/auth_metadata ", "/hagency/api/v1/discovery "] {
+        assert_eq!(requests.iter().filter(|(route, _)| route.contains(endpoint)).count(), 1);
+    }
+    assert!(requests.iter().all(|(route, _)| route.starts_with("GET ")));
+}
+
+#[tokio::test]
+async fn saved_account_deadline_bounds_even_the_first_attempt() {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(5);
+    let failure = retry_saved_discovery("stalled", deadline, std::future::pending::<Result<()>>).await.unwrap_err();
+    assert!(discovery_unavailable(&failure));
+}
+
+#[tokio::test]
 async fn saved_account_retries_transient_discovery_but_stops_on_rejection() {
     for (statuses, attempts, succeeds) in [
         (vec![503, 503, 503], 4, true),
         (vec![503, 403], 2, false),
         (vec![403], 1, false),
+        (vec![404], 1, false),
     ] {
         let fixture = Fixture::with_discovery_statuses(false, statuses);
         let client = Client::builder().homeserver_url(&fixture.origin).build().await.unwrap();
-        assert_eq!(check_saved_account_server(&client).await.is_ok(), succeeds);
+        let outcome = check_saved_account_server(&client).await;
+        assert_eq!(outcome.is_ok(), succeeds);
+        if let Err(error) = outcome { assert!(!discovery_unavailable(&error)); }
         let requests = fixture.requests.lock().unwrap();
         assert_eq!(requests.iter().filter(|(route, _)| route.contains("/hagency/api/v1/discovery ")).count(), attempts);
         assert!(requests.iter().all(|(route, _)| !route.starts_with("POST ")));

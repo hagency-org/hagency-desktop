@@ -606,6 +606,8 @@ async fn restore_session_inner(
         .homeserver_url(client_session.homeserver)
         .build()
         .await?;
+    // Keep even an offline restore behind both public probes. Installing
+    // the saved grant can start SDK work before the UI opens a timeline.
     crate::login::homeserver::check_saved_account_server(&client).await?;
     if !matches!(&user_session, PersistedUserSession::OAuth { .. }) {
         bail!("Sign in again through Pasion on your Hagency server.");

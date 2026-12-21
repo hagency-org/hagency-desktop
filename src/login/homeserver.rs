@@ -133,12 +133,12 @@ pub(crate) fn discovery_unavailable(error: &anyhow::Error) -> bool {
 /// attempt to install/refresh SDK credentials belongs in this loop.
 async fn retry_saved_discovery<T, F: Future<Output = Result<T>>>(
     stage: &str,
+    deadline: tokio::time::Instant,
     mut probe: impl FnMut() -> F,
 ) -> Result<T> {
     use tokio::time::{Duration, Instant, sleep, timeout_at};
-    let deadline = Instant::now() + Duration::from_secs(35);
-    let mut result = probe().await;
-    for (i, delay_ms) in [500, 1000, 2000, 4000, 8000].into_iter().enumerate() {
+    let mut result = timeout_at(deadline, probe()).await?;
+    for (i, delay_ms) in [250, 500, 1000, 2000].into_iter().enumerate() {
         let Err(error) = &result else { break };
         if !discovery_unavailable(error) {
             break;
@@ -158,8 +158,13 @@ async fn retry_saved_discovery<T, F: Future<Output = Result<T>>>(
 }
 
 pub(crate) async fn check_saved_account_server(client: &Client) -> Result<()> {
-    retry_saved_discovery("hagency_discovery", || require_hagency(client)).await?;
-    retry_saved_discovery("oauth_metadata", || oauth_login_methods(client)).await?;
+    // Both requests are public. Share a wall-clock budget, retry only the
+    // failing probe and cancel its sibling immediately on permanent rejection.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    tokio::try_join!(
+        retry_saved_discovery("hagency_discovery", deadline, || require_hagency(client)),
+        retry_saved_discovery("oauth_metadata", deadline, || oauth_login_methods(client)),
+    )?;
     Ok(())
 }
 
