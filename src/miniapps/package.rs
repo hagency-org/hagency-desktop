@@ -27,6 +27,7 @@ pub struct Bindings {
     #[serde(default)]
     pub events: BTreeMap<String, Call>,
 }
+#[derive(Clone)]
 pub struct Package {
     pub root: PathBuf,
     pub manifest: AppManifest,
@@ -37,9 +38,39 @@ pub struct Package {
     pub bindings: Bindings,
     original: PathBuf,
     verified: Option<rinx_miniapp_catalog::VerifiedBundle>,
-    snapshot: Option<Snapshot>,
+    snapshot: Option<std::sync::Arc<Snapshot>>,
+    #[cfg(unix)]
+    stamps: Option<std::sync::Arc<(TreeStamp, TreeStamp)>>,
     builtin: Option<&'static crate::system_apps::PackedApp>,
 }
+// One saved bundle per UI thread. Directory entries are included so additions,
+// removals and replacements invalidate both the source and the frozen copy.
+// On systems without a change timestamp we keep full verification on open.
+#[cfg(unix)]
+type TreeStamp = BTreeMap<PathBuf, (bool, u64, std::time::SystemTime, u64, u64, i64, i64)>;
+#[cfg(unix)]
+thread_local! {
+    static LAST_SAVED: std::cell::RefCell<Option<Package>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(unix)]
+fn stamp(root: &Path) -> Result<TreeStamp, String> {
+    use std::os::unix::fs::MetadataExt;
+    fn visit(path: &Path, depth: usize, out: &mut TreeStamp) -> std::io::Result<()> {
+        if depth > 32 || out.len() >= 4096 { return Err(std::io::Error::other("Bundle exceeds limits")); }
+        let m = std::fs::symlink_metadata(path)?;
+        if !m.is_file() && !m.is_dir() { return Err(std::io::Error::other("Invalid bundle entry")); }
+        out.insert(path.to_owned(), (m.is_dir(), m.len(), m.modified()?, m.dev(), m.ino(), m.ctime(), m.ctime_nsec()));
+        if m.is_dir() {
+            for entry in std::fs::read_dir(path)? { visit(&entry?.path(), depth + 1, out)?; }
+        }
+        Ok(())
+    }
+    let mut out = TreeStamp::new();
+    visit(root, 0, &mut out).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
 struct Snapshot(PathBuf);
 impl Drop for Snapshot {
     fn drop(&mut self) {
@@ -143,7 +174,9 @@ impl Package {
             bindings,
             original: root.to_owned(),
             verified: None,
-            snapshot,
+            snapshot: snapshot.map(std::sync::Arc::new),
+            #[cfg(unix)]
+            stamps: None,
             builtin: Some(app),
         })
     }
@@ -152,7 +185,41 @@ impl Package {
     pub fn has_bundle_assets(&self) -> bool {
         self.builtin.is_none_or(|app| app.has_bundle_assets())
     }
+    pub(super) fn forget_saved() {
+        #[cfg(unix)]
+        LAST_SAVED.with(|slot| slot.replace(None));
+    }
+    pub(super) fn load_saved(root: &Path, snapshots: &Path) -> Result<Self, String> {
+        #[cfg(not(unix))]
+        return Self::load_in(root, snapshots);
+        #[cfg(unix)]
+        {
+            if let Some(hit) = LAST_SAVED.with(|slot| slot.borrow().as_ref().filter(|p| {
+                p.original == root && p.root.parent() == Some(snapshots) && p.unchanged().is_ok()
+            }).cloned()) {
+                return Ok(hit);
+            }
+            Self::forget_saved();
+            let before = stamp(root)?;
+            let package = Self::freeze(root, snapshots, None, None, Some(before))?;
+            package.unchanged()?;
+            LAST_SAVED.with(|slot| slot.replace(Some(package.clone())));
+            Ok(package)
+        }
+    }
     fn load_inner(root: &Path, snapshots: &Path, builtin: Option<&'static crate::system_apps::PackedApp>, verified: Option<rinx_miniapp_catalog::VerifiedBundle>) -> Result<Self, String> {
+        #[cfg(unix)]
+        return Self::freeze(root, snapshots, builtin, verified, None);
+        #[cfg(not(unix))]
+        Self::freeze(root, snapshots, builtin, verified)
+    }
+    fn freeze(
+        root: &Path,
+        snapshots: &Path,
+        builtin: Option<&'static crate::system_apps::PackedApp>,
+        verified: Option<rinx_miniapp_catalog::VerifiedBundle>,
+        #[cfg(unix)] before: Option<TreeStamp>,
+    ) -> Result<Self, String> {
         std::fs::create_dir_all(snapshots).map_err(|e| e.to_string())?;
         // Freeze the admitted bytes. Source edits cannot change a running app's
         // kit, images or bindings after the user reviews its grants.
@@ -164,6 +231,11 @@ impl Package {
         let snapshot = Snapshot(path);
         copy_bundle(root, &snapshot.0, &mut 0, &mut 0, 0)?;
         let root = &snapshot.0;
+        #[cfg(unix)]
+        let stamps = match before {
+            Some(original) => Some(std::sync::Arc::new((original, stamp(root)?))),
+            None => None,
+        };
         let manifest = AppManifest::parse(
             &std::fs::read_to_string(root.join("manifest.json")).map_err(|e| e.to_string())?,
         )?;
@@ -245,7 +317,9 @@ impl Package {
             bindings,
             original,
             verified,
-            snapshot: Some(snapshot),
+            snapshot: Some(std::sync::Arc::new(snapshot)),
+            #[cfg(unix)]
+            stamps,
             builtin,
         })
     }
@@ -253,6 +327,13 @@ impl Package {
         if let Some(app) = self.builtin {
             // Only immutable build-owned bytes have no disk snapshot.
             return if self.snapshot.is_none() { Ok(()) } else { app.verify(&self.root) };
+        }
+        #[cfg(unix)]
+        if let Some(stamps) = &self.stamps {
+            if stamp(&self.original)? != stamps.0 || stamp(&self.root)? != stamps.1 {
+                return Err("Saved bundle changed during review".into());
+            }
+            return Ok(());
         }
         let current = Self::load_inner(
             &self.original,

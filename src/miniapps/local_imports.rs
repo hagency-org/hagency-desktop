@@ -4,7 +4,7 @@
 //! account's private data directory together with the reviewed metadata
 //! (`manifest.id`, `version`, `capabilities`, `bundle_blake3`, full directory
 //! `blake3` digest, original source folder path, and approved Matrix room).
-//! Re-opening verifies every byte and bound field before launching; tampering
+//! Re-opening checks both trees and the admitted digest before launching; tampering
 //! on disk fails closed and requires re-importing and reviewing the bundle.
 use super::package::{Package, copy_bundle_dir};
 use serde::{Deserialize, Serialize};
@@ -260,8 +260,9 @@ pub(crate) fn load_in(
     if !bundle_dir.is_dir() {
         return Err("Saved local mini-app files are missing; import and review it again.".into());
     }
-    let package = Package::load_in(&bundle_dir, snapshots)?;
-    let actual_digest = octosense_app_contract::digest_dir(&package.root)?;
+    let package = Package::load_saved(&bundle_dir, snapshots)?;
+    // Admission already matched this digest against the frozen bytes.
+    let actual_digest = package.manifest.integrity.bundle_blake3.to_ascii_lowercase();
     if package.manifest.id != entry.id
         || package.manifest.version != entry.version
         || package.manifest.capabilities != entry.capabilities
@@ -300,6 +301,7 @@ pub(crate) fn remove_in(base: &Path, account: &str, app_id: &str) -> Result<bool
     }
     write_index(base, account, &index)?;
     let bundles_dir = account_dir(base, account).join(BUNDLES_DIR);
+    Package::forget_saved();
     for key in removed_keys {
         if key == bundle_key_for(app_id) {
             let _ = std::fs::remove_dir_all(bundles_dir.join(key));
@@ -357,6 +359,32 @@ mod tests {
             .join(BUNDLES_DIR)
             .join(&saved.bundle_key)
             .exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_snapshot_reuses_only_complete_unchanged_trees() {
+        let base = tempfile::tempdir().unwrap();
+        let snapshots = base.path().join("snapshots");
+        let source = example_bundle();
+        let package = Package::load_in(&source, &snapshots).unwrap();
+        let account = "@alice:example.org";
+        let saved = save_in(base.path(), account, &package, &source, None).unwrap();
+        let open = || load_in(base.path(), account, &saved.id, &snapshots).map(|(_, p)| p);
+        let first = open().unwrap();
+        assert_eq!(first.root, open().unwrap().root);
+        std::fs::remove_file(first.root.join("main.splash")).unwrap();
+        assert!(first.unchanged().is_err());
+        let second = open().unwrap();
+        assert_ne!(first.root, second.root);
+        let script = second.original_path().join("main.splash");
+        let mtime = script.metadata().unwrap().modified().unwrap();
+        let mut bytes = std::fs::read(&script).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&script, bytes).unwrap();
+        std::fs::File::options().write(true).open(&script).unwrap().set_modified(mtime).unwrap();
+        assert!(second.unchanged().is_err());
+        assert!(open().is_err());
     }
 
     #[test]

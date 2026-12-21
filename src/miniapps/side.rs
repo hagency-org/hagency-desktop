@@ -410,13 +410,15 @@ impl Widget for MiniAppsSideHandle {
     }
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct MiniAppsSideRegion {
     #[deref]
     view: View,
     /// Tab ids, left to right. The deck holds their surfaces, the strip their buttons.
     #[rust]
     tabs: Vec<LiveId>,
+    #[rust]
+    parked: Option<WidgetRef>,
     #[rust]
     selected: Option<LiveId>,
     /// What each tab showed after the last event, to notice an app opened twice.
@@ -448,8 +450,17 @@ pub struct MiniAppsSideRegion {
     host_visible: bool,
 }
 
+impl ScriptHook for MiniAppsSideRegion {
+    fn on_before_apply(&mut self, _vm: &mut ScriptVm, apply: &Apply, _scope: &mut Scope, _value: ScriptValue) {
+        if matches!(apply, Apply::Rebake | Apply::ScriptReapply) { self.parked = None; }
+    }
+}
+
 impl Widget for MiniAppsSideRegion {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if self.parked.as_ref().is_some_and(|surface| !surface.as_mini_apps_surface().panel(cx).parked_for_reopen()) {
+            self.parked = None;
+        }
         self.view.handle_event(cx, event, scope);
         match event {
             Event::Background => self.foreground = false,
@@ -692,7 +703,18 @@ impl MiniAppsSideRegion {
                 .or_else(|| self.tabs.iter().copied().find(|id| matches!(self.key_of(cx, *id), Some(SurfaceKey::App(_))))),
             None => return,
         };
-        let Some(id) = existing.or_else(|| self.new_tab(cx)) else { return };
+        let parked = self.parked.take();
+        let Some(id) = existing.or_else(|| {
+            if matches!(action, MiniAppsAction::OpenAgent) && let Some(surface) = parked
+                && surface.as_mini_apps_surface().panel(cx).parked_for_reopen()
+            {
+                let id = LiveId::unique();
+                self.deck(cx).insert(cx, id, surface);
+                self.tabs.push(id);
+                return Some(id);
+            }
+            self.new_tab(cx)
+        }) else { return };
         self.select(cx, id);
         self.run_on(cx, id, |cx, surface| surface.action(cx, action));
         self.remember_keys(cx);
@@ -750,7 +772,11 @@ impl MiniAppsSideRegion {
     fn close_tab(&mut self, cx: &mut Cx, id: LiveId) {
         let Some(index) = self.tabs.iter().position(|tab| *tab == id) else { return };
         if let Some(surface) = self.deck(cx).remove(cx, id) {
+            let agent = surface.as_mini_apps_surface().hosting_state(cx) == Some(false);
             surface.as_mini_apps_surface().close(cx);
+            if agent && surface.as_mini_apps_surface().panel(cx).parked_for_reopen() {
+                self.parked = Some(surface);
+            }
         }
         self.tabs.remove(index);
         self.keys.retain(|(tab, _)| *tab != id);
@@ -811,6 +837,7 @@ impl MiniAppsSideRegion {
         for id in self.tabs.clone() {
             self.close_tab(cx, id);
         }
+        self.parked = None;
     }
 
     /// Lets the person see the chat: an overlay steps aside, a docked region stays.

@@ -39,6 +39,24 @@ pub struct Lease {
 #[derive(Clone, Debug, Default)]
 pub struct SessionAuthority(Arc<AtomicU64>);
 impl SessionAuthority {
+    /// Only the issuing authority may extend a naturally expired grant.
+    /// Work already dispatched keeps its original deadline. Both copies
+    /// share revocation, and the new one cannot widen the reviewed scope.
+    pub fn renew_expired(
+        &self, lease: &Lease, account: &str, services: &BTreeSet<String>,
+        rooms: &BTreeSet<String>, expires: Instant,
+    ) -> Option<Lease> {
+        let now = Instant::now();
+        if !Arc::ptr_eq(&self.0, &lease.authority) || now < lease.expires || expires <= now
+            || services != &lease.services || rooms != &lease.rooms
+        {
+            return None;
+        }
+        let renewed = Lease { expires, ..lease.clone() };
+        renewed.check(account).ok()?;
+        Some(renewed)
+    }
+
     pub fn invalidate(&self) {
         self.0.fetch_add(1, Ordering::AcqRel);
     }
@@ -79,6 +97,14 @@ impl Lease {
     }
     /// Fixed host-issued expiry. Reading it never renews package authority.
     pub fn expires(&self) -> Instant { self.expires }
+    /// Compare the issuing session without reviving a revoked instance.
+    pub fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.authority, &other.authority) && self.epoch == other.epoch
+            && self.authority.load(Ordering::Acquire) == self.epoch
+            && self.identity.account == other.identity.account
+            && self.identity.app == other.identity.app && self.identity.room == other.identity.room
+            && self.services == other.services && self.rooms == other.rooms
+    }
     pub fn revoke(&self) {
         self.alive.store(false, Ordering::Release);
     }
