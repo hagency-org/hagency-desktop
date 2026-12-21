@@ -354,8 +354,52 @@ fn setup_key(space: &RoomId) -> String {
     format!("hagency.pending-project.v1/{space}")
 }
 
-async fn adopt_existing_space(client: &Client, space: &RoomId, folder: Option<String>) -> Result<String> {
-    Ok(adopt_space(client, space, folder).await?.0)
+// Some servers return the immutable folder only on adoption, not in Projects.
+// Store only a confirmed result in the account's SDK store, never the draft.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+enum FolderReceipt {
+    Confirmed(String),
+    Conflict,
+}
+
+fn receipt_key(space: &RoomId, project: &str) -> String {
+    format!("hagency.project-folder.v1/{space}/{project}")
+}
+
+fn folder_locked_hint() -> &'static str {
+    if crate::i18n::language() == crate::i18n::Language::Chinese {
+        "服务器已设置共享项目文件夹，设置后无法更改。"
+    } else {
+        "The shared project folder is already set on the server and cannot be changed."
+    }
+}
+
+async fn remember_folder(client: &Client, space: &RoomId, project: &str, receipt: FolderReceipt) -> Result<()> {
+    matrix_context::ensure_current(client)?;
+    client.state_store().set_custom_value(receipt_key(space, project).as_bytes(), serde_json::to_vec(&receipt)?).await?;
+    Ok(())
+}
+
+async fn adopt_existing_space(client: &Client, space: &RoomId, project: Option<String>, folder: Option<String>) -> Result<String> {
+    if project.is_some() {
+        ensure!(folder.is_some(), "invalid_project_folder");
+    }
+    match adopt_space(client, space, folder).await {
+        Ok((message, reply)) => {
+            ensure!(project.as_deref().is_none_or(|id| reply["project"]["id"] == id),
+                "The Project registration is unavailable.");
+            Ok(message)
+        }
+        Err(error) if error.to_string() == "project_folder_conflict" => {
+            matrix_context::ensure_current(client)?;
+            if let Some(id) = project {
+                let _ = remember_folder(client, space, &id, FolderReceipt::Conflict).await;
+            }
+            let _ = client.state_store().remove_custom_value(setup_key(space).as_bytes()).await;
+            Err(anyhow!(folder_locked_hint()))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// The message for the person and the server's reply, for a caller that checks the reply.
@@ -373,6 +417,7 @@ async fn adopt_space(client: &Client, space: &RoomId, folder: Option<String>) ->
         project_folder: folder.clone(),
     }).await.map_err(|e| anyhow!(e))?;
     matrix_context::ensure_current(client)?;
+    ensure_creation_adoption(&reply, space, true, None)?;
     if client.state_store().remove_custom_value(key.as_bytes()).await.is_err() {
         warning!("Could not clear completed project setup");
     }
@@ -384,6 +429,11 @@ async fn adopt_space(client: &Client, space: &RoomId, folder: Option<String>) ->
         message.push('\n');
         let confirmed = reply["projectFolder"].as_str().or_else(|| reply["project"]["projectFolder"].as_str());
         if let Some(name) = confirmed.filter(|_| reply["projectFolderUnsupported"] != true) {
+            if let Some(id) = reply["project"]["id"].as_str()
+                && remember_folder(client, space, id, FolderReceipt::Confirmed(name.to_owned())).await.is_err()
+            {
+                warning!("Could not save the server-confirmed project folder locally");
+            }
             message.push_str(&crate::i18n::format("Server-confirmed shared folder: {folder}", &[("folder", name.into())]));
         } else {
             message.push_str(crate::i18n::tr(folder_note(&reply)));
@@ -565,10 +615,32 @@ struct Snapshot {
     can_register_project: bool,
     pending_folder: Option<String>,
     confirmed_folder: Option<String>,
+    can_set_folder: bool,
+    folder_conflict: bool,
     spaces: Vec<SpaceChoice>,
     rooms: Vec<RoomNameId>,
     children: HashSet<OwnedRoomId>,
     registered_rooms: Option<HashMap<OwnedRoomId, bool>>,
+}
+
+impl Snapshot {
+    fn configure_folder(&mut self, row: Option<&serde_json::Value>, writable: bool, receipt: Option<FolderReceipt>) {
+        self.can_register_project = writable && row.is_none();
+        self.confirmed_folder = row.and_then(|r| r["projectFolder"].as_str()).map(str::to_owned)
+            .or_else(|| match &receipt {
+                Some(FolderReceipt::Confirmed(folder)) => Some(folder.clone()),
+                _ => None,
+            });
+        self.folder_conflict = self.confirmed_folder.is_none() && matches!(receipt, Some(FolderReceipt::Conflict));
+        self.can_set_folder = writable && self.confirmed_folder.is_none() && !self.folder_conflict
+            && row.is_some_and(|r| r["active"] == true && r["id"].as_str().is_some_and(|id| !id.is_empty())
+                && r["projectFolder"].is_null());
+    }
+
+    fn valid_setup(&self, input: &str) -> bool {
+        if input.trim().is_empty() { return self.can_register_project; }
+        (self.can_register_project || self.can_set_folder) && crate::hagency::model::valid_project_folder_name(input.trim())
+    }
 }
 
 async fn snapshot(client: &Client, parent: Option<&OwnedRoomId>) -> Result<Snapshot> {
@@ -643,15 +715,19 @@ async fn snapshot(client: &Client, parent: Option<&OwnedRoomId>) -> Result<Snaps
     if let Some(space) = data.spaces.iter().find(|space| parent == Some(space.name.room_id()))
         && let Some(rows) = projects.as_ref().and_then(|v| v["projects"].as_array())
     {
-        let id = space.name.room_id();
-        let registration = rows.iter().find(|row| row["spaceId"] == id.as_str());
-        data.can_register_project = space.can_edit && space.can_register_rooms() && registration.is_none();
-        if data.can_register_project {
-            if let Some(raw) = client.state_store().get_custom_value(setup_key(id).as_bytes()).await? {
-                data.pending_folder = serde_json::from_slice(&raw)?;
-            }
-        } else if let Some(row) = registration.filter(|row| row["active"] == true) {
-            data.confirmed_folder = row["projectFolder"].as_str().map(str::to_owned);
+        let id = space.name.room_id().clone();
+        let mut matching = rows.iter().filter(|row| row["spaceId"] == id.as_str());
+        let registration = matching.next();
+        let writable = space.can_edit && space.can_register_rooms() && matching.next().is_none();
+        let receipt = if let Some(project) = &space.project_id {
+            client.state_store().get_custom_value(receipt_key(&id, project).as_bytes()).await?
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+        } else { None };
+        data.configure_folder(registration, writable, receipt);
+        if (data.can_register_project || data.can_set_folder)
+            && let Some(raw) = client.state_store().get_custom_value(setup_key(&id).as_bytes()).await?
+        {
+            data.pending_folder = serde_json::from_slice(&raw)?;
         }
     }
     if let Some(project) = data.spaces.iter().find(|space| parent == Some(space.name.room_id())).and_then(|space| space.project_id.as_deref()) {
@@ -1007,10 +1083,10 @@ script_mod! {
                     space_topic := Input {empty_text: #(crate::i18n::tr("Topic")) i18n_empty_text: "Topic"}
                     save := Primary {text: #(crate::i18n::tr("Save space details")) i18n_text: "Save space details"}
                     existing_setup := Section {visible: false spacing: 8
-                        Text {text: #(crate::i18n::tr("Register this space as an Agent project")) i18n_text: "Register this space as an Agent project"}
-                        existing_folder := Input {empty_text: #(crate::i18n::tr("Shared project folder (optional)")) i18n_empty_text: "Shared project folder (optional)"}
+                        setup_title := Text {}
+                        existing_folder := Input {}
                         existing_folder_error := Hint {visible: false text: #(crate::i18n::tr("Use up to 64 characters, with no slashes or colons, not starting with a dot.")) i18n_text: "Use up to 64 characters, with no slashes or colons, not starting with a dot."}
-                        finish_space_setup := Primary {text: #(crate::i18n::tr("Finish setup")) i18n_text: "Finish setup"}
+                        finish_space_setup := Primary {}
                     }
                     registered_folder := Hint {visible: false}
                 }
@@ -1280,15 +1356,29 @@ impl SpaceManagementPanel {
         }
         self.view.view(cx, ids!(create_form)).set_visible(cx, !self.manage);
         self.view.view(cx, ids!(manage_form)).set_visible(cx, self.manage);
-        self.view.view(cx, ids!(existing_setup)).set_visible(cx, self.manage && self.data.can_register_project);
-        let input = self.view.text_input(cx, ids!(existing_folder)).text();
-        let valid = input.trim().is_empty() || crate::hagency::model::valid_project_folder_name(input.trim());
-        self.view.label(cx, ids!(existing_folder_error)).set_visible(cx, !valid);
-        self.view.button(cx, ids!(finish_space_setup)).set_enabled(cx, self.data.can_register_project && !self.busy && valid);
+        let folder_only = self.data.can_set_folder;
+        let setup = self.manage && (self.data.can_register_project || folder_only);
+        self.view.view(cx, ids!(existing_setup)).set_visible(cx, setup);
+        self.view.label(cx, ids!(setup_title)).set_text(cx, if folder_only {
+            if crate::i18n::language() == crate::i18n::Language::Chinese { "共享项目文件夹设置后无法更改。" }
+            else { "Choose a shared project folder. You cannot change it after saving." }
+        } else { crate::i18n::tr("Register this space as an Agent project") });
+        let mut field = self.view.text_input(cx, ids!(existing_folder));
+        let placeholder = if folder_only { crate::i18n::tr("Shared project folder") } else { crate::i18n::tr("Shared project folder (optional)") };
+        script_apply_eval!(cx, field, {empty_text: #(placeholder)});
+        let input = field.text();
+        let valid = self.data.valid_setup(&input);
+        self.view.label(cx, ids!(existing_folder_error)).set_visible(cx, !input.trim().is_empty() && !valid);
+        let finish = self.view.button(cx, ids!(finish_space_setup));
+        finish.set_text(cx, if folder_only { crate::i18n::tr("Save") } else { crate::i18n::tr("Finish setup") });
+        finish.set_enabled(cx, setup && !self.busy && valid);
         let label = self.view.label(cx, ids!(registered_folder));
-        label.set_visible(cx, self.data.confirmed_folder.is_some());
+        label.set_visible(cx, self.data.confirmed_folder.is_some() || self.data.folder_conflict);
         if let Some(folder) = &self.data.confirmed_folder {
-            label.set_text(cx, &crate::i18n::format("Server-confirmed shared folder: {folder}", &[("folder", folder.clone())]));
+            let name = crate::i18n::format("Server-confirmed shared folder: {folder}", &[("folder", folder.clone())]);
+            label.set_text(cx, &format!("{name}\n{}", folder_locked_hint()));
+        } else if self.data.folder_conflict {
+            label.set_text(cx, folder_locked_hint());
         }
         self.view.view(cx, ids!(leave_row)).set_visible(cx, self.manage && self.choice().is_some());
         let chinese = crate::i18n::language() == crate::i18n::Language::Chinese;
@@ -1653,6 +1743,8 @@ impl Widget for SpaceManagementPanel {
             self.data.registered_rooms = None;
             self.data.can_register_project = false;
             self.data.confirmed_folder = None;
+            self.data.can_set_folder = false;
+            self.data.folder_conflict = false;
             self.load(cx);
             return;
         }
@@ -1754,15 +1846,18 @@ impl Widget for SpaceManagementPanel {
         }
         let Some(client) = get_client() else { return };
         if self.view.button(cx, ids!(finish_space_setup)).clicked(actions)
-            && self.manage && self.data.can_register_project
+            && self.manage && (self.data.can_register_project || self.data.can_set_folder)
             && let Some(space) = self.parent.clone()
         {
             let input = self.view.text_input(cx, ids!(existing_folder)).text();
+            if !self.data.valid_setup(&input) { return; }
+            let project = self.choice().and_then(|s| s.project_id.clone());
+            if self.data.can_set_folder && project.is_none() { return; }
             let folder = (!input.trim().is_empty()).then(|| input.trim().to_owned());
             let remote_parent = self.choice().is_some_and(|space| space.remote_kind == Some(RemoteKind::Ordinary));
             self.run(cx, async move {
                 if remote_parent { ensure_remote_ordinary(&client, &space).await?; }
-                let message = adopt_existing_space(&client, &space, folder).await?;
+                let message = adopt_existing_space(&client, &space, project, folder).await?;
                 Ok((message, None, false))
             });
             return;
@@ -2491,6 +2586,38 @@ mod tests {
         config.name = "界".repeat(256);
         assert!(config.request().is_err());
     }
+    #[test]
+    fn registered_project_allows_only_the_first_folder_and_never_echoes_a_conflicting_draft() {
+        let (mut cx, mut panel) = panel();
+        panel.manage = true;
+        let row = serde_json::json!({"active":true,"id":"p"});
+        panel.data.configure_folder(Some(&row), false, None);
+        assert!(!panel.data.can_set_folder);
+        panel.data.configure_folder(Some(&row), true, None);
+        panel.sync(&mut cx);
+        assert!(!panel.data.can_register_project);
+        assert!(panel.view.view(&mut cx, ids!(existing_setup)).visible());
+        let save = panel.view.button(&mut cx, ids!(finish_space_setup));
+        for (draft, valid) in [(" ", false), ("bad/path", false), ("requested", true)] {
+            panel.view.text_input(&mut cx, ids!(existing_folder)).set_text(&mut cx, draft);
+            panel.sync(&mut cx);
+            assert_eq!(save.borrow().unwrap().enabled(), valid);
+        }
+        for receipt in [FolderReceipt::Conflict, FolderReceipt::Confirmed("kept".into())] {
+            panel.data.configure_folder(Some(&row), true, Some(receipt));
+            panel.sync(&mut cx);
+            assert!(!panel.view.view(&mut cx, ids!(existing_setup)).visible());
+            let text = panel.view.label(&mut cx, ids!(registered_folder)).text();
+            assert!(text.contains(folder_locked_hint()) && !text.contains("requested"));
+        }
+        let registered = serde_json::json!({"active":true,"id":"p","projectFolder":"original"});
+        panel.data.configure_folder(Some(&registered), true, Some(FolderReceipt::Conflict));
+        assert_eq!(panel.data.confirmed_folder.as_deref(), Some("original"));
+        assert!(!panel.data.can_set_folder);
+        panel.data.configure_folder(Some(&serde_json::json!({"active":false,"id":"p"})), true, None);
+        assert!(!panel.data.can_set_folder);
+    }
+
     #[test]
     fn reopened_space_offers_setup_without_creation_wizard_state() {
         let (mut cx, mut panel) = panel();
