@@ -934,6 +934,14 @@ async fn monitor(
         if retired.load(Ordering::Acquire) || inner.generation.load(Ordering::Acquire) != epoch {
             return;
         }
+        // The first read is due after 15 seconds, inside the proof cache
+        // window. Check the daemon's own SDK even if no controller remains.
+        let read_due = last_read.is_none_or(|t| t.elapsed() >= READ_PERIOD);
+        let probe_failed = read_due && !owner.is_retired()
+            && custody.revalidate_for_monitor().await.is_err();
+        if retired.load(Ordering::Acquire) || inner.generation.load(Ordering::Acquire) != epoch {
+            return;
+        }
         let state = custody.state();
         if state == AuthState::SignInRequired || owner_retired_itself(state, owner.is_retired()) {
             // Fence execution; keep native enrollment for an explicit
@@ -976,11 +984,15 @@ async fn monitor(
             }
             AuthState::SignInRequired | AuthState::Retired => return,
         }
+        if probe_failed {
+            // Leave the read due for the next monitor tick.
+            continue;
+        }
         if last_provider.is_none_or(|t|t.elapsed()>=PROVIDER_PERIOD) {
             last_provider=Some(tokio::time::Instant::now());
             let _=inner.refresh_provider_reports().await;
         }
-        if last_read.is_none_or(|t| t.elapsed() >= READ_PERIOD) {
+        if read_due {
             last_read = Some(tokio::time::Instant::now());
             if management.is_none() {
                 management = match tokio::time::timeout(PROVIDER_SETUP_TIMEOUT, owner.management(read_package(epoch))).await {

@@ -899,6 +899,19 @@ impl SdkCustody {
         Ok(read_saved(dir)?.map(|s| (s.homeserver, s.owner)))
     }
 
+    /// Scheduled reads must establish liveness independently of controller
+    /// traffic. Join a current probe, but never use a completed proof for
+    /// this check. The resulting proof serves the rest of the read batch.
+    pub(super) async fn revalidate_for_monitor(&self) -> Result<(), NativeError> {
+        {
+            let mut slot = self.proof.lock().unwrap_or_else(|p| p.into_inner());
+            if matches!(slot.as_ref(), Some(TokenWhoami::Verified { .. })) {
+                *slot = None;
+            }
+        }
+        self.token().await.map(drop)
+    }
+
     async fn token(&self) -> Result<MatrixAccessToken, NativeError> {
         if !self.live() {
             self.clear_proof();
@@ -1548,6 +1561,24 @@ mod reauthentication_tests {
             assert!(matches!(result, Err(AuthError::AccountMismatch)));
         }
         assert_eq!(std::fs::read(temp.path().join(SESSION)).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn monitor_revalidates_once_and_the_next_management_call_reuses_its_proof() {
+        let (origin, server) = server(true).await;
+        let (temp, saved, _) = fixture(&origin);
+        let custody = SdkCustody::restore(temp.path(), &origin, &saved.owner).await.unwrap();
+        let first = custody.token().await.unwrap();
+        let before = custody.proof_seq.load(Ordering::Acquire);
+        custody.revalidate_for_monitor().await.unwrap();
+        assert_eq!(custody.proof_seq.load(Ordering::Acquire), before + 1);
+        let next = custody.token().await.unwrap();
+        assert_eq!(next.access_token, first.access_token);
+        assert_eq!(next.client_id, first.client_id);
+        assert_eq!(custody.proof_seq.load(Ordering::Acquire), before + 1);
+        custody.retire();
+        assert_eq!(custody.revalidate_for_monitor().await.unwrap_err().code, "matrix_account_changed");
+        server.abort();
     }
 
     #[tokio::test]
