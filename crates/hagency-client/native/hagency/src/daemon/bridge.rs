@@ -293,7 +293,8 @@ fn owner_mutation(command: &crate::native_owner::Command) -> bool {
                     | LocalAction::Runtime
                     | LocalAction::AgentServiceStatus
                     | LocalAction::Approvals
-                    | LocalAction::IssueWatch,
+                    | LocalAction::IssueWatch
+                    | LocalAction::RoomRoles,
                 input: None,
                 ..
             }
@@ -331,7 +332,7 @@ fn repeatable_owner_command(command: &crate::native_owner::Command) -> bool {
             ..
         } | Command::EnsureAgentOwnerDirect { .. }
             | Command::Local {
-                action: LocalAction::SaveIssueWatch,
+                action: LocalAction::SaveIssueWatch | LocalAction::SaveRoomRole,
                 ..
             }
     )

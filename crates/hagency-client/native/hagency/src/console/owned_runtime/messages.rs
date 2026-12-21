@@ -918,13 +918,13 @@ pub(super) mod timers {
 /// The standing role a person gave a local Agent for one room (`roles`).
 /// Sealed like the timers, in the folder of the Agent's device: one file per
 /// room and per person who gave it.
-pub(super) mod roles {
+pub(in crate::console) mod roles {
     use super::{Path, PathBuf};
     use serde::{Deserialize, Serialize};
     const MAX_ROLES: usize = 512;
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
-    pub(in crate::console::owned_runtime) struct Role {
+    pub(in crate::console) struct Role {
         pub version: u8,
         pub room: String,
         /// The person whose request saved it.
@@ -948,10 +948,10 @@ pub(super) mod roles {
     }
     /// True where a role may have been saved: a look creates no folder and
     /// no key for an Agent that never had one.
-    pub(in crate::console::owned_runtime) fn any(device_root: &Path) -> bool {
+    pub(in crate::console) fn any(device_root: &Path) -> bool {
         device_root.join("outgoing-messages").join("roles").is_dir()
     }
-    pub(in crate::console::owned_runtime) fn save(device_root: &Path, role: &Role) -> Result<(), ()> {
+    pub(in crate::console) fn save(device_root: &Path, role: &Role) -> Result<(), ()> {
         let (directory, cipher) = directory(device_root)?;
         let path = directory.join(name(&role.room, &role.by));
         let bytes = cipher.encrypt_value(role).map_err(|_| ())?;
@@ -965,7 +965,7 @@ pub(super) mod roles {
     }
     /// The role `by` saved for `room`, if one is saved. A file that cannot
     /// be read, or that names another room or person, is no role.
-    pub(in crate::console::owned_runtime) fn get(device_root: &Path, room: &str, by: &str) -> Option<Role> {
+    pub(in crate::console) fn get(device_root: &Path, room: &str, by: &str) -> Option<Role> {
         if !any(device_root) {
             return None;
         }
@@ -976,7 +976,41 @@ pub(super) mod roles {
             .ok()
             .filter(|role| role.version == 1 && role.room == room && role.by == by)
     }
-    pub(in crate::console::owned_runtime) fn remove(device_root: &Path, room: &str, by: &str) {
+    /// Lists every valid sealed role saved for this Agent device without creating
+    /// a folder or key when none exist yet.
+    pub(in crate::console) fn list(device_root: &Path) -> Vec<Role> {
+        if !any(device_root) {
+            return Vec::new();
+        }
+        let Ok((directory, cipher)) = directory(device_root) else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for entry in entries.flatten().take(MAX_ROLES) {
+            let path = entry.path();
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !file_name.ends_with(".sealed") {
+                continue;
+            }
+            let Ok(bytes) = super::read(&path, 64 * 1024) else {
+                continue;
+            };
+            if let Ok(role) = cipher.decrypt_value::<Role>(&bytes)
+                && role.version == 1
+                && name(&role.room, &role.by) == file_name
+            {
+                found.push(role);
+            }
+        }
+        found.sort_by(|a, b| a.room.cmp(&b.room).then_with(|| a.by.cmp(&b.by)));
+        found
+    }
+    pub(in crate::console) fn remove(device_root: &Path, room: &str, by: &str) {
         let _ = std::fs::remove_file(device_root.join("outgoing-messages").join("roles").join(name(room, by)));
     }
 }

@@ -3846,5 +3846,7 @@
   "Setting up": "Setting up",
   "Setup failed": "Setup failed",
   "Created": "Created",
-  "Recreate": "Recreate"
+  "Recreate": "Recreate",
+  "Read standing room roles saved for your local agent on this device": "Read standing room roles saved for your local agent on this device",
+  "Edit or clear standing room roles saved for your local agent on this device": "Edit or clear standing room roles saved for your local agent on this device"
 }
