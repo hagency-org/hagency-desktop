@@ -503,3 +503,310 @@ pub fn apply_primary_button_style(cx: &mut Cx, button: &mut ButtonRef) {
         }
     });
 }
+
+#[cfg(test)]
+mod button_alignment_tests {
+    use makepad_widgets::{
+        *,
+        makepad_draw::cx_2d::TextRun,
+        popup_menu::PopupMenuItem,
+        ui_checks::UiCheckTarget,
+    };
+
+    const PANE: DVec2 = DVec2 { x: 800.0, y: 600.0 };
+
+    fn register_with_text_scale(vm: &mut ScriptVm, text_scale: f32) {
+        let selection = crate::theme::Selection::default();
+        desktop_style::install(vm, selection.stylesheet(desktop_style::DesktopStyle::Macos));
+        makepad_widgets::theme_mod(vm);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        crate::apple_fonts::install_over_theme_builds(vm);
+        makepad_widgets::widgets_mod(vm);
+        desktop_style::apply_widgets(vm);
+        vm.bx.captured_errors = Some(Vec::new());
+        crate::app::register_widgets(vm);
+        if (text_scale - 1.0).abs() > 1e-3 {
+            script_eval!(vm, {
+                mod.widgets.RINX_TEXT_SCALE = #(text_scale)
+                mod.widgets.RINX_BODY_SIZE = #(14.0 * text_scale)
+                mod.widgets.RINX_META_SIZE = #(12.0 * text_scale)
+                mod.widgets.RINX_CONTROL_HEIGHT = #(44.0_f32.max(24.0 * text_scale + 20.0))
+            });
+            crate::theme::reapply_controls(vm);
+            crate::shared::styles::script_mod(vm);
+            crate::shared::dropdown::script_mod(vm);
+            crate::shared::icon_button::script_mod(vm);
+            crate::shared::context_menu::script_mod(vm);
+            crate::shared::room_input_popup_menu::script_mod(vm);
+        }
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "shared widget registration errors: {errors:?}");
+    }
+
+    fn draw_tree(cx: &mut Cx, root: &WidgetRef) -> Vec<TextRun> {
+        let mut target = UiCheckTarget::new(cx);
+        let _ = target.draw(cx, root, PANE);
+        target.draw(cx, root, PANE)
+    }
+
+    fn run_for_widget(cx: &Cx, runs: &[TextRun], widget: &WidgetRef) -> TextRun {
+        let uid = widget.widget_uid().0;
+        *runs
+            .iter()
+            .find(|r| r.owner == uid && r.area.is_valid(cx))
+            .or_else(|| runs.iter().find(|r| r.owner == uid))
+            .unwrap_or_else(|| panic!("expected a drawn TextRun for widget {uid}"))
+    }
+
+    fn rect_center_y(r: Rect) -> f64 {
+        r.pos.y + r.size.y * 0.5
+    }
+
+    fn assert_text_vertically_centered(
+        cx: &Cx,
+        container: Rect,
+        run: TextRun,
+        context: &str,
+        tolerance: f64,
+    ) {
+        assert!(
+            container.size.x > 0.0 && container.size.y > 0.0,
+            "{context}: container was not drawn ({container:?})"
+        );
+        assert!(
+            run.area.is_valid(cx),
+            "{context}: text run area is not valid"
+        );
+        let glyph_union = run.area.rect_union(cx);
+        assert!(
+            glyph_union.size.x > 0.0 && glyph_union.size.y > 0.0,
+            "{context}: empty glyph union {glyph_union:?}"
+        );
+        assert!(
+            glyph_union.pos.y >= container.pos.y - 1.5
+                && glyph_union.pos.y + glyph_union.size.y
+                    <= container.pos.y + container.size.y + 1.5,
+            "{context}: glyph union {glyph_union:?} escapes container {container:?}"
+        );
+        let delta = (rect_center_y(glyph_union) - rect_center_y(container)).abs();
+        assert!(
+            delta <= tolerance,
+            "{context}: text vertical offset {delta:.2}px exceeds {tolerance:.2}px \
+             (glyph_center={:.2}, container_center={:.2}, glyph={glyph_union:?}, container={container:?})",
+            rect_center_y(glyph_union),
+            rect_center_y(container)
+        );
+    }
+
+    #[test]
+    fn shared_buttons_center_english_and_cjk_labels_across_heights_and_scales() {
+        let labels = [
+            ("en_mixed", "Save"),
+            ("en_lower", "my tasks"),
+            ("cjk_save", "\u{4FDD}\u{5B58}"),
+            ("cjk_tasks", "\u{6211}\u{7684}\u{4EFB}\u{52A1}"),
+            ("mixed", "Save \u{4FDD}\u{5B58}"),
+        ];
+        for text_scale in [1.0_f32, 1.35_f32] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.init_cx_os();
+            let root = cx.with_vm(|vm| {
+                register_with_text_scale(vm, text_scale);
+                // Verify rounded-corner design is preserved across shared button
+                // and dropdown templates.
+                let widgets_mod = vm.module(id!(widgets));
+                for name in [
+                    "RinxButton",
+                    "RinxPrimaryButton",
+                    "RobrixIconButton",
+                    "RobrixNeutralIconButton",
+                    "RobrixSettingsDropDown",
+                ] {
+                    let proto = vm
+                        .value(widgets_mod, LiveId::from_str(name))
+                        .as_object()
+                        .unwrap_or_else(|| panic!("missing widget {name}"));
+                    let draw_bg = vm
+                        .value(proto, id!(draw_bg))
+                        .as_object()
+                        .unwrap_or_else(|| panic!("missing draw_bg on {name}"));
+                    let radius = vm.value(draw_bg, id!(border_radius)).as_f64().unwrap_or(0.0);
+                    assert!(
+                        radius >= 2.0,
+                        "{name} must keep rounded corners, got border_radius={radius}"
+                    );
+                }
+
+                let value = script_eval!(vm, {
+                    use mod.prelude.widgets.*
+                    use mod.widgets.*
+                    View {
+                        width: Fill height: Fill flow: Down spacing: 6
+                        rinx_sm := RinxButton { width: 180 height: (32 * mod.widgets.RINX_TEXT_SCALE) text: "Save" }
+                        rinx_md := RinxButton { width: 180 height: (36 * mod.widgets.RINX_TEXT_SCALE) text: "Save" }
+                        rinx_lg := RinxButton { width: 180 height: mod.widgets.RINX_CONTROL_HEIGHT text: "Save" }
+                        primary_md := RinxPrimaryButton { width: 180 height: (36 * mod.widgets.RINX_TEXT_SCALE) text: "Save" }
+                        neutral_fit := RobrixNeutralIconButton { width: Fit height: Fit text: "Save" }
+                        neutral_36 := RobrixNeutralIconButton { width: 180 height: 36 text: "Save" }
+                    }
+                });
+                WidgetRef::script_from_value(vm, value)
+            });
+
+            let widgets = [
+                ("RinxButton@sm", ids!(rinx_sm)),
+                ("RinxButton@md", ids!(rinx_md)),
+                ("RinxButton@lg", ids!(rinx_lg)),
+                ("RinxPrimaryButton@md", ids!(primary_md)),
+                ("RobrixNeutralIconButton@Fit", ids!(neutral_fit)),
+                ("RobrixNeutralIconButton@36", ids!(neutral_36)),
+            ];
+
+            for (label_name, text) in labels {
+                for (_, path) in widgets {
+                    root.button(&cx, path).set_text(&mut cx, text);
+                }
+                let runs = draw_tree(&mut cx, &root);
+                let base_tol = if label_name == "en_lower" { 2.0 } else { 1.6 };
+                let tol = base_tol * text_scale as f64;
+                for (widget_name, path) in widgets {
+                    let widget = root.widget(&cx, path);
+                    let container = widget.area().rect(&cx);
+                    let run = run_for_widget(&cx, &runs, &widget);
+                    let ctx = format!("{widget_name} scale={text_scale} label={label_name}");
+                    assert_text_vertically_centered(&cx, container, run, &ctx, tol);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_icon_buttons_center_icon_and_label_together() {
+        for text_scale in [1.0_f32, 1.35_f32] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.init_cx_os();
+            let root = cx.with_vm(|vm| {
+                register_with_text_scale(vm, text_scale);
+                let value = script_eval!(vm, {
+                    use mod.prelude.widgets.*
+                    use mod.widgets.*
+                    View {
+                        width: Fill height: Fill flow: Down spacing: 6
+                        back_btn := RinxBackButton { width: 180 }
+                        ctx_btn := ContextMenuButton {
+                            width: 220
+                            draw_icon.svg: ICON_SETTINGS
+                            text: "Settings"
+                        }
+                        input_btn := RoomInputPopupMenuButton {
+                            width: 220
+                            draw_icon.svg: ICON_FILE
+                            text: "\u{4E0A}\u{4F20}\u{6587}\u{4EF6}"
+                        }
+                        icon_36 := RobrixIconButton {
+                            width: 180 height: 36
+                            draw_icon.svg: ICON_ADD
+                            text: "Create"
+                        }
+                    }
+                });
+                WidgetRef::script_from_value(vm, value)
+            });
+
+            let runs = draw_tree(&mut cx, &root);
+            for (name, path) in [
+                ("RinxBackButton", ids!(back_btn)),
+                ("ContextMenuButton", ids!(ctx_btn)),
+                ("RoomInputPopupMenuButton", ids!(input_btn)),
+                ("RobrixIconButton@36", ids!(icon_36)),
+            ] {
+                let widget = root.widget(&cx, path);
+                let container = widget.area().rect(&cx);
+                let run = run_for_widget(&cx, &runs, &widget);
+                let ctx = format!("{name} scale={text_scale}");
+                assert_text_vertically_centered(&cx, container, run, &ctx, 2.5);
+
+                let icon_rect = widget
+                    .borrow::<Button>()
+                    .expect("Button")
+                    .draw_icon
+                    .draw_vars
+                    .area
+                    .rect(&cx);
+                assert!(
+                    icon_rect.size.x > 0.0 && icon_rect.size.y > 0.0,
+                    "{ctx}: icon was not drawn ({icon_rect:?})"
+                );
+                let icon_delta = (rect_center_y(icon_rect) - rect_center_y(container)).abs();
+                assert!(
+                    icon_delta <= 0.5,
+                    "{ctx}: icon vertical offset {icon_delta:.2}px exceeds 0.5px \
+                     (icon={icon_rect:?}, container={container:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_dropdown_and_popup_items_center_english_and_cjk_labels() {
+        for text_scale in [1.0_f32, 1.35_f32] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.init_cx_os();
+            let root = cx.with_vm(|vm| {
+                register_with_text_scale(vm, text_scale);
+                let value = script_eval!(vm, {
+                    use mod.prelude.widgets.*
+                    use mod.widgets.*
+                    View {
+                        width: Fill height: Fill flow: Down spacing: 6
+                        dd_36 := RobrixSettingsDropDown {
+                            width: 220 height: 36
+                            labels: ["English", "\u{7B80}\u{4F53}\u{4E2D}\u{6587}"]
+                        }
+                        dd_40 := RobrixSettingsDropDown {
+                            width: 220 height: 40
+                            labels: ["my tasks", "\u{6211}\u{7684}\u{4EFB}\u{52A1}"]
+                        }
+                        item_fit := RobrixSettingsPopupMenuItem {
+                            width: 220 height: Fit
+                        }
+                        item_36 := RobrixSettingsPopupMenuItem {
+                            width: 220 height: 36
+                            padding: Inset{top: 0, bottom: 0, left: 28, right: 14}
+                        }
+                    }
+                });
+                WidgetRef::script_from_value(vm, value)
+            });
+
+            root.widget(&cx, ids!(item_fit))
+                .borrow_mut::<PopupMenuItem>()
+                .expect("PopupMenuItem")
+                .label = "Settings".to_owned();
+            root.widget(&cx, ids!(item_36))
+                .borrow_mut::<PopupMenuItem>()
+                .expect("PopupMenuItem")
+                .label = "\u{6211}\u{7684}\u{4EFB}\u{52A1}".to_owned();
+
+            for selected_idx in [0usize, 1usize] {
+                root.drop_down(&cx, ids!(dd_36))
+                    .set_selected_item(&mut cx, selected_idx);
+                root.drop_down(&cx, ids!(dd_40))
+                    .set_selected_item(&mut cx, selected_idx);
+                let runs = draw_tree(&mut cx, &root);
+                for (name, path) in [
+                    ("RobrixSettingsDropDown@36", ids!(dd_36)),
+                    ("RobrixSettingsDropDown@40", ids!(dd_40)),
+                    ("RobrixSettingsPopupMenuItem@Fit", ids!(item_fit)),
+                    ("RobrixSettingsPopupMenuItem@36", ids!(item_36)),
+                ] {
+                    let widget = root.widget(&cx, path);
+                    let container = widget.area().rect(&cx);
+                    let run = run_for_widget(&cx, &runs, &widget);
+                    let ctx = format!("{name} scale={text_scale} idx={selected_idx}");
+                    assert_text_vertically_centered(&cx, container, run, &ctx, 2.5);
+                }
+            }
+        }
+    }
+}
