@@ -3,16 +3,67 @@ use crate::{Launch, StopReport};
 use serde::{Deserialize, Serialize};
 use std::{io, path::Path, time::Duration};
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use unix::Supervisor;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use unix::run_guardian;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 use windows::Supervisor;
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos", windows))))]
+pub(crate) mod unsupported {
+    use super::SupervisedReport;
+    use crate::Launch;
+    use std::{io, path::Path, time::Duration};
+
+    pub(crate) struct Supervisor(pub(crate) ());
+
+    fn unsupported() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "supervised process custody is unsupported on this platform",
+        )
+    }
+
+    #[cfg(any(test, unix))]
+    pub fn run_guardian() -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    impl Supervisor {
+        pub(crate) fn spawn_piped(
+            _guardian: &Path,
+            _launch: &Launch,
+        ) -> io::Result<(Self, crate::StdioPipes)> {
+            Err(unsupported())
+        }
+        pub(crate) fn spawn(_guardian: &Path, _launch: &Launch) -> io::Result<Self> {
+            Err(unsupported())
+        }
+        pub(crate) fn id(&self) -> u32 {
+            0
+        }
+        pub(crate) fn observe_leader(&mut self, _timeout: Duration) -> io::Result<bool> {
+            Err(unsupported())
+        }
+        pub(crate) fn wait(&mut self, _timeout: Duration) -> io::Result<Option<SupervisedReport>> {
+            Err(unsupported())
+        }
+        pub(crate) fn stop(&mut self, _timeout: Duration) -> io::Result<SupervisedReport> {
+            Err(unsupported())
+        }
+        pub(crate) fn guardian_stderr_tail(&self) -> String {
+            String::new()
+        }
+    }
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+use unsupported::Supervisor;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub use unsupported::run_guardian;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
