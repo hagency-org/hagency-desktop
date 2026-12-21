@@ -85,6 +85,10 @@ pub fn lock() -> MutexGuard<'static, Store> {
     // A panic elsewhere cannot leave this plain data half-written.
     STORE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+/// Clears all in-memory room memory caches on logout or account switch.
+pub fn clear() {
+    *lock() = Store::default();
+}
 /// One file per account, so switching accounts never inherits dismissals.
 pub(super) fn dismissed_path(me: &str) -> std::path::PathBuf {
     let account: String = me.bytes().map(|b| format!("{b:02x}")).collect();

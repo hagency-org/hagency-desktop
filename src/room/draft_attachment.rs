@@ -361,17 +361,11 @@ fn read_linux_clipboard_image() -> Result<Vec<StagedAttachment>, String> {
     {
         let width = u32::try_from(img.width).map_err(|_| "Pasted image is too wide.".to_string())?;
         let height = u32::try_from(img.height).map_err(|_| "Pasted image is too tall.".to_string())?;
-        let pixels = ::image::RgbaImage::from_raw(width, height, img.bytes.into_owned())
-            .ok_or_else(|| "The pasted image has an unexpected size.".to_string())?;
-        let mut out = Cursor::new(Vec::new());
-        pixels
-            .write_to(&mut out, ::image::ImageFormat::Png)
-            .map_err(|e| format!("Failed to encode the pasted image: {e}"))?;
         let filename = format!(
             "pasted-image-{}.png",
             chrono::Local::now().format("%Y%m%d-%H%M%S")
         );
-        let staged = stage_encoded_image_bytes(filename, "image/png".to_string(), out.into_inner())?;
+        let staged = stage_rgba_image_bytes(filename, width, height, img.bytes.into_owned())?;
         return Ok(vec![staged]);
     }
 
@@ -388,33 +382,26 @@ fn stage_clipboard_source(
     }
     match source {
         ClipboardImageSource::Image(image) => {
-            let bytes = match image {
-                ClipboardImage::Png(png) => (*png).clone(),
-                ClipboardImage::Rgba { width, height, rgba } => {
-                    let pixels = ::image::RgbaImage::from_raw(width, height, (*rgba).clone())
-                        .ok_or_else(|| "The pasted image has an unexpected size.".to_string())?;
-                    let mut out = Cursor::new(Vec::new());
-                    pixels
-                        .write_to(&mut out, ::image::ImageFormat::Png)
-                        .map_err(|e| format!("Failed to encode the pasted image: {e}"))?;
-                    out.into_inner()
-                }
-            };
-            if bytes.is_empty() {
-                return Err("The pasted image is empty.".into());
-            }
-            if bytes.len() as u64 > MAX_CLIPBOARD_IMAGE_BYTES {
-                return Err("The pasted image exceeds the 32 MiB limit.".into());
-            }
             let filename = format!(
                 "pasted-image-{}.png",
                 chrono::Local::now().format("%Y%m%d-%H%M%S")
             );
-            Ok(vec![stage_encoded_image_bytes(
-                filename,
-                "image/png".to_string(),
-                bytes,
-            )?])
+            let staged = match image {
+                ClipboardImage::Png(png) => {
+                    let bytes = (*png).clone();
+                    if bytes.is_empty() {
+                        return Err("The pasted image is empty.".into());
+                    }
+                    if bytes.len() as u64 > MAX_CLIPBOARD_IMAGE_BYTES {
+                        return Err("The pasted image exceeds the 32 MiB limit.".into());
+                    }
+                    stage_encoded_image_bytes(filename, "image/png".to_string(), bytes)?
+                }
+                ClipboardImage::Rgba { width, height, rgba } => {
+                    stage_rgba_image_bytes(filename, width, height, (*rgba).clone())?
+                }
+            };
+            Ok(vec![staged])
         }
         ClipboardImageSource::Paths(paths) => {
             let mut staged = Vec::new();
@@ -489,6 +476,48 @@ pub fn stage_encoded_image_bytes(
         size,
         width,
         height,
+        source,
+        preview_bytes: Arc::from(bytes),
+        thumb_png: Arc::from(thumb_png),
+    })
+}
+
+/// Stages raw RGBA clipboard pixels without encoding to PNG and immediately
+/// decoding that PNG back just to generate the draft thumbnail.
+fn stage_rgba_image_bytes(
+    filename: String,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+) -> Result<StagedAttachment, String> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || w.saturating_mul(h) > MAX_DECODED_PIXELS {
+        return Err(format!("Pasted image {filename} is empty or too large."));
+    }
+    let thumb_png = make_thumbnail_png(w, h, &rgba, DRAFT_THUMB_MAX_SIDE)?;
+    let pixels = ::image::RgbaImage::from_raw(width, height, rgba)
+        .ok_or_else(|| "The pasted image has an unexpected size.".to_string())?;
+    let mut out = Cursor::new(Vec::new());
+    pixels
+        .write_to(&mut out, ::image::ImageFormat::Png)
+        .map_err(|e| format!("Failed to encode the pasted image: {e}"))?;
+    let bytes = out.into_inner();
+    if bytes.is_empty() {
+        return Err("The pasted image is empty.".into());
+    }
+    if bytes.len() as u64 > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err("The pasted image exceeds the 32 MiB limit.".into());
+    }
+    let size = bytes.len() as u64;
+    let source = robius_file_picker::LocalFile::from_bytes(&filename, Some("image/png"), &bytes)
+        .map_err(|e| format!("Failed to save pasted image: {e}"))?;
+    Ok(StagedAttachment {
+        id: next_staged_attachment_id(),
+        filename,
+        mime_type: "image/png".to_string(),
+        size,
+        width: w,
+        height: h,
         source,
         preview_bytes: Arc::from(bytes),
         thumb_png: Arc::from(thumb_png),

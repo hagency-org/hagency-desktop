@@ -324,3 +324,26 @@ async fn inspect_existing_account_identity_refuses_excessive_original_kdf_cost()
         ));
     }
 }
+
+#[tokio::test]
+async fn inspect_existing_account_identity_reads_hkdf_migrated_store_without_changes() {
+    let (directory, store) = original(Some("original-passphrase")).await;
+    store.close().await.unwrap();
+    assert!(crate::sliding_sync::migrate_store_ciphers_to_hkdf(
+        &path(&directory),
+        None,
+        "original-passphrase",
+    ));
+    let before = fs::read(path(&directory).join(DATABASE_NAME)).unwrap();
+    assert_original(
+        inspect_existing_account_identity(path(&directory), Some("original-passphrase")).unwrap(),
+    );
+    assert_eq!(
+        fs::read(path(&directory).join(DATABASE_NAME)).unwrap(),
+        before
+    );
+    assert!(matches!(
+        inspect_existing_account_identity(path(&directory), Some("wrong")),
+        Err(InspectAccountError::InvalidCipher)
+    ));
+}

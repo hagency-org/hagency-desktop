@@ -1551,6 +1551,8 @@ fn clear_all_app_state(cx: &mut Cx) {
     clear_all_invited_rooms(cx);
     crate::home::spaces_bar::clear_pending_updates();
     crate::home::space_lobby::clear_session();
+    crate::home::room_memory::store::clear();
+    crate::home::room_skills::ops::clear();
     clear_timeline_states(cx);
     clear_avatar_cache(cx);
     clear_room_preview_cache(cx);

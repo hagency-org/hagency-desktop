@@ -103,14 +103,162 @@ impl From<LoginByPassword> for Cli {
 }
 
 
+/// Deterministically derives a 32-byte SQLite store key from the high-entropy
+/// generated passphrase stored in the OS keychain. Using HKDF-SHA256 via
+/// `SqliteStoreConfig::key` avoids 800,000 serial PBKDF2-HMAC-SHA256 iterations
+/// across the 4 SDK databases on every launch and account switch.
+pub(crate) fn derive_store_key(passphrase: &str) -> zeroize::Zeroizing<[u8; 32]> {
+    zeroize::Zeroizing::new(blake3::derive_key(
+        "hagency-desktop matrix sqlite store key v1",
+        passphrase.as_bytes(),
+    ))
+}
+
+/// One-time atomic migration of existing PBKDF2-wrapped `kv.cipher` rows across
+/// the 4 Matrix SDK SQLite databases to HKDF-SHA256 keyed by [`derive_store_key`].
+/// Returns `true` when the store is ready to open with `SqliteStoreConfig::key`,
+/// or `false` if an existing PBKDF2 database could not be migrated (caller falls
+/// back losslessly to `SqliteStoreConfig::passphrase`).
+pub(crate) fn migrate_store_ciphers_to_hkdf(
+    db_path: &Path,
+    cache_path: Option<&Path>,
+    passphrase: &str,
+) -> bool {
+    use matrix_sdk_store_encryption::StoreCipher;
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+
+    #[derive(serde::Deserialize)]
+    struct CipherHeader {
+        kdf_info: KdfInfo,
+        #[allow(dead_code)]
+        ciphertext_info: serde::de::IgnoredAny,
+    }
+    #[derive(serde::Deserialize)]
+    enum KdfInfo {
+        HkdfSha256,
+        Pbkdf2ToChaCha20Poly1305 {
+            rounds: u32,
+            #[allow(dead_code)]
+            kdf_salt: [u8; 32],
+        },
+    }
+
+    let cache_dir = cache_path.unwrap_or(db_path);
+    let targets = [
+        db_path.join("matrix-sdk-crypto.sqlite3"),
+        db_path.join("matrix-sdk-state.sqlite3"),
+        cache_dir.join("matrix-sdk-event-cache.sqlite3"),
+        cache_dir.join("matrix-sdk-media.sqlite3"),
+    ];
+    let raw_key = derive_store_key(passphrase);
+    let mut pending = Vec::new();
+    let mut saw_hkdf = false;
+
+    for db_file in targets {
+        let Ok(meta) = std::fs::symlink_metadata(&db_file) else { continue };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(conn) = Connection::open_with_flags(
+            &db_file,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ) else {
+            return saw_hkdf;
+        };
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+        let Ok(Some(encoded)) = conn
+            .query_row("SELECT value FROM kv WHERE key = 'cipher'", [], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .optional()
+        else {
+            continue;
+        };
+        let Ok(header) = rmp_serde::from_slice::<CipherHeader>(&encoded)
+            .or_else(|_| serde_json::from_slice::<CipherHeader>(&encoded))
+        else {
+            return saw_hkdf;
+        };
+        match header.kdf_info {
+            KdfInfo::HkdfSha256 => {
+                saw_hkdf = true;
+            }
+            KdfInfo::Pbkdf2ToChaCha20Poly1305 { rounds, .. }
+                if (1..=1_000_000).contains(&rounds) =>
+            {
+                let Ok(cipher) = StoreCipher::import(passphrase, &encoded) else {
+                    return saw_hkdf;
+                };
+                let Ok(rewrapped) = cipher.export_with_key(raw_key.as_slice()) else {
+                    return saw_hkdf;
+                };
+                if StoreCipher::import_with_key(raw_key.as_slice(), &rewrapped).is_err() {
+                    return saw_hkdf;
+                }
+                pending.push((db_file, rewrapped));
+            }
+            _ => return saw_hkdf,
+        }
+    }
+
+    for (db_file, rewrapped) in pending {
+        let Ok(mut conn) = Connection::open_with_flags(
+            &db_file,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ) else {
+            return saw_hkdf;
+        };
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+        let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+            return saw_hkdf;
+        };
+        if tx
+            .execute(
+                "UPDATE kv SET value = ? WHERE key = 'cipher'",
+                [rewrapped.as_slice()],
+            )
+            .is_err()
+            || tx.commit().is_err()
+        {
+            return saw_hkdf;
+        }
+        saw_hkdf = true;
+    }
+
+    true
+}
+
 /// Shared SQLite store config for both `build_client` and `restore_session`,
 /// so both code paths can't drift.
 pub fn build_sqlite_store_config(
     db_path: &Path,
     passphrase: &str,
 ) -> matrix_sdk::SqliteStoreConfig {
-    matrix_sdk::SqliteStoreConfig::with_low_memory_config(db_path)
-        .passphrase(Some(passphrase))
+    build_sqlite_store_config_with_cache(db_path, None, passphrase)
+}
+
+fn build_sqlite_store_config_with_cache(
+    db_path: &Path,
+    cache_path: Option<&Path>,
+    passphrase: &str,
+) -> matrix_sdk::SqliteStoreConfig {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let config = matrix_sdk::SqliteStoreConfig::with_low_memory_config(db_path);
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let config = matrix_sdk::SqliteStoreConfig::new(db_path)
+        .cache_size(8 * 1024 * 1024)
+        .journal_size_limit(16 * 1024 * 1024);
+
+    if migrate_store_ciphers_to_hkdf(db_path, cache_path, passphrase) {
+        let key = derive_store_key(passphrase);
+        config.key(Some(&*key))
+    } else {
+        config.passphrase(Some(passphrase))
+    }
 }
 
 /// Desktop timelines and embedded Matrix tools require the event cache, which
@@ -152,9 +300,10 @@ pub(crate) fn default_encryption_settings() -> EncryptionSettings {
 
 /// Creates and returns a `ClientBuilder` configured with every setting Rinx needs.
 pub(crate) fn base_client_builder(db_path: &Path, passphrase: &str) -> matrix_sdk::ClientBuilder {
-    let store_config = build_sqlite_store_config(db_path, passphrase);
     // Store event and media cache content in the platform's intended cache dir.
     let cache_path = db_path.file_name().map(|name| cache_dir().join(name));
+    let store_config =
+        build_sqlite_store_config_with_cache(db_path, cache_path.as_deref(), passphrase);
 
     let builder = Client::builder()
         .sqlite_store_with_config_and_cache_path(store_config, cache_path)
@@ -1328,13 +1477,13 @@ async fn matrix_worker_task(
             }
 
             MatrixRequest::PaginateTimeline {timeline_kind, num_events, direction} => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("Skipping pagination request for unknown {timeline_kind}");
-                    continue;
-                };
-
-                // Spawn a new async task that will make the actual pagination request.
+                // Spawn before resolving the timeline so slow cold-room hydration never
+                // head-of-line blocks other Matrix requests.
                 let _paginate_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("Skipping pagination request for unknown {timeline_kind}");
+                        return;
+                    };
                     log!("Starting {direction} pagination request for {timeline_kind}...");
                     if sender.send(TimelineUpdate::PaginationRunning(direction)).is_err() {
                         error!("Failed to send pagination status to UI for {timeline_kind}");
@@ -1376,13 +1525,13 @@ async fn matrix_worker_task(
             }
 
             MatrixRequest::EditMessage { timeline_kind, timeline_event_item_id, edited_content } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for edit request");
-                    continue;
-                };
-
-                // Spawn a new async task that will make the actual edit request.
+                // Spawn before resolving the timeline so slow cold-room hydration never
+                // head-of-line blocks other Matrix requests.
                 let _edit_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for edit request");
+                        return;
+                    };
                     log!("Sending request to edit message {timeline_event_item_id:?} in {timeline_kind}...");
                     let result = match crate::room_encryption::confirmed_state(timeline.room()).await {
                         Ok(_) => timeline.edit(&timeline_event_item_id, edited_content).await,
@@ -1410,12 +1559,11 @@ async fn matrix_worker_task(
             }
 
             MatrixRequest::FetchDetailsForEvent { timeline_kind, event_id } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for fetch details for event request");
-                    continue;
-                };
-
                 let _fetch_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for fetch details for event request");
+                        return;
+                    };
                     // log!("Sending request to fetch details for event {event_id} in {timeline_kind}...");
                     let result = timeline.fetch_details_for_event(&event_id).await;
                     match &result {
@@ -1438,12 +1586,11 @@ async fn matrix_worker_task(
                 thread_root_event_id,
                 timeline_item_index,
             } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for fetch thread summary details request");
-                    continue;
-                };
-
                 let _fetch_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for fetch thread summary details request");
+                        return;
+                    };
                     let (num_replies, latest_reply_event) = fetch_thread_summary_details(
                         timeline.room(),
                         &thread_root_event_id,
@@ -1466,12 +1613,11 @@ async fn matrix_worker_task(
             }
 
             MatrixRequest::SyncRoomMemberList { timeline_kind } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for sync members list request");
-                    continue;
-                };
-
                 let _fetch_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for sync members list request");
+                        return;
+                    };
                     log!("Sending sync room members request for {timeline_kind}...");
                     timeline.fetch_members().await;
                     let room = timeline.room();
@@ -1834,12 +1980,11 @@ async fn matrix_worker_task(
             }
 
             MatrixRequest::GetRoomMembers { timeline_kind, memberships, local_only } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for get room members request");
-                    continue;
-                };
-
                 let _get_members_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for get room members request");
+                        return;
+                    };
                     let send_update = |members: Vec<matrix_sdk::room::RoomMember>, source: &str| {
                         log!("{} {} members for {timeline_kind}", source, members.len());
                         if sender.send(TimelineUpdate::RoomMembersListFetched { members }).is_err() {
@@ -2045,12 +2190,11 @@ async fn matrix_worker_task(
             MatrixRequest::GetNumberUnreadMessages { timeline_kind } => {
                 // The SDK only tracks unread counts per room, not per thread.
                 let TimelineKind::MainRoom { .. } = &timeline_kind else { continue };
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("Skipping get number of unread messages request for {timeline_kind}");
-                    continue;
-                };
-
                 let _get_unreads_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("Skipping get number of unread messages request for {timeline_kind}");
+                        return;
+                    };
                     match sender.send(TimelineUpdate::NewUnreadMessagesCount(
                         UnreadMessageCount::Known(timeline.room().num_unread_messages())
                     )) {
@@ -2804,13 +2948,13 @@ async fn matrix_worker_task(
                 source_event_id,
             } => {
                 use crate::agent_chat::ApprovalVerdictResult;
-                let Some((timeline, _sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    claim.complete(crate::agent_chat::approval_state::SendResult::ConfirmedPreSendFailure);
-                    log!("BUG: {timeline_kind} not found for send agent-chat approval verdict request");
-                    continue;
-                };
                 let room_id = timeline_kind.room_id().to_owned();
                 let _send_verdict_task = crate::account_session::spawn(async move {
+                    let Some((timeline, _sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        claim.complete(crate::agent_chat::approval_state::SendResult::ConfirmedPreSendFailure);
+                        log!("BUG: {timeline_kind} not found for send agent-chat approval verdict request");
+                        return;
+                    };
                     let room = timeline.room();
                     use crate::agent_chat::approval_state::SendResult;
                     let fail = |error: String, result: SendResult| {
@@ -2885,13 +3029,16 @@ async fn matrix_worker_task(
                 #[cfg(feature = "tsp")]
                 sign_with_tsp,
             } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for send message request");
-                    continue;
-                };
-
-                // Spawn a new async task that will send the actual message.
+                // Spawn before resolving the timeline so slow cold-room hydration never
+                // head-of-line blocks other Matrix requests.
                 let _send_message_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for send message request");
+                        if let Some(completion) = completion {
+                            completion.finish(ComposerSendOutcome::Failed);
+                        }
+                        return;
+                    };
                     let report_failure = |message, replied_to, completion: Option<ComposerSendCompletion>| {
                         if let Some(completion) = completion {
                             completion.finish(ComposerSendOutcome::Failed);
@@ -3010,18 +3157,17 @@ async fn matrix_worker_task(
                 upload,
             } => {
                 let timeline_kind = upload.timeline_kind.clone();
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for send attachment request");
-                    enqueue_popup_notification(
-                        "Cannot upload file: timeline not available.",
-                        PopupKind::Error,
-                        None,
-                    );
-                    SignalToUI::set_ui_signal();
-                    continue;
-                };
-
                 let _send_attachment_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for send attachment request");
+                        enqueue_popup_notification(
+                            "Cannot upload file: timeline not available.",
+                            PopupKind::Error,
+                            None,
+                        );
+                        SignalToUI::set_ui_signal();
+                        return;
+                    };
                     let _ = send_single_attachment(&timeline, &sender, upload_id, upload, false).await;
                 });
             }
@@ -3032,19 +3178,18 @@ async fn matrix_worker_task(
                 uploads,
                 trailing_message,
             } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for send composer batch request");
-                    enqueue_popup_notification(
-                        "Cannot upload file: timeline not available.",
-                        PopupKind::Error,
-                        None,
-                    );
-                    completion.finish(ComposerSendOutcome::FailedAfterUploads(0));
-                    SignalToUI::set_ui_signal();
-                    continue;
-                };
-
                 let _send_batch_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for send composer batch request");
+                        enqueue_popup_notification(
+                            "Cannot upload file: timeline not available.",
+                            PopupKind::Error,
+                            None,
+                        );
+                        completion.finish(ComposerSendOutcome::FailedAfterUploads(0));
+                        SignalToUI::set_ui_signal();
+                        return;
+                    };
                     let mut trailing_message = trailing_message;
 
                     // Verify room encryption state up front before starting any upload.
@@ -3176,15 +3321,14 @@ async fn matrix_worker_task(
                 });
             }
             MatrixRequest::ReadReceipt { timeline_kind, event_id, receipt_type } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found when sending read receipt, {event_id}");
-                    continue;
-                };
-
                 // The own_user_read_receipts subscriber refreshes unread counts, but only while
                 // the room stays open, so a receipt sent just before switching away refreshes
                 // the rooms list here too.
                 let _send_rr_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found when sending read receipt, {event_id}");
+                        return;
+                    };
                     match timeline.send_single_receipt(receipt_type.clone(), event_id.clone()).await {
                         Ok(sent) => {
                             log!("{} {receipt_type} read receipt to {timeline_kind} for event {event_id}", if sent { "Sent" } else { "Already sent" });
@@ -3223,17 +3367,16 @@ async fn matrix_worker_task(
             },
 
             MatrixRequest::GetUserReadReceipt { timeline_kind, user_id } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    error!("BUG: {timeline_kind} not found when getting read receipt of user {user_id}");
-                    enqueue_popup_notification(
-                        format!("Couldn't look up read receipts in this {}.", timeline_kind.desc()),
-                        PopupKind::Error,
-                        Some(5.0),
-                    );
-                    continue;
-                };
-
                 let _get_rr_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        error!("BUG: {timeline_kind} not found when getting read receipt of user {user_id}");
+                        enqueue_popup_notification(
+                            format!("Couldn't look up read receipts in this {}.", timeline_kind.desc()),
+                            PopupKind::Error,
+                            Some(5.0),
+                        );
+                        return;
+                    };
                     let mut event_id = timeline.latest_user_read_receipt_timeline_event_id(&user_id).await;
                     if event_id.is_none() {
                         // Some timeline events aren't separately visible, like edits or reactions,
@@ -3283,12 +3426,11 @@ async fn matrix_worker_task(
             },
 
             MatrixRequest::ToggleReaction { timeline_kind, timeline_event_id, reaction } => {
-                let Some(timeline) = get_timeline(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for toggle reaction request");
-                    continue;
-                };
-
                 let _toggle_reaction_task = crate::account_session::spawn(async move {
+                    let Some(timeline) = get_timeline(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for toggle reaction request");
+                        return;
+                    };
                     log!("Sending toggle reaction {reaction:?} to {timeline_kind}: ...");
                     match timeline.toggle_reaction(&timeline_event_id, &reaction).await {
                         Ok(_send_handle) => {
@@ -3301,12 +3443,11 @@ async fn matrix_worker_task(
             },
 
             MatrixRequest::RedactMessage { timeline_kind, timeline_event_id, reason } => {
-                let Some(timeline) = get_timeline(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for redact message request");
-                    continue;
-                };
-
                 let _redact_task = crate::account_session::spawn(async move {
+                    let Some(timeline) = get_timeline(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for redact message request");
+                        return;
+                    };
                     match timeline.redact(&timeline_event_id, reason.as_deref()).await {
                         Ok(()) => log!("Requested redaction of {timeline_event_id:?} in {timeline_kind}."),
                         Err(e) => {
@@ -3336,12 +3477,11 @@ async fn matrix_worker_task(
                 let _task = crate::account_session::spawn(moderation::fetch_member_abilities(client, room_id, user_id));
             }
             MatrixRequest::RetrySend { timeline_kind, timeline_event_id } => {
-                let Some(timeline) = get_timeline(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for retry send request");
-                    continue;
-                };
-
                 let _retry_task = crate::account_session::spawn(async move {
+                    let Some(timeline) = get_timeline(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for retry send request");
+                        return;
+                    };
                     let items = timeline.items().await;
                     let event_tl_item = items.iter().rev()
                         .find_map(|item| item.as_event().filter(|ev| ev.identifier() == timeline_event_id));
@@ -3376,12 +3516,11 @@ async fn matrix_worker_task(
             },
 
             MatrixRequest::PinEvent { timeline_kind, event_id, pin } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for pin event request");
-                    continue;
-                };
-
                 let _pin_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for pin event request");
+                        return;
+                    };
                     let room = timeline.room();
                     let result = if pin {
                         room.pin_event(&event_id).await
@@ -3478,18 +3617,22 @@ async fn matrix_worker_task(
 /// Returns the global Tokio runtime, creating it on first use.
 pub(crate) fn backend_runtime() -> &'static tokio::runtime::Runtime {
     /// The single global Tokio runtime that is used by all async tasks.
-    static TOKIO_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(||
+    static TOKIO_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         // Native management dispatch reserves over 2 MiB of stack temporaries
         // in debug builds, before polling its nested SDK futures. Tokio's 2 MiB
         // default aborts when opening Hagency; allow headroom for that call tree.
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        const MAX_BLOCKING_THREADS: usize = 8;
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        const MAX_BLOCKING_THREADS: usize = 24;
         tokio::runtime::Builder::new_multi_thread()
             .thread_stack_size(8 * 1024 * 1024)
             .worker_threads(std::thread::available_parallelism().map_or(2, usize::from).min(4))
-            .max_blocking_threads(8)
+            .max_blocking_threads(MAX_BLOCKING_THREADS)
             .enable_all()
             .build()
             .expect("Failed to create Tokio runtime")
-    );
+    });
 
     &TOKIO_RUNTIME
 }
@@ -4980,7 +5123,11 @@ async fn abort_and_await_handles(handles: &mut Vec<JoinHandle<()>>) {
 /// After starting the sync service, this also starts the main room list service loop
 /// and the main space service loop.
 async fn start_matrix_client_login_and_sync(rt: Handle) {
-    if let Err(error) = crate::accounts::refresh() {
+    let refresh_result = tokio::task::spawn_blocking(crate::accounts::refresh)
+        .await
+        .map_err(|error| anyhow!("accounts refresh worker failed: {error}"))
+        .and_then(|res| res);
+    if let Err(error) = refresh_result {
         Cx::post_action(LoginAction::LoginFailure(format!("Could not load saved accounts: {error}")));
         // Never prune databases when discovery or migration failed.
     } else {
@@ -5155,14 +5302,19 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
             error!("BUG: unexpectedly replaced an existing client when initializing the matrix client.");
         }
 
-        // Eagerly fetch the homeserver's supported versions such that it gets cached locally.
-        if let Err(e) = client.supported_versions().await {
-            warning!("Couldn't cache the homeserver's supported versions: {e:?}");
-        }
-
         // Track all async tasks so we can nicely clean them up with abort+await.
         // Generally anything that holds a reference to `Client` should be here.
         let mut subscriber_task_handles: Vec<JoinHandle<()>> = Vec::new();
+
+        // Warm the homeserver's supported-versions cache off the pre-SessionReady critical path.
+        {
+            let versions_client = client.clone();
+            subscriber_task_handles.push(crate::account_session::spawn(async move {
+                if let Err(e) = versions_client.supported_versions().await {
+                    warning!("Couldn't cache the homeserver's supported versions: {e:?}");
+                }
+            }));
+        }
 
         // Listen for changes to our verification status and incoming verification requests.
         subscriber_task_handles.push(add_verification_event_handlers_and_sync_client(client.clone()));
@@ -5184,11 +5336,13 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
             title: "Connecting".into(),
             status: "Setting up sync service...".into(),
         });
-        let sync_service = match SyncService::builder(client.clone())
-            .with_offline_mode()
-            .build()
-            .await
-        {
+        let (sync_service_res, app_state_res) = tokio::join!(
+            SyncService::builder(client.clone())
+                .with_offline_mode()
+                .build(),
+            load_app_state(&logged_in_user_id),
+        );
+        let sync_service = match sync_service_res {
             Ok(ss) => ss,
             Err(e) => {
                 error!("Failed to create SyncService: {e:?}");
@@ -5217,7 +5371,7 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
         // Its immediate check must neither exit on the old flag nor have a new
         // rejection cleared after it has synchronously retired native authority.
         subscriber_task_handles.push(handle_session_changes(client.clone()));
-        let mut app_state = match load_app_state(&logged_in_user_id).await {
+        let mut app_state = match app_state_res {
             Ok(state) => state.unwrap_or_default(),
             Err(error) => {
                 error!("Failed to restore app state: {error}");

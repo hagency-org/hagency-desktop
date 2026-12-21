@@ -288,6 +288,115 @@ fn store_passphrase(root: &Path) -> Result<String, RuntimeError> {
         Err(_) => Err(RuntimeError::Profile),
     }
 }
+/// Decodes a 64-character hexadecimal store secret into its raw 32-byte key.
+pub(super) fn decode_store_key(passphrase: &str) -> Option<[u8; 32]> {
+    let bytes = passphrase.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut key = [0u8; 32];
+    for (i, slot) in key.iter_mut().enumerate() {
+        let hi = hex_val(bytes[i * 2])?;
+        let lo = hex_val(bytes[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(key)
+}
+
+/// One-time atomic migration of an Agent device's existing PBKDF2-wrapped
+/// `kv.cipher` rows to HKDF-SHA256 keyed by the 32-byte raw store key.
+/// Returns `true` when the store directory is ready to open with `.key(...)`.
+fn migrate_agent_store_ciphers_to_hkdf(store_dir: &Path, passphrase: &str, key: &[u8; 32]) -> bool {
+    use matrix_sdk_store_encryption::{Error as CipherError, StoreCipher};
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+
+    const DB_FILES: [&str; 4] = [
+        "matrix-sdk-crypto.sqlite3",
+        "matrix-sdk-state.sqlite3",
+        "matrix-sdk-event-cache.sqlite3",
+        "matrix-sdk-media.sqlite3",
+    ];
+
+    let mut pending = Vec::new();
+    let mut saw_hkdf = false;
+    for name in DB_FILES {
+        let db_file = store_dir.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&db_file) else { continue };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(conn) = Connection::open_with_flags(
+            &db_file,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ) else {
+            return saw_hkdf;
+        };
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+        let Ok(Some(encoded)) = conn
+            .query_row("SELECT value FROM kv WHERE key = 'cipher'", [], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .optional()
+        else {
+            continue;
+        };
+        match StoreCipher::import_with_key(key.as_slice(), &encoded) {
+            Ok(_) => {
+                saw_hkdf = true;
+            }
+            Err(CipherError::KdfMismatch) => {
+                let Ok(cipher) = StoreCipher::import(passphrase, &encoded) else {
+                    return saw_hkdf;
+                };
+                let Ok(rewrapped) = cipher.export_with_key(key.as_slice()) else {
+                    return saw_hkdf;
+                };
+                if StoreCipher::import_with_key(key.as_slice(), &rewrapped).is_err() {
+                    return saw_hkdf;
+                }
+                pending.push((db_file, rewrapped));
+            }
+            Err(_) => return saw_hkdf,
+        }
+    }
+    for (db_file, rewrapped) in pending {
+        let Ok(mut conn) = Connection::open_with_flags(
+            &db_file,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ) else {
+            return saw_hkdf;
+        };
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+        let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+            return saw_hkdf;
+        };
+        if tx
+            .execute(
+                "UPDATE kv SET value = ? WHERE key = 'cipher'",
+                [rewrapped.as_slice()],
+            )
+            .is_err()
+            || tx.commit().is_err()
+        {
+            return saw_hkdf;
+        }
+        saw_hkdf = true;
+    }
+    true
+}
+
 /// File in an Agent's device directory that keeps its last working grant.
 const SAVED_GRANT: &str = "device-grant-v1";
 
@@ -434,13 +543,24 @@ impl AgentDevice {
         // A new execution device generation is a new Matrix device and account.
         let store = root.join(&grant.device_id);
         private_directory(&store)?;
+        let store_config = {
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            let base = matrix_sdk::SqliteStoreConfig::with_low_memory_config(&store);
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            let base = matrix_sdk::SqliteStoreConfig::new(&store)
+                .cache_size(4 * 1024 * 1024)
+                .journal_size_limit(8 * 1024 * 1024);
+            if let Some(raw_key) = decode_store_key(&passphrase)
+                && migrate_agent_store_ciphers_to_hkdf(&store, &passphrase, &raw_key)
+            {
+                base.key(Some(&raw_key))
+            } else {
+                base.passphrase(Some(&passphrase))
+            }
+        };
         let client = Client::builder()
             .homeserver_url(&grant.homeserver)
-            .sqlite_store_with_config_and_cache_path(
-                matrix_sdk::SqliteStoreConfig::with_low_memory_config(&store)
-                    .passphrase(Some(&passphrase)),
-                None::<std::path::PathBuf>,
-            )
+            .sqlite_store_with_config_and_cache_path(store_config, None::<std::path::PathBuf>)
             .build()
             .await
             .map_err(|_| RuntimeError::Profile)?;

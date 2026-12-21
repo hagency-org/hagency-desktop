@@ -38,6 +38,10 @@ pub fn lock() -> MutexGuard<'static, Store> {
     // A panic elsewhere cannot leave this plain data half-written.
     STORE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+/// Clears all in-memory team skills caches on logout or account switch.
+pub fn clear() {
+    *lock() = Store::default();
+}
 
 pub type Planner = Box<dyn FnOnce(&Loaded) -> Result<Write, WriteError> + Send>;
 

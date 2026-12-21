@@ -17,7 +17,7 @@ use std::{
 pub(crate) type Current = Arc<dyn Fn() -> bool + Send + Sync>;
 const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
 const MAX_WRITE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_QUEUED: usize = 16;
+const MAX_QUEUED: usize = 64;
 type Work = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 struct State {
@@ -79,11 +79,24 @@ impl OwnUploads {
 }
 static OWN_UPLOADS: Mutex<OwnUploads> = Mutex::new(OwnUploads { epoch: None, in_flight: 0, generation: 0, cleaned: None });
 
-/// The media cache's retention policy. The pinned SDK keeps no policy unless one is set,
-/// so a stored row had no size bound at all; this caps a row at the largest read of this
-/// module's callers and, as before, evicts nothing for total size or age.
+/// The media cache's retention policy. Caps each stored row at `IMAGE_FILE_BYTES`,
+/// bounds total SQLite media cache disk size, and schedules periodic cleanup so the
+/// cache cannot grow without bound.
 pub(crate) fn retention_policy() -> MediaRetentionPolicy {
-    MediaRetentionPolicy::empty().with_max_file_size(Some(crate::memory_budget::IMAGE_FILE_BYTES as u64))
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    const MAX_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    const LAST_ACCESS_EXPIRY_SECS: u64 = 14 * 24 * 60 * 60;
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    const LAST_ACCESS_EXPIRY_SECS: u64 = 30 * 24 * 60 * 60;
+
+    MediaRetentionPolicy::empty()
+        .with_max_file_size(Some(crate::memory_budget::IMAGE_FILE_BYTES as u64))
+        .with_max_cache_size(Some(MAX_CACHE_BYTES))
+        .with_last_access_expiry(Some(Duration::from_secs(LAST_ACCESS_EXPIRY_SECS)))
+        .with_cleanup_frequency(Some(Duration::from_secs(24 * 60 * 60)))
 }
 
 /// The send queue of the current session holds `in_flight` media uploads; `ended` says an

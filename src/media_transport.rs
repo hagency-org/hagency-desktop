@@ -60,6 +60,10 @@ async fn fetch_cache_only_with_current(
     request: &MediaRequestParameters,
     current: crate::media_cache_reader::Current,
 ) -> matrix_sdk::Result<Vec<u8>> {
+    let _reader = CACHE_READS
+        .acquire()
+        .await
+        .map_err(|_| cache_error("Cache closed".into()))?;
     if !current() {
         return Err(cache_error("Matrix session changed".into()));
     }
@@ -198,9 +202,15 @@ async fn fetch_with_current(
     if !current() {
         return Err(cache_error("Matrix session changed".into()));
     }
-    crate::media_cache_reader::write(client.clone(), cached_request, &content, current.clone())
-        .await
-        .map_err(cache_error)?;
+    if let Err(error) =
+        crate::media_cache_reader::write(client.clone(), cached_request, &content, current.clone())
+            .await
+    {
+        if !current() {
+            return Err(cache_error("Matrix session changed".into()));
+        }
+        makepad_widgets::warning!("Media cache write skipped after download: {error}");
+    }
     if !current() {
         return Err(cache_error("Matrix session changed".into()));
     }
@@ -319,18 +329,31 @@ async fn download(
         content.extend_from_slice(&chunk);
     }
     if let MediaSource::Encrypted(file) = &request.source {
-        let length = content.len();
-        let mut cursor = std::io::Cursor::new(content);
-        let mut reader = matrix_sdk_base::crypto::AttachmentDecryptor::new(
-            &mut cursor,
-            file.as_ref().clone().into(),
-        )?;
-        let mut decrypted = Vec::with_capacity(length);
-        reader.read_to_end(&mut decrypted)?;
-        if decrypted.len() > max {
-            return Err(limit());
-        }
-        content = decrypted;
+        const OFFLOAD_DECRYPT_THRESHOLD: usize = 256 * 1024;
+        let decrypt_sync = move |encrypted: Vec<u8>,
+                                 file: matrix_sdk::ruma::events::room::EncryptedFile|
+         -> matrix_sdk::Result<Vec<u8>> {
+            let length = encrypted.len();
+            let mut cursor = std::io::Cursor::new(encrypted);
+            let mut reader = matrix_sdk_base::crypto::AttachmentDecryptor::new(
+                &mut cursor,
+                file.into(),
+            )?;
+            let mut decrypted = Vec::with_capacity(length);
+            reader.read_to_end(&mut decrypted)?;
+            if decrypted.len() > max {
+                return Err(limit());
+            }
+            Ok(decrypted)
+        };
+        let file = file.as_ref().clone();
+        content = if content.len() > OFFLOAD_DECRYPT_THRESHOLD {
+            tokio::task::spawn_blocking(move || decrypt_sync(content, file))
+                .await
+                .map_err(|error| Error::UnknownError(Box::new(error)))??
+        } else {
+            decrypt_sync(content, file)?
+        };
     }
     if !current() {
         return Err(cache_error("Matrix session changed".into()));
