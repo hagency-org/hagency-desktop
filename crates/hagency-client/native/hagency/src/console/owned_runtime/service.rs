@@ -652,6 +652,7 @@ impl OwnedRuntime {
                         retries.retain(|binding,_| active.contains(binding));
                         let soon = Instant::now() + Duration::from_secs(10);
                         busy |= active.iter().any(|binding| !online.contains(binding) && !retries.get(binding).is_some_and(|retry| retry.next > soon));
+                        let checks = StartupChecks::default();
                         for binding in active {
                             if attempted.contains(&binding) || retries.get(&binding).is_some_and(|retry| retry.next > Instant::now()) { continue; }
                             let mut child = config.clone(); child.binding_id = binding.clone();
@@ -668,7 +669,7 @@ impl OwnedRuntime {
                                 continue;
                             }
                             busy = true;
-                            match manager.start(host.clone(), "", child).await {
+                            match manager.start_in_batch(host.clone(), child, checks.clone()).await {
                                 Ok(_) => { attempted.insert(binding); takeover_consumed = true; }
                                 Err(RuntimeError::AlreadyActive) => {
                                     // A closing lease/process lock is not an

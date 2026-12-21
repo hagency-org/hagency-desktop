@@ -465,6 +465,7 @@ struct BindingHandle {
     status: watch::Receiver<RuntimeStatus>,
 }
 struct BindingWork {
+    checks: StartupChecks,
     config: StartConfig,
     cancel: watch::Sender<bool>,
     receiver: watch::Receiver<bool>,
@@ -483,7 +484,11 @@ impl Drop for BindingExit {
         });
     }
 }
+#[cfg(test)]
 fn binding_work(config: StartConfig) -> (BindingWork, BindingHandle, RuntimeStatus) {
+    binding_work_in_batch(config, StartupChecks::default())
+}
+fn binding_work_in_batch(config: StartConfig, checks: StartupChecks) -> (BindingWork, BindingHandle, RuntimeStatus) {
     let (cancel, receiver) = watch::channel(false);
     let mut status =
         RuntimeStatus::new(&config.agent_id, "checking_provider", None).with_capabilities(&config);
@@ -491,6 +496,7 @@ fn binding_work(config: StartConfig) -> (BindingWork, BindingHandle, RuntimeStat
     let (sender, rx) = watch::channel(status.clone());
     (
         BindingWork {
+            checks,
             config,
             cancel: cancel.clone(),
             receiver,
@@ -745,7 +751,16 @@ impl OwnedRuntime {
         &self,
         console: Console,
         _cookie: &str,
+        config: StartConfig,
+    ) -> Result<RuntimeStatus, RuntimeError> {
+        self.start_in_batch(console, config, StartupChecks::default()).await
+    }
+
+    async fn start_in_batch(
+        &self,
+        console: Console,
         mut config: StartConfig,
+        checks: StartupChecks,
     ) -> Result<RuntimeStatus, RuntimeError> {
         let _activity = self.tasks.enter().map_err(|_| RuntimeError::Stopped)?;
         runtime::validate(&config.profile, &config.credential_ref)
@@ -902,7 +917,7 @@ impl OwnedRuntime {
             }
             save_intent(&console, &device, &config)?;
             let id = config.binding_id.clone();
-            let (work, handle, status) = binding_work(config);
+            let (work, handle, status) = binding_work_in_batch(config, checks);
             entry
                 .commands
                 .send(work)
@@ -914,7 +929,7 @@ impl OwnedRuntime {
         save_intent(&console, &device, &config)?;
         let agent = config.agent_id.clone();
         let binding = config.binding_id.clone();
-        let (initial, handle, status) = binding_work(config);
+        let (initial, handle, status) = binding_work_in_batch(config, checks);
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (cancel, receiver) = watch::channel(false);
         let (sender, status_receiver) =
@@ -2039,6 +2054,79 @@ async fn post_acquire_coverage<T: Transport>(
     }
     Ok(covered)
 }
+// One discovery pass for one Agent. Never put a live provider or a room
+// authorization here: a real dispatch must open its own ledger scope, resume
+// its own context and apply the current approval mode.
+#[derive(Clone, Default)]
+struct StartupChecks(Arc<Mutex<Option<VerifiedProvider>>>);
+
+struct VerifiedProvider {
+    host: Arc<()>,
+    agent: String,
+    profile: Profile,
+    reference: String,
+    checked: Instant,
+}
+
+impl VerifiedProvider {
+    fn new(host: &Arc<()>, config: &StartConfig) -> Self {
+        Self {
+            host: host.clone(),
+            agent: config.agent_id.clone(),
+            profile: config.profile.clone(),
+            reference: config.credential_ref.clone(),
+            checked: Instant::now(),
+        }
+    }
+
+    fn covers(&self, host: &Arc<()>, config: &StartConfig, now: Instant) -> bool {
+        // A lease recovery wait can outlive the original account check.
+        Arc::ptr_eq(&self.host, host)
+            && now.duration_since(self.checked) < Duration::from_secs(30)
+            && self.agent == config.agent_id
+            && self.profile == config.profile
+            && self.reference == config.credential_ref
+    }
+}
+
+impl StartupChecks {
+    async fn verify(
+        &self,
+        host: &Arc<()>,
+        config: &StartConfig,
+        tasks: &TaskCustody,
+        cancel: &mut watch::Receiver<bool>,
+        spawn_error: RuntimeError,
+    ) -> Result<(), RuntimeError> {
+        // Serialize just this batch's identical handshakes, including a
+        // refresh after a long lease wait. Failed checks never earn reuse.
+        let mut last = tokio::select! {biased;
+            _ = canceled(cancel) => return Err(RuntimeError::Stopped),
+            guard = self.0.lock() => guard,
+        };
+        if last.as_ref().is_some_and(|check| check.covers(host, config, Instant::now())) {
+            return Ok(());
+        }
+        *last = None;
+        let mut provider = tokio::select! {biased;
+            _ = canceled(cancel) => return Err(RuntimeError::Stopped),
+            p = provider_custody::Provider::capture(tasks, provider_custody::spawn(&config.profile, &config.credential_ref)) => p.map_err(|_| spawn_error)?,
+        };
+        let checked = tokio::select! {biased;
+            _ = canceled(cancel) => Err(RuntimeError::Stopped),
+            r = async {
+                provider.session.initialize().await?;
+                provider.session.verify_host_environment().await?;
+                provider.session.require_local_account().await
+            } => r.map_err(|error| startup_check_failure(&error)),
+        };
+        provider.stop().await.map_err(|_| RuntimeError::Provider)?;
+        checked?;
+        *last = Some(VerifiedProvider::new(host, config));
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_host(
     console: Console,
@@ -2066,10 +2154,9 @@ async fn run_host(
     let agent = initial.config.agent_id.clone();
     // Verify the owner's dedicated provider before any acquisition or explicit
     // takeover can disrupt an existing device. This is account/config only.
-    let mut provider = tokio::select! {biased;_=canceled(&mut cancel)=>return Err(RuntimeError::Stopped),p=provider_custody::Provider::capture(&provider_tasks,provider_custody::spawn(&initial.config.profile,&initial.config.credential_ref))=>p.map_err(|_|RuntimeError::Provider)?};
-    let checked = tokio::select! {biased;_=canceled(&mut cancel)=>Err(RuntimeError::Stopped),r=async {provider.session.initialize().await?;provider.session.verify_host_environment().await?;provider.session.require_local_account().await}=>r.map_err(|error|startup_check_failure(&error))};
-    provider.stop().await.map_err(|_| RuntimeError::Provider)?;
-    checked?;
+    // A new host always checks before acquiring, even in the same discovery pass.
+    let host = Arc::new(());
+    initial.checks.verify(&host, &initial.config, &provider_tasks, &mut cancel, RuntimeError::Provider).await?;
     let mut ledger = Ledger::open_scoped(&path, &owner, &profile_id)
         .map_err(|error|runtime_ledger_error("open_agent_runtime_ledger",error))?;
     let (lease, history_snapshot, pre_covered) = acquire_for_start(
@@ -2112,6 +2199,7 @@ async fn run_host(
         status.send_replace(RuntimeStatus::new(&agent,if models_allowed{"online"}else{"ledger_recovery_required"},if models_allowed{None}else{Some("ledger_recovery_required")}));
         supervise_bindings(initial,commands,&mut cancel,|work| {
             let transport=transport.clone();let owner=owner.clone();let profile_id=profile_id.clone();let path=path.clone();let reference=reference.clone();
+            let host=host.clone();
             let provider_tasks=provider_tasks.clone();
             let completion=provider_tasks.checked();
             tokio::spawn(async move {
@@ -2119,9 +2207,9 @@ async fn run_host(
                 let Ok(completion)=completion else {return;};
                 let mut work=work;
                 let result=async {
-                    let mut provider=tokio::select! {biased;_=canceled(&mut work.receiver)=>return Err(RuntimeError::Stopped),p=provider_custody::Provider::capture(&provider_tasks,provider_custody::spawn(&work.config.profile,&work.config.credential_ref))=>p.map_err(|_|RuntimeError::Profile)?};
-                    let checked=tokio::select! {biased;_=canceled(&mut work.receiver)=>Err(RuntimeError::Stopped),r=async {provider.session.initialize().await?;provider.session.verify_host_environment().await?;provider.session.require_local_account().await}=>r.map_err(|error|startup_check_failure(&error))};
-                    provider.stop().await.map_err(|_|RuntimeError::Provider)?;checked?;
+                    let checks=work.checks;
+                    checks.verify(&host,&work.config,&provider_tasks,&mut work.receiver,RuntimeError::Profile).await?;
+                    drop(checks);
                     let mut ledger=local(Ledger::open_scoped(&path,&owner,&profile_id))?;
                     let mut ready=RuntimeStatus::new(&work.config.agent_id,if models_allowed {if work.config.shared_workspace {"online"} else {"online_chat_only"}} else {"ledger_recovery_required"},if models_allowed{None}else{Some("ledger_recovery_required")}).with_capabilities(&work.config);ready.binding_id=Some(work.config.binding_id.clone());work.status.send_replace(ready);
                     if models_allowed && (work.config.owner_direct || transport.supports_group_crypto()) {e2ee::prepare(&transport,&reference,&work.config,&mut work.receiver).await;}
@@ -4147,6 +4235,41 @@ mod tests {
             recovery_consent_id: None,
         }
     }
+    #[tokio::test]
+    async fn provider_check_is_shared_only_inside_the_same_host_and_discovery_pass() {
+        let host = Arc::new(());
+        let first = config(std::path::Path::new("/fixture"));
+        let checks = StartupChecks::default();
+        let verified = VerifiedProvider::new(&host, &first);
+        let now = verified.checked;
+        let mut next = first.clone();
+        next.binding_id = "binding-b".into();
+        assert!(verified.covers(&host, &next, now));
+        assert!(!verified.covers(&Arc::new(()), &next, now));
+        assert!(!verified.covers(&host, &next, now + Duration::from_secs(30)));
+        for field in 0..4 {
+            let mut changed = next.clone();
+            match field {
+                0 => changed.credential_ref.push_str("-other"),
+                1 => changed.agent_id.push_str("-other"),
+                2 => changed.profile.executable.push("new"),
+                _ => changed.profile.effort = "high".into(),
+            }
+            assert!(!verified.covers(&host, &changed, now));
+        }
+        *checks.0.lock().await = Some(verified);
+        let (stop, mut cancel) = watch::channel(false);
+        let tasks = TaskCustody::default();
+        // The fixture executable does not exist. Matching rooms must never spawn it.
+        for n in 0..8 {
+            next.binding_id = format!("binding-{n}");
+            checks.clone().verify(&host, &next, &tasks, &mut cancel, RuntimeError::Profile).await.unwrap();
+        }
+        assert!(StartupChecks::default().0.lock().await.is_none());
+        stop.send_replace(true);
+        assert!(matches!(checks.verify(&host, &next, &tasks, &mut cancel, RuntimeError::Profile).await, Err(RuntimeError::Stopped)));
+    }
+
     fn setup(path: &std::path::Path, root: &std::path::Path) -> Ledger {
         let mut ledger = Ledger::open(path, OWNER).unwrap();
         ledger.register_binding(OWNER, &event().scope()).unwrap();
