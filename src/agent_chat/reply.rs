@@ -13,7 +13,7 @@ use crate::shared::navigation_bar_button::NavigationBarButtonWidgetExt;
 const STALL: Duration = Duration::from_secs(300);
 
 pub fn fold_preview(body: &str) -> Option<String> {
-    if body.lines().count() <= 8 && body.graphemes(true).count() <= 1200 {
+    if body.lines().nth(8).is_none() && body.graphemes(true).nth(1200).is_none() {
         return None;
     }
     let preview = body
@@ -72,24 +72,30 @@ struct Reveal {
     live: bool,
     stalled: bool,
     changed: Option<Instant>,
+    preview: Option<String>,
 }
 impl Reveal {
     fn update(&mut self, body: &str, live: bool, fresh: bool, now: Instant) -> bool {
         if self.target == body && self.live == live {
             return false;
         }
-        let shown = &self.target[..self.visible_bytes];
-        let common_bytes: usize = shown
-            .graphemes(true)
-            .zip(body.graphemes(true))
-            .take_while(|(a, b)| a == b)
-            .map(|(a, _)| a.len())
-            .sum();
         self.visible_bytes = if live && fresh {
-            common_bytes
+            let shown = &self.target[..self.visible_bytes];
+            // Appends can extend the last grapheme (e.g. a combining mark).
+            if body.starts_with(shown) && shown.ends_with(|c: char| c.is_ascii_alphanumeric())
+                && body[shown.len()..].starts_with(|c: char| c.is_ascii_alphanumeric()) {
+                shown.len()
+            } else {
+                shown.graphemes(true)
+                    .zip(body.graphemes(true))
+                    .take_while(|(a, b)| a == b)
+                    .map(|(a, _)| a.len())
+                    .sum()
+            }
         } else {
             body.len()
         };
+        self.preview = if live && fresh { None } else { fold_preview(body) };
         self.target = body.to_owned();
         self.live = live;
         self.stalled = live && !fresh;
@@ -102,6 +108,7 @@ impl Reveal {
             .is_some_and(|time| now.duration_since(time) >= STALL)
         {
             self.stalled = self.live;
+            self.preview = fold_preview(&self.target);
             self.visible_bytes = self.target.len();
             return;
         }
@@ -110,9 +117,12 @@ impl Reveal {
         // Catch up in about a second even after a large network batch.
         self.visible_bytes += remaining
             .graphemes(true)
-            .take((count / 8).max(8))
+            .take((count / if self.interval() > 0.1 { 4 } else { 8 }).max(8))
             .map(str::len)
             .sum::<usize>();
+    }
+    fn interval(&self) -> f64 {
+        if self.target.len() >= 2048 { 0.2 } else { 0.1 }
     }
     fn active(&self) -> bool {
         self.live && !self.stalled
@@ -169,7 +179,7 @@ pub struct AgentReply {
     #[rust]
     phase: usize,
     #[rust]
-    rendered: Option<(String, bool)>,
+    rendered: Option<(usize, bool, bool)>,
 }
 impl AgentReply {
     fn render(&mut self, cx: &mut Cx) {
@@ -187,9 +197,7 @@ impl AgentReply {
                 button.set_tooltip_text(crate::i18n::tr(label));
             }
         }
-        let preview = (!active)
-            .then(|| fold_preview(&self.reveal.target))
-            .flatten();
+        let preview = &self.reveal.preview;
         let collapsed = cx.global::<CollapsedReplies>().0.contains(&self.identity);
         let folded = preview.is_some() && collapsed;
         let body = if active {
@@ -201,7 +209,7 @@ impl AgentReply {
         };
         let rich = !active && !folded;
         // Avoid reparsing the same HTML on every frame.
-        let key = (body.to_owned(), rich);
+        let key = (body.len(), rich, folded);
         if self.rendered.as_ref() != Some(&key) {
             let content = self.view.html_or_plaintext(cx, ids!(agent_reply_body));
             // Folded and incrementally revealed bodies are Markdown fragments,
@@ -262,7 +270,7 @@ impl Widget for AgentReply {
             self.reveal.tick(Instant::now());
             self.phase += 1;
             self.timer = if self.reveal.active() {
-                cx.start_timeout(0.1)
+                cx.start_timeout(self.reveal.interval())
             } else {
                 Timer::empty()
             };
@@ -331,12 +339,25 @@ impl AgentReplyRef {
         if inner.formatted.as_ref().map(|f| (&f.body, &f.format))
             != formatted.map(|f| (&f.body, &f.format))
         {
+            // Live fragments use their own Markdown. A changed HTML suffix
+            // cannot affect the visible prefix unless formatting toggles.
+            if inner.formatted.is_some() != formatted.is_some() || !inner.reveal.active() {
+                inner.rendered = None;
+            }
             inner.formatted = formatted.cloned();
-            inner.rendered = None;
         }
-        inner.reveal.update(body, live, fresh, Instant::now());
+        let was_active = inner.reveal.active();
+        if inner.reveal.update(body, live, fresh, Instant::now()) {
+            // update retains only identical graphemes. A rewrite that cuts
+            // into the rendered prefix must also invalidate equal-length edits.
+            if !was_active || !inner.reveal.active()
+                || inner.rendered.is_some_and(|(len, _, _)| len > inner.reveal.visible_bytes)
+            {
+                inner.rendered = None;
+            }
+        }
         if inner.reveal.active() && inner.timer.0 == 0 {
-            inner.timer = cx.start_timeout(0.1);
+            inner.timer = cx.start_timeout(inner.reveal.interval());
         }
         if !inner.reveal.active() {
             cx.stop_timer(inner.timer);
@@ -467,6 +488,28 @@ mod tests {
         r.update("old live text", true, false, now);
         assert_eq!(r.visible_bytes, r.target.len());
         assert!(!r.active());
+    }
+    #[test]
+    fn long_stream_keeps_graphemes_and_immediately_settles_with_the_original_preview() {
+        let now = Instant::now();
+        let mut r = Reveal::default();
+        let body = "**中文**👨‍👩‍👧‍👦\n".repeat(180);
+        r.update(&body, true, true, now);
+        assert_eq!(r.interval(), 0.2);
+        r.tick(now);
+        let shown = r.visible_bytes;
+        assert!(shown > 0 && shown < body.len());
+        assert!(r.preview.is_none());
+        let appended = format!("{body}more");
+        r.update(&appended, true, true, now);
+        assert_eq!(r.visible_bytes, shown);
+        let edited = appended.replacen("中文", "正文", 1);
+        r.update(&edited, true, true, now);
+        assert_eq!(r.visible_bytes, 2);
+        r.update(&edited, false, true, now);
+        assert_eq!(r.preview, fold_preview(&edited));
+        assert_eq!(r.visible_bytes, edited.len());
+        assert_eq!(r.target, edited);
     }
     #[test]
     fn final_edit_removes_the_live_marker() {
