@@ -1598,6 +1598,7 @@ pub struct RoomScreen {
     #[rust] agent_status_drawn: bool,
     #[rust] pending_media_timer: Timer,
     #[rust] notice_selected: Option<bool>,
+    #[rust] dock_hidden_since: Option<std::time::Instant>,
     #[rust] notice_session: Option<(u64, u64, bool)>,
 
     /// The name and ID of the currently-shown room, if any.
@@ -2865,7 +2866,7 @@ impl RoomScreen {
                                 }
                             })
                         });
-                    if membership_changed {
+                    if membership_changed && self.dock_hidden_since.is_none() {
                         // The composer keeps its own member snapshot. Refresh it
                         // along with the information sidebar when people join,
                         // leave or change their profile in this open Room.
@@ -3190,6 +3191,8 @@ impl RoomScreen {
                         tl.content_drawn_since_last_update.clear();
                     }
                 }
+                TimelineUpdate::RoomMembersSynced | TimelineUpdate::RoomMembersListFetched { .. }
+                    if self.dock_hidden_since.is_some() => continue,
                 TimelineUpdate::RoomMembersSynced => {
                     // log!("process_timeline_updates(): room members fetched for room {}", tl.kind.room_id());
                     // Now that the full room members list has been synced in the background,
@@ -4456,6 +4459,7 @@ impl RoomScreen {
 
     /// Invoke this when this RoomScreen/timeline is being hidden or no longer being shown.
     fn hide_timeline(&mut self) {
+        self.dock_hidden_since = None;
         let Some(timeline_kind) = self.timeline_kind.clone() else { return };
         // A retained tab can drop after teardown, even after another account
         // has opened the same room. Its draft and subscriptions belong to it.
@@ -4525,8 +4529,7 @@ impl RoomScreen {
             room_input_bar_state: room_input_bar.save_state(),
         };
         tl.saved_state = state;
-        // Clear room_members to avoid wasting memory (in case this room is never re-opened).
-        tl.room_members = None;
+        tl.shed_previews();
         // Store this Timeline's `TimelineUiState` until a RoomScreen shows it again.
         timeline_state_store::put_back(self.widget_uid(), tl);
     }
@@ -5199,6 +5202,46 @@ impl RoomScreen {
 }
 
 impl RoomScreenRef {
+    pub(super) fn needs_dock_initialization(&self) -> bool {
+        self.borrow().is_some_and(|screen| screen.room_name_id.is_none())
+    }
+
+    pub(super) fn set_dock_visibility(&self, cx: &mut Cx, visible: bool, now: std::time::Instant) {
+        let Some(mut screen) = self.borrow_mut() else { return };
+        let Some(kind) = screen.tl_state.as_ref().map(|tl| tl.kind.clone()) else { return };
+        if visible {
+            if screen.dock_hidden_since.take().is_some() {
+                submit_async_request(MatrixRequest::GetRoomMembers {
+                    timeline_kind: kind, memberships: matrix_sdk::RoomMemberships::JOIN, local_only: true,
+                });
+                screen.redraw(cx);
+            }
+            return;
+        }
+        let input = screen.view.room_input_bar(cx, ids!(room_input_bar));
+        let Some(since) = screen.dock_hidden_since else {
+            screen.dock_hidden_since = Some(now);
+            screen.tl_state.as_mut().unwrap().shed_previews();
+            input.set_room_context(cx, screen.widget_uid(), kind, None);
+            crate::memory_budget::release_tree(cx, &screen.child_by_path(ids!(timeline.list)));
+            return;
+        };
+        if now.saturating_duration_since(since) < std::time::Duration::from_secs(300)
+            || !matches!(kind, TimelineKind::MainRoom { .. }) || !screen.is_loaded
+            || input.has_pending_work() || screen.pending_history_jump.is_some()
+            || screen.pending_read_receipt_jump.is_some() || screen.matrix_link_ticket.is_some()
+            || screen.read_receipt_state.has_pending_send() { return; }
+        let tl = screen.tl_state.as_ref().unwrap();
+        if tl.is_paginating || !tl.pending_downloads.is_empty() || !tl.pending_thread_summary_fetches.is_empty()
+            || !tl.update_receiver.is_empty() || !tl.request_sender.borrow().backwards_paginate.is_empty()
+            || tl.items.iter().any(|item| item.as_event().is_some_and(|event| event.send_state().is_some()))
+            || crate::sliding_sync::room_has_open_thread(kind.room_id()) { return; }
+        // Keep the dock tab and the parked draft. Normal tab activation will
+        // initialize the room again, just as for a restored, deferred tab.
+        screen.hide_displayed_room(cx);
+    }
+
+
     #[cfg(test)]
     pub(crate) fn assert_matrix_link_target(&self, cx: &Cx, navigation: &crate::matrix_links::Navigation) {
         let inner=self.borrow().expect("linked native RoomScreen");
@@ -5523,9 +5566,7 @@ mod timeline_state_store {
             let Ok(mut states) = states.try_borrow_mut() else { return };
             for state in states.values_mut() {
                 if let StateEntry::Stored(tl) = state {
-                    tl.media_cache.clear();
-                    tl.link_preview_cache.clear();
-                    tl.content_drawn_since_last_update.clear();
+                    tl.shed_previews();
                 }
             }
         });
@@ -5849,6 +5890,15 @@ fn system_group_cache_only_checks_the_edited_rows_and_rejects_shifts() {
 }
 
 impl TimelineUiState {
+    fn shed_previews(&mut self) {
+        self.media_cache.clear();
+        self.link_preview_cache.clear();
+        self.room_members = None;
+        self.content_drawn_since_last_update.clear();
+        self.profile_drawn_since_last_update.clear();
+    }
+
+
     fn replace_items(&mut self, items: Vector<Arc<TimelineItem>>) {
         self.items = items;
         self.system_update_groups = None;
@@ -10229,6 +10279,38 @@ mod retention_ui_tests {
         crypto_recovery_resume_tests::prepare(&mut cx, &new);
         old.borrow_mut().unwrap().hide_timeline();
         assert!(timeline_state_store::owns(&kind, new.widget_uid()));
+        clear_timeline_states(&mut cx);
+    }
+
+    #[test]
+    fn hidden_dock_releases_heavy_rows_without_retiring_a_visible_or_busy_room() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let screen = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm); crate::app::register_widgets(vm);
+            let value = script_eval!(vm, {mod.widgets.RoomScreen {}});
+            WidgetRef::script_from_value(vm, value).as_room_screen()
+        });
+        let _sender = crypto_recovery_resume_tests::prepare(&mut cx, &screen);
+        let now = std::time::Instant::now();
+        {
+            let mut inner = screen.borrow_mut().unwrap();
+            let tl = inner.tl_state.as_mut().unwrap();
+            tl.room_members = Some(Arc::new(Vec::new()));
+            tl.content_drawn_since_last_update.insert(0..1);
+            tl.is_paginating = true;
+        }
+        screen.set_dock_visibility(&mut cx, true, now);
+        assert!(screen.borrow().unwrap().tl_state.as_ref().unwrap().room_members.is_some());
+        screen.set_dock_visibility(&mut cx, false, now);
+        screen.set_dock_visibility(&mut cx, false, now + std::time::Duration::from_secs(301));
+        let inner = screen.borrow().unwrap();
+        let tl = inner.tl_state.as_ref().unwrap();
+        assert!(tl.room_members.is_none() && tl.content_drawn_since_last_update.is_empty());
+        assert!(tl.is_paginating);
+        drop(inner);
+        screen.borrow_mut().unwrap().tl_state.as_mut().unwrap().is_paginating = false;
+        screen.set_dock_visibility(&mut cx, false, now + std::time::Duration::from_secs(302));
+        assert!(screen.borrow().unwrap().tl_state.is_none());
         clear_timeline_states(&mut cx);
     }
 

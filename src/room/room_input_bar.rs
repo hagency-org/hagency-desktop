@@ -2247,6 +2247,14 @@ impl RoomInputBar {
 }
 
 impl RoomInputBarRef {
+    pub(crate) fn has_pending_work(&self) -> bool {
+        self.borrow().is_none_or(|bar| !bar.pending_sends.is_empty() || !bar.unsent_drafts.is_empty()
+            || bar.speech.is_some() || bar.pending_paste.is_some() || bar.staging_in_flight != 0
+            || !bar.staged_attachments.is_empty()
+            || bar.view.child_by_path(ids!(upload_progress_view)).as_upload_progress_view().has_active_upload())
+    }
+
+
     #[cfg(test)]
     pub(crate) fn matrix_link_context(&self) -> Option<TimelineKind> {
         self.borrow().and_then(|inner|inner.timeline_kind.clone())
