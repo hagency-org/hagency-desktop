@@ -64,7 +64,7 @@ fn draw(cx: &mut Cx, message: &WidgetRef) {
 }
 
 fn drag(cx: &mut Cx, message: &WidgetRef) -> String {
-    let body = message.html_or_plaintext(cx, ids!(content.agent_reply.agent_reply_body));
+    let body = message.html_or_plaintext(cx, ids!(content.agent_reply.card.agent_reply_body));
     let rect = body.area().clipped_rect(cx);
     assert!(rect.size.x > 80.0 && rect.size.y > 0.0, "{rect:?}");
     let start = rect.pos + dvec2(3.0, 8.0);
@@ -135,7 +135,9 @@ fn agent_reply_drag_selection_reaches_context_menu_and_survives_redraw() {
             let (mut cx, message) = fixture(condensed);
             let body = "Select this part of the answer 中文，leave the rest unselected.";
             let formatted = rich.then(|| FormattedBody::html(format!("<p>{body}</p>")));
-            let reply = message.agent_reply(&mut cx, ids!(content.agent_reply));
+            let reply = message_card_slot(&mut cx, &message, ids!(content.agent_reply), true)
+                .unwrap()
+                .as_agent_reply();
             reply.populate(
                 &mut cx,
                 "account|room|first".into(),
@@ -150,7 +152,7 @@ fn agent_reply_drag_selection_reaches_context_menu_and_survives_redraw() {
             draw(&mut cx, &message);
             assert_eq!(
                 message
-                    .html_or_plaintext(&mut cx, ids!(content.agent_reply.agent_reply_body))
+                    .html_or_plaintext(&mut cx, ids!(content.agent_reply.card.agent_reply_body))
                     .selected_text(&mut cx),
                 selected
             );
@@ -177,7 +179,7 @@ fn agent_reply_drag_selection_reaches_context_menu_and_survives_redraw() {
             );
             assert!(
                 message
-                    .html_or_plaintext(&mut cx, ids!(content.agent_reply.agent_reply_body))
+                    .html_or_plaintext(&mut cx, ids!(content.agent_reply.card.agent_reply_body))
                     .selected_text(&mut cx)
                     .is_empty()
             );
@@ -186,7 +188,7 @@ fn agent_reply_drag_selection_reaches_context_menu_and_survives_redraw() {
             reply.hide(&mut cx);
             assert!(
                 message
-                    .html_or_plaintext(&mut cx, ids!(content.agent_reply.agent_reply_body))
+                    .html_or_plaintext(&mut cx, ids!(content.agent_reply.card.agent_reply_body))
                     .selected_text(&mut cx)
                     .is_empty()
             );
@@ -199,7 +201,9 @@ fn folded_and_expanded_agent_answers_both_support_drag_selection() {
     let (mut cx, message) = fixture(false);
     let body = "Select this line of a long answer 中文。\n".repeat(12);
     let formatted = FormattedBody::markdown(&body);
-    let reply = message.agent_reply(&mut cx, ids!(content.agent_reply));
+    let reply = message_card_slot(&mut cx, &message, ids!(content.agent_reply), true)
+        .unwrap()
+        .as_agent_reply();
     reply.populate(
         &mut cx,
         "folded-selection".into(),
@@ -222,7 +226,7 @@ fn folded_and_expanded_agent_answers_both_support_drag_selection() {
         reply.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
         assert!(
             message
-                .html_or_plaintext(&mut cx, ids!(content.agent_reply.agent_reply_body))
+                .html_or_plaintext(&mut cx, ids!(content.agent_reply.card.agent_reply_body))
                 .selected_text(&mut cx)
                 .is_empty()
         );

@@ -2,6 +2,7 @@
 //! OAuth login, refresh and logout; the owner engine never starts another login.
 use super::model::{BindingAction, Command, LocalAction, ProviderAction};
 use ::hagency::native_owner::{MatrixAccessToken, MatrixTokenSource, NativeError, NativeOwner};
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::{
     path::PathBuf,
@@ -809,7 +810,10 @@ impl Service {
         self.check()?;
         result
     }
-    pub async fn execute(&self, command: Command) -> Result<Value, String> {
+    pub fn execute(&self, command: Command) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(self.execute_inner(command))
+    }
+    async fn execute_inner(&self, command: Command) -> Result<Value, String> {
         self.check()?;
         if matches!(command, Command::BeginLogin) {
             return Err("matrix_oauth_sign_in_required".into());
@@ -1095,7 +1099,13 @@ impl Service {
         .await
     }
 
-    pub(crate) async fn shared_permissions_detailed(&self, command: ::hagency::native_owner::ManagementCommand) -> Result<Value,super::permission_failure::PermissionFailure> {
+    pub(crate) fn shared_permissions_detailed(
+        &self,
+        command: ::hagency::native_owner::ManagementCommand,
+    ) -> BoxFuture<'_, Result<Value, super::permission_failure::PermissionFailure>> {
+        Box::pin(self.shared_permissions_detailed_inner(command))
+    }
+    async fn shared_permissions_detailed_inner(&self, command: ::hagency::native_owner::ManagementCommand) -> Result<Value,super::permission_failure::PermissionFailure> {
         use ::hagency::native_owner::{ManagementCommand,ManagementPackage,ManagementPermission};
         if !matches!(&command,ManagementCommand::SharedApprovals{..}|ManagementCommand::SharedApprovalDecide{..}|ManagementCommand::SharedSentAgain{..}) {return Err("invalid_permission_command".into());}
         let package = || ManagementPackage {

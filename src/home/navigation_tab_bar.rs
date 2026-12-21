@@ -75,6 +75,8 @@ pub struct NavigationTabBar {
     #[rust] mobile_palette: Option<(WidgetUid, SelectedTab)>,
     /// Whether the Agent tab currently shows the pending-permission alert.
     #[rust] approval_alert: Option<bool>,
+    #[rust] applied_tooltips_lang: Option<crate::i18n::Language>,
+    #[rust] applied_tab_after_draw: Option<SelectedTab>,
 }
 
 impl ScriptHook for NavigationTabBar {
@@ -82,6 +84,8 @@ impl ScriptHook for NavigationTabBar {
         self.appearance = crate::theme::snapshot_for_vm(vm);
         self.mobile_palette = None;
         self.approval_alert = None;
+        self.applied_tooltips_lang = None;
+        self.applied_tab_after_draw = None;
     }
     fn on_after_new(&mut self, vm: &mut ScriptVm) {
         vm.with_cx_mut(|cx| {
@@ -159,24 +163,34 @@ impl Widget for NavigationTabBar {
         if let Some(state) = scope.data.get::<crate::app::AppState>() {
             self.selected_tab = state.selected_tab.clone();
         }
-        self.apply_selected_tab(cx, None);
+        let had_mobile_palette = self.mobile_palette.is_some();
+        let tab_changed = self.applied_tab_after_draw.as_ref() != Some(&self.selected_tab);
+        if tab_changed {
+            self.apply_selected_tab(cx, None);
+        }
         let step = self.view.draw_walk(cx, scope, walk);
-        // AdaptiveView creates its variant during draw. Apply again after that
-        // first draw so a new mobile bar doesn't remain visually unselected
-        // until a tap or an unrelated sync signal arrives.
-        self.apply_selected_tab(cx, None);
+        // AdaptiveView creates its variant during draw. Apply again only when the
+        // selection changed or the adaptive mobile bar had not been styled yet.
+        if tab_changed || !had_mobile_palette {
+            self.apply_selected_tab(cx, None);
+            self.applied_tab_after_draw = Some(self.selected_tab.clone());
+        }
         self.apply_approval_alert(cx);
         self.apply_more_open(cx);
-        // Every rail tooltip follows the interface language, including after a switch.
-        let primary: [(&[LiveId; 1], &str); 4] = [
-            (ids!(home_button), "Chats"),
-            (ids!(agent_button), "Agents"),
-            (ids!(more_button), "More"),
-            (ids!(account_switcher_button), "Account"),
-        ];
-        for (id, english) in primary.into_iter().chain(more::MORE_ITEMS) {
-            if let Some(mut button) = self.view.navigation_bar_button(cx, id).borrow_mut() {
-                button.set_tooltip_text(crate::i18n::tr(english));
+        // Every rail tooltip follows the interface language, updating only on language switch.
+        let lang = crate::i18n::language();
+        if self.applied_tooltips_lang != Some(lang) {
+            self.applied_tooltips_lang = Some(lang);
+            let primary: [(&[LiveId; 1], &str); 4] = [
+                (ids!(home_button), "Chats"),
+                (ids!(agent_button), "Agents"),
+                (ids!(more_button), "More"),
+                (ids!(account_switcher_button), "Account"),
+            ];
+            for (id, english) in primary.into_iter().chain(more::MORE_ITEMS) {
+                if let Some(mut button) = self.view.navigation_bar_button(cx, id).borrow_mut() {
+                    button.set_tooltip_text(crate::i18n::tr(english));
+                }
             }
         }
         step

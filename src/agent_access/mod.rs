@@ -18,6 +18,12 @@ static SETTINGS: LazyLock<RwLock<(Option<OwnedUserId>, AgentAccessSettings)>> =
     LazyLock::new(|| RwLock::new((None, AgentAccessSettings::default())));
 
 pub fn publish(owner: Option<OwnedUserId>, settings: &AgentAccessSettings) {
+    {
+        let state = SETTINGS.read().unwrap();
+        if state.0 == owner && &state.1 == settings {
+            return;
+        }
+    }
     let mut state = SETTINGS.write().unwrap();
     if state.0 != owner || &state.1 != settings {
         *state = (owner, settings.clone());
@@ -50,7 +56,23 @@ pub fn is_registered_agent(user: &UserId) -> bool {
 }
 
 pub fn framework_label(user: &UserId) -> Option<&'static str> {
-    framework_labels()(user)
+    let viewer = crate::sliding_sync::current_user_id();
+    let state = SETTINGS.read().unwrap();
+    if state.0.is_none() || state.0.as_deref() != viewer.as_deref() {
+        return None;
+    }
+    state
+        .1
+        .agent_registry
+        .get(user)
+        .map(|entry| entry.framework.label())
+        .or_else(|| {
+            state
+                .1
+                .bot_settings
+                .is_identified_bot(user, viewer.as_deref())
+                .then_some("AppService")
+        })
 }
 
 /// Resolve a whole roster against one account snapshot.

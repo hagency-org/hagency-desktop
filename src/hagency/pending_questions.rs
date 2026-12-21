@@ -193,7 +193,14 @@ pub fn attach(client: &Client) {
               room: Room,
               info: Option<EncryptionInfo>,
               client: Client| async move {
-            if event.json().get().len() > MAX_EVENT_BYTES || !current(generation) {
+            let raw = event.json().get();
+            if raw.len() > MAX_EVENT_BYTES || !current(generation) {
+                return;
+            }
+            if !raw.contains("m.room.encrypted")
+                && !raw.contains(protocol::MSGTYPE)
+                && !raw.contains(::hagency::agent_run_controls::MSGTYPE)
+            {
                 return;
             }
             let Ok(value) = event.deserialize_as::<Value>() else {

@@ -136,12 +136,15 @@ pub struct Context {
 }
 impl Context {
     pub fn from_event(room: &matrix_sdk::ruma::RoomId, event: &EventTimelineItem) -> Option<Self> {
-        let original = event
-            .original_json()?
-            .get_field::<Value>("content")
-            .ok()??;
-        let edited = event
-            .latest_edit_json()
+        let orig_raw = event.original_json()?;
+        let edit_raw = event.latest_edit_json();
+        if !orig_raw.json().get().contains("org.octos.")
+            && !edit_raw.is_some_and(|r| r.json().get().contains("org.octos."))
+        {
+            return None;
+        }
+        let original = orig_raw.get_field::<Value>("content").ok()??;
+        let edited = edit_raw
             .and_then(|r| r.get_field::<Value>("content").ok())
             .flatten();
         let latest = edited

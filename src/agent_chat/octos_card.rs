@@ -8,19 +8,25 @@ script_mod! {
     use mod.widgets.*
     mod.widgets.OctosActionCard = #(OctosActionCard::register_widget(vm)) {
         ..mod.widgets.RoundedView
-        visible: false width: Fill height: Fit flow: Down spacing: 8
+        visible: false width: Fill height: Fit flow: Down
         margin: Inset{top: 8 right: 10} padding: 12
         draw_bg +: {color: (mod.widgets.RBX_BG_SURFACE) border_radius: 4}
-        octos_title := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: (mod.widgets.RBX_FG_PRIMARY)}
-        octos_summary := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: (mod.widgets.RBX_FG_PRIMARY)}
-        octos_status := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: (mod.widgets.RBX_FG_SECONDARY)}
-        octos_buttons := View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
-            octos_0 := AgentApprovalSecondaryButton {}
-            octos_1 := AgentApprovalSecondaryButton {}
-            octos_2 := AgentApprovalSecondaryButton {}
-            octos_3 := AgentApprovalSecondaryButton {}
-            octos_4 := AgentApprovalSecondaryButton {}
-            octos_5 := AgentApprovalSecondaryButton {}
+        octos_pages := PageFlip {
+            width: Fill height: Fit lazy_init: true active_page: @controls
+            controls := View {
+                width: Fill height: Fit flow: Down spacing: 8
+                octos_title := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: (mod.widgets.RBX_FG_PRIMARY)}
+                octos_summary := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: (mod.widgets.RBX_FG_PRIMARY)}
+                octos_status := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: (mod.widgets.RBX_FG_SECONDARY)}
+                octos_buttons := View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
+                    octos_0 := AgentApprovalSecondaryButton {}
+                    octos_1 := AgentApprovalSecondaryButton {}
+                    octos_2 := AgentApprovalSecondaryButton {}
+                    octos_3 := AgentApprovalSecondaryButton {}
+                    octos_4 := AgentApprovalSecondaryButton {}
+                    octos_5 := AgentApprovalSecondaryButton {}
+                }
+            }
         }
     }
 }
@@ -56,9 +62,13 @@ impl ScriptHook for OctosActionCard {
 impl OctosActionCard {
     fn sync(&mut self, cx: &mut Cx) {
         let Some(context) = &self.context else {
-            self.view.set_visible(cx, false);
+            if self.view.visible() {
+                self.view.set_visible(cx, false);
+            }
             return;
         };
+        // Only messages with a validated Octos menu need its labels and six buttons.
+        self.view.page_flip(cx, ids!(octos_pages)).ensure_page(cx, id!(controls));
         self.view.set_visible(cx, true);
         let status = context.status();
         self.view
@@ -104,7 +114,7 @@ impl Widget for OctosActionCard {
         if self.expiry.is_event(event).is_some() {
             self.sync(cx);
         }
-        if let Event::Actions(actions) = event {
+        if self.context.is_some() && let Event::Actions(actions) = event {
             if actions
                 .iter()
                 .any(|a| a.downcast_ref::<super::octos::Changed>().is_some())

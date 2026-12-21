@@ -44,16 +44,22 @@ pub fn event_is_live(event: &EventTimelineItem) -> bool {
     event
         .latest_edit_json()
         .or_else(|| (!edited).then(|| event.original_json()).flatten())
+        .filter(|raw| raw.json().get().contains("org.matrix.msc4357.live"))
         .and_then(|raw| raw.get_field::<serde_json::Value>("content").ok())
         .flatten()
         .is_some_and(|content| content_is_live(&content))
 }
 
 #[derive(Default)]
-struct CollapsedReplies(HashSet<String>);
+struct CollapsedReplies {
+    ids: HashSet<String>,
+    generation: u64,
+}
 
 pub fn clear_session(cx: &mut Cx) {
-    cx.global::<CollapsedReplies>().0.clear();
+    let state = cx.global::<CollapsedReplies>();
+    state.ids.clear();
+    state.generation = state.generation.wrapping_add(1);
 }
 
 pub fn event_is_fresh(event: &EventTimelineItem) -> bool {
@@ -180,6 +186,10 @@ pub struct AgentReply {
     phase: usize,
     #[rust]
     rendered: Option<(usize, bool, bool)>,
+    #[rust]
+    applied_collapsed_gen: Option<u64>,
+    #[rust]
+    applied_language: Option<crate::i18n::Language>,
 }
 impl AgentReply {
     fn render(&mut self, cx: &mut Cx) {
@@ -198,7 +208,10 @@ impl AgentReply {
             }
         }
         let preview = &self.reveal.preview;
-        let collapsed = cx.global::<CollapsedReplies>().0.contains(&self.identity);
+        let collapsed_state = cx.global::<CollapsedReplies>();
+        let collapsed = collapsed_state.ids.contains(&self.identity);
+        self.applied_collapsed_gen = Some(collapsed_state.generation);
+        self.applied_language = Some(crate::i18n::language());
         let folded = preview.is_some() && collapsed;
         let body = if active {
             &self.reveal.target[..self.reveal.visible_bytes]
@@ -284,20 +297,29 @@ impl Widget for AgentReply {
                     button.visible() && button.clicked(actions)
                 })
             {
-                let collapsed = &mut cx.global::<CollapsedReplies>().0;
-                if !collapsed.remove(&self.identity) {
-                    if collapsed.len() >= 2048 {
-                        collapsed.clear();
+                let collapsed_state = cx.global::<CollapsedReplies>();
+                if !collapsed_state.ids.remove(&self.identity) {
+                    if collapsed_state.ids.len() >= 2048 {
+                        collapsed_state.ids.clear();
                     }
-                    collapsed.insert(self.identity.clone());
+                    collapsed_state.ids.insert(self.identity.clone());
                 }
+                collapsed_state.generation = collapsed_state.generation.wrapping_add(1);
                 self.render(cx);
                 self.redraw(cx);
             }
         }
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        self.render(cx);
+        if self.view.visible() {
+            let collapsed_gen = cx.global::<CollapsedReplies>().generation;
+            let lang = crate::i18n::language();
+            if self.applied_collapsed_gen != Some(collapsed_gen)
+                || self.applied_language != Some(lang)
+            {
+                self.render(cx);
+            }
+        }
         self.view.draw_walk(cx, scope, walk)
     }
 }
@@ -450,7 +472,7 @@ mod tests {
             let uid = inner.view.navigation_bar_button(&mut cx, path).widget_uid();
             let actions = cx.capture_actions(|cx| cx.widget_action(uid, crate::shared::navigation_bar_button::NavigationBarButtonAction::Clicked));
             inner.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
-            assert_eq!(cx.global::<CollapsedReplies>().0.contains("fixture"), collapsed);
+            assert_eq!(cx.global::<CollapsedReplies>().ids.contains("fixture"), collapsed);
             assert_eq!(inner.view.navigation_bar_button(&mut cx, ids!(agent_reply_expand)).visible(), collapsed);
             assert_eq!(inner.view.navigation_bar_button(&mut cx, ids!(agent_reply_collapse)).visible(), !collapsed);
             assert!(inner.view.view(&mut cx,ids!(agent_reply_body.html_view)).visible());

@@ -1853,8 +1853,14 @@ impl AppMain for App {
         // Forward events to the MatchEvent trait implementation.
         if owner_dashboard::keyboard::embedded(&self.ui, cx, event) { return; }
         self.match_event(cx, event);
-        self.sync_native_browser_overlays(cx);
-        crate::agent_access::publish(current_user_id(), &self.app_state.agent_access);
+        let hot_pointer_or_frame = matches!(
+            event,
+            Event::MouseMove(_) | Event::Scroll(_) | Event::NextFrame(_) | Event::Draw(_)
+        );
+        if !hot_pointer_or_frame {
+            self.sync_native_browser_overlays(cx);
+            crate::agent_access::publish(current_user_id(), &self.app_state.agent_access);
+        }
         let scope = &mut Scope::with_data(&mut self.app_state);
         if let Some(id) = main_resize {
             let main = self.ui.widget(cx, ids!(main_window));
@@ -1863,7 +1869,9 @@ impl AppMain for App {
             self.ui.handle_event(cx, event, scope);
         }
         // Outside-click dismissal happens inside Modal, without a Hide action.
-        self.sync_native_browser_overlays(cx);
+        if !hot_pointer_or_frame {
+            self.sync_native_browser_overlays(cx);
+        }
         owner_dashboard::accessibility::after_event(&self.ui, cx, event);
         // After the children: a profile change updates the cache there, and the
         // cache's later Signal carries the new name.
