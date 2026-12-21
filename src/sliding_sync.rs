@@ -143,10 +143,18 @@ pub(crate) fn migrate_store_ciphers_to_hkdf(
         },
     }
 
-    let cache_dir = cache_path.unwrap_or(db_path);
+    // Canonicalize the parent directories before opening with `SQLITE_OPEN_NOFOLLOW`:
+    // SQLite's `sqlite3OsFullPathname` flags any symlinked ancestor component
+    // (such as `/tmp` -> `/private/tmp` on macOS or a symlinked `$HOME`) as
+    // `SQLITE_CANTOPEN_SYMLINK` when `SQLITE_OPEN_NOFOLLOW` is set. Resolving the
+    // parent directory keeps `SQLITE_OPEN_NOFOLLOW` guarding the database file itself.
+    let db_dir = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    let cache_dir = cache_path
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+        .unwrap_or_else(|| db_dir.clone());
     let targets = [
-        db_path.join("matrix-sdk-crypto.sqlite3"),
-        db_path.join("matrix-sdk-state.sqlite3"),
+        db_dir.join("matrix-sdk-crypto.sqlite3"),
+        db_dir.join("matrix-sdk-state.sqlite3"),
         cache_dir.join("matrix-sdk-event-cache.sqlite3"),
         cache_dir.join("matrix-sdk-media.sqlite3"),
     ];
@@ -159,13 +167,20 @@ pub(crate) fn migrate_store_ciphers_to_hkdf(
         if !meta.is_file() || meta.file_type().is_symlink() {
             continue;
         }
-        let Ok(conn) = Connection::open_with_flags(
+        let conn = match Connection::open_with_flags(
             &db_file,
             OpenFlags::SQLITE_OPEN_READ_ONLY
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        ) else {
-            return saw_hkdf;
+        ) {
+            Ok(conn) => conn,
+            Err(err) => {
+                warning!(
+                    "Could not inspect SQLite store cipher at {}: {err}",
+                    db_file.display()
+                );
+                return saw_hkdf;
+            }
         };
         let _ = conn.busy_timeout(Duration::from_secs(5));
         let Ok(Some(encoded)) = conn
