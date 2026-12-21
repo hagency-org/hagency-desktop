@@ -3127,6 +3127,7 @@ A.open_personal_agent_page = fn(id){
     if H.personal_id != id {H.personal_result=nil H.personal_observed=nil H.personal_config.result=nil H.personal_detail=nil H.local_status=nil H.local_models=nil H.local_model_current=nil H.local_roles=nil H.local_role_draft=nil H.local_roles_error="" H.local_roles_notice=""}
     H.personal_id=id H.page="personal_agent" H.personal_mode="detail" H.personal_draft=nil
     A.local_status_load(id)
+    A.local_roles_load(id)
     A.request("hagency.personal_agents.get",{id:id},fn(data){
         if data.protocol != "hagency-personal-settings-v1" || data.agent.id != id {H.notice=A.personal_reason("personal_agent_settings_invalid") return}
         H.personal_detail=data
@@ -9593,9 +9594,9 @@ A.local_role_has_owner=fn(roomId){
     return false
 }
 A.local_role_error_text=fn(code){
-    if code=="invalid_room_role" {return A.t("Room role must be at most 2000 bytes without NUL characters.","房间角色不能超过 2000 字节且不能包含空字符。")}
-    if code=="room_role_room_unknown" {return A.t("This room is not linked to this Agent.","该房间未绑定到此 Agent。")}
-    if code=="personal_agent_not_on_this_device" {return A.t("Room roles are stored on the Agent's execution device and must be edited there.","房间角色保存在 Agent 的执行设备上，请在该设备上修改。")}
+    if code=="invalid_room_role" {return A.t("Room role must be at most 2000 bytes without NUL characters.","\u623f\u95f4\u89d2\u8272\u4e0d\u80fd\u8d85\u8fc7 2000 \u5b57\u8282\u4e14\u4e0d\u80fd\u5305\u542b\u7a7a\u5b57\u7b26\u3002")}
+    if code=="room_role_room_unknown" {return A.t("This room is not linked to this Agent.","\u8be5\u623f\u95f4\u672a\u7ed1\u5b9a\u5230\u6b64 Agent\u3002")}
+    if code=="personal_agent_not_on_this_device" {return A.t("Room roles are stored on the Agent's execution device and must be edited there.","\u623f\u95f4\u89d2\u8272\u4fdd\u5b58\u5728 Agent \u7684\u6267\u884c\u8bbe\u5907\u4e0a\uff0c\u8bf7\u5728\u8be5\u8bbe\u5907\u4e0a\u4fee\u6539\u3002")}
     return A.local_reason(code)
 }
 A.local_role_save_req=fn(roomId,givenBy,text){
@@ -9610,7 +9611,7 @@ A.local_role_save_req=fn(roomId,givenBy,text){
             H.local_roles=r.data
             H.local_role_draft=nil
             H.personal_mode="roles"
-            H.local_roles_notice=if text=="" {A.t("Role cleared. Takes effect on the next turn.","角色已清除，下一轮对话立即生效。")} else {A.t("Role saved. Takes effect on the next turn.","角色已保存，下一轮对话立即生效。")}
+            H.local_roles_notice=if text=="" {A.t("Role cleared. Takes effect on the next turn.","\u89d2\u8272\u5df2\u6e05\u9664\uff0c\u4e0b\u4e00\u8f6e\u5bf9\u8bdd\u7acb\u5373\u751f\u6548\u3002")} else {A.t("Role saved. Takes effect on the next turn.","\u89d2\u8272\u5df2\u4fdd\u5b58\uff0c\u4e0b\u4e00\u8f6e\u5bf9\u8bdd\u7acb\u5373\u751f\u6548\u3002")}
         } else {
             H.local_roles_error=r.error
         }
@@ -9630,7 +9631,6 @@ A.local_status_load=fn(id){
     H.local_confirm="" H.local_error="" H.local_discard=""
     H.local_model_epoch+=1 let model_epoch=H.local_model_epoch
     host.request("hagency.personal_agents.model.choices",{id:id},fn(r){if H.personal_id==id && H.local_model_epoch==model_epoch && r.is_ok {H.local_models=r.data.models H.local_model_current=r.data.current A.redraw()}})
-    A.local_roles_load(id)
     host.request("hagency.personal_agents.status",{id:id},fn(r){
         if H.personal_id!=id {return}
         if r.is_ok {H.local_status=r.data} else {H.local_error="status_unavailable"}
@@ -9931,8 +9931,8 @@ A.page_bar_title=fn(){
     if mode=="resource_create" {return A.t("Another Pool","再建一个资源池")}
     if mode=="edit" {return A.t("Limits and Approvals","额度与审批")}
     if mode=="review" {return A.t("Review Changes","确认修改")}
-    if mode=="roles" {return A.t("Room Roles","房间角色")}
-    if mode=="role_edit" {return A.t("Edit Room Role","编辑房间角色")}
+    if mode=="roles" {return A.t("Room Roles","\u623f\u95f4\u89d2\u8272")}
+    if mode=="role_edit" {return A.t("Edit Room Role","\u7f16\u8f91\u623f\u95f4\u89d2\u8272")}
     if mode=="observe" {return A.t("Sync Settings","同步设置")}
     // Detail pages keep their title in the navigation bar to leave room for work.
     if mode=="detail" && H.bar_past && H.personal_detail!=nil {return H.personal_detail.agent.displayName}
@@ -17504,8 +17504,8 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                             local_room_roles := mod.widgets.HagencyListTap{enabled:!H.busy && !alert on_click: || A.local_roles_open()}
                             mod.widgets.HagencyListBody{
                                 mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_WARNING_FG mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.adjust}}
-                                mod.widgets.HagencyListTitle{text:A.t("Room Roles","房间角色")}
-                                mod.widgets.HagencyListValue{text:if H.local_roles==nil {""} else if H.local_roles.roles.len()==0 {A.t("None","无")} else {""+H.local_roles.roles.len()}}
+                                mod.widgets.HagencyListTitle{text:A.t("Room Roles","\u623f\u95f4\u89d2\u8272")}
+                                mod.widgets.HagencyListValue{text:if H.local_roles==nil {""} else if H.local_roles.roles.len()==0 {A.t("None","\u65e0")} else {""+H.local_roles.roles.len()}}
                                 mod.widgets.HagencyChevron{}
                             }
                         }
@@ -17657,27 +17657,27 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                     let can_edit_roles=st!=nil && st.here && retired=="" && !H.local_roles_saving
                     if H.local_roles_error!="" {mod.widgets.HagencyListNote{text:A.local_role_error_text(H.local_roles_error) draw_text.color:mod.widgets.RINX_DANGER_FG}}
                     if H.local_roles_notice!="" {mod.widgets.HagencyListNote{text:H.local_roles_notice draw_text.color:mod.widgets.RINX_SUCCESS_FG}}
-                    if st!=nil && !st.here {mod.widgets.HagencyListNote{text:A.t("Standing room roles are sealed on this Agent's execution device. Open Hagency there to view or edit them.","常驻房间角色加密保存在此 Agent 的执行设备上，请在该设备上查看或修改。")}}
-                    mod.widgets.HagencyListLabel{text:A.t("SAVED ROOM ROLES","已保存的房间角色")}
+                    if st!=nil && !st.here {mod.widgets.HagencyListNote{text:A.t("Standing room roles are sealed on this Agent's execution device. Open Hagency there to view or edit them.","\u5e38\u9a7b\u623f\u95f4\u89d2\u8272\u52a0\u5bc6\u4fdd\u5b58\u5728\u6b64 Agent \u7684\u6267\u884c\u8bbe\u5907\u4e0a\uff0c\u8bf7\u5728\u8be5\u8bbe\u5907\u4e0a\u67e5\u770b\u6216\u4fee\u6539\u3002")}}
+                    mod.widgets.HagencyListLabel{text:A.t("SAVED ROOM ROLES","\u5df2\u4fdd\u5b58\u7684\u623f\u95f4\u89d2\u8272")}
                     mod.widgets.HagencyList{
-                        if H.local_roles==nil {mod.widgets.HagencyListRow{mod.widgets.HagencyListBody{mod.widgets.HagencyListValue{text:if H.local_roles_error!="" {A.t("Couldn't load room roles.","暂时无法读取房间角色。")} else {A.t("Loading…","正在读取…")}}}}}
-                        if H.local_roles!=nil && H.local_roles.roles.len()==0 {mod.widgets.HagencyListRow{mod.widgets.HagencyListBody{mod.widgets.HagencyListValue{text:A.t("No standing room roles saved yet.","尚未保存任何房间常驻角色。")}}}}
+                        if H.local_roles==nil {mod.widgets.HagencyListRow{mod.widgets.HagencyListBody{mod.widgets.HagencyListValue{text:if H.local_roles_error!="" {A.t("Couldn't load room roles.","\u6682\u65f6\u65e0\u6cd5\u8bfb\u53d6\u623f\u95f4\u89d2\u8272\u3002")} else {A.t("Loading\u2026","\u6b63\u5728\u8bfb\u53d6\u2026")}}}}}
+                        if H.local_roles!=nil && H.local_roles.roles.len()==0 {mod.widgets.HagencyListRow{mod.widgets.HagencyListBody{mod.widgets.HagencyListValue{text:A.t("No standing room roles saved yet.","\u5c1a\u672a\u4fdd\u5b58\u4efb\u4f55\u623f\u95f4\u5e38\u9a7b\u89d2\u8272\u3002")}}}}
                         if H.local_roles!=nil {for index r in H.local_roles.roles {View{width:Fill height:Fit flow:Down
                             if index>0 {mod.widgets.HagencyListDivider{margin:Inset{left:14}}}
                             View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{left:14 right:14 top:12 bottom:12}
                                 mod.widgets.HagencyListTitle{text:r.roomName}
-                                mod.widgets.HagencyListSubtitle{text:A.t("Set by ","设置者：")+r.givenBy+" · "+if r.isOwner {A.t("Every conversation in this room","此房间所有对话")} else {A.t("This member's conversations only","仅此成员的对话")}+if r.savedAtLocal!="" {" · "+r.savedAtLocal} else {""}}
+                                mod.widgets.HagencyListSubtitle{text:A.t("Set by ","\u8bbe\u7f6e\u8005\uff1a")+r.givenBy+" \u00b7 "+if r.isOwner {A.t("Every conversation in this room","\u6b64\u623f\u95f4\u6240\u6709\u5bf9\u8bdd")} else {A.t("This member's conversations only","\u4ec5\u6b64\u6210\u5458\u7684\u5bf9\u8bdd")}+if r.savedAtLocal!="" {" \u00b7 "+r.savedAtLocal} else {""}}
                                 mod.widgets.HagencyCopy{text:r.role}
                                 if can_edit_roles {mod.widgets.HagencyActions{
-                                    if r.isOwner {room_role_edit_btn := mod.widgets.HagencyButton{text:A.t("Edit","编辑") enabled:!H.local_roles_saving on_click: || A.local_role_edit_open(r.roomId,r.roomName,r.role,true)}}
-                                    room_role_clear_btn := mod.widgets.HagencyButton{text:A.t("Clear","清除") enabled:!H.local_roles_saving on_click: || A.local_role_clear(r.roomId,r.givenBy)}
+                                    if r.isOwner {room_role_edit_btn := mod.widgets.HagencyButton{text:A.t("Edit","\u7f16\u8f91") enabled:!H.local_roles_saving on_click: || A.local_role_edit_open(r.roomId,r.roomName,r.role,true)}}
+                                    room_role_clear_btn := mod.widgets.HagencyButton{text:A.t("Clear","\u6e05\u9664") enabled:!H.local_roles_saving on_click: || A.local_role_clear(r.roomId,r.givenBy)}
                                 }}
                             }
                         }}}
                     }
-                    mod.widgets.HagencyListNote{text:A.t("Saved roles are injected before every request in that room. Clearing or editing a role takes effect on the next turn.","已保存的角色会在该房间的每次请求前注入。清除或修改后将在下一轮对话立即生效。")}
+                    mod.widgets.HagencyListNote{text:A.t("Saved roles are injected before every request in that room. Clearing or editing a role takes effect on the next turn.","\u5df2\u4fdd\u5b58\u7684\u89d2\u8272\u4f1a\u5728\u8be5\u623f\u95f4\u7684\u6bcf\u6b21\u8bf7\u6c42\u524d\u6ce8\u5165\u3002\u6e05\u9664\u6216\u4fee\u6539\u540e\u5c06\u5728\u4e0b\u4e00\u8f6e\u5bf9\u8bdd\u7acb\u5373\u751f\u6548\u3002")}
                     if can_edit_roles && H.local_roles!=nil && H.local_roles.rooms.len()>0 {View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{top:6}
-                        mod.widgets.HagencyListLabel{text:A.t("BOUND ROOMS","已绑定房间")}
+                        mod.widgets.HagencyListLabel{text:A.t("BOUND ROOMS","\u5df2\u7ed1\u5b9a\u623f\u95f4")}
                         mod.widgets.HagencyList{
                             for index rm in H.local_roles.rooms {View{width:Fill height:Fit flow:Down
                                 if index>0 {mod.widgets.HagencyListDivider{margin:Inset{left:14}}}
@@ -17689,7 +17689,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                                     }}
                                     mod.widgets.HagencyListBody{
                                         mod.widgets.HagencyListTitle{text:rm.name}
-                                        mod.widgets.HagencyListValue{text:if A.local_role_has_owner(rm.roomId) {A.t("Edit owner role","编辑全局角色")} else {A.t("Set owner role","设置全局角色")}}
+                                        mod.widgets.HagencyListValue{text:if A.local_role_has_owner(rm.roomId) {A.t("Edit owner role","\u7f16\u8f91\u5168\u5c40\u89d2\u8272")} else {A.t("Set owner role","\u8bbe\u7f6e\u5168\u5c40\u89d2\u8272")}}
                                         mod.widgets.HagencyChevron{}
                                     }
                                 }
@@ -17703,13 +17703,13 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                     if H.local_roles_error!="" {mod.widgets.HagencyListNote{text:A.local_role_error_text(H.local_roles_error) draw_text.color:mod.widgets.RINX_DANGER_FG}}
                     mod.widgets.HagencyListLabel{text:d.roomName}
                     mod.widgets.HagencyList{View{width:Fill height:Fit flow:Down spacing:10 padding:14
-                        mod.widgets.HagencyListSubtitle{text:A.t("Standing role for every conversation in this room (up to 2000 bytes; leave empty to clear).","此房间所有对话的常驻角色（最多 2000 字节；留空则清除）。")}
-                        personal_role_input := mod.widgets.HagencyInput{height:140 is_multiline:true text:d.text empty_text:A.t("Describe this Agent's standing role in this room","描述此 Agent 在该房间中的常驻角色") on_change:|text|{d.text=text}}
+                        mod.widgets.HagencyListSubtitle{text:A.t("Standing role for every conversation in this room (up to 2000 bytes; leave empty to clear).","\u6b64\u623f\u95f4\u6240\u6709\u5bf9\u8bdd\u7684\u5e38\u9a7b\u89d2\u8272\uff08\u6700\u591a 2000 \u5b57\u8282\uff1b\u7559\u7a7a\u5219\u6e05\u9664\uff09\u3002")}
+                        personal_role_input := mod.widgets.HagencyInput{height:140 is_multiline:true text:d.text empty_text:A.t("Describe this Agent's standing role in this room","\u63cf\u8ff0\u6b64 Agent \u5728\u8be5\u623f\u95f4\u4e2d\u7684\u5e38\u9a7b\u89d2\u8272") on_change:|text|{d.text=text}}
                     }}
                     if d.hadExisting {View{width:Fill height:Fit padding:Inset{top:10}
                         mod.widgets.HagencyList{mod.widgets.HagencyListRow{
                             personal_role_clear_confirm := mod.widgets.HagencyListTap{enabled:!H.local_roles_saving on_click: || A.local_role_clear(d.roomId,"")}
-                            View{width:Fill height:Fill align:Align{x:0.5 y:0.5} mod.widgets.HagencyDangerText{text:A.t("Clear Standing Role","清除常驻角色")}}
+                            View{width:Fill height:Fill align:Align{x:0.5 y:0.5} mod.widgets.HagencyDangerText{text:A.t("Clear Standing Role","\u6e05\u9664\u5e38\u9a7b\u89d2\u8272")}}
                         }}
                     }}
                 }}
@@ -19857,8 +19857,8 @@ shell := View{width:Fill height:Fill flow:Down spacing:6
                     if mode=="edit" {View{width:Fit height:Fit personal_edit_cancel := mod.widgets.HagencyBarText{text:A.t("Cancel","取消") enabled:!H.busy && H.local_discard=="" && H.local_confirm=="" on_click: || A.local_cancel_edit()}}}
                     if mode=="review" {View{width:Fit height:Fit personal_review_back := mod.widgets.HagencyBackLink{text:A.t("Edit","修改") enabled:!H.busy && H.local_discard=="" && H.local_confirm=="" on_click: || {H.personal_mode="edit" A.redraw()}}}}
                     if mode=="observe" {View{width:Fit height:Fit personal_observe_cancel := mod.widgets.HagencyBarText{text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.personal_mode="detail" H.personal_draft=nil A.redraw()}}}}
-                    if mode=="roles" {View{width:Fit height:Fit personal_roles_back := mod.widgets.HagencyBackLink{text:A.t("Back","返回") enabled:!H.local_roles_saving on_click: || {H.personal_mode="detail" H.local_role_draft=nil H.local_roles_error="" H.local_roles_notice="" A.redraw()}}}}
-                    if mode=="role_edit" {View{width:Fit height:Fit personal_role_edit_cancel := mod.widgets.HagencyBarText{text:A.t("Cancel","取消") enabled:!H.local_roles_saving on_click: || {H.personal_mode="roles" H.local_role_draft=nil H.local_roles_error="" A.redraw()}}}}
+                    if mode=="roles" {View{width:Fit height:Fit personal_roles_back := mod.widgets.HagencyBackLink{text:A.t("Back","\u8fd4\u56de") enabled:!H.local_roles_saving on_click: || {H.personal_mode="detail" H.local_role_draft=nil H.local_roles_error="" H.local_roles_notice="" A.redraw()}}}}
+                    if mode=="role_edit" {View{width:Fit height:Fit personal_role_edit_cancel := mod.widgets.HagencyBarText{text:A.t("Cancel","\u53d6\u6d88") enabled:!H.local_roles_saving on_click: || {H.personal_mode="roles" H.local_role_draft=nil H.local_roles_error="" A.redraw()}}}}
                     if mode=="model" {View{width:Fit height:Fit personal_model_back := mod.widgets.HagencyBarText{text:A.t("Cancel","取消") enabled:!H.busy && H.local_discard=="" && H.local_confirm=="" on_click: || A.local_cancel_model()}}}
                     if mode=="connect" {View{width:Fit height:Fit wizard_back := mod.widgets.HagencyBackLink{text:A.wizard_back_label() enabled:!H.busy && H.command==nil on_click: || A.wizard_leave()}}}
                     if mode=="sub" {View{width:Fit height:Fit sub_back := mod.widgets.HagencyBackLink{text:A.sub_back_label() enabled:A.nav_free() && A.sub_back_enabled() on_click: || {A.read_cancel() A.sub_back()}}}}
@@ -19878,7 +19878,7 @@ shell := View{width:Fill height:Fill flow:Down spacing:6
                     if mode=="resource_create" {View{width:Fit height:Fit resource_create_review := mod.widgets.HagencyBarDone{text:A.t("Create","创建") enabled:!H.busy && H.command==nil on_click: || A.submit_resource_creation()}}}
                     if mode=="observe" {View{width:Fit height:Fit personal_observe_submit := mod.widgets.HagencyBarDone{text:A.t("Sync","同步") enabled:!H.busy && H.command == nil on_click: || A.submit_personal_observation()}}}
                     if mode=="roles" {View{width:Fit height:Fit personal_roles_refresh := mod.widgets.HagencyIconButton{enabled:!H.local_roles_saving draw_icon.svg:mod.rinx_icons.refresh on_click: || A.local_roles_load(H.personal_id)}}}
-                    if mode=="role_edit" {View{width:Fit height:Fit personal_role_edit_save := mod.widgets.HagencyBarDone{text:A.t("Save","保存") enabled:!H.local_roles_saving && H.local_role_draft!=nil on_click: || A.local_role_save()}}}
+                    if mode=="role_edit" {View{width:Fit height:Fit personal_role_edit_save := mod.widgets.HagencyBarDone{text:A.t("Save","\u4fdd\u5b58") enabled:!H.local_roles_saving && H.local_role_draft!=nil on_click: || A.local_role_save()}}}
                     if mode=="model" {View{width:Fit height:Fit personal_model_submit := mod.widgets.HagencyBarDone{text:A.t("Save","保存") enabled:!H.busy && H.local_discard=="" && H.local_confirm=="" && H.command==nil && A.personal_model_valid() && A.local_model_changed() on_click: || A.submit_personal_model()}}}
                 }
             }
