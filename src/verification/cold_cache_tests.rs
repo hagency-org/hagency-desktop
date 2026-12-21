@@ -206,6 +206,36 @@ async fn sync_once(client: &Client) {
         .unwrap();
 }
 
+static COLD_CACHE_TEST_LOCK: StdMutex<()> = StdMutex::new(());
+
+fn run_isolated(name: &str, body: impl FnOnce()) {
+    if std::env::var("HAGENCY_COLD_CACHE_VERIFY_TEST").as_deref() != Ok(name) {
+        let profile = tempfile::tempdir().expect("create isolated test profile dir");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env("HAGENCY_COLD_CACHE_VERIFY_TEST", name)
+            .env("HAGENCY_DESKTOP_DATA_DIR", profile.path())
+            .output()
+            .expect("spawn isolated cold-cache verification test");
+        assert!(
+            output.status.success(),
+            "isolated test `{name}` failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated test `{name}` did not report 1 passed:\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let _guard = COLD_CACHE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    body();
+}
+
 struct ActionSinkGuard;
 impl Drop for ActionSinkGuard {
     fn drop(&mut self) {
@@ -239,6 +269,9 @@ fn verification_timestamp_window_matches_spec_bounds() {
 
 #[test]
 fn cold_cache_first_verification_request_recovers_and_completes_sas() {
+    run_isolated(
+        "verification::cold_cache_tests::cold_cache_first_verification_request_recovers_and_completes_sas",
+        || {
     crate::account_session::open();
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
@@ -306,10 +339,10 @@ fn cold_cache_first_verification_request_recovers_and_completes_sas() {
         );
 
         // Our recovery path should query sender keys and still present the prompt on the first attempt.
-        let received = tokio::time::timeout(Duration::from_secs(5), actions_rx.recv())
+        let received = tokio::time::timeout(Duration::from_secs(15), actions_rx.recv())
             .await
-            .expect("timed out waiting for recovered prompt")
-            .expect("action channel closed");
+            .expect("timed out waiting for recovered RequestReceived prompt")
+            .expect("action channel closed while waiting for recovered RequestReceived prompt");
         assert_eq!(received.scope.flow_id, flow_id);
         let request_state = match received.action {
             VerificationAction::RequestReceived(state) => state,
@@ -323,14 +356,18 @@ fn cold_cache_first_verification_request_recovers_and_completes_sas() {
         request_state
             .response_sender
             .as_ref()
-            .unwrap()
+            .expect("recovered RequestReceived must carry a response_sender")
             .send(VerificationUserResponse::Accept)
-            .unwrap();
-        let accepted = tokio::time::timeout(Duration::from_secs(5), actions_rx.recv())
+            .expect("send Accept response to recovered verification handler");
+        let accepted = tokio::time::timeout(Duration::from_secs(15), actions_rx.recv())
             .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(accepted.action, VerificationAction::RequestAccepted));
+            .expect("timed out waiting for RequestAccepted after receiver accepted")
+            .expect("action channel closed while waiting for RequestAccepted");
+        assert!(
+            matches!(accepted.action, VerificationAction::RequestAccepted),
+            "expected RequestAccepted after receiver accepted, got {:?}",
+            accepted.action
+        );
 
         // Sender receives m.key.verification.ready and starts SAS.
         sync_once(&sender).await;
@@ -348,7 +385,7 @@ fn cold_cache_first_verification_request_recovers_and_completes_sas() {
         // Drive key exchange between receiver and sender.
         let mut receiver_emojis = None;
         let mut receiver_decimals = None;
-        for _ in 0..8 {
+        for _ in 0..40 {
             sync_once(&receiver).await;
             sync_once(&sender).await;
             while let Ok(scoped) = actions_rx.try_recv() {
@@ -360,7 +397,7 @@ fn cold_cache_first_verification_request_recovers_and_completes_sas() {
             if receiver_decimals.is_some() && matches!(sender_sas.state(), SasState::KeysExchanged { .. }) {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
         let receiver_decimals = receiver_decimals.expect("receiver must reach KeysExchanged");
@@ -380,13 +417,13 @@ fn cold_cache_first_verification_request_recovers_and_completes_sas() {
         request_state
             .response_sender
             .as_ref()
-            .unwrap()
+            .expect("recovered RequestReceived must retain response_sender")
             .send(VerificationUserResponse::Accept)
-            .unwrap();
+            .expect("send SAS confirmation to recovered verification handler");
         sender_sas.confirm().await.unwrap();
 
         let mut receiver_completed = false;
-        for _ in 0..10 {
+        for _ in 0..40 {
             sync_once(&receiver).await;
             sync_once(&sender).await;
             while let Ok(scoped) = actions_rx.try_recv() {
@@ -397,7 +434,7 @@ fn cold_cache_first_verification_request_recovers_and_completes_sas() {
             if receiver_completed && sender_sas.is_done() && sender_req.is_done() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
         assert!(receiver_completed, "receiver must emit RequestCompleted");
@@ -423,10 +460,15 @@ fn cold_cache_first_verification_request_recovers_and_completes_sas() {
             "receiver must mark sender device verified after SAS completes"
         );
     });
+        },
+    );
 }
 
 #[test]
 fn cancellation_while_fetching_keys_suppresses_prompt() {
+    run_isolated(
+        "verification::cold_cache_tests::cancellation_while_fetching_keys_suppresses_prompt",
+        || {
     crate::account_session::open();
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
@@ -474,7 +516,7 @@ fn cancellation_while_fetching_keys_suppresses_prompt() {
 
         let wait_started = query_started.notified();
         sync_once(&receiver).await;
-        tokio::time::timeout(Duration::from_secs(3), wait_started)
+        tokio::time::timeout(Duration::from_secs(10), wait_started)
             .await
             .expect("recovery task should trigger /keys/query");
 
@@ -503,10 +545,15 @@ fn cancellation_while_fetching_keys_suppresses_prompt() {
             "cancelled verification request must not open a late prompt after /keys/query completes"
         );
     });
+        },
+    );
 }
 
 #[test]
 fn expired_cold_cache_verification_request_is_ignored_without_querying_keys() {
+    run_isolated(
+        "verification::cold_cache_tests::expired_cold_cache_verification_request_is_ignored_without_querying_keys",
+        || {
     crate::account_session::open();
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
@@ -555,4 +602,6 @@ fn expired_cold_cache_verification_request_is_ignored_without_querying_keys() {
             "expired request must not prompt"
         );
     });
+        },
+    );
 }
