@@ -6835,16 +6835,33 @@ fn handle_sync_indicator_subscriber(sync_service: &SyncService) -> JoinHandle<()
             SYNC_INDICATOR_DELAY,
             SYNC_INDICATOR_HIDE_DELAY
         );
+    let mut state_stream = sync_service.state();
 
     crate::account_session::spawn(async move {
-       let mut sync_indicator_stream = std::pin::pin!(sync_indicator_stream);
+        let mut sync_indicator_stream = std::pin::pin!(sync_indicator_stream);
+        let mut last_is_syncing: Option<bool> = None;
 
-        while let Some(indicator) = sync_indicator_stream.next().await {
-            let is_syncing = match indicator {
-                SyncIndicator::Show => true,
-                SyncIndicator::Hide => false,
-            };
-            Cx::post_action(RoomsListHeaderAction::SetSyncStatus(is_syncing));
+        loop {
+            tokio::select! {
+                indicator = sync_indicator_stream.next() => {
+                    let Some(indicator) = indicator else { break };
+                    let is_syncing = match indicator {
+                        SyncIndicator::Show => true,
+                        SyncIndicator::Hide => false,
+                    };
+                    if last_is_syncing == Some(is_syncing) {
+                        continue;
+                    }
+                    last_is_syncing = Some(is_syncing);
+                    Cx::post_action(RoomsListHeaderAction::SetSyncStatus(is_syncing));
+                }
+                state = state_stream.next() => {
+                    let Some(state) = state else { break };
+                    if matches!(state, matrix_sdk_ui::sync_service::State::Offline) {
+                        last_is_syncing = None;
+                    }
+                }
+            }
         }
     })
 }
