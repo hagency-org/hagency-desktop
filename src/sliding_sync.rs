@@ -24,7 +24,7 @@ use matrix_sdk::{
 use matrix_sdk::Error;
 use matrix_sdk::event_cache::RedecryptorReport;
 use matrix_sdk_ui::{
-    RoomListService, Timeline, encryption_sync_service, room_list_service::{RoomListItem, RoomListLoadingState, SyncIndicator, filters}, sync_service::{self, SyncService}, timeline::{AttachmentSource, EventSendState, LatestEventValue, RedactError, RoomExt, TimelineEventItemId, TimelineFocus, TimelineItem, TimelineReadReceiptTracking, TimelineDetails, default_event_filter}
+    RoomListService, Timeline, encryption_sync_service, room_list_service::{RoomListItem, RoomListLoadingState, SyncIndicator, filters}, sync_service::{self, SyncService}, timeline::{AttachmentSource, EventSendState, LatestEventValue, RedactError, RoomExt, TimelineDetails, TimelineEventItemId, TimelineFocus, TimelineItem, TimelineItemContent, TimelineReadReceiptTracking, default_event_filter}
 };
 #[cfg(not(target_os = "ios"))]
 use robius_open::Uri;
@@ -4699,6 +4699,10 @@ fn username_to_full_user_id(
 
 const ROOM_METADATA_TTL: Duration = Duration::from_secs(180);
 
+fn room_metadata_is_fresh(metadata_at: Option<Instant>, now: Instant) -> bool {
+    metadata_at.is_some_and(|at| now.duration_since(at) < ROOM_METADATA_TTL)
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
 struct RoomMetadataChanges {
     tags: bool,
@@ -4757,6 +4761,16 @@ fn room_metadata_reads_follow_state_not_message_traffic() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn lagged_room_metadata_invalidation_marks_cache_stale_without_underflow() {
+    let now = Instant::now();
+    assert!(!room_metadata_is_fresh(None, now));
+    assert!(room_metadata_is_fresh(Some(now), now));
+    assert!(room_metadata_is_fresh(Some(now), now + (ROOM_METADATA_TTL - Duration::from_secs(1))));
+    assert!(!room_metadata_is_fresh(Some(now), now + ROOM_METADATA_TTL));
+}
+
 /// Info we store about a room received by the room list service.
 ///
 /// This struct is necessary in order for us to track the previous state
@@ -4767,7 +4781,7 @@ fn room_metadata_reads_follow_state_not_message_traffic() {
 /// the room list service.
 #[derive(Clone)]
 struct RoomListServiceRoomInfo {
-    metadata_at: Instant,
+    metadata_at: Option<Instant>,
     heroes: Vec<matrix_sdk::RoomHero>,
     notable_tags: (bool, bool),
     room_id: OwnedRoomId,
@@ -4812,7 +4826,7 @@ impl RoomListServiceRoomInfo {
         let now = Instant::now();
         let previous = previous.filter(|old| old.room_id == room.room_id()
             && old.state == RoomState::Joined && room.state() == RoomState::Joined
-            && now.duration_since(old.metadata_at) < ROOM_METADATA_TTL);
+            && room_metadata_is_fresh(old.metadata_at, now));
         let heroes = room.clone_info().heroes().to_vec();
         let notable_tags = (room.is_favourite(), room.is_low_priority());
         let member_count = room.active_members_count();
@@ -4855,7 +4869,7 @@ impl RoomListServiceRoomInfo {
         );
 
         Self {
-            metadata_at: previous.map_or(now, |old| old.metadata_at),
+            metadata_at: previous.map_or(Some(now), |old| old.metadata_at),
             heroes,
             notable_tags,
             room_id: room.room_id().to_owned(),
@@ -5470,7 +5484,7 @@ async fn room_list_service_loop(room_list_service: Arc<RoomListService>) -> Resu
                         all_known_rooms.set(index, new);
                     },
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        for old in all_known_rooms.iter_mut() { old.metadata_at = Instant::now() - ROOM_METADATA_TTL; }
+                        for old in all_known_rooms.iter_mut() { old.metadata_at = None; }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -5481,7 +5495,7 @@ async fn room_list_service_loop(room_list_service: Arc<RoomListService>) -> Resu
                 if !all_known_rooms.is_empty() {
                     cursor = (cursor + 1) % all_known_rooms.len();
                     let old = &all_known_rooms[cursor];
-                    if old.state == RoomState::Joined && old.room.state() == old.state && old.metadata_at.elapsed() >= ROOM_METADATA_TTL {
+                    if old.state == RoomState::Joined && old.room.state() == old.state && !room_metadata_is_fresh(old.metadata_at, Instant::now()) {
                         let new = RoomListServiceRoomInfo::from_room(old.room.clone(), &current_user_id, true).await;
                         update_room(old, &new, &room_list_service).await?;
                         all_known_rooms.set(cursor, new);
@@ -7445,10 +7459,12 @@ const LOG_TIMELINE_DIFFS: bool = cfg!(feature = "log_timeline_diffs");
 /// Whether to enable verbose logging of all room list service diff updates.
 const LOG_ROOM_LIST_DIFFS: bool = cfg!(feature = "log_room_list_diffs");
 fn decrypted_range<'a>(
-    ids: impl Iterator<Item = Option<&'a EventId>>,
+    rows: impl Iterator<Item = [Option<&'a EventId>; 3]>,
     resolved: &std::collections::BTreeSet<OwnedEventId>,
 ) -> Option<std::ops::Range<usize>> {
-    let mut hits = ids.enumerate().filter_map(|(i, id)| resolved.contains(id?).then_some(i));
+    let mut hits = rows
+        .enumerate()
+        .filter_map(|(i, ids)| ids.into_iter().flatten().any(|id| resolved.contains(id)).then_some(i));
     let first = hits.next()?;
     Some(first..hits.last().unwrap_or(first) + 1)
 }
@@ -7460,12 +7476,46 @@ fn late_decryption_targets_only_current_rows_after_shifts() {
     let b = ruma::event_id!("$b");
     let other = ruma::event_id!("$other");
     let mut resolved = std::collections::BTreeSet::from([a.to_owned()]);
-    let rows = [None, Some(other), Some(a), None, Some(b), Some(other)];
+    let rows = [
+        [None, None, None],
+        [Some(other), None, None],
+        [Some(a), None, None],
+        [None, None, None],
+        [Some(b), None, None],
+        [Some(other), None, None],
+    ];
     assert_eq!(decrypted_range(rows.into_iter(), &resolved), Some(2..3));
     resolved.insert(b.to_owned());
     assert_eq!(decrypted_range(rows.into_iter(), &resolved), Some(2..5));
     assert_eq!(decrypted_range(rows[3..].iter().copied(), &resolved), Some(1..2));
     assert_eq!(decrypted_range(rows[..2].iter().copied(), &resolved), None);
+}
+
+#[cfg(test)]
+#[test]
+fn late_decryption_includes_edits_and_reply_previews() {
+    let orig = ruma::event_id!("$orig");
+    let edit = ruma::event_id!("$edit");
+    let reply = ruma::event_id!("$reply");
+    let other = ruma::event_id!("$other");
+    let out_of_window = ruma::event_id!("$older");
+
+    let rows = [
+        [Some(other), None, None],
+        [Some(orig), None, None],
+        [Some(other), Some(edit), None],
+        [Some(reply), None, Some(orig)],
+        [Some(other), None, Some(out_of_window)],
+    ];
+
+    let resolved_orig = std::collections::BTreeSet::from([orig.to_owned()]);
+    assert_eq!(decrypted_range(rows.into_iter(), &resolved_orig), Some(1..4));
+
+    let resolved_edit = std::collections::BTreeSet::from([edit.to_owned()]);
+    assert_eq!(decrypted_range(rows.into_iter(), &resolved_edit), Some(2..3));
+
+    let resolved_older = std::collections::BTreeSet::from([out_of_window.to_owned()]);
+    assert_eq!(decrypted_range(rows.into_iter(), &resolved_older), Some(4..5));
 }
 
 /// How long to wait after the event cache reports late-decrypted events in a room
@@ -7669,15 +7719,20 @@ async fn timeline_subscriber_handler(
             let resolved = std::mem::take(&mut late_decrypted);
             let Some(changed_indices) = decrypted_range(
                 timeline_items.iter().map(|item| {
-                    let event = item.as_event()?;
+                    let Some(event) = item.as_event() else { return [None; 3]; };
                     // An edit is folded into the original row by the SDK.
-                    if let Some(edit) = event.latest_edit_json()
-                        && let Ok(Some(id)) = edit.get_field::<OwnedEventId>("event_id")
-                        && let Some(hit) = resolved.get(&id)
-                    {
-                        return Some(hit.as_ref());
-                    }
-                    event.event_id()
+                    let edit: Option<&EventId> = event.latest_edit_json()
+                        .and_then(|raw| raw.get_field::<OwnedEventId>("event_id").ok().flatten())
+                        .and_then(|id| resolved.get(&id))
+                        .map(|hit| hit.deref());
+                    // A reply preview caches the quoted event's body or UTD placeholder.
+                    let reply: Option<&EventId> = match event.content() {
+                        TimelineItemContent::MsgLike(msg) => {
+                            msg.in_reply_to.as_ref().map(|reply| reply.event_id.deref())
+                        }
+                        _ => None,
+                    };
+                    [event.event_id(), edit, reply]
                 }),
                 &resolved,
             ) else { continue };
