@@ -629,6 +629,9 @@ impl Widget for ImageViewer {
                 Ok(Ok((image_buffer, permit))) => {
                     self.image_permit = Some(permit);
                     let texture = image_buffer.into_new_texture(cx);
+                    // Rotation and zoom sample the GPU texture. Resizing uses
+                    // its dimensions, never a readback of the pixel array.
+                    crate::memory_budget::discard_static_pixels_after_upload(cx, &texture);
                     self.texture = Some(texture);
                     self.next_frame = cx.new_next_frame();
                     remove_receiver = true;

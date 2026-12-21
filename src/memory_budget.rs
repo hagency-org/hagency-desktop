@@ -397,6 +397,19 @@ pub fn collect_images(cx: &mut Cx) {
     *cx.get_global::<ImageBudget>() = budget;
 }
 
+// Only immutable, app-budgeted image decodes. The desktop HAL keeps the
+// allocation across draws and window changes. A larger HiDPI decode creates
+// a replacement from encoded bytes. Never opt in an animation atlas, a
+// CPU-edited surface, or a backend that restores a lost context from pixels.
+pub(crate) fn discard_static_pixels_after_upload(cx: &mut Cx, texture: &Texture) {
+    if cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"))
+        && texture.animation(cx).is_none()
+        && matches!(texture.get_format(cx), TextureFormat::VecBGRAu8_32 { .. } | TextureFormat::VecMipBGRAu8_32 { .. })
+    {
+        texture.set_discard_cpu_after_upload(cx, true);
+    }
+}
+
 fn refresh_textures(cx: &mut Cx, budget: &mut ImageBudget) {
     if !cx.has_global::<ImageCache>() {
         return;
@@ -408,6 +421,7 @@ fn refresh_textures(cx: &mut Cx, budget: &mut ImageBudget) {
         };
         if let Some(texture) = loaded {
             if image.texture.as_ref() != Some(&texture) {
+                discard_static_pixels_after_upload(cx, &texture);
                 if let Some((w, h)) = texture.get_format(cx).vec_width_height()
                     && w > 0
                     && h > 0
@@ -1535,6 +1549,9 @@ pub fn process_completed_decodes(cx: &mut Cx, actions: &Actions) {
                 {
                     let targets: Vec<_> = lease.owners.iter().filter(|owner| owner.avatar)
                         .filter_map(|owner| owner.widget.upgrade()).collect();
+                    // Opt in before the next draw submits this upload, even
+                    // when the periodic lease sweep has not run yet.
+                    discard_static_pixels_after_upload(cx, &texture);
                     for target in targets {
                         target.as_image().set_texture(cx, Some(texture.clone()));
                         target.redraw(cx);
@@ -1549,6 +1566,33 @@ pub fn process_completed_decodes(cx: &mut Cx, actions: &Actions) {
 mod completion_tests {
     use super::*;
     use std::cell::RefCell;
+    #[test]
+    fn immutable_images_keep_pixels_until_upload_and_exclude_animated_atlases() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let desktop = cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"));
+        for animated in [false, true] {
+            let mut buffer = image_cache::ImageBuffer::new(&[255; 8], 2, 1).unwrap();
+            if animated {
+                buffer.animation = Some(TextureAnimation {
+                    width: 1, height: 1, num_frames: 2, frame_delays: vec![0.1, 0.1],
+                });
+            }
+            let texture = buffer.into_new_texture(&mut cx);
+            discard_static_pixels_after_upload(&mut cx, &texture);
+            assert_eq!(texture.discards_cpu_after_upload(&cx), desktop && !animated);
+            let rebound = texture.clone();
+            match texture.get_format(&mut cx) {
+                TextureFormat::VecBGRAu8_32 { data, .. } | TextureFormat::VecMipBGRAu8_32 { data, .. } => {
+                    assert!(data.is_some(), "submission must still see upload data");
+                    if desktop && !animated { *data = None; } // simulate the HAL post-submit step
+                }
+                _ => panic!("expected a raster image"),
+            }
+            assert_eq!(rebound.get_format(&mut cx).vec_width_height(), Some((2, 1)));
+            assert_eq!(rebound.animation(&mut cx).is_some(), animated);
+        }
+    }
+
     #[test]
     fn avatar_completion_binds_only_live_owners() {
         for (retired, recycled) in [(false, false), (true, false), (false, true)] {
