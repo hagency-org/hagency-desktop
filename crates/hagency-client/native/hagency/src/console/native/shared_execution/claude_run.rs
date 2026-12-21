@@ -282,39 +282,14 @@ async fn work(
             })
             .await?;
     };
-    let plaintext_input = if !work.encrypted {
-        let context = active.wait(cancel, async {
-            // Only the exchanges are asked again (`Io::asked_again_renewed`); this host's
-            // record of the input is made once, so a refusal of its own decides: a
-            // context for another thread is refused at once.
-            let live = &live;
-            let item = &work;
-            let first = live.proof().await?;
-            live
-                .io
-                .asked_again_renewed(first.2.until, first, |held| held.2.lease.authority.epoch, || live.renewing(), || live.proof(), |(b, _, state)| async move {
-                    #[cfg(feature = "shared-budget-execution")]
-                    if live.authority.is_budget() {
-                        return super::budget_context_io::context(&b, item, state.lease.authority, state.until).await;
-                    }
-                    super::context_io::context(&b, item, state.lease.authority, state.until).await
-                })
-                .await
-        }).await.inspect_err(failed("work_context", "exchange"))?;
-        active.intake_unrenewed(cancel, async {
-            let (_, p, _) = live.proof().await?;
-            super::context_io::prepare(&live.registry, p, &work, context)
-                .await
-                .map(Some)
-        }).await.inspect_err(failed("work_context_store", "owner_host"))?
-    } else { None };
+    let plaintext_input = super::work_intake::plaintext(active, cancel, &work).await?;
     active.intake_unrenewed(cancel, async {
         let (_, proof, _) = live.proof().await?;
         session.attach(proof, work.clone(), process).await.map_err(store)
     }).await.inspect_err(failed("attach_session", "owner_host"))?;
     launch.bind_admitted_scope(&session).inspect_err(failed("bind_admitted_scope", "owner_host"))?;
     let mut history = active
-        .wait(cancel, async {
+        .wait_for_intake(cancel, async {
             let (b, _, _) = live.proof().await?;
             super::history::Reader::new(&live.io, &b, &work, plaintext_input.as_ref()).await
         })
@@ -322,24 +297,11 @@ async fn work(
     if let Some(reader) = &mut history {
         reader.use_native_compaction();
     }
-    let input = if work.encrypted {
-        let text = active.wait(cancel, async {
-            let (b, _, _) = live.proof().await?;
-            let mut text = super::e2ee::input(&live.io, &b, &work).await?;
-            if let Some(reader) = &mut history {
-                text = if session.is_resuming() { reader.followup_prompt(text) } else { reader.prompt(text).await };
-            }
-            Ok(text)
-        }).await.inspect_err(failed("encrypted_input", "matrix"))?;
-        active.intake_unrenewed(cancel, async {
-            let (_, proof, _) = live.proof().await?;
-            live.registry.prepare_shared_decrypted_input(proof, work.clone(), text).await.map_err(store)
-        }).await.inspect_err(failed("encrypted_input_store", "owner_host"))?
-    } else {
-        plaintext_input.ok_or_else(|| failure(409, "native_context_protocol_required"))?
-    };
+    let input = super::work_intake::input(
+        active, cancel, &work, plaintext_input, history.as_mut(), session.is_resuming(),
+    ).await?;
     let files = active
-        .wait(cancel, async {
+        .wait_for_intake(cancel, async {
             let (b, _, _) = live.proof().await?;
             super::files::Files::for_workspace(
                 &live.io,
@@ -359,7 +321,7 @@ async fn work(
             hagency_runtime::room_tools::RoomTools::history()
         };
         active
-            .wait(cancel, async {
+            .wait_for_intake(cancel, async {
                 process
                     .bind_room_tools(tools)
                     .await

@@ -146,40 +146,13 @@ async fn work(
         drop(turn);
         active.wait(cancel, async { tokio::time::sleep(Duration::from_millis(500)).await; Ok(()) }).await?;
     };
-    let plaintext_input = if !work.encrypted {
-        active.wait(cancel, async {
-            // Only the exchanges are asked again (`Io::asked_again_renewed`); this host's
-            // record of the input is made once, so a refusal of its own decides: a
-            // context for another thread is refused at once.
-            let live = &live;
-            let item = &work;
-            let first = live.proof().await?;
-            let (proof, context) = live
-                .io
-                .asked_again_renewed(first.2.until, first, |held| held.2.lease.authority.epoch, || live.renewing(), || live.proof(), |(b, proof, state)| async move {
-                    #[cfg(feature = "shared-budget-execution")]
-                    if live.authority.is_budget() {
-                        let context =
-                            super::budget_context_io::context(&b, item, state.lease.authority, state.until)
-                                .await?;
-                        return Ok((proof, context));
-                    }
-                    let context =
-                        super::context_io::context(&b, item, state.lease.authority, state.until).await?;
-                    Ok((proof, context))
-                })
-                .await?;
-            super::context_io::prepare(&live.registry, proof, item, context)
-                .await
-                .map(Some)
-        }).await?
-    } else { None };
-    active.wait(cancel, async {
+    let plaintext_input = super::work_intake::plaintext(active, cancel, &work).await?;
+    active.intake_unrenewed(cancel, async {
         let (_, proof, _) = live.proof().await?;
         session.attach(proof, work.clone(), process).await.map_err(store)
     }).await?;
     launch.bind_admitted_scope(&session)?;
-    let mut history = active.wait(cancel, async {
+    let mut history = active.wait_for_intake(cancel, async {
         let (b, _, _) = live.proof().await?;
         super::history::Reader::new(&live.io, &b, &work, plaintext_input.as_ref()).await
     }).await?;
@@ -193,27 +166,21 @@ async fn work(
         reader.use_native_compaction();
         reader.include_later();
     }
-    let input = active.wait(cancel, async {
-        let (b, _, _) = live.proof().await?;
-        if work.encrypted {
-            let mut text = super::e2ee::input(&live.io, &b, &work).await?;
-            if let Some(reader) = &mut history { text = reader.prompt(text).await; }
-            let (_, fresh, _) = live.proof().await?;
-            live.registry.prepare_shared_decrypted_input(fresh, work.clone(), text).await.map_err(store)
-        } else {
-            plaintext_input.ok_or_else(|| failure(409, "native_context_protocol_required"))
-        }
-    }).await?;
+    let input = super::work_intake::input(
+        active, cancel, &work, plaintext_input, history.as_mut(), false,
+    ).await?;
     let workspace = launch.workspace()?;
-    let files = active.wait(cancel, async {
+    let files = active.wait_for_intake(cancel, async {
         let (b, _, _) = live.proof().await?;
         super::files::Files::for_workspace(&live.io, &b, &work, &workspace, launch.policy.tools(), Some(&input)).await
     }).await?;
     let room_tools = history.as_ref().map(|_| if files.is_some() {
         hagency_runtime::room_tools::RoomTools::history_and_files()
     } else { hagency_runtime::room_tools::RoomTools::history() });
-    let (_, proof, _) = live.proof().await?;
-    let call = live.registry.prepare_shared_input_call(proof, work.clone(), input.clone()).await.map_err(store)?;
+    let call = active.intake_unrenewed(cancel, async {
+        let (_, proof, _) = live.proof().await?;
+        live.registry.prepare_shared_input_call(proof, work.clone(), input.clone()).await.map_err(store)
+    }).await?;
     let call_id = call.call_id.clone();
     let scope = hagency_agent_local::Scope {
         agent: live.authority.root().reserve_command.proposed_agent_id.clone(), binding: work.assignment_id.clone(),

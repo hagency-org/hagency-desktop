@@ -91,7 +91,7 @@ async fn renew(
     control: &SharedTextActivityControl,
     a: &mut Activity,
 ) -> Result<(), NativeError> {
-    let mut trace = io::RenewalTrace::new(a.lease.authority.epoch, a.until);
+    let mut trace = io::RenewalTrace::new(&a.lease.authority, a.until);
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).map_err(|_| failure(503, "native_random_unavailable"))?;
     let id = format!(

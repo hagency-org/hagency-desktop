@@ -461,65 +461,15 @@ async fn work(
             .await?;
     };
 
-    let plaintext_input = if !work.encrypted {
-        active
-            .wait(cancel, async {
-                let live = &live;
-                let item = &work;
-                let first = live.proof().await?;
-                let (proof, context) = live
-                    .io
-                    .asked_again_renewed(
-                        first.2.until,
-                        first,
-                        |held| held.2.lease.authority.epoch,
-                        || live.renewing(),
-                        || live.proof(),
-                        |(b, proof, state)| async move {
-                            #[cfg(feature = "shared-budget-execution")]
-                            if live.authority.is_budget() {
-                                let context = super::budget_context_io::context(
-                                    &b,
-                                    item,
-                                    state.lease.authority,
-                                    state.until,
-                                )
-                                .await?;
-                                return Ok((proof, context));
-                            }
-                            let context = super::context_io::context(
-                                &b,
-                                item,
-                                state.lease.authority,
-                                state.until,
-                            )
-                            .await?;
-                            Ok((proof, context))
-                        },
-                    )
-                    .await?;
-                super::context_io::prepare(&live.registry, proof, item, context)
-                    .await
-                    .map(Some)
-            })
-            .await?
-    } else {
-        None
-    };
-
-    active
-        .wait(cancel, async {
-            let (_, proof, _) = live.proof().await?;
-            session
-                .attach(proof, work.clone(), process)
-                .await
-                .map_err(store)
-        })
-        .await?;
+    let plaintext_input = super::work_intake::plaintext(active, cancel, &work).await?;
+    active.intake_unrenewed(cancel, async {
+        let (_, proof, _) = live.proof().await?;
+        session.attach(proof, work.clone(), process).await.map_err(store)
+    }).await?;
     launch.bind_admitted_scope(&session)?;
 
     let mut history = active
-        .wait(cancel, async {
+        .wait_for_intake(cancel, async {
             let (b, _, _) = live.proof().await?;
             super::history::Reader::new(&live.io, &b, &work, plaintext_input.as_ref()).await
         })
@@ -528,28 +478,12 @@ async fn work(
         reader.use_native_compaction();
         reader.include_later();
     }
-    let input = active
-        .wait(cancel, async {
-            let (b, _, _) = live.proof().await?;
-            if work.encrypted {
-                let mut text = super::e2ee::input(&live.io, &b, &work).await?;
-                if let Some(reader) = &mut history {
-                    text = reader.prompt(text).await;
-                }
-                let (_, fresh, _) = live.proof().await?;
-                live.registry
-                    .prepare_shared_decrypted_input(fresh, work.clone(), text)
-                    .await
-                    .map_err(store)
-            } else {
-                plaintext_input.ok_or_else(|| failure(409, "native_context_protocol_required"))
-            }
-        })
-        .await?;
-
+    let input = super::work_intake::input(
+        active, cancel, &work, plaintext_input, history.as_mut(), false,
+    ).await?;
     let workspace = launch.workspace()?;
     let files = active
-        .wait(cancel, async {
+        .wait_for_intake(cancel, async {
             let (b, _, _) = live.proof().await?;
             super::files::Files::for_workspace(
                 &live.io,
@@ -572,7 +506,7 @@ async fn work(
     // ACP setup can outlast an activity epoch, especially on a cold launch.
     // Poll the same initialization future while the owner renews its lease.
     let (room_bridge, acp_session_id) = active
-        .wait(cancel, async {
+        .wait_for_intake(cancel, async {
             let room_bridge = match room_tools {
                 Some(tools) if process.agent_capabilities().mcp_capabilities.http => Some(
                     antigravity_turn::RoomMcpBridge::new(tools)

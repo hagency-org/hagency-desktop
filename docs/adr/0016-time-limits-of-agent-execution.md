@@ -332,7 +332,11 @@ come to this:
    epoch just after accepting the acknowledgement. A transient failure
    keeps the renewal ID across backoff. Cancellation, a decided refusal or
    either lease deadline prevents further progress. The two local writes
-   still use one stable epoch. Final provider answers return immediately
+   still use one stable epoch. The same rule covers room context, history,
+   decryption and provider setup before the call. The local context or input
+   commit takes a fresh proof after the read. No renewal can move its epoch
+   during that write or while attaching a session or preparing the call.
+   Final provider answers return immediately
    so that a slow renewal cannot hide usage or a completed answer.
    Codex handles intake renewal between its exchanges.
 

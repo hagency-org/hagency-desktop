@@ -444,7 +444,7 @@ impl Active {
     async fn renew(&mut self) -> Result<(), NativeError> {
         let mut trace = {
             let held = self.live.lease.borrow();
-            io::RenewalTrace::new(held.lease.authority.epoch, held.until)
+            io::RenewalTrace::new(&held.lease.authority, held.until)
         };
         let (b, p, state) = self.live.proof().await?;
         if self.renewal.is_none() {
@@ -516,7 +516,7 @@ impl Active {
     ) -> Result<T, NativeError> {
         wait(self, cancel, future).await
     }
-    /// Poll, binding and ACK each lead to more work under this lease.
+    /// Intake and preparation each lead to more work under this lease.
     /// Settle a renewal that overlaps their success before the next step.
     /// A terminal provider answer still returns immediately via `wait`.
     pub async fn wait_for_intake<T>(
@@ -897,6 +897,30 @@ mod tests {
                 assert_eq!(error.code, expected);
                 assert_eq!(driver.here.load(Ordering::SeqCst), 1);
             }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn input_read_is_kept_and_committed_once_under_the_renewed_epoch() {
+            let (_send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::ZERO);
+            let here = driver.here.clone();
+            let writes = AtomicU32::new(0);
+            let read = async {
+                let epoch = here.load(Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok((epoch, String::from("original input")))
+            };
+            let (read_epoch, text) = wait_step(&mut driver, &mut cancel, read, Completion::SettleRenewal)
+                .await
+                .unwrap();
+            let committed = intake_unrenewed(&mut driver, &mut cancel, async {
+                writes.fetch_add(1, Ordering::SeqCst);
+                Ok((here.load(Ordering::SeqCst), text))
+            }).await.unwrap();
+            assert_eq!(read_epoch, 1);
+            assert_eq!(committed, (2, String::from("original input")));
+            assert_eq!(writes.load(Ordering::SeqCst), 1);
+            assert_eq!(driver.sends, 1);
         }
 
         #[tokio::test(start_paused = true)]

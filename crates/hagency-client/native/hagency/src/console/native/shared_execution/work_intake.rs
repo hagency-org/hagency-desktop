@@ -142,3 +142,93 @@ pub(super) async fn receive(
         .inspect_err(failed("work_ack", "exchange"))?;
     Ok(Some(work))
 }
+
+/// Take the context under the active epoch. Only the exchange can be
+/// retried. Commit the result once under a fresh, stable local proof.
+pub(super) async fn plaintext(
+    active: &mut Active,
+    cancel: &mut watch::Receiver<bool>,
+    item: &SharedWorkItem,
+) -> Result<Option<SharedPreparedInput>, NativeError> {
+    if item.encrypted {
+        return Ok(None);
+    }
+    let live = active.live.clone();
+    let context = active
+        .wait_for_intake(cancel, async {
+            let live = &live;
+            let first = live.proof().await?;
+            live.io
+                .asked_again_renewed(
+                    first.2.until,
+                    first,
+                    |held| held.2.lease.authority.epoch,
+                    || live.renewing(),
+                    || live.proof(),
+                    |(b, _, state)| async move {
+                        #[cfg(feature = "shared-budget-execution")]
+                        if live.authority.is_budget() {
+                            return super::budget_context_io::context(
+                                &b,
+                                item,
+                                state.lease.authority,
+                                state.until,
+                            )
+                            .await;
+                        }
+                        super::context_io::context(&b, item, state.lease.authority, state.until)
+                            .await
+                    },
+                )
+                .await
+        })
+        .await
+        .inspect_err(failed("work_context", "exchange"))?;
+    active
+        .intake_unrenewed(cancel, async {
+            let (_, proof, _) = live.proof().await?;
+            super::context_io::prepare(&live.registry, proof, item, context)
+                .await
+                .map(Some)
+        })
+        .await
+        .inspect_err(failed("work_context_store", "owner_host"))
+}
+
+/// Decryption and history reads can span epochs. Do not hold their proof
+/// across the wait or repeat the durable input write on a renewal retry.
+pub(super) async fn input(
+    active: &mut Active,
+    cancel: &mut watch::Receiver<bool>,
+    work: &SharedWorkItem,
+    plaintext: Option<SharedPreparedInput>,
+    history: Option<&mut history::Reader<history::Source>>,
+    resuming: bool,
+) -> Result<SharedPreparedInput, NativeError> {
+    if !work.encrypted {
+        return plaintext.ok_or_else(|| failure(409, "native_context_protocol_required"));
+    }
+    let live = active.live.clone();
+    let text = active
+        .wait_for_intake(cancel, async {
+            let (b, _, _) = live.proof().await?;
+            let text = super::e2ee::input(&live.io, &b, work).await?;
+            Ok(match history {
+                Some(reader) if resuming => reader.followup_prompt(text),
+                Some(reader) => reader.prompt(text).await,
+                None => text,
+            })
+        })
+        .await
+        .inspect_err(failed("encrypted_input", "matrix"))?;
+    active
+        .intake_unrenewed(cancel, async {
+            let (_, proof, _) = live.proof().await?;
+            live.registry
+                .prepare_shared_decrypted_input(proof, work.clone(), text)
+                .await
+                .map_err(store)
+        })
+        .await
+        .inspect_err(failed("encrypted_input_store", "owner_host"))
+}
