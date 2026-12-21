@@ -34,3 +34,25 @@ async fn unexpected_policy_reply_fails_setup_before_starting() {
         assert!(!server.1.load(std::sync::atomic::Ordering::Relaxed), "the Agent must not start");
     }
 }
+
+#[tokio::test]
+async fn configuration_reads_overlap_and_model_error_has_priority() {
+    struct Reads(tokio::sync::Barrier);
+    impl CommandExecutor for Reads {
+        fn execute(&self, command: Command) -> CommandFuture<'_> {
+            Box::pin(async move {
+                let code = match command {
+                    Command::Local { action: LocalAction::AgentModel, .. } => "model_failed",
+                    Command::Local { action: LocalAction::AgentPolicy, .. } => "policy_failed",
+                    _ => panic!("unexpected write"),
+                };
+                self.0.wait().await;
+                Err(failure(code))
+            })
+        }
+    }
+    let result = tokio::time::timeout(Duration::from_secs(2), configure(
+        &Reads(tokio::sync::Barrier::new(2)), "a", &spec(), "model", "credential",
+    )).await.unwrap();
+    assert_eq!(result.unwrap_err().code, "model_failed");
+}
