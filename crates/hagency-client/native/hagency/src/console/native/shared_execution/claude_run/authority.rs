@@ -878,25 +878,37 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn successful_ack_cannot_outlive_cancellation_or_the_held_lease() {
-            for stop in [false, true] {
-                let (send, mut cancel) = watch::channel(false);
-                let mut driver = Renewing::due_in(Duration::ZERO);
-                driver.until = Instant::now() + Duration::from_millis(100);
-                let ack = async {
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                    if stop {
-                        send.send(true).unwrap();
-                    }
-                    Ok(())
-                };
-                let error = wait_step(&mut driver, &mut cancel, ack, Completion::SettleRenewal)
-                    .await
-                    .unwrap_err();
-                let expected = if stop { "shared_execution_closed" } else { "shared_execution_expired" };
-                assert_eq!(error.code, expected);
-                assert_eq!(driver.here.load(Ordering::SeqCst), 1);
-            }
+        async fn cancellation_stops_an_ack_waiting_for_renewal() {
+            let (send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::ZERO);
+            let ack = async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                send.send(true).unwrap();
+                Ok(())
+            };
+            let error = wait_step(&mut driver, &mut cancel, ack, Completion::SettleRenewal)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "shared_execution_closed");
+            assert_eq!(driver.sends, 1);
+            assert_eq!(driver.here.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_saved_ack_cannot_outlive_the_held_lease() {
+            let (_send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::ZERO);
+            driver.until = tokio::time::Instant::now().into_std() + Duration::from_millis(100);
+            let ack = async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(())
+            };
+            let error = wait_step(&mut driver, &mut cancel, ack, Completion::SettleRenewal)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "shared_execution_expired");
+            assert_eq!(driver.sends, 1);
+            assert_eq!(driver.here.load(Ordering::SeqCst), 1);
         }
 
         #[tokio::test(start_paused = true)]
