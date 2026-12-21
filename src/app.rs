@@ -1685,6 +1685,9 @@ impl AppMain for App {
                 return;
             }
         }
+        if matches!(event, Event::Timer(_) | Event::Foreground) {
+            crate::profile::flush_cache_redraw(cx, event);
+        }
         crate::memory_budget::collect_images_if_due(cx);
         // Before anything is asked whether it may scroll.
         if matches!(event, Event::Scroll(_)) { crate::shared::scroll_blocks::release_undrawn(cx); }
