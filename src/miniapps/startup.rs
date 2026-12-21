@@ -1363,7 +1363,7 @@ host.request("fixture.pending",{},fn(result){ui.content.reply.set_text("original
         card.set_policy(&mut cx, Some(vec![]), Some(50_000_000));
         card.set_time_budget(&mut cx, Some(SYSTEM_APP_TIME_BUDGET));
         let harness = format!(
-            "{source}\nlet perf_probe_connect = fn(){{ A.connect() }}\nlet perf_probe_resources = fn(){{ A.navigate(\"resources\") }}\n"
+            "{source}\nA.defer_redraw=fn(done){{done()}}\nlet perf_probe_connect = fn(){{ A.connect() }}\nlet perf_probe_resources = fn(){{ A.navigate(\"resources\") }}\n"
         );
         card.set_text(&mut cx, &harness);
         assert!(hagency_root_installed(&card));
@@ -1561,6 +1561,7 @@ host.request("fixture.pending",{},fn(result){ui.content.reply.set_text("original
             assert!(instrumented.contains("let _connect_timers = []"));
             let harness = format!(
                 r#"{instrumented}
+A.defer_redraw=fn(done){{done()}}
 let cf_redraw = fn(){{ A.redraw() }}
 let cf_connect = fn(){{ A.connect() }}
 let cf_fire_last_timer = fn(){{
