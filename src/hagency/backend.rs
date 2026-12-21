@@ -88,7 +88,8 @@ pub(super) fn management_read(command: &Command) -> bool {
         | Command::RuntimeProvider {action: ProviderAction::Status | ProviderAction::Models, ..}
         | Command::Local {action: LocalAction::AgentModel | LocalAction::AgentPolicy
             | LocalAction::Policy | LocalAction::Runtime
-            | LocalAction::AgentServiceStatus | LocalAction::Approvals | LocalAction::IssueWatch, input: None, ..}
+            | LocalAction::AgentServiceStatus | LocalAction::Approvals | LocalAction::IssueWatch
+            | LocalAction::RoomRoles, input: None, ..}
     )
 }
 
@@ -1520,7 +1521,8 @@ mod tests {
             Command::Provider {action: ProviderAction::Models},
             Command::Binding {agent_id:"a".into(),binding_id:"b".into(),action:BindingAction::Status},
             Command::Local {agent_id:"a".into(),action:LocalAction::Runtime,input:None,binding_id:None,requester:None},
-            Command::Local {agent_id:"a".into(),action:LocalAction::IssueWatch,input:None,binding_id:None,requester:None}] {
+            Command::Local {agent_id:"a".into(),action:LocalAction::IssueWatch,input:None,binding_id:None,requester:None},
+            Command::Local {agent_id:"a".into(),action:LocalAction::RoomRoles,input:None,binding_id:None,requester:None}] {
             assert!(management_read(&command), "{command:?}");
         }
         for command in [Command::AssignAgentToCurrentDevice {agent_id:"a".into(),expected_generation:4}, Command::CreateAgent {input:serde_json::json!({})},
@@ -1536,7 +1538,8 @@ mod tests {
             Command::Local {agent_id:"a".into(),action:LocalAction::SaveAgentPolicy,input:None,binding_id:None,requester:None},
             Command::Local {agent_id:"a".into(),action:LocalAction::Decision {approval_id:"p".into()},input:None,binding_id:None,requester:None},
             Command::Local {agent_id:"a".into(),action:LocalAction::Runtime,input:Some(serde_json::json!({})),binding_id:None,requester:None},
-            Command::Local {agent_id:"a".into(),action:LocalAction::SaveIssueWatch,input:Some(serde_json::json!({})),binding_id:None,requester:None}] {
+            Command::Local {agent_id:"a".into(),action:LocalAction::SaveIssueWatch,input:Some(serde_json::json!({})),binding_id:None,requester:None},
+            Command::Local {agent_id:"a".into(),action:LocalAction::SaveRoomRole,input:Some(serde_json::json!({})),binding_id:None,requester:None}] {
             assert!(!management_read(&command), "{command:?}");
         }
     }

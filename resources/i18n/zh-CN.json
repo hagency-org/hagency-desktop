@@ -3846,5 +3846,7 @@
   "Setting up": "创建中",
   "Setup failed": "创建失败",
   "Created": "已创建",
-  "Recreate": "重新创建"
+  "Recreate": "重新创建",
+  "Read standing room roles saved for your local agent on this device": "读取本机上为本地 Agent 保存的房间常驻角色",
+  "Edit or clear standing room roles saved for your local agent on this device": "编辑或清除本机上为本地 Agent 保存的房间常驻角色"
 }

@@ -70,9 +70,10 @@ let {who_people=nil}=H
 if who_people==nil {who_people={rid:"" known:[] knownState:"idle" query:"" found:[] exact:nil state:"idle" epoch:0}}
 H.who_people=who_people
 let {local_list_epoch=0}=H H.local_list_epoch=local_list_epoch
-let {local_list=nil,local_status=nil,local_pending="",local_confirm="",local_error="",local_discard="",local_models=nil,local_model_current=nil,local_model_epoch=0,local_after="",local_effort_note="",bar_past=false,local_epoch=0,local_failure="",local_failure_reason="",local_failure_code="",local_kept=nil,local_rechecked=false,local_poll_armed=false,local_list_sig=""}=H
+let {local_list=nil,local_status=nil,local_pending="",local_confirm="",local_error="",local_discard="",local_models=nil,local_model_current=nil,local_model_epoch=0,local_after="",local_effort_note="",bar_past=false,local_epoch=0,local_failure="",local_failure_reason="",local_failure_code="",local_kept=nil,local_rechecked=false,local_poll_armed=false,local_list_sig="",local_roles=nil,local_roles_epoch=0,local_roles_error="",local_roles_notice="",local_role_draft=nil,local_roles_saving=false}=H
 H.local_list=local_list H.local_status=local_status H.local_pending=local_pending H.local_confirm=local_confirm H.local_error=local_error H.local_discard=local_discard H.local_models=local_models H.local_model_current=local_model_current H.local_model_epoch=local_model_epoch
 H.local_after=local_after H.local_effort_note=local_effort_note H.bar_past=bar_past H.local_epoch=local_epoch H.local_failure=local_failure H.local_failure_reason=local_failure_reason H.local_failure_code=local_failure_code H.local_kept=local_kept H.local_rechecked=local_rechecked H.local_poll_armed=local_poll_armed H.local_list_sig=local_list_sig
+H.local_roles=local_roles H.local_roles_epoch=local_roles_epoch H.local_roles_error=local_roles_error H.local_roles_notice=local_roles_notice H.local_role_draft=local_role_draft H.local_roles_saving=local_roles_saving
 let {account_detail=nil,account_id="",account_resource_after=nil}=H
 H.account_detail=account_detail H.account_id=account_id H.account_resource_after=account_resource_after
 let {enrollment_draft=nil}=H
@@ -3123,9 +3124,10 @@ A.open_personal_agent = fn(id){
 }
 A.open_personal_agent_page = fn(id){
     if H.busy {return}
-    if H.personal_id != id {H.personal_result=nil H.personal_observed=nil H.personal_config.result=nil H.personal_detail=nil H.local_status=nil H.local_models=nil H.local_model_current=nil}
+    if H.personal_id != id {H.personal_result=nil H.personal_observed=nil H.personal_config.result=nil H.personal_detail=nil H.local_status=nil H.local_models=nil H.local_model_current=nil H.local_roles=nil H.local_role_draft=nil H.local_roles_error="" H.local_roles_notice=""}
     H.personal_id=id H.page="personal_agent" H.personal_mode="detail" H.personal_draft=nil
     A.local_status_load(id)
+    A.local_roles_load(id)
     A.request("hagency.personal_agents.get",{id:id},fn(data){
         if data.protocol != "hagency-personal-settings-v1" || data.agent.id != id {H.notice=A.personal_reason("personal_agent_settings_invalid") return}
         H.personal_detail=data
@@ -9566,6 +9568,65 @@ A.local_status_read=fn(item,epoch,tries,round,next){
         if next!=nil {next()}
     })
 }
+A.local_roles_load=fn(id){
+    H.local_roles_epoch+=1 let roles_epoch=H.local_roles_epoch
+    H.local_roles_error=""
+    host.request("hagency.personal_agents.room_roles.list",{id:id},fn(r){
+        if H.personal_id!=id || H.local_roles_epoch!=roles_epoch {return}
+        if r.is_ok {H.local_roles=r.data H.local_roles_error=""} else {H.local_roles_error=r.error}
+        A.redraw()
+    })
+}
+A.local_roles_open=fn(){
+    H.personal_mode="roles" H.local_role_draft=nil H.local_roles_error="" H.local_roles_notice=""
+    A.local_roles_load(H.personal_id)
+    A.redraw()
+}
+A.local_role_edit_open=fn(roomId,roomName,text,hadExisting){
+    H.local_role_draft={roomId:roomId roomName:roomName text:text hadExisting:hadExisting}
+    H.local_roles_error="" H.local_roles_notice=""
+    H.personal_mode="role_edit"
+    A.redraw()
+}
+A.local_role_has_owner=fn(roomId){
+    if H.local_roles==nil {return false}
+    for r in H.local_roles.roles {if r.roomId==roomId && r.isOwner {return true}}
+    return false
+}
+A.local_role_error_text=fn(code){
+    if code=="invalid_room_role" {return A.t("Room role must be at most 2000 bytes without NUL characters.","\u623f\u95f4\u89d2\u8272\u4e0d\u80fd\u8d85\u8fc7 2000 \u5b57\u8282\u4e14\u4e0d\u80fd\u5305\u542b\u7a7a\u5b57\u7b26\u3002")}
+    if code=="room_role_room_unknown" {return A.t("This room is not linked to this Agent.","\u8be5\u623f\u95f4\u672a\u7ed1\u5b9a\u5230\u6b64 Agent\u3002")}
+    if code=="personal_agent_not_on_this_device" {return A.t("Room roles are stored on the Agent's execution device and must be edited there.","\u623f\u95f4\u89d2\u8272\u4fdd\u5b58\u5728 Agent \u7684\u6267\u884c\u8bbe\u5907\u4e0a\uff0c\u8bf7\u5728\u8be5\u8bbe\u5907\u4e0a\u4fee\u6539\u3002")}
+    return A.local_reason(code)
+}
+A.local_role_save_req=fn(roomId,givenBy,text){
+    if H.local_roles_saving {return}
+    let id=H.personal_id
+    let args=if givenBy!="" {{id:id roomId:roomId givenBy:givenBy role:text}} else {{id:id roomId:roomId role:text}}
+    H.local_roles_saving=true H.local_roles_error="" H.local_roles_notice="" A.redraw()
+    host.request("hagency.personal_agents.room_roles.save",args,fn(r){
+        H.local_roles_saving=false
+        if H.personal_id!=id {A.redraw() return}
+        if r.is_ok {
+            H.local_roles=r.data
+            H.local_role_draft=nil
+            H.personal_mode="roles"
+            H.local_roles_notice=if text=="" {A.t("Role cleared. Takes effect on the next turn.","\u89d2\u8272\u5df2\u6e05\u9664\uff0c\u4e0b\u4e00\u8f6e\u5bf9\u8bdd\u7acb\u5373\u751f\u6548\u3002")} else {A.t("Role saved. Takes effect on the next turn.","\u89d2\u8272\u5df2\u4fdd\u5b58\uff0c\u4e0b\u4e00\u8f6e\u5bf9\u8bdd\u7acb\u5373\u751f\u6548\u3002")}
+        } else {
+            H.local_roles_error=r.error
+        }
+        A.redraw()
+    })
+}
+A.local_role_save=fn(){
+    let d=H.local_role_draft
+    if d==nil || H.local_roles_saving {return}
+    A.local_role_save_req(d.roomId,"",d.text)
+}
+A.local_role_clear=fn(roomId,givenBy){
+    if H.local_roles_saving {return}
+    A.local_role_save_req(roomId,givenBy,"")
+}
 A.local_status_load=fn(id){
     H.local_confirm="" H.local_error="" H.local_discard=""
     H.local_model_epoch+=1 let model_epoch=H.local_model_epoch
@@ -9843,6 +9904,8 @@ A.page_bar_mode=fn(){
     if H.personal_mode=="edit" {return "edit"}
     if H.personal_mode=="review" {return "review"}
     if H.personal_mode=="observe_review" {return "observe"}
+    if H.personal_mode=="roles" {return "roles"}
+    if H.personal_mode=="role_edit" {return "role_edit"}
     return "detail"
 }
 // The compact title stays centred and clear of the back label, however long that is.
@@ -9868,6 +9931,8 @@ A.page_bar_title=fn(){
     if mode=="resource_create" {return A.t("Another Pool","再建一个资源池")}
     if mode=="edit" {return A.t("Limits and Approvals","额度与审批")}
     if mode=="review" {return A.t("Review Changes","确认修改")}
+    if mode=="roles" {return A.t("Room Roles","\u623f\u95f4\u89d2\u8272")}
+    if mode=="role_edit" {return A.t("Edit Room Role","\u7f16\u8f91\u623f\u95f4\u89d2\u8272")}
     if mode=="observe" {return A.t("Sync Settings","同步设置")}
     // Detail pages keep their title in the navigation bar to leave room for work.
     if mode=="detail" && H.bar_past && H.personal_detail!=nil {return H.personal_detail.agent.displayName}
@@ -17434,6 +17499,16 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                                 mod.widgets.HagencyChevron{}
                             }
                         }
+                        mod.widgets.HagencyListDivider{}
+                        mod.widgets.HagencyListRow{
+                            local_room_roles := mod.widgets.HagencyListTap{enabled:!H.busy && !alert on_click: || A.local_roles_open()}
+                            mod.widgets.HagencyListBody{
+                                mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_WARNING_FG mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.adjust}}
+                                mod.widgets.HagencyListTitle{text:A.t("Room Roles","\u623f\u95f4\u89d2\u8272")}
+                                mod.widgets.HagencyListValue{text:if H.local_roles==nil {""} else if H.local_roles.roles.len()==0 {A.t("None","\u65e0")} else {""+H.local_roles.roles.len()}}
+                                mod.widgets.HagencyChevron{}
+                            }
+                        }
                     }
                     mod.widgets.HagencyListNote{text:if st==nil {""} else if chat==nil {A.t("The private chat isn’t set up yet.","私聊尚未建立。")} else if encrypted {A.t("Only your devices and this Agent’s device can read the private chat.","只有你的设备和此 Agent 的设备能读取私聊内容。")} else {A.t("The private chat isn’t encrypted. Once on, only your devices and this Agent’s device can read it, and it can’t be turned off.","私聊目前未加密。开启后，只有你的设备和此 Agent 的设备能读取，且无法再关闭。")}}
 
@@ -17576,6 +17651,67 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                         }
                         mod.widgets.HagencyListNote{text:A.t("A retired Agent permanently stops serving every room.","停用后，此 Agent 将永久停止在所有房间中的服务。")}
                     }
+                }}
+
+                else if H.personal_mode == "roles" {View{width:Fill height:Fit flow:Down spacing:8 padding:Inset{top:6}
+                    let can_edit_roles=st!=nil && st.here && retired=="" && !H.local_roles_saving
+                    if H.local_roles_error!="" {mod.widgets.HagencyListNote{text:A.local_role_error_text(H.local_roles_error) draw_text.color:mod.widgets.RINX_DANGER_FG}}
+                    if H.local_roles_notice!="" {mod.widgets.HagencyListNote{text:H.local_roles_notice draw_text.color:mod.widgets.RINX_SUCCESS_FG}}
+                    if st!=nil && !st.here {mod.widgets.HagencyListNote{text:A.t("Standing room roles are sealed on this Agent's execution device. Open Hagency there to view or edit them.","\u5e38\u9a7b\u623f\u95f4\u89d2\u8272\u52a0\u5bc6\u4fdd\u5b58\u5728\u6b64 Agent \u7684\u6267\u884c\u8bbe\u5907\u4e0a\uff0c\u8bf7\u5728\u8be5\u8bbe\u5907\u4e0a\u67e5\u770b\u6216\u4fee\u6539\u3002")}}
+                    mod.widgets.HagencyListLabel{text:A.t("SAVED ROOM ROLES","\u5df2\u4fdd\u5b58\u7684\u623f\u95f4\u89d2\u8272")}
+                    mod.widgets.HagencyList{
+                        if H.local_roles==nil {mod.widgets.HagencyListRow{mod.widgets.HagencyListBody{mod.widgets.HagencyListValue{text:if H.local_roles_error!="" {A.t("Couldn't load room roles.","\u6682\u65f6\u65e0\u6cd5\u8bfb\u53d6\u623f\u95f4\u89d2\u8272\u3002")} else {A.t("Loading\u2026","\u6b63\u5728\u8bfb\u53d6\u2026")}}}}}
+                        if H.local_roles!=nil && H.local_roles.roles.len()==0 {mod.widgets.HagencyListRow{mod.widgets.HagencyListBody{mod.widgets.HagencyListValue{text:A.t("No standing room roles saved yet.","\u5c1a\u672a\u4fdd\u5b58\u4efb\u4f55\u623f\u95f4\u5e38\u9a7b\u89d2\u8272\u3002")}}}}
+                        if H.local_roles!=nil {for index r in H.local_roles.roles {View{width:Fill height:Fit flow:Down
+                            if index>0 {mod.widgets.HagencyListDivider{margin:Inset{left:14}}}
+                            View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{left:14 right:14 top:12 bottom:12}
+                                mod.widgets.HagencyListTitle{text:r.roomName}
+                                mod.widgets.HagencyListSubtitle{text:A.t("Set by ","\u8bbe\u7f6e\u8005\uff1a")+r.givenBy+" \u00b7 "+if r.isOwner {A.t("Every conversation in this room","\u6b64\u623f\u95f4\u6240\u6709\u5bf9\u8bdd")} else {A.t("This member's conversations only","\u4ec5\u6b64\u6210\u5458\u7684\u5bf9\u8bdd")}+if r.savedAtLocal!="" {" \u00b7 "+r.savedAtLocal} else {""}}
+                                mod.widgets.HagencyCopy{text:r.role}
+                                if can_edit_roles {mod.widgets.HagencyActions{
+                                    if r.isOwner {room_role_edit_btn := mod.widgets.HagencyButton{text:A.t("Edit","\u7f16\u8f91") enabled:!H.local_roles_saving on_click: || A.local_role_edit_open(r.roomId,r.roomName,r.role,true)}}
+                                    room_role_clear_btn := mod.widgets.HagencyButton{text:A.t("Clear","\u6e05\u9664") enabled:!H.local_roles_saving on_click: || A.local_role_clear(r.roomId,r.givenBy)}
+                                }}
+                            }
+                        }}}
+                    }
+                    mod.widgets.HagencyListNote{text:A.t("Saved roles are injected before every request in that room. Clearing or editing a role takes effect on the next turn.","\u5df2\u4fdd\u5b58\u7684\u89d2\u8272\u4f1a\u5728\u8be5\u623f\u95f4\u7684\u6bcf\u6b21\u8bf7\u6c42\u524d\u6ce8\u5165\u3002\u6e05\u9664\u6216\u4fee\u6539\u540e\u5c06\u5728\u4e0b\u4e00\u8f6e\u5bf9\u8bdd\u7acb\u5373\u751f\u6548\u3002")}
+                    if can_edit_roles && H.local_roles!=nil && H.local_roles.rooms.len()>0 {View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{top:6}
+                        mod.widgets.HagencyListLabel{text:A.t("BOUND ROOMS","\u5df2\u7ed1\u5b9a\u623f\u95f4")}
+                        mod.widgets.HagencyList{
+                            for index rm in H.local_roles.rooms {View{width:Fill height:Fit flow:Down
+                                if index>0 {mod.widgets.HagencyListDivider{margin:Inset{left:14}}}
+                                mod.widgets.HagencyListRow{
+                                    room_role_add := mod.widgets.HagencyListTap{enabled:!H.local_roles_saving on_click: || {
+                                        let existing="" let had=false
+                                        for r in H.local_roles.roles {if r.roomId==rm.roomId && r.isOwner {existing=r.role had=true}}
+                                        A.local_role_edit_open(rm.roomId,rm.name,existing,had)
+                                    }}
+                                    mod.widgets.HagencyListBody{
+                                        mod.widgets.HagencyListTitle{text:rm.name}
+                                        mod.widgets.HagencyListValue{text:if A.local_role_has_owner(rm.roomId) {A.t("Edit owner role","\u7f16\u8f91\u5168\u5c40\u89d2\u8272")} else {A.t("Set owner role","\u8bbe\u7f6e\u5168\u5c40\u89d2\u8272")}}
+                                        mod.widgets.HagencyChevron{}
+                                    }
+                                }
+                            }}
+                        }
+                    }}
+                }}
+
+                else if H.personal_mode == "role_edit" && H.local_role_draft != nil {View{width:Fill height:Fit flow:Down spacing:8 padding:Inset{top:6}
+                    let d=H.local_role_draft
+                    if H.local_roles_error!="" {mod.widgets.HagencyListNote{text:A.local_role_error_text(H.local_roles_error) draw_text.color:mod.widgets.RINX_DANGER_FG}}
+                    mod.widgets.HagencyListLabel{text:d.roomName}
+                    mod.widgets.HagencyList{View{width:Fill height:Fit flow:Down spacing:10 padding:14
+                        mod.widgets.HagencyListSubtitle{text:A.t("Standing role for every conversation in this room (up to 2000 bytes; leave empty to clear).","\u6b64\u623f\u95f4\u6240\u6709\u5bf9\u8bdd\u7684\u5e38\u9a7b\u89d2\u8272\uff08\u6700\u591a 2000 \u5b57\u8282\uff1b\u7559\u7a7a\u5219\u6e05\u9664\uff09\u3002")}
+                        personal_role_input := mod.widgets.HagencyInput{height:140 is_multiline:true text:d.text empty_text:A.t("Describe this Agent's standing role in this room","\u63cf\u8ff0\u6b64 Agent \u5728\u8be5\u623f\u95f4\u4e2d\u7684\u5e38\u9a7b\u89d2\u8272") on_change:|text|{d.text=text}}
+                    }}
+                    if d.hadExisting {View{width:Fill height:Fit padding:Inset{top:10}
+                        mod.widgets.HagencyList{mod.widgets.HagencyListRow{
+                            personal_role_clear_confirm := mod.widgets.HagencyListTap{enabled:!H.local_roles_saving on_click: || A.local_role_clear(d.roomId,"")}
+                            View{width:Fill height:Fill align:Align{x:0.5 y:0.5} mod.widgets.HagencyDangerText{text:A.t("Clear Standing Role","\u6e05\u9664\u5e38\u9a7b\u89d2\u8272")}}
+                        }}
+                    }}
                 }}
 
                 else if H.personal_mode == "observe_review" && H.personal_draft != nil {View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{top:6}
@@ -19721,6 +19857,8 @@ shell := View{width:Fill height:Fill flow:Down spacing:6
                     if mode=="edit" {View{width:Fit height:Fit personal_edit_cancel := mod.widgets.HagencyBarText{text:A.t("Cancel","取消") enabled:!H.busy && H.local_discard=="" && H.local_confirm=="" on_click: || A.local_cancel_edit()}}}
                     if mode=="review" {View{width:Fit height:Fit personal_review_back := mod.widgets.HagencyBackLink{text:A.t("Edit","修改") enabled:!H.busy && H.local_discard=="" && H.local_confirm=="" on_click: || {H.personal_mode="edit" A.redraw()}}}}
                     if mode=="observe" {View{width:Fit height:Fit personal_observe_cancel := mod.widgets.HagencyBarText{text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.personal_mode="detail" H.personal_draft=nil A.redraw()}}}}
+                    if mode=="roles" {View{width:Fit height:Fit personal_roles_back := mod.widgets.HagencyBackLink{text:A.t("Back","\u8fd4\u56de") enabled:!H.local_roles_saving on_click: || {H.personal_mode="detail" H.local_role_draft=nil H.local_roles_error="" H.local_roles_notice="" A.redraw()}}}}
+                    if mode=="role_edit" {View{width:Fit height:Fit personal_role_edit_cancel := mod.widgets.HagencyBarText{text:A.t("Cancel","\u53d6\u6d88") enabled:!H.local_roles_saving on_click: || {H.personal_mode="roles" H.local_role_draft=nil H.local_roles_error="" A.redraw()}}}}
                     if mode=="model" {View{width:Fit height:Fit personal_model_back := mod.widgets.HagencyBarText{text:A.t("Cancel","取消") enabled:!H.busy && H.local_discard=="" && H.local_confirm=="" on_click: || A.local_cancel_model()}}}
                     if mode=="connect" {View{width:Fit height:Fit wizard_back := mod.widgets.HagencyBackLink{text:A.wizard_back_label() enabled:!H.busy && H.command==nil on_click: || A.wizard_leave()}}}
                     if mode=="sub" {View{width:Fit height:Fit sub_back := mod.widgets.HagencyBackLink{text:A.sub_back_label() enabled:A.nav_free() && A.sub_back_enabled() on_click: || {A.read_cancel() A.sub_back()}}}}
@@ -19739,6 +19877,8 @@ shell := View{width:Fill height:Fill flow:Down spacing:6
                     if mode=="resource_edit" {View{width:Fit height:Fit resource_config_review := mod.widgets.HagencyBarDone{text:A.t("Save","保存") enabled:!H.busy && H.command==nil on_click: || A.submit_resource_configuration()}}}
                     if mode=="resource_create" {View{width:Fit height:Fit resource_create_review := mod.widgets.HagencyBarDone{text:A.t("Create","创建") enabled:!H.busy && H.command==nil on_click: || A.submit_resource_creation()}}}
                     if mode=="observe" {View{width:Fit height:Fit personal_observe_submit := mod.widgets.HagencyBarDone{text:A.t("Sync","同步") enabled:!H.busy && H.command == nil on_click: || A.submit_personal_observation()}}}
+                    if mode=="roles" {View{width:Fit height:Fit personal_roles_refresh := mod.widgets.HagencyIconButton{enabled:!H.local_roles_saving draw_icon.svg:mod.rinx_icons.refresh on_click: || A.local_roles_load(H.personal_id)}}}
+                    if mode=="role_edit" {View{width:Fit height:Fit personal_role_edit_save := mod.widgets.HagencyBarDone{text:A.t("Save","\u4fdd\u5b58") enabled:!H.local_roles_saving && H.local_role_draft!=nil on_click: || A.local_role_save()}}}
                     if mode=="model" {View{width:Fit height:Fit personal_model_submit := mod.widgets.HagencyBarDone{text:A.t("Save","保存") enabled:!H.busy && H.local_discard=="" && H.local_confirm=="" && H.command==nil && A.personal_model_valid() && A.local_model_changed() on_click: || A.submit_personal_model()}}}
                 }
             }

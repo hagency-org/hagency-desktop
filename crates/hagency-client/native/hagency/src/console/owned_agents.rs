@@ -20,6 +20,7 @@ mod earlier_archive;
 mod issue_watch;
 #[cfg(test)]
 mod profile_directory_tests;
+mod room_roles;
 
 pub(super) fn router() -> Router {
     Router::with_path("owned-agents")
@@ -949,6 +950,9 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
         }
         if parts.len() == 2 && parts[1] == "issue-watch" {
             return issue_watch::handle(req, depot, agent).await;
+        }
+        if parts.len() == 2 && parts[1] == "room-roles" {
+            return room_roles::handle(req, depot, agent).await;
         }
         if parts.len() == 2 && ["agent-policy", "agent-model-profile"].contains(&parts[1]) {
             let reply = checked_agent(req, depot, &agent, method != Method::GET).await?;

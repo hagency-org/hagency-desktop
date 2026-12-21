@@ -206,6 +206,7 @@ fn is_cacheable_read(service: &str) -> bool {
             | "hagency.personal_agents.list"
             | "hagency.personal_agents.get"
             | "hagency.personal_agents.status"
+            | "hagency.personal_agents.room_roles.list"
             | "hagency.personal_agents.model.choices"
             | "hagency.inbox.list"
             | "hagency.inbox.get"

@@ -12,11 +12,14 @@ pub(super) const STATUS: &str = "hagency.personal_agents.status";
 pub(super) const SERVICE: &str = "hagency.personal_agents.service";
 pub(super) const CHAT_OPEN: &str = "hagency.personal_agents.chat.open";
 pub(super) const CHAT_ENCRYPT: &str = "hagency.personal_agents.chat.encrypt";
+pub(super) const ROOM_ROLES_LIST: &str = "hagency.personal_agents.room_roles.list";
+pub(super) const ROOM_ROLES_SAVE: &str = "hagency.personal_agents.room_roles.save";
+const MAX_ROOM_ROLE_BYTES: usize = 2000;
 pub(super) fn permissions(service: &str) -> &'static [ManagementPermission] {
     use ManagementPermission::*;
     match service {
-        STATUS => &[ReadPersonalAgentSettings],
-        SERVICE | CHAT_OPEN | CHAT_ENCRYPT => &[ReadPersonalAgentSettings, EditPersonalAgentPolicy],
+        STATUS | ROOM_ROLES_LIST => &[ReadPersonalAgentSettings],
+        SERVICE | CHAT_OPEN | CHAT_ENCRYPT | ROOM_ROLES_SAVE => &[ReadPersonalAgentSettings, EditPersonalAgentPolicy],
         _ => &[],
     }
 }
@@ -26,14 +29,42 @@ struct SetService {
     id: String,
     running: bool,
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SaveRoomRole {
+    id: String,
+    room_id: String,
+    #[serde(default)]
+    given_by: Option<String>,
+    role: String,
+}
 pub(super) enum Call {
     Status(String),
     Service(String, bool),
     ChatOpen(String),
     ChatEncrypt(String),
+    RoomRolesList(String),
+    RoomRolesSave {
+        id: String,
+        room_id: String,
+        given_by: Option<String>,
+        role: String,
+    },
 }
 fn agent_id(id: &str) -> Result<(), String> {
     if (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        Ok(())
+    } else {
+        Err("invalid_management_arguments".into())
+    }
+}
+fn matrix_id(value: &str, sigil: char) -> Result<(), String> {
+    let valid = value.starts_with(sigil)
+        && value.len() <= 255
+        && value.contains(':')
+        && !value.chars().any(char::is_control)
+        && !value.chars().any(char::is_whitespace);
+    if valid {
         Ok(())
     } else {
         Err("invalid_management_arguments".into())
@@ -48,10 +79,33 @@ pub(super) fn parse_call(service: &str, args: Value) -> Result<Option<Call>, Str
         }
         CHAT_OPEN => Call::ChatOpen(parse::<Id>(args)?.id),
         CHAT_ENCRYPT => Call::ChatEncrypt(parse::<Id>(args)?.id),
+        ROOM_ROLES_LIST => Call::RoomRolesList(parse::<Id>(args)?.id),
+        ROOM_ROLES_SAVE => {
+            let input: SaveRoomRole = parse(args)?;
+            matrix_id(&input.room_id, '!')?;
+            if let Some(by) = input.given_by.as_deref() {
+                matrix_id(by, '@')?;
+            }
+            let trimmed = input.role.trim();
+            if trimmed.len() > MAX_ROOM_ROLE_BYTES || trimmed.contains('\0') {
+                return Err("invalid_room_role".into());
+            }
+            Call::RoomRolesSave {
+                id: input.id,
+                room_id: input.room_id,
+                given_by: input.given_by,
+                role: trimmed.to_owned(),
+            }
+        }
         _ => return Ok(None),
     };
     match &call {
-        Call::Status(id) | Call::Service(id, _) | Call::ChatOpen(id) | Call::ChatEncrypt(id) => agent_id(id)?,
+        Call::Status(id)
+        | Call::Service(id, _)
+        | Call::ChatOpen(id)
+        | Call::ChatEncrypt(id)
+        | Call::RoomRolesList(id)
+        | Call::RoomRolesSave { id, .. } => agent_id(id)?,
     }
     Ok(Some(call))
 }
@@ -331,10 +385,157 @@ async fn status(account: &str, id: &str) -> Result<Value, String> {
     Ok(json!({"agentId": id, "agentState": agent.state, "here": agent.here, "deviceName": agent.device_name, "service": {"state": state, "detail": detail}, "chat": chat, "rooms": rooms, "resetLocalTime": reset}))
 }
 
+fn format_saved_local(unix_seconds: i64) -> String {
+    chrono::DateTime::from_timestamp(unix_seconds, 0)
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+fn enrich_room_roles(id: &str, agent: &Agent, raw: &Value) -> Value {
+    let client = crate::sliding_sync::get_client();
+    let resolve_room_name = |room_id: &str| -> String {
+        matrix_sdk::ruma::OwnedRoomId::try_from(room_id)
+            .ok()
+            .and_then(|rid| client.as_ref().and_then(|c| c.get_room(&rid)))
+            .map(|room| room_name(&room))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| room_id.to_owned())
+    };
+    let mut binding_by_room = std::collections::BTreeMap::new();
+    let mut rooms = Vec::new();
+    for b in &agent.bindings {
+        if text(b, "scopeKind") == "owner_direct" {
+            continue;
+        }
+        let room_id = text(b, "roomId");
+        if room_id.is_empty() {
+            continue;
+        }
+        let binding_id = text(b, "id");
+        binding_by_room.insert(room_id.to_owned(), binding_id.to_owned());
+        rooms.push(json!({
+            "id": binding_id,
+            "roomId": room_id,
+            "name": resolve_room_name(room_id),
+            "state": text(b, "state"),
+        }));
+    }
+    let roles: Vec<Value> = raw["roles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| {
+            let room_id = text(item, "roomId");
+            let saved_unix = item["savedUnixSeconds"].as_i64().unwrap_or(0);
+            json!({
+                "roomId": room_id,
+                "bindingId": binding_by_room.get(room_id).cloned().unwrap_or_default(),
+                "roomName": resolve_room_name(room_id),
+                "givenBy": text(item, "givenBy"),
+                "isOwner": item["isOwner"].as_bool().unwrap_or(false),
+                "appliesTo": text(item, "appliesTo"),
+                "savedUnixSeconds": saved_unix,
+                "savedAtLocal": format_saved_local(saved_unix),
+                "role": text(item, "role"),
+            })
+        })
+        .collect();
+    json!({
+        "agentId": id,
+        "here": agent.here,
+        "deviceName": agent.device_name,
+        "ownerMxid": text(raw, "ownerMxid"),
+        "maxBytes": raw["maxBytes"].as_u64().unwrap_or(MAX_ROOM_ROLE_BYTES as u64),
+        "roles": roles,
+        "rooms": rooms,
+    })
+}
+
+async fn room_roles_list(account: &str, id: &str) -> Result<Value, String> {
+    let service = service_for(account)?;
+    let agent = agent(&service, id).await?;
+    if !agent.here {
+        return Ok(enrich_room_roles(id, &agent, &json!({"roles": [], "maxBytes": MAX_ROOM_ROLE_BYTES})));
+    }
+    let raw = service
+        .execute(Command::Local {
+            agent_id: id.into(),
+            action: LocalAction::RoomRoles,
+            input: None,
+            binding_id: None,
+            requester: None,
+        })
+        .await?;
+    Ok(enrich_room_roles(id, &agent, &raw))
+}
+
+async fn room_roles_save(
+    account: &str,
+    id: &str,
+    room_id: String,
+    given_by: Option<String>,
+    role: String,
+) -> Result<Value, String> {
+    let service = service_for(account)?;
+    let agent = agent(&service, id).await?;
+    if !agent.here {
+        return Err("personal_agent_not_on_this_device".into());
+    }
+    let current = service
+        .execute(Command::Local {
+            agent_id: id.into(),
+            action: LocalAction::RoomRoles,
+            input: None,
+            binding_id: None,
+            requester: None,
+        })
+        .await?;
+    let owner_mxid = text(&current, "ownerMxid");
+    let known_in_bindings = agent
+        .bindings
+        .iter()
+        .any(|b| text(b, "roomId") == room_id);
+    let known_in_saved = current["roles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|r| text(r, "roomId") == room_id);
+    if !known_in_bindings && !known_in_saved {
+        return Err("room_role_room_unknown".into());
+    }
+    if let Some(by) = given_by.as_deref()
+        && by != owner_mxid
+        && !role.is_empty()
+    {
+        return Err("invalid_management_arguments".into());
+    }
+    let mut payload = json!({
+        "roomId": room_id,
+        "role": role,
+    });
+    if let Some(by) = given_by {
+        payload["givenBy"] = json!(by);
+    }
+    let updated = service
+        .execute(Command::Local {
+            agent_id: id.into(),
+            action: LocalAction::SaveRoomRole,
+            input: Some(payload),
+            binding_id: None,
+            requester: None,
+        })
+        .await?;
+    Ok(enrich_room_roles(id, &agent, &updated))
+}
+
 impl Call {
     pub(super) async fn execute(self, account: &str) -> Result<Value, String> {
         match self {
             Self::Status(id) => status(account, &id).await,
+            Self::RoomRolesList(id) => room_roles_list(account, &id).await,
+            Self::RoomRolesSave { id, room_id, given_by, role } => {
+                room_roles_save(account, &id, room_id, given_by, role).await
+            }
             Self::Service(id, running) => {
                 let service = service_for(account)?;
                 let agent = agent(&service, &id).await?;
@@ -456,5 +657,100 @@ mod tests {
         assert!(parse_call(STATUS, json!({"id": "!room:server"})).is_err());
         assert!(parse_call(SERVICE, json!({"id": "agt_1", "running": true, "roomId": "!r:s"})).is_err());
         assert!(parse_call("hagency.personal_agents.list", json!({})).unwrap().is_none());
+    }
+    #[test]
+    fn room_roles_calls_validate_ids_and_role_limits() {
+        assert!(parse_call(ROOM_ROLES_LIST, json!({"id": "agt_01m5"})).unwrap().is_some());
+        assert!(parse_call(ROOM_ROLES_LIST, json!({"id": "!bad:server"})).is_err());
+        assert!(parse_call(
+            ROOM_ROLES_SAVE,
+            json!({"id": "agt_1", "roomId": "!room:example.org", "role": "Be concise."})
+        ).unwrap().is_some());
+        assert!(parse_call(
+            ROOM_ROLES_SAVE,
+            json!({"id": "agt_1", "roomId": "!room:example.org", "givenBy": "@lead:example.org", "role": ""})
+        ).unwrap().is_some());
+        assert!(parse_call(
+            ROOM_ROLES_SAVE,
+            json!({"id": "agt_1", "roomId": "not-a-room", "role": "x"})
+        ).is_err());
+        assert!(parse_call(
+            ROOM_ROLES_SAVE,
+            json!({"id": "agt_1", "roomId": "!room:example.org", "givenBy": "not-a-user", "role": ""})
+        ).is_err());
+        assert_eq!(
+            parse_call(
+                ROOM_ROLES_SAVE,
+                json!({"id": "agt_1", "roomId": "!room:example.org", "role": "x".repeat(MAX_ROOM_ROLE_BYTES + 1)})
+            ).err().as_deref(),
+            Some("invalid_room_role")
+        );
+        assert_eq!(
+            parse_call(
+                ROOM_ROLES_SAVE,
+                json!({"id": "agt_1", "roomId": "!room:example.org", "role": "a\0b"})
+            ).err().as_deref(),
+            Some("invalid_room_role")
+        );
+    }
+    #[test]
+    fn enrich_room_roles_maps_bindings_and_preserves_full_metadata() {
+        let bound = json!({
+            "id": "bnd_1",
+            "scopeKind": "room",
+            "roomId": "!proj:example.org",
+            "state": "active",
+        });
+        let direct = json!({
+            "id": "bnd_dm",
+            "scopeKind": "owner_direct",
+            "roomId": "!dm:example.org",
+            "state": "active",
+        });
+        let ag = Agent {
+            state: "active".into(),
+            here: true,
+            device_name: "Mac Studio".into(),
+            bindings: vec![direct, bound],
+        };
+        let raw = json!({
+            "agentId": "agt_1",
+            "ownerMxid": "@owner:example.org",
+            "maxBytes": 2000,
+            "roles": [
+                {
+                    "roomId": "!proj:example.org",
+                    "givenBy": "@owner:example.org",
+                    "isOwner": true,
+                    "appliesTo": "every conversation in this room",
+                    "savedUnixSeconds": 1_700_000_000,
+                    "role": "Act as project reviewer.",
+                },
+                {
+                    "roomId": "!old:example.org",
+                    "givenBy": "@lead:example.org",
+                    "isOwner": false,
+                    "appliesTo": "this person's conversations in this room",
+                    "savedUnixSeconds": 1_700_000_100,
+                    "role": "don't commit",
+                }
+            ]
+        });
+        let enriched = enrich_room_roles("agt_1", &ag, &raw);
+        assert_eq!(enriched["here"], true);
+        assert_eq!(enriched["ownerMxid"], "@owner:example.org");
+        assert_eq!(enriched["rooms"].as_array().unwrap().len(), 1);
+        assert_eq!(enriched["rooms"][0]["id"], "bnd_1");
+        assert_eq!(enriched["rooms"][0]["roomId"], "!proj:example.org");
+        let roles = enriched["roles"].as_array().unwrap();
+        assert_eq!(roles.len(), 2);
+        assert_eq!(roles[0]["bindingId"], "bnd_1");
+        assert_eq!(roles[0]["role"], "Act as project reviewer.");
+        assert_eq!(roles[0]["isOwner"], true);
+        assert!(!roles[0]["savedAtLocal"].as_str().unwrap().is_empty());
+        assert_eq!(roles[1]["bindingId"], "");
+        assert_eq!(roles[1]["givenBy"], "@lead:example.org");
+        assert_eq!(roles[1]["role"], "don't commit");
+        assert_eq!(roles[1]["isOwner"], false);
     }
 }

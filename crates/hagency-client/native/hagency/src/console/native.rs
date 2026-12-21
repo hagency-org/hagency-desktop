@@ -280,6 +280,10 @@ pub enum LocalAction {
     IssueWatch,
     /// Saves `{issueWatch}` and/or `{issueSeen}`, then answers like `IssueWatch`.
     SaveIssueWatch,
+    /// Lists standing room roles sealed in the Agent's local device directory.
+    RoomRoles,
+    /// Saves the owner's standing room role or clears a saved role, then answers like `RoomRoles`.
+    SaveRoomRole,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1312,6 +1316,8 @@ fn request(command: Command) -> Result<(&'static str, String, Option<Value>), Na
                     | LocalAction::AgentServiceStatus
                     | LocalAction::IssueWatch
                     | LocalAction::SaveIssueWatch
+                    | LocalAction::RoomRoles
+                    | LocalAction::SaveRoomRole
             ) && (binding_id.is_some() || requester.is_some())
             {
                 return Err(failure(400, "invalid_arguments"));
@@ -1336,6 +1342,8 @@ fn request(command: Command) -> Result<(&'static str, String, Option<Value>), Na
                 LocalAction::Approvals => ("GET", "runtime/approvals".into()),
                 LocalAction::IssueWatch => ("GET", "issue-watch".into()),
                 LocalAction::SaveIssueWatch => ("POST", "issue-watch".into()),
+                LocalAction::RoomRoles => ("GET", "room-roles".into()),
+                LocalAction::SaveRoomRole => ("POST", "room-roles".into()),
                 LocalAction::Decision { approval_id } => {
                     key(&approval_id)?;
                     ("POST", format!("runtime/approvals/{approval_id}/decision"))
@@ -1446,7 +1454,7 @@ fn concurrent_command(command: &Command) -> bool {
             | Command::Local {
                 action: LocalAction::AgentModel | LocalAction::AgentPolicy | LocalAction::Policy
                     | LocalAction::Runtime | LocalAction::AgentServiceStatus | LocalAction::Approvals
-                    | LocalAction::IssueWatch | LocalAction::Decision { .. }, ..
+                    | LocalAction::IssueWatch | LocalAction::RoomRoles | LocalAction::Decision { .. }, ..
             }
     )
 }
