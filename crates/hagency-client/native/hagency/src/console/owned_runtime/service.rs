@@ -426,7 +426,7 @@ impl OwnedRuntime {
         if !services.values().any(|entry| entry.recoverable(&pin, &entry.intent)) {
             return Ok(None);
         }
-        let (path, profile_id) = intent_location(console, &device)?;
+        let (path, profile_id) = intent_location(console, &device).await?;
         for intent in intents_for_device(read_intents(&path, &profile_id)?, device.device_id()) {
             let Some(entry) = services.get_mut(&identity(&device, &intent.agent_id)) else { continue };
             if entry.claim_restart(&pin, &intent, Instant::now()) {
@@ -443,7 +443,7 @@ impl OwnedRuntime {
     ) -> Result<Option<ServiceOptions>, RuntimeError> {
         let device = console.authorized_device().await.map_err(device_error)?;
         device.bearer().map_err(|_| RuntimeError::Authorization)?;
-        let (path, identity) = intent_location(console, &device)?;
+        let (path, identity) = intent_location(console, &device).await?;
         Ok(options_for_device(
             read_options(
                 &path.with_file_name("agent-service-options.json"),
@@ -484,7 +484,7 @@ impl OwnedRuntime {
             self.fence_service_recovery(&key, &pin).await;
             // Recovery of an intent saved before the Agent was retired: drop
             // it so the next restart does not ask again.
-            let (path, profile_id) = intent_location(&console, &device)?;
+            let (path, profile_id) = intent_location(&console, &device).await?;
             let _ = remove_agent_intents(&path, &profile_id, &config.agent_id);
             return Err(RuntimeError::Execution("agent_retired"));
         }
@@ -513,12 +513,12 @@ impl OwnedRuntime {
             &config,
         ).await?;
         config.shared_workspace_pin = if config.shared_workspace { Some(shared_workspace_pin(&config.profile.cwd)?) } else { None };
-        let (path, profile_id) = intent_location(&console, &device)?;
+        let (path, profile_id) = intent_location(&console, &device).await?;
 
         let mut services = self.services.lock().await;
         self.tasks.check_open().map_err(|_| RuntimeError::Stopped)?;
         device.bearer().map_err(|_| RuntimeError::Authorization)?;
-        verify_recovery_intent(&console, &device, &config)?;
+        verify_recovery_intent(&console, &device, &config).await?;
         if services
             .get(&key)
             .is_some_and(|entry| !entry.task.is_finished() && !*entry.cancel.borrow())
@@ -806,7 +806,7 @@ impl OwnedRuntime {
         let device = console.authorized_device().await.map_err(device_error)?;
         device.bearer().map_err(|_| RuntimeError::Authorization)?;
         let pin = DevicePin::from(&device);
-        let (path, profile_id) = intent_location(console, &device)?;
+        let (path, profile_id) = intent_location(console, &device).await?;
         let intent = read_intents(&path, &profile_id)?
             .intents
             .into_iter()
@@ -815,7 +815,8 @@ impl OwnedRuntime {
                     && intent.binding_id == ALL_ROOMS
                     && intent.device_id == device.device_id()
             });
-        let options_result = self.saved_service_options(console, agent).await;
+        let options_result = read_options(&path.with_file_name("agent-service-options.json"), &profile_id)
+            .map(|values| options_for_device(values, agent, device.device_id()));
         let options_warning = options_result
             .as_ref()
             .err()
@@ -884,7 +885,7 @@ impl OwnedRuntime {
             Some(entry) => Some(entry.gate.lock().await),
             None => None,
         };
-        let (path, profile_id) = intent_location(console, &device)?;
+        let (path, profile_id) = intent_location(console, &device).await?;
         let preferences = async {
             let options_path = path.with_file_name("agent-service-options.json");
             if options_for_device(

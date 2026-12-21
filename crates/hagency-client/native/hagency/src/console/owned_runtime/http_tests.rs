@@ -843,7 +843,7 @@ async fn typed_http_runtime_intent_recovery_rechecks_scope_and_explicit_stop_sur
     .unwrap();
     let console = native.test_console();
     let device = console.authorized_device().await.unwrap();
-    let (path, identity) = intent_location(console, &device).unwrap();
+    let (path, identity) = intent_location(console, &device).await.unwrap();
     let mut intent = RuntimeIntent {
         agent_id: "agent-a".into(),
         binding_id: "binding-a".into(),
@@ -911,10 +911,10 @@ async fn typed_http_runtime_intent_recovery_rechecks_scope_and_explicit_stop_sur
         recovery_device_generation: None,
         recovery_consent_id: Some(saved.consent_id.clone()),
     };
-    assert!(verify_recovery_intent(console, &device, &config).is_ok());
+    assert!(verify_recovery_intent(console, &device, &config).await.is_ok());
     fresh.stop(console, "agent-a", "binding-a").await.unwrap();
     assert!(matches!(
-        verify_recovery_intent(console, &device, &config),
+        verify_recovery_intent(console, &device, &config).await,
         Err(RuntimeError::Stopped)
     ));
     assert!(
@@ -1079,7 +1079,7 @@ async fn typed_http_runtime_intent_positive_restore_child() {
     // Legacy per-Room configuration is copied to preferences before global Stop
     // clears consent. The owner private Room wins over a differing project value.
     let device = restarted.test_console().authorized_device().await.unwrap();
-    let (intent_path, profile_id) = intent_location(restarted.test_console(), &device).unwrap();
+    let (intent_path, profile_id) = intent_location(restarted.test_console(), &device).await.unwrap();
     let mut intents = read_intents(&intent_path, &profile_id).unwrap().intents;
     let mut direct = intents.remove(0);
 
