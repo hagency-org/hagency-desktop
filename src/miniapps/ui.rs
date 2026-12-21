@@ -687,6 +687,8 @@ pub struct MiniAppsPanel {
     #[rust]
     lease: Option<Lease>,
     #[rust]
+    pulse_session: super::space_pulse::SessionCache,
+    #[rust]
     provider: Option<Provider>,
     #[rust]
     palpo: Option<super::palpo::PalpoHost>,
@@ -806,6 +808,7 @@ impl ScriptHook for MiniAppsPanel {
 impl Drop for MiniAppsPanel {
     fn drop(&mut self) {
         if let Some(host) = self.hagency.take() {host.retire();}
+        self.pulse_session = Default::default();
         if let Some(lease) = self.lease.take() {
             lease.revoke();
             if let Some(provider) = self.provider.take() {
@@ -1084,6 +1087,7 @@ impl MiniAppsPanel {
         self.project_room_reply = None;
         self.project_rooms.clear();
         self.view.view(cx, ids!(project_room_picker)).set_visible(cx, false);
+        self.pulse_session = Default::default();
         if let Some(lease) = self.lease.take() {
             lease.revoke();
             if let Some(provider) = self.provider.take() {
@@ -1592,7 +1596,7 @@ impl MiniAppsPanel {
                     .set_cell(octoscript_ui_l0::CARD_STATE_KEY, &field, value);
             }
         }
-        let server = if package.has_bundle_assets() || !package.script {
+        let server = if package.has_bundle_assets() {
             let server = octosense_app_contract::AssetServer::start(&package.root)?;
             octosense_app_contract::rewrite_assets(&mut self.data, server.origin());
             Some(server)
@@ -1637,6 +1641,7 @@ impl MiniAppsPanel {
         super::sandbox::apply(&splash, cx, &settings);
         splash.set_host_tag(cx, Some(self.tag.clone()));
         self.assets = server;
+        self.pulse_session = Default::default();
         self.lease = Some(lease);
         self.publish_to_assistant();
         self.render(cx)?;
@@ -1688,7 +1693,7 @@ impl MiniAppsPanel {
         if package.script {
             let source = if let Some(server) = self.assets.as_ref() {
                 octosense_app_contract::script_source(&package.root, server.origin())
-                    .ok_or("Missing main.splash")??
+                    .ok_or("Missing main.splash")??.into()
             } else {
                 package.source.clone()
             };
@@ -2339,8 +2344,9 @@ impl MiniAppsPanel {
         let account = crate::sliding_sync::current_user_id().ok_or("Not logged in")?;
         lease.check(account.as_str())?;
         let (tx, rx) = mpsc::sync_channel(4);
+        let session = self.pulse_session.clone();
         crate::sliding_sync::spawn_async_task(async move {
-            let result = super::space_pulse::fetch_hagency_snapshot(lease).await;
+            let result = super::space_pulse::fetch_hagency_snapshot(lease, session).await;
             let _ = tx.try_send(ServiceEvent::Complete(result));
             SignalToUI::set_ui_signal();
         });

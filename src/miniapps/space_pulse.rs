@@ -6,7 +6,7 @@
 //!   `crate::system_apps::SPACE_PULSE_ID` and its [`Lease`] is valid for the
 //!   current Matrix account.
 //! - Requests strictly read-only [`ManagementPermission`]s and retires its
-//!   temporary [`ManagementClient`] on drop.
+//!   lease-scoped [`ManagementClient`] when the panel closes.
 //! - Never grants any `octosense_app_contract::hagency::SERVICES` capability or
 //!   any mutation permission.
 use crate::hagency::backend::{LocalAgentHost, Service};
@@ -16,6 +16,7 @@ use hagency_store::management::{
     ResourceAlertQuery, ResourceQuery, ResourceSummary, StoppedListQuery, ToolApprovalQuery,
 };
 use rinx_miniapp_core::Lease;
+use futures_util::{stream, StreamExt};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -50,6 +51,34 @@ impl Drop for RetireGuard {
     fn drop(&mut self) {
         self.0.retire();
     }
+}
+
+// One slot per panel lease. Serialize overlapping refreshes so their combined
+// fan-out never exceeds the seven independent central reads below.
+#[derive(Clone, Default)]
+pub(super) struct SessionCache(Arc<tokio::sync::Mutex<Option<CachedSession>>>);
+struct CachedSession {
+    lease: Lease,
+    identity: String,
+    manager: RetireGuard,
+}
+
+fn same_session(kept: &Lease, identity: &str, lease: &Lease, current: &str) -> bool {
+    !identity.is_empty() && identity == current && kept.identity() == lease.identity()
+        && kept.expires() == lease.expires() && kept.check(&lease.identity().account).is_ok()
+        && lease.check(&lease.identity().account).is_ok()
+}
+
+// Preserve the per-refresh deadline independently of the client's lease.
+async fn read_before<T, E>(until: Instant, read: impl std::future::Future<Output = Result<T, E>>) -> Result<T, ()> {
+    if Instant::now() >= until { return Err(()); }
+    tokio::time::timeout_at(until.into(), read).await.map_err(|_| ())?.map_err(|_| ())
+}
+
+async fn ordered_pairs<F: std::future::Future>(reads: impl Iterator<Item = F>) -> Vec<F::Output> {
+    // Two resources, each with three independent reads. Buffered preserves
+    // source order even when a later resource answers first.
+    stream::iter(reads).buffered(2).collect().await
 }
 
 fn now_ms() -> u64 {
@@ -223,7 +252,8 @@ fn agent_stage_and_risk(state: &str, period_state: &str, needs_action: bool) -> 
 /// Returns structured `available: false` rather than a hard error when the
 /// local hosting daemon is stopped or Hagency management is not configured on
 /// this server.
-pub(super) async fn fetch_hagency_snapshot(lease: Lease) -> Result<Value, String> {
+pub(super) async fn fetch_hagency_snapshot(lease: Lease, cache: SessionCache) -> Result<Value, String> {
+    let mut slot = cache.0.lock().await;
     let account_from_lease = verify_lease_current(&lease)?;
     let service = match Service::for_current() {
         Ok(service) => service,
@@ -240,104 +270,80 @@ pub(super) async fn fetch_hagency_snapshot(lease: Lease) -> Result<Value, String
     let local_hosting = hosting_label(service.local_agent_host());
     verify_lease_current(&lease)?;
 
-    let package = ManagementPackage {
-        digest: blake3::hash(b"rinx-space-pulse-readonly-v2")
-            .to_hex()
-            .to_string(),
-        instance: lease.identity().generation,
-        account_epoch: 1,
-        permissions: readonly_permissions(),
-    };
-    let manager = match service
-        .management_until(package, Instant::now() + MANAGEMENT_DEADLINE)
-        .await
-    {
-        Ok(client) => RetireGuard(client),
-        Err(reason) => {
+    let identity = service.identity();
+    let until = lease.expires().min(Instant::now() + MANAGEMENT_DEADLINE);
+    if slot.as_ref().is_some_and(|kept| {
+        same_session(&kept.lease, &kept.identity, &lease, &identity) && !kept.manager.0.is_retired()
+    }) {
+        if let Err(reason) = service.verify_matrix(false).await {
+            slot.take();
+            return Ok(unavailable_snapshot(&account, &origin, local_hosting, &reason));
+        }
+    } else {
+        slot.take();
+        let package = ManagementPackage {
+            digest: blake3::hash(b"rinx-space-pulse-readonly-v2").to_hex().to_string(),
+            instance: lease.identity().generation,
+            account_epoch: 1,
+            permissions: readonly_permissions(),
+        };
+        let manager = match service.management_until(package, lease.expires()).await {
+            Ok(client) => RetireGuard(client),
+            Err(reason) => return Ok(unavailable_snapshot(&account, &origin, local_hosting, &reason)),
+        };
+        verify_lease_current(&lease)?;
+        *slot = Some(CachedSession { lease: lease.clone(), identity, manager });
+    }
+    verify_lease_current(&lease)?;
+    let manager = &slot.as_ref().unwrap().manager.0;
+    let session = match tokio::time::timeout_at(until.into(), manager.central(ManagementCommand::Session {})).await {
+        Ok(Ok(value)) => value,
+        failed => {
+            let reason = match failed {
+                Ok(Err(err)) => err.code,
+                _ => "management_timeout".into(),
+            };
+            slot.take();
             return Ok(unavailable_snapshot(&account, &origin, local_hosting, &reason));
         }
     };
     verify_lease_current(&lease)?;
 
-    let session = match manager.0.central(ManagementCommand::Session {}).await {
-        Ok(value) => value,
-        Err(err) => {
-            return Ok(unavailable_snapshot(&account, &origin, local_hosting, &err.code));
-        }
-    };
-    verify_lease_current(&lease)?;
-
     let can_admit = session["canAdmitResources"] == true;
-    let pools_raw = collect_central_pages(&manager.0, |after| ManagementCommand::Pools {
-        after,
-        capability: None,
-    })
-    .await
-    .unwrap_or_default();
-    let connections_raw =
-        collect_central_pages(&manager.0, |after| ManagementCommand::Connections { after })
-            .await
-            .unwrap_or_default();
-    let owned_resources: Vec<ResourceSummary> = manager
-        .0
-        .resources(ResourceQuery {
-            after: String::new(),
-            limit: MAX_OWNED_RESOURCES,
-            framework: None,
-            capability: None,
-            published: None,
-        })
-        .await
-        .map(|page| page.resources)
-        .unwrap_or_default();
-
-    let agents_all_raw =
-        collect_central_pages(&manager.0, |after| ManagementCommand::PoolAgents {
-            after,
-            pool_id: None,
-            needs_my_action: false,
-        })
-        .await
-        .unwrap_or_default();
-    let agents_pending_raw = manager
-        .0
-        .central(ManagementCommand::PoolAgents {
-            after: None,
-            pool_id: None,
-            needs_my_action: true,
-        })
-        .await
-        .map(|v| {
-            array_items(&v, &["items"])
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
-    let shared_approvals_raw = manager
-        .0
-        .central(ManagementCommand::SharedApprovals {
-            room_id: None,
-            execution_thread: None,
-            room_allowance_after: None,
-        })
-        .await
-        .ok();
-    let inbox_raw = if can_admit {
-        manager
-            .0
-            .central(ManagementCommand::Inbox {
-                after: None,
-                needs_my_action: true,
-                include_projects: false,
-                include_allocations: false,
-            })
-            .await
-            .ok()
-    } else {
-        None
-    };
+    let (pools, connections, resources, agents, pending, approvals, inbox_raw) = tokio::join!(
+        read_before(until, collect_central_pages(manager, |after| ManagementCommand::Pools {
+            after, capability: None,
+        })),
+        read_before(until, collect_central_pages(manager, |after| ManagementCommand::Connections { after })),
+        read_before(until, manager.resources(ResourceQuery {
+            after: String::new(), limit: MAX_OWNED_RESOURCES, framework: None,
+            capability: None, published: None,
+        })),
+        read_before(until, collect_central_pages(manager, |after| ManagementCommand::PoolAgents {
+            after, pool_id: None, needs_my_action: false,
+        })),
+        read_before(until, manager.central(ManagementCommand::PoolAgents {
+            after: None, pool_id: None, needs_my_action: true,
+        })),
+        read_before(until, manager.central(ManagementCommand::SharedApprovals {
+            room_id: None, execution_thread: None, room_allowance_after: None,
+        })),
+        async {
+            if !can_admit { return None; }
+            read_before(until, manager.central(ManagementCommand::Inbox {
+                after: None, needs_my_action: true, include_projects: false, include_allocations: false,
+            })).await.ok()
+        },
+    );
+    verify_lease_current(&lease)?;
+    let pools_raw = pools.unwrap_or_default();
+    let connections_raw = connections.unwrap_or_default();
+    let owned_resources: Vec<ResourceSummary> = resources.map(|page| page.resources).unwrap_or_default();
+    let agents_all_raw = agents.unwrap_or_default();
+    let agents_pending_raw = pending.map(|v| {
+        array_items(&v, &["items"]).into_iter().cloned().collect::<Vec<_>>()
+    }).unwrap_or_default();
+    let shared_approvals_raw = approvals.ok();
 
     // Per-owned-resource alerts, stopped tasks, and local tool approvals.
     let mut resource_open_alerts: BTreeMap<String, usize> = BTreeMap::new();
@@ -348,16 +354,28 @@ pub(super) async fn fetch_hagency_snapshot(lease: Lease) -> Result<Value, String
     let mut total_stopped_tasks: usize = 0;
     let mut total_local_tool_approvals: usize = 0;
 
+    let mut reads = Vec::new();
     for res in owned_resources.iter().take(MAX_OWNED_RESOURCES) {
-        if let Ok(page) = manager
-            .0
-            .resource_alerts(ResourceAlertQuery {
-                resource_id: res.id.clone(),
-                after: String::new(),
-                status: Some("open".into()),
-            })
-            .await
-        {
+        let manager = manager.clone();
+        let resource_id = res.id.clone();
+        let lease = lease.clone();
+        reads.push(async move {
+            if verify_lease_current(&lease).is_err() { return (Err(()), Err(()), Err(())); }
+            tokio::join!(
+                read_before(until, manager.resource_alerts(ResourceAlertQuery {
+                    resource_id: resource_id.clone(), after: String::new(), status: Some("open".into()),
+                })),
+                read_before(until, manager.stopped_tasks(StoppedListQuery {
+                    resource_id: resource_id.clone(), workspace_id: String::new(), after: String::new(),
+                })),
+                read_before(until, manager.tool_approvals(ToolApprovalQuery {
+                    resource_id: resource_id.clone(), engagement_id: String::new(), after: String::new(),
+                })),
+            )
+        });
+    }
+    for (res, (alerts, stopped, tools)) in owned_resources.iter().zip(ordered_pairs(reads.into_iter()).await) {
+        if let Ok(page) = alerts {
             let mut open_count = 0usize;
             for alert in &page.alerts {
                 if !alert.resolved && alert.status == "open" {
@@ -378,28 +396,12 @@ pub(super) async fn fetch_hagency_snapshot(lease: Lease) -> Result<Value, String
             total_open_alerts += open_count;
             resource_open_alerts.insert(res.id.clone(), open_count);
         }
-        if let Ok(page) = manager
-            .0
-            .stopped_tasks(StoppedListQuery {
-                resource_id: res.id.clone(),
-                workspace_id: String::new(),
-                after: String::new(),
-            })
-            .await
-        {
+        if let Ok(page) = stopped {
             let count = page.dispatches.len();
             total_stopped_tasks += count;
             resource_stopped.insert(res.id.clone(), count);
         }
-        if let Ok(page) = manager
-            .0
-            .tool_approvals(ToolApprovalQuery {
-                resource_id: res.id.clone(),
-                engagement_id: String::new(),
-                after: String::new(),
-            })
-            .await
-        {
+        if let Ok(page) = tools {
             let pending = page
                 .approvals
                 .iter()
@@ -411,6 +413,8 @@ pub(super) async fn fetch_hagency_snapshot(lease: Lease) -> Result<Value, String
     }
 
     verify_lease_current(&lease)?;
+
+    service.account()?;
 
     // Index owned connections by resourceId and connection id.
     let mut conn_by_resource: BTreeMap<String, &Value> = BTreeMap::new();
@@ -744,6 +748,41 @@ pub(super) async fn fetch_hagency_snapshot(lease: Lease) -> Result<Value, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_reuse_requires_same_live_lease_and_sdk_identity() {
+        let issue = |generation| Lease::new(rinx_miniapp_core::InstanceId {
+            app: "pulse".into(), account: "@a:host".into(), room: None, generation,
+        }, Default::default(), Default::default(), Instant::now() + Duration::from_secs(60));
+        let lease = issue(1);
+        let refreshed = lease.with_rooms(Default::default());
+        assert!(same_session(&lease, "sdk", &refreshed, "sdk"));
+        assert!(!same_session(&lease, "sdk", &refreshed, "other"));
+        assert!(!same_session(&lease, "sdk", &issue(2), "sdk"));
+        lease.revoke();
+        assert!(!same_session(&lease, "sdk", &refreshed, "sdk"));
+    }
+
+    #[test]
+    fn resource_reads_are_bounded_and_keep_order_on_partial_failure() {
+        use std::cell::Cell;
+        let active = Cell::new(0);
+        let peak = Cell::new(0);
+        let reads = (0..16).map(|index| {
+            let active = &active;
+            let peak = &peak;
+            async move {
+                active.set(active.get() + 1);
+                peak.set(peak.get().max(active.get()));
+                if index % 2 == 0 { tokio::task::yield_now().await; }
+                active.set(active.get() - 1);
+                (index != 3).then_some(index)
+            }
+        });
+        let result = futures::executor::block_on(ordered_pairs(reads));
+        assert_eq!(peak.get(), 2);
+        assert_eq!(result, (0..16).map(|i| (i != 3).then_some(i)).collect::<Vec<_>>());
+    }
 
     #[test]
     fn readonly_permissions_contain_no_write_or_decision_rights() {

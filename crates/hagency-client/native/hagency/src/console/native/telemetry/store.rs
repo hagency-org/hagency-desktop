@@ -154,6 +154,12 @@ impl Store {
             Some(SCHEMA_VERSION) => {}
             Some(_) => return Err(StoreError::Schema),
         }
+        // Older stores have no counter. The scalar count runs only for a
+        // missing key, in the same statement that publishes the baseline.
+        db.execute(
+            "INSERT INTO meta SELECT 'usage_event_count', (SELECT COUNT(*) FROM usage_events)
+             WHERE NOT EXISTS (SELECT 1 FROM meta WHERE key='usage_event_count')", [],
+        )?;
         Ok(Self { db, path })
     }
 
@@ -208,22 +214,32 @@ impl Store {
         if let Some(outcome) = self.archived_event(event)? { return Ok(outcome == IngestOutcome::Applied); }
         let payload = encode(event)?;
         let id = key("usage", &payload);
-        let inserted = self.db.execute(
+        let tx = self.db.unchecked_transaction()?;
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO usage_events VALUES(?1,?2,?3,?4,?5)",
             params![id, event.execution_id, epoch, payload, event.observed_at_ms as i64],
         )? == 1;
-        if inserted {
-            self.prune_events()?;
+        if !inserted {
+            return Ok(false);
         }
-        Ok(inserted)
+        let count: i64 = tx.query_row(
+            "UPDATE meta SET value=value+1 WHERE key='usage_event_count' RETURNING value",
+            [], |r| r.get(0),
+        )?;
+        tx.commit()?;
+        if count > MAX_EVENT_ROWS {
+            self.checkpoint()?;
+        }
+        Ok(true)
     }
 
-    fn prune_events(&self) -> Result<(), StoreError> {
-        let count: i64 = self.db.query_row("SELECT COUNT(*) FROM usage_events", [], |r| r.get(0))?;
-        if count <= MAX_EVENT_ROWS {
-            return Ok(());
-        }
-        self.checkpoint()
+    // Both compaction paths consume the entire journal. Reset once, avoiding
+    // a per-row delete trigger on a full checkpoint.
+    fn clear_journal(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+        tx.execute("DELETE FROM usage_events", [])?;
+        tx.execute("UPDATE meta SET value=0 WHERE key='usage_event_count'", [])?;
+        tx.execute("DELETE FROM bindings", [])?;
+        Ok(())
     }
 
     pub(super) fn checkpoint(&self) -> Result<(), StoreError> {
@@ -241,8 +257,7 @@ impl Store {
         let checkpoint = ledger.export_json().map_err(|_| StoreError::Capacity)?;
         let tx = self.db.unchecked_transaction()?;
         tx.execute("INSERT INTO checkpoint VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET payload=excluded.payload", [checkpoint])?;
-        tx.execute("DELETE FROM usage_events", [])?;
-        tx.execute("DELETE FROM bindings", [])?;
+        Self::clear_journal(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -268,7 +283,7 @@ impl Store {
             tx.execute("INSERT OR IGNORE INTO quarantined_telemetry SELECT 'event',id,payload FROM usage_events",[])?;
             tx.execute("INSERT INTO meta VALUES('history_incomplete',1) ON CONFLICT(key) DO UPDATE SET value=1",[])?;
         }
-        tx.execute("DELETE FROM usage_events", [])?;tx.execute("DELETE FROM bindings", [])?;tx.commit()?;
+        Self::clear_journal(&tx)?;tx.commit()?;
         Ok(())
     }
     /// Read one shard at a time, keeping memory bounded independently of

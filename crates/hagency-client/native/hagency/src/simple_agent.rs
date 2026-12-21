@@ -89,7 +89,13 @@ pub struct SimpleAgentReport {
 /// Run one step and name it when it fails, so a headless log says where.
 pub(super) async fn step(exec: &dyn CommandExecutor, label: &str, command: Command) -> Result<Value, NativeError> {
     progress::entered(label);
-    match exec.execute(command).await {
+    step_result(label, exec.execute(command).await)
+}
+
+// Speculative reads report progress only when consumed, in setup order.
+fn step_result(label: &str, result: Result<Value, NativeError>) -> Result<Value, NativeError> {
+    progress::entered(label);
+    match result {
         Ok(value) => Ok(value),
         Err(error) => {
             tracing::warn!(step = label, code = %error.code, status = error.status, "simple agent step failed");
@@ -109,6 +115,10 @@ pub(super) fn text(value: &Value, key: &str) -> String {
 /// The first active project, or a fresh private Space adopted as one.
 pub async fn ensure_project(exec: &dyn CommandExecutor, name: &str) -> Result<(String, String), NativeError> {
     let listed = step(exec, "projects", Command::Projects).await?;
+    project_from_list(exec, name, listed).await
+}
+
+async fn project_from_list(exec: &dyn CommandExecutor, name: &str, listed: Value) -> Result<(String, String), NativeError> {
     if let Some(project) = listed["projects"]
         .as_array()
         .and_then(|projects| projects.iter().find(|p| p["active"] != false))
@@ -195,7 +205,11 @@ pub(super) fn local(agent_id: &str, action: LocalAction, input: Option<Value>) -
 
 async fn configure(exec: &dyn CommandExecutor, agent_id: &str, spec: &SimpleAgentSpec, model: &str, credential: &str) -> Result<(), NativeError> {
     // The save names the profile it replaces (compare-and-swap): read it first.
-    let current = step(exec, "read-model", local(agent_id, LocalAction::AgentModel, None)).await?;
+    let (model_reply, policy_reply) = tokio::join!(
+        step(exec, "read-model", local(agent_id, LocalAction::AgentModel, None)),
+        exec.execute(local(agent_id, LocalAction::AgentPolicy, None)),
+    );
+    let current = model_reply?;
     let profile = profile::model_input(spec, model, credential);
     let input = crate::native_owner::model_save_request(&current["modelProfile"], profile).ok_or_else(|| failure("invalid_model_profile"))?;
     step(exec, "save-model", local(agent_id, LocalAction::SaveAgentModel, Some(input))).await?;
@@ -205,7 +219,7 @@ async fn configure(exec: &dyn CommandExecutor, agent_id: &str, spec: &SimpleAgen
     // AllowWithRules written at bind time (trusted-tools mode only).
     // TODO: AskOwner-once for humans outside bound rooms and for other Agents
     // (depth one) need requester-layer rows the policy model cannot express yet.
-    let current = step(exec, "agent-policy", local(agent_id, LocalAction::AgentPolicy, None)).await?;
+    let current = step_result("agent-policy", policy_reply)?;
     // Fail closed: an unexpected reply must not start an Agent that still has
     // its previous (possibly unlimited) budget and high-risk settings.
     let mut policy = current["policy"]["policy"].clone();
@@ -257,11 +271,24 @@ async fn run_tracked(exec: &dyn CommandExecutor, spec: &SimpleAgentSpec, identit
 }
 
 async fn run_setup(exec: &dyn CommandExecutor, spec: &SimpleAgentSpec, identity: AgentIdentity<'_>) -> Result<SimpleAgentReport, NativeError> {
-    // The local login is checked first: a Mac that is not signed in must not
-    // end up with an Agent that has no runtime (seen as a dead "Stopped" Agent).
-    let (model, credential) = connect_provider(exec, &spec.runtime, spec.model.as_deref()).await?;
-    let (project_id, space_id) = ensure_project(exec, &spec.name).await?;
-    let (agent_id, puppet_mxid, _reused) = agents::resolve_agent(exec, &spec.name, identity).await?;
+    // Only speculate on reads. Login must succeed before either creation;
+    // report its failure first regardless of which request finished first.
+    let (provider, projects, listed) = tokio::join!(
+        connect_provider(exec, &spec.runtime, spec.model.as_deref()),
+        exec.execute(Command::Projects),
+        async {
+            if matches!(identity, AgentIdentity::Known(None)) {
+                Ok(Value::Null)
+            } else {
+                exec.execute(Command::Agents).await
+            }
+        },
+    );
+    let (model, credential) = provider?;
+    let projects = step_result("projects", projects)?;
+    let (project_id, space_id) = project_from_list(exec, &spec.name, projects).await?;
+    let listed = step_result("agents", listed)?;
+    let (agent_id, puppet_mxid, _reused) = agents::resolve_agent(exec, &spec.name, identity, &listed).await?;
     if let Err(error) = configure(exec, &agent_id, spec, &model, &credential).await {
         if error.code != "agent_execution_device_required" {
             return Err(error);

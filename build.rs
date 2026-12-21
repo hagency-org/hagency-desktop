@@ -11,11 +11,23 @@ fn main() {
     let source = root.join(config["source"].as_str().expect("validated source"));
     for app in &catalog.apps {
         let bundle = source.join(&app.directory).join("bundle");
-        println!("cargo:rerun-if-changed={}", bundle.join("manifest.json").display());
         println!("cargo:rerun-if-changed={}", bundle.display());
+        let mut dirs = std::collections::BTreeSet::new();
+        for file in &app.files {
+            let mut path = bundle.clone();
+            for part in file.path.split('/') {
+                path.push(part);
+            }
+            if let Some(parent) = path.parent() {
+                if parent != bundle && dirs.insert(parent.to_path_buf()) {
+                    println!("cargo:rerun-if-changed={}", parent.display());
+                }
+            }
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
     }
-    let catalog_path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("system-apps.json");
-    std::fs::write(catalog_path, serde_json::to_vec(&catalog).unwrap()).expect("embed Rinx system apps");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    embed_system_apps(&catalog, &out);
 
     // cargo-makepad discovers resources of Git/registry dependencies through
     // a package-name.path file beside the compiled libraries. Rinx is also a
@@ -96,6 +108,28 @@ fn main() {
     println!("cargo:rerun-if-env-changed=TESTFLIGHT_BUILD_NUMBER");
     let testflight_build = std::env::var("TESTFLIGHT_BUILD_NUMBER").unwrap_or_default();
     println!("cargo:rustc-env=TESTFLIGHT_BUILD_NUMBER={testflight_build}");
+}
+
+// Embed precisely the bytes validated by pack(), including its normalized
+// manifests. Generated file names never include input paths or app IDs.
+fn embed_system_apps(catalog: &rinx_system_apps::PackedCatalog, out: &std::path::Path) {
+    use std::fmt::Write;
+    let mut code = String::from("static EMBEDDED: &[EmbeddedApp] = &[\n");
+    for (index, app) in catalog.apps.iter().enumerate() {
+        let native = match app.native {
+            Some(rinx_system_apps::NativeApp::ArticleEditor) => "Some(NativeApp::ArticleEditor)",
+            None => "None",
+        };
+        writeln!(code, "EmbeddedApp {{ directory: {:?}, native: {native}, files: &[", app.directory).unwrap();
+        for (number, file) in app.files.iter().enumerate() {
+            let name = format!("system-app-{index}-{number}.bin");
+            std::fs::write(out.join(&name), &file.bytes).expect("write validated bundle bytes");
+            writeln!(code, "({:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}\"))),", file.path).unwrap();
+        }
+        code.push_str("]},\n");
+    }
+    code.push_str("];\n");
+    std::fs::write(out.join("system-apps.rs"), code).expect("write embedded system app index");
 }
 
 fn index_pdf_preview_assets(root: &std::path::Path, out_dir: &std::path::Path) {
