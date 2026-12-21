@@ -2315,6 +2315,7 @@ pub(super) enum OwnerOperation {
         operation: String,
         command: String,
     },
+    Identity,
     Agents,
     RoomAgents,
     Devices,
@@ -2505,6 +2506,7 @@ impl OwnerOperation {
                 operation_id(&command)?;
                 (Method::GET, format!("commands/{operation}/{command}"), None)
             }
+            Self::Identity => (Method::GET, "identity".into(), None),
             Self::Agents => (Method::GET, "agents".into(), None),
             Self::RoomAgents => (Method::GET, "room-agents".into(), None),
             Self::Projects => (Method::GET, "projects".into(), None),
@@ -2675,6 +2677,19 @@ impl ServerLogin {
     pub(super) fn state_directory(&self) -> Option<PathBuf> {
         self.path.as_ref()?.parent().map(Path::to_path_buf)
     }
+    /// Only for an immediate cache hit after a successful live identity request.
+    /// A changed grant, device generation, logout or expired proof fails closed.
+    pub(super) async fn still_authorized(&self, cookie: &str, device: &AuthorizedDevice) -> bool {
+        let sessions = self.sessions.lock().await;
+        let Some(session) = sessions.get(&session_key(cookie)) else { return false };
+        let now = Instant::now();
+        !self.stopped.load(Ordering::Acquire) && !session.invalidated
+            && session.expires > now && session.authorized_until > now && device.bearer().is_ok()
+            && session.device.as_ref().is_some_and(|current| {
+                super::device_execution::DeviceIdentity::from(current)
+                    == super::device_execution::DeviceIdentity::from(device)
+            })
+    }
     pub(super) async fn owner_api(
         &self,
         cookie: &str,
@@ -2698,6 +2713,7 @@ impl ServerLogin {
                 | OwnerOperation::Allocation(..)
                 | OwnerOperation::ProjectSetup(..)
         );
+        let check_identity = matches!(&operation, OwnerOperation::Identity);
         let native_allocation = matches!(&operation, OwnerOperation::Allocation(_));
         let (method, path, body) = operation.request()?;
         let shared_protocol = native_allocation
@@ -2819,6 +2835,10 @@ impl ServerLogin {
                 tracing::debug!(origin = "server", %route, status, code, "Owner request was refused");
             }
             return Err(OwnerError::new(status, code));
+        }
+        // A provider probe needs a live session proof, not the owner's entire catalog.
+        if check_identity && !identity_matches(&value, &session.binding) {
+            return Err(OwnerError::new(401, "sign_in_required"));
         }
         if let Some(scope) = creation_scope {
             scope.check().await?;

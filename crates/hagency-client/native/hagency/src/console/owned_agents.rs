@@ -345,6 +345,14 @@ async fn require_execution_device(
     depot: &Depot,
     agent: &str,
 ) -> Result<(), OwnerError> {
+    checked_agent(req, depot, agent, true).await.map(|_| ())
+}
+async fn checked_agent(
+    req: &Request,
+    depot: &Depot,
+    agent: &str,
+    writing: bool,
+) -> Result<OwnerReply, OwnerError> {
     let reply = api(
         req,
         depot,
@@ -358,6 +366,16 @@ async fn require_execution_device(
         .authorized_device()
         .await
         .map_err(crate::console::proof_refused(error, 401, "owner_authorization_required"))?;
+    validate_agent(&reply, &device, agent, writing)?;
+    recheck(depot).map_err(|_| error(401, "sign_in_required"))?;
+    Ok(reply)
+}
+fn validate_agent(
+    reply: &OwnerReply,
+    device: &super::server_login::AuthorizedDevice,
+    agent: &str,
+    writing: bool,
+) -> Result<(), OwnerError> {
     if reply.owner != device.owner_mxid()
         || reply.origin != device.origin()
         || reply.issuer != device.issuer()
@@ -370,10 +388,10 @@ async fn require_execution_device(
     if record.id != agent || record.owner_user_id != device.user_id() {
         return Err(error(403, "owner_scope_required"));
     }
-    if record.execution_device_id.as_deref() != Some(device.device_id()) || record.generation <= 0 {
+    if writing && (record.execution_device_id.as_deref() != Some(device.device_id()) || record.generation <= 0) {
         return Err(error(409, "agent_execution_device_required"));
     }
-    recheck(depot).map_err(|_| error(401, "sign_in_required"))
+    Ok(())
 }
 async fn verified(
     req: &Request,
@@ -868,9 +886,7 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
             return issue_watch::handle(req, depot, agent).await;
         }
         if parts.len() == 2 && ["agent-policy", "agent-model-profile"].contains(&parts[1]) {
-            if method != Method::GET {
-                require_execution_device(req, depot, &agent).await?;
-            }
+            let reply = checked_agent(req, depot, &agent, method != Method::GET).await?;
             if req.uri().query().is_some() {
                 return Err(error(400, "invalid_arguments"));
             }
@@ -930,14 +946,6 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
             } else {
                 return Err(error(405, "unsupported_operation"));
             };
-            let reply = api(req, depot, OwnerOperation::Agents).await?;
-            let agents: Vec<ServerAgent> = serde_json::from_value(reply.value["agents"].clone())
-                .map_err(|_| error(502, "invalid_server_response"))?;
-            // This endpoint returns only the authenticated principal's agents;
-            // ownerUserId is the server domain ID, not a Matrix ID.
-            if !agents.iter().any(|record| record.id == agent) {
-                return Err(error(403, "owner_scope_required"));
-            }
             let root = console(depot)
                 .map_err(|_| error(503, "local_state_unavailable"))?
                 .0
@@ -1505,6 +1513,25 @@ async fn dispatch(req: &mut Request, depot: &Depot, res: &mut Response) {
 #[cfg(test)]
 mod profile_tests {
     use super::*;
+    #[test]
+    fn single_agent_checks_owner_and_requires_assignment_only_for_writes() {
+        let (device, _) = super::super::server_login::fixture_device("https://host/", "user", "@u:host");
+        let mut reply = OwnerReply {
+            origin: device.origin().into(), owner: device.owner_mxid().into(),
+            issuer: device.issuer().into(), subject: device.subject().into(),
+            value: json!({"agent":{"id":"a","ownerUserId":"user","executionDeviceId":null,
+                "state":"active","generation":1,"displayName":"A","puppetMxid":"@a:host"}}),
+        };
+        assert!(validate_agent(&reply, &device, "a", false).is_ok());
+        assert!(validate_agent(&reply, &device, "b", false).is_err());
+        assert!(validate_agent(&reply, &device, "a", true).is_err());
+        reply.value["agent"]["executionDeviceId"] = json!(device.device_id());
+        assert!(validate_agent(&reply, &device, "a", true).is_ok());
+        reply.value["agent"]["generation"] = json!(0);
+        assert!(validate_agent(&reply, &device, "a", true).is_err());
+        reply.value["agent"]["ownerUserId"] = json!("other");
+        assert!(validate_agent(&reply, &device, "a", false).is_err());
+    }
     #[test]
     fn shared_start_requires_the_workspace_shown_to_the_owner() {
         let missing: StartRuntime = serde_json::from_value(json!({"sharedWorkspace":true})).unwrap();

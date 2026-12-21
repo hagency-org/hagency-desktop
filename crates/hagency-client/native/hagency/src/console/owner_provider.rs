@@ -1079,7 +1079,10 @@ impl OwnerProvider {
             .enter()
             .map_err(|_| failure(409, "provider_closing"))?;
         let reply = console
-            .owner_api(cookie, OwnerOperation::Agents)
+            .owner_api(cookie, match &operation {
+                Operation::PrepareWorkspace { agent } => OwnerOperation::Agent { agent: agent.clone() },
+                _ => OwnerOperation::Identity,
+            })
             .await
             .map_err(|_| failure(401, "owner_authorization_required"))?;
         let device = console
@@ -1164,7 +1167,7 @@ impl OwnerProvider {
                     .bearer()
                     .map_err(|_| failure(401, "owner_authorization_required"))?;
                 let verified = console
-                    .owner_api(cookie, OwnerOperation::Agents)
+                    .owner_api(cookie, OwnerOperation::Identity)
                     .await
                     .map_err(|_| failure(401, "owner_authorization_required"))?;
                 if verified.owner != reply.owner
@@ -1214,12 +1217,10 @@ impl OwnerProvider {
             });
         }
         if let Operation::PrepareWorkspace { agent } = &operation {
-            if !reply.value["agents"].as_array().is_some_and(|agents| {
-                agents.iter().any(|a| {
-                    a["id"] == *agent
-                        && !matches!(a["state"].as_str(), Some("retiring" | "retired"))
-                })
-            }) {
+            let record = &reply.value["agent"];
+            if record["id"] != *agent || record["ownerUserId"] != device.user_id()
+                || matches!(record["state"].as_str(), Some("retiring" | "retired"))
+            {
                 return Err(failure(403, "owner_scope_required"));
             }
             let workspace = prepare_workspace(&paths, agent)?;
@@ -1227,7 +1228,7 @@ impl OwnerProvider {
                 .bearer()
                 .map_err(|_| failure(401, "owner_authorization_required"))?;
             let fresh = console
-                .owner_api(cookie, OwnerOperation::Agents)
+                .owner_api(cookie, OwnerOperation::Identity)
                 .await
                 .map_err(|_| failure(401, "owner_authorization_required"))?;
             if fresh.origin != reply.origin
@@ -1274,18 +1275,7 @@ impl OwnerProvider {
                 .filter(|(identity, kept)| Some(identity) == probe.as_ref()
                     && kept.credential_ref == paths.credential_ref && kept.shared == paths.shared)
         {
-            device
-                .bearer()
-                .map_err(|_| failure(401, "owner_authorization_required"))?;
-            let verified = console
-                .owner_api(cookie, OwnerOperation::Agents)
-                .await
-                .map_err(|_| failure(401, "owner_authorization_required"))?;
-            if verified.owner != reply.owner
-                || verified.origin != reply.origin
-                || verified.issuer != reply.issuer
-                || verified.subject != reply.subject
-            {
+            if !console.0.server_login.still_authorized(cookie, &device).await {
                 return Err(failure(401, "owner_authorization_required"));
             }
             return Ok(kept);
@@ -1358,7 +1348,7 @@ impl OwnerProvider {
             .bearer()
             .map_err(|_| failure(401, "owner_authorization_required"))?;
         let verified = console
-            .owner_api(cookie, OwnerOperation::Agents)
+            .owner_api(cookie, OwnerOperation::Identity)
             .await
             .map_err(|_| failure(401, "owner_authorization_required"))?;
         if verified.owner != reply.owner

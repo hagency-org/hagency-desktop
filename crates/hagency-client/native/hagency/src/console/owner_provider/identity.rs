@@ -222,7 +222,7 @@ pub(in crate::console) async fn verify_runtime_proof(
     let tasks = &console.0.owner_provider.tasks;
     let _activity = tasks.enter().map_err(|_| failure(409, "provider_closing"))?;
     let reply = console
-        .owner_api(cookie, OwnerOperation::Agents)
+        .owner_api(cookie, OwnerOperation::Identity)
         .await
         .map_err(|_| failure(401, "owner_authorization_required"))?;
     let device = console
@@ -307,7 +307,7 @@ pub(in crate::console) async fn verify_runtime_proof(
         .bearer()
         .map_err(|_| failure(401, "owner_authorization_required"))?;
     let fresh = console
-        .owner_api(cookie, OwnerOperation::Agents)
+        .owner_api(cookie, OwnerOperation::Identity)
         .await
         .map_err(|_| failure(401, "owner_authorization_required"))?;
     if fresh.origin != reply.origin

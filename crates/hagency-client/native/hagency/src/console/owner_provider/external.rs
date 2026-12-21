@@ -389,7 +389,7 @@ pub(crate) async fn call(
         .filter(|k| *k != Kind::Codex)
         .ok_or(failure(400, "invalid_arguments"))?;
     let reply = console
-        .owner_api(cookie, OwnerOperation::Agents)
+        .owner_api(cookie, OwnerOperation::Identity)
         .await
         .map_err(|_| failure(401, "owner_authorization_required"))?;
     let device = console
