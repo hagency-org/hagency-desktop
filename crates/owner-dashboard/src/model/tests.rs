@@ -184,6 +184,31 @@ fn banner_actions_ask_the_host_for_the_matching_step() {
 }
 
 #[test]
+fn non_macos_unsupported_platform_states_macos_only_hosting_without_service_actions() {
+    for locale in [Locale::En, Locale::ZhHans] {
+        let mut unsupported = DashboardState::new(locale);
+        unsupported.set_connection(ConnectionStatus::UnsupportedPlatform);
+        let p = unsupported.present(clock());
+        assert!(p.empty_page.is_none());
+        assert!(p.setup_page.is_none());
+        let banner = p.banner.expect("unsupported platform banner");
+        assert_eq!(banner.status.tone, Tone::Neutral);
+        assert_eq!(banner.status.glyph, Glyph::Info);
+        assert_eq!((banner.primary, banner.secondary), (BannerAction::None, BannerAction::None));
+        assert!(banner.title.contains("macOS"), "{locale:?}: {}", banner.title);
+        assert!(banner.body.contains("macOS"), "{locale:?}: {}", banner.body);
+        assert!(banner.body.contains("Windows") && banner.body.contains("Linux"), "{locale:?}: {}", banner.body);
+        assert_ne!(banner.title, tr(locale, Msg::DaemonAbsentTitle));
+
+        let mut absent = DashboardState::new(locale);
+        absent.set_connection(ConnectionStatus::DaemonUnavailable);
+        let absent_banner = absent.present(clock()).banner.expect("macos absent daemon banner");
+        assert_eq!(absent_banner.title, tr(locale, Msg::DaemonAbsentTitle));
+        assert_eq!((absent_banner.primary, absent_banner.secondary), (BannerAction::StartService, BannerAction::Retry));
+    }
+}
+
+#[test]
 fn every_fixture_scenario_presents_in_both_locales() {
     for name in fixtures::SCENARIOS {
         for locale in [Locale::En, Locale::ZhHans] {
