@@ -311,13 +311,15 @@ script_mod! {
 
             mentions_bar_color: instance((COLOR_PRIMARY))
             mentions_bar_width: instance(4.0)
+            mentioned: instance(0.0)
 
             pixel: fn() {
                 // Multiply rather than replace, so a mention-highlighted message
                 // keeps its yellow on hover, just darker.
+                let color = mix(self.color, mod.widgets.RINX_MENTION, self.mentioned);
                 let base_color = mix(
-                    self.color,
-                    self.color * self.color_hover,
+                    color,
+                    color * self.color_hover,
                     self.hover
                 );
 
@@ -337,7 +339,7 @@ script_mod! {
                 // across the whole message when the marker has zero width.
                 if self.mentions_bar_width > 0.0 {
                     sdf.rect(0., 0., self.mentions_bar_width, self.rect_size.y);
-                    sdf.fill(self.mentions_bar_color);
+                    sdf.fill(mix(self.mentions_bar_color, mod.widgets.RINX_ACCENT, self.mentioned));
                 }
 
                 return sdf.result;
@@ -8681,6 +8683,7 @@ pub struct Message {
 
     #[rust]
     details: Option<MessageDetails>,
+    #[rust] applied_highlight: bool,
     #[rust]
     is_own: bool,
     /// `True` while a context menu that we opened is being shown.
@@ -8710,6 +8713,7 @@ impl ScriptHook for Message {
     }
 
     fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
+        self.applied_highlight = false;
         // A script reload changes the Message's children; invalidate the ones we cached.
         self.replied_to_message_view = None;
         self.thread_root_summary_view = None;
@@ -9083,14 +9087,7 @@ impl Widget for Message {
                 bubble.walk.width = Size::Fixed(bubble_width);
             }
         }
-        if self.details.as_ref().is_some_and(|d| d.should_be_highlighted) {
-            script_apply_eval!(cx, self, {
-                draw_bg +: {
-                    color: mod.widgets.RINX_MENTION,
-                    mentions_bar_color: mod.widgets.RINX_ACCENT
-                }
-            });
-        }
+        self.apply_mention(cx, self.details.as_ref().is_some_and(|d| d.should_be_highlighted));
 
         let show_bg = self.view.show_bg;
         let previous_area = self.view.area();
@@ -9110,7 +9107,17 @@ impl Widget for Message {
 }
 
 impl Message {
+    fn apply_mention(&mut self, cx: &Cx, highlighted: bool) -> bool {
+        if highlighted == self.applied_highlight { return false; }
+        if !self.view.draw_bg.draw_vars.set_dyn_instance(cx, id!(mentioned), &[if highlighted { 1.0 } else { 0.0 }]) {
+            return false;
+        }
+        self.applied_highlight = highlighted;
+        true
+    }
+
     fn background_matches_page(&self, cx: &mut Cx) -> bool {
+        if self.applied_highlight { return false; }
         let page = self.appearance.page;
         if page.w != 1.0 {
             return false;
@@ -9476,6 +9483,23 @@ mod desktop_information_columns_tests {
         assert!(!drawn.contains(&1) && !drawn.contains(&3));
         assert!(invalidate_cards(&Default::default(), room, &mut drawn, |_| panic!()));
         assert!(drawn.is_empty());
+    }
+
+    #[test]
+    fn mention_instance_changes_only_on_transitions_and_resets_on_reuse() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut message = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.MobileMessage {} });
+            Message::script_from_value(vm, value)
+        });
+        assert!(!message.apply_mention(&cx, false));
+        assert!(message.apply_mention(&cx, true));
+        assert!(!message.apply_mention(&cx, true));
+        assert!(!message.background_matches_page(&mut cx));
+        assert!(message.apply_mention(&cx, false));
+        assert!(message.background_matches_page(&mut cx));
     }
 
     #[test]
