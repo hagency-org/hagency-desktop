@@ -79,7 +79,7 @@ pub fn parse_usage<'a>(sender: &str, body: &'a str, formatted: bool) -> Option<U
     })
 }
 impl UsageInfo<'_> {
-    fn details(&self) -> String {
+    pub(crate) fn details(&self) -> String {
         let mut text = crate::i18n::format(
             "{seconds}s · {tokens} tokens · tools {returned}/{requests}",
             &[
@@ -215,7 +215,15 @@ impl Widget for AgentUsage {
     }
 }
 impl AgentUsageRef {
+    pub(crate) fn refresh_expansion(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() { inner.render(cx); }
+    }
+
     pub fn populate(&self, cx: &mut Cx, identity: String, usage: Option<&UsageInfo<'_>>) {
+        self.populate_details(cx, identity, usage.map(UsageInfo::details).as_deref());
+    }
+
+    pub(crate) fn populate_details(&self, cx: &mut Cx, identity: String, usage: Option<&str>) {
         let Some(mut inner) = self.borrow_mut() else {
             return;
         };
@@ -224,7 +232,7 @@ impl AgentUsageRef {
         inner
             .view
             .label(cx, ids!(details))
-            .set_text(cx, &usage.map_or_else(String::new, UsageInfo::details));
+            .set_text(cx, usage.unwrap_or_default());
         inner.render(cx);
     }
 }

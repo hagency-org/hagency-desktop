@@ -137,6 +137,7 @@ script_mod! {
     }
 
     mod.widgets.RoomsList = #(RoomsList::register_widget(vm)) {
+        new_batch: true
         width: Fill, height: Fill
         flow: Down
         cursor: MouseCursor.Default,
@@ -2119,7 +2120,7 @@ impl Widget for RoomsList {
         let app_state = scope.data.get_mut::<AppState>().unwrap();
         // Update the currently-selected room from the AppState data.
         if self.current_active_room != app_state.selected_room {
-            self.current_active_room = app_state.selected_room.clone();
+            self.set_current_active_room(cx, app_state.selected_room.clone());
         }
 
         if self.selected_space.is_none() || !super::home_screen::effective_is_desktop(cx) {
