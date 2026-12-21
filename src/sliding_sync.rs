@@ -6158,6 +6158,7 @@ async fn add_new_room(
         user_power_levels: new_room.user_power_levels,
         notification_mode: new_room.room.user_defined_notification_mode().await,
         latest,
+        times: Default::default(),
         tags: new_room.tags.clone().unwrap_or_default(),
         num_unread_messages: new_room.num_unread_messages,
         num_unread_mentions: new_room.num_unread_mentions,

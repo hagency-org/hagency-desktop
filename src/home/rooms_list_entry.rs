@@ -17,6 +17,33 @@ use crate::{
 use super::rooms_list::{InvitedRoomInfo, InviterInfo, JoinedRoomInfo};
 use super::back_swipe::BackSwipe;
 
+#[derive(Default, Debug)]
+pub(crate) struct RowTimes {
+    desktop: Cow<'static, str>,
+    mobile: String,
+}
+impl RowTimes {
+    pub(crate) fn new(timestamp: ruma::MilliSecondsSinceUnixEpoch) -> Self {
+        let mobile = utils::unix_time_millis_to_datetime(timestamp).map(|dt| {
+            let today = chrono::Local::now().date_naive();
+            let date = dt.date_naive();
+            if date == today { dt.format("%H:%M").to_string() }
+            else if Some(date) == today.pred_opt() { crate::i18n::tr("Yesterday").to_owned() }
+            else if (0..7).contains(&today.signed_duration_since(date).num_days()) { crate::i18n::tr(&dt.format("%a").to_string()).to_owned() }
+            else { dt.format("%m/%d/%y").to_string() }
+        }).unwrap_or_default();
+        Self { desktop: relative_format(timestamp).unwrap_or_default(), mobile }
+    }
+}
+
+#[test]
+fn prepared_times_match_the_desktop_and_mobile_formats() {
+    let timestamp = ruma::MilliSecondsSinceUnixEpoch::now();
+    let times = RowTimes::new(timestamp);
+    assert_eq!(times.desktop, relative_format(timestamp).unwrap());
+    assert_eq!(times.mobile, utils::unix_time_millis_to_datetime(timestamp).unwrap().format("%H:%M").to_string());
+}
+
 #[cfg(test)]
 mod avatar_reuse_tests {
     use super::*;
@@ -730,17 +757,7 @@ impl RoomsListEntryContent {
         let refs = self.child_refs(cx).clone();
         self.set_room_name(cx, &room_info.room_name_id.display());
         if let Some(latest) = room_info.latest.as_ref().filter(|e| super::chat_actions::cleared_through(room_info.room_name_id.room_id()).is_none_or(|t| u64::from(e.timestamp.0) > t)) {
-            let time = if self.mobile {
-                utils::unix_time_millis_to_datetime(latest.timestamp).map(|dt| {
-                    let today = chrono::Local::now().date_naive();
-                    let date = dt.date_naive();
-                    if date == today { dt.format("%H:%M").to_string() }
-                    else if Some(date) == today.pred_opt() { crate::i18n::tr("Yesterday").to_owned() }
-                    else if (0..7).contains(&today.signed_duration_since(date).num_days()) { crate::i18n::tr(&dt.format("%a").to_string()).to_owned() }
-                    else { dt.format("%m/%d/%y").to_string() }
-                }).map(Cow::Owned)
-            } else { relative_format(latest.timestamp) };
-            refs.timestamp.set_text(cx, time.as_deref().unwrap_or(""));
+            refs.timestamp.set_text(cx, if self.mobile { &room_info.times.mobile } else { &room_info.times.desktop });
             let preview = if self.mobile && room_info.is_direct {
                 latest.direct_text.as_deref().unwrap_or(&latest.text)
             } else { &latest.text };

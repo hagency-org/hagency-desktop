@@ -401,6 +401,7 @@ pub struct JoinedRoomInfo {
     pub tags: Tags,
     /// A preview of the latest message in this room.
     pub latest: Option<LatestEventPreview>,
+    pub(crate) times: super::rooms_list_entry::RowTimes,
     /// The avatar for this room: either an array of bytes holding the avatar image
     /// or a string holding the first Unicode character of the room name.
     pub room_avatar: FetchedRoomAvatar,
@@ -515,6 +516,8 @@ struct GeneratedDisplayedRooms {
 
 #[derive(Script, Widget)]
 pub struct RoomsList {
+    #[rust] time_refresh: Timer,
+    #[rust] time_language: Option<crate::i18n::Language>,
     #[deref] view: View,
 
     /// The list of all rooms that the user has been invited to.
@@ -838,11 +841,12 @@ impl RoomsList {
                     self.update_status();
                     SignalToUI::set_ui_signal(); // signal the InviteScreen to update itself
                 }
-                RoomsListUpdate::AddJoinedRoom(joined_room) => {
+                RoomsListUpdate::AddJoinedRoom(mut joined_room) => {
                     if self.bubble_selection.active().contains(BubbleFilters::ModAdmin) && joined_room.user_power_levels.is_none() {
                         submit_async_request(MatrixRequest::GetRoomPowerLevels {room_id: joined_room.room_name_id.room_id().clone()});
                     }
                     if let Some(latest) = &joined_room.latest {
+                        joined_room.times = super::rooms_list_entry::RowTimes::new(latest.timestamp);
                         let id = joined_room.room_name_id.room_id();
                         if hidden.contains(id) && super::chat_actions::observe(id, latest.timestamp.0.into()) {
                             hidden.remove(id);
@@ -967,6 +971,9 @@ impl RoomsList {
                     let restored = hidden.contains(&room_id) && super::chat_actions::observe(&room_id, latest.timestamp.0.into());
                     if restored { hidden.remove(&room_id); }
                     if let Some(room) = self.all_joined_rooms.get_mut(&room_id) {
+                        if room.latest.as_ref().map(|e| e.timestamp) != Some(latest.timestamp) {
+                            room.times = super::rooms_list_entry::RowTimes::new(latest.timestamp);
+                        }
                         room.latest = Some(latest);
                     } else {
                         error!("Error: couldn't find room {room_id} to update latest event");
@@ -1779,6 +1786,19 @@ impl RoomsList {
 
 impl Widget for RoomsList {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+        let language = crate::i18n::language();
+        if self.time_language != Some(language) || self.time_refresh.is_event(event).is_some() {
+            self.time_language = Some(language);
+            cx.stop_timer(self.time_refresh);
+            let now = chrono::Local::now().timestamp_millis();
+            self.time_refresh = cx.start_timeout((60_000 - now.rem_euclid(60_000)) as f64 / 1000.0);
+            for room in self.all_joined_rooms.values_mut() {
+                if let Some(latest) = &room.latest {
+                    room.times = super::rooms_list_entry::RowTimes::new(latest.timestamp);
+                }
+            }
+            self.redraw(cx);
+        }
         // Process all pending updates to the list of all rooms, and then redraw it.
         if matches!(event, Event::Signal) {
             self.handle_rooms_list_updates(cx);
@@ -1971,8 +1991,9 @@ impl Widget for RoomsList {
                     continue;
                 }
                 if action.downcast_ref::<crate::hagency::pending_approvals::PendingApprovalsChanged>().is_some()
-                    && !self.bubble_selection.is_empty() {
-                    self.update_displayed_rooms(cx, false);
+                    || action.downcast_ref::<crate::hagency::pending_approvals::PendingApprovalDecided>().is_some() {
+                    if !self.bubble_selection.is_empty() { self.update_displayed_rooms(cx, false); }
+                    self.redraw(cx);
                     continue;
                 }
                 // Only handle filter changes from the home screen's filter bar,
