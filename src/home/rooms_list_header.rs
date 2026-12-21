@@ -103,13 +103,13 @@ script_mod! {
             margin: Inset{right: 3}
             flow: Overlay,
 
-            loading_spinner := LoadingSpinner {
+            loading_spinner := PacedLoadingSpinner {
                 visible: false,
                 width: 20,
                 height: 20,
                 draw_bg +: {
                     color: (RBX_ACCENT)
-                    border_size: 3.0
+                    stroke_width: 3.0
                 }
             }
 
@@ -169,7 +169,7 @@ impl Widget for RoomsListHeader {
                         if matches!(self.sync_state, State::Offline) {
                             continue;
                         }
-                        self.view.view(cx, ids!(loading_spinner)).set_visible(cx, *is_syncing);
+                        self.view.widget(cx, ids!(loading_spinner)).set_visible(cx, *is_syncing);
                         self.view.view(cx, ids!(synced_icon)).set_visible(cx, !*is_syncing);
                         self.view.view(cx, ids!(offline_icon)).set_visible(cx, false);
                         self.redraw(cx);
@@ -180,7 +180,7 @@ impl Widget for RoomsListHeader {
                             continue;
                         }
                         if matches!(new_state, State::Offline) {
-                            self.view.view(cx, ids!(loading_spinner)).set_visible(cx, false);
+                            self.view.widget(cx, ids!(loading_spinner)).set_visible(cx, false);
                             self.view.view(cx, ids!(synced_icon)).set_visible(cx, false);
                             self.view.view(cx, ids!(offline_icon)).set_visible(cx, true);
                             enqueue_popup_notification(
@@ -193,7 +193,7 @@ impl Widget for RoomsListHeader {
                         } else if matches!(self.sync_state, State::Offline) {
                             // Transitioning away from Offline: reset to the default
                             // loading state so the sync indicator can take over again.
-                            self.view.view(cx, ids!(loading_spinner)).set_visible(cx, true);
+                            self.view.widget(cx, ids!(loading_spinner)).set_visible(cx, true);
                             self.view.view(cx, ids!(synced_icon)).set_visible(cx, false);
                             self.view.view(cx, ids!(offline_icon)).set_visible(cx, false);
 
@@ -244,19 +244,19 @@ impl Widget for RoomsListHeader {
         // Show tooltips for the sync status icons.
         for (view, text, bg_color, text_color) in [
             (
-                self.view.view(cx, ids!(loading_spinner)),
+                self.view.widget(cx, ids!(loading_spinner)),
                 "Syncing...",
                 self.appearance.accent,
                 self.appearance.on_accent,
             ),
             (
-                self.view.view(cx, ids!(offline_icon)),
+                self.view.widget(cx, ids!(offline_icon)),
                 "Offline",
                 self.appearance.role("color.status.danger.background"),
                 self.appearance.role("color.status.danger.foreground"),
             ),
             (
-                self.view.view(cx, ids!(synced_icon)),
+                self.view.widget(cx, ids!(synced_icon)),
                 "Fully synced",
                 self.appearance.role("color.status.success.background"),
                 self.appearance.role("color.status.success.foreground"),

@@ -444,12 +444,12 @@ script_mod! {
         align: Align{ x: 0.5, y: 0.5 }
         padding: 20.0,
 
-        loading_spinner := LoadingSpinner {
+        loading_spinner := PacedLoadingSpinner {
             width: 18,
             height: 18,
             draw_bg +: {
                 color: (COLOR_ACTIVE_PRIMARY)
-                border_size: 2.5
+                stroke_width: 2.5
             }
         }
 
@@ -483,13 +483,13 @@ script_mod! {
             // Spacer for tree indent (width set dynamically in draw_item)
             indent_spacer := View { width: 0, height: Fit }
 
-            loading_spinner := LoadingSpinner {
+            loading_spinner := PacedLoadingSpinner {
                 width: 14,
                 height: 14,
                 margin: Inset{left: 10, right: 4}
                 draw_bg +: {
                     color: (COLOR_ACTIVE_PRIMARY)
-                    border_size: 2.0
+                    stroke_width: 2.0
                 }
             }
 

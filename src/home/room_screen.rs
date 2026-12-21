@@ -200,7 +200,7 @@ script_mod! {
             spacing: 8,
             padding: Inset{left: 12, right: 6}
 
-            spinner := LoadingSpinner {
+            spinner := PacedLoadingSpinner {
                 width: 16, height: 16
                 draw_bg.color: (COLOR_ACTIVE_PRIMARY)
             }
@@ -7148,14 +7148,39 @@ fn populate_message_view(
             #[cfg(feature = "agent_chat")]
             {
                 let mut badge = item.widget(cx, ids!(content.username_view.agent_badge));
-                match agent_presentation.as_ref() {
+                let target_style = match agent_presentation.as_ref() {
                     Some(presentation) => {
                         badge.set_visible(cx, true);
-                        let mut label = item.label(cx, ids!(content.username_view.agent_badge.agent_badge_label));
+                        let label = item.label(cx, ids!(content.username_view.agent_badge.agent_badge_label));
                         label.set_text(cx, &presentation.badge_text());
                         // Workflow roles get the accent pair; a plain agent the neutral one.
-                        // Widgets are recycled, so both branches must set both colours.
-                        if presentation.role.is_some() {
+                        if presentation.role.is_some() { 1u8 } else { 2u8 }
+                    }
+                    None => {
+                        let framework = crate::agent_access::framework_label(event_tl_item.sender());
+                        badge.set_visible(cx, framework.is_some());
+                        if let Some(framework) = framework {
+                            let label = item.label(cx, ids!(content.username_view.agent_badge.agent_badge_label));
+                            label.set_text(cx, framework);
+                            2u8
+                        } else {
+                            0u8
+                        }
+                    },
+                };
+                if target_style != 0 {
+                    let needs_style = item.as_message().borrow_mut().is_none_or(|mut msg| {
+                        let key = (msg.appearance.revision, target_style);
+                        if msg.applied_badge_style == Some(key) {
+                            false
+                        } else {
+                            msg.applied_badge_style = Some(key);
+                            true
+                        }
+                    });
+                    if needs_style {
+                        let mut label = item.label(cx, ids!(content.username_view.agent_badge.agent_badge_label));
+                        if target_style == 1 {
                             script_apply_eval!(cx, badge, { draw_bg +: { color: (mod.widgets.RBX_ACCENT_SOFT) } });
                             script_apply_eval!(cx, label, { draw_text +: { color: (mod.widgets.RBX_ACCENT) } });
                         } else {
@@ -7163,16 +7188,6 @@ fn populate_message_view(
                             script_apply_eval!(cx, label, { draw_text +: { color: (mod.widgets.RBX_NEUTRAL_FG) } });
                         }
                     }
-                    None => {
-                        let framework = crate::agent_access::framework_label(event_tl_item.sender());
-                        badge.set_visible(cx, framework.is_some());
-                        if let Some(framework) = framework {
-                            let mut label = item.label(cx, ids!(content.username_view.agent_badge.agent_badge_label));
-                            label.set_text(cx, framework);
-                            script_apply_eval!(cx, badge, {draw_bg +: {color: (mod.widgets.RBX_NEUTRAL_BG)}});
-                            script_apply_eval!(cx, label, {draw_text +: {color: (mod.widgets.RBX_NEUTRAL_FG)}});
-                        }
-                    },
                 }
             }
             new_drawn_status.profile_drawn = profile_drawn;
@@ -8901,6 +8916,8 @@ pub struct Message {
     #[rust]
     details: Option<MessageDetails>,
     #[rust] applied_highlight: bool,
+    #[cfg(feature = "agent_chat")]
+    #[rust] applied_badge_style: Option<(u64, u8)>,
     #[rust]
     is_own: bool,
     /// `True` while a context menu that we opened is being shown.
@@ -8931,6 +8948,10 @@ impl ScriptHook for Message {
 
     fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
         self.applied_highlight = false;
+        #[cfg(feature = "agent_chat")]
+        {
+            self.applied_badge_style = None;
+        }
         // A script reload changes the Message's children; invalidate the ones we cached.
         self.replied_to_message_view = None;
         self.thread_root_summary_view = None;

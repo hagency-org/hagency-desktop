@@ -485,6 +485,7 @@ struct Inner {
     device_id: Option<matrix_sdk::ruma::OwnedDeviceId>,
     epoch: u64,
     client_revision: u64,
+    identity: Arc<str>,
     // A completed OAuth sign-in permits one native registration. Restoring an
     // active native session also discards it; it cannot authorize a later revoke.
     explicit_reenrollment: std::sync::atomic::AtomicBool,
@@ -582,6 +583,9 @@ impl Service {
         if let Err(code) = &state {
             makepad_widgets::warning!("Owner root unavailable: {code}");
         }
+        let identity: Arc<str> = serde_json::to_string(&(epoch, client_revision, &origin, &owner))
+            .unwrap_or_default()
+            .into();
         let service = Self(Arc::new(Inner {
             admission_poll: Default::default(),
             approvals_poll: Default::default(),
@@ -592,6 +596,7 @@ impl Service {
             device_id: client.device_id().map(ToOwned::to_owned),
             epoch,
             client_revision,
+            identity,
             explicit_reenrollment: std::sync::atomic::AtomicBool::new(
                 signin::consume(&client, epoch, client_revision),
             ),
@@ -623,7 +628,11 @@ impl Service {
     /// Request pin includes SDK replacement even for the same Matrix account.
     /// The engine independently pins issuer/subject in every ledger/provider path.
     pub fn identity(&self) -> String {
-        serde_json::to_string(&(self.0.epoch, self.0.client_revision, &self.0.origin, &self.0.owner)).unwrap_or_default()
+        self.0.identity.as_ref().to_owned()
+    }
+    /// Zero-allocation borrow of [`Self::identity`] for hot event comparisons.
+    pub fn identity_str(&self) -> &str {
+        &self.0.identity
     }
     fn check(&self) -> Result<(), String> {
         if PROCESS_CLOSING.load(std::sync::atomic::Ordering::Acquire)

@@ -835,6 +835,13 @@ pub struct ArticlePanel {
     /// The style each writing-preview row last received, by row and template; styling a
     /// row again on every draw would ask for another frame.
     #[rust] write_preview_styled: std::collections::HashMap<(usize, LiveId), String>,
+    /// Cached style keys for the remaining `PortalList` branches (`blocks`, `reader`,
+    /// `swatches`, `themes`, `rooms`), avoiding per-frame `script_apply_eval!` redraw loops.
+    #[rust] portal_row_styled: std::collections::HashMap<(u8, usize, LiveId), String>,
+    /// Cached rendered HTML for `reader` HTML-source blocks keyed by block id and revision.
+    #[rust] reader_block_html: std::collections::HashMap<String, (u64, String, String)>,
+    /// Last applied empty-placeholder state per block editor input UID.
+    #[rust] block_placeholders: std::collections::HashMap<WidgetUid, bool>,
 }
 
 /// The rendered image ids of a block that holds only images (at least two), such as
@@ -1031,14 +1038,16 @@ impl ArticlePanel {
         Ok(())
     }
     /// Fills a chat row: initial avatar, name, and the radio mark when choosing.
-    fn style_chat_row(&self, cx: &mut Cx, row: &WidgetRef, name: &str, selected: bool) {
+    fn style_chat_row(&self, cx: &mut Cx, row: &WidgetRef, name: &str, selected: bool, apply_style: bool) {
         row.label(cx, ids!(name)).set_text(cx, name);
         let initial: String = name.chars().find(|c| !c.is_whitespace()).map(|c| c.to_uppercase().collect()).unwrap_or_default();
         row.label(cx, ids!(initial)).set_text(cx, &initial);
         row.view(cx, ids!(radio)).set_visible(cx, self.publish_flow);
-        let (fill, border) = if selected { (self.appearance.accent, self.appearance.accent) } else { (self.appearance.surface, self.appearance.border) };
-        let mut radio = row.view(cx, ids!(radio));
-        script_apply_eval!(cx, radio, {draw_bg +: {color: #(fill) border_color: #(border)}});
+        if apply_style {
+            let (fill, border) = if selected { (self.appearance.accent, self.appearance.accent) } else { (self.appearance.surface, self.appearance.border) };
+            let mut radio = row.view(cx, ids!(radio));
+            script_apply_eval!(cx, radio, {draw_bg +: {color: #(fill) border_color: #(border)}});
+        }
         row.label(cx, ids!(check)).set_visible(cx, selected);
     }
     /// Fills a Gallery row with up to nine images in a tight grid of square cells:
@@ -2170,10 +2179,14 @@ impl ArticlePanel {
         self.applied_frame = None;
         self.applied_writer_layout.clear();
         self.write_preview_styled.clear();
+        self.portal_row_styled.clear();
+        self.reader_block_html.clear();
+        self.block_placeholders.clear();
     }
     /// Records that the document's content may have changed.
     fn bump_content(&mut self) {
         self.content_rev = self.content_rev.wrapping_add(1);
+        self.reader_block_html.clear();
     }
     // Authored article paper and ink are content, independent of app chrome.
     // Reapply them without loading a cover or changing the document/history.
@@ -3994,15 +4007,17 @@ impl Widget for ArticlePanel {
                             BlockKind::Divider => id!(Rule),
                             _ => id!(TextBlock),
                         };
-                        let row = list.item(cx, index, template);
+                        let (row, existed) = list.item_with_existed(cx, index, template);
+                        let style = format!("{:?}:{}:{}:{}:{}:{:?}", self.doc.theme, self.doc.large_type, self.doc.compact, self.plain_markdown, self.appearance.revision, block.kind);
                         if block.kind == BlockKind::Image {
                             let picture = row.image(cx, ids!(picture));
                             self.load_asset(cx, picture, block.asset.as_deref());
                             row.label(cx, ids!(caption)).set_text(cx, &block.caption);
                             let width = (cx.turtle().inner_rect().size.x - 12.0)
                                 * (block.width as f64 / 100.0);
-                            let mut image = row.image(cx, ids!(picture));
-                            script_apply_eval!(cx,image,{width: #(width)});
+                            if let Some(mut image) = row.image(cx, ids!(picture)).borrow_mut() {
+                                image.walk.width = Size::Fixed(width);
+                            }
                         } else if matches!(block.kind, BlockKind::Markdown | BlockKind::Html) {
                             let editing = self.editing_source_block.as_ref() == Some(&block.id);
                             let rendered = self.native_editor.get(index);
@@ -4012,11 +4027,22 @@ impl Widget for ArticlePanel {
                             self.icon_labels.insert(row.button(cx, ids!(source_toggle)).widget_uid(), tr(if editing { "Render block" } else if empty { "Edit metadata" } else { "Edit source" }).to_owned());
                             if editing {
                                 let input = row.article_rich_input(cx, ids!(rich));
-                                article_makepad::presentation::style_input(cx, input.clone(), &self.doc, block);
+                                let key = (1u8, index, id!(rich));
+                                if !existed || self.portal_row_styled.get(&key) != Some(&style) {
+                                    article_makepad::presentation::style_input(cx, input.clone(), &self.doc, block);
+                                    self.portal_row_styled.insert(key, style);
+                                } else {
+                                    let size = if self.doc.large_type { 16.0 } else { 14.0 };
+                                    input.set_block(cx, block, size);
+                                }
                                 self.body_selection.apply_to_input(cx, index, &input, &self.doc);
                             } else if let Some(rendered) = rendered {
                                 let mut html = row.html(cx, ids!(body));
-                                self.style_reader_html(cx, html.clone());
+                                let key = (1u8, index, id!(body));
+                                if !existed || self.portal_row_styled.get(&key) != Some(&style) {
+                                    self.style_reader_html(cx, html.clone());
+                                    self.portal_row_styled.insert(key, style);
+                                }
                                 html.set_text(
                                     cx,
                                     &article_makepad::content::native_html(&rendered.html),
@@ -4041,9 +4067,24 @@ impl Widget for ArticlePanel {
                                 ),
                             );
                             let input = row.article_rich_input(cx, ids!(rich));
-                            article_makepad::presentation::style_input(cx, input.clone(), &self.doc, block);
+                            let key = (1u8, index, template);
+                            if !existed || self.portal_row_styled.get(&key) != Some(&style) {
+                                article_makepad::presentation::style_input(cx, input.clone(), &self.doc, block);
+                                self.portal_row_styled.insert(key, style);
+                            } else {
+                                let size = match block.kind {
+                                    BlockKind::Heading2 => 20.0,
+                                    BlockKind::Heading3 => 17.0,
+                                    _ => if self.doc.large_type { 16.0 } else { 14.0 },
+                                };
+                                input.set_block(cx, block, size);
+                            }
                             let empty_body = article_makepad::presentation::show_body_placeholder(&self.doc, index);
-                            input.set_empty_text(cx, if empty_body { tr("Write your article…").to_owned() } else { String::new() });
+                            let input_uid = input.widget_uid();
+                            if !existed || self.block_placeholders.get(&input_uid) != Some(&empty_body) {
+                                self.block_placeholders.insert(input_uid, empty_body);
+                                input.set_empty_text(cx, if empty_body { tr("Write your article…").to_owned() } else { String::new() });
+                            }
                             self.body_selection.apply_to_input(cx, index, &input, &self.doc);
                         }
                         cx.global::<article_makepad::content_view::DrawingImages>().0=self.preview_images.clone();
@@ -4053,11 +4094,17 @@ impl Widget for ArticlePanel {
                         self.body_selection.after_draw(cx, index, &input);
                     } else if reader {
                         let cover_count = usize::from(cover.is_some());
+                        let style = format!("{:?}:{}:{}:{}:{}", self.doc.theme, self.doc.large_type, self.doc.compact, self.plain_markdown, self.appearance.revision);
                         if !self.doc.is_html_source() && index >= cover_count {
                             if let Some(block) = self.native_preview.get(index - cover_count) {
-                                let row = list.item(cx, index, if self.plain_markdown {id!(PlainText)} else {id!(Text)});
+                                let template = if self.plain_markdown {id!(PlainText)} else {id!(Text)};
+                                let (row, existed) = list.item_with_existed(cx, index, template);
                                 let mut html = row.html(cx, ids!(body));
-                                self.style_reader_html(cx, html.clone());
+                                let key = (2u8, index, template);
+                                if !existed || self.portal_row_styled.get(&key) != Some(&style) {
+                                    self.style_reader_html(cx, html.clone());
+                                    self.portal_row_styled.insert(key, style);
+                                }
                                 html.set_text(
                                     cx,
                                     &article_makepad::content::native_html(&block.html),
@@ -4090,13 +4137,13 @@ impl Widget for ArticlePanel {
                         };
                         let picture =
                             block.is_none() || block.is_some_and(|b| b.kind == BlockKind::Image);
-                        let row =
-                            list.item(cx, index, if picture { id!(Image) } else { id!(Text) });
+                        let template = if picture { id!(Image) } else { id!(Text) };
+                        let (row, existed) = list.item_with_existed(cx, index, template);
                         if picture {
                             let asset = block
                                 .and_then(|b| b.asset.as_deref())
                                 .or_else(|| cover.map(|c| c.asset.as_str()));
-                            let mut image = row.image(cx, ids!(picture));
+                            let image = row.image(cx, ids!(picture));
                             if let Some(cover) = cover.filter(|_| block.is_none()) {
                                 self.cover_image(cx, image.clone(), cover, false);
                             } else {
@@ -4126,29 +4173,59 @@ impl Widget for ArticlePanel {
                                     .unwrap_or(1.8)
                             };
                             let height = (width / ratio).min(600.0);
-                            script_apply_eval!(cx, image, {width: #(width) height: #(height)});
+                            if let Some(mut img) = image.borrow_mut() {
+                                img.walk.width = Size::Fixed(width);
+                                img.walk.height = Size::Fixed(height);
+                            }
                             row.label(cx, ids!(caption))
                                 .set_text(cx, block.map(|b| b.caption.as_str()).unwrap_or(""));
                         } else if let Some(block) = block {
                             let mut html = row.html(cx, ids!(body));
-                            self.style_reader_html(cx, html.clone());
-                            let mut renderer = article_makepad::content::NativeRenderer {
-                                images: &self.preview_images,
-                                size: if self.doc.large_type { 16.0 } else { 14.0 },
-                                ink: self.document_colors().1,
+                            let key = (2u8, index, template);
+                            if !existed || self.portal_row_styled.get(&key) != Some(&style) {
+                                self.style_reader_html(cx, html.clone());
+                                self.portal_row_styled.insert(key, style.clone());
+                            }
+                            let rendered = match self.reader_block_html.get(&block.id) {
+                                Some((rev, cached_style, text))
+                                    if *rev == self.content_rev && cached_style == &style =>
+                                {
+                                    text.clone()
+                                }
+                                _ => {
+                                    let mut renderer = article_makepad::content::NativeRenderer {
+                                        images: &self.preview_images,
+                                        size: if self.doc.large_type { 16.0 } else { 14.0 },
+                                        ink: self.document_colors().1,
+                                    };
+                                    let text = article_makepad::content::native_html(
+                                        &self.doc.block_html_with_renderer(block, &mut renderer),
+                                    );
+                                    self.reader_block_html.insert(
+                                        block.id.clone(),
+                                        (self.content_rev, style, text.clone()),
+                                    );
+                                    text
+                                }
                             };
-                            html.set_text(cx, &article_makepad::content::native_html(&self.doc.block_html_with_renderer(block, &mut renderer)));
+                            html.set_text(cx, &rendered);
                         }
                         cx.global::<article_makepad::content_view::DrawingImages>().0 = self.preview_images.clone();
                         row.draw_all(cx, &mut Scope::empty());
                         cx.global::<article_makepad::content_view::DrawingImages>().0 = Default::default();
                     } else if swatches {
-                        let row = list.item(cx, index, id!(Swatches));
+                        let (row, existed) = list.item_with_existed(cx, index, id!(Swatches));
                         for (offset, id) in [id!(t0), id!(t1), id!(t2)].into_iter().enumerate() {
                             let swatch = row.widget(cx, &[id]);
                             let Some(&theme) = Theme::ALL.get(index * 3 + offset) else { swatch.set_visible(cx, false); continue };
                             swatch.set_visible(cx, true);
-                            style_swatch(cx, &swatch, theme, theme == self.doc.theme);
+                            let selected = theme == self.doc.theme;
+                            let key = (3u8, index, id);
+                            let style = format!("{:?}:{}:{}:{:?}", theme, selected, self.appearance.revision, crate::i18n::language());
+                            if !existed || self.portal_row_styled.get(&key) != Some(&style) {
+                                style_swatch(cx, &swatch, theme, selected);
+                                self.portal_row_styled.insert(key, style);
+                            }
                         }
                         row.draw_all(cx, &mut Scope::empty());
                         continue;
@@ -4183,7 +4260,7 @@ impl Widget for ArticlePanel {
                         }
                         continue;
                     } else if themes {
-                        let row = list.item(cx, index, id!(Theme));
+                        let (row, existed) = list.item_with_existed(cx, index, id!(Theme));
                         for (offset, id) in [id!(left), id!(right)].into_iter().enumerate() {
                             let Some(&theme) = Theme::ALL.get(index * 2 + offset) else { continue };
                             let mut tile = row.widget(cx, &[id]);
@@ -4215,15 +4292,21 @@ impl Widget for ArticlePanel {
                                         self.doc.blocks.iter().find_map(|b| b.asset.as_deref())
                                     });
                             self.load_asset(cx, image, asset);
-                            let (bg, ink, accent) = theme.colors();
-                            let bg = color(bg);
-                            let ink = color(ink);
-                            let border = color(if theme == self.doc.theme {
-                                accent
-                            } else {
-                                0xe0e0e0
-                            });
-                            script_apply_eval!(cx, tile, {draw_bg +: {color: #(bg) border_color: #(border)} name +: {draw_text +: {color: #(ink)}} title +: {draw_text +: {color: #(ink)}} sample +: {draw_text +: {color: #(ink)}}});
+                            let selected = theme == self.doc.theme;
+                            let key = (4u8, index, id);
+                            let style = format!("{:?}:{}:{}", theme, selected, self.appearance.revision);
+                            if !existed || self.portal_row_styled.get(&key) != Some(&style) {
+                                let (bg, ink, accent) = theme.colors();
+                                let bg = color(bg);
+                                let ink = color(ink);
+                                let border = color(if selected {
+                                    accent
+                                } else {
+                                    0xe0e0e0
+                                });
+                                script_apply_eval!(cx, tile, {draw_bg +: {color: #(bg) border_color: #(border)} name +: {draw_text +: {color: #(ink)}} title +: {draw_text +: {color: #(ink)}} sample +: {draw_text +: {color: #(ink)}}});
+                                self.portal_row_styled.insert(key, style);
+                            }
                         }
                         row.draw_all(cx, &mut Scope::empty());
                     } else if images {
@@ -4235,8 +4318,15 @@ impl Widget for ArticlePanel {
                             row.draw_all(cx, &mut Scope::empty());
                         }
                     } else if let Some(room) = self.rooms.get(index) {
-                        let row = list.item(cx, index, id!(Chat));
-                        self.style_chat_row(cx, &row, &room.display(), self.publish_flow && self.publish_choice == Some(index));
+                        let (row, existed) = list.item_with_existed(cx, index, id!(Chat));
+                        let selected = self.publish_flow && self.publish_choice == Some(index);
+                        let key = (5u8, index, id!(Chat));
+                        let style = format!("{}:{}:{}", self.publish_flow, selected, self.appearance.revision);
+                        let apply_style = !existed || self.portal_row_styled.get(&key) != Some(&style);
+                        if apply_style {
+                            self.portal_row_styled.insert(key, style);
+                        }
+                        self.style_chat_row(cx, &row, &room.display(), selected, apply_style);
                         row.draw_all(cx, &mut Scope::empty());
                     }
                 }

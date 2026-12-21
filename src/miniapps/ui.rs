@@ -195,7 +195,7 @@ script_mod! {
                     glyph_people := SheetBadge {SheetGlyph {draw_icon +: {svg: mod.widgets.ICON_ADD_USER}}}
                     glyph_renew := SheetBadge {SheetGlyph {draw_icon +: {svg: mod.rinx_icons.sync}}}
                     glyph_maximum := SheetBadge {SheetGlyph {draw_icon +: {svg: mod.rinx_icons.gauge}}}
-                    glyph_working := SheetBadge {LoadingSpinner {width: 30 height: 30 draw_bg +: {color: RINX_ACCENT stroke_width: 3.0}}}
+                    glyph_working := SheetBadge {PacedLoadingSpinner {width: 30 height: 30 draw_bg +: {color: RINX_ACCENT stroke_width: 3.0}}}
                     glyph_done := SheetBadge {draw_bg +: {color: RINX_SUCCESS_BG} SheetGlyph {draw_icon +: {svg: mod.rinx_icons.check color: RINX_SUCCESS_FG}}}
                     glyph_failed := SheetBadge {draw_bg +: {color: RINX_DANGER_BG} SheetGlyph {draw_icon +: {svg: mod.rinx_icons.alert color: RINX_DANGER_FG}}}
                     glyph_unsure := SheetBadge {draw_bg +: {color: RINX_WARNING_BG} SheetGlyph {draw_icon +: {svg: mod.rinx_icons.info color: RINX_WARNING_FG}}}

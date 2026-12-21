@@ -131,6 +131,9 @@ impl Widget for TspSignIndicator {
 impl TspSignIndicator {
     /// Sets this indicator to show given state of this message's TSP signature.
     pub fn show_with_state(&mut self, cx: &mut Cx, state: TspSignState) {
+        if self.visible && self.state == state {
+            return;
+        }
         let tsp_html_ref = self.view.html(cx, ids!(tsp_html));
         if let Some(mut tsp_html) = tsp_html_ref.borrow_mut() {
             let (text, font_color) = match state {
@@ -154,6 +157,9 @@ impl TspSignIndicator {
 
     /// Hides this indicator, e.g., for a message that has no TSP signature.
     pub fn hide(&mut self, cx: &mut Cx) {
+        if !self.visible {
+            return;
+        }
         self.visible = false;
         self.redraw(cx);
     }

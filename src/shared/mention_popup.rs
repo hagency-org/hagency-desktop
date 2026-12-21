@@ -56,9 +56,9 @@ script_mod! {
     // The row shown while matches are still loading.
     mod.widgets.MentionLoadingRow = View {
         width: Fill, height: #(ROW_HEIGHT), flow: Right, spacing: 10, align: Align{x: 0.5, y: 0.5}
-        loading_spinner := LoadingSpinner {
+        loading_spinner := PacedLoadingSpinner {
             width: 20, height: 20
-            draw_bg +: { color: (COLOR_ACTIVE_PRIMARY), border_size: 2.5 }
+            draw_bg +: { color: (COLOR_ACTIVE_PRIMARY), stroke_width: 2.5 }
         }
         loading_label := Label {
             height: Fit
@@ -208,6 +208,9 @@ pub struct MentionablePopup {
     /// Whether all of the avatars in the currently-visible rows have been fully drawn.
     /// If `false`, we'll try to update the avatar cache and re-draw avatars upon a UI Signal.
     #[rust] is_fully_drawn: bool,
+    /// Last applied background color per row UID so `draw_walk` only calls
+    /// `script_apply_eval!` when focus or hover actually changes.
+    #[rust] row_bg_colors: std::collections::HashMap<WidgetUid, [u32; 4]>,
 }
 
 impl Widget for MentionablePopup {
@@ -293,7 +296,20 @@ impl Widget for MentionablePopup {
                         } else {
                             Vec4f::default()
                         };
-                        script_apply_eval!(cx, row_widget, { draw_bg.color: #(color) });
+                        let key = [
+                            color.x.to_bits(),
+                            color.y.to_bits(),
+                            color.z.to_bits(),
+                            color.w.to_bits(),
+                        ];
+                        let uid = row_widget.widget_uid();
+                        if self.row_bg_colors.get(&uid) != Some(&key) {
+                            if self.row_bg_colors.len() > 256 {
+                                self.row_bg_colors.clear();
+                            }
+                            self.row_bg_colors.insert(uid, key);
+                            script_apply_eval!(cx, row_widget, { draw_bg.color: #(color) });
+                        }
                         row_widget
                     }
                     None if self.is_loading => {

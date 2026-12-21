@@ -394,6 +394,8 @@ debug = false
 [profile.release]
 debug = false
 strip = "symbols"
+lto = "thin"
+codegen-units = 4
 
 ## An optimized profile for development, with full debug info and assertions.
 [profile.debug-opt]

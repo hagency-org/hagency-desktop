@@ -177,7 +177,7 @@ script_mod! {
                     align: Align{x: 0.5, y: 0.5},
                     spacing: 12
 
-                    LoadingSpinner {
+                    PacedLoadingSpinner {
                         width: 28, height: 28,
                         draw_bg +: { color: (SMALL_STATE_TEXT_COLOR) }
                     }
