@@ -879,6 +879,10 @@ script_mod! {
                     Text {text: #(crate::i18n::tr("Create or connect")) i18n_text: "Create or connect"}
                     creation_source := Select {labels: [#(crate::i18n::tr("Create a new Space (default)")) #(crate::i18n::tr("Connect an existing Space"))]}
                     creation_name_holder := View {width: Fill height: Fit flow: Down spacing: 4 Text {text: #(crate::i18n::tr("Name")) i18n_text: "Name"} creation_name := Input {empty_text: "Project name"}}
+                    project_encryption := View {visible: false width: Fill height: Fit flow: Down spacing: 4
+                        encrypt_project_room := CheckBox {text: #(crate::i18n::tr("End-to-end encryption")) i18n_text: "End-to-end encryption"}
+                        Text {text: #(crate::i18n::tr("Off by default: hosted agents only answer in unencrypted rooms.")) i18n_text: "Off by default: hosted agents only answer in unencrypted rooms."}
+                    }
                     candidates_holder := View {visible: false width: Fill height: Fit flow: Down spacing: 4 Text {text: #(crate::i18n::tr("Space")) i18n_text: "Space"}
  candidates := Select {labels: [#(crate::i18n::tr("Select a joined Space"))]}}
                     candidates_more := Action {visible: false text: #(crate::i18n::tr("Refresh / load more Spaces")) i18n_text: "Refresh / load more Spaces"}
@@ -2822,6 +2826,7 @@ impl HagencyPanel {
             return false;
         }
         self.creation=None;self.pending_input=None;self.create_room=room;
+        self.view.check_box(cx, ids!(encrypt_project_room)).set_active(cx, false, Animate::No);
         for id in [ids!(creation_name),ids!(found_room),ids!(existing_room)] {self.view.text_input(cx,id).set_text(cx, "");}
         self.view.label(cx,ids!(creation_result)).set_text(cx, "");
         self.view.view(cx,ids!(recovery)).set_visible(cx,false);
@@ -2862,9 +2867,12 @@ impl HagencyPanel {
         } else {
             let placeholder=crate::i18n::tr("Project name"); script_apply_eval!(cx, name, {empty_text: #(placeholder)});
         }
+        let offer = self.create_room && !existing;
+        self.view.view(cx, ids!(project_encryption)).set_visible(cx, offer);
+        let review = offer && self.view.check_box(cx, ids!(encrypt_project_room)).active(cx);
         self.view
             .button(cx, ids!(create_project_room))
-            .set_text(cx, crate::i18n::tr(title));
+            .set_text(cx, crate::i18n::tr(if review { "Continue" } else { title }));
         self.view
             .view(cx, ids!(creation_name_holder))
             .set_visible(cx, !existing);
@@ -4056,6 +4064,21 @@ impl HagencyPanel {
                 self.status(cx, "Select a Project before adding a Room.");
                 return;
             };
+            if self.view.check_box(cx, ids!(encrypt_project_room)).active(cx) {
+                // CreateMatrix only supports plain project rooms. Use the same
+                // journaled Matrix creation and link flow as the Space wizard.
+                let project_id = string(&project, "id");
+                let Ok(space) = matrix_sdk::ruma::OwnedRoomId::try_from(string(&project, "spaceId")) else {
+                    self.status(cx, "Select a Project before adding a Room.");
+                    return;
+                };
+                if project_id.is_empty() || !Service::for_current().is_ok_and(|s| s.identity() == self.identity) { return; }
+                cx.action(HagencyAction::Close);
+                cx.action(crate::home::space_management::SpaceManagementAction::ProjectRoom {
+                    space, project: project_id.into(), name, identity: self.identity.clone(),
+                });
+                return;
+            }
             input["projectId"] = project["id"].clone();
             input["spaceId"] = project["spaceId"].clone();
         }
@@ -4919,7 +4942,7 @@ impl Widget for HagencyPanel {
             .view
             .drop_down(cx, ids!(creation_source))
             .selected(actions)
-            .is_some()
+            .is_some() || self.view.check_box(cx, ids!(encrypt_project_room)).changed(actions).is_some()
         {
             self.creation_source(cx);
         }
@@ -7290,8 +7313,13 @@ mod tests {
         assert!(panel.read_retry.is_none());
         assert!(agent_empty_message(panel.agents_loaded, panel.agents_loading, false).starts_with("No Agents yet"));
         panel.create_room = true; panel.creation_source(&mut cx);
+        assert!(panel.view.view(&mut cx, ids!(project_encryption)).visible());
+        panel.view.check_box(&mut cx, ids!(encrypt_project_room)).set_active(&mut cx, true, Animate::No);
+        panel.creation_source(&mut cx);
+        assert_eq!(panel.view.button(&mut cx, ids!(create_project_room)).text(), crate::i18n::tr("Continue"));
         assert_eq!(panel.view.text_input(&mut cx, ids!(creation_name)).empty_text(), "Room name");
         panel.create_room = false; panel.creation_source(&mut cx);
+        assert!(!panel.view.view(&mut cx, ids!(project_encryption)).visible());
         assert_eq!(panel.view.text_input(&mut cx, ids!(creation_name)).empty_text(), "Project name");
     }
     #[test]

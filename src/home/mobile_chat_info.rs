@@ -29,6 +29,7 @@ use crate::{
 // TODO(R4): over budget; the Add agent picker (request_agents, finish_agent_request,
 // the agent_picker_modal) belongs in add_agent_picker, split along that seam.
 pub(super) mod add_agent_picker;
+mod encryption;
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -152,6 +153,15 @@ script_mod! {
                         icon_walk: Walk{width: 14 height: 14} draw_icon.svg: ICON_ROBOT}
                 }
                 Gap := View {width: Fill height: 8}
+                Encryption := mod.widgets.MobileSection {
+                    flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 12} spacing: 6
+                    explanation := Label {width: Fill height: Fit flow: Flow.Right{wrap: true}
+                        draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
+                    enable := RobrixNeutralIconButton {width: Fill height: 34}
+                    confirm := RobrixNeutralIconButton {width: Fill height: 34}
+                    cancel := RobrixNeutralIconButton {width: Fill height: 34}
+                    check := RobrixNeutralIconButton {width: Fill height: 34}
+                }
                 Topic := mod.widgets.MobileSection {
                     padding: Inset{left: 20 right: 20 top: 12 bottom: 12} spacing: 6 margin: 0
                     Label {width: Fill text: #(crate::i18n::tr("Topic")) i18n_text: "Topic"
@@ -257,7 +267,7 @@ enum CellTarget { Member(UserProfile), Add, Remove }
 enum InfoRow {
     /// A row of the member grid, by the position of its first cell.
     Members(usize),
-    AddChoice, Gap, Name, Topic, Notifications, Nickname, Memory, Skills, Mode(usize), Back, AgentServices, Filler,
+    AddChoice, Gap, Name, Topic, Notifications, Nickname, Memory, Skills, Mode(usize), Back, AgentServices, Encryption, Filler,
 }
 
 /// The one page of room information, top to bottom: the member grid, which ends in the tile
@@ -294,7 +304,7 @@ impl InfoPage {
     }
     fn rows(&self) -> usize {
         self.grid_rows() + usize::from(self.adding) + 2 + usize::from(self.topic)
-            + if self.choosing {5} else {4 + usize::from(self.agents)}
+            + if self.choosing {5} else {5 + usize::from(self.agents)}
     }
     fn row(&self, index: usize) -> InfoRow {
         let grid = self.grid_rows();
@@ -321,6 +331,8 @@ impl InfoPage {
             (2, false) => InfoRow::Memory,
             (3, false) => InfoRow::Skills,
             (4, false) if self.agents => InfoRow::AgentServices,
+            (4, false) => InfoRow::Encryption,
+            (5, false) if self.agents => InfoRow::Encryption,
             _ => InfoRow::Filler,
         }
     }
@@ -587,6 +599,7 @@ impl MemberRows {
 
 #[derive(Script, Widget)]
 pub struct MobileChatInfo {
+    #[rust] encryption: encryption::Control,
     #[source]
     source: ScriptObjectRef,
     #[deref]
@@ -995,6 +1008,7 @@ impl MobileChatInfo {
         let origin = self.origin.clone();
         let epoch = self.epoch;
         let room_id = room.room_id().clone();
+        self.encryption.load(&client, &room_id);
         self.member_owners.clear();
         self.invalidate_members();
         if let Some(data)=self.data.as_mut() {group_members(&mut data.members,&self.member_owners);}
@@ -1077,6 +1091,7 @@ impl MobileChatInfo {
         #[cfg(feature = "onboarding-test-support")]
         if self.review_mode {return get_client().is_none();}
         self.owner == current_user_id()
+            && self.encryption.current()
             && self.epoch == crate::account_session::epoch()
             && !crate::sliding_sync::account_changing()
             && get_client().is_some_and(|client| client.homeserver().as_str() == self.origin)
@@ -1239,6 +1254,7 @@ impl MobileChatInfo {
         cx.redraw_all();
     }
     fn clear(&mut self) {
+        self.encryption = Default::default();
         self.owner = None;
         self.origin.clear();
         self.epoch = 0;
@@ -1301,6 +1317,9 @@ impl Widget for MobileChatInfo {
         if self.load_timer.is_event(event).is_some() && self.load_deadline.is_some() {
             self.fail_load(cx, crate::i18n::tr("The chat information request timed out."));
         }
+        if matches!(event, Event::Signal) && self.encryption.observe_sync() {
+            self.view.redraw(cx);
+        }
         if !self.agent_picker_open {
             self.close_agent_picker(cx);
         }
@@ -1314,6 +1333,9 @@ impl Widget for MobileChatInfo {
         }
         if let Event::Actions(actions) = event {
             for action in actions {
+                if let Some(reply) = action.downcast_ref::<encryption::Reply>() && self.encryption.finish(reply) {
+                    self.view.redraw(cx);
+                }
                 #[cfg(feature = "agent_chat")]
                 let roster_changed = action.downcast_ref::<crate::agent_access::room_roster::RoomRosterChanged>()
                     .is_some_and(|update| update.epoch == self.epoch && self.room.as_ref().is_some_and(|r| &update.room == r.room_id()));
@@ -1497,6 +1519,9 @@ impl Widget for MobileChatInfo {
                         };
                         self.tap_cell(cx, target);
                     }
+                    InfoRow::Encryption => {
+                        if !self.encryption.click(cx, &widget, actions) {continue;}
+                    }
                     InfoRow::AddChoice => {
                         let Some(data) = self.data.as_ref() else {continue;};
                         if data.can_invite && widget.button(cx, ids!(invite_people)).clicked(actions) {
@@ -1663,6 +1688,11 @@ impl Widget for MobileChatInfo {
                             widget
                         }
                         InfoRow::Gap => list.item(cx, index, id!(Gap)),
+                        InfoRow::Encryption => {
+                            let widget = list.item(cx, index, id!(Encryption));
+                            self.encryption.draw(cx, &widget);
+                            widget
+                        }
                         InfoRow::Topic => {
                             let widget = list.item(cx, index, id!(Topic));
                             widget.label(cx, ids!(topic)).set_text(cx, &data.topic);
@@ -2007,7 +2037,8 @@ mod information_target_tests {
                     assert_eq!(page.row(next + 3), InfoRow::Skills);
                     // The row of the viewer's own Agents is there only for a viewer who has one in the room.
                     if agents {assert_eq!(page.row(next + 4), InfoRow::AgentServices);}
-                    assert_eq!(page.rows(), next + 4 + usize::from(agents));
+                    assert_eq!(page.row(next + 4 + usize::from(agents)), InfoRow::Encryption);
+                    assert_eq!(page.rows(), next + 5 + usize::from(agents));
                 }
                 assert_eq!(page.row(page.rows()), InfoRow::Filler);
             }
@@ -2170,7 +2201,7 @@ mod information_target_tests {
         assert_eq!(rows,[InfoRow::Members(0),InfoRow::Gap,InfoRow::Name,InfoRow::Topic,InfoRow::Notifications]);
         let mut drawn:Vec<_>=info.rendered_rows.values().copied().collect();
         drawn.sort_by_key(|row|format!("{row:?}"));
-        assert_eq!(drawn,[InfoRow::Gap,InfoRow::Members(0),InfoRow::Memory,InfoRow::Name,InfoRow::Nickname,InfoRow::Notifications,InfoRow::Skills,InfoRow::Topic],
+        assert_eq!(drawn,[InfoRow::Encryption,InfoRow::Gap,InfoRow::Members(0),InfoRow::Memory,InfoRow::Name,InfoRow::Nickname,InfoRow::Notifications,InfoRow::Skills,InfoRow::Topic],
             "nobody's Agent is in the room: no row for the viewer's own Agents");
 
         // The tile that adds opens the choice between a person and an Agent, right under the grid.
