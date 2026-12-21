@@ -1,4 +1,5 @@
 use makepad_widgets::*;
+use ::hagency::agent_run_controls::Activity;
 use crate::shared::html_or_plaintext::HtmlOrPlaintextWidgetExt;
 use crate::hagency::{
     run_controls::{self, Entry},
@@ -25,6 +26,14 @@ script_mod! {
             draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: 11}}
         }
         preview := HtmlOrPlaintext { width: Fill height: Fit selectable: true }
+        activity_toggle := Button {visible: false width: Fit height: Fit}
+        activity_log := ScrollYView {
+            visible: false width: Fill height: Fit{max: FitBound.Abs(180.0)}
+            activity_text := Label {
+                width: Fill height: Fit flow: Flow.Right{wrap: true}
+                draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: 11}}
+            }
+        }
         input := TextInput {
             width: Fill height: Fit
             empty_text: #(crate::i18n::tr("Add instruction…")) i18n_empty_text: "Add instruction…"
@@ -63,6 +72,10 @@ pub struct AgentRunCard {
     /// Newer live text kept back while the reader selects in the shown text.
     #[rust]
     held_preview: Option<String>,
+    #[rust]
+    activity: Vec<Activity>,
+    #[rust]
+    activity_expanded: bool,
 }
 /// The live text to put on screen, or `None` to leave the panel as it is.
 ///
@@ -94,6 +107,26 @@ fn show_preview(cx: &mut Cx, widget: &crate::shared::html_or_plaintext::HtmlOrPl
         cx, widget, text, rich.as_ref(), None, None, None, None,
     );
 }
+impl AgentRunCard {
+    fn show_activity(&self, cx: &mut Cx) {
+        let toggle = self.view.button(cx, ids!(activity_toggle));
+        let expanded = self.activity_expanded && !self.activity.is_empty();
+        toggle.set_visible(cx, !self.activity.is_empty());
+        self.view.view(cx, ids!(activity_log)).set_visible(cx, expanded);
+        toggle.set_text(cx, &format!("{} {} ({})", if expanded { "-" } else { "+" },
+            crate::i18n::tr("Activity"), self.activity.len()));
+        let mut text = String::new();
+        if expanded {
+            use std::fmt::Write;
+            text.push_str(crate::i18n::tr("Recent tool calls. Results are not verified."));
+            for call in &self.activity {
+                let Some(at) = chrono::DateTime::from_timestamp(call.at_secs() as i64, 0) else { continue };
+                let _ = write!(text, "\n{}  {}", at.with_timezone(&chrono::Local).format("%H:%M:%S"), call.summary());
+            }
+        }
+        self.view.label(cx, ids!(activity_log.activity_text)).set_text(cx, &text);
+    }
+}
 impl Widget for AgentRunCard {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
@@ -117,6 +150,11 @@ impl Widget for AgentRunCard {
         let Some(key) = self.key.as_deref() else {
             return;
         };
+        if !self.activity.is_empty() && self.view.button(cx, ids!(activity_toggle)).clicked(actions) {
+            self.activity_expanded = !self.activity_expanded;
+            self.show_activity(cx);
+            self.view.redraw(cx);
+        }
         if let Some(text) = self.view.text_input(cx, ids!(input)).changed(actions) {
             run_controls::draft(key, text);
         }
@@ -145,6 +183,11 @@ impl AgentRunCardRef {
         };
         let Some(entry) = entry else {
             inner.key = None;
+            if !inner.activity.is_empty() {
+                inner.activity.clear();
+                inner.activity_expanded = false;
+                inner.show_activity(cx);
+            }
             inner.shown_preview = None;
             inner.held_preview = None;
             inner.view.set_visible(cx, false);
@@ -152,6 +195,15 @@ impl AgentRunCardRef {
         };
         let changed = inner.key.as_deref() != Some(entry.key.as_str());
         inner.key = Some(entry.key.clone());
+        let calls = entry.card.progress.as_ref().map_or(&[][..], |p| p.activity.as_slice());
+        if changed || inner.activity != calls {
+            if changed || calls.is_empty() {
+                inner.activity_expanded = false;
+                inner.view.view(cx, ids!(activity_log)).set_scroll_pos(cx, dvec2(0.0, 0.0));
+            }
+            inner.activity = calls.to_vec();
+            inner.show_activity(cx);
+        }
         inner.view.set_visible(cx, true);
         inner
             .view
@@ -207,6 +259,54 @@ impl AgentRunCardRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_expands_across_completion_and_resets_on_row_reuse() {
+        use ::hagency::agent_run_controls::{Progress, State};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let card = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, {mod.widgets.AgentRunCard {}});
+            let widget = WidgetRef::script_from_value(vm, value);
+            widget.register_as_ui_root(vm);
+            widget
+        });
+        let _guard = run_controls::test_cards(&[("!room:test", "$start", State::Running)]);
+        let mut e = run_controls::for_event(matrix_sdk::ruma::room_id!("!room:test"), "$start", false).pop().unwrap();
+        let view = card.as_agent_run_card();
+        view.set_entry(&mut cx, Some(&e));
+        let toggle = card.button(&mut cx, ids!(activity_toggle));
+        let log = card.view(&mut cx, ids!(activity_log));
+        assert!(!toggle.visible() && !log.visible());
+        let click = |cx: &mut Cx| {
+            let actions = cx.capture_actions(|cx| cx.widget_action(toggle.widget_uid(), ButtonAction::Clicked(KeyModifiers::default())));
+            card.handle_event(cx, &Event::Actions(actions), &mut Scope::empty());
+        };
+        e.card.progress = Some(Progress {
+            steps: 1,
+            activity: vec![Activity::tool("Write", &serde_json::json!({"file_path":"src/first.rs"}), &[])],
+            ..Default::default()
+        });
+        view.set_entry(&mut cx, Some(&e));
+        assert!(toggle.visible() && toggle.text().contains("(1)") && !log.visible());
+        click(&mut cx);
+        assert!(log.visible());
+        assert!(card.label(&mut cx, ids!(activity_log.activity_text)).text().contains("src/first.rs"));
+        e.card.state = State::Completed;
+        view.set_entry(&mut cx, Some(&e));
+        assert!(log.visible());
+        assert!(!card.view(&mut cx, ids!(buttons)).visible());
+        click(&mut cx);
+        assert!(!log.visible());
+        click(&mut cx);
+        assert!(log.visible());
+        e.key = "$other".into();
+        view.set_entry(&mut cx, Some(&e));
+        assert!(!log.visible() && toggle.visible());
+        view.set_entry(&mut cx, None);
+        assert!(!toggle.visible() && !log.visible());
+    }
 
     #[test]
     fn live_text_holds_still_while_the_reader_selects_in_a_running_answer() {

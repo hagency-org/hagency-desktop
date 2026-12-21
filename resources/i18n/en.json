@@ -3429,6 +3429,8 @@
   "Add instruction…": "Add instruction…",
   "Add to current run": "Add to current run",
   "Stop this run": "Stop this run",
+  "Activity": "Activity",
+  "Recent tool calls. Results are not verified.": "Recent tool calls. Results are not verified.",
   "Restore unsent instructions": "Restore unsent instructions",
   "The result of the following instructions is unconfirmed. The original text can be copied. Check it first to avoid running it twice.": "The result of the following instructions is unconfirmed. The original text can be copied. Check it first to avoid running it twice.",
   "Running. Added instructions join the current run.": "Running. Added instructions join the current run.",

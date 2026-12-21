@@ -1,6 +1,7 @@
 //! A bounded latest-text view for chat presentation. It has no tool, approval
 //! or accounting authority, and a slow UI never blocks native inference.
 use std::sync::{Arc, Mutex};
+use crate::progress::activity::{Activity, MAX_ACTIVITY};
 pub const MAX_PREVIEW_BYTES: usize = 4096;
 /// A complete native message is separate from the lossy presentation preview.
 /// The host binds this sink to one authorized conversation and must durably
@@ -43,6 +44,10 @@ struct State {
     /// The current step in plain words and how many were shown (presentation only).
     step: String,
     steps: u32,
+    // Only local card hosts opt in. Shared-resource runs keep their existing
+    // progress policy. Provider call IDs never go into a Matrix event.
+    activity: Option<std::collections::VecDeque<([u8; 32], Activity)>>,
+    calls: u32,
 }
 fn bounded(value: &str) -> String {
     let cut = value.len() > MAX_PREVIEW_BYTES;
@@ -113,6 +118,37 @@ impl LiveText {
         state.steps = state.steps.saturating_add(1);
         state.revision = state.revision.saturating_add(1);
     }
+    pub fn enable_local_activity(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).activity.get_or_insert_default();
+    }
+
+    pub fn observe_tool(&self, id: &str, build: impl FnOnce() -> Option<Activity>) {
+        use sha2::{Digest, Sha256};
+        if id.is_empty() || self.state.lock().unwrap_or_else(|e| e.into_inner()).activity.is_none() {
+            return;
+        }
+        let Some(call) = build().filter(Activity::valid) else { return };
+        let key: [u8; 32] = Sha256::digest(id.as_bytes()).into();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(calls) = &mut state.activity else { return };
+        if let Some((_, old)) = calls.iter_mut().find(|(k, _)| *k == key) {
+            // A start can contain just a name and the later event the paths.
+            if old.summary().len() >= call.summary().len() { return; }
+            *old = call;
+        } else {
+            if calls.len() == MAX_ACTIVITY { calls.pop_front(); }
+            calls.push_back((key, call));
+            state.calls = state.calls.saturating_add(1);
+        }
+        state.revision = state.revision.saturating_add(1);
+    }
+
+    pub fn progress(&self) -> (String, u32, Vec<Activity>) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let activity = state.activity.iter().flatten().map(|(_, call)| call.clone()).collect();
+        (state.step.clone(), state.steps.max(state.calls), activity)
+    }
+
     /// The current step and the number of steps so far.
     pub fn current_step(&self) -> (String, u32) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());

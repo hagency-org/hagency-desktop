@@ -1,5 +1,6 @@
 //! Live progress steps for run cards, scrubbed of credentials and private
 //! local paths before publication into room history.
+pub mod activity;
 pub mod redact;
 pub mod step;
 

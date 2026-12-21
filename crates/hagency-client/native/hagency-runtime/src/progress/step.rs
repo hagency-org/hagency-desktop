@@ -21,7 +21,7 @@ fn short(text: &str) -> String {
 }
 /// The last two path components; Hagency's own folders and local home
 /// directory usernames mean nothing to room readers.
-fn file(path: &str) -> String {
+pub(super) fn file(path: &str) -> String {
     let normalized = super::redact_home_paths(path);
     let internal = |part: &&str| {
         ["binding_", "owner_", "agt_", ".hagency"].iter().any(|p| part.starts_with(p))
@@ -35,7 +35,7 @@ fn file(path: &str) -> String {
     short(&parts.into_iter().rev().collect::<Vec<_>>().join("/"))
 }
 /// Shell wrappers Codex puts around a command (`bash -lc '…'`).
-fn unwrap_shell(command: &str) -> &str {
+pub(super) fn unwrap_shell(command: &str) -> &str {
     let command = command.trim();
     for prefix in ["/bin/bash -lc ", "/bin/zsh -lc ", "bash -lc ", "zsh -lc ", "/bin/sh -c ", "sh -c "] {
         if let Some(rest) = command.strip_prefix(prefix) {

@@ -344,9 +344,17 @@ pub async fn run<H: Host, C: Capture>(
                     }
                 }
                 SessionUpdate::ToolCall(info) => {
+                    if let Some(live) = &queue.live_text {
+                        live.observe_tool(&info.tool_call_id, || Some(hagency_runtime::progress::activity::Activity::acp(&info)));
+                    }
                     requests.insert(info.tool_call_id);
                 }
                 SessionUpdate::ToolCallUpdate(update) => {
+                    if let Some(live) = &queue.live_text
+                        && (!update.locations.is_empty() || update.raw_input.is_some() || update.args.is_some())
+                    {
+                        live.observe_tool(&update.tool_call_id, || Some(hagency_runtime::progress::activity::Activity::acp(&update)));
+                    }
                     if matches!(
                         update.status,
                         Some(ToolCallStatus::Completed | ToolCallStatus::Failed)
