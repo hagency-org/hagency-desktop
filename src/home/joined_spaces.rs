@@ -211,6 +211,7 @@ impl JoinedSpaces {
                     },
                 );
             }
+            aggregate_unreads(&mut nodes);
             Cx::post_action(LoadedSpaces {
                 owner,
                 request,
@@ -353,17 +354,17 @@ fn for_next_visible(
         let node = &nodes[&row.id];
         let item = list.item(cx, index, if row.browse { id!(Browse) } else { id!(Row) });
         let indent = (row.depth.min(6) * 18) as f64;
-        let mut spacer = item.view(cx, ids!(indent));
-        script_apply_eval!(cx, spacer, {width: #(indent)});
+        if let Some(mut spacer) = item.view(cx, ids!(indent)).borrow_mut() {
+            spacer.walk.width = Size::Fixed(indent);
+        }
         if !row.browse {
             item.label(cx, ids!(name))
                 .set_text(cx, &node.name.display());
             item.view(cx, ids!(closed)).set_visible(cx, node.space && !row.expanded);
             item.view(cx, ids!(opened)).set_visible(cx, node.space && row.expanded);
             item.view(cx, ids!(folder)).set_visible(cx, node.space);
-            let (unread, marked) = unread_total(nodes, &row.id);
             item.unread_badge(cx, ids!(unread))
-                .update_counts(marked, 0, unread);
+                .update_counts(node.marked, 0, node.unread);
         }
         item.draw_all(cx, &mut Scope::empty());
     }
@@ -420,6 +421,18 @@ fn reachable(nodes: &HashMap<OwnedRoomId, Node>, start: &OwnedRoomId) -> HashSet
         }
     }
     visited
+}
+
+// Compute on the snapshot producer. Only joined non-space rooms contribute,
+// so a nested Space can safely hold its own aggregate even in cyclic graphs.
+fn aggregate_unreads(nodes: &mut HashMap<OwnedRoomId, Node>) {
+    let spaces: Vec<_> = nodes.iter().filter(|(_, node)| node.space).map(|(id, _)| id.clone()).collect();
+    for id in spaces {
+        let counts = unread_total(nodes, &id);
+        if let Some(node) = nodes.get_mut(&id) {
+            (node.unread, node.marked) = counts;
+        }
+    }
 }
 
 fn unread_total(nodes: &HashMap<OwnedRoomId, Node>, start: &OwnedRoomId) -> (u64, bool) {
@@ -576,6 +589,22 @@ mod tests {
         .map(|n| (n.name.room_id().clone(), n))
         .collect()
     }
+    #[test]
+    fn aggregates_follow_changes_to_counts_marks_and_membership() {
+        let mut nodes = graph();
+        aggregate_unreads(&mut nodes);
+        assert_eq!(nodes[&id("Work")].unread, 5);
+        let general = nodes.get_mut(&id("General")).unwrap();
+        general.unread = 7;
+        general.marked = true;
+        nodes.get_mut(&id("Friends")).unwrap().children.clear();
+        aggregate_unreads(&mut nodes);
+        for (key, expected) in [("Work", (9, true)), ("Friends", (0, false)), ("General", (7, true))] {
+            let node = &nodes[&id(key)];
+            assert_eq!((node.unread, node.marked), expected);
+        }
+    }
+
     #[test]
     fn cycles_and_multiple_parents_keep_spaces_reachable_and_unreads_unique() {
         let nodes = graph();
