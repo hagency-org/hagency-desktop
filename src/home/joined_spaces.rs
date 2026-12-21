@@ -221,12 +221,7 @@ impl JoinedSpaces {
     }
 
     fn rebuild(&mut self, cx: &mut Cx) {
-        let hidden = self
-            .nodes
-            .keys()
-            .filter(|id| super::chat_actions::is_hidden(id))
-            .cloned()
-            .collect();
+        let hidden = super::chat_actions::hidden_rooms();
         self.rows = tree_rows(&self.nodes, &self.expanded, &self.query, &hidden);
         self.redraw(cx);
     }

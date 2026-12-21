@@ -771,8 +771,70 @@ impl Widget for TreeLines {
 }
 
 
+// Keep no extra strong reference to encoded data when rows are recycled.
+enum LobbyAvatar {
+    Image(ruma::OwnedMxcUri, std::sync::Weak<[u8]>),
+    Initial(String),
+}
+
+impl LobbyAvatar {
+    fn matches(&self, image: Option<&AvatarImage>, initial: &str) -> bool {
+        match (self, image) {
+            (Self::Image(uri, bytes), Some(image)) => uri == &image.uri
+                && std::ptr::eq(bytes.as_ptr(), Arc::as_ptr(&image.data)),
+            (Self::Initial(text), None) => text == initial,
+            _ => false,
+        }
+    }
+
+    fn bind(
+        last: &mut Option<Self>, avatar: &crate::shared::avatar::AvatarRef, cx: &mut Cx,
+        image: Option<&AvatarImage>, initial: &str,
+    ) {
+        if last.as_ref().is_some_and(|old| old.matches(image, initial)) {
+            let Some(image) = image else { return };
+            // An off-screen widget can lose its texture to the memory budget.
+            // A live texture or an in-flight decode needs no new lease.
+            if avatar.borrow().is_some_and(|inner| inner.image(cx, ids!(img_view.img)).has_content()) {
+                return;
+            }
+            let key = crate::media_cache::MediaFetchScope::capture()
+                .cache_key(std::path::Path::new(image.uri.as_str()));
+            if makepad_widgets::makepad_draw::image_cache::is_decoding_image(cx, &key, Some((1, 1))) {
+                return;
+            }
+        }
+        if let Some(image) = image
+            && avatar.show_image(cx, None, |cx, img| utils::load_avatar_image(&img, cx, image)).is_ok()
+        {
+            *last = Some(Self::Image(image.uri.clone(), Arc::downgrade(&image.data)));
+        } else {
+            avatar.show_text(cx, None, None, initial);
+            *last = Some(Self::Initial(initial.to_owned()));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lobby_avatar_tracks_async_completion_uri_and_replaced_bytes() {
+    let mut image = AvatarImage { uri: ruma::owned_mxc_uri!("mxc://example.org/a"), data: Arc::from([7u8]) };
+    let fallback = LobbyAvatar::Initial("A".to_owned());
+    assert!(fallback.matches(None, "A"));
+    assert!(!fallback.matches(None, "B"));
+    assert!(!fallback.matches(Some(&image), "A"));
+    let loaded = LobbyAvatar::Image(image.uri.clone(), Arc::downgrade(&image.data));
+    assert!(loaded.matches(Some(&image.clone()), "B"));
+    assert!(!loaded.matches(None, "A"));
+    image.uri = ruma::owned_mxc_uri!("mxc://example.org/b");
+    assert!(!loaded.matches(Some(&image), "A"));
+    image.uri = ruma::owned_mxc_uri!("mxc://example.org/a");
+    image.data = Arc::from([8u8]);
+    assert!(!loaded.matches(Some(&image), "A"));
+}
+
 /// A clickable entry for a child subspace.
-#[derive(Script, ScriptHook, Widget, Animator)]
+#[derive(Script, Widget, Animator)]
 pub struct SubspaceEntry {
     #[source] source: ScriptObjectRef,
     #[deref] view: View,
@@ -785,6 +847,17 @@ pub struct SubspaceEntry {
     /// on desktop, hover handles it and taps fire the normal action.
     #[rust] buttons_shown_by_tap: bool,
     #[rust] is_expanded: bool,
+    #[rust] last_avatar: Option<LobbyAvatar>,
+}
+
+impl ScriptHook for SubspaceEntry {
+    fn on_after_apply(&mut self, _: &mut ScriptVm, apply: &Apply, _: &mut Scope, _: ScriptValue) {
+        if !apply.is_animate() { self.last_avatar = None; }
+    }
+
+    fn on_after_reload(&mut self, _: &mut ScriptVm) {
+        self.last_avatar = None;
+    }
 }
 
 /// Actions emitted when a `SubspaceEntry` or its buttons are clicked.
@@ -1056,7 +1129,7 @@ enum TreeEntry {
 }
 
 /// The view showing the lobby/homepage for a given space.
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct SpaceLobbyScreen {
     #[source] source: ScriptObjectRef,
     #[deref] view: View,
@@ -1090,6 +1163,17 @@ pub struct SpaceLobbyScreen {
 
     /// The current filter keywords entered by the user, if any.
     #[rust] filter_keywords: String,
+    #[rust] last_avatar: Option<LobbyAvatar>,
+}
+
+impl ScriptHook for SpaceLobbyScreen {
+    fn on_after_apply(&mut self, _: &mut ScriptVm, apply: &Apply, _: &mut Scope, _: ScriptValue) {
+        if !apply.is_animate() { self.last_avatar = None; }
+    }
+
+    fn on_after_reload(&mut self, _: &mut ScriptVm) {
+        self.last_avatar = None;
+    }
 }
 
 impl Drop for SpaceLobbyScreen {
@@ -1273,18 +1357,11 @@ impl Widget for SpaceLobbyScreen {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         // Draw parent avatar from the SpaceRoom's avatar URL, or show initials.
         let parent_avatar_ref = self.view.avatar(cx, ids!(parent_avatar));
-        if self.space_avatar_state.update_from_cache(cx).is_none_or(|image| {
-            parent_avatar_ref.show_image(
-                cx,
-                None,
-                |cx, img| utils::load_avatar_image(&img, cx, image),
-            ).is_err()
-        }) {
-            let first_char = self.space_name_id.as_ref().and_then(|sni| sni.name_for_avatar())
-                .and_then(|name| utils::user_name_first_letter(name));
-            parent_avatar_ref.show_text(cx, None, None, first_char.unwrap_or("S"));
-        }
-        
+        let image = self.space_avatar_state.update_from_cache(cx);
+        let first_char = self.space_name_id.as_ref().and_then(|sni| sni.name_for_avatar())
+            .and_then(|name| utils::user_name_first_letter(name));
+        LobbyAvatar::bind(&mut self.last_avatar, &parent_avatar_ref, cx, image, first_char.unwrap_or("S"));
+
         while let Some(widget_to_draw) = self.view.draw_walk(cx, scope, walk).step() {
             let portal_list_ref = widget_to_draw.as_portal_list();
             let Some(mut list) = portal_list_ref.borrow_mut() else { continue };
@@ -1341,6 +1418,7 @@ impl Widget for SpaceLobbyScreen {
                                     inner.is_space = true;
                                     inner.is_expanded = is_expanded;
                                     if id_changed {
+                                        inner.last_avatar = None;
                                         inner.show_buttons_view = false;
                                         inner.buttons_shown_by_tap = false;
                                         inner.animator_cut(cx, ids!(bg_hover.off));
@@ -1364,6 +1442,7 @@ impl Widget for SpaceLobbyScreen {
                                     inner.room_id = Some(info.id.clone());
                                     inner.is_space = false;
                                     if id_changed {
+                                        inner.last_avatar = None;
                                         inner.show_buttons_view = false;
                                         inner.buttons_shown_by_tap = false;
                                         inner.animator_cut(cx, ids!(bg_hover.off));
@@ -1384,38 +1463,17 @@ impl Widget for SpaceLobbyScreen {
                             // Display avatar from stored data, or fetch from cache, or show initials
                             let avatar_ref = item.child_by_path(ids!(main_entry.avatar)).as_avatar();
                             let first_char = utils::user_name_first_letter(&info.name);
-                            let mut drew_avatar = false;
-
-                            match &info.avatar {
-                                AvatarState::Loaded(image) => {
-                                    drew_avatar = avatar_ref.show_image(
-                                        cx,
-                                        None,
-                                        |cx, img| utils::load_avatar_image(&img, cx, image),
-                                    ).is_ok();
-                                }
-                                AvatarState::Known(Some(uri)) => {
-                                    match avatar_cache::get_or_fetch_avatar(cx, uri) {
-                                        AvatarCacheEntry::Loaded(data) => {
-                                            let image = AvatarImage::from((uri.clone(), data));
-                                            drew_avatar = avatar_ref.show_image(
-                                                cx,
-                                                None,
-                                                |cx, img| utils::load_avatar_image(&img, cx, &image),
-                                            ).is_ok();
-                                            info.avatar = AvatarState::Loaded(image);
-                                        }
-                                        AvatarCacheEntry::Failed => {
-                                            info.avatar = AvatarState::Failed;
-                                        }
-                                        AvatarCacheEntry::Requested => { }
+                            if let AvatarState::Known(Some(uri)) = &info.avatar {
+                                match avatar_cache::get_or_fetch_avatar(cx, uri) {
+                                    AvatarCacheEntry::Loaded(data) => {
+                                        info.avatar = AvatarState::Loaded(AvatarImage::from((uri.clone(), data)));
                                     }
+                                    AvatarCacheEntry::Failed => info.avatar = AvatarState::Failed,
+                                    AvatarCacheEntry::Requested => { }
                                 }
-                                _ => { }
-                            };
-                            // Fallback to text initials.
-                            if !drew_avatar {
-                                avatar_ref.show_text(cx, None, None, first_char.unwrap_or("#"));
+                            }
+                            if let Some(mut inner) = item.borrow_mut::<SubspaceEntry>() {
+                                LobbyAvatar::bind(&mut inner.last_avatar, &avatar_ref, cx, info.avatar.image(), first_char.unwrap_or("#"));
                             }
 
                             let indent_width = TREE_INDENT_WIDTH as f32;
@@ -1943,6 +2001,7 @@ impl SpaceLobbyScreen {
         self.view.label(cx, ids!(header.space_info_row.space_info_label)).set_text(cx, "");
         // Also clear the avatar, so we don't show the previous space's avatar.
         self.space_avatar_state = AvatarState::Unknown;
+        self.last_avatar = None;
         self.set_space_topic(cx, None);
         self.is_loading = true;
 
@@ -1974,6 +2033,7 @@ impl SpaceLobbyScreen {
         self.can_invite = false;
         self.view.button(cx, ids!(header.parent_space_row.invite_button)).set_visible(cx, false);
         self.space_avatar_state = AvatarState::Unknown;
+        self.last_avatar = None;
         self.space_request_sender = None;
         self.tree_entries.clear();
         self.loading_subspaces.clear();

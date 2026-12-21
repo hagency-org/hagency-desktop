@@ -24,7 +24,7 @@ use matrix_sdk::{
 use matrix_sdk::Error;
 use matrix_sdk::event_cache::RedecryptorReport;
 use matrix_sdk_ui::{
-    RoomListService, Timeline, encryption_sync_service, room_list_service::{RoomListItem, RoomListLoadingState, SyncIndicator, filters}, sync_service::{self, SyncService}, timeline::{AttachmentSource, EventSendState, LatestEventValue, RedactError, RoomExt, TimelineEventItemId, TimelineFocus, TimelineItem, TimelineReadReceiptTracking, TimelineDetails, default_event_filter}
+    RoomListService, Timeline, encryption_sync_service, room_list_service::{RoomListItem, RoomListLoadingState, SyncIndicator, filters}, sync_service::{self, SyncService}, timeline::{AttachmentSource, EventSendState, LatestEventValue, RedactError, RoomExt, TimelineDetails, TimelineEventItemId, TimelineFocus, TimelineItem, TimelineItemContent, TimelineReadReceiptTracking, default_event_filter}
 };
 #[cfg(not(target_os = "ios"))]
 use robius_open::Uri;
@@ -4697,6 +4697,80 @@ fn username_to_full_user_id(
 }
 
 
+const ROOM_METADATA_TTL: Duration = Duration::from_secs(180);
+
+fn room_metadata_is_fresh(metadata_at: Option<Instant>, now: Instant) -> bool {
+    metadata_at.is_some_and(|at| now.duration_since(at) < ROOM_METADATA_TTL)
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+struct RoomMetadataChanges {
+    tags: bool,
+    power: bool,
+    members: bool,
+}
+impl RoomMetadataChanges {
+    fn observe(&mut self, kind: &str) {
+        match kind {
+            "m.tag" => self.tags = true,
+            "m.room.power_levels" => self.power = true,
+            "m.room.member" | "m.room.avatar" | "m.room.name" | "m.room.canonical_alias" => self.members = true,
+            "m.room.redaction" => *self = Self::all(),
+            _ => {}
+        }
+    }
+    fn all() -> Self { Self { tags: true, power: true, members: true } }
+
+    fn from_update(update: &matrix_sdk::sync::JoinedRoomUpdate) -> Self {
+        use matrix_sdk::sync::State;
+        let mut changed = Self::default();
+        changed.members = update.avatar_changes.as_ref().is_some_and(|changes| !changes.is_empty())
+            || !update.ambiguity_changes.is_empty();
+        let (State::Before(events) | State::After(events)) = &update.state;
+        for event in events {
+            if let Ok(Some(kind)) = event.get_field::<String>("type") { changed.observe(&kind); }
+        }
+        for event in &update.timeline.events {
+            if let Ok(Some(kind)) = event.raw().get_field::<String>("type") { changed.observe(&kind); }
+        }
+        for event in &update.account_data {
+            if let Ok(Some(kind)) = event.get_field::<String>("type") { changed.observe(&kind); }
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn room_metadata_reads_follow_state_not_message_traffic() {
+    let mut changes = RoomMetadataChanges::default();
+    for kind in ["m.room.message", "m.room.encrypted", "m.receipt", "m.typing"] {
+        changes.observe(kind);
+    }
+    assert_eq!(changes, RoomMetadataChanges::default());
+    changes.observe("m.tag");
+    assert!(changes.tags && !changes.power && !changes.members);
+    changes.observe("m.room.power_levels");
+    assert!(changes.power && !changes.members);
+    changes.observe("m.room.member");
+    assert_eq!(changes, RoomMetadataChanges::all());
+    for kind in ["m.room.avatar", "m.room.name", "m.room.canonical_alias"] {
+        let mut change = RoomMetadataChanges::default();
+        change.observe(kind);
+        assert!(change.members);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lagged_room_metadata_invalidation_marks_cache_stale_without_underflow() {
+    let now = Instant::now();
+    assert!(!room_metadata_is_fresh(None, now));
+    assert!(room_metadata_is_fresh(Some(now), now));
+    assert!(room_metadata_is_fresh(Some(now), now + (ROOM_METADATA_TTL - Duration::from_secs(1))));
+    assert!(!room_metadata_is_fresh(Some(now), now + ROOM_METADATA_TTL));
+}
+
 /// Info we store about a room received by the room list service.
 ///
 /// This struct is necessary in order for us to track the previous state
@@ -4707,6 +4781,9 @@ fn username_to_full_user_id(
 /// the room list service.
 #[derive(Clone)]
 struct RoomListServiceRoomInfo {
+    metadata_at: Option<Instant>,
+    heroes: Vec<matrix_sdk::RoomHero>,
+    notable_tags: (bool, bool),
     room_id: OwnedRoomId,
     state: RoomState,
     is_direct: bool,
@@ -4736,15 +4813,43 @@ impl RoomListServiceRoomInfo {
         current_user_id: &Option<OwnedUserId>,
         fetch_power_levels: bool,
     ) -> Self {
+        Self::refresh(room, current_user_id, fetch_power_levels, None, RoomMetadataChanges::all()).await
+    }
+
+    async fn refresh(
+        room: matrix_sdk::Room,
+        current_user_id: &Option<OwnedUserId>,
+        fetch_power_levels: bool,
+        previous: Option<&Self>,
+        mut changes: RoomMetadataChanges,
+    ) -> Self {
+        let now = Instant::now();
+        let previous = previous.filter(|old| old.room_id == room.room_id()
+            && old.state == RoomState::Joined && room.state() == RoomState::Joined
+            && room_metadata_is_fresh(old.metadata_at, now));
+        let heroes = room.clone_info().heroes().to_vec();
+        let notable_tags = (room.is_favourite(), room.is_low_priority());
+        let member_count = room.active_members_count();
+        let room_avatar = room.avatar_url();
+        if let Some(old) = previous {
+            changes.tags |= old.notable_tags != notable_tags;
+            changes.members |= old.heroes != heroes || old.member_count != member_count
+                || old.room_avatar != room_avatar || old.is_direct != (room.direct_targets_length() > 0);
+        }
+        // Joined-room DM state and cached display names already live in the SDK.
         // Parallelize fetching of independent room data.
         // Only joined rooms actually use tags and power levels.
         let (is_direct, tags, display_name, user_power_levels, inviter_info) = tokio::join!(
             room.is_direct(),
             async {
+                if !changes.tags && let Some(old) = previous { return Ok(old.tags.clone()); }
                 if room.state() == RoomState::Joined { room.tags().await } else { Ok(None) }
             },
             room.display_name(),
             async {
+                if !changes.power && let Some(levels) = previous.and_then(|old| old.user_power_levels) {
+                    return Some(levels);
+                }
                 if !fetch_power_levels || room.state() != RoomState::Joined { return None; }
                 let Some(user_id) = current_user_id else { return None; };
                 UserPowerLevels::from_room(&room, user_id.deref()).await
@@ -4764,6 +4869,9 @@ impl RoomListServiceRoomInfo {
         );
 
         Self {
+            metadata_at: previous.map_or(Some(now), |old| old.metadata_at),
+            heroes,
+            notable_tags,
             room_id: room.room_id().to_owned(),
             state: room.state(),
             is_direct: is_direct.unwrap_or(false),
@@ -4778,11 +4886,15 @@ impl RoomListServiceRoomInfo {
             num_unread_messages: room.num_unread_messages(),
             num_unread_mentions: room.num_unread_mentions(),
             display_name: display_name.ok(),
-            room_avatar: room.avatar_url(),
-            avatar_members: if room.avatar_url().is_none() && !room.is_space() {
+            avatar_members: if room_avatar.is_some() || room.is_space() {
+                Vec::new()
+            } else if !changes.members && let Some(old) = previous {
+                old.avatar_members.clone()
+            } else {
                 room_avatar_member_profiles(&room).await
-            } else { Vec::new() },
-            member_count: room.active_members_count(),
+            },
+            room_avatar,
+            member_count,
             canonical_alias: room.canonical_alias(),
             alt_aliases: room.alt_aliases(),
             inviter_info,
@@ -4790,13 +4902,7 @@ impl RoomListServiceRoomInfo {
         }
     }
 
-    async fn from_room_ref(
-        room: &matrix_sdk::Room,
-        current_user_id: &Option<OwnedUserId>,
-        fetch_power_levels: bool,
-    ) -> Self {
-        Self::from_room(room.clone(), current_user_id, fetch_power_levels).await
-    }
+
 }
 
 /// Aborts all handles in parallel, then awaits each so their Drop chain
@@ -5356,7 +5462,48 @@ async fn room_list_service_loop(room_list_service: Arc<RoomListService>) -> Resu
     let current_user_id = current_user_id();
 
     pin_mut!(room_diff_stream);
-    while let Some(batch) = room_diff_stream.next().await {
+    let mut updates = room_list_service.client().subscribe_to_all_room_updates();
+    let mut fallback = tokio::time::interval(Duration::from_secs(2));
+    fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut cursor = 0usize;
+    loop {
+        // State and account data may arrive before or after a list diff, or
+        // without one. Apply them independently to the current indexed row.
+        let batch = tokio::select! {
+            batch = room_diff_stream.next() => match batch { Some(batch) => batch, None => break },
+            result = updates.recv() => {
+                match result {
+                    Ok(batch) => for (id, update) in &batch.joined {
+                        let changes = RoomMetadataChanges::from_update(update);
+                        if changes == RoomMetadataChanges::default() { continue; }
+                        let Some(index) = all_known_rooms.iter().position(|old| &old.room_id == id) else { continue };
+                        let old = &all_known_rooms[index];
+                        if old.state != RoomState::Joined || old.room.state() != old.state { continue; }
+                        let new = RoomListServiceRoomInfo::refresh(old.room.clone(), &current_user_id, true, Some(old), changes).await;
+                        update_room(old, &new, &room_list_service).await?;
+                        all_known_rooms.set(index, new);
+                    },
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        for old in all_known_rooms.iter_mut() { old.metadata_at = None; }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+                continue;
+            }
+            _ = fallback.tick() => {
+                // Bound fallback work even when many quiet rooms expire together.
+                if !all_known_rooms.is_empty() {
+                    cursor = (cursor + 1) % all_known_rooms.len();
+                    let old = &all_known_rooms[cursor];
+                    if old.state == RoomState::Joined && old.room.state() == old.state && !room_metadata_is_fresh(old.metadata_at, Instant::now()) {
+                        let new = RoomListServiceRoomInfo::from_room(old.room.clone(), &current_user_id, true).await;
+                        update_room(old, &new, &room_list_service).await?;
+                        all_known_rooms.set(cursor, new);
+                    }
+                }
+                continue;
+            }
+        };
         // A batch that moves a room removes it and inserts it again: the UI applies such a
         // batch at once, so the room never vanishes. Others (the first load) still stream in.
         let moves_rooms = batch.iter().any(|diff| matches!(diff,
@@ -5481,7 +5628,7 @@ async fn room_list_service_loop(room_list_service: Arc<RoomListService>) -> Resu
                 }
                 VectorDiff::Set { index, value: changed_room } => {
                     if LOG_ROOM_LIST_DIFFS { log!("room_list: diff Set at {index}"); }
-                    let changed_room = RoomListServiceRoomInfo::from_room(changed_room.into_inner(), &current_user_id, true).await;
+                    let changed_room = RoomListServiceRoomInfo::refresh(changed_room.into_inner(), &current_user_id, true, all_known_rooms.get(index), RoomMetadataChanges::default()).await;
                     if let Some(old_room) = all_known_rooms.get(index) {
                         update_room(old_room, &changed_room, &room_list_service).await?;
                     } else {
@@ -5576,7 +5723,7 @@ async fn optimize_remove_then_add_into_update(
             if LOG_ROOM_LIST_DIFFS {
                 log!("Optimizing {remove_diff:?} + Insert({insert_index}) into Update for room {}", room.room_id);
             }
-            let new_room = RoomListServiceRoomInfo::from_room_ref(new_room.deref(), current_user_id, true).await;
+            let new_room = RoomListServiceRoomInfo::refresh(new_room.deref().clone(), current_user_id, true, Some(room), RoomMetadataChanges::default()).await;
             update_room(room, &new_room, room_list_service).await?;
             // Send order update for the insert
             enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(
@@ -5591,7 +5738,7 @@ async fn optimize_remove_then_add_into_update(
             if LOG_ROOM_LIST_DIFFS {
                 log!("Optimizing {remove_diff:?} + PushFront into Update for room {}", room.room_id);
             }
-            let new_room = RoomListServiceRoomInfo::from_room_ref(new_room.deref(), current_user_id, true).await;
+            let new_room = RoomListServiceRoomInfo::refresh(new_room.deref().clone(), current_user_id, true, Some(room), RoomMetadataChanges::default()).await;
             update_room(room, &new_room, room_list_service).await?;
             // Send order update for the push front
             enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(
@@ -5606,7 +5753,7 @@ async fn optimize_remove_then_add_into_update(
             if LOG_ROOM_LIST_DIFFS {
                 log!("Optimizing {remove_diff:?} + PushBack into Update for room {}", room.room_id);
             }
-            let new_room = RoomListServiceRoomInfo::from_room_ref(new_room.deref(), current_user_id, true).await;
+            let new_room = RoomListServiceRoomInfo::refresh(new_room.deref().clone(), current_user_id, true, Some(room), RoomMetadataChanges::default()).await;
             update_room(room, &new_room, room_list_service).await?;
             // Send order update for the push back
             enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(
@@ -7268,12 +7415,111 @@ pub struct BackwardsPaginateUntilEventRequest {
     pub current_tl_len: usize,
 }
 
+// Queue snapshots immediately so other producers' control messages can
+// never overtake them. Only coalesce the signal that wakes the UI tree.
+#[derive(Default)]
+struct ContentWake {
+    next: Option<Instant>,
+    pending: bool,
+}
+impl ContentWake {
+    const PERIOD: Duration = Duration::from_millis(33);
+
+    fn request(&mut self, now: Instant, urgent: bool) -> bool {
+        if !urgent && self.next.is_some_and(|next| next > now) {
+            self.pending = true;
+            return false;
+        }
+        self.pending = false;
+        self.next = Some(now + Self::PERIOD);
+        true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn timeline_content_wake_preserves_a_fixed_tail_and_immediate_controls() {
+    let mut wake = ContentWake::default();
+    let start = Instant::now();
+    assert!(wake.request(start, false));
+    for i in 1..33 {
+        assert!(!wake.request(start + Duration::from_millis(i), false));
+        assert!(wake.pending);
+        assert_eq!(wake.next, Some(start + ContentWake::PERIOD));
+    }
+    assert!(wake.request(start + ContentWake::PERIOD, false));
+    assert!(!wake.pending);
+    assert!(!wake.request(start + Duration::from_millis(34), false));
+    assert!(wake.request(start + Duration::from_millis(35), true));
+    assert!(!wake.pending);
+}
+
 /// Whether to enable verbose logging of all timeline diff updates.
 const LOG_TIMELINE_DIFFS: bool = cfg!(feature = "log_timeline_diffs");
 /// Whether to enable verbose logging of all room list service diff updates.
 const LOG_ROOM_LIST_DIFFS: bool = cfg!(feature = "log_room_list_diffs");
+fn decrypted_range<'a>(
+    rows: impl Iterator<Item = [Option<&'a EventId>; 3]>,
+    resolved: &std::collections::BTreeSet<OwnedEventId>,
+) -> Option<std::ops::Range<usize>> {
+    let mut hits = rows
+        .enumerate()
+        .filter_map(|(i, ids)| ids.into_iter().flatten().any(|id| resolved.contains(id)).then_some(i));
+    let first = hits.next()?;
+    Some(first..hits.last().unwrap_or(first) + 1)
+}
+
+#[cfg(test)]
+#[test]
+fn late_decryption_targets_only_current_rows_after_shifts() {
+    let a = ruma::event_id!("$a");
+    let b = ruma::event_id!("$b");
+    let other = ruma::event_id!("$other");
+    let mut resolved = std::collections::BTreeSet::from([a.to_owned()]);
+    let rows = [
+        [None, None, None],
+        [Some(other), None, None],
+        [Some(a), None, None],
+        [None, None, None],
+        [Some(b), None, None],
+        [Some(other), None, None],
+    ];
+    assert_eq!(decrypted_range(rows.into_iter(), &resolved), Some(2..3));
+    resolved.insert(b.to_owned());
+    assert_eq!(decrypted_range(rows.into_iter(), &resolved), Some(2..5));
+    assert_eq!(decrypted_range(rows[3..].iter().copied(), &resolved), Some(1..2));
+    assert_eq!(decrypted_range(rows[..2].iter().copied(), &resolved), None);
+}
+
+#[cfg(test)]
+#[test]
+fn late_decryption_includes_edits_and_reply_previews() {
+    let orig = ruma::event_id!("$orig");
+    let edit = ruma::event_id!("$edit");
+    let reply = ruma::event_id!("$reply");
+    let other = ruma::event_id!("$other");
+    let out_of_window = ruma::event_id!("$older");
+
+    let rows = [
+        [Some(other), None, None],
+        [Some(orig), None, None],
+        [Some(other), Some(edit), None],
+        [Some(reply), None, Some(orig)],
+        [Some(other), None, Some(out_of_window)],
+    ];
+
+    let resolved_orig = std::collections::BTreeSet::from([orig.to_owned()]);
+    assert_eq!(decrypted_range(rows.into_iter(), &resolved_orig), Some(1..4));
+
+    let resolved_edit = std::collections::BTreeSet::from([edit.to_owned()]);
+    assert_eq!(decrypted_range(rows.into_iter(), &resolved_edit), Some(2..3));
+
+    let resolved_older = std::collections::BTreeSet::from([out_of_window.to_owned()]);
+    assert_eq!(decrypted_range(rows.into_iter(), &resolved_older), Some(4..5));
+}
+
 /// How long to wait after the event cache reports late-decrypted events in a room
-/// before sending that room's timeline a full refresh.
+/// before refreshing the affected range in each timeline.
 ///
 /// The redecryptor sends its report right after it updates the event cache,
 /// but the timeline applies that update in its own task, so we give it a moment
@@ -7346,11 +7592,12 @@ async fn timeline_subscriber_handler(
     // Whether any update changes have arrived since this timeline was last closed,
     // meaning that we need to send an cumulative update when the timeline gets re-opened.
     let mut has_unsent_changes = false;
+    let mut deferred_decryption: Option<std::ops::Range<usize>> = None;
     // The latest upload progress that was sent to the UI: `(item index, percent)`.
     let mut latest_progress_update: Option<(usize, usize)> = None;
     // Safety net for events whose room key arrived after the event itself:
     // when the event cache reports that it decrypted events in this room,
-    // we send the UI a full refresh of this timeline (after a short delay),
+    // we invalidate the matching rows in this timeline after a short delay,
     // so that the UI cannot keep showing a stale UTD placeholder or a pre-edit body.
     let client = timeline.room().client();
     let event_cache = crate::sliding_sync::event_cache(&client);
@@ -7358,6 +7605,8 @@ async fn timeline_subscriber_handler(
     pin_mut!(decryption_reports);
     // When to send the pending late-decryption refresh, if one is pending.
     let mut late_decryption_refresh_at: Option<Instant> = None;
+    let mut late_decrypted = std::collections::BTreeSet::<OwnedEventId>::new();
+    let mut wake = ContentWake::default();
 
     loop { tokio::select! {
         // we should check for new requests before handling new timeline updates,
@@ -7379,12 +7628,15 @@ async fn timeline_subscriber_handler(
 
             // On reopen, send one catch-up snapshot, but only if something actually
             // changed while closed (otherwise the UI already has the current items).
-            if now_open && !is_timeline_open && has_unsent_changes {
-                let len = timeline_items.len();
+            if now_open && !is_timeline_open && (has_unsent_changes || deferred_decryption.is_some()) {
+                let changed_indices = match deferred_decryption.take() {
+                    Some(range) if !has_unsent_changes => range,
+                    _ => 0..timeline_items.len(),
+                };
                 if timeline_update_sender.send(TimelineUpdate::NewItems {
                     new_items: timeline_items.clone(),
-                    changed_indices: 0..len,
-                    clear_cache: true,
+                    changed_indices,
+                    clear_cache: has_unsent_changes,
                     is_append: false,
                 }).is_ok() {
                     SignalToUI::set_ui_signal();
@@ -7454,6 +7706,71 @@ async fn timeline_subscriber_handler(
             }
         }
 
+        // Higher priority than a perpetually ready SDK stream.
+        _ = tokio::time::sleep_until(wake.next.unwrap_or_else(Instant::now)), if wake.pending => {
+            if wake.request(Instant::now(), false) { SignalToUI::set_ui_signal(); }
+        }
+
+        // Resolve indices at delivery time, after any intervening pagination.
+        _ = tokio::time::sleep_until(late_decryption_refresh_at.unwrap_or_else(Instant::now)),
+            if late_decryption_refresh_at.is_some() =>
+        {
+            late_decryption_refresh_at = None;
+            let resolved = std::mem::take(&mut late_decrypted);
+            let Some(changed_indices) = decrypted_range(
+                timeline_items.iter().map(|item| {
+                    let Some(event) = item.as_event() else { return [None; 3]; };
+                    // An edit is folded into the original row by the SDK.
+                    let edit: Option<&EventId> = event.latest_edit_json()
+                        .and_then(|raw| raw.get_field::<OwnedEventId>("event_id").ok().flatten())
+                        .and_then(|id| resolved.get(&id))
+                        .map(|hit| hit.deref());
+                    // A reply preview caches the quoted event's body or UTD placeholder.
+                    let reply: Option<&EventId> = match event.content() {
+                        TimelineItemContent::MsgLike(msg) => {
+                            msg.in_reply_to.as_ref().map(|reply| reply.event_id.deref())
+                        }
+                        _ => None,
+                    };
+                    [event.event_id(), edit, reply]
+                }),
+                &resolved,
+            ) else { continue };
+            if is_timeline_open {
+                if timeline_update_sender.send(TimelineUpdate::NewItems {
+                    new_items: timeline_items.clone(),
+                    changed_indices,
+                    clear_cache: false,
+                    is_append: false,
+                }).is_err() {
+                    log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
+                        or recreated; ending this subscriber task.");
+                    return;
+                }
+                SignalToUI::set_ui_signal();
+            } else if !has_unsent_changes {
+                // Any actual SDK diff while closed supersedes this stable-index range.
+                deferred_decryption = Some(match deferred_decryption.take() {
+                    Some(old) => min(old.start, changed_indices.start)..max(old.end, changed_indices.end),
+                    None => changed_indices,
+                });
+            }
+        }
+
+        // The event cache decrypted events whose room key arrived late.
+        // Only reports for this timeline's room schedule a refresh; a refresh that is
+        // already pending is not pushed back, so a burst of reports yields one refresh.
+        Some(report) = decryption_reports.next() => {
+            if let Ok(RedecryptorReport::ResolvedUtds { room_id: report_room_id, events }) = report
+                && report_room_id == room_id
+                && !events.is_empty()
+            {
+                if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} late-decrypted {} events; scheduling a range refresh.", events.len()); }
+                late_decrypted.extend(events);
+                late_decryption_refresh_at.get_or_insert_with(|| Instant::now() + LATE_DECRYPTION_REFRESH_DELAY);
+            }
+        }
+
         // Handle updates to the actual timeline content.
         batch_opt = subscriber.next() => {
             let Some(batch) = batch_opt else { break };
@@ -7470,7 +7787,16 @@ async fn timeline_subscriber_handler(
             // How many items were pushed at the front (back pagination).
             let mut num_pushed_front = 0;
 
+            let mut urgent = target_event_id.is_some();
+            let local = |item: &Arc<TimelineItem>| item.as_event().is_some_and(|event| event.is_local_echo());
             for diff in batch {
+                urgent |= match &diff {
+                    VectorDiff::Set { index, value } => local(value) || timeline_items.get(*index).is_some_and(local),
+                    VectorDiff::PushBack { value } => local(value),
+                    VectorDiff::Append { values } => values.iter().any(local),
+                    // Includes pagination, resets and index shifts.
+                    _ => true,
+                };
                 num_updates += 1;
                 match diff {
                     VectorDiff::Append { values } => {
@@ -7624,7 +7950,7 @@ async fn timeline_subscriber_handler(
                 // (meaning the entire timeline needs to be re-drawn),
                 // but there is a virtual event at index 0 (e.g., a day divider).
                 // When that happens, we want the RoomScreen to treat this as if *all* events changed.
-                if index_of_first_change == 1 && timeline_items.front().and_then(|item| item.as_virtual()).is_some() {
+                if index_of_last_change == usize::MAX && index_of_first_change == 1 && timeline_items.front().and_then(|item| item.as_virtual()).is_some() {
                     index_of_first_change = 0;
                     clear_cache = true;
                 }
@@ -7673,7 +7999,9 @@ async fn timeline_subscriber_handler(
                                 return;
                             }
                         }
-                        SignalToUI::set_ui_signal();
+                        if wake.request(Instant::now(), urgent || is_progress_only) {
+                            SignalToUI::set_ui_signal();
+                        }
                     }
                 } else {
                     // Closed: our local items are updated above; remember to catch the UI up on reopen.
@@ -7682,46 +8010,11 @@ async fn timeline_subscriber_handler(
             }
         }
 
-        // The event cache decrypted events whose room key arrived late.
-        // Only reports for this timeline's room schedule a refresh; a refresh that is
-        // already pending is not pushed back, so a burst of reports yields one refresh.
-        Some(report) = decryption_reports.next() => {
-            if let Ok(RedecryptorReport::ResolvedUtds { room_id: report_room_id, events }) = report
-                && report_room_id == room_id
-                && late_decryption_refresh_at.is_none()
-            {
-                if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} late-decrypted {} events; scheduling a full refresh.", events.len()); }
-                late_decryption_refresh_at = Some(Instant::now() + LATE_DECRYPTION_REFRESH_DELAY);
-            }
-        }
-
-        // Send the full refresh scheduled by a late-decryption report.
-        _ = tokio::time::sleep_until(late_decryption_refresh_at.unwrap_or_else(Instant::now)),
-            if late_decryption_refresh_at.is_some() =>
-        {
-            late_decryption_refresh_at = None;
-            if is_timeline_open {
-                let len = timeline_items.len();
-                if timeline_update_sender.send(TimelineUpdate::NewItems {
-                    new_items: timeline_items.clone(),
-                    changed_indices: 0..len,
-                    clear_cache: true,
-                    is_append: false,
-                }).is_err() {
-                    log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
-                        or recreated; ending this subscriber task.");
-                    return;
-                }
-                SignalToUI::set_ui_signal();
-            } else {
-                has_unsent_changes = true;
-            }
-        }
-
         else => {
             break;
         }
     } }
+    if wake.pending { SignalToUI::set_ui_signal(); }
 
     error!("Error: unexpectedly ended timeline subscriber for room {room_id}, thread {thread_root_event_id:?}.");
 }
