@@ -1679,7 +1679,7 @@ impl AppMain for App {
                 return;
             }
         }
-        crate::memory_budget::collect_images(cx);
+        crate::memory_budget::collect_images_if_due(cx);
         // Before anything is asked whether it may scroll.
         if matches!(event, Event::Scroll(_)) { crate::shared::scroll_blocks::release_undrawn(cx); }
         if matches!(event, Event::Timer(_)) { crate::sliding_sync::collect_unclaimed_timelines(); }

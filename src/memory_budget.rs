@@ -226,10 +226,14 @@ pub struct ImageBudget {
 impl ImageBudget {
     /// A widget changing to another asset releases its old claim. Weak references
     /// do not keep invisible PortalList rows alive.
-    fn detach(&mut self, widget: &WidgetRef) {
+    fn detach(&mut self, widget: &WidgetRef) -> bool {
+        let mut changed = false;
         for image in &mut self.images {
+            let before = image.owners.len();
             image.owners.retain(|owner| owner.widget != *widget);
+            changed |= before != image.owners.len();
         }
+        changed
     }
 }
 
@@ -242,9 +246,45 @@ fn is_lease_pending(cx: &mut Cx, key: &Path) -> bool {
             ))
 }
 
+#[derive(Default)]
+struct Sweep {
+    dirty: bool,
+    last: Option<std::time::Instant>,
+}
+
+impl Sweep {
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.dirty || self.last.is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_millis(250))
+    }
+}
+
+// Widget destruction and the last encoded Arc dropping need not notify us.
+// Check those weak references periodically even without a binding change.
+pub(crate) fn collect_images_if_due(cx: &mut Cx) {
+    if cx.global::<Sweep>().due(std::time::Instant::now()) {
+        collect_images(cx);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn image_sweep_skips_idle_events_but_catches_dirty_and_expired_owners() {
+    let start = std::time::Instant::now();
+    let mut sweep = Sweep::default();
+    assert!(sweep.due(start));
+    sweep.last = Some(start);
+    for ms in 0..250 {
+        assert!(!sweep.due(start + std::time::Duration::from_millis(ms)));
+    }
+    assert!(sweep.due(start + std::time::Duration::from_millis(250)));
+    sweep.dirty = true;
+    assert!(sweep.due(start));
+}
+
 /// Retire only images with no widget readers. Pending decodes keep their charge
 /// until completion, even if the requesting row has disappeared.
 pub fn collect_images(cx: &mut Cx) {
+    *cx.global::<Sweep>() = Sweep { dirty: false, last: Some(std::time::Instant::now()) };
     ENCODED
         .lock()
         .unwrap()
@@ -367,8 +407,8 @@ fn refresh_textures(cx: &mut Cx, budget: &mut ImageBudget) {
 }
 
 pub fn release_image(cx: &mut Cx, image: &ImageRef) {
-    if cx.has_global::<ImageBudget>() {
-        cx.get_global::<ImageBudget>().detach(image);
+    if cx.has_global::<ImageBudget>() && cx.get_global::<ImageBudget>().detach(image) {
+        cx.global::<Sweep>().dirty = true;
     }
     image.set_texture(cx, None);
 }
@@ -393,6 +433,7 @@ pub fn pin_texture(cx: &mut Cx, image: &ImageRef, texture: &Texture) {
         .position(|entry| entry.texture.as_ref() == Some(texture));
     let drawing_id = cx.drawing_id();
     budget.detach(image);
+    cx.global::<Sweep>().dirty = true;
     if let Some(index) = index {
         budget.images[index]
             .owners
@@ -515,6 +556,7 @@ where
         budget.images[index]
             .owners
             .push(ImageOwner { avatar, ..ImageOwner::new(img, drawing_id) });
+        cx.global::<Sweep>().dirty = true;
         return bind_image(img, cx, key, data, avatar);
     }
     let bytes = cost_fn(&data, key)?;
@@ -543,6 +585,7 @@ where
         texture: None,
         let_go: Vec::new(),
     });
+    cx.global::<Sweep>().dirty = true;
     let result = bind_image(img, cx, key, data, avatar);
     if result.is_err() {
         release_image(cx, img);
@@ -1000,7 +1043,9 @@ mod tests {
         );
         assert!(cx.get_global::<ImageCache>().map.contains_key(&key));
         release_image(&mut cx, &image);
-        collect_images(&mut cx);
+        assert!(cx.global::<Sweep>().dirty);
+        collect_images_if_due(&mut cx);
+        assert!(!cx.global::<Sweep>().dirty);
         assert!(cx.get_global::<ImageBudget>().images.is_empty());
         assert!(!cx.get_global::<ImageCache>().map.contains_key(&key));
     }
@@ -1463,6 +1508,7 @@ pub fn process_completed_decodes(cx: &mut Cx, actions: &Actions) {
                     result
                 };
                 image_cache::process_async_image_load(cx, image_path, result);
+                cx.global::<Sweep>().dirty = true;
                 // Only the still-bound owners of this key may receive the
                 // texture. Recycled rows detach before their next binding.
                 if !retired && cx.has_global::<ImageBudget>()
