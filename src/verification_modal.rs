@@ -3,7 +3,15 @@ use std::borrow::Cow;
 use makepad_widgets::*;
 use matrix_sdk::{encryption::verification::Verification, ruma::{events::key::verification::cancel::CancelCode, UserId}};
 
-use crate::{profile::user_profile_cache, verification::{VerificationAction, VerificationRequestActionState, VerificationUserResponse, ScopedVerificationAction, VerificationScope}};
+use crate::{
+    home::navigation_tab_bar::NavigationBarAction,
+    profile::user_profile_cache,
+    settings::crypto_settings::{CryptoSettingsAction, CryptoSettingsFocusTarget},
+    verification::{
+        ScopedVerificationAction, VerificationAction, VerificationRequestActionState,
+        VerificationScope, VerificationUserResponse,
+    },
+};
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -65,6 +73,7 @@ script_mod! {
 
         buttons_view := ModalButtonsRow {
             margin: Inset{top: 30}
+            wrap_spacing: 10
 
             cancel_button := RobrixNegativeIconButton {
                 align: Align{x: 0.5, y: 0.5}
@@ -72,6 +81,24 @@ script_mod! {
                 draw_icon.svg: (ICON_FORBIDDEN)
                 icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1} }
                 text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"
+            }
+
+            cant_confirm_button := RobrixNeutralIconButton {
+                visible: false
+                align: Align{x: 0.5, y: 0.5}
+                padding: Inset{left: 15 right: 15 top: 0 bottom: 0},
+                spacing: 0
+                icon_walk: Walk{width: 0, height: 0, margin: 0}
+                text: "Can't confirm"
+            }
+
+            use_recovery_key_button := RobrixPositiveIconButton {
+                visible: false
+                align: Align{x: 0.5, y: 0.5}
+                padding: Inset{left: 15 right: 15 top: 0 bottom: 0},
+                draw_icon.svg: (ICON_CHECKMARK)
+                icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1} }
+                text: "Use recovery key"
             }
 
             accept_button := RobrixPositiveIconButton {
@@ -125,6 +152,34 @@ impl WidgetMatchEvent for VerificationModal {
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions, _scope: &mut Scope) {
         let accept_button = self.button(cx, ids!(accept_button));
         let cancel_button = self.button(cx, ids!(cancel_button));
+        let use_recovery_key_button = self.button(cx, ids!(use_recovery_key_button));
+        let cant_confirm_button = self.button(cx, ids!(cant_confirm_button));
+
+        let use_recovery_clicked = use_recovery_key_button.clicked(actions);
+        let cant_confirm_clicked = cant_confirm_button.clicked(actions);
+        if use_recovery_clicked || cant_confirm_clicked {
+            let Some(scope) = self.active_scope.clone().filter(VerificationScope::is_current) else {
+                self.reset_state();
+                cx.action(VerificationModalAction::Close);
+                return;
+            };
+            if let Some(sender) = self.state.as_ref().and_then(|s| s.response_sender.as_ref()) {
+                let _ = sender.send(VerificationUserResponse::Cancel);
+            }
+            let target = if use_recovery_clicked {
+                CryptoSettingsFocusTarget::RecoveryKey
+            } else {
+                CryptoSettingsFocusTarget::ResetIdentity
+            };
+            self.reset_state();
+            cx.action(VerificationModalAction::Close);
+            cx.action(NavigationBarAction::OpenOwnProfile);
+            cx.action(CryptoSettingsAction {
+                pin: scope.session,
+                target,
+            });
+            return;
+        }
 
         let cancel_button_clicked = cancel_button.clicked(actions);
         let modal_dismissed = actions
@@ -132,7 +187,7 @@ impl WidgetMatchEvent for VerificationModal {
             .any(|a| matches!(a.downcast_ref(), Some(ModalAction::Dismissed)));
 
         if cancel_button_clicked || modal_dismissed {
-            if let Some(state) = self.state.as_ref() {
+            if let Some(sender) = self.state.as_ref().and_then(|s| s.response_sender.as_ref()) {
                 // Clicking "no" should send a key mismatch response,
                 // but dismissing the modal should just cancel the verification.
                 let response = if self.is_comparing_keys && cancel_button_clicked {
@@ -140,7 +195,7 @@ impl WidgetMatchEvent for VerificationModal {
                 } else {
                     VerificationUserResponse::Cancel
                 };
-                let _ = state.response_sender.send(response);
+                let _ = sender.send(response);
             }
             self.reset_state();
 
@@ -156,8 +211,8 @@ impl WidgetMatchEvent for VerificationModal {
             if self.is_final {
                 cx.action(VerificationModalAction::Close);
                 self.reset_state();
-            } else if let Some(state) = self.state.as_ref() {
-                let _ = state.response_sender.send(VerificationUserResponse::Accept);
+            } else if let Some(sender) = self.state.as_ref().and_then(|s| s.response_sender.as_ref()) {
+                let _ = sender.send(VerificationUserResponse::Accept);
                 self.is_comparing_keys = false;
                 accept_button.set_enabled(cx, false);
             }
@@ -173,8 +228,9 @@ impl WidgetMatchEvent for VerificationModal {
                 if matches!(verification_action, VerificationAction::RequestReceived(_)) {
                     continue;
                 }
-                // The emoji grid is hidden by default and only shown during emoji verification.
+                // The emoji grid and local-recovery shortcuts are hidden when verification advances.
                 self.view.view(cx, ids!(emojis_view)).set_visible(cx, false);
+                self.hide_local_recovery_buttons(cx);
                 match verification_action {
                     VerificationAction::RequestCancelled(cancel_info) => {
                         let text: Cow<'static, str> = match cancel_info.cancel_code() {
@@ -319,8 +375,8 @@ impl WidgetMatchEvent for VerificationModal {
                     }
 
                     VerificationAction::RequestCompleted => {
-                        let text = match self.state.as_ref().map(|state| &state.request) {
-                            Some(request) if !request.is_self_verification() => Cow::from(crate::i18n::format("Verification completed successfully!\n\n{user} is now verified.", &[("user", get_user_name_and_id(cx, request.other_user_id()))])),
+                        let text = match self.state.as_ref() {
+                            Some(state) if !state.is_self_verification() => Cow::from(crate::i18n::format("Verification completed successfully!\n\n{user} is now verified.", &[("user", get_user_name_and_id(cx, state.other_user_id()))])),
                             _ => Cow::from(crate::i18n::tr("Verification completed. The compared keys matched. Encrypted history still requires its room keys.")),
                         };
                         self.label(cx, ids!(body)).set_text(cx, &text);
@@ -350,10 +406,20 @@ impl VerificationModal {
         self.is_comparing_keys = false;
     }
 
+    fn hide_local_recovery_buttons(&mut self, cx: &mut Cx) {
+        let use_recovery_key_button = self.button(cx, ids!(use_recovery_key_button));
+        let cant_confirm_button = self.button(cx, ids!(cant_confirm_button));
+        use_recovery_key_button.set_visible(cx, false);
+        use_recovery_key_button.set_enabled(cx, false);
+        cant_confirm_button.set_visible(cx, false);
+        cant_confirm_button.set_enabled(cx, false);
+    }
+
     /// The verification flow is waiting on another device.
     fn transition_to_waiting_state(&mut self, cx: &mut Cx, accept_button: &ButtonRef, cancel_button: &ButtonRef) {
         self.is_final = false;
         self.is_comparing_keys = false;
+        self.hide_local_recovery_buttons(cx);
         accept_button.set_enabled(cx, false);
         accept_button.set_text(cx, crate::i18n::tr("Waiting…"));
         cancel_button.set_text(cx, crate::i18n::tr("Cancel"));
@@ -363,6 +429,7 @@ impl VerificationModal {
 
     /// The verification flow is in its final state.
     fn transition_to_final_state(&mut self, cx: &mut Cx, accept_button: &ButtonRef, cancel_button: &ButtonRef) {
+        self.hide_local_recovery_buttons(cx);
         accept_button.set_visible(cx, true);
         accept_button.set_enabled(cx, true);
         accept_button.set_text(cx, crate::i18n::tr("Okay"));
@@ -377,25 +444,67 @@ impl VerificationModal {
         state: VerificationRequestActionState,
     ) {
         log!("Initializing verification modal with state: {:?}", state);
-        let request = &state.request;
         // `we_started` means this is an outgoing request we just sent, so we don't need
         // to accept it, but rather just wait for another device to accept & respond.
-        let we_started = request.we_started();
-        let prompt_text = if we_started && request.is_self_verification() {
-            Cow::from("We just sent a verification request to your other logged-in devices.\n\n\
-                Accept the request on another device to continue…")
+        let we_started = state.we_started();
+        let local_recovery = state.local_recovery();
+        let is_single_session = local_recovery.is_some_and(|opts| opts.single_session);
+        let title_text = if is_single_session {
+            crate::i18n::tr("Verify this Device")
+        } else {
+            crate::i18n::tr("Verification Request")
+        };
+        self.label(cx, ids!(title)).set_text(cx, title_text);
+
+        let prompt_text = if let Some(opts) = local_recovery.filter(|opts| opts.single_session) {
+            if opts.recovery_configured {
+                Cow::from(
+                    "This is the only session signed into this account.\n\n\
+                    Use your recovery key on this device to verify this session and restore encrypted history.\n\n\
+                    If you no longer have your recovery key, choose Can't confirm to review resetting your encryption identity. \
+                    Messages whose keys exist only in the old backup may become permanently unreadable.",
+                )
+            } else {
+                Cow::from(
+                    "This is the only session signed into this account, and no recovery key is configured.\n\n\
+                    Sign in on another verified device if you still have one, or choose Can't confirm to review resetting your encryption identity. \
+                    Messages whose keys exist only in the old backup may become permanently unreadable.",
+                )
+            }
+        } else if we_started && state.is_self_verification() {
+            if local_recovery.is_some_and(|opts| opts.recovery_configured) {
+                Cow::from(
+                    "We just sent a verification request to your other logged-in devices.\n\n\
+                    Accept the request on another device, or use your recovery key on this device.",
+                )
+            } else {
+                Cow::from(
+                    "We just sent a verification request to your other logged-in devices.\n\n\
+                    Accept the request on another device to continue…",
+                )
+            }
         } else if we_started {
-            crate::i18n::format("We just sent a verification request to {user}.\n\nWaiting for them to accept it…", &[("user", get_user_name_and_id(cx, request.other_user_id()))]).into()
-        } else if request.is_self_verification() {
+            crate::i18n::format("We just sent a verification request to {user}.\n\nWaiting for them to accept it…", &[("user", get_user_name_and_id(cx, state.other_user_id()))]).into()
+        } else if state.is_self_verification() {
             Cow::from("Do you wish to verify your own device?")
         } else {
-            crate::i18n::format("Do you wish to verify {user}?", &[("user", get_user_name_and_id(cx, request.other_user_id()))]).into()
+            crate::i18n::format("Do you wish to verify {user}?", &[("user", get_user_name_and_id(cx, state.other_user_id()))]).into()
         };
         self.label(cx, ids!(body)).set_text(cx, &prompt_text);
         self.view.view(cx, ids!(emojis_view)).set_visible(cx, false);
 
         let accept_button = self.button(cx, ids!(accept_button));
         let cancel_button = self.button(cx, ids!(cancel_button));
+        let use_recovery_key_button = self.button(cx, ids!(use_recovery_key_button));
+        let cant_confirm_button = self.button(cx, ids!(cant_confirm_button));
+
+        let show_use_recovery = local_recovery.is_some_and(|opts| opts.recovery_configured);
+        let show_cant_confirm = local_recovery.is_some_and(|opts| opts.can_reset_identity);
+        use_recovery_key_button.set_visible(cx, show_use_recovery);
+        use_recovery_key_button.set_enabled(cx, show_use_recovery);
+        cant_confirm_button.set_visible(cx, show_cant_confirm);
+        cant_confirm_button.set_enabled(cx, show_cant_confirm);
+
         accept_button.set_text(cx, crate::i18n::tr("Yes"));
         accept_button.set_enabled(cx, !we_started);
         accept_button.set_visible(cx, !we_started);
@@ -486,6 +595,125 @@ mod tests {
             send(&mut modal, &mut cx, current);
             assert!(modal.is_final);
             modal.reset_state();
+            assert!(modal.active_scope.is_none());
+            install_link_client(None);
+        });
+    }
+
+    #[test]
+    fn single_session_recovery_prompt_actions_and_scope_isolation() {
+        const NAME: &str = "verification_modal::tests::single_session_recovery_prompt_actions_and_scope_isolation";
+        if std::env::var("HAGENCY_VERIFY_SCOPE_TEST").as_deref() != Ok(NAME) {
+            let profile = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env("HAGENCY_VERIFY_SCOPE_TEST", NAME)
+                .env("HAGENCY_DESKTOP_DATA_DIR", profile.path()).output().unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use crate::verification::LocalRecoveryOptions;
+
+            let server = Server::with_handler(false, std::sync::Arc::new(|_| None));
+            let first = server.room().await.client();
+            install_link_client(Some(first.clone()));
+            let first_pin = crate::matrix_context::SessionPin::capture(&first).unwrap();
+            let own_user = matrix_sdk::ruma::user_id!("@alice:example.org").to_owned();
+            let scope = VerificationScope {
+                session: first_pin.clone(),
+                peer: own_user.clone(),
+                flow_id: "local-recovery-prompt".into(),
+            };
+
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let mut modal = cx.with_vm(|vm| {
+                makepad_widgets::script_mod(vm);
+                crate::app::register_widgets(vm);
+                let value = script_eval!(vm, { mod.widgets.VerificationModal {} });
+                VerificationModal::script_from_value(vm, value)
+            });
+
+            let click_button = |modal: &mut VerificationModal, cx: &mut Cx, button: &[LiveId; 1]| {
+                let uid = modal.button(cx, button).widget_uid();
+                let incoming = cx.capture_actions(|cx| {
+                    cx.widget_action(uid, ButtonAction::Clicked(KeyModifiers::default()));
+                });
+                cx.capture_actions(|cx| {
+                    modal.handle_event(cx, &Event::Actions(incoming), &mut Scope::empty());
+                })
+            };
+
+            // Recovery configured: both "Use recovery key" and "Can't confirm" are shown.
+            modal.initialize_with_data(
+                &mut cx,
+                VerificationRequestActionState::local_recovery_prompt(
+                    scope.clone(),
+                    own_user.clone(),
+                    LocalRecoveryOptions {
+                        recovery_configured: true,
+                        single_session: true,
+                        can_reset_identity: true,
+                    },
+                ),
+            );
+            assert!(modal.button(&cx, ids!(use_recovery_key_button)).visible());
+            assert!(modal.button(&cx, ids!(cant_confirm_button)).visible());
+            assert!(!modal.button(&cx, ids!(accept_button)).visible());
+            assert!(modal.button(&cx, ids!(cancel_button)).visible());
+
+            let emitted = click_button(&mut modal, &mut cx, ids!(use_recovery_key_button));
+            assert!(emitted.iter().any(|a| matches!(a.downcast_ref(), Some(VerificationModalAction::Close))));
+            assert!(emitted.iter().any(|a| matches!(a.downcast_ref(), Some(NavigationBarAction::OpenOwnProfile))));
+            assert!(emitted.iter().any(|a| matches!(
+                a.downcast_ref::<CryptoSettingsAction>(),
+                Some(CryptoSettingsAction { pin, target: CryptoSettingsFocusTarget::RecoveryKey }) if *pin == first_pin
+            )));
+            assert!(modal.active_scope.is_none());
+
+            // Without recovery configured: only "Can't confirm" and "Cancel" are shown.
+            modal.initialize_with_data(
+                &mut cx,
+                VerificationRequestActionState::local_recovery_prompt(
+                    scope.clone(),
+                    own_user.clone(),
+                    LocalRecoveryOptions {
+                        recovery_configured: false,
+                        single_session: true,
+                        can_reset_identity: true,
+                    },
+                ),
+            );
+            assert!(!modal.button(&cx, ids!(use_recovery_key_button)).visible());
+            assert!(modal.button(&cx, ids!(cant_confirm_button)).visible());
+
+            let emitted = click_button(&mut modal, &mut cx, ids!(cant_confirm_button));
+            assert!(emitted.iter().any(|a| matches!(a.downcast_ref(), Some(VerificationModalAction::Close))));
+            assert!(emitted.iter().any(|a| matches!(a.downcast_ref(), Some(NavigationBarAction::OpenOwnProfile))));
+            assert!(emitted.iter().any(|a| matches!(
+                a.downcast_ref::<CryptoSettingsAction>(),
+                Some(CryptoSettingsAction { pin, target: CryptoSettingsFocusTarget::ResetIdentity }) if *pin == first_pin
+            )));
+
+            // Account switch invalidates an open prompt before any local recovery action can fire.
+            modal.initialize_with_data(
+                &mut cx,
+                VerificationRequestActionState::local_recovery_prompt(
+                    scope.clone(),
+                    own_user,
+                    LocalRecoveryOptions {
+                        recovery_configured: true,
+                        single_session: true,
+                        can_reset_identity: true,
+                    },
+                ),
+            );
+            let second = server.room().await.client();
+            install_link_client(Some(second));
+            let emitted = click_button(&mut modal, &mut cx, ids!(use_recovery_key_button));
+            assert!(emitted.iter().any(|a| matches!(a.downcast_ref(), Some(VerificationModalAction::Close))));
+            assert!(!emitted.iter().any(|a| a.downcast_ref::<CryptoSettingsAction>().is_some()));
             assert!(modal.active_scope.is_none());
             install_link_client(None);
         });

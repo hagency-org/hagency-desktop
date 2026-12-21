@@ -1,4 +1,4 @@
-use super::crypto_settings::CryptoSettingsWidgetExt;
+use super::crypto_settings::{CryptoSettingsFocusTarget, CryptoSettingsWidgetExt};
 
 #[cfg(test)]
 #[path = "account_settings/profile_retry_tests.rs"]
@@ -1029,6 +1029,17 @@ impl AccountSettings {
             }
         });
     }
+    /// Focuses the recovery key input or opens the confirmed reset warning in `CryptoSettings`.
+    pub(crate) fn focus_crypto_settings(
+        &mut self,
+        cx: &mut Cx,
+        pin: crate::matrix_context::SessionPin,
+        target: CryptoSettingsFocusTarget,
+    ) {
+        self.view
+            .crypto_settings(cx, ids!(encryption_recovery))
+            .focus_target(cx, pin, target);
+    }
 }
 
 impl AccountSettingsRef {
@@ -1042,6 +1053,17 @@ impl AccountSettingsRef {
     pub fn restore_after_reapply(&self, cx: &mut Cx) {
         let Some(mut inner) = self.borrow_mut() else { return };
         inner.restore_after_reapply(cx);
+    }
+
+    /// See [`AccountSettings::focus_crypto_settings()`].
+    pub(crate) fn focus_crypto_settings(
+        &self,
+        cx: &mut Cx,
+        pin: crate::matrix_context::SessionPin,
+        target: CryptoSettingsFocusTarget,
+    ) {
+        let Some(mut inner) = self.borrow_mut() else { return };
+        inner.focus_crypto_settings(cx, pin, target);
     }
 }
 

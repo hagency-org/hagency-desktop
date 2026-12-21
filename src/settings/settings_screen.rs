@@ -2,7 +2,7 @@ use crate::settings::device_sessions::DeviceSessionsWidgetExt;
 
 use makepad_widgets::*;
 
-use crate::{app::AppState, home::navigation_tab_bar::{NavigationBarAction, SelectedTab, get_own_profile}, profile::user_profile::UserProfile, settings::{PopulateMode, account_settings::AccountSettingsWidgetExt, app_settings::AppSettingsWidgetExt, privacy_settings::PrivacySettingsWidgetExt}};
+use crate::{app::AppState, home::navigation_tab_bar::{NavigationBarAction, SelectedTab, get_own_profile}, profile::user_profile::UserProfile, settings::{PopulateMode, account_settings::AccountSettingsWidgetExt, app_settings::AppSettingsWidgetExt, crypto_settings::CryptoSettingsAction, privacy_settings::PrivacySettingsWidgetExt}};
 
 /// Teal "selected" style for a settings category tab (solid RBX_ACCENT + white
 /// text), matching robrix2's segmented-tab look.
@@ -234,6 +234,32 @@ impl Widget for SettingsScreen {
                 self.set_selected_category(cx, SettingsCategory::Privacy);
             } else if self.view.button(cx, ids!(category_about_button)).clicked(actions) {
                 self.set_selected_category(cx, SettingsCategory::About);
+            }
+            for action in actions {
+                if let Some(focus) = action.downcast_ref::<CryptoSettingsAction>()
+                    && focus.pin.is_current()
+                {
+                    let switched_tab = self.selected_category != SettingsCategory::Account;
+                    if switched_tab {
+                        self.set_selected_category(cx, SettingsCategory::Account);
+                        self.view
+                            .account_settings(cx, ids!(account_settings))
+                            .focus_crypto_settings(cx, focus.pin.clone(), focus.target);
+                    }
+                    let page = self.view.view(cx, ids!(account_settings_page));
+                    let recovery_rect = page
+                        .widget(cx, ids!(account_settings.encryption_recovery))
+                        .area()
+                        .rect(cx);
+                    if recovery_rect.size.y > 0.0 {
+                        if let Some(mut inner) = page.borrow_mut() {
+                            inner.scroll_into_view_abs(cx, recovery_rect);
+                        }
+                    } else {
+                        page.set_scroll_pos(cx, dvec2(0.0, 0.0));
+                    }
+                    self.redraw(cx);
+                }
             }
         }
 
