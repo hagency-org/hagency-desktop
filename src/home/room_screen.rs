@@ -10350,6 +10350,72 @@ mod desktop_information_columns_tests {
         draw(&mut cx, &mut screen, 840.0);
         assert_eq!(screen.view.view(&mut cx, ids!(chat_center)).area().rect(&cx).size.x, 840.0);
     }
+
+    #[test]
+    fn long_composer_draft_keeps_send_button_fully_inside_input_bar_and_viewport() {
+        use crate::shared::mentionable_text_input::MentionableTextInputWidgetExt;
+
+        let (mut cx, mut screen) = screen();
+        let draft: String = (0..60)
+            .map(|i| {
+                format!(
+                    "Line {i}: 目前hagency-desktop 点击注册账号时候跳转到浏览器非常的慢，这是什么情况？"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        screen
+            .view
+            .mentionable_text_input(&mut cx, ids!(room_input_bar.mentionable_text_input))
+            .set_text(&mut cx, &draft);
+
+        let assert_composer_bounds = |cx: &mut Cx, screen: &mut RoomScreen, label: &str| {
+            cx.redraw_all();
+            draw(cx, screen, 840.0);
+            let room_input_bar = screen
+                .view
+                .room_input_bar(cx, ids!(room_input_bar))
+                .area()
+                .rect(cx);
+            let input_bar = screen
+                .view
+                .view(cx, ids!(room_input_bar.input_bar))
+                .area()
+                .rect(cx);
+            let send = screen
+                .view
+                .button(cx, ids!(room_input_bar.send_message_button))
+                .area()
+                .rect(cx);
+            assert_eq!(
+                send.size,
+                dvec2(40.0, 40.0),
+                "{label}: send button must keep its 40x40 size: {send:?}"
+            );
+            assert!(
+                send.pos.y >= input_bar.pos.y
+                    && send.pos.y + send.size.y <= input_bar.pos.y + input_bar.size.y,
+                "{label}: send button must remain fully inside input_bar: send={send:?} input_bar={input_bar:?}"
+            );
+            assert!(
+                room_input_bar.pos.y + room_input_bar.size.y <= 760.0 + 0.5,
+                "{label}: room_input_bar must remain inside viewport height: {room_input_bar:?}"
+            );
+            assert!(
+                input_bar.pos.y + input_bar.size.y <= 760.0 - 7.5,
+                "{label}: input_bar must stay inside RoomInputBar bottom padding: input_bar={input_bar:?} room_input_bar={room_input_bar:?}"
+            );
+        };
+
+        assert_composer_bounds(&mut cx, &mut screen, "long draft");
+
+        screen
+            .view
+            .view(&mut cx, ids!(room_input_bar.emoji_picker_popup))
+            .set_visible(&mut cx, true);
+        assert_composer_bounds(&mut cx, &mut screen, "long draft with emoji picker");
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    }
     #[test]
     fn a_room_that_can_no_longer_be_shown_closes_its_history() {
         use super::super::room_history::HistoryFilter;

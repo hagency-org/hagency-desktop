@@ -86,7 +86,7 @@ script_mod! {
 
         edit_text_input := MentionableTextInput {
             width: Fill
-            height: Fit{max: FitBound.Rel{base: Base.Full, factor: 0.75}}
+            height: Fit
             margin: Inset{ bottom: 5, top: 5 }
             // Editing sends an edit rather than a new message, so slash commands don't apply.
             allow_slash_commands: false
@@ -429,13 +429,14 @@ impl Widget for EditingPane {
         //    margin.bottom compensates so the Fit height stays constant.
         //    The pane's show_bg provides the clipping.
         let ch = self.last_content_height;
-        if self.slide > 0.001 {
+        let ec_view = self.view(cx, ids!(editing_content));
+        let content_offset = if self.slide > 0.001 {
             let offset = if ch > 0.0 {
                 ch * self.slide as f64
             } else {
                 10000.0
             };
-            if let Some(mut ec) = self.view(cx, ids!(editing_content)).borrow_mut() {
+            if let Some(mut ec) = ec_view.borrow_mut() {
                 ec.walk.margin.top = offset;
                 ec.walk.margin.bottom = -offset;
             }
@@ -446,13 +447,22 @@ impl Widget for EditingPane {
             } else {
                 walk.height = Size::Fixed(0.0);
             }
+            offset
         } else {
             // Fully shown or not animating: reset margins.
-            if let Some(mut ec) = self.view(cx, ids!(editing_content)).borrow_mut() {
+            if let Some(mut ec) = ec_view.borrow_mut() {
                 ec.walk.margin.top = 0.0;
                 ec.walk.margin.bottom = 0.0;
             }
-        }
+            0.0
+        };
+        let ec_pad_bottom = ec_view.borrow().map_or(10.0, |v| v.layout.padding.bottom);
+        let max_bottom_y = cx.walk_max_height(self.view.walk).map(|max_h| {
+            let pane_top = cx.peek_walk_turtle(walk).pos.y;
+            pane_top + content_offset + max_h - self.view.layout.padding.bottom - ec_pad_bottom
+        });
+        self.mentionable_text_input(cx, ids!(editing_content.edit_text_input))
+            .set_max_bottom_y(max_bottom_y);
 
         let step = self.view.draw_walk(cx, scope, walk);
 
