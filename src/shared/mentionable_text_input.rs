@@ -74,6 +74,11 @@ pub struct MentionableTextInput {
     #[rust] mention_text: MentionText,
     #[rust] focus_after_draw: bool,
     #[rust] mention_selection_key: Option<KeyCode>,
+    /// Maximum allowed `y` coordinate (in current pre-shift turtle space) for
+    /// the bottom edge of this widget's margin-box. Supplied by ancestors
+    /// (`RoomInputBar`, `EditingPane`) so the inner `TextInput` clamps and
+    /// scrolls cleanly without pushing sibling controls out of view.
+    #[rust] max_bottom_y: Option<f64>,
     #[cfg(feature = "onboarding-test-support")]
     #[rust] review_members: Option<Vec<MentionItem>>,
 }
@@ -222,6 +227,48 @@ impl Widget for MentionableTextInput {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let desired_max_height = self.max_bottom_y.map(|max_bottom_y| {
+            let mentionable_top = cx.peek_walk_turtle(walk).pos.y;
+            let inner_top = mentionable_top + self.view.layout.padding.top;
+            // Keep at least one full single-line / 40px button height even in tiny viewports.
+            (max_bottom_y
+                - walk.margin.bottom
+                - self.view.layout.padding.bottom
+                - inner_top)
+                .max(40.0)
+        });
+        let text_input = self.text_input_ref();
+        // Inspect the actual walk rather than caching the last requested height,
+        // since theme/language reapplication can restore the template's Fit walk.
+        // Only call `set_height` when the bound actually changes so we never
+        // trigger continuous redraws.
+        let current_max_height = match text_input.walk(cx).height {
+            Size::Fit {
+                min: None,
+                max: Some(FitBound::Abs(h)),
+            } => Some(h),
+            Size::Fit {
+                min: None,
+                max: None,
+            } => None,
+            _ => Some(f64::NAN),
+        };
+        let needs_update = match (current_max_height, desired_max_height) {
+            (Some(cur), Some(next)) => cur.is_nan() || (cur - next).abs() > 0.01,
+            (None, None) => false,
+            _ => true,
+        };
+        if needs_update {
+            let height = match desired_max_height {
+                Some(available) => Size::Fit {
+                    min: None,
+                    max: Some(FitBound::Abs(available)),
+                },
+                None => Size::fit(),
+            };
+            text_input.set_height(cx, height);
+        }
+
         let step = self.view.draw_walk(cx, scope, walk);
         // Closing the popup can redraw/reflow the room composer. Restore focus
         // on its newly drawn area after all pointer-selection actions settle.
@@ -535,6 +582,14 @@ impl MentionableTextInputRef {
         // changes. Starting a new match also invalidates older ranking results.
         if members_changed && inner.active_trigger.is_some_and(|t| t.kind == TriggerKind::User) {
             inner.refresh_popup(cx);
+        }
+    }
+
+    /// Sets the maximum allowed `y` coordinate (in pre-shift turtle space) for
+    /// the bottom edge of this widget's margin-box without triggering a redraw.
+    pub fn set_max_bottom_y(&self, max_bottom_y: Option<f64>) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.max_bottom_y = max_bottom_y;
         }
     }
 

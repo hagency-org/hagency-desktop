@@ -219,14 +219,14 @@ script_mod! {
         // * the EditingPane, which slides up as an overlay in front of the other views below.
         overlay_wrapper := View {
             width: Fill,
-            height: Fit{max: FitBound.Rel{base: Base.Full, factor: 0.75}}
+            height: Fit
             flow: Overlay,
 
             // The white composer card: a toolbar row on top, then the quick
             // emoji row (hidden until toggled), then the text input + send button.
             input_bar := RoundedView {
                 width: Fill,
-                height: Fit{max: FitBound.Rel{base: Base.Full, factor: 0.75}}
+                height: Fit
                 flow: Down
                 padding: 6,
                 spacing: 4
@@ -603,7 +603,9 @@ struct ComposerDraft {
 #[derive(Clone)]
 struct InputBarChildRefs {
     reply_preview_content: WidgetRef,
+    overlay_wrapper: ViewRef,
     input_bar: ViewRef,
+    message_row: ViewRef,
     mentionable_text_input: MentionableTextInputRef,
     open_popup_menu_button: ButtonRef,
     send_message_button: ButtonRef,
@@ -870,6 +872,30 @@ impl Widget for RoomInputBar {
             }
         }
 
+        let max_bottom_y = if remapped >= 1.0 {
+            cx.walk_max_height(walk).map(|max_h| {
+                let bar_top = cx.peek_walk_turtle(walk).pos.y;
+                let overlay_pad_bottom = refs
+                    .overlay_wrapper
+                    .borrow()
+                    .map_or(0.0, |v| v.layout.padding.bottom);
+                let input_bar_pad_bottom =
+                    input_bar.borrow().map_or(0.0, |v| v.layout.padding.bottom);
+                let msg_row_pad_bottom = refs
+                    .message_row
+                    .borrow()
+                    .map_or(0.0, |v| v.layout.padding.bottom);
+                bar_top + max_h
+                    - self.view.layout.padding.bottom
+                    - overlay_pad_bottom
+                    - input_bar_pad_bottom
+                    - msg_row_pad_bottom
+            })
+        } else {
+            None
+        };
+        refs.mentionable_text_input.set_max_bottom_y(max_bottom_y);
+
         refs.reply_preview_content.set_visible(cx, true);
 
         self.view.draw_walk(cx, scope, walk)
@@ -905,7 +931,9 @@ impl RoomInputBar {
     fn child_refs(&mut self, cx: &mut Cx) -> &InputBarChildRefs {
         self.child_refs.get_or_insert_with(|| InputBarChildRefs {
             reply_preview_content: self.view.widget(cx, ids!(replying_preview.reply_preview_content)),
+            overlay_wrapper: self.view.view(cx, ids!(overlay_wrapper)),
             input_bar: self.view.view(cx, ids!(input_bar)),
+            message_row: self.view.view(cx, ids!(message_row)),
             mentionable_text_input: self.view.mentionable_text_input(cx, ids!(mentionable_text_input)),
             open_popup_menu_button: self.view.button(cx, ids!(open_popup_menu_button)),
             send_message_button: self.view.button(cx, ids!(send_message_button)),
