@@ -449,131 +449,7 @@ async fn work(
                 .await?;
             continue;
         };
-        let found = active
-            .wait(cancel, async {
-                let live = &live;
-                let first = live.proof().await?;
-                let reply: Timed<io::WorkReply> = live
-                    .io
-                    .asked_again_renewed(
-                        first.2.until,
-                        first,
-                        |held| held.2.lease.authority.epoch,
-                        || live.renewing(),
-                        || live.proof(),
-                        |(b, _, state)| async move {
-                            b.upload(
-                                live.authority.work_poll(state.lease.authority),
-                                state.until,
-                            )
-                            .await
-                        },
-                    )
-                    .await?;
-                Ok(reply.value.work)
-            })
-            .await?;
-        if let Some(work) = found {
-            work.validate().map_err(store)?;
-            let item = &work;
-            let binding = if cfg!(feature = "shared-intake") {
-                active
-                    .wait(cancel, async {
-                        let live = &live;
-                        let first = live.proof().await?;
-                        live.io
-                            .asked_again_renewed(
-                                first.2.until,
-                                first,
-                                |held| held.2.lease.authority.epoch,
-                                || live.renewing(),
-                                || live.proof(),
-                                |(b, _, state)| async move {
-                                    #[cfg(feature = "shared-budget-execution")]
-                                    if live.authority.is_budget() {
-                                        return super::demands::budget_binding(
-                                            &b,
-                                            item,
-                                            state.until,
-                                        )
-                                        .await;
-                                    }
-                                    super::demands::binding(&b, item, state.until).await
-                                },
-                            )
-                            .await
-                    })
-                    .await?
-            } else {
-                None
-            };
-            // A renewal can complete during either exchange above. Take
-            // the proof for the local writers now and keep its epoch through
-            // the demand binding and inbox commit.
-            active
-                .intake_unrenewed(cancel, async {
-                    let (b, proof, _) = live.proof().await?;
-                    if cfg!(feature = "shared-intake") {
-                        let (registry, root) = (&live.registry, live.authority.root());
-                        let work = item;
-                        #[cfg(feature = "shared-budget-execution")]
-                        if live.authority.is_budget() {
-                            super::demands::bind_budget_work(
-                                &b, registry, root, work, proof, binding,
-                            )
-                            .await?;
-                        } else {
-                            super::demands::bind_work(&b, registry, root, work, proof, binding)
-                                .await?;
-                        }
-                        #[cfg(not(feature = "shared-budget-execution"))]
-                        super::demands::bind_work(&b, registry, root, work, proof, binding).await?;
-                        let (_, fresh, _) = live.proof().await?;
-                        registry
-                            .receive_shared_work(fresh, work.clone())
-                            .await
-                            .map_err(store)?;
-                    } else {
-                        live.registry
-                            .receive_shared_work(proof, work.clone())
-                            .await
-                            .map_err(store)?;
-                    }
-                    Ok(())
-                })
-                .await
-                .inspect_err(|error| io::ended_before_its_turn("accept_work", error))?;
-            active
-                .wait(cancel, async {
-                    let live = &live;
-                    let first = live.proof().await?;
-                    let ack: Timed<io::AckReply> = live
-                        .io
-                        .asked_again_renewed(
-                            first.2.until,
-                            first,
-                            |held| held.2.lease.authority.epoch,
-                            || live.renewing(),
-                            || live.proof(),
-                            |(b, _, state)| async move {
-                                b.upload(
-                                    live.authority.work_ack(SharedWorkInput {
-                                        authority: state.lease.authority,
-                                        work_id: item.id.clone(),
-                                        work_digest: digest(item)?,
-                                    }),
-                                    state.until,
-                                )
-                                .await
-                            },
-                        )
-                        .await?;
-                    if !ack.value.acknowledged {
-                        return Err(invalid());
-                    }
-                    Ok(())
-                })
-                .await?;
+        if let Some(work) = super::work_intake::receive(active, cancel).await? {
             break (work, turn);
         }
         drop(turn);
@@ -585,65 +461,15 @@ async fn work(
             .await?;
     };
 
-    let plaintext_input = if !work.encrypted {
-        active
-            .wait(cancel, async {
-                let live = &live;
-                let item = &work;
-                let first = live.proof().await?;
-                let (proof, context) = live
-                    .io
-                    .asked_again_renewed(
-                        first.2.until,
-                        first,
-                        |held| held.2.lease.authority.epoch,
-                        || live.renewing(),
-                        || live.proof(),
-                        |(b, proof, state)| async move {
-                            #[cfg(feature = "shared-budget-execution")]
-                            if live.authority.is_budget() {
-                                let context = super::budget_context_io::context(
-                                    &b,
-                                    item,
-                                    state.lease.authority,
-                                    state.until,
-                                )
-                                .await?;
-                                return Ok((proof, context));
-                            }
-                            let context = super::context_io::context(
-                                &b,
-                                item,
-                                state.lease.authority,
-                                state.until,
-                            )
-                            .await?;
-                            Ok((proof, context))
-                        },
-                    )
-                    .await?;
-                super::context_io::prepare(&live.registry, proof, item, context)
-                    .await
-                    .map(Some)
-            })
-            .await?
-    } else {
-        None
-    };
-
-    active
-        .wait(cancel, async {
-            let (_, proof, _) = live.proof().await?;
-            session
-                .attach(proof, work.clone(), process)
-                .await
-                .map_err(store)
-        })
-        .await?;
+    let plaintext_input = super::work_intake::plaintext(active, cancel, &work).await?;
+    active.intake_unrenewed(cancel, async {
+        let (_, proof, _) = live.proof().await?;
+        session.attach(proof, work.clone(), process).await.map_err(store)
+    }).await?;
     launch.bind_admitted_scope(&session)?;
 
     let mut history = active
-        .wait(cancel, async {
+        .wait_for_intake(cancel, async {
             let (b, _, _) = live.proof().await?;
             super::history::Reader::new(&live.io, &b, &work, plaintext_input.as_ref()).await
         })
@@ -652,28 +478,12 @@ async fn work(
         reader.use_native_compaction();
         reader.include_later();
     }
-    let input = active
-        .wait(cancel, async {
-            let (b, _, _) = live.proof().await?;
-            if work.encrypted {
-                let mut text = super::e2ee::input(&live.io, &b, &work).await?;
-                if let Some(reader) = &mut history {
-                    text = reader.prompt(text).await;
-                }
-                let (_, fresh, _) = live.proof().await?;
-                live.registry
-                    .prepare_shared_decrypted_input(fresh, work.clone(), text)
-                    .await
-                    .map_err(store)
-            } else {
-                plaintext_input.ok_or_else(|| failure(409, "native_context_protocol_required"))
-            }
-        })
-        .await?;
-
+    let input = super::work_intake::input(
+        active, cancel, &work, plaintext_input, history.as_mut(), false,
+    ).await?;
     let workspace = launch.workspace()?;
     let files = active
-        .wait(cancel, async {
+        .wait_for_intake(cancel, async {
             let (b, _, _) = live.proof().await?;
             super::files::Files::for_workspace(
                 &live.io,
@@ -696,7 +506,7 @@ async fn work(
     // ACP setup can outlast an activity epoch, especially on a cold launch.
     // Poll the same initialization future while the owner renews its lease.
     let (room_bridge, acp_session_id) = active
-        .wait(cancel, async {
+        .wait_for_intake(cancel, async {
             let room_bridge = match room_tools {
                 Some(tools) if process.agent_capabilities().mcp_capabilities.http => Some(
                     antigravity_turn::RoomMcpBridge::new(tools)

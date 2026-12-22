@@ -227,7 +227,7 @@ messages! {
     SetupTitle => "Set up background hosting", "设置后台托管";
     SetupBody => "Hagency hosts your resource pool with a background service on this Mac, so your rented Agents keep working while Hagency is closed. Setup opens your browser once to sign this Mac in.", "Hagency 通过这台 Mac 上的后台服务托管你的资源池，关闭 Hagency 后出租的 Agent 仍能继续工作。设置时会打开一次浏览器，为这台 Mac 登录。";
     SetupReplaceTitle => "Set up hosting again", "重新设置托管";
-    SetupReplaceBody => "An earlier hosting sign-in on this Mac uses a different resource folder. Setting up again signs it out and hosts this account's resources.", "这台 Mac 上较早的托管登录使用了另一个资源目录。重新设置会退出该登录，并托管此账号的资源。";
+    SetupReplaceBody => "This Mac has no resource folder registered for this account, or the folder differs from the earlier hosting setup. Setting up again signs out the previous hosting session.", "此账号在这台 Mac 上尚未登记资源目录，或登记的目录与之前的托管设置不一致。重新设置会退出之前的托管登录。";
     SetupOtherOwnerTitle => "Check the enrollment identity", "请核对托管登记身份";
     SetupOtherOwnerBody => "The enrollment for this account has a different identity. Check the homeserver and full Matrix ID before continuing.", "当前账号的托管登记身份不匹配。请核对服务器地址和完整 Matrix ID 后再继续。";
     SetupPreparing => "Preparing hosting setup…", "正在准备托管设置…";
