@@ -37,7 +37,7 @@ env:
 jobs:
   licenses:
     name: Refresh third-party notices
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.HAGENCY_LINUX_RUNNER == 'own' && fromJSON('["self-hosted","linux","x64","hagency-linux"]') || 'ubuntu-latest' }}
     steps:
       # A missing token would otherwise surface as an opaque 403 at the push,
       # ten minutes into the run.
