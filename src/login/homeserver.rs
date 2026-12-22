@@ -322,6 +322,7 @@ pub(crate) fn open_login_url(url: &str) -> Result<()> {
     robius_open::Uri::new(url).open().map_err(|_| anyhow::anyhow!("Unable to open your browser"))
 }
 
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
 pub(crate) async fn oauth_browser_login<F, Fut>(
     client: &Client,
     register: bool,
@@ -334,6 +335,7 @@ where
     oauth_browser_login_expected(client, register, None, open).await
 }
 
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
 pub(crate) async fn oauth_browser_login_expected<F, Fut>(
     client: &Client,
     register: bool,
