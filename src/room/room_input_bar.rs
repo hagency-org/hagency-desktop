@@ -138,7 +138,6 @@ script_mod! {
         thumb_button := View {
             width: Fill, height: Fill
             padding: 2
-            cursor: MouseCursor.Hand
             align: Align{x: 0.5, y: 0.5}
 
             thumb := Image {
@@ -710,38 +709,6 @@ impl Widget for RoomInputBar {
             _ => {}
         }
 
-        // Handle clicks on staged draft attachment chip thumbnails to open ImageViewer preview.
-        for idx in 0..self.staged_attachments.len().min(MAX_STAGED_ATTACHMENTS) {
-            let thumb_area = self.view.view(cx, draft_chip_thumb_button_ids(idx)).area();
-            let remove_rect = self.view.button(cx, draft_chip_remove_button_ids(idx)).area().rect(cx);
-            match event.hits(cx, thumb_area) {
-                Hit::FingerUp(fe)
-                    if fe.is_over
-                        && fe.is_primary_hit()
-                        && fe.was_tap()
-                        && !remove_rect.contains(fe.abs) =>
-                {
-                    if let Some(att) = self.staged_attachments.get(idx) {
-                        cx.action(ImageViewerAction::Show(LoadState::Loading(
-                            None,
-                            Some(ImageViewerMetaData {
-                                avatar_parameter: None,
-                                timestamp: None,
-                                image_name: att.filename.clone(),
-                                image_file_size: att.size,
-                                downloadable: None,
-                            }),
-                        )));
-                        cx.action(ImageViewerAction::Show(LoadState::Loaded(Arc::clone(
-                            &att.preview_bytes,
-                        ))));
-                    }
-                    break;
-                }
-                _ => {}
-            }
-        }
-
         if let Event::Actions(actions) = event {
             self.handle_actions(cx, actions);
         }
@@ -815,6 +782,38 @@ impl Widget for RoomInputBar {
         }
 
         self.view.handle_event(cx, event, scope);
+
+        // Let the remove button handle input first. Keep the thumbnail view passive
+        // and apply its cursor here so the same hit test owns hover and preview.
+        for idx in 0..self.staged_attachments.len().min(MAX_STAGED_ATTACHMENTS) {
+            let thumb_area = self.view.view(cx, draft_chip_thumb_button_ids(idx)).area();
+            let remove_rect = self.view.button(cx, draft_chip_remove_button_ids(idx)).area().rect(cx);
+            match event.hits_with_test(cx, thumb_area, |abs, rect, margin| {
+                Inset::rect_contains_with_inset(abs, rect, margin) && !remove_rect.contains(abs)
+            }) {
+                Hit::FingerHoverIn(_) => cx.set_cursor(MouseCursor::Hand),
+                Hit::FingerUp(fe) if fe.is_over && fe.is_primary_hit() && fe.was_tap() =>
+                {
+                    if let Some(att) = self.staged_attachments.get(idx) {
+                        cx.action(ImageViewerAction::Show(LoadState::Loading(
+                            None,
+                            Some(ImageViewerMetaData {
+                                avatar_parameter: None,
+                                timestamp: None,
+                                image_name: att.filename.clone(),
+                                image_file_size: att.size,
+                                downloadable: None,
+                            }),
+                        )));
+                        cx.action(ImageViewerAction::Show(LoadState::Loaded(Arc::clone(
+                            &att.preview_bytes,
+                        ))));
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
 
         // Now that the text in the input bar is up to date (after handling this event),
         // we can add any dictated words to it.
@@ -2825,6 +2824,113 @@ mod composer_send_tests {
         bar.set_room_context(cx, WidgetUid(999), room.clone(), None);
         bar.update_room_state(cx, room.room_id(), None, UserPowerLevels::all());
         (bar, room)
+    }
+
+    #[test]
+    fn draft_attachment_pointer_removes_only_the_clicked_chip_or_previews_its_image() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        use std::cell::Cell;
+
+        for (count, index, remove) in [(3, 0, true), (3, 1, true), (1, 0, true), (3, 1, false)] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let (bar, _) = new_test_input_bar(&mut cx);
+            let mut composer = bar.borrow_mut().unwrap();
+            for i in 0..count {
+                composer.staged_attachments.push(crate::room::draft_attachment::stage_encoded_image_bytes(
+                    format!("shot-{i}.png"), "image/png".into(), sample_png_bytes(),
+                ).unwrap());
+            }
+            composer.sync_draft_attachment_strip(&mut cx);
+            composer.refresh_send_button_enabled(&mut cx);
+            assert!(composer.is_send_enabled);
+            let mut expected: Vec<_> = composer.staged_attachments.iter().map(|a| a.id).collect();
+            let preview = Arc::clone(&composer.staged_attachments[index].preview_bytes);
+            if remove {
+                expected.remove(index);
+            }
+
+            let pass = DrawPass::new(&mut cx);
+            let size = dvec2(800.0, 600.0);
+            pass.set_size(&mut cx, size);
+            let mut list = DrawList2d::new(&mut cx);
+            cx.redraw_all();
+            {
+                let event = std::mem::take(&mut cx.new_draw_event);
+                let mut draw = CxDraw::new(&mut cx, &event);
+                let mut cx = Cx2d::new(&mut draw);
+                cx.begin_pass(&pass, None);
+                list.begin_always(&mut cx);
+                cx.begin_root_turtle(size, Layout::flow_overlay());
+                composer.draw_walk_all(&mut cx, &mut Scope::empty(), Walk {
+                    width: Size::Fixed(size.x), height: Size::fit(), ..Walk::default()
+                });
+                cx.end_pass_sized_turtle();
+                list.end(&mut cx);
+                cx.end_pass(&pass);
+            }
+            let thumb = composer.view.view(&mut cx, draft_chip_thumb_button_ids(index)).area();
+            let button = composer.view.button(&mut cx, draft_chip_remove_button_ids(index)).area();
+            let rect = thumb.clipped_rect(&cx);
+            let close = button.clipped_rect(&cx);
+            assert!(rect.size.x > 40.0 && close.size.x > 10.0 && close.size.y > 10.0);
+            let abs = if remove { close.pos + close.size * 0.5 } else { rect.pos + rect.size * 0.5 };
+            assert!(rect.contains(abs));
+            assert_eq!(close.contains(abs), remove);
+
+            // Simulate a decoded texture without waiting for the image worker.
+            let last = composer.view.image(&mut cx, draft_chip_thumb_ids(count - 1));
+            let texture = Texture::new_with_format(&mut cx, TextureFormat::VecBGRAu8_32 {
+                width: 1, height: 1, data: Some(vec![0xff112233]), updated: TextureUpdated::Full,
+            });
+            last.set_texture(&mut cx, Some(texture));
+            assert!(last.has_texture());
+
+            let window_id = WindowId(0, 0);
+            let modifiers = KeyModifiers::default();
+            let mut shown = Vec::new();
+            for event in [
+                Event::MouseMove(MouseMoveEvent {
+                    abs, window_id, modifiers, lock_delta: DVec2::default(),
+                    handled: Cell::new(Area::Empty), time: 0.9,
+                }),
+                Event::MouseDown(MouseDownEvent {
+                    abs, window_id, modifiers, button: MouseButton::PRIMARY,
+                    handled: Cell::new(Area::Empty), time: 1.0,
+                }),
+                Event::MouseUp(MouseUpEvent {
+                    abs, window_id, modifiers, button: MouseButton::PRIMARY, time: 1.1,
+                }),
+            ] {
+                if matches!(event, Event::MouseDown(_)) {
+                    cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, window_id));
+                }
+                let actions = cx.capture_actions(|cx| composer.handle_event(cx, &event, &mut Scope::empty()));
+                if let Event::MouseMove(m) = &event {
+                    assert_eq!(m.handled.get(), if remove { button } else { thumb });
+                }
+                for action in &actions {
+                    if let Some(ImageViewerAction::Show(state)) = action.downcast_ref() {
+                        shown.push(state.clone());
+                    }
+                }
+                composer.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
+            }
+            assert_eq!(composer.staged_attachments.iter().map(|a| a.id).collect::<Vec<_>>(), expected);
+            for i in 0..count {
+                assert_eq!(composer.view.view(&mut cx, draft_chip_ids(i)).visible(), i < expected.len());
+            }
+            assert_eq!(composer.view.view(&mut cx, ids!(draft_attachment_strip)).visible(), !expected.is_empty());
+            assert_eq!(composer.is_send_enabled, !expected.is_empty());
+            let send = composer.view.button(&mut cx, ids!(send_message_button));
+            assert_eq!(send.borrow().unwrap().enabled(), !expected.is_empty());
+            assert_eq!(last.has_texture(), !remove);
+            if remove {
+                assert!(shown.is_empty());
+            } else {
+                assert!(matches!(shown.as_slice(), [LoadState::Loading(..), LoadState::Loaded(bytes)]
+                    if Arc::ptr_eq(bytes, &preview)));
+            }
+        }
     }
 
     #[test]
