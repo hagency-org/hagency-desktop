@@ -2127,8 +2127,7 @@ impl RoomInputBar {
 
     /// Processes a completed `Event::Clipboard` read for a pending composer paste.
     ///
-    /// Prioritizes images (`content.image`, image paths in `content.files`, `file://` image URIs
-    /// in `content.text`, and Linux non-PNG fallback) and rolls back/suppresses accompanying
+    /// Uses the clipboard image source priority and Linux fallback, suppressing accompanying
     /// file-path text without breaking ordinary pure-text paste.
     fn handle_clipboard_reply(
         &mut self,
