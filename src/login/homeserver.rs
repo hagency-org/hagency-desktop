@@ -1,15 +1,85 @@
 //! Resolve sign-in destinations before sending any credentials.
 use anyhow::{bail, Result};
-use std::future::IntoFuture;
+use std::{
+    collections::VecDeque,
+    future::IntoFuture,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
 use matrix_sdk::{
     config::RequestConfig,
     ruma::{
-        api::client::uiaa::UserIdentifier,
+        api::{
+            MatrixVersion,
+            client::{
+                discovery::get_authorization_server_metadata::v1::{
+                    AuthorizationServerMetadata, Prompt,
+                },
+                uiaa::UserIdentifier,
+            },
+        },
         UserId,
     },
     Client,
 };
 use url::Url;
+
+const SERVER_VERSIONS_CACHE_MAX_ENTRIES: usize = 16;
+const SERVER_VERSIONS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+static SERVER_VERSIONS_CACHE: LazyLock<Mutex<VecDeque<(String, Vec<MatrixVersion>, Instant)>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+fn normalize_versions_cache_key(homeserver: &str) -> String {
+    homeserver.trim().trim_end_matches('/').to_owned()
+}
+
+fn cache_server_versions(homeserver: &str, versions: Vec<MatrixVersion>) {
+    // `ClientBuilder::server_versions` sets empty unstable feature flags.
+    // Only cache when Matrix 1.15 is advertised so stable auth_metadata works
+    // without needing unstable feature detection.
+    if !versions.contains(&MatrixVersion::V1_15) {
+        return;
+    }
+    let key = normalize_versions_cache_key(homeserver);
+    let now = Instant::now();
+    let mut cache = SERVER_VERSIONS_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.retain(|(entry_key, _, cached_at)| {
+        entry_key != &key && now.saturating_duration_since(*cached_at) < SERVER_VERSIONS_CACHE_TTL
+    });
+    while cache.len() >= SERVER_VERSIONS_CACHE_MAX_ENTRIES {
+        cache.pop_front();
+    }
+    cache.push_back((key, versions, now));
+}
+
+fn cached_server_versions(homeserver: &str) -> Option<Vec<MatrixVersion>> {
+    let key = normalize_versions_cache_key(homeserver);
+    let now = Instant::now();
+    let mut cache = SERVER_VERSIONS_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.retain(|(_, _, cached_at)| {
+        now.saturating_duration_since(*cached_at) < SERVER_VERSIONS_CACHE_TTL
+    });
+    cache
+        .iter()
+        .rev()
+        .find(|(entry_key, _, _)| entry_key == &key)
+        .map(|(_, versions, _)| versions.clone())
+}
+
+pub(crate) fn apply_cached_server_versions(
+    builder: matrix_sdk::ClientBuilder,
+    homeserver: &str,
+) -> matrix_sdk::ClientBuilder {
+    match cached_server_versions(homeserver) {
+        Some(versions) => builder.server_versions(versions),
+        None => builder,
+    }
+}
 
 /// An explicit server wins; otherwise discover from a full Matrix ID. A local
 /// username requires an explicit Hagency server. Email domains are never treated as homeservers.
@@ -98,26 +168,51 @@ pub(crate) async fn require_hagency(client: &Client) -> Result<()> {
 }
 
 pub async fn login_methods(client: &Client) -> Result<LoginMethods> {
-    require_hagency(client).await?;
-    oauth_login_methods(client).await
+    let (methods, _) = login_methods_with_metadata(client).await?;
+    Ok(methods)
+}
+
+pub(crate) async fn login_methods_with_metadata(
+    client: &Client,
+) -> Result<(LoginMethods, AuthorizationServerMetadata)> {
+    let (hagency, oauth) = tokio::join!(
+        require_hagency(client),
+        oauth_login_methods_with_metadata(client),
+    );
+    hagency?;
+    oauth
 }
 
 async fn oauth_login_methods(client: &Client) -> Result<LoginMethods> {
+    let (methods, _) = oauth_login_methods_with_metadata(client).await?;
+    Ok(methods)
+}
+
+async fn oauth_login_methods_with_metadata(
+    client: &Client,
+) -> Result<(LoginMethods, AuthorizationServerMetadata)> {
     let metadata = tokio::time::timeout(
-        std::time::Duration::from_secs(10), client.oauth().server_metadata(),
-    ).await.map_err(|e| anyhow::Error::new(e).context("Pasion sign-in is temporarily unavailable. Please retry."))??;
+        Duration::from_secs(10),
+        client.oauth().server_metadata(),
+    )
+    .await
+    .map_err(|e| {
+        anyhow::Error::new(e).context("Pasion sign-in is temporarily unavailable. Please retry.")
+    })??;
     validate_oauth_metadata(&metadata)?;
     if metadata.issuer != client.homeserver().join("auth/")? {
         bail!("This server advertised an unexpected Pasion issuer");
     }
-    Ok(LoginMethods {
-        homeserver: client.homeserver().to_string(), password: false, sso: false,
-        oauth: true, oauth_aware_preferred: true,
-        browser_registration: metadata.prompt_values_supported.contains(
-            &matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata::v1::Prompt::Create,
-        ),
+    let methods = LoginMethods {
+        homeserver: client.homeserver().to_string(),
+        password: false,
+        sso: false,
+        oauth: true,
+        oauth_aware_preferred: true,
+        browser_registration: metadata.prompt_values_supported.contains(&Prompt::Create),
         providers: Vec::new(),
-    })
+    };
+    Ok((methods, metadata))
 }
 
 pub(crate) fn discovery_unavailable(error: &anyhow::Error) -> bool {
@@ -184,9 +279,7 @@ pub(crate) fn validate_oauth_origin(origin: &Url) -> Result<()> {
     Ok(())
 }
 
-fn validate_oauth_metadata(
-    metadata: &matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata::v1::AuthorizationServerMetadata,
-) -> Result<()> {
+fn validate_oauth_metadata(metadata: &AuthorizationServerMetadata) -> Result<()> {
     validate_oauth_origin(&metadata.issuer)?;
     // SDK permits HTTP for developer discovery, but that must not permit an
     // unencrypted token/registration request to an unrelated remote host.
@@ -229,6 +322,7 @@ pub(crate) fn open_login_url(url: &str) -> Result<()> {
     robius_open::Uri::new(url).open().map_err(|_| anyhow::anyhow!("Unable to open your browser"))
 }
 
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
 pub(crate) async fn oauth_browser_login<F, Fut>(
     client: &Client,
     register: bool,
@@ -241,6 +335,7 @@ where
     oauth_browser_login_expected(client, register, None, open).await
 }
 
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
 pub(crate) async fn oauth_browser_login_expected<F, Fut>(
     client: &Client,
     register: bool,
@@ -254,32 +349,68 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
+    oauth_browser_login_with_metadata(client, register, expected, None, open).await
+}
+
+pub(crate) async fn oauth_browser_login_with_metadata<F, Fut>(
+    client: &Client,
+    register: bool,
+    expected: Option<(
+        matrix_sdk::ruma::OwnedUserId,
+        matrix_sdk::ruma::OwnedDeviceId,
+    )>,
+    prechecked_metadata: Option<AuthorizationServerMetadata>,
+    open: F,
+) -> Result<()>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
     use matrix_sdk::{
         authentication::oauth::registration::{
             ApplicationType, ClientMetadata, Localized, OAuthGrantType,
         },
-        ruma::{serde::Raw, api::client::discovery::get_authorization_server_metadata::v1::Prompt},
-        utils::local_server::LocalServerBuilder,
+        ruma::serde::Raw,
+        utils::local_server::{LocalServerBuilder, LocalServerIpAddress},
     };
-    require_hagency(client).await?;
     validate_oauth_origin(&client.homeserver())?;
     let oauth = client.oauth();
-    let oauth_metadata = oauth.server_metadata().await?;
-    validate_oauth_metadata(&oauth_metadata)?;
-    if oauth_metadata.issuer != client.homeserver().join("auth/")? {
-        bail!("This server advertised an unexpected Pasion issuer");
-    }
-    // Recheck at activation: registration may have been disabled since discovery.
-    if register
-        && !oauth_metadata
-            .prompt_values_supported
-            .contains(&Prompt::Create)
-    {
-        bail!(
-            "This server does not advertise browser account creation. Try password registration if available."
-        );
-    }
-    let (redirect, server) = LocalServerBuilder::new().spawn().await?;
+    let local_server = || LocalServerBuilder::new().ip_address(LocalServerIpAddress::Localhostv4);
+    let (redirect, server) = match prechecked_metadata {
+        Some(oauth_metadata) => {
+            validate_oauth_metadata(&oauth_metadata)?;
+            if oauth_metadata.issuer != client.homeserver().join("auth/")? {
+                bail!("This server advertised an unexpected Pasion issuer");
+            }
+            // Recheck at activation: registration may have been disabled since discovery.
+            if register && !oauth_metadata.prompt_values_supported.contains(&Prompt::Create) {
+                bail!(
+                    "This server does not advertise browser account creation. Try password registration if available."
+                );
+            }
+            local_server().spawn().await?
+        }
+        None => {
+            let (hagency_res, metadata_res, server_res) = tokio::join!(
+                require_hagency(client),
+                oauth.server_metadata(),
+                local_server().spawn(),
+            );
+            hagency_res?;
+            let oauth_metadata = metadata_res?;
+            validate_oauth_metadata(&oauth_metadata)?;
+            if oauth_metadata.issuer != client.homeserver().join("auth/")? {
+                bail!("This server advertised an unexpected Pasion issuer");
+            }
+            // Recheck at activation: registration may have been disabled since discovery.
+            if register && !oauth_metadata.prompt_values_supported.contains(&Prompt::Create) {
+                bail!(
+                    "This server does not advertise browser account creation. Try password registration if available."
+                );
+            }
+            server_res?
+        }
+    };
     let metadata = ClientMetadata {
         client_name: Some(Localized::new("Hagency Desktop".to_owned(), [])),
         ..ClientMetadata::new(
@@ -436,17 +567,68 @@ async fn discover_with_timeout(
     // The SDK uses its own retry policy for well-known discovery and version
     // checks. Bound the entire operation, including DNS and those retries.
     tokio::time::timeout(timeout, async move {
-        let builder = Client::builder()
+        let http_client = crate::http::login_client()?;
+        let request_config = RequestConfig::new()
+            .timeout(Duration::from_secs(15))
+            .retry_limit(0);
+        let client = Client::builder()
             .server_name_or_homeserver_url(destination)
-            .request_config(
-                RequestConfig::new()
-                    .timeout(std::time::Duration::from_secs(15))
-                    .retry_limit(0),
-            );
-        let client = crate::sliding_sync::use_android_tls_roots(builder)
+            .http_client(http_client.clone())
+            .request_config(request_config)
             .build()
             .await?;
-        login_methods(&client).await
+        let homeserver = client.homeserver();
+        let oauth_fut = async {
+            let mut fetched_versions = None;
+            let target = if let Some(versions) = cached_server_versions(homeserver.as_str()) {
+                Client::builder()
+                    .homeserver_url(homeserver.as_str())
+                    .http_client(http_client.clone())
+                    .server_versions(versions)
+                    .request_config(request_config)
+                    .build()
+                    .await?
+            } else {
+                // Unauthenticated matrix-sdk clients do not populate their own
+                // `supported_versions` cache. Fetch once here so Matrix 1.15
+                // servers are cached for the follow-up OAuth activation without
+                // adding an extra `/versions` request.
+                match tokio::time::timeout(Duration::from_secs(10), client.supported_versions())
+                    .await
+                {
+                    Ok(Ok(supported)) => {
+                        let versions: Vec<_> = supported.versions.into_iter().collect();
+                        if versions.contains(&MatrixVersion::V1_15) {
+                            fetched_versions = Some(versions.clone());
+                            Client::builder()
+                                .homeserver_url(homeserver.as_str())
+                                .http_client(http_client.clone())
+                                .server_versions(versions)
+                                .request_config(request_config)
+                                .build()
+                                .await?
+                        } else {
+                            client.clone()
+                        }
+                    }
+                    Ok(Err(_)) => client.clone(),
+                    Err(elapsed) => {
+                        return Err(anyhow::Error::new(elapsed).context(
+                            "Pasion sign-in is temporarily unavailable. Please retry.",
+                        ));
+                    }
+                }
+            };
+            let (methods, _metadata) = oauth_login_methods_with_metadata(&target).await?;
+            Ok::<_, anyhow::Error>((methods, fetched_versions))
+        };
+        let (hagency, oauth) = tokio::join!(require_hagency(&client), oauth_fut);
+        hagency?;
+        let (methods, fetched_versions) = oauth?;
+        if let Some(versions) = fetched_versions {
+            cache_server_versions(homeserver.as_str(), versions);
+        }
+        Ok(methods)
     })
     .await
     .map_err(|_| {

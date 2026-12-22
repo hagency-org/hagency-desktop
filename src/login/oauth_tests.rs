@@ -243,6 +243,125 @@ async fn saved_account_public_probes_overlap_before_any_credentials() {
 }
 
 #[tokio::test]
+async fn login_methods_overlaps_hagency_and_oauth_public_probes() {
+    let fixture = Fixture::discovery_fixture(true, vec![], true);
+    let client = Client::builder()
+        .homeserver_url(&fixture.origin)
+        .http_client(crate::http::login_client().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let methods = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        login_methods(&client),
+    )
+    .await
+    .expect("public login_methods probes must overlap rather than block sequentially")
+    .unwrap();
+    assert!(methods.oauth && methods.browser_registration);
+    let requests = fixture.requests.lock().unwrap();
+    for endpoint in ["/auth_metadata ", "/hagency/api/v1/discovery "] {
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(route, _)| route.contains(endpoint))
+                .count(),
+            1
+        );
+    }
+    assert!(requests.iter().all(|(route, _)| route.starts_with("GET ")));
+}
+
+#[tokio::test]
+async fn discover_caches_server_versions_and_registration_activation_avoids_duplicate_discovery() {
+    let fixture = Fixture::with_registration(true);
+    let discovered = discover("", &fixture.origin).await.unwrap();
+    assert!(discovered.oauth && discovered.browser_registration);
+    let discovery_requests = fixture.requests.lock().unwrap().len();
+    assert!(discovery_requests > 0);
+
+    let builder = Client::builder()
+        .homeserver_url(&fixture.origin)
+        .http_client(crate::http::login_client().unwrap())
+        .request_config(RequestConfig::new().timeout(std::time::Duration::from_secs(60)));
+    let client = apply_cached_server_versions(builder, &fixture.origin)
+        .build()
+        .await
+        .unwrap();
+    let (methods, oauth_metadata) = login_methods_with_metadata(&client).await.unwrap();
+    assert!(methods.oauth && methods.browser_registration);
+
+    let device = fixture.device.clone();
+    oauth_browser_login_with_metadata(
+        &client,
+        true,
+        None,
+        Some(oauth_metadata),
+        move |authorization| async move {
+            let url = Url::parse(&authorization).unwrap();
+            let params: std::collections::HashMap<_, _> = url
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            assert_eq!(url.path(), "/auth/authorize");
+            assert_eq!(params["prompt"], "create");
+            assert_eq!(params["code_challenge_method"], "S256");
+            assert!(!params["code_challenge"].is_empty());
+            let redirect = Url::parse(&params["redirect_uri"]).unwrap();
+            assert_eq!(redirect.host_str(), Some("127.0.0.1"));
+            complete_authorization(authorization, device, "fixture-code").await
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(client.user_id().unwrap().as_str(), "@fixture:localhost");
+    assert!(client.oauth().full_session().is_some());
+
+    let requests = fixture.requests.lock().unwrap();
+    let activation = &requests[discovery_requests..];
+    assert_eq!(
+        activation
+            .iter()
+            .filter(|(route, _)| route.contains("/versions "))
+            .count(),
+        0,
+        "activation must reuse cached Matrix 1.15 server versions: {activation:#?}"
+    );
+    assert_eq!(
+        activation
+            .iter()
+            .filter(|(route, _)| route.contains("/hagency/api/v1/discovery "))
+            .count(),
+        1,
+        "activation must query Hagency discovery only once: {activation:#?}"
+    );
+    assert_eq!(
+        activation
+            .iter()
+            .filter(|(route, _)| route.contains("/auth_metadata "))
+            .count(),
+        2,
+        "activation must not fetch auth_metadata redundantly in oauth_browser_login_with_metadata: {activation:#?}"
+    );
+    assert!(
+        activation
+            .iter()
+            .any(|(route, _)| route.contains("/auth/register "))
+    );
+    assert!(
+        activation
+            .iter()
+            .any(|(route, _)| route.contains("/auth/token "))
+    );
+    assert!(
+        activation
+            .iter()
+            .any(|(route, _)| route.contains("/whoami "))
+    );
+}
+
+#[tokio::test]
 async fn saved_account_deadline_bounds_even_the_first_attempt() {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(5);
     let failure = retry_saved_discovery("stalled", deadline, std::future::pending::<Result<()>>).await.unwrap_err();

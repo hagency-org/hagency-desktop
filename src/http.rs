@@ -18,3 +18,20 @@ pub(crate) fn client_builder() -> matrix_sdk::reqwest::ClientBuilder {
     let builder = builder.tls_certs_only(android_root_certificates());
     builder
 }
+
+/// Shared HTTP connection pool for login/discovery Matrix SDK clients so
+/// TCP+TLS handshakes established during server check are reused immediately
+/// when starting OAuth browser sign-in or registration.
+pub(crate) fn login_client() -> anyhow::Result<matrix_sdk::reqwest::Client> {
+    static CLIENT: std::sync::LazyLock<Result<matrix_sdk::reqwest::Client, String>> =
+        std::sync::LazyLock::new(|| {
+            client_builder()
+                .timeout(std::time::Duration::from_secs(60))
+                .build()
+                .map_err(|error| error.to_string())
+        });
+    CLIENT
+        .as_ref()
+        .cloned()
+        .map_err(|error| anyhow::anyhow!("Failed to initialize login HTTP client: {error}"))
+}

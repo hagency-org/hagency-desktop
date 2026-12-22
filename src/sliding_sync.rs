@@ -394,18 +394,20 @@ async fn build_client(
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-async fn build_oauth_candidate(homeserver: &str) -> Result<(Client, ClientSessionPersisted)> {
+async fn prepare_oauth_candidate(homeserver: &str) -> Result<(Client, ClientSessionPersisted)> {
     use rand::Rng;
     let metadata = ClientSessionPersisted {
         homeserver: homeserver.to_owned(),
         db_path: PathBuf::from(format!("db_{}_{:016x}", chrono::Local::now().format("%F_%H_%M_%S_%f"), rand::random::<u64>())),
         passphrase: rand::thread_rng().sample_iter(rand::distributions::Alphanumeric).take(32).map(char::from).collect(),
     };
-    let client = Client::builder().homeserver_url(homeserver)
-        .sliding_sync_version_builder(VersionBuilder::DiscoverNative)
-        .request_config(RequestConfig::new().timeout(Duration::from_secs(60)))
-        .build().await?;
-    persistence::credential_state::register_preauth(&client, metadata.clone()).await?;
+    let builder = Client::builder()
+        .homeserver_url(homeserver)
+        .http_client(crate::http::login_client()?)
+        .request_config(RequestConfig::new().timeout(Duration::from_secs(60)));
+    let client = crate::login::homeserver::apply_cached_server_versions(builder, homeserver)
+        .build()
+        .await?;
     Ok((client, metadata))
 }
 
@@ -2857,7 +2859,11 @@ async fn matrix_worker_task(
                 let epoch = crate::account_session::epoch();
                 sso_task = Some(crate::account_session::spawn(async move {
                     match run_sso_login(homeserver_url, provider_id, register, |url| async move {
-                        crate::login::homeserver::open_login_url(&url)
+                        tokio::task::spawn_blocking(move || {
+                            crate::login::homeserver::open_login_url(&url)
+                        })
+                        .await
+                        .map_err(|e| anyhow!("Browser launch task failed: {e}"))?
                     }).await {
                         Ok((client, session)) => {
                             Cx::post_action(LoginAction::SsoPending(false));
@@ -8466,14 +8472,30 @@ where
                 "Saved OAuth identity or homeserver changed");
             // Public registration and expected device are sufficient for PKCE.
             // Old access/refresh credentials never enter this memory-only SDK.
-            let client = Client::builder().homeserver_url(&homeserver_url)
-                .sliding_sync_version_builder(VersionBuilder::DiscoverNative)
-                .request_config(RequestConfig::new().timeout(Duration::from_secs(60)))
-                .build().await?;
-            persistence::credential_state::register_preauth(&client, saved.client_session.clone()).await?;
+            let builder = Client::builder()
+                .homeserver_url(&homeserver_url)
+                .http_client(crate::http::login_client()?)
+                .request_config(RequestConfig::new().timeout(Duration::from_secs(60)));
+            let client = crate::login::homeserver::apply_cached_server_versions(
+                builder,
+                &homeserver_url,
+            )
+            .build()
+            .await?;
+            let (preauth, methods_res) = tokio::join!(
+                persistence::credential_state::register_preauth(&client, saved.client_session.clone()),
+                crate::login::homeserver::login_methods_with_metadata(&client),
+            );
+            preauth?;
+            let (_, oauth_metadata) = methods_res?;
             client.oauth().restore_registered_client(matrix_sdk::authentication::oauth::ClientId::new(id.clone()));
-            crate::login::homeserver::oauth_browser_login_expected(&client, false,
-                Some((owner.clone(), saved.identity.device.into())), open_browser).await?;
+            crate::login::homeserver::oauth_browser_login_with_metadata(
+                &client,
+                false,
+                Some((owner.clone(), saved.identity.device.into())),
+                Some(oauth_metadata),
+                open_browser,
+            ).await?;
             return Ok((client, saved.client_session));
         }
     }
@@ -8493,20 +8515,38 @@ where
         status: "Checking browser sign-in support…".into(),
     });
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    let (client, session) = build_oauth_candidate(&homeserver_url).await?;
+    let (client, session, methods, oauth_metadata) = {
+        let (client, session) = prepare_oauth_candidate(&homeserver_url).await?;
+        let (preauth, methods_res) = tokio::join!(
+            persistence::credential_state::register_preauth(&client, session.clone()),
+            crate::login::homeserver::login_methods_with_metadata(&client),
+        );
+        preauth?;
+        let (methods, oauth_metadata) = methods_res?;
+        (client, session, methods, oauth_metadata)
+    };
     #[cfg(any(target_os = "ios", target_os = "android"))]
-    let (client, session) = build_client(&Cli {
-        homeserver: Some(homeserver_url), ..Default::default()
-    }, app_data_dir()).await?;
-    let methods = crate::login::homeserver::login_methods(&client).await?;
+    let (client, session, methods, oauth_metadata) = {
+        let (client, session) = build_client(&Cli {
+            homeserver: Some(homeserver_url), ..Default::default()
+        }, app_data_dir()).await?;
+        let (methods, oauth_metadata) = crate::login::homeserver::login_methods_with_metadata(&client).await?;
+        (client, session, methods, oauth_metadata)
+    };
     if methods.oauth {
-        crate::login::homeserver::oauth_browser_login(&client, register, |url| async move {
-            Cx::post_action(LoginAction::Status {
-                title: crate::i18n::tr("Continue in your browser").into(),
-                status: crate::i18n::tr("Finish signing in with Pasion in your browser, then return to Hagency.").into(),
-            });
-            open_browser(url).await
-        }).await?;
+        crate::login::homeserver::oauth_browser_login_with_metadata(
+            &client,
+            register,
+            None,
+            Some(oauth_metadata),
+            |url| async move {
+                Cx::post_action(LoginAction::Status {
+                    title: crate::i18n::tr("Continue in your browser").into(),
+                    status: crate::i18n::tr("Finish signing in with Pasion in your browser, then return to Hagency.").into(),
+                });
+                open_browser(url).await
+            },
+        ).await?;
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         if let Some((_, owner)) = reauth.as_ref() && client.user_id() != Some(owner.as_ref()) {
             let _ = persistence::credential_state::retire_candidate(&client).await;
