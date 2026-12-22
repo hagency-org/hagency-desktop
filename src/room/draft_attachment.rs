@@ -114,26 +114,24 @@ fn classify_paste_keystroke_for_platform(
     None
 }
 
-/// Inspects `ClipboardContent` in strict priority order without bailing out when `content.text`
-/// is non-empty:
-/// 1. `content.image` (`Png` or `Rgba`)
-/// 2. Raster image file paths in `content.files` (`text/uri-list` / `public.file-url`)
-/// 3. `file://` raster image URIs in `content.text` (only when pointing to an existing regular file)
+/// Finder may supply a generic document icon alongside the actual image files.
+/// Prefer existing files, then pixels, then missing paths for staging errors,
+/// and finally any explicit file URLs in plain text.
 pub fn extract_clipboard_image_sources(content: &ClipboardContent) -> Option<ClipboardImageSource> {
+    let (existing, missing): (Vec<_>, Vec<_>) = content
+        .files
+        .iter()
+        .map(|file| PathBuf::from(&file.path))
+        .filter(|path| path.is_absolute() && is_supported_raster_path(path))
+        .partition(|path| path.is_file());
+    if !existing.is_empty() {
+        return Some(ClipboardImageSource::Paths(existing));
+    }
     if let Some(image) = content.image.clone() {
         return Some(ClipboardImageSource::Image(image));
     }
-
-    let file_paths: Vec<PathBuf> = content
-        .files
-        .iter()
-        .filter_map(|file| {
-            let path = PathBuf::from(&file.path);
-            (path.is_absolute() && is_supported_raster_path(&path)).then_some(path)
-        })
-        .collect();
-    if !file_paths.is_empty() {
-        return Some(ClipboardImageSource::Paths(file_paths));
+    if !missing.is_empty() {
+        return Some(ClipboardImageSource::Paths(missing));
     }
 
     if let Some(text) = content.text.as_deref() {
@@ -714,6 +712,40 @@ mod tests {
             files: Vec::new(),
         };
         assert!(extract_clipboard_image_sources(&plain_path).is_none());
+    }
+
+    #[test]
+    fn finder_image_file_beats_its_icon_and_stages_the_original_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let shot = dir.path().join("Screenshot 01.png");
+        let pixels = ::image::Rgba([20, 140, 220, 255]);
+        ::image::RgbaImage::from_pixel(320, 160, pixels).save(&shot).unwrap();
+        let mut icon = Cursor::new(Vec::new());
+        ::image::RgbaImage::from_pixel(32, 32, ::image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut icon, ::image::ImageFormat::Png).unwrap();
+        let file = |path: &Path| ClipboardFile {
+            url: url::Url::from_file_path(path).unwrap().to_string(),
+            path: path.to_string_lossy().into_owned(),
+        };
+        let content = ClipboardContent {
+            supported: true,
+            text: Some("Screenshot 01.png".into()),
+            image: Some(ClipboardImage::Png(Arc::new(icon.into_inner()))),
+            files: vec![file(&dir.path().join("missing.png")), file(&shot)],
+        };
+        let source = extract_clipboard_image_sources(&content).unwrap();
+        assert!(matches!(&source, ClipboardImageSource::Paths(paths)
+            if paths.as_slice() == std::slice::from_ref(&shot)));
+        let staged = stage_clipboard_source(source, 1).unwrap();
+        assert_eq!(staged[0].filename, "Screenshot 01.png");
+        assert_eq!(std::fs::read(staged[0].source.path()).unwrap(), std::fs::read(&shot).unwrap());
+        let thumb = ::image::load_from_memory(&staged[0].thumb_png).unwrap().to_rgba8();
+        assert_eq!(thumb.dimensions(), (96, 48));
+        assert_eq!(*thumb.get_pixel(48, 24), pixels);
+
+        std::fs::remove_file(shot).unwrap();
+        assert!(matches!(extract_clipboard_image_sources(&content),
+            Some(ClipboardImageSource::Image(ClipboardImage::Png(_)))));
     }
 
     #[test]
