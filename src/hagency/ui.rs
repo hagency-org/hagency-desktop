@@ -617,6 +617,14 @@ fn user_error(error: &str) -> &str {
         _ => "This action could not be completed. Refresh and retry.",
     }
 }
+fn creation_summary(creation: &Value) -> String {
+    ["phase", "roomId", "lastError"].into_iter()
+        .map(|key| string(creation, key))
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 fn member_summary(member: &Value) -> String {
     let state = if string(member, "membership") == "invite" {
         "Invited"
@@ -2391,6 +2399,18 @@ impl HagencyPanel {
             .button(cx, ids!(invite_member))
             .set_disabled(cx, true);
     }
+    fn set_member_labels(&self, cx: &mut Cx, space: bool) {
+        use crate::i18n::tr;
+        let (heading, note, invite) = if space {
+            ("Project members", "Members of this Project's Space. Each discussion Room has its own members and invitations.", "Invite to Space")
+        } else {
+            ("Discussion Room members", "Only this discussion Room's members and invitations are shown.", "Invite to Room")
+        };
+        self.view.label(cx, ids!(members_heading)).set_text(cx, tr(heading));
+        self.view.label(cx, ids!(members_note)).set_text(cx, tr(note));
+        self.view.button(cx, ids!(invite_member)).set_text(cx, tr(invite));
+    }
+
     fn show_members(&mut self, cx: &mut Cx, room: String, space: bool) {
         if self.busy || !self.active {
             return;
@@ -2408,25 +2428,7 @@ impl HagencyPanel {
         self.clear_members(cx);
         self.members_room = Some((room.clone(), space));
         self.project_section(cx, ids!(members_section));
-        self.view.label(cx, ids!(members_heading)).set_text(
-            cx,
-            if space {
-                "Project members"
-            } else {
-                "Discussion Room members"
-            },
-        );
-        self.view.label(cx, ids!(members_note)).set_text(cx, if space {
-            "Members of this Project's Space. Each discussion Room has its own members and invitations."
-        } else { "Only this discussion Room's members and invitations are shown." });
-        self.view.button(cx, ids!(invite_member)).set_text(
-            cx,
-            if space {
-                "Invite to Space"
-            } else {
-                "Invite to Room"
-            },
-        );
+        self.set_member_labels(cx, space);
         self.view
             .label(cx, ids!(members_status))
             .set_text(cx, crate::i18n::tr("Loading members…"));
@@ -3456,17 +3458,17 @@ impl HagencyPanel {
                 self.view.label(cx, ids!(permission_heading)).set_text(
                     cx,
                     if room {
-                        "Discussion Room Agent permissions"
+                        crate::i18n::tr("Discussion Room Agent permissions")
                     } else {
-                        "Project Agent permissions"
+                        crate::i18n::tr("Project Agent permissions")
                     },
                 );
                 self.view.label(cx, ids!(permission_status)).set_text(
                     cx,
                     if value["servicePaused"] == true {
-                        "Agent services are paused here."
+                        crate::i18n::tr("Agent services are paused here.")
                     } else {
-                        "Agent services are not paused here."
+                        crate::i18n::tr("Agent services are not paused here.")
                     },
                 );
                 self.view
@@ -3657,15 +3659,7 @@ impl HagencyPanel {
             }
             Target::Creation => {
                 let next = value["creation"].clone();
-                self.view.label(cx, ids!(creation_result)).set_text(
-                    cx,
-                    &format!(
-                        "{} · {} · {}",
-                        string(&next, "phase"),
-                        string(&next, "roomId"),
-                        string(&next, "lastError")
-                    ),
-                );
+                self.view.label(cx, ids!(creation_result)).set_text(cx, &creation_summary(&next));
                 self.creation = Some(next.clone());
                 self.view
                     .view(cx, ids!(recovery))
@@ -7650,6 +7644,30 @@ mod tests {
             assert!(panel.view.button(&mut cx, ids!(close)).borrow().is_none());
         }
     }
+    #[test]
+    fn creation_summary_separates_only_present_fields() {
+        assert_eq!(creation_summary(&json!({"phase":"complete","roomId":"!r:s","lastError":""})), "complete · !r:s");
+        assert_eq!(creation_summary(&json!({"phase":"failed","lastError":"offline"})), "failed · offline");
+        assert_eq!(creation_summary(&json!({"phase":"pending"})), "pending");
+    }
+
+    #[test]
+    fn member_and_permission_labels_use_the_selected_language() {
+        use crate::i18n::{Language, set_language};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut panel = service_read_retry_fixture(&mut cx);
+        let original = crate::i18n::language();
+        set_language(&mut cx, Language::Chinese).unwrap();
+        panel.set_member_labels(&mut cx, true);
+        assert_eq!(panel.view.label(&mut cx, ids!(members_heading)).text(), "项目成员");
+        panel.set_member_labels(&mut cx, false);
+        assert_eq!(panel.view.label(&mut cx, ids!(members_heading)).text(), "讨论房间成员");
+        assert_eq!(panel.view.button(&mut cx, ids!(invite_member)).text(), "邀请加入聊天室");
+        panel.apply(&mut cx, Target::ScopeState, &json!({"servicePaused":true}));
+        assert_eq!(panel.view.label(&mut cx, ids!(permission_status)).text(), "此处的 Agent 服务已暂停。");
+        set_language(&mut cx, original).unwrap();
+    }
+
     #[test]
     fn project_and_room_members_have_independent_targets_permissions_and_late_result_fences() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
