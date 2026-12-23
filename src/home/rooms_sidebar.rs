@@ -88,7 +88,7 @@ script_mod! {
     let ChatViewSwitch = SolidView {
         width: Fill height: 46 flow: Right
         padding: Inset{left: 12 right: 12 bottom: 10 top: 4}
-        draw_bg.color: MOBILE_BG
+        draw_bg +: {color: instance(MOBILE_BG)}
         RoundedView {
             width: Fill height: Fill flow: Right padding: 2
             align: Align{y: 0.5}
@@ -109,7 +109,7 @@ script_mod! {
             flow: Down, spacing: 5
             width: Fill, height: Fill
 
-            draw_bg.color: (RBX_BG_CANVAS)
+            draw_bg +: {color: instance((RBX_BG_CANVAS))}
 
             AccountCachedWidget {
                 rooms_list_header := RoomsListHeader {}
@@ -139,7 +139,7 @@ script_mod! {
 
         Mobile := SolidView {
             width: Fill height: Fill flow: Down
-            draw_bg.color: mod.widgets.RINX_SURFACE
+            draw_bg +: {color: instance(mod.widgets.RINX_SURFACE)}
             title_bar := MobileTitle {
                 title.text: #(crate::i18n::tr("Chats")) title.i18n_text: "Chats"
                 controls.right.visible: true
@@ -147,7 +147,7 @@ script_mod! {
             search_area := SolidView {
                 width: Fill height: 44
                 padding: Inset{left: 12 right: 12 top: 2 bottom: 6}
-                draw_bg.color: MOBILE_BG
+                draw_bg +: {color: instance(MOBILE_BG)}
                 room_filter_input_bar := RoomFilterInputBar {
                     height: 36
                     draw_bg +: {
@@ -173,7 +173,7 @@ script_mod! {
             }
             room_filter_bubbles := RoomFilterBubbles {
                 show_bg: true
-                draw_bg +: {color: MOBILE_BG}
+                draw_bg +: {color: instance(MOBILE_BG)}
                 bubbles +: {padding: Inset{left: 12, right: 12}}
             }
             ChatViewSwitch {}

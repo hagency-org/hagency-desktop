@@ -270,7 +270,7 @@ script_mod! {
                 window.inner_size: vec2(1280, 800)
                 window.title: "Hagency"
                 window.caption_bar_height_override: 36.0
-                pass.clear_color: #FFFFFF00
+                pass +: {clear_color: mod.widgets.RINX_PAGE}
                 caption_bar +: {
                     draw_bg.color: mod.widgets.RINX_PAGE
                     caption_label +: {
@@ -306,6 +306,8 @@ script_mod! {
                 }
 
                 body +: {
+                    show_bg: true
+                    draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
                     // Only the top part of safe area inset padding is applied here,
                     // since we don't have any bar or anything on the top.
                     // The other sides are handled by widgets that might draw in those areas,

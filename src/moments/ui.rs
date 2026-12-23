@@ -182,7 +182,12 @@ script_mod! {
                     Label {text: #(crate::i18n::tr("Small moments, shared with friends")) i18n_text: "Small moments, shared with friends" draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular{font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}}
                 }
                 Post := NavigationBarButton {width: Fill height: Fit flow: Right padding: 16 spacing: 12 align: Align{x: 0.0 y: 0.0}
-                    draw_bg +: {color_hover: mod.widgets.RINX_HOVER border_radius: 0 get_color: fn() -> vec4{return mod.widgets.RINX_ON_ACCENT.mix(self.color_hover,self.hover)}}
+                    draw_bg +: {
+                        color_rest: instance(mod.widgets.RINX_SURFACE)
+                        color_hover: instance(mod.widgets.RINX_HOVER)
+                        border_radius: 0
+                        get_color: fn() -> vec4 {return self.color_rest.mix(self.color_hover, max(self.hover, self.focus))}
+                    }
                     post_avatar := MobileAvatar {width: 38 height: 38}
                     View {width: Fill height: Fit flow: Down spacing: 10
                     post_author := Label {width: Fill max_lines: 1 text_overflow: Ellipsis draw_text +: {color: mod.widgets.RINX_ACCENT text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
@@ -272,14 +277,19 @@ script_mod! {
                 Body {width: Fill text: #(crate::i18n::tr("Share with everyone I chat with 1-on-1")) i18n_text: "Share with everyone I chat with 1-on-1"}
                 share_dm_contacts := ToggleFlat {
                     width: 46 height: 28 padding: 0 text: "" label_walk: Walk{width: 0 height: 0}
-                    draw_bg +: {pixel: fn() {
-                        let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                        sdf.box(0.0, 0.0, 46.0, 28.0, 14.0)
-                        sdf.fill((mod.widgets.RINX_PRESSED).mix(mod.widgets.RINX_ACCENT, self.active))
-                        sdf.circle(14.0 + 18.0 * self.active, 14.0, 12.0)
-                        sdf.fill(mod.widgets.RINX_SURFACE)
-                        return sdf.result
-                    }}
+                    draw_bg +: {
+                        track_off: instance(mod.widgets.RINX_PRESSED)
+                        track_on: instance(mod.widgets.RINX_ACCENT)
+                        knob: instance(mod.widgets.RINX_SURFACE)
+                        pixel: fn() {
+                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                            sdf.box(0.0, 0.0, 46.0, 28.0, 14.0)
+                            sdf.fill(self.track_off.mix(self.track_on, self.active))
+                            sdf.circle(14.0 + 18.0 * self.active, 14.0, 12.0)
+                            sdf.fill(self.knob)
+                            return sdf.result
+                        }
+                    }
                 }
             }
             Hint {text: #(crate::i18n::tr("DM contacts who use Rinx and share this way join your audience automatically, and you join theirs. On by default; your Matrix profile shows that you share this way.")) i18n_text: "DM contacts who use Rinx and share this way join your audience automatically, and you join theirs. On by default; your Matrix profile shows that you share this way."}

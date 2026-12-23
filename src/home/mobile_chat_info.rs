@@ -64,7 +64,7 @@ script_mod! {
     mod.widgets.MobileChatInfo = #(MobileChatInfo::register_widget(vm)) {
         ..mod.widgets.SolidView
         width: Fill height: Fill flow: Down
-        draw_bg.color: mod.widgets.MOBILE_BG
+        draw_bg +: {color: instance(mod.widgets.MOBILE_BG)}
         summary := View {width: Fill height: Fit flow: Down
             summary_details := View {width: Fill height: Fit flow: Down spacing: 8 padding: Inset{left: 16 right: 16 top: 16 bottom: 4}
                 summary_name := Label {width: Fill height: Fit max_lines: 2 text_overflow: Ellipsis

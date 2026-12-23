@@ -40,7 +40,7 @@ script_mod! {
     // and places its own screen widget inside the body.
     mod.widgets.RobrixStackNavigationView = StackNavigationView {
         width: Fill, height: Fill
-        draw_bg.color: (COLOR_PRIMARY)
+        draw_bg +: {color: instance((COLOR_PRIMARY))}
         header +: {
             height: (mod.widgets.STACK_VIEW_HEADER_HEIGHT),
             padding: 0
@@ -48,7 +48,7 @@ script_mod! {
 
             show_bg: true
             draw_bg +: {
-                color: mod.widgets.RINX_PAGE
+                color: instance(mod.widgets.RINX_PAGE)
                 pixel: fn() {return self.color}
             }
 
@@ -249,7 +249,7 @@ script_mod! {
                 flow: Overlay
 
                 show_bg: true
-                draw_bg.color: (COLOR_PRIMARY)
+                draw_bg +: {color: instance((COLOR_PRIMARY))}
 
                 view_stack := StackNavigation {
                     root_view +: {

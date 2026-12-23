@@ -48,7 +48,7 @@ script_mod! {
     mod.widgets.MobileTitle = SolidView {
         width: Fill height: 48
         flow: Overlay
-        draw_bg.color: mod.widgets.MOBILE_BG
+        draw_bg +: {color: instance(mod.widgets.MOBILE_BG)}
         title := Label {
             width: Fill height: Fill
             align: Align{x: 0.5 y: 0.5}
@@ -94,16 +94,16 @@ script_mod! {
     }
     mod.widgets.MobileSection = SolidView {
         width: Fill height: Fit flow: Down
-        draw_bg.color: mod.widgets.RINX_SURFACE
+        draw_bg +: {color: instance(mod.widgets.RINX_SURFACE)}
     }
     mod.widgets.MobileDivider = SolidView {
         width: Fill height: 0.5 margin: Inset{left: 60}
-        draw_bg.color: mod.widgets.RINX_BORDER
+        draw_bg +: {color: instance(mod.widgets.RINX_BORDER)}
     }
 
     mod.widgets.MobileHub = #(MobileHub::register_widget(vm)) {
         ..mod.widgets.SolidView
-        width: Fill height: Fill flow: Down show_bg: true draw_bg.color: mod.widgets.MOBILE_BG
+        width: Fill height: Fill flow: Down show_bg: true draw_bg +: {color: instance(mod.widgets.MOBILE_BG)}
         title_bar := mod.widgets.MobileTitle {}
         pages := PageFlip {
             width: Fill height: Fill lazy_init: true active_page: @contacts
@@ -111,7 +111,7 @@ script_mod! {
                 width: Fill height: Fill flow: Down
                 search_area := SolidView {
                     width: Fill height: 46 padding: Inset{left: 12 right: 12 top: 2 bottom: 8}
-                    draw_bg.color: mod.widgets.MOBILE_BG
+                    draw_bg +: {color: instance(mod.widgets.MOBILE_BG)}
                     search := RobrixTextInput {
                         width: Fill height: 36 min_height: 0 padding: Inset{left: 12 right: 12 top: 7 bottom: 7}
                         empty_text: #(crate::i18n::tr("Search")) i18n_empty_text: "Search" autocapitalize: None
@@ -129,40 +129,44 @@ script_mod! {
                     }
                 }
                 status := Label {
+                    visible: false
                     width: Fill height: Fit padding: 16
                     draw_text +: {color: mod.widgets.MOBILE_MUTED text_style: theme.font_regular {font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}
                     text: #(crate::i18n::tr("Loading contacts…")) i18n_text: "Loading contacts…"
                 }
                 list := PortalList {
                     width: Fill height: Fill
-                    Filler := SolidView {width: Fill height: 100 draw_bg.color: mod.widgets.RINX_SURFACE}
+                    Filler := SolidView {width: Fill height: 100 draw_bg +: {color: instance(mod.widgets.MOBILE_BG)}}
                     Contact := View {
                         width: Fill height: Fit flow: Down
                         section := SolidView {
                             width: Fill height: 28 padding: Inset{left: 16} align: Align{y: 0.5}
-                            draw_bg.color: mod.widgets.MOBILE_BG
+                            draw_bg +: {color: instance(mod.widgets.MOBILE_BG)}
                             letter := Label {draw_text +: {color: mod.widgets.MOBILE_MUTED text_style: theme.font_regular {font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
                         }
-                        row := NavigationBarButton {
-                            width: Fill height: 60 flow: Right spacing: 14 padding: Inset{left: 16 right: 16}
-                            align: Align{y: 0.5}
-                            draw_bg +: {
-                                color_hover: mod.widgets.RINX_BORDER border_radius: 0
-                                get_color: fn() -> vec4 {return mod.widgets.RINX_ON_ACCENT.mix(self.color_hover, self.hover)}
-                            }
-                            avatar := mod.widgets.MobileAvatar {width: 40 height: 40}
-                            View {width: Fill height: Fit flow: Down spacing: 3
-                                name := Label {
-                                    width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
-                                    draw_text +: {color: mod.widgets.MOBILE_INK text_style: theme.font_regular {font_size: (12.5 * mod.widgets.RINX_TEXT_SCALE)}}
+                        row_section := mod.widgets.MobileSection {
+                            row := NavigationBarButton {
+                                width: Fill height: 60 flow: Right spacing: 14 padding: Inset{left: 16 right: 16}
+                                align: Align{y: 0.5}
+                                draw_bg +: {
+                                    color_hover: mod.widgets.RINX_HOVER
+                                    color_active: mod.widgets.RINX_PRESSED
+                                    border_radius: 0
                                 }
-                                user_id := Label {
-                                    width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
-                                    draw_text +: {color: mod.widgets.MOBILE_MUTED text_style: theme.font_regular {font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}
+                                avatar := mod.widgets.MobileAvatar {width: 40 height: 40}
+                                View {width: Fill height: Fit flow: Down spacing: 3
+                                    name := Label {
+                                        width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+                                        draw_text +: {color: mod.widgets.MOBILE_INK text_style: theme.font_regular {font_size: (12.5 * mod.widgets.RINX_TEXT_SCALE)}}
+                                    }
+                                    user_id := Label {
+                                        width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+                                        draw_text +: {color: mod.widgets.MOBILE_MUTED text_style: theme.font_regular {font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}
+                                    }
                                 }
                             }
+                            mod.widgets.MobileDivider {margin: Inset{left: 70}}
                         }
-                        mod.widgets.MobileDivider {margin: Inset{left: 70}}
                     }
                 }
             }
@@ -416,7 +420,9 @@ impl MobileHub {
         self.request = Self::next_request();
         let request = self.request;
         let query = self.query.clone();
-        self.status = crate::i18n::tr("Loading contacts…").into();
+        if self.contacts.is_empty() || search_directory {
+            self.status = crate::i18n::tr("Loading contacts…").into();
+        }
         self.view.redraw(cx);
         spawn_async_task(async move {
             let result = async {
@@ -832,5 +838,120 @@ mod discover_tests {
         let clicked = cx.capture_actions(|cx| cx.widget_action(uid, crate::shared::navigation_bar_button::NavigationBarButtonAction::Clicked));
         let emitted = cx.capture_actions(|cx| hub.handle_event(cx, &Event::Actions(clicked), &mut Scope::empty()));
         assert_eq!(emitted.iter().filter(|a| matches!(a.downcast_ref(), Some(crate::moments::ui::MomentsAction::FileTransfer))).count(), 1);
+    }
+
+    #[test]
+    fn mobile_chats_and_contacts_rows_follow_live_dark_mode_reapply() {
+        use crate::home::rooms_list_entry::RoomsListEntryContent;
+        use crate::theme::{Appearance, Selection};
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut chat_entry, mut contacts_hub) = cx.with_vm(|vm| {
+            crate::theme::tests::install(vm, Selection { appearance: Appearance::Light, ..Default::default() });
+            crate::app::register_widgets(vm);
+            let entry_val = script_eval!(vm, {mod.widgets.MobileRoomsListEntry {}});
+            let entry = RoomsListEntryContent::script_from_value(vm, entry_val);
+            let hub_val = script_eval!(vm, {mod.widgets.MobileHub {kind: 0}});
+            let hub = MobileHub::script_from_value(vm, hub_val);
+            (entry, hub)
+        });
+        contacts_hub.contacts = vec![UserProfile {
+            user_id: ruma::user_id!("@alice:hagency.org").to_owned(),
+            username: Some("Alice".into()),
+            avatar_state: AvatarState::Known(None),
+        }];
+        contacts_hub.contacts_filter_rev = 1;
+
+        let area_color = |cx: &Cx, area: Area| -> Vec4f {
+            let Area::Instance(ia) = area else {
+                panic!("expected Area::Instance, got {area:?}");
+            };
+            let item = &cx.draw_lists[ia.draw_list_id].draw_items[ia.draw_item_id];
+            let call = item.draw_call().expect("draw call");
+            let instances = item.instances.as_ref().expect("instances");
+            let mapping = &cx.draw_shaders.shaders[call.draw_shader_id.index].mapping;
+            let color_in = mapping
+                .instances
+                .inputs
+                .iter()
+                .find(|i| i.id == id!(color) && i.slots == 4)
+                .expect("shader has vec4 color instance");
+            let o = ia.instance_offset + color_in.offset;
+            vec4(instances[o], instances[o + 1], instances[o + 2], instances[o + 3])
+        };
+
+        let draw_both = |cx: &mut Cx, entry: &mut RoomsListEntryContent, hub: &mut MobileHub| -> (Vec4f, Vec4f) {
+            let size = dvec2(390.0, 700.0);
+            let mut run_one = |cx: &mut Cx, draw_fn: &mut dyn FnMut(&mut Cx2d)| -> (DrawPass, DrawList2d) {
+                cx.redraw_all();
+                let pass = DrawPass::new(cx);
+                pass.set_size(cx, size);
+                let mut list = DrawList2d::new(cx);
+                let event = DrawEvent {
+                    redraw_all: true,
+                    ..DrawEvent::default()
+                };
+                {
+                    let mut draw = CxDraw::new(cx, &event);
+                    let mut cx2d = Cx2d::new(&mut draw);
+                    cx2d.begin_pass(&pass, None);
+                    list.begin_always(&mut cx2d);
+                    cx2d.begin_root_turtle(size, Layout::flow_overlay());
+                    draw_fn(&mut cx2d);
+                    cx2d.end_pass_sized_turtle();
+                    list.end(&mut cx2d);
+                    cx2d.end_pass(&pass);
+                }
+                (pass, list)
+            };
+            let _keep_chat = run_one(cx, &mut |cx2d| {
+                entry.draw_walk_all(cx2d, &mut Scope::empty(), Walk::fixed(size.x, 72.0));
+            });
+            let chat_area = entry.widget(cx, ids!(chat_row)).area();
+            let chat_color = area_color(cx, chat_area);
+
+            let _keep_hub = run_one(cx, &mut |cx2d| {
+                hub.draw_walk_all(cx2d, &mut Scope::empty(), Walk::fixed(size.x, size.y));
+            });
+            let portal = hub.view.portal_list(cx, ids!(list));
+            let contact_widget = portal
+                .borrow()
+                .expect("contacts portal list")
+                .items()
+                .get(&0)
+                .map(|i| i.widget.clone())
+                .expect("first contact item drawn");
+            let contact_area = contact_widget.widget(cx, ids!(row_section)).area();
+            let contact_color = area_color(cx, contact_area);
+            (chat_color, contact_color)
+        };
+
+        let (light_chat, light_contact) = draw_both(&mut cx, &mut chat_entry, &mut contacts_hub);
+        for c in [light_chat, light_contact] {
+            assert!(c.x > 0.9 && c.y > 0.9 && c.z > 0.9, "light mode surface: {c:?}");
+        }
+
+        // Live reapply into Dark Mode on the retained widgets (no recreation).
+        cx.with_vm(|vm| {
+            vm.with_reload(|vm| {
+                crate::theme::tests::install(vm, Selection { appearance: Appearance::Dark, ..Default::default() });
+                crate::app::register_widgets(vm);
+            });
+            let entry_val = script_eval!(vm, {mod.widgets.MobileRoomsListEntry {}});
+            chat_entry.script_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), entry_val);
+            let hub_val = script_eval!(vm, {mod.widgets.MobileHub {kind: 0}});
+            contacts_hub.script_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), hub_val);
+        });
+
+        let dark_surface = crate::theme::snapshot(&mut cx).surface;
+        let (dark_chat, dark_contact) = draw_both(&mut cx, &mut chat_entry, &mut contacts_hub);
+        for (name, c) in [("chat_row", dark_chat), ("contact_row", dark_contact)] {
+            assert!(
+                (c.x - dark_surface.x).abs() < 0.02
+                    && (c.y - dark_surface.y).abs() < 0.02
+                    && (c.z - dark_surface.z).abs() < 0.02,
+                "{name} surface must switch to dark surface {dark_surface:?}, got {c:?}"
+            );
+        }
     }
 }

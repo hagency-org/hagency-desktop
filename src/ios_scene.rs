@@ -78,12 +78,15 @@ unsafe extern "C" {
     fn object_getClassName(obj: Id) -> *const c_char;
     fn sel_registerName(name: *const c_char) -> Sel;
     fn objc_msgSend();
+    static _dispatch_main_q: c_void;
+    fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: unsafe extern "C" fn(*mut c_void));
 }
 
 static INSTALL_ONCE: Once = Once::new();
 static ORIG_SET_ROOT_VC: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static HAL_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static SCENE_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static DESIRED_UI_STYLE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 #[inline]
 fn cls(name: &CStr) -> Class {
@@ -264,6 +267,53 @@ unsafe fn sync_window_geometry(win: Id, window_scene: Id) {
         if responds_to(vc, inset_sel) {
             msg_send_void0(vc, inset_sel);
         }
+        let style = DESIRED_UI_STYLE.load(Ordering::Relaxed);
+        if style != 0 {
+            apply_window_ui_style(win, style);
+        }
+    }
+}
+
+unsafe fn apply_window_ui_style(win: Id, style: isize) {
+    if win.is_null() {
+        return;
+    }
+    unsafe {
+        let style_sel = sel(c"setOverrideUserInterfaceStyle:");
+        if responds_to(win, style_sel) {
+            let f: unsafe extern "C" fn(Id, Sel, isize) = transmute(objc_msgSend as *const ());
+            f(win, style_sel, style);
+        }
+    }
+}
+
+unsafe extern "C" fn apply_desired_ui_style_on_main(_ctx: *mut c_void) {
+    let style = DESIRED_UI_STYLE.load(Ordering::Relaxed);
+    if style == 0 {
+        return;
+    }
+    unsafe {
+        for slot in [&HAL_WINDOW, &SCENE_WINDOW] {
+            let win = slot.load(Ordering::Acquire);
+            if !win.is_null() {
+                apply_window_ui_style(win, style);
+            }
+        }
+    }
+}
+
+/// Syncs UIKit's `UIWindow.overrideUserInterfaceStyle` (`1` = Light, `2` = Dark)
+/// on the main UIKit thread so the iOS status bar (clock, Wi-Fi, battery) and
+/// on-screen keyboard match Hagency's active appearance immediately.
+pub fn sync_user_interface_style(dark: bool) {
+    let style: isize = if dark { 2 } else { 1 };
+    DESIRED_UI_STYLE.store(style, Ordering::Relaxed);
+    unsafe {
+        dispatch_async_f(
+            ptr::addr_of!(_dispatch_main_q),
+            ptr::null_mut(),
+            apply_desired_ui_style_on_main,
+        );
     }
 }
 

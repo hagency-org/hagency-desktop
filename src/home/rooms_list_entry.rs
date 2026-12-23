@@ -536,13 +536,17 @@ script_mod! {
         height: Fit{min: FitBound.Abs(72.0)} padding: 0 spacing: 0 flow: Overlay clip_x: true
         draw_bg +: {
             border_radius: 0
-            color: mod.widgets.RINX_SURFACE color_hover: mod.widgets.RINX_BORDER color_selected: mod.widgets.RINX_SURFACE
+            color: instance(mod.widgets.RINX_SURFACE)
+            color_hover: instance(mod.widgets.RINX_HOVER)
+            color_selected: instance(mod.widgets.RINX_ROW_SELECTED)
+            color_selected_hover: instance(mod.widgets.RINX_ROW_SELECTED_HOVER)
+            divider_color: instance(mod.widgets.RINX_BORDER)
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
                 sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
                 sdf.fill(self.get_color())
                 sdf.rect(76.0, self.rect_size.y - 0.5, self.rect_size.x - 76.0, 0.5)
-                sdf.fill(mod.widgets.RINX_BORDER)
+                sdf.fill(self.divider_color)
                 return sdf.result
             }
         }
@@ -552,33 +556,49 @@ script_mod! {
             swipe_unread := RobrixNeutralIconButton {
                 width: 88 height: Fill padding: 4 spacing: 0 align: Align{x: 0.5 y: 0.5}
                 text: #(crate::i18n::tr("Unread")) i18n_text: "Unread" icon_walk: Walk{width: 0 height: 0}
-                draw_bg +: {pixel: fn() {return mod.widgets.RINX_ACCENT.mix(mod.widgets.RINX_ACCENT_DOWN, self.down)}}
+                draw_bg +: {
+                    color: instance(mod.widgets.RINX_ACCENT)
+                    color_down: instance(mod.widgets.RINX_ACCENT_DOWN)
+                    pixel: fn() {return self.color.mix(self.color_down, self.down)}
+                }
                 draw_text +: {color: mod.widgets.RINX_ON_ACCENT color_hover: mod.widgets.RINX_ON_ACCENT color_down: mod.widgets.RINX_ON_ACCENT text_style.font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}
             }
             swipe_hide := RobrixNeutralIconButton {
                 width: 64 height: Fill padding: 4 spacing: 0 align: Align{x: 0.5 y: 0.5}
                 text: #(crate::i18n::tr("Hide")) i18n_text: "Hide" icon_walk: Walk{width: 0 height: 0}
-                draw_bg +: {pixel: fn() {return mod.widgets.RINX_WARNING_FG.mix(mod.widgets.RINX_WARNING_FG, self.down)}}
+                draw_bg +: {
+                    color: instance(mod.widgets.RINX_WARNING_FG)
+                    color_down: instance(mod.widgets.RINX_WARNING_FG)
+                    pixel: fn() {return self.color.mix(self.color_down, self.down)}
+                }
                 draw_text +: {color: mod.widgets.RINX_WARNING_BG color_hover: mod.widgets.RINX_WARNING_BG color_down: mod.widgets.RINX_WARNING_BG text_style.font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}
             }
             swipe_delete := RobrixNeutralIconButton {
                 width: 72 height: Fill padding: 4 spacing: 0 align: Align{x: 0.5 y: 0.5}
                 text: #(crate::i18n::tr("Delete")) i18n_text: "Delete" icon_walk: Walk{width: 0 height: 0}
-                draw_bg +: {pixel: fn() {return mod.widgets.RINX_DANGER_FG.mix(mod.widgets.RINX_DANGER_FG, self.down)}}
+                draw_bg +: {
+                    color: instance(mod.widgets.RINX_DANGER_FG)
+                    color_down: instance(mod.widgets.RINX_DANGER_FG)
+                    pixel: fn() {return self.color.mix(self.color_down, self.down)}
+                }
                 draw_text +: {color: mod.widgets.RINX_DANGER_BG color_hover: mod.widgets.RINX_DANGER_BG color_down: mod.widgets.RINX_DANGER_BG text_style.font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}
             }
         }
         chat_row := SolidView {
             width: Fill height: Fit{min: FitBound.Abs(72.0)} flow: Right spacing: 12 align: Align{y: 0.5}
             padding: Inset{left: 16 right: 16 top: 12 bottom: 12}
-            draw_bg +: {pixel: fn() {
-                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
-                sdf.fill(mod.widgets.RINX_SURFACE)
-                sdf.rect(76.0, self.rect_size.y - 0.5, self.rect_size.x - 76.0, 0.5)
-                sdf.fill(mod.widgets.RINX_BORDER)
-                return sdf.result
-            }}
+            draw_bg +: {
+                color: instance(mod.widgets.RINX_SURFACE)
+                divider_color: instance(mod.widgets.RINX_BORDER)
+                pixel: fn() {
+                    let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                    sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
+                    sdf.fill(self.color)
+                    sdf.rect(76.0, self.rect_size.y - 0.5, self.rect_size.x - 76.0, 0.5)
+                    sdf.fill(self.divider_color)
+                    return sdf.result
+                }
+            }
         View {
             width: 48 height: 48 flow: Overlay clip_x: false clip_y: false
             avatar := MobileAvatar {}

@@ -450,6 +450,8 @@ pub fn script_mod(vm: &mut ScriptVm) {
     let accent_hover = mix(s.accent, away, 0.08);
     let accent_down = mix(s.accent, away, 0.16);
     let dark = luminance(s.page) < 0.5;
+    #[cfg(target_os = "ios")]
+    crate::ios_scene::sync_user_interface_style(dark);
     // An anchoring navigation surface derived from the active theme, so
     // custom palettes and host-owned themes retain authority over its colors.
     let nav_bg = if dark { s.page } else { mix(s.ink, s.accent, 0.12) };
