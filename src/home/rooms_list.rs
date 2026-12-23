@@ -2020,6 +2020,27 @@ impl Widget for RoomsList {
                     continue;
                 }
 
+                // Refresh a space's child list promptly when a room is created or linked into it.
+                if let Some(changed) = action.downcast_ref::<super::space_management::SpaceManagementChanged>()
+                    && crate::sliding_sync::current_user_id().as_ref() == Some(&changed.owner)
+                    && let Some(space_id) = &changed.parent
+                {
+                    let parent_chain = self.space_map
+                        .get(space_id)
+                        .map(|smv| smv.parent_chain.clone())
+                        .unwrap_or_default();
+                    if let Some(smv) = self.space_map.get_mut(space_id) {
+                        smv.is_fully_paginated = false;
+                    }
+                    if let Some(sender) = self.space_request_sender.as_ref() {
+                        let _ = sender.send(SpaceRequest::RefreshChildren {
+                            space_id: space_id.clone(),
+                            parent_chain,
+                        });
+                    }
+                    continue;
+                }
+
                 // Handle a space navigation tab being selected or de-selected.
                 if let Some(NavigationBarAction::TabSelected(tab)) = action.downcast_ref() {
                     match tab {
