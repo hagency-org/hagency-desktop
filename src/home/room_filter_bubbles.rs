@@ -458,4 +458,75 @@ mod tests {
         room.direct = true;
         assert!(!admin.matches(&room, true));
     }
+
+    #[test]
+    fn horizontal_touch_drag_over_filter_tags_scrolls_bubbles() {
+        use makepad_widgets::event::{TouchPoint, TouchState, TouchUpdateEvent};
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        use std::cell::Cell;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let root = cx.with_vm(|vm| {
+            crate::theme::tests::install(vm, crate::theme::Selection::default());
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, {mod.widgets.RoomFilterBubbles {}});
+            let widget = WidgetRef::script_from_value(vm, value);
+            widget.register_as_ui_root(vm);
+            widget
+        });
+
+        let draw = |cx: &mut Cx, root: &WidgetRef| {
+            cx.redraw_all();
+            let pass = DrawPass::new(cx);
+            let win = dvec2(260.0, 100.0);
+            pass.set_size(cx, win);
+            let mut list = DrawList2d::new(cx);
+            let event = std::mem::take(&mut cx.new_draw_event);
+            let mut cx_draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut cx_draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(win, Layout::flow_down());
+            root.draw_walk_all(&mut cx2d, &mut Scope::empty(), Walk::fixed(260.0, 32.0));
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        };
+
+        draw(&mut cx, &root);
+        let unreads = root.button(&mut cx, ids!(bubbles.unreads)).area().rect(&cx);
+        let start = unreads.pos + unreads.size * 0.5;
+        let window_id = WindowId(0, 0);
+
+        let touch = |state: TouchState, abs: Vec2d, time: f64| {
+            Event::TouchUpdate(TouchUpdateEvent {
+                time,
+                window_id,
+                modifiers: KeyModifiers::default(),
+                touches: vec![TouchPoint {
+                    state,
+                    abs,
+                    time,
+                    uid: 1,
+                    rotation_angle: 0.0,
+                    force: 1.0,
+                    radius: dvec2(1.0, 1.0),
+                    handled: Cell::new(Area::Empty),
+                    sweep_lock: Cell::new(Area::Empty),
+                }],
+            })
+        };
+
+        root.handle_event(&mut cx, &touch(TouchState::Start, start, 0.0), &mut Scope::empty());
+        root.handle_event(&mut cx, &touch(TouchState::Move, dvec2(start.x - 80.0, start.y), 0.02), &mut Scope::empty());
+        root.handle_event(&mut cx, &touch(TouchState::Stop, dvec2(start.x - 80.0, start.y), 0.04), &mut Scope::empty());
+
+        let bubbles = root.view(&mut cx, ids!(bubbles));
+        let extent = bubbles.borrow().unwrap().scroll_extent().expect("bubbles has scroll_bars");
+        assert!(
+            extent.max().x > 50.0 && extent.pos.x > 40.0,
+            "horizontal touch drag over filter buttons scrolls the strip: {extent:?}"
+        );
+    }
 }
