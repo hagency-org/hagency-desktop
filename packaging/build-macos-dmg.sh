@@ -54,7 +54,7 @@
 
 set -euo pipefail
 
-export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH"
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin${HOME:+:$HOME/.cargo/bin}"
 
 APPLE_NOTARIZE="${APPLE_NOTARIZE:-true}"
 while [[ $# -gt 0 ]]; do
@@ -135,26 +135,6 @@ fi
 echo "==> Signing identity: $SIGNING_IDENTITY"
 echo "==> Team ID:          $APPLE_TEAM_ID"
 echo "==> Notarize:         $APPLE_NOTARIZE"
-
-# --- Cleanup trap (always restores Cargo.toml, Info.plist, and temp mounts) ---
-
-DEV_NAME=""
-DMG_RW=""
-cleanup_all() {
-    if [[ -n "$DEV_NAME" ]]; then
-        hdiutil detach "$DEV_NAME" -force >/dev/null 2>&1 || true
-    fi
-    if [[ -n "$DMG_RW" && -f "$DMG_RW" ]]; then
-        rm -f "$DMG_RW"
-    fi
-    if [[ -f "$CARGO_TOML.bak" ]]; then
-        mv "$CARGO_TOML.bak" "$CARGO_TOML" && echo "Restored Cargo.toml"
-    fi
-    if [[ -f "$INFO_PLIST.bak" ]]; then
-        mv "$INFO_PLIST.bak" "$INFO_PLIST" && echo "Restored Info.plist"
-    fi
-}
-trap cleanup_all EXIT
 
 # --- Codesign helper with timestamp-failure retry -----------------------------
 #
@@ -239,9 +219,28 @@ find "$PROJECT_DIR/dist" -maxdepth 1 -name '*.dmg' -delete 2>/dev/null || true
 
 # --- Step 2: Run cargo-packager with signing disabled -------------------------
 
-sed -i.bak 's/^signing_identity[[:space:]]*=/#&/' "$CARGO_TOML"
+BACKUP_DIR=$(mktemp -d)
+cp -p "$CARGO_TOML" "$BACKUP_DIR/Cargo.toml"
+cp -p "$INFO_PLIST" "$BACKUP_DIR/Info.plist"
+DEV_NAME=""
+DMG_RW=""
+cleanup() {
+    local status=$?
+    if [[ -n "$DEV_NAME" ]]; then
+        hdiutil detach "$DEV_NAME" -force >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$DMG_RW" ]]; then rm -f "$DMG_RW" || status=1; fi
+    mv "$BACKUP_DIR/Cargo.toml" "$CARGO_TOML" || status=1
+    mv "$BACKUP_DIR/Info.plist" "$INFO_PLIST" || status=1
+    rm -f "$BACKUP_DIR/started" || status=1
+    rmdir "$BACKUP_DIR" || status=1
+    exit "$status"
+}
+trap cleanup EXIT
 
-cp "$INFO_PLIST" "$INFO_PLIST.bak"
+sed -i '' 's/^signing_identity[[:space:]]*=/#&/' "$CARGO_TOML"
+
+# Stamp the custom plist from the package version before cargo-packager copies it.
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $SHORT_VERSION" "$INFO_PLIST"
 /usr/libexec/PlistBuddy -c "Add :HagencyReleaseVersion string $PRODUCT_VERSION" "$INFO_PLIST" 2>/dev/null \
     || /usr/libexec/PlistBuddy -c "Set :HagencyReleaseVersion $PRODUCT_VERSION" "$INFO_PLIST"
@@ -249,7 +248,8 @@ cp "$INFO_PLIST" "$INFO_PLIST.bak"
 /usr/libexec/PlistBuddy -c "Delete :CFBundleIconFile" "$INFO_PLIST" 2>/dev/null || true
 echo "==> Info.plist version set to $SHORT_VERSION (release $PRODUCT_VERSION, build $BUILD_NUMBER)"
 
-TS_MARKER=$(mktemp)
+TS_MARKER="$BACKUP_DIR/started"
+touch "$TS_MARKER"
 
 echo "==> Running cargo packager (unsigned: we sign + optionally notarize ourselves with retries)..."
 env -u APPLE_ID -u APPLE_PASSWORD -u APPLE_TEAM_ID -u APPLE_SIGNING_IDENTITY \
@@ -338,7 +338,7 @@ if [[ "$APPLE_NOTARIZE" == "true" ]]; then
     xcrun stapler validate "$DMG_FILE"
 
     echo "==> Verifying DMG with spctl..."
-    spctl --assess --type open --context context:primary-signature --verbose "$DMG_FILE" || true
+    spctl --assess --type open --context context:primary-signature --verbose "$DMG_FILE"
 else
     echo "==> Skipping notarization and stapling (APPLE_NOTARIZE=false)."
 fi
