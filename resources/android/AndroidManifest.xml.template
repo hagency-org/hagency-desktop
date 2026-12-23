@@ -50,9 +50,10 @@
         android:supportsRtl="true"
         android:debuggable="{debuggable}"
         android:largeHeap="true"
+        android:enableOnBackInvokedCallback="true"
         tools:targetApi="{target_sdk_version}">
 
-        <meta-data android:name="android.max_aspect" android:value="2.1" />
+        <meta-data android:name="android.max_aspect" android:value="3.0" />
 
         <activity
             android:name=".{class_name}"
@@ -64,6 +65,15 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="org.hagency.hagency"
+                    android:host="oauth"
+                    android:pathPrefix="/callback" />
             </intent-filter>
         </activity>
     </application>

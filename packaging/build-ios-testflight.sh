@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build, sign, and package the Rinx iOS .ipa, then optionally upload it to
+# Build, sign, and package the Hagency iOS .ipa, then optionally upload it to
 # TestFlight. This is the CI-runnable version of the local testflight.sh flow:
 # it builds with distribution flags, compiles the asset catalog, patches
 # Info.plist (compliance flag, numeric version, unique build number), re-signs,
@@ -13,7 +13,8 @@ set -euo pipefail
 #   ASC_KEY_ID / ASC_ISSUER_ID     App Store Connect API key ids (required to upload)
 #   IOS_UPLOAD_TESTFLIGHT          "true" to upload after packaging (default false)
 #   TESTFLIGHT_BUILD_NUMBER        CFBundleVersion (default: Pacific-time timestamp)
-#   ORG / APP                      makepad org + app (default org.octosense / rinx)
+#   ORG / APP                      makepad org + app (default org.hagency / hagency)
+#   MIN_IOS_SDK                    minimum linked iOS SDK major version (default 17)
 #
 # altool auto-discovers the API key from ~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8.
 
@@ -21,12 +22,17 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
-ORG="${ORG:-org.octosense}"
-APP="${APP:-rinx}"
+ORG="${ORG:-org.hagency}"
+APP="${APP:-hagency}"
+PACKAGE="rinx"
+MIN_IOS_SDK="${MIN_IOS_SDK:-17}"
 SIGNING_IDENTITY="${IOS_SIGNING_IDENTITY:-Apple Distribution}"
 PROFILE_UUID="${IOS_PROVISIONING_PROFILE_UUID:?set IOS_PROVISIONING_PROFILE_UUID}"
 BUILD_NUMBER="${TESTFLIGHT_BUILD_NUMBER:-$(TZ=America/Los_Angeles date +%Y%m%d.%H%M)}"
-APP_BUNDLE="$REPO_ROOT/target/apple/makepad-apple-app/aarch64-apple-ios/release/${APP}.app"
+BUILD_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target/apple}/makepad-apple-app/aarch64-apple-ios/release"
+# cargo-makepad names the bundle `<build_crate>.app` (`rinx.app`) and copies
+# the crate's `[[bin]]` executable (`hagency`) inside it.
+APP_BUNDLE="$BUILD_DIR/${PACKAGE}.app"
 
 # Resolve the signing cert's SHA-1 from its common name, so nothing is hard-coded.
 CERT_SHA1="$(security find-identity -v -p codesigning \
@@ -50,20 +56,20 @@ cargo makepad apple ios --org="$ORG" --app="$APP" \
   --profile="$PROFILE_UUID" \
   --cert="$CERT_SHA1" \
   --device=IPhone \
-  run-device -p "$APP" --release || true
+  run-device -p "$PACKAGE" --no-default-features --features mobile --release || true
 
 if [[ ! -d "$APP_BUNDLE" ]]; then
     echo "Error: app bundle not built at $APP_BUNDLE" >&2
     exit 1
 fi
 
-# Fail fast if the binary wasn't linked against the iOS 26+ SDK, so a wrong
-# Xcode is caught here instead of after the ~20-min package + upload.
-SDK_VER=$(xcrun vtool -show-build "$APP_BUNDLE/$APP" 2>/dev/null | awk '$1=="sdk"{print $2; exit}')
+# Fail fast if the binary wasn't linked against at least MIN_IOS_SDK, so a
+# wrong Xcode is caught here instead of after the ~20-min package + upload.
+SDK_VER=$(xcrun vtool -show-build "$APP_BUNDLE/hagency" 2>/dev/null | awk '$1=="sdk"{print $2; exit}')
 if [[ -n "$SDK_VER" ]]; then
-    echo "==> Linked iOS SDK: $SDK_VER"
-    if [[ "${SDK_VER%%.*}" -lt 26 ]]; then
-        echo "Error: built against iOS SDK $SDK_VER; Apple requires 26+. Active Xcode: $(xcode-select -p)" >&2
+    echo "==> Linked iOS SDK: $SDK_VER (minimum required: ${MIN_IOS_SDK}+)"
+    if [[ "${SDK_VER%%.*}" -lt "$MIN_IOS_SDK" ]]; then
+        echo "Error: built against iOS SDK $SDK_VER; MIN_IOS_SDK requires ${MIN_IOS_SDK}+. Active Xcode: $(xcode-select -p)" >&2
         exit 1
     fi
 else
@@ -135,11 +141,10 @@ codesign -vvv "$APP_BUNDLE"
 codesign -d --entitlements - "$APP_BUNDLE"
 
 # ---- 7. Package .ipa ----
-BUILD_DIR="$REPO_ROOT/target/apple/makepad-apple-app/aarch64-apple-ios/release"
 cd "$BUILD_DIR"
-IPA_NAME="rinx-${FULL_VERSION}-ios-aarch64.ipa"
+IPA_NAME="${APP}-${FULL_VERSION}-ios-aarch64.ipa"
 rm -rf Payload "$IPA_NAME"
-ditto "${APP}.app" "Payload/${APP}.app"
+ditto "${PACKAGE}.app" "Payload/${PACKAGE}.app"
 ditto -c -k --sequesterRsrc --keepParent Payload "$IPA_NAME"
 ls -lh "$IPA_NAME"
 echo "==> Packaged $BUILD_DIR/$IPA_NAME"

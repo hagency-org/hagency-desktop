@@ -274,10 +274,13 @@ development-credential-files = ["hagency-store/development-credential-files"]
 development-native-helper = ["hagency-platform/development-native-helper"]
 # Ordinary Hagency Desktop builds include the native management and worker flow.
 # Instrumentation and isolated fixture support remain explicit opt-ins above.
-default = ["standalone", "agent_chat", "shared-budget-execution"]
+default = ["standalone", "octos-local", "agent_chat", "shared-budget-execution"]
+## Mobile builds (iOS & Android): Matrix collaboration, remote octos, and
+## Hagency control-plane types without local CLI, octos-local, or local daemon.
+mobile = ["standalone", "agent_chat", "shared-budget-execution"]
 ## The standalone app's entry point (window, menus, `app_main!`). A host that
 ## links Rinx as a module disables it.
-standalone = ["octos-local", "octos-remote"]
+standalone = ["octos-remote"]
 ## Standalone Octos modes (ADR 0007). `octos-local`: Rinx owns one local
 ## kernel (the packaged `octos` next to the executable, never one on PATH),
 ## started on the first authorized AI request and stopped on exit.
@@ -324,6 +327,10 @@ name = "palpo_action_room"
 required-features = ["palpo-instrument"]
 
 [patch.crates-io]
+# Unify crates.io makepad-android-state / makepad-jni-sys (pulled by robius-*)
+# with .sources/makepad to avoid duplicate JNI_OnLoad symbols on Android.
+makepad-android-state = { path = ".sources/makepad/libs/android_state" }
+makepad-jni-sys = { path = ".sources/makepad/libs/jni-sys" }
 # Keep direct Ruma types on the same official revision as the SDK.
 ruma = { git = "https://github.com/ruma/ruma", rev = "caf1ac05a9fd347158b60505ef8546a2ff18ae7c" }
 ruma-client-api = { git = "https://github.com/ruma/ruma", rev = "caf1ac05a9fd347158b60505ef8546a2ff18ae7c" }
