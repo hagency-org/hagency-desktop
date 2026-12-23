@@ -120,7 +120,13 @@ pub(crate) fn open(url: &str) -> bool {
 /// Route URLs delivered by the operating system or a subsequent app launch.
 pub(crate) fn handle_app_open(cx: &mut Cx, event: &makepad_widgets::makepad_platform::event::AppOpenEvent) {
     for item in &event.items {
-        if let Some(link) = item.url().and_then(parse) {
+        let Some(raw) = item.url() else {
+            continue;
+        };
+        if crate::login::homeserver::try_consume_mobile_oauth_callback(raw) {
+            continue;
+        }
+        if let Some(link) = parse(raw) {
             cx.action(opening(link));
         }
     }

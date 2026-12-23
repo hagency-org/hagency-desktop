@@ -4,11 +4,16 @@ use super::{Pending, Ticket};
 #[test]
 fn native_app_open_routes_matrix_urls_and_ignores_other_items() {
     use makepad_widgets::makepad_platform::event::{AppOpenEvent, AppOpenItem, AppOpenSource};
+    let _serial = crate::login::homeserver::MOBILE_OAUTH_TEST_LOCK.blocking_lock();
     let event = AppOpenEvent {
         source: AppOpenSource::System,
         items: vec![
             AppOpenItem::Path("/tmp/example.txt".into()),
             AppOpenItem::Url("https://example.org/".into()),
+            AppOpenItem::Url(
+                "org.hagency.hagency://oauth/callback?code=unsolicited&state=none".into(),
+            ),
+            AppOpenItem::Url("ORG.HAGENCY.HAGENCY://oauth/callback/extra".into()),
             AppOpenItem::Url("matrix:r/alias:test".into()),
         ],
     };
@@ -16,6 +21,166 @@ fn native_app_open_routes_matrix_urls_and_ignores_other_items() {
     let actions = cx.capture_actions(|cx| handle_app_open(cx, &event));
     assert_eq!(actions.len(), 1);
     assert!(matches!(actions[0].downcast_ref::<LinkAction>(), Some(LinkAction::Open(Ok(_), _, _))));
+    assert!(!crate::login::homeserver::has_pending_mobile_oauth());
+}
+
+#[tokio::test]
+async fn app_open_intercepts_mobile_oauth_callback_and_wakes_pending_oauth_login() {
+    use makepad_widgets::makepad_platform::event::{AppOpenEvent, AppOpenItem, AppOpenSource};
+    use std::io::{Read, Write};
+
+    let _serial = crate::login::homeserver::MOBILE_OAUTH_TEST_LOCK.lock().await;
+
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", socket.local_addr().unwrap());
+    socket.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let root = origin.clone();
+    let device = Arc::new(std::sync::Mutex::new(None::<String>));
+    let current_device = device.clone();
+    let server_thread = std::thread::spawn(move || {
+        while !stopped.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = socket.accept() else {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut bytes = Vec::new();
+            let mut buf = [0u8; 4096];
+            let route = loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break String::new();
+                }
+                bytes.extend_from_slice(&buf[..n]);
+                if let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8(bytes[..i].to_vec()).unwrap();
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if bytes.len() >= i + 4 + len {
+                        break head.lines().next().unwrap().to_owned();
+                    }
+                }
+            };
+            if route.is_empty() {
+                continue;
+            }
+            let body = if route.contains("/versions ") {
+                serde_json::json!({"versions":["v1.15"],"unstable_features":{"org.matrix.simplified_msc3575":true}})
+            } else if route.contains("/hagency/api/v1/discovery ") {
+                serde_json::json!({
+                    "product":"hagency-server",
+                    "version":"0.1.0",
+                    "protocolVersion":3,
+                    "homeserver":format!("{root}/"),
+                    "issuer":format!("{root}/auth/"),
+                    "capabilities":["pasion-oauth","owner-agent-appservice-v1","global-agent-identity-v2","execution-device-v1","owner-direct-v1"]
+                })
+            } else if route.contains("/auth_metadata ") {
+                serde_json::json!({
+                    "issuer":format!("{root}/auth/"),
+                    "authorization_endpoint":format!("{root}/auth/authorize"),
+                    "token_endpoint":format!("{root}/auth/token"),
+                    "registration_endpoint":format!("{root}/auth/register"),
+                    "revocation_endpoint":format!("{root}/auth/revoke"),
+                    "response_types_supported":["code"],
+                    "grant_types_supported":["authorization_code","refresh_token"],
+                    "code_challenge_methods_supported":["S256"],
+                    "token_endpoint_auth_methods_supported":["none"],
+                    "prompt_values_supported":["login"]
+                })
+            } else if route.contains("/register ") {
+                serde_json::json!({
+                    "client_id":"mobile-link-test",
+                    "client_id_issued_at":1,
+                    "client_name":"Hagency",
+                    "application_type":"native",
+                    "token_endpoint_auth_method":"none",
+                    "grant_types":["authorization_code","refresh_token"],
+                    "response_types":["code"],
+                    "redirect_uris":[crate::login::homeserver::MOBILE_OAUTH_REDIRECT_URI]
+                })
+            } else if route.contains("/token ") {
+                serde_json::json!({
+                    "access_token":"mobile-link-access",
+                    "refresh_token":"mobile-link-refresh",
+                    "token_type":"Bearer",
+                    "expires_in":3600
+                })
+            } else if route.contains("/whoami ") {
+                serde_json::json!({
+                    "user_id":"@mobile:localhost",
+                    "device_id":current_device.lock().unwrap().clone()
+                })
+            } else {
+                serde_json::json!({})
+            }
+            .to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+        }
+    });
+
+    let client = Client::builder()
+        .homeserver_url(&origin)
+        .handle_refresh_tokens()
+        .build()
+        .await
+        .unwrap();
+    let result = crate::login::homeserver::oauth_mobile_login_with_metadata(
+        &client,
+        false,
+        None,
+        None,
+        move |launch| async move {
+            let parsed = url::Url::parse(&launch.url).unwrap();
+            let params: std::collections::HashMap<String, String> = parsed
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            *device.lock().unwrap() = params["scope"]
+                .split_whitespace()
+                .find_map(|s| s.split_once("device:").map(|(_, d)| d.to_owned()));
+            let mut callback =
+                url::Url::parse(crate::login::homeserver::MOBILE_OAUTH_REDIRECT_URI).unwrap();
+            callback
+                .query_pairs_mut()
+                .append_pair("code", "fixture-code")
+                .append_pair("state", &params["state"]);
+            let event = AppOpenEvent {
+                source: AppOpenSource::System,
+                items: vec![AppOpenItem::Url(callback.to_string())],
+            };
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let actions = cx.capture_actions(|cx| handle_app_open(cx, &event));
+            assert!(
+                actions.is_empty(),
+                "OAuth callback URL must never fall through to Matrix link error actions"
+            );
+            Ok(())
+        },
+    )
+    .await;
+
+    stop.store(true, Ordering::Release);
+    server_thread.join().unwrap();
+
+    result.unwrap();
+    assert_eq!(client.user_id().unwrap().as_str(), "@mobile:localhost");
+    assert_eq!(client.access_token().as_deref(), Some("mobile-link-access"));
+    assert!(!crate::login::homeserver::has_pending_mobile_oauth());
 }
 
 #[test]
