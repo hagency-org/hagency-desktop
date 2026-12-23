@@ -44,6 +44,18 @@ pub(crate) fn parse_models(reply: &Value) -> Vec<ModelChoice> {
     models.into_iter().map(|(_, choice)| choice).collect()
 }
 
+/// Keep provider diagnostics distinct from a successful, empty catalog.
+fn probe_models(reply: &Value) -> Result<Vec<ModelChoice>, String> {
+    if reply["state"] == "signed_out" {
+        return Err("local_provider_not_signed_in".into());
+    }
+    let models = parse_models(reply);
+    if models.is_empty() && reply["authenticated"] == false {
+        return Err("provider_connection_required".into());
+    }
+    Ok(models)
+}
+
 /// The Thinking level to save: the chosen one when the model offers it,
 /// otherwise the model's own default (a model that lists nothing takes it as is).
 pub(crate) fn effort_for(choice: &ModelChoice, wanted: &str) -> String {
@@ -177,6 +189,32 @@ impl DialogState {
     pub fn checking(&self) -> bool {
         self.probes.iter().any(Option::is_none)
     }
+    /// Never expose raw backend errors (which may contain local paths).
+    fn unavailable(&self) -> (&'static str, &'static str) {
+        if self.checking() {
+            return ("Checking this Mac's logins…", "");
+        }
+        let mut errors = self.probes.iter().filter_map(|p| p.as_ref()?.as_ref().err().map(String::as_str));
+        if errors.clone().any(|e| matches!(e, "native_resume_missing" | "native_resume_revoked"
+            | "matrix_oauth_sign_in_required" | "matrix_authorization_required" | "matrix_sign_in_required"
+            | "sign_in_required" | "owner_authorization_required" | "device_authorization_required")) {
+            return ("Hagency authorization required", "Close this dialog and sign in again with the same Matrix account to restore Agent access.");
+        }
+        if errors.clone().any(|e| matches!(e, "matrix_authorization_unavailable" | "native_resume_unavailable"
+            | "matrix_account_changed" | "matrix_account_changing" | "matrix_account_mismatch")) {
+            return ("Cannot verify Hagency access", "Check your account and connection, then reopen this dialog.");
+        }
+        let binary = |e: &str| matches!(e, "codex_binary_unavailable" | "claude_binary_unavailable");
+        if errors.clone().count() == self.probes.len() {
+            if errors.clone().all(binary) {
+                return ("Local tools unavailable", "Check that Claude Code or Codex is installed and can run on this Mac.");
+            }
+            if errors.all(|e| binary(e) || matches!(e, "local_provider_not_signed_in" | "local_codex_account_not_signed_in")) {
+                return ("No Claude Code or Codex login found", "Sign in on this Mac first: run `claude login` or `codex login` in a terminal, then reopen this dialog.");
+            }
+        }
+        ("No models available", "Check the local provider connection and model list, then reopen this dialog.")
+    }
     pub fn runtime(&self) -> Option<Runtime> {
         self.available().get(self.harness).map(|i| HARNESSES[*i].clone())
     }
@@ -189,7 +227,7 @@ impl DialogState {
     /// The spec to create: one-click defaults plus the chosen model and Thinking.
     pub fn spec(&self, defaults: impl Fn(String, Runtime) -> SimpleAgentSpec) -> Result<SimpleAgentSpec, &'static str> {
         let name = validate_name(&self.name)?;
-        let runtime = self.runtime().ok_or("No Claude Code or Codex login was found on this Mac.")?;
+        let runtime = self.runtime().ok_or_else(|| self.unavailable().1)?;
         let choice = self.models().get(self.model).ok_or("Choose a model.")?;
         let mut spec = defaults(name, runtime);
         spec.model = Some(choice.model.clone());

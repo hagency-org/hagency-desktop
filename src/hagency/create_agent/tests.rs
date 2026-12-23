@@ -184,3 +184,30 @@ fn a_taken_name_says_what_to_do() {
         assert!(message.contains(code) && !message.contains("may already exist"), "{message}");
     }
 }
+
+#[test]
+fn model_probe_preserves_account_errors_and_never_exposes_raw_details() {
+    let mut state = ready(None, None);
+    assert_eq!(state.unavailable().0, "No Claude Code or Codex login found");
+    for code in ["native_resume_revoked", "native_resume_missing", "matrix_authorization_required"] {
+        for index in 0..2 {
+            let mut denied = ready(None, None);
+            denied.probes[index] = Some(Err(code.into()));
+            assert_eq!(denied.unavailable().0, "Hagency authorization required");
+            assert_eq!(denied.spec(default_spec).err(), Some(denied.unavailable().1));
+        }
+    }
+    state.probes[1] = Some(Err("matrix_authorization_unavailable".into()));
+    assert_eq!(state.unavailable().0, "Cannot verify Hagency access");
+    state.probes[1] = Some(Err("private detail".into()));
+    assert_eq!(state.unavailable().0, "No models available");
+    assert!(!state.unavailable().1.contains("private detail"));
+    state.probes = [Some(Err("claude_binary_unavailable".into())), Some(Err("codex_binary_unavailable".into()))];
+    assert_eq!(state.unavailable().0, "Local tools unavailable");
+    state.probes[1] = Some(probe_models(&json!({"models":[]})));
+    assert_eq!(state.unavailable().0, "No models available");
+    state.probes[1] = Some(probe_models(&json!({"state":"signed_out","models":[{"model":"cached"}]})));
+    assert_eq!(state.unavailable().0, "No Claude Code or Codex login found");
+    state.probes[1] = Some(probe_models(&codex_models()));
+    assert_eq!(state.runtime(), Some(Runtime::Codex));
+}

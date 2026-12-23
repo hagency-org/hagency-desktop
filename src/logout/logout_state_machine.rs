@@ -261,13 +261,18 @@ impl LogoutStateMachine {
     }
 
     /// Execute the logout process
-    pub async fn execute(&self) -> Result<()> {
+    async fn execute(&self, pin: crate::matrix_context::SessionPin) -> Result<()> {
         log!("LogoutStateMachine::execute() started");
 
-        let logged_out_user =
-            get_client().and_then(|client| client.user_id().map(ToOwned::to_owned));
-        // Set logout in progress flag
-        set_logout_in_progress(true);
+        if !pin.matches_session() {
+            set_logout_in_progress(false);
+            return Err(anyhow!("matrix_account_changed"));
+        }
+
+        if crate::hagency::backend::Service::revoke_for_logout(&pin).is_err() {
+            // perform_server_logout retries the durable operation before SDK removal.
+            makepad_widgets::error!("Native owner logout persistence requires retry");
+        }
 
         // Reset global point of no return flag
         set_logout_point_of_no_return(false);
@@ -319,7 +324,7 @@ impl LogoutStateMachine {
         )
         .await?;
 
-        match self.perform_server_logout().await {
+        match self.perform_server_logout(&pin).await {
             Ok(_) => {
                 self.point_of_no_return.store(true, Ordering::Release);
                 set_logout_point_of_no_return(true);
@@ -404,10 +409,8 @@ impl LogoutStateMachine {
         // token file. Keep its data; other accounts are untouched.
         crate::account_session::close().await;
         self.finish_account_cleanup(async {
-            if let Some(user) = logged_out_user {
-                crate::accounts::remove_session(crate::app_data_dir(), &user).await?;
-                crate::accounts::refresh()?;
-            }
+            crate::accounts::remove_session(crate::app_data_dir(), pin.owner()).await?;
+            crate::accounts::refresh()?;
             Ok(())
         })
         .await?;
@@ -536,14 +539,13 @@ impl LogoutStateMachine {
         }
     }
 
-    async fn perform_server_logout(&self) -> Result<(), LogoutError> {
-        crate::hagency::backend::Service::stop_current().await
+    async fn perform_server_logout(&self, pin: &crate::matrix_context::SessionPin) -> Result<(), LogoutError> {
+        let changed = || LogoutError::Recoverable(RecoverableError::ServerLogoutFailed("matrix_account_changed".into()));
+        if !pin.matches_session() { return Err(changed()); }
+        let client = get_client().ok_or_else(changed)?;
+        crate::hagency::backend::Service::stop_for_logout(pin).await
             .map_err(|code| LogoutError::Recoverable(RecoverableError::ServerLogoutFailed(code)))?;
-        let Some(client) = get_client() else {
-            return Err(LogoutError::Unrecoverable(
-                UnrecoverableError::ComponentsCleared,
-            ));
-        };
+        if !pin.matches_session() { return Err(changed()); }
 
         if self.is_cancelled() && !self.point_of_no_return.load(Ordering::Acquire) {
             return Err(LogoutError::Recoverable(RecoverableError::Cancelled));
@@ -660,11 +662,6 @@ fn set_logout_point_of_no_return(value: bool) {
 fn set_logout_in_progress(value: bool) {
     // Block replacement services before synchronously retiring native authority.
     let prev = LOGOUT_IN_PROGRESS.swap(value, Ordering::AcqRel);
-    if value && crate::hagency::backend::Service::revoke_current().is_err() {
-        // perform_server_logout retries the durable operation and exposes its
-        // checked failure before any SDK credentials or UI state are removed.
-        makepad_widgets::error!("Native owner logout persistence requires retry");
-    }
     if value { crate::article_app::invalidate_sessions(); crate::assistant::invalidate(); }
     if prev != value {
         // Emit the action here (only when the value has changed)
@@ -672,26 +669,27 @@ fn set_logout_in_progress(value: bool) {
     }
 }
 
-/// Execute logout using the state machine
-pub async fn logout_with_state_machine(is_desktop: bool) -> Result<()> {
-    log!(
-        "logout_with_state_machine called with is_desktop: {}",
-        is_desktop
-    );
-
-    let config = LogoutConfig {
-        is_desktop,
-        ..Default::default()
+/// Reserve the exact SDK session on the UI thread, before dispatch. A queued
+/// logout must never resolve its target from the next account's global client.
+pub(super) fn request_logout(is_desktop: bool) -> bool {
+    let Some(pin) = get_client().as_ref().and_then(crate::matrix_context::SessionPin::capture) else {
+        return false;
     };
+    if !reserve_logout(&pin) { return false; }
+    crate::sliding_sync::backend_runtime().spawn(async move {
+        let machine = LogoutStateMachine::new(LogoutConfig { is_desktop, ..Default::default() });
+        if let Err(error) = machine.execute(pin).await {
+            makepad_widgets::error!("Logout failed: {error:?}");
+        }
+    });
+    true
+}
 
-    let state_machine = LogoutStateMachine::new(config);
-    let result = state_machine.execute().await;
-
-    log!(
-        "logout_with_state_machine finished with result: {:?}",
-        result.is_ok()
-    );
-    result
+fn reserve_logout(pin: &crate::matrix_context::SessionPin) -> bool {
+    let _transition = crate::sliding_sync::ACCOUNT_TRANSITION.lock().unwrap_or_else(|e| e.into_inner());
+    if !pin.is_current() || crate::sliding_sync::token_expired() { return false; }
+    set_logout_in_progress(true);
+    true
 }
 
 #[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]

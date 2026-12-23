@@ -11,6 +11,16 @@ mod sdk_resume_tests {
         })
     }
 
+    fn assert_revocation(state: &std::path::Path, reason: &str) {
+        let history: Vec<Value> = serde_json::from_slice(
+            &std::fs::read(state.join("server-login-revocation-history.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["reason"], reason);
+        assert!(history[0]["unix_ms"].as_u64().unwrap() > 0);
+        assert_eq!(history[0].as_object().unwrap().len(), 2);
+    }
+
     fn count(records: &Arc<std::sync::Mutex<Vec<(String, Value)>>>, suffix: &str) -> usize {
         records
             .lock()
@@ -552,6 +562,11 @@ mod sdk_resume_tests {
                 value["state"],
                 if mode_value == 9 { "revoked" } else { "active" }
             );
+            if mode_value == 9 {
+                assert_revocation(&state, "device_proof_rejected");
+            } else {
+                assert!(!state.join("server-login-revocation-history.json").exists());
+            }
             task.abort();
         }
     }
@@ -606,6 +621,7 @@ mod sdk_resume_tests {
             "tombstone precedes revoke RPC"
         );
         native.shutdown().await;
+        assert_revocation(&state, "owner_shutdown");
         drop(native);
         let next = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", source()).await;
         assert_eq!(next.err().unwrap().code, "native_resume_revoked");
@@ -773,6 +789,7 @@ mod sdk_resume_tests {
             0,
             "saved-account logout performs no network call"
         );
+        assert_revocation(&state, "saved_account_logout");
         let pending: Value = serde_json::from_slice(
             &std::fs::read(state.join("server-login-revocations.json")).unwrap(),
         )

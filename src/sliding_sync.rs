@@ -42,7 +42,7 @@ use rustc_hash::FxHasher;
 use crate::{
     app::AppStateAction, app_data_dir, cache_dir, avatar_cache::AvatarUpdate, event_preview::{BeforeText, TextPreview, text_preview_of_raw_timeline_event}, home::{
         add_room::KnockResultAction, invite_screen::{JoinRoomResultAction, LeaveRoomResultAction}, link_preview::LinkPreviewData, room_screen::{InviteResultAction, TimelineUpdate, index_of_event}, rooms_list::{self, InvitedRoomInfo, InviterInfo, JoinedRoomInfo, LatestEventPreview, RoomsListUpdate, enqueue_rooms_list_update}, rooms_list_header::RoomsListHeaderAction, send_status_indicator::{stringify_send_error, upload_percent}, tombstone_footer::SuccessorRoomDetails
-    }, login::login_screen::LoginAction, logout::{logout_confirm_modal::LogoutAction, logout_state_machine::{LogoutConfig, is_logout_in_progress, logout_with_state_machine}}, media_cache::MediaCacheEntryRef, persistence::{self, ClientSessionPersisted, load_app_state}, profile::{
+    }, login::login_screen::LoginAction, logout::{logout_confirm_modal::LogoutAction, logout_state_machine::{LogoutConfig, is_logout_in_progress}}, media_cache::MediaCacheEntryRef, persistence::{self, ClientSessionPersisted, load_app_state}, profile::{
         user_profile::UserProfile,
         user_profile_cache::{UserProfileUpdate, enqueue_user_profile_update},
     }, room::{FetchedRoomAvatar, FetchedRoomPreview, RoomAvatarMember, RoomPreviewAction, room_avatar_members}, room_preview_cache::{RoomPreviewUpdate, enqueue_room_preview_update}, settings::account_settings::AccountManagementUrl, shared::{
@@ -911,10 +911,6 @@ pub enum MatrixRequest {
     ChangeAccount(Option<OwnedUserId>),
     Reauthenticate,
     ClearWorkerSession(tokio::sync::oneshot::Sender<()>),
-    /// Request to logout.
-    Logout {
-        is_desktop: bool,
-    },
     /// Request to paginate the older (or newer) events of a room or thread timeline.
     PaginateTimeline {
         timeline_kind: TimelineKind,
@@ -1476,22 +1472,6 @@ async fn matrix_worker_task(
                         "BUG: failed to send login request to login worker task."
                     )));
                 }
-            }
-
-            MatrixRequest::Logout { is_desktop } => {
-                log!("Received MatrixRequest::Logout, is_desktop: {}", is_desktop);
-                let _logout_task = Handle::current().spawn(async move {
-                    log!("Starting logout task");
-                    // Use the state machine implementation
-                    match logout_with_state_machine(is_desktop).await {
-                        Ok(()) => {
-                            log!("Logout completed successfully via state machine");
-                        },
-                        Err(e) => {
-                            error!("Logout failed: {e:?}");
-                        }
-                    }
-                });
             }
 
             MatrixRequest::PaginateTimeline {timeline_kind, num_events, direction} => {
@@ -4761,6 +4741,8 @@ pub(crate) fn token_expired() -> bool {
 }
 
 fn mark_token_expired() {
+    let _transition = ACCOUNT_TRANSITION.lock().unwrap_or_else(|e| e.into_inner());
+    if account_changing() || is_logout_in_progress() { return; }
     // Publish the transition before retiring the current service so a concurrent
     // initializer cannot replace it while asynchronous SDK teardown is pending.
     TOKEN_EXPIRED.store(true, Ordering::Release);
@@ -5582,7 +5564,8 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
             if was_token_expired && !was_logout {
                 client.send_queue().set_enabled(false).await;
                 if let Some(service) = get_sync_service() { service.stop().await; }
-                if crate::hagency::backend::Service::stop_current().await.is_err() {
+                // Loss of SDK proof stops access. It does not withdraw device consent.
+                if crate::hagency::backend::Service::suspend_current().await.is_err() {
                     Cx::post_action(LoginAction::LoginFailure("Agent authorization cleanup needs recovery before signing in again.".into()));
                     return;
                 }
@@ -8867,7 +8850,8 @@ impl UserPowerLevels {
 /// Keeps `REQUEST_SENDER` alive, and also the `matrix_worker_task
 /// which needs to keep running to receive the next login request.
 pub async fn clear_app_state(config: &LogoutConfig) -> Result<()> {
-    crate::hagency::backend::Service::stop_current().await.map_err(|code| anyhow!(code))?;
+    // perform_server_logout already drained the pinned owner before the epoch
+    // changed. Never resolve a second revocation target during UI cleanup.
     crate::account_session::close().await;
     let (done, ready) = tokio::sync::oneshot::channel();
     submit_async_request(MatrixRequest::ClearWorkerSession(done));
@@ -8895,6 +8879,9 @@ pub async fn clear_app_state(config: &LogoutConfig) -> Result<()> {
 }
 
 
+// Serialize admission only. No guard may survive an await. The winning flag
+// remains set until that transition finishes draining the previous account.
+pub(crate) static ACCOUNT_TRANSITION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static ACCOUNT_CHANGING: AtomicBool = AtomicBool::new(false);
 pub fn account_changing() -> bool { ACCOUNT_CHANGING.load(Ordering::Acquire) }
 
@@ -8908,7 +8895,8 @@ pub fn request_reauthenticate() -> bool {
     request_account_change_inner(None, oauth)
 }
 fn request_account_change_inner(target: Option<OwnedUserId>, reauthenticate: bool) -> bool {
-    if is_logout_in_progress() || target.as_ref().is_some_and(|id| current_user_id().as_ref() == Some(id)) { return false; }
+    let _transition = ACCOUNT_TRANSITION.lock().unwrap_or_else(|e| e.into_inner());
+    if is_logout_in_progress() || (token_expired() && get_client().is_some()) || target.as_ref().is_some_and(|id| current_user_id().as_ref() == Some(id)) { return false; }
     // The experimental TSP wallet service still has process-wide identity state.
     // Refuse a switch until that independent service gains an account boundary.
     if cfg!(feature = "tsp") {

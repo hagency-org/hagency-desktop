@@ -1009,6 +1009,27 @@ mod management_whoami {
     }
 
     #[tokio::test]
+    async fn failed_matrix_proof_retires_access_without_device_logout() {
+        const NAME: &str = "hagency::backend::retirement_tests::management_whoami::failed_matrix_proof_retires_access_without_device_logout";
+        if isolated_case(NAME, "HAGENCY_WHOAMI_RETIRE_CHILD") { return; }
+        for (status, body, code) in [
+            (200, json!({"user_id":"@other:test"}), "matrix_account_mismatch"),
+            (401, json!({"errcode":"M_UNKNOWN_TOKEN","error":"expired"}), "matrix_authorization_required"),
+        ] {
+            let (fixture, server, _client, _tokens) = setup().await;
+            Mock::given(method("GET")).and(path(WHOAMI))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .with_priority(1).mount(&server).await;
+            assert_eq!(fixture.service.verify_matrix(true).await.unwrap_err(), code);
+            assert!(fixture.service.0.retired.load(Ordering::Acquire));
+            assert!(!fixture.service.0.logout_requested.load(Ordering::Acquire));
+            assert_eq!(fixture.revocations.load(Ordering::Acquire), 0);
+            fixture.task.abort();
+        }
+        crate::sliding_sync::test_set_current_client(None);
+    }
+
+    #[tokio::test]
     async fn sequential_concurrent_expiry_and_retirement() {
         const NAME: &str = "hagency::backend::retirement_tests::management_whoami::sequential_concurrent_expiry_and_retirement";
         if isolated_case(NAME, "HAGENCY_WHOAMI_CACHE_CHILD") { return; }

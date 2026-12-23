@@ -648,6 +648,15 @@ impl Service {
         {
             return Err("matrix_account_changed".into());
         }
+        self.check_owner_session()
+    }
+
+    // Logout has already retired this service. Still require its exact SDK
+    // generation, device, owner and origin before any durable withdrawal.
+    fn check_owner_session(&self) -> Result<(), String> {
+        if self.0.epoch != crate::account_session::epoch() {
+            return Err("matrix_account_changed".into());
+        }
         let client = crate::sliding_sync::get_client().ok_or("matrix_sign_in_required")?;
         if self.0.client_revision != crate::sliding_sync::client_revision()
             || client.homeserver().as_str() != self.0.origin
@@ -681,7 +690,7 @@ impl Service {
             }
             Ok(_) => {
                 drop(checked);
-                self.shutdown().await;
+                self.suspend().await?;
                 Err("matrix_account_mismatch".into())
             }
             Err(error) => {
@@ -689,7 +698,7 @@ impl Service {
                 self.invalidate_token_proof();
                 if matrix_proof_ends_session(&error) {
                     drop(checked);
-                    self.shutdown().await;
+                    self.suspend().await?;
                 }
                 Err(error.code)
             }

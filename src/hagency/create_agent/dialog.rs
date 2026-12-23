@@ -1,7 +1,7 @@
 //! The Create agent dialog widget. Opening it checks which local harnesses
 //! answer with models; Create runs `quick_setup::create_spec` (one-click
 //! defaults plus Model and Thinking) and opens the Agent's private chat.
-use super::{DialogState, harness_label, parse_models, taken_names};
+use super::{DialogState, harness_label, probe_models, taken_names};
 use crate::hagency::{backend::Service, quick_setup};
 use crate::hagency::provisioning::{AgentProvisioningAction, ProvisioningStage};
 use crate::sliding_sync::{current_user_id, spawn_async_task};
@@ -131,7 +131,7 @@ impl CreateAgentDialog {
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         for action in actions {
             if let Some(probed) = action.downcast_ref::<Probed>() && probed.request == self.request {
-                let models = probed.result.as_ref().map(parse_models).map_err(Clone::clone);
+                let models = probed.result.as_ref().map_err(Clone::clone).and_then(probe_models);
                 let before = self.state.name_runtime();
                 self.state.probes[probed.index] = Some(models);
                 self.render(cx);
@@ -220,7 +220,7 @@ impl CreateAgentDialog {
         let available = self.state.available();
         self.state.harness = self.state.harness.min(available.len().saturating_sub(1));
         let labels: Vec<String> = if available.is_empty() {
-            vec![crate::i18n::tr(if self.state.checking() { "Checking this Mac's logins…" } else { "No Claude Code or Codex login found" }).into()]
+            vec![crate::i18n::tr(self.state.unavailable().0).into()]
         } else {
             available.iter().map(|i| format!("{} · {}", crate::i18n::tr("Local"), harness_label(&super::HARNESSES[*i]))).collect()
         };
@@ -237,8 +237,7 @@ impl CreateAgentDialog {
     fn render_lines(&mut self, cx: &mut Cx) {
         let runs_on = match self.state.runtime() {
             Some(runtime) => crate::i18n::tr("Runs on this Mac with your {harness} login; usage counts against that account.").replace("{harness}", harness_label(&runtime)),
-            None if self.state.checking() => String::new(),
-            None => crate::i18n::tr("Sign in on this Mac first: run `claude login` or `codex login` in a terminal, then reopen this dialog.").into(),
+            None => crate::i18n::tr(self.state.unavailable().1).into(),
         };
         self.view.label(cx, ids!(runs_on)).set_text(cx, &runs_on);
     }

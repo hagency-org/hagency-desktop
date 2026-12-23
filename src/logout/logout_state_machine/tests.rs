@@ -413,3 +413,43 @@ fn credential_migration_logout_completion_keeps_original_epoch_after_releasing_a
         assert_eq!(modal.test_view().label(&cx, ids!(body)).text(), body);
     }
 }
+
+#[test]
+fn logout_reservation_rejects_stale_accounts_and_duplicate_dispatch() {
+    use crate::matrix_context::SessionPin;
+    use crate::settings::crypto_settings::test_support::{Server, install_link_client};
+
+    let name = "logout::logout_state_machine::tests::logout_reservation_rejects_stale_accounts_and_duplicate_dispatch";
+    if isolated(name) { return; }
+    let (_cx, _observed) = action_context();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let server = Server::with_handler(false, Arc::new(|_| None));
+        let alice = server.room().await.client();
+        let bob = matrix_sdk::Client::builder().homeserver_url(alice.homeserver())
+            .server_versions([matrix_sdk::ruma::api::MatrixVersion::V1_0]).build().await.unwrap();
+        bob.matrix_auth().restore_session(serde_json::from_value(serde_json::json!({
+            "access_token": "fixture", "user_id": "@bob:example.org", "device_id": "BOB"
+        })).unwrap(), Default::default()).await.unwrap();
+        install_link_client(Some(alice.clone()));
+        let old = SessionPin::capture(&alice).unwrap();
+        install_link_client(Some(bob.clone()));
+        assert!(!reserve_logout(&old));
+        assert!(!is_logout_in_progress());
+
+        let current = SessionPin::capture(&bob).unwrap();
+        assert!(reserve_logout(&current));
+        assert!(!reserve_logout(&current));
+        assert!(!crate::sliding_sync::request_account_change(Some(old.owner().clone())));
+        // Force replacement between reservation and task start, even though
+        // the normal account picker cannot do this while logout is reserved.
+        install_link_client(Some(alice.clone()));
+        assert_eq!(crate::hagency::backend::Service::revoke_for_logout(&current).unwrap_err(), "matrix_account_changed");
+        assert_eq!(crate::hagency::backend::Service::stop_for_logout(&current).await.unwrap_err(), "matrix_account_changed");
+        let machine = LogoutStateMachine::new(LogoutConfig::default());
+        assert_eq!(machine.execute(current).await.unwrap_err().to_string(), "matrix_account_changed");
+        assert!(!is_logout_in_progress());
+        assert!(!reserve_logout(&old), "a return to the same SDK has a new revision");
+        assert!(SessionPin::capture(&alice).unwrap().is_current());
+        install_link_client(None);
+    });
+}

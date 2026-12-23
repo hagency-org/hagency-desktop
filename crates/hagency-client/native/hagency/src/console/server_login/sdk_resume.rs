@@ -184,7 +184,7 @@ impl Journal {
         *current = Some(next);
         Ok(())
     }
-    pub(super) fn revoke(&self, expected: Option<&str>) -> Result<Option<Record>, Error> {
+    pub(super) fn revoke(&self, expected: Option<&str>, reason: revocation_log::Reason) -> Result<Option<Record>, Error> {
         let mut current = self.record.lock().map_err(|_| Error::Unavailable)?;
         let Some(r) = current
             .as_mut()
@@ -192,9 +192,14 @@ impl Journal {
         else {
             return Ok(None);
         };
+        let first = r.state != State::Revoked;
         r.state = State::Revoked;
         // Keep memory retired even if storage failed; report the durable failure.
         self.persist(r).map_err(|_| Error::Unavailable)?;
+        // Retrying cleanup must not change the reason or time of the first withdrawal.
+        if first && let Some(path) = &self.path {
+            revocation_log::record(path, reason);
+        }
         Ok(Some(r.clone()))
     }
 }
@@ -238,12 +243,12 @@ impl ServerLogin {
         )
     }
     pub(in crate::console) fn revoke_sdk_resume(&self) -> Result<(), Error> {
-        self.sdk_resume.revoke(None).map(|_| ())
+        self.sdk_resume.revoke(None, revocation_log::Reason::OwnerShutdown).map(|_| ())
     }
     pub(super) async fn queue_saved_sdk_revocation(&self) {
         // Even a failed local tombstone must still try revoking the exact
         // original remote credential. The checked shutdown reports that failure.
-        let r = match self.sdk_resume.revoke(None) {
+        let r = match self.sdk_resume.revoke(None, revocation_log::Reason::OwnerShutdown) {
             Ok(r) => r,
             Err(_) => self.sdk_resume.snapshot().ok().flatten(),
         };
@@ -406,7 +411,7 @@ impl ServerLogin {
         if matches!(response.status().as_u16(), 401 | 403) {
             // Fresh renewal already proved this exact original account. The
             // rejected device credential can never become current again.
-            self.revoke_sdk_resume()
+            self.sdk_resume.revoke(Some(&record.session_token), revocation_log::Reason::DeviceProofRejected)
                 .map_err(|_| "local_state_unavailable")?;
             return Err("sign_in_required");
         }
@@ -563,7 +568,7 @@ impl super::super::native::NativeOwner {
                 return Err(fail("matrix_account_mismatch"));
             }
             journal
-                .revoke(None)
+                .revoke(None, revocation_log::Reason::SavedAccountLogout)
                 .map_err(|_| fail("native_logout_persistence_failed"))?;
             let revocations_path = path.join("server-login-revocations.json");
             let mut pending: Vec<Revocation> = if revocations_path.exists() {

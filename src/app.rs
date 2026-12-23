@@ -2889,7 +2889,7 @@ mod session_state_tests {
             app.handle_actions(&mut cx, &[ready(&alice, &saved_alice)]);
             assert!(!app.app_state.app_prefs.send_on_enter);
             install_link_client(None);
-            let _ = crate::hagency::backend::Service::stop_current().await;
+            let _ = crate::hagency::backend::Service::suspend_current().await;
         });
     }
 
@@ -3066,7 +3066,7 @@ mod session_state_tests {
             assert!(!login.modal(&cx, ids!(login_status_modal)).is_open());
 
             install_link_client(None);
-            let _ = crate::hagency::backend::Service::stop_current().await;
+            let _ = crate::hagency::backend::Service::suspend_current().await;
         });
     }
 }
