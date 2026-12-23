@@ -1,7 +1,7 @@
 //! The Create agent dialog widget. Opening it checks which local harnesses
 //! answer with models; Create runs `quick_setup::create_spec` (one-click
 //! defaults plus Model and Thinking) and opens the Agent's private chat.
-use super::{DialogState, harness_label, parse_models, taken_names};
+use super::{DialogState, harness_label, probe_models, taken_names};
 use crate::hagency::{backend::Service, quick_setup};
 use crate::hagency::provisioning::{AgentProvisioningAction, ProvisioningStage};
 use crate::sliding_sync::{current_user_id, spawn_async_task};
@@ -131,9 +131,9 @@ impl CreateAgentDialog {
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         for action in actions {
             if let Some(probed) = action.downcast_ref::<Probed>() && probed.request == self.request {
-                let models = probed.result.as_ref().map(parse_models).map_err(Clone::clone);
+                let models = probed.result.as_ref().map_err(Clone::clone).and_then(probe_models);
                 let before = self.state.name_runtime();
-                self.state.probes[probed.index] = Some(models);
+                self.state.record_probe(probed.index, models);
                 self.render(cx);
                 if self.state.harness_changed(&localpart(), &before) {
                     self.view.text_input(cx, ids!(name)).set_text(cx, &self.state.name);
@@ -156,7 +156,7 @@ impl CreateAgentDialog {
         if self.view.button(cx, ids!(create)).clicked(actions) { self.create(cx); }
         if let Some(name) = self.view.text_input(cx, ids!(name)).changed(actions) { self.state.name = name; self.render_create(cx); }
         if let Some(index) = self.view.drop_down(cx, ids!(harness)).selected(actions) { self.choose_harness(cx, index); }
-        if let Some(index) = self.view.drop_down(cx, ids!(model)).selected(actions) { self.state.model = index; }
+        if let Some(index) = self.view.drop_down(cx, ids!(model)).selected(actions) { self.state.model = index; self.state.reset_thinking(); self.render(cx); }
         if let Some(index) = self.view.drop_down(cx, ids!(thinking)).selected(actions) { self.state.thinking = index; }
     }
 
@@ -181,7 +181,7 @@ impl CreateAgentDialog {
                 self.list_names(service.clone());
                 self.probe(service);
             }
-            Err(code) => self.state.probes = [Some(Err(code.clone())), Some(Err(code))],
+            Err(code) => self.state.probes.fill(Some(Err(code))),
         }
         self.load_rooms(cx);
         self.render(cx);
@@ -210,6 +210,7 @@ impl CreateAgentDialog {
         let before = self.state.name_runtime();
         self.state.harness = index;
         self.state.model = 0;
+        self.state.reset_thinking();
         if self.state.harness_changed(&localpart(), &before) {
             self.view.text_input(cx, ids!(name)).set_text(cx, &self.state.name);
         }
@@ -220,7 +221,7 @@ impl CreateAgentDialog {
         let available = self.state.available();
         self.state.harness = self.state.harness.min(available.len().saturating_sub(1));
         let labels: Vec<String> = if available.is_empty() {
-            vec![crate::i18n::tr(if self.state.checking() { "Checking this Mac's logins…" } else { "No Claude Code or Codex login found" }).into()]
+            vec![crate::i18n::tr(self.state.unavailable().0).into()]
         } else {
             available.iter().map(|i| format!("{} · {}", crate::i18n::tr("Local"), harness_label(&super::HARNESSES[*i]))).collect()
         };
@@ -231,14 +232,19 @@ impl CreateAgentDialog {
         let empty = vec![crate::i18n::tr(if self.state.checking() { "Checking model choices…" } else { "No models" }).into()];
         self.view.drop_down(cx, ids!(model)).set_labels(cx, if models.is_empty() { empty } else { models });
         self.view.drop_down(cx, ids!(model)).set_selected_item(cx, self.state.model);
+        let efforts = self.state.efforts().into_iter().map(|level| crate::i18n::tr(match level {
+            "none" => "Default", "low" => "Low", "medium" => "Medium", "high" => "High",
+            other => other,
+        }).to_owned()).collect();
+        self.view.drop_down(cx, ids!(thinking)).set_labels(cx, efforts);
+        self.view.drop_down(cx, ids!(thinking)).set_selected_item(cx, self.state.thinking);
         self.render_lines(cx);
         self.render_create(cx);
     }
     fn render_lines(&mut self, cx: &mut Cx) {
         let runs_on = match self.state.runtime() {
             Some(runtime) => crate::i18n::tr("Runs on this Mac with your {harness} login; usage counts against that account.").replace("{harness}", harness_label(&runtime)),
-            None if self.state.checking() => String::new(),
-            None => crate::i18n::tr("Sign in on this Mac first: run `claude login` or `codex login` in a terminal, then reopen this dialog.").into(),
+            None => crate::i18n::tr(self.state.unavailable().1).into(),
         };
         self.view.label(cx, ids!(runs_on)).set_text(cx, &runs_on);
     }

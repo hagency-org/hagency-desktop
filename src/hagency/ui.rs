@@ -599,8 +599,8 @@ fn user_error(error: &str) -> &str {
         "project_not_found" | "room_not_found" | "room_kind_mismatch" => {
             "This Project or Room is no longer available. Refresh the list."
         }
-        "device_authorization_required" | "local_access_required"
-        | "native_resume_missing" | "native_resume_revoked" => {
+        "native_resume_missing" | "native_resume_revoked" => "Reauthorize this device in the Agent panel.",
+        "device_authorization_required" | "local_access_required" => {
             "Your account authorization expired. Sign in again to continue."
         }
         value if value.contains('_') && !value.contains(' ') => {
@@ -4463,8 +4463,6 @@ impl Widget for HagencyPanel {
                                 | "matrix_authorization_required"
                                 | "matrix_sign_in_required"
                                 | "sign_in_required"
-                                | "native_resume_missing"
-                                | "native_resume_revoked"
                         );
                         self.view
                             .button(cx, ids!(login))

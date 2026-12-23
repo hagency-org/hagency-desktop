@@ -193,7 +193,16 @@ enum TokenWhoami {
     },
 }
 
-struct SdkTokens(Weak<Inner>);
+// Native device approval belongs to one open attempt. Background probes
+// using another token source cannot consume it, even on the same Service.
+struct SdkTokens(Weak<Inner>, Mutex<Option<std::time::Instant>>);
+impl SdkTokens {
+    fn approved(&self, consume: bool) -> bool {
+        let Ok(mut deadline) = self.1.lock() else { return false };
+        let until = if consume { deadline.take() } else { *deadline };
+        until.is_some_and(|t| std::time::Instant::now() < t)
+    }
+}
 fn source_error(code: &str) -> NativeError {
     NativeError {
         status: if code == "matrix_authorization_unavailable" {503} else {401},
@@ -267,16 +276,17 @@ fn matrix_proof_deadline() -> tokio::time::Instant {
 impl MatrixTokenSource for SdkTokens {
     fn permits_explicit_reenrollment(&self) -> bool {
         self.0.upgrade().is_some_and(|inner| {
-            inner.explicit_reenrollment.load(std::sync::atomic::Ordering::Acquire)
+            (self.approved(false) || inner.explicit_reenrollment.load(std::sync::atomic::Ordering::Acquire))
                 && Service(inner).check().is_ok()
         })
     }
     fn consume_explicit_reenrollment(&self) -> bool {
         self.0.upgrade().is_some_and(|inner| {
             let service = Service(inner);
-            service.check().is_ok()
-                && service.0.explicit_reenrollment.swap(false, std::sync::atomic::Ordering::AcqRel)
-                && service.check().is_ok()
+            if service.check().is_err() { return false; }
+            let approved = self.approved(true);
+            let fresh = service.0.explicit_reenrollment.swap(false, std::sync::atomic::Ordering::AcqRel);
+            (approved || fresh) && service.check().is_ok()
         })
     }
     fn access_token(
@@ -648,6 +658,15 @@ impl Service {
         {
             return Err("matrix_account_changed".into());
         }
+        self.check_owner_session()
+    }
+
+    // Logout has already retired this service. Still require its exact SDK
+    // generation, device, owner and origin before any durable withdrawal.
+    fn check_owner_session(&self) -> Result<(), String> {
+        if self.0.epoch != crate::account_session::epoch() {
+            return Err("matrix_account_changed".into());
+        }
         let client = crate::sliding_sync::get_client().ok_or("matrix_sign_in_required")?;
         if self.0.client_revision != crate::sliding_sync::client_revision()
             || client.homeserver().as_str() != self.0.origin
@@ -681,7 +700,7 @@ impl Service {
             }
             Ok(_) => {
                 drop(checked);
-                self.shutdown().await;
+                self.suspend().await?;
                 Err("matrix_account_mismatch".into())
             }
             Err(error) => {
@@ -689,7 +708,7 @@ impl Service {
                 self.invalidate_token_proof();
                 if matrix_proof_ends_session(&error) {
                     drop(checked);
-                    self.shutdown().await;
+                    self.suspend().await?;
                 }
                 Err(error.code)
             }
@@ -963,7 +982,22 @@ impl Service {
         self.check()?;
         invited_agent_joined(&value, &agent, room)
     }
+    /// Only a confirmed native prompt may request a new device generation.
+    /// A hosted executor owns separate credentials and must recover in Hosting.
+    pub(crate) async fn reauthorize_device(&self, until: std::time::Instant) -> Result<(), String> {
+        self.verify_matrix(true).await?;
+        if self.daemon_home()?.is_some() {
+            return Err("owner_daemon_hosting_required".into());
+        }
+        self.native_owner_with_approval(Some(until)).await?;
+        self.check()
+    }
+
     async fn native_owner(&self) -> Result<NativeOwner, String> {
+        self.native_owner_with_approval(None).await
+    }
+
+    async fn native_owner_with_approval(&self, until: Option<std::time::Instant>) -> Result<NativeOwner, String> {
         // On macOS only the owner daemon executes (ADR-192). An account the
         // daemon does not host (another account is hosted, or hosting is not
         // set up) still opens its own root here for management requests such
@@ -981,14 +1015,15 @@ impl Service {
                 self.cleanup_unpublished_native_owner().await?;
                 self.check()?;
                 let selected = self.load_current_initialization().await?;
+                let source = Arc::new(SdkTokens(Arc::downgrade(&self.0), Mutex::new(until)));
                 let opened = if let Some(selection) = &selected {
                     selection.open_with_matrix_guarded(
                         self.root()?, &self.0.origin, &self.0.owner,
-                        Arc::new(SdkTokens(Arc::downgrade(&self.0))),
+                        source,
                         |owner| self.register_native_owner(owner).map_err(|code| source_error(&code)),
                     ).await
                 } else {
-                    self.open_current_owner().await
+                    self.open_current_owner(source).await
                 };
                 let owner = match opened {
                     Ok(owner) => owner,
@@ -1040,11 +1075,11 @@ impl Service {
         }
         Ok(native)
     }
-    async fn open_current_owner(&self) -> Result<NativeOwner, NativeError> {
+    async fn open_current_owner(&self, source: Arc<SdkTokens>) -> Result<NativeOwner, NativeError> {
         let root = self.root().map_err(|code| NativeError { status: 409, code })?;
         NativeOwner::open_with_matrix_guarded(
             root, &self.0.origin, &self.0.owner,
-            Arc::new(SdkTokens(Arc::downgrade(&self.0))),
+            source,
             |owner| self.register_native_owner(owner).map_err(|code| source_error(&code)),
         ).await
     }

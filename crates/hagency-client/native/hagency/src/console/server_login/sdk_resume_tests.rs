@@ -11,6 +11,16 @@ mod sdk_resume_tests {
         })
     }
 
+    fn assert_revocation(state: &std::path::Path, reason: &str) {
+        let history: Vec<Value> = serde_json::from_slice(
+            &std::fs::read(state.join("server-login-revocation-history.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["reason"], reason);
+        assert!(history[0]["unix_ms"].as_u64().unwrap() > 0);
+        assert_eq!(history[0].as_object().unwrap().len(), 2);
+    }
+
     fn count(records: &Arc<std::sync::Mutex<Vec<(String, Value)>>>, suffix: &str) -> usize {
         records
             .lock()
@@ -552,6 +562,11 @@ mod sdk_resume_tests {
                 value["state"],
                 if mode_value == 9 { "revoked" } else { "active" }
             );
+            if mode_value == 9 {
+                assert_revocation(&state, "device_proof_rejected");
+            } else {
+                assert!(!state.join("server-login-revocation-history.json").exists());
+            }
             task.abort();
         }
     }
@@ -606,6 +621,7 @@ mod sdk_resume_tests {
             "tombstone precedes revoke RPC"
         );
         native.shutdown().await;
+        assert_revocation(&state, "owner_shutdown");
         drop(native);
         let next = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", source()).await;
         assert_eq!(next.err().unwrap().code, "native_resume_revoked");
@@ -614,11 +630,12 @@ mod sdk_resume_tests {
     }
 
     #[tokio::test]
-    async fn sdk_only_explicit_new_signin_can_replace_a_durable_logout() {
+    async fn sdk_device_replacement_requires_consent_and_reuses_the_current_matrix_session() {
         let (origin, records, task) = fixture("@owner:test", None).await;
         let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
         let state = root.path().join("state");
-        let native = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", source())
+        let sdk = source();
+        let native = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", sdk.clone())
             .await
             .unwrap();
         native.shutdown_checked().await.unwrap();
@@ -628,20 +645,23 @@ mod sdk_resume_tests {
             "saved and live native session queue one original revoke"
         );
         drop(native);
-        let restored = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", source())
+        let restored = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", sdk.clone())
             .await
             .err()
             .unwrap();
         assert_eq!(restored.code, "native_resume_revoked");
         assert_eq!(count(&records, "/devices"), 1);
+        let approved = Arc::new(ExplicitSignIn(sdk.clone(), AtomicBool::new(true)));
         let fresh = NativeOwner::open_with_matrix(
             &state,
             &origin,
             "@owner:test",
-            Arc::new(ExplicitSignIn(source(), AtomicBool::new(true))),
+            approved.clone(),
         )
         .await
         .unwrap();
+        assert!(!approved.permits_explicit_reenrollment());
+        assert_eq!(sdk.refreshes.load(Ordering::Acquire), 0);
         assert_eq!(count(&records, "/devices"), 2);
         assert_eq!(count(&records, "/sessions/pasion"), 2);
         let history = records.lock().unwrap().clone();
@@ -773,6 +793,7 @@ mod sdk_resume_tests {
             0,
             "saved-account logout performs no network call"
         );
+        assert_revocation(&state, "saved_account_logout");
         let pending: Value = serde_json::from_slice(
             &std::fs::read(state.join("server-login-revocations.json")).unwrap(),
         )

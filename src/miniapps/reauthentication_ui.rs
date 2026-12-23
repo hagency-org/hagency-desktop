@@ -1,9 +1,10 @@
 //! Current-account confirmation is native. A mini app cannot choose an identity
 //! or trigger account/logout changes by supplying an approval argument.
 use super::*;
-use crate::host::hagency::reauthentication::{ReauthenticationConsent, SERVICE};
+use crate::host::hagency::reauthentication::{ReauthenticationConsent, Recovery, SERVICE};
 pub(super) struct ReauthenticationPrompt {
     consent: ReauthenticationConsent,
+    pin: crate::matrix_context::SessionPin,
     reply: (usize, u64),
 }
 impl MiniAppsPanel {
@@ -25,7 +26,11 @@ impl MiniAppsPanel {
         let host = self.hagency.as_ref().ok_or("management_session_required")?;
         let lease = self.lease.clone().ok_or("management_session_required")?;
         let consent = host.reauthentication_consent(lease, args)?;
-        self.reauthentication = Some(ReauthenticationPrompt { consent, reply });
+        let pin = crate::sliding_sync::get_client().as_ref()
+            .and_then(crate::matrix_context::SessionPin::capture)
+            .filter(|pin| pin.is_current() && pin.owner().as_str() == consent.account())
+            .ok_or("management_scope_changed")?;
+        self.reauthentication = Some(ReauthenticationPrompt { consent, pin, reply });
         self.present_reauthentication(cx);
         self.request_confirmation_redraw(cx);
         Ok(())
@@ -36,6 +41,13 @@ impl MiniAppsPanel {
             .view(cx, ids!(account_confirmation))
             .set_visible(cx, visible);
         if let Some(prompt) = &self.reauthentication {
+            let (title, hint) = match prompt.consent.recovery {
+                Recovery::Device => ("Reauthorize device", "Use your current Matrix session to authorize this device for Agent management. This replaces its previous device credential and keeps your chats and saved requests."),
+                Recovery::Matrix => ("Sign in again", "Your Matrix session needs a new sign-in. Continue with the same account to restore Agent access."),
+            };
+            self.view.widget(cx, ids!(account_confirmation.sheet_scroll.title)).set_text(cx, crate::i18n::tr(title));
+            self.view.label(cx, ids!(account_confirmation.sheet_scroll.hint)).set_text(cx, crate::i18n::tr(hint));
+            self.view.button(cx, ids!(account_confirmation.buttons.confirm)).set_text(cx, crate::i18n::tr(title));
             self.view
                 .label(cx, ids!(account_confirmation.sheet_scroll.account))
                 .set_text(cx, prompt.consent.account());
@@ -50,18 +62,30 @@ impl MiniAppsPanel {
         self.present_reauthentication(cx);
         self.show_approval(cx);
         self.view.view(cx, ids!(app_content)).set_visible(cx, true);
-        let outcome = decide(approved, || prompt.consent.accept());
+        let outcome = decide(approved, || {
+            if !prompt.pin.is_current() { return Err("management_scope_changed".into()); }
+            prompt.consent.confirm()
+        });
+        let (heap, id) = prompt.reply;
         match outcome {
-            Ok(action) => {
-                let response = if action.is_some() {
-                    r#"{"state":"signing_in"}"#
-                } else {
-                    r#"{"state":"cancelled"}"#
-                };
-                splash_host_respond(cx, prompt.reply.0, prompt.reply.1, Ok(response));
-                if let Some(action) = action {
-                    cx.action(action);
-                }
+            Ok(None) => {
+                splash_host_respond(cx, heap, id, Ok(r#"{"state":"cancelled"}"#));
+            }
+            Ok(Some(Recovery::Matrix)) => {
+                splash_host_respond(cx, heap, id, Ok(r#"{"state":"signing_in"}"#));
+                cx.action(crate::accounts::AccountAction::Reauthenticate);
+            }
+            Ok(Some(Recovery::Device)) => {
+                let (tx, receiver) = mpsc::sync_channel(1);
+                crate::sliding_sync::spawn_async_task(async move {
+                    let result = prompt.consent.restore_device(prompt.pin).await;
+                    let _ = tx.try_send(ServiceEvent::Complete(result));
+                    SignalToUI::set_ui_signal();
+                });
+                self.pending.push(Pending {
+                    reply: Some((heap, id)), target: None, receiver,
+                    started: Instant::now(), turn: false, navigation: None,
+                });
             }
             Err(error) => {
                 splash_host_respond(cx, prompt.reply.0, prompt.reply.1, Err(&error));
@@ -102,8 +126,8 @@ impl MiniAppsPanel {
 }
 fn decide(
     approved: bool,
-    confirm: impl FnOnce() -> Result<crate::accounts::AccountAction, String>,
-) -> Result<Option<crate::accounts::AccountAction>, String> {
+    confirm: impl FnOnce() -> Result<Recovery, String>,
+) -> Result<Option<Recovery>, String> {
     if approved {
         confirm().map(Some)
     } else {
@@ -125,10 +149,10 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let action = decide(true, || Ok(crate::accounts::AccountAction::Reauthenticate)).unwrap();
+        let action = decide(true, || Ok(Recovery::Device)).unwrap();
         assert!(matches!(
             action,
-            Some(crate::accounts::AccountAction::Reauthenticate)
+            Some(Recovery::Device)
         ));
         assert!(decide(true, || Err("management_scope_changed".into())).is_err());
     }
@@ -170,7 +194,7 @@ mod tests {
             panel
                 .view
                 .button(&cx, ids!(account_confirmation.buttons.confirm))
-                .set_text(&mut cx, crate::i18n::text_for(language, "Sign in again"));
+                .set_text(&mut cx, crate::i18n::text_for(language, "Reauthorize device"));
             let pass = DrawPass::new(&mut cx);
             pass.set_size(&mut cx, dvec2(width, height));
             let mut list = DrawList2d::new(&mut cx);

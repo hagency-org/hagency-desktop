@@ -20,7 +20,7 @@ fn host_and_lease() -> (Host, Lease) {
         identity,
         epoch: crate::account_session::epoch(),
         retired: AtomicBool::new(false),
-        reauthentication_required: AtomicBool::new(false),
+        recovery: Default::default(),
         initialising: Default::default(),
         manager: Default::default(),
         grant_access: Default::default(),

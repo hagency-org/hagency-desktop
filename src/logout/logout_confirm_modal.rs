@@ -3,7 +3,6 @@ use std::sync::Arc;
 use makepad_widgets::*;
 use tokio::sync::Notify;
 use crate::home::home_screen::effective_is_desktop;
-use crate::sliding_sync::{submit_async_request, MatrixRequest};
 use super::logout_state_machine::is_logout_past_point_of_no_return;
 
 script_mod! {
@@ -164,6 +163,11 @@ impl WidgetMatchEvent for LogoutConfirmModal {
                 self.reset_state(cx);
                 return;
             } else {
+                if !super::logout_state_machine::request_logout(effective_is_desktop(cx)) {
+                    cx.action(LogoutConfirmModalAction::Close { successful: false, was_internal: true });
+                    self.reset_state(cx);
+                    return;
+                }
                 self.set_message(cx, "Waiting for logout...");
                 confirm_button.set_enabled(cx, false);
 
@@ -173,7 +177,6 @@ impl WidgetMatchEvent for LogoutConfirmModal {
                 self.running_epoch = Some(crate::account_session::epoch());
                 cancel_button.set_enabled(cx, false);
 
-                submit_async_request(MatrixRequest::Logout { is_desktop: effective_is_desktop(cx) });
                 needs_redraw = true;
             }
         }

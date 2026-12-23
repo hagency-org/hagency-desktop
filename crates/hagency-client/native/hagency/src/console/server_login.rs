@@ -21,6 +21,7 @@ mod profiles;
 mod proof_clock;
 use proof_clock::{ProofClock, Sent};
 pub(super) use proof_clock::server_date_ms;
+mod revocation_log;
 mod sdk_resume;
 mod shared_matrix;
 mod room_binding;
@@ -908,7 +909,7 @@ impl ServerLogin {
         let shared = session.matrix_source.is_some();
         if shared {
             // A later resume must not race an explicit or terminal revocation.
-            if self.sdk_resume.revoke(Some(&session.token)).is_err() {
+            if self.sdk_resume.revoke(Some(&session.token), revocation_log::Reason::SessionEnded).is_err() {
                 tracing::error!(
                     code = "native_logout_persistence_failed",
                     "Native session revocation could not be persisted"

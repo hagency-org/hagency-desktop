@@ -323,7 +323,7 @@ async fn retired_desktop_cannot_reuse_explicit_signin_permission() {
         .0
         .explicit_reenrollment
         .store(true, Ordering::Release);
-    let source = SdkTokens(Arc::downgrade(&f.service.0));
+    let source = SdkTokens(Arc::downgrade(&f.service.0), Mutex::new(None));
     f.service.retire();
     assert!(!source.permits_explicit_reenrollment());
     assert!(!source.consume_explicit_reenrollment());
@@ -333,7 +333,7 @@ async fn retired_desktop_cannot_reuse_explicit_signin_permission() {
 
 #[test]
 fn dropped_desktop_cannot_authorize_native_reenrollment() {
-    let source = SdkTokens(Weak::new());
+    let source = SdkTokens(Weak::new(), Mutex::new(None));
     assert!(!source.permits_explicit_reenrollment());
     assert!(!source.consume_explicit_reenrollment());
 }
@@ -998,7 +998,7 @@ mod management_whoami {
         inner.epoch = crate::account_session::epoch();
         inner.client_revision = crate::sliding_sync::client_revision();
         inner.device_id = client.device_id().map(ToOwned::to_owned);
-        let tokens = SdkTokens(Arc::downgrade(&fixture.service.0));
+        let tokens = SdkTokens(Arc::downgrade(&fixture.service.0), Mutex::new(None));
         (fixture, server, client, tokens)
     }
 
@@ -1006,6 +1006,50 @@ mod management_whoami {
         server.received_requests().await.unwrap().into_iter()
             .filter(|r| r.url.path() == WHOAMI)
             .map(|r| r.headers["authorization"].to_str().unwrap().to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn device_consent_is_one_shot_and_bound_to_the_current_sdk() {
+        const NAME: &str = "hagency::backend::retirement_tests::management_whoami::device_consent_is_one_shot_and_bound_to_the_current_sdk";
+        if isolated_case(NAME, "HAGENCY_DEVICE_CONSENT_CHILD") { return; }
+        let (fixture, _server, client, background) = setup().await;
+        let attempt = |seconds| SdkTokens(Arc::downgrade(&fixture.service.0), Mutex::new(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(seconds),
+        )));
+        let confirmed = attempt(60);
+        assert!(!background.permits_explicit_reenrollment());
+        assert!(!background.consume_explicit_reenrollment());
+        assert!(!attempt(0).consume_explicit_reenrollment());
+        assert!(confirmed.permits_explicit_reenrollment());
+        assert!(confirmed.consume_explicit_reenrollment());
+        assert!(!confirmed.consume_explicit_reenrollment());
+        let stale = attempt(60);
+        crate::sliding_sync::test_set_current_client(Some(client));
+        assert!(!stale.permits_explicit_reenrollment());
+        assert!(!stale.consume_explicit_reenrollment());
+        fixture.task.abort();
+        crate::sliding_sync::test_set_current_client(None);
+    }
+
+    #[tokio::test]
+    async fn failed_matrix_proof_retires_access_without_device_logout() {
+        const NAME: &str = "hagency::backend::retirement_tests::management_whoami::failed_matrix_proof_retires_access_without_device_logout";
+        if isolated_case(NAME, "HAGENCY_WHOAMI_RETIRE_CHILD") { return; }
+        for (status, body, code) in [
+            (200, json!({"user_id":"@other:test"}), "matrix_account_mismatch"),
+            (401, json!({"errcode":"M_UNKNOWN_TOKEN","error":"expired"}), "matrix_authorization_required"),
+        ] {
+            let (fixture, server, _client, _tokens) = setup().await;
+            Mock::given(method("GET")).and(path(WHOAMI))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .with_priority(1).mount(&server).await;
+            assert_eq!(fixture.service.verify_matrix(true).await.unwrap_err(), code);
+            assert!(fixture.service.0.retired.load(Ordering::Acquire));
+            assert!(!fixture.service.0.logout_requested.load(Ordering::Acquire));
+            assert_eq!(fixture.revocations.load(Ordering::Acquire), 0);
+            fixture.task.abort();
+        }
+        crate::sliding_sync::test_set_current_client(None);
     }
 
     #[tokio::test]

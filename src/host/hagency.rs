@@ -304,7 +304,7 @@ struct Inner {
     identity: InstanceId,
     epoch: u64,
     retired: AtomicBool,
-    reauthentication_required: AtomicBool,
+    recovery: Mutex<Option<reauthentication::Recovery>>,
     initialising: tokio::sync::Mutex<()>,
     manager: Mutex<Option<Arc<NativeManagement>>>,
     grant_access: Mutex<Option<::hagency::daemon::bridge::OwnerGrantAccess>>,
@@ -528,7 +528,7 @@ impl Host {
             identity: lease.identity().clone(),
             epoch: crate::account_session::epoch(),
             retired: AtomicBool::new(false),
-            reauthentication_required: AtomicBool::new(false),
+            recovery: Default::default(),
             initialising: Default::default(),
             manager: Default::default(),
             grant_access: Default::default(),
@@ -564,7 +564,7 @@ impl Host {
         }
     }
     pub(crate) fn take_reads(&self, old: &Lease) -> Option<SavedReads> {
-        if self.0.identity != *old.identity() || self.0.reauthentication_required.load(Ordering::Acquire) {
+        if self.0.identity != *old.identity() || self.0.recovery.lock().map_or(true, |r| r.is_some()) {
             return None;
         }
         let mut cache = self.0.read_cache.lock().ok()?;
@@ -640,7 +640,7 @@ impl Host {
                 permissions: permissions(lease),
             }, lease.expires())
             .await.map_err(|error| {self.note_reauthentication_error(&error);error})?;
-        self.0.reauthentication_required.store(false,Ordering::Release);
+        self.clear_recovery();
         #[cfg(feature = "resource-adoption")]
         let grant_access = if lease.authorize(&self.0.identity.account, grants::REVIEW_GRANT, None).is_ok() {
             // Read the actual adopted inventory before enabling native consent.

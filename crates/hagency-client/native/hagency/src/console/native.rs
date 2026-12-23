@@ -205,14 +205,13 @@ pub(in crate::console) fn matrix_source_lost(code: &str) -> bool {
     )
 }
 pub trait MatrixTokenSource: Send + Sync {
-    /// Trusted host provenance from a new explicit SDK sign-in. Restored SDK
-    /// sessions return false; this cannot resurrect issued runtime custody.
+    /// Trusted host provenance from explicit SDK sign-in or a native device
+    /// confirmation for this account. Session restoration alone grants nothing.
     fn permits_explicit_reenrollment(&self) -> bool {
         false
     }
-    /// Atomically consume the exact new-sign-in permission. The trusted host
-    /// must keep this separate from account validity and return true at most
-    /// once for that OAuth success. A read-only permission flag is insufficient.
+    /// Atomically consume the exact approval. The trusted host must keep it
+    /// separate from account validity and return true at most once per approval.
     fn consume_explicit_reenrollment(&self) -> bool {
         false
     }
