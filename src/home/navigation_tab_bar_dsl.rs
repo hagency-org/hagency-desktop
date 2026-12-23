@@ -230,11 +230,19 @@ script_mod! {
         Mobile := SolidView {
             new_batch: true flow: Right align: Align{y: 0.5}
             width: Fill height: (56 + mod.widgets.SAFE_INSET_PAD_BOTTOM)
-            padding: Inset{bottom: (mod.widgets.SAFE_INSET_PAD_BOTTOM)}
+            padding: Inset{
+                left: (mod.widgets.SAFE_INSET_PAD_LEFT),
+                right: (mod.widgets.SAFE_INSET_PAD_RIGHT),
+                bottom: (mod.widgets.SAFE_INSET_PAD_BOTTOM),
+            }
             draw_bg.color: mod.widgets.RINX_PAGE
             chats_tab := mod.widgets.MobileTabButton {
                 icon.draw_icon.svg: crate_resource("self://resources/icons/double_chat.svg")
                 label.text: #(crate::i18n::tr("Chats")) label.i18n_text: "Chats"
+            }
+            agents_tab := mod.widgets.MobileTabButton {
+                icon.draw_icon.svg: ICON_ROBOT
+                label.text: #(crate::i18n::tr("Agents")) label.i18n_text: "Agents"
             }
             contacts_tab := mod.widgets.MobileTabButton {icon.draw_icon.svg: ICON_PEOPLE label.text: #(crate::i18n::tr("Contacts")) label.i18n_text: "Contacts"}
             discover_tab := mod.widgets.MobileTabButton {icon.draw_icon.svg: ICON_GLOBE label.text: #(crate::i18n::tr("Discover")) label.i18n_text: "Discover"}

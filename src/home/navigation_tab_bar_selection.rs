@@ -38,6 +38,7 @@ impl NavigationTabBar {
         let update_palette = self.mobile_palette.as_ref() != Some(&palette);
         for (id, selected) in [
             (ids!(chats_tab), matches!(self.selected_tab, SelectedTab::Home | SelectedTab::Space {..})),
+            (ids!(agents_tab), self.selected_tab == SelectedTab::Agents),
             (ids!(contacts_tab), self.selected_tab == SelectedTab::Contacts),
             (ids!(discover_tab), matches!(self.selected_tab, SelectedTab::Discover | SelectedTab::AddRoom)),
             (ids!(me_tab), matches!(self.selected_tab, SelectedTab::Me | SelectedTab::Settings)),
@@ -45,7 +46,11 @@ impl NavigationTabBar {
             let button = self.view.navigation_bar_button(cx, id);
             button.set_selected(cx, selected);
             if update_palette && !button.is_empty() {
-                let color = if selected {
+                let alert_on_agents = id == ids!(agents_tab)
+                    && self.mobile_approval_alert.is_some_and(|(alert, _)| alert);
+                let color = if alert_on_agents {
+                    self.appearance.role("color.status.danger.foreground")
+                } else if selected {
                     self.appearance.accent
                 } else {
                     self.appearance.ink
@@ -54,6 +59,9 @@ impl NavigationTabBar {
                 script_apply_eval!(cx, icon, {draw_icon +: {color: #(color)}});
                 self.view.label(cx, &[id[0], id!(label)]).set_text_color(cx, color);
             }
+        }
+        if update_palette {
+            self.mobile_approval_alert = None;
         }
         self.mobile_palette = Some(palette);
     }
@@ -70,28 +78,63 @@ impl NavigationTabBar {
     }
 
     pub(super) fn apply_approval_alert_state(&mut self, cx: &mut Cx, alert: bool) {
-        // A dot also invites a first Agent; the rail item itself always shows.
-        let first_agent = crate::hagency::agent_presence::needs_first_agent();
+        // A dot also invites a first local Agent on platforms that host local Agents;
+        // on mobile-only platforms the dot reflects actionable pending approvals.
+        let first_agent = crate::hagency::ui::SUPPORTS_LOCAL_HOSTING
+            && crate::hagency::agent_presence::needs_first_agent();
+        let text = if alert || first_agent {
+            format!("{} ●", crate::i18n::tr("Agents"))
+        } else {
+            crate::i18n::tr("Agents").to_owned()
+        };
+        let mut changed = false;
+
+        // Desktop left-rail `agent_button` (created lazily by AdaptiveView).
         let label = self.view.label(cx, ids!(agent_button.label));
         let mut icon = self.view.icon(cx, ids!(agent_button.icon));
-        // AdaptiveView creates its desktop variant lazily; there is no Agent
-        // icon in the mobile variant. Retry after the desktop widgets exist.
         if label.is_empty() || icon.is_empty() {
             self.approval_alert = None;
-            return;
+        } else if self.approval_alert != Some(alert) || label.text() != text {
+            self.approval_alert = Some(alert);
+            // The rail is dark in the light theme (ink-on-accent), so the page ink
+            // vanished on it until hover; use the rail's own foreground instead.
+            let color = if alert {
+                self.appearance.role("color.status.danger.foreground")
+            } else {
+                self.appearance.nav_ink()
+            };
+            script_apply_eval!(cx, icon, {draw_icon +: {color: #(color)}});
+            label.set_text(cx, &text);
+            label.set_text_color(cx, color);
+            changed = true;
         }
-        let text = if alert || first_agent { format!("{} ●", crate::i18n::tr("Agents")) } else { crate::i18n::tr("Agents").to_owned() };
-        if self.approval_alert == Some(alert) && label.text() == text {
-            return;
+
+        // Mobile bottom-bar `agents_tab` (created lazily by AdaptiveView).
+        let mobile_label = self.view.label(cx, ids!(agents_tab.label));
+        let mut mobile_icon = self.view.icon(cx, ids!(agents_tab.icon));
+        let mobile_selected = self.selected_tab == SelectedTab::Agents;
+        if mobile_label.is_empty() || mobile_icon.is_empty() {
+            self.mobile_approval_alert = None;
+        } else if self.mobile_approval_alert != Some((alert, mobile_selected))
+            || mobile_label.text() != text
+        {
+            self.mobile_approval_alert = Some((alert, mobile_selected));
+            let color = if alert {
+                self.appearance.role("color.status.danger.foreground")
+            } else if mobile_selected {
+                self.appearance.accent
+            } else {
+                self.appearance.ink
+            };
+            script_apply_eval!(cx, mobile_icon, {draw_icon +: {color: #(color)}});
+            mobile_label.set_text(cx, &text);
+            mobile_label.set_text_color(cx, color);
+            changed = true;
         }
-        self.approval_alert = Some(alert);
-        // The rail is dark in the light theme (ink-on-accent), so the page ink
-        // vanished on it until hover; use the rail's own foreground instead.
-        let color = if alert { self.appearance.role("color.status.danger.foreground") } else { self.appearance.nav_ink() };
-        script_apply_eval!(cx, icon, {draw_icon +: {color: #(color)}});
-        label.set_text(cx, &text);
-        label.set_text_color(cx, color);
-        self.view.redraw(cx);
+
+        if changed {
+            self.view.redraw(cx);
+        }
     }
 
     /// Follows selections made elsewhere, re-login and view-mode changes.

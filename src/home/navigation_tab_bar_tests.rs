@@ -229,6 +229,79 @@ fn explore_rooms_keeps_chats_marked() {
         }
     }
 }
+fn draw_mobile_at(cx: &mut Cx, bar: &mut NavigationTabBar, width: f64) {
+    cx.redraw_all();
+    let size = dvec2(width, 800.0);
+    let pass = DrawPass::new(cx);
+    pass.set_size(cx, size);
+    let mut list = DrawList2d::new(cx);
+    let event = DrawEvent {redraw_all: true, ..DrawEvent::default()};
+    let mut draw = CxDraw::new(cx, &event);
+    let mut cx2d = Cx2d::new(&mut draw);
+    cx2d.begin_pass(&pass, None);
+    list.begin_always(&mut cx2d);
+    cx2d.begin_root_turtle(size, Layout::flow_down());
+    bar.draw_walk_all(&mut cx2d, &mut Scope::empty(), Walk {
+        width: Size::Fixed(width),
+        height: Size::Fit,
+        ..Walk::default()
+    });
+    cx2d.end_pass_sized_turtle();
+    list.end(&mut cx2d);
+    cx2d.end_pass(&pass);
+}
+
+#[test]
+fn mobile_bottom_bar_places_agents_second_fits_narrow_screens_and_syncs_alert() {
+    let _turn = crate::hagency::agent_presence::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    crate::hagency::agent_presence::set_has_agent(true);
+    let (mut cx, mut bar) = rail();
+    cx.display_context.screen_size = dvec2(390.0, 844.0);
+    bar.apply_view_mode(ViewModeOverride::ForceNarrow);
+    draw_mobile_at(&mut cx, &mut bar, 390.0);
+    assert_eq!(bar.view.active_variant(), Some(id!(Mobile)));
+
+    let mobile_tabs = [
+        (ids!(chats_tab), "Chats", SelectedTab::Home),
+        (ids!(agents_tab), "Agents", SelectedTab::Agents),
+        (ids!(contacts_tab), "Contacts", SelectedTab::Contacts),
+        (ids!(discover_tab), "Discover", SelectedTab::Discover),
+        (ids!(me_tab), "Me", SelectedTab::Me),
+    ];
+    let mut left = 0.0;
+    for (tab_id, english, expected_tab) in mobile_tabs {
+        let r = rect(&mut cx, &bar, tab_id);
+        assert!(r.size.x >= 60.0 && r.size.y >= 44.0, "{english} mobile touch target: {r:?}");
+        assert!(r.pos.x >= left - 0.5 && r.pos.x + r.size.x <= 390.5, "{english} fits 390pt bar: {r:?}");
+        left = r.pos.x + r.size.x;
+        assert_eq!(bar.view.label(&mut cx, &[tab_id[0], id!(label)]).text(), crate::i18n::tr(english));
+        let emitted = click(&mut cx, &mut bar, tab_id);
+        assert_eq!(
+            emits::<NavigationBarAction>(&emitted, |a| *a == NavigationBarAction::GoToTab(expected_tab.clone())),
+            1,
+            "{english} emits GoToTab({expected_tab:?})"
+        );
+    }
+
+    let select_agents = cx.capture_actions(|cx| cx.action(NavigationBarAction::TabSelected(SelectedTab::Agents)));
+    bar.handle_event(&mut cx, &Event::Actions(select_agents), &mut Scope::empty());
+    draw_mobile_at(&mut cx, &mut bar, 390.0);
+    assert!(selected(&mut cx, &bar, ids!(agents_tab)));
+    assert!(!selected(&mut cx, &bar, ids!(chats_tab)));
+    assert_eq!(bar.view.label(&mut cx, ids!(agents_tab.label)).borrow().unwrap().draw_text.color, bar.appearance.accent);
+
+    bar.apply_approval_alert_state(&mut cx, true);
+    assert!(bar.view.label(&mut cx, ids!(agents_tab.label)).text().ends_with('●'));
+    assert_eq!(
+        bar.view.label(&mut cx, ids!(agents_tab.label)).borrow().unwrap().draw_text.color,
+        bar.appearance.role("color.status.danger.foreground")
+    );
+    bar.apply_approval_alert_state(&mut cx, false);
+    assert!(!bar.view.label(&mut cx, ids!(agents_tab.label)).text().ends_with('●'));
+    assert_eq!(bar.view.label(&mut cx, ids!(agents_tab.label)).borrow().unwrap().draw_text.color, bar.appearance.accent);
+    crate::hagency::agent_presence::reset();
+}
+
 #[test]
 fn approval_alert_waits_for_the_agent_icon_and_reapplies_after_layout_and_theme_changes() {
     // The first-Agent hint also draws the dot; pin it off so only the approval alert is tested.
@@ -236,13 +309,26 @@ fn approval_alert_waits_for_the_agent_icon_and_reapplies_after_layout_and_theme_
     crate::hagency::agent_presence::set_has_agent(true);
     let (mut cx, mut bar) = rail();
     cx.with_vm(|vm| vm.bx.captured_errors = Some(Vec::new()));
+    // Before either AdaptiveView variant has drawn, both desktop and mobile icons are empty.
+    bar.apply_approval_alert_state(&mut cx, true);
+    assert_eq!(bar.approval_alert, None);
+    assert_eq!(bar.mobile_approval_alert, None);
+    assert!(cx.with_vm(|vm| vm.take_errors()).is_empty(), "missing icons must not invoke script evaluation");
+
     bar.apply_view_mode(ViewModeOverride::ForceNarrow);
-    draw(&mut cx, &mut bar);
+    draw_mobile_at(&mut cx, &mut bar, 390.0);
     assert_eq!(bar.view.active_variant(), Some(id!(Mobile)));
     assert!(bar.view.icon(&mut cx, ids!(agent_button.icon)).is_empty());
+    assert!(!bar.view.icon(&mut cx, ids!(agents_tab.icon)).is_empty());
     bar.apply_approval_alert_state(&mut cx, true);
-    assert_eq!(bar.approval_alert, None, "defer until the desktop rail exists");
-    assert!(cx.with_vm(|vm| vm.take_errors()).is_empty(), "missing icon must not invoke script evaluation");
+    assert_eq!(bar.approval_alert, None, "defer desktop state until the desktop rail exists");
+    assert_eq!(bar.mobile_approval_alert, Some((true, false)), "mobile Agents tab shows alert immediately");
+    assert!(bar.view.label(&mut cx, ids!(agents_tab.label)).text().ends_with('●'));
+    assert_eq!(
+        bar.view.label(&mut cx, ids!(agents_tab.label)).borrow().unwrap().draw_text.color,
+        bar.appearance.role("color.status.danger.foreground")
+    );
+    assert!(cx.with_vm(|vm| vm.take_errors()).is_empty(), "missing desktop icon must not invoke script evaluation");
 
     bar.apply_view_mode(ViewModeOverride::ForceWide);
     draw(&mut cx, &mut bar);
@@ -261,19 +347,22 @@ fn approval_alert_waits_for_the_agent_icon_and_reapplies_after_layout_and_theme_
     assert_eq!(label.borrow().unwrap().draw_text.color, bar.appearance.role("color.status.danger.foreground"));
 
     bar.apply_view_mode(ViewModeOverride::ForceNarrow);
-    draw(&mut cx, &mut bar);
+    draw_mobile_at(&mut cx, &mut bar, 390.0);
     bar.apply_approval_alert_state(&mut cx, true);
-    assert_eq!(bar.approval_alert, None, "mobile has no Agent rail icon");
+    assert!(bar.view.label(&mut cx, ids!(agents_tab.label)).text().ends_with('●'));
     bar.apply_view_mode(ViewModeOverride::ForceWide);
     draw(&mut cx, &mut bar);
     bar.apply_approval_alert_state(&mut cx, true);
     assert!(bar.view.label(&mut cx, ids!(agent_button.label)).text().ends_with('●'));
     bar.apply_approval_alert_state(&mut cx, false);
     assert!(!bar.view.label(&mut cx, ids!(agent_button.label)).text().ends_with('●'));
-    // An account known to have no Agent keeps the dot as a first-run invitation.
+    // An account known to have no Agent keeps the dot as a first-run invitation on desktop.
     crate::hagency::agent_presence::set_has_agent(false);
     bar.apply_approval_alert_state(&mut cx, false);
-    assert!(bar.view.label(&mut cx, ids!(agent_button.label)).text().ends_with('●'));
+    assert_eq!(
+        bar.view.label(&mut cx, ids!(agent_button.label)).text().ends_with('●'),
+        crate::hagency::ui::SUPPORTS_LOCAL_HOSTING
+    );
     crate::hagency::agent_presence::reset();
 }
 

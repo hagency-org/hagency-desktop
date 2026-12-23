@@ -3937,5 +3937,10 @@
   "Check that Claude Code, Codex, Octos or Antigravity is installed and can run on this Mac.": "请检查这台 Mac 是否已安装 Claude Code、Codex、Octos 或 Antigravity，并确认工具可以运行。",
   "No Claude Code, Codex, Octos or Antigravity login found": "未找到 Claude Code、Codex、Octos 或 Antigravity 登录或配置",
   "Sign in on this Mac first: run `claude login`, `codex login`, `octos init` or `agy login` in a terminal, then reopen this dialog.": "请先在这台 Mac 上完成登录或配置：在终端运行 `claude login`、`codex login`、`octos init` 或 `agy login`，然后重新打开此窗口。",
-  "Sign in to Claude Code, Codex, Octos or Antigravity on this Mac, then try again.": "请先在这台 Mac 上登录或配置 Claude Code、Codex、Octos 或 Antigravity，然后重试。"
+  "Sign in to Claude Code, Codex, Octos or Antigravity on this Mac, then try again.": "请先在这台 Mac 上登录或配置 Claude Code、Codex、Octos 或 Antigravity，然后重试。",
+  "Resource pools": "算力资源池",
+  "{count} pending approvals": "{count} 条待审批",
+  "No remote Agents yet. Mention a shared Agent in a project Room, or manage Agents running on your desktop devices here.": "暂无远程 Agent。你可以在项目房间中提及共享 Agent，或在此管理运行于你桌面设备上的 Agent。",
+  "Runs on an execution device under your account. Open details to manage rooms and limits.": "运行在你账号的执行设备上，可在详情页管理关联房间与权限额度。",
+  "Not assigned to an execution device yet.": "尚未分配执行设备。"
 }

@@ -9,7 +9,7 @@
 //! [`NavigationBarButton`](crate::shared::navigation_bar_button::NavigationBarButton)
 //! base widget, which provides hover and "selected" background animations.
 //!
-//! Mobile uses four persistent roots: Chats, Contacts, Discover, and Me.
+//! Mobile uses five persistent roots: Chats, Agents, Contacts, Discover, and Me.
 //! Room navigation pushes above these roots and preserves the selected tab.
 //!
 //! The order in Desktop view (vertically from top to bottom) is:
@@ -76,6 +76,7 @@ pub struct NavigationTabBar {
     #[rust] mobile_palette: Option<(WidgetUid, SelectedTab)>,
     /// Whether the Agent tab currently shows the pending-permission alert.
     #[rust] approval_alert: Option<bool>,
+    #[rust] mobile_approval_alert: Option<(bool, bool)>,
     #[rust] applied_tooltips_lang: Option<crate::i18n::Language>,
     #[rust] applied_tab_after_draw: Option<SelectedTab>,
 }
@@ -85,6 +86,7 @@ impl ScriptHook for NavigationTabBar {
         self.appearance = crate::theme::snapshot_for_vm(vm);
         self.mobile_palette = None;
         self.approval_alert = None;
+        self.mobile_approval_alert = None;
         self.applied_tooltips_lang = None;
         self.applied_tab_after_draw = None;
     }
@@ -99,6 +101,7 @@ impl ScriptHook for NavigationTabBar {
         vm.with_cx_mut(|cx| {
             self.apply_view_mode(cx.global::<crate::settings::app_preferences::AppPreferencesGlobal>().0.view_mode);
             self.mobile_palette = None;
+            self.mobile_approval_alert = None;
             self.apply_selected_tab(cx, None);
         });
     }
@@ -112,6 +115,7 @@ impl Widget for NavigationTabBar {
         if let Event::Actions(actions) = event {
             for (id, tab) in [
                 (ids!(chats_tab), SelectedTab::Home),
+                (ids!(agents_tab), SelectedTab::Agents),
                 (ids!(contacts_tab), SelectedTab::Contacts),
                 (ids!(discover_tab), SelectedTab::Discover),
                 (ids!(me_tab), SelectedTab::Me),
@@ -196,6 +200,7 @@ impl Widget for NavigationTabBar {
 pub enum SelectedTab {
     #[default]
     Home,
+    Agents,
     Contacts,
     Discover,
     Me,

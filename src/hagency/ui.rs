@@ -7,6 +7,15 @@ use super::provisioning::{AgentProvisioningAction, ProvisioningStage};
 use std::{collections::HashSet, time::Instant};
 use crate::sliding_sync::spawn_async_task;
 
+/// Mobile platforms (iOS, Android, HarmonyOS) do not bundle local CLI coding
+/// agents or a local `owner-daemon` hosting service; they manage remote/pooled
+/// Agents, Matrix project spaces, room bindings, approvals, and work reviews.
+pub const SUPPORTS_LOCAL_HOSTING: bool = cfg!(not(any(
+    target_os = "ios",
+    target_os = "android",
+    target_env = "ohos",
+)));
+
 /// `shared_workspace` is the project directory shown to the owner when the
 /// shared-workspace opt-in is selected; the service refuses the start when the
 /// saved directory is no longer that one.
@@ -725,13 +734,14 @@ script_mod! {
         popup_menu_position: PopupMenuPosition.BelowInput
         draw_text.text_style: theme.font_regular{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}
         popup_menu: RobrixSettingsPopupMenu {
-            width: 360
+            width: 320
             menu_item: RobrixSettingsPopupMenuItem {
                 height: 36
                 draw_text.text_style: theme.font_regular{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}
             }
         }
     }
+    let Check = CheckBox {width: Fill label_walk +: {width: Fill}}
     let Action = RobrixNeutralIconButton {height: 40 icon_walk: Walk{width: 0 height: 0} spacing: 0 padding: Inset{left: 14 right: 14 top: 0 bottom: 0}}
     let Primary = RobrixIconButton {height: 40 icon_walk: Walk{width: 0 height: 0} spacing: 0 padding: Inset{left: 14 right: 14 top: 0 bottom: 0}}
     let Danger = RobrixNegativeIconButton {height: 40 icon_walk: Walk{width: 0 height: 0} spacing: 0 padding: Inset{left: 14 right: 14 top: 0 bottom: 0}}
@@ -740,14 +750,14 @@ script_mod! {
     }
     let DeviceBadge = RoundedView {width: Fit height: 28 align: Align{y:0.5} padding: Inset{left: 10 right: 10 top: 0 bottom: 0}
         draw_bg +: {color: mod.widgets.RINX_HOVER border_radius: 8}
-        device_label := Label {width: Fit height: Fit padding: 0 draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_bold{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
+        device_label := Label {width: Fit height: Fit padding: 0 max_lines: 1 text_overflow: Ellipsis draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_bold{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
     }
     let Cards = PortalList {width: Fill height: Fill
         Card := RoundedView {width: Fill height: Fit flow: Right padding: 16 spacing: 16 margin: Inset{bottom: 12} align: Align{y: 0.5}
             draw_bg +: {color: mod.widgets.RINX_SURFACE border_color: mod.widgets.RINX_BORDER border_size: 1 border_radius: 8}
             View {width: Fill height: Fit flow: Down spacing: 6
                 title := Text {draw_text.text_style: theme.font_bold{font_size: (16 * mod.widgets.RINX_TEXT_SCALE)}}
-                badge_row := View {width: Fill height: Fit flow: Right spacing: 6
+                badge_row := View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 6
                     device_badge := DeviceBadge {visible: false}
                     runtime_badge := DeviceBadge {visible: false}
                 }
@@ -761,7 +771,7 @@ script_mod! {
             provisioning_spinner := PacedLoadingSpinner {width: 22 height: 22 draw_bg +: {color: mod.widgets.RINX_ACCENT stroke_width: 2.0}}
             View {width: Fill height: Fit flow: Down spacing: 6
                 title := Text {draw_text.text_style: theme.font_bold{font_size: (16 * mod.widgets.RINX_TEXT_SCALE)}}
-                badge_row := View {width: Fill height: Fit flow: Right spacing: 6
+                badge_row := View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 6
                     setup_badge := DeviceBadge {}
                     runtime_badge := DeviceBadge {}
                     model_badge := DeviceBadge {}
@@ -780,12 +790,30 @@ script_mod! {
     mod.widgets.HagencyPanel = #(HagencyPanel::register_widget(vm)) {
         ..mod.widgets.SolidView
         width: Fill height: Fill flow: Down padding: Inset{top: 16 left: 20 right: 0 bottom: 0} spacing: 12 draw_bg.color: mod.widgets.RINX_PAGE
-        View {width: Fill height: 40 margin: Inset{right: 20} spacing: 10 align: Align{y: 0.5}
+        header_bar := View {width: Fill height: 40 margin: Inset{right: 20} spacing: 10 align: Align{y: 0.5}
             back := RinxBackButton {visible: false}
-            heading := Text {text: #(crate::i18n::tr("Agent spaces")) i18n_text: "Agent spaces" draw_text.text_style: theme.font_bold{font_size: (16 * mod.widgets.RINX_TEXT_SCALE)}}
+            heading := Text {max_lines: 1 text_overflow: Ellipsis text: #(crate::i18n::tr("Agent spaces")) i18n_text: "Agent spaces" draw_text.text_style: theme.font_bold{font_size: (16 * mod.widgets.RINX_TEXT_SCALE)}}
             loading_status := PacedLoadingSpinner {visible: false width: 18 height: 18 draw_bg +: {color: mod.widgets.RINX_MUTED stroke_width: 2.0}}
             new_item := Primary {text: #(crate::i18n::tr("Create a space or room…")) i18n_text: "Create a space or room…"}
             refresh := Action {text: #(crate::i18n::tr("Refresh")) i18n_text: "Refresh"}
+        }
+        mobile_section_bar := View {visible: false width: Fill height: Fit margin: Inset{right: 20} flow: Down spacing: 8
+            View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
+                mobile_agents_tab := Action {text: #(crate::i18n::tr("Agents")) i18n_text: "Agents"}
+                mobile_projects_tab := Action {text: #(crate::i18n::tr("Agent spaces")) i18n_text: "Agent spaces"}
+                mobile_pools_tab := Action {text: #(crate::i18n::tr("Resource pools")) i18n_text: "Resource pools"}
+            }
+            mobile_approvals_banner := Section {visible: false width: Fill height: Fit padding: 12 spacing: 8
+                draw_bg +: {border_color: mod.widgets.RINX_DANGER_FG}
+                mobile_approvals_text := Text {draw_text +: {color: mod.widgets.RINX_DANGER_FG text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
+                View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
+                    mobile_review_approvals := Primary {text: #(crate::i18n::tr("View pending approvals")) i18n_text: "View pending approvals"}
+                    mobile_open_approval_rooms := Action {text: #(crate::i18n::tr("Approval rooms")) i18n_text: "Approval rooms"}
+                }
+            }
+        }
+        mobile_primary_bar := View {visible: false width: Fill height: Fit margin: Inset{right: 20}
+            mobile_new_item := Primary {width: Fill text: #(crate::i18n::tr("Create a space or room…")) i18n_text: "Create a space or room…"}
         }
         owner := Text {visible: false}
         status_holder := View {visible: false width: Fill height: Fit status := Text {width: Fill height: Fit visible: false}}
@@ -816,9 +844,9 @@ script_mod! {
                     agent_pending_details := Text {}
                     resume_agent_command := Action {text: #(crate::i18n::tr("Resume original Agent request")) i18n_text: "Resume original Agent request"}
                 }
-            agent_filter_bar := View {visible: false width: Fill height: 40 flow: Right spacing: 10 align: Align{y: 0.5}
+            agent_filter_bar := View {visible: false width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
                 agent_filter_summary := Text {draw_text.color: mod.widgets.RINX_MUTED}
-                agent_device_filter := Select {width: 180 labels: [#(crate::i18n::tr("This device")) #(crate::i18n::tr("All devices")) #(crate::i18n::tr("Other devices")) #(crate::i18n::tr("Retired"))] i18n_labels: ["This device" "All devices" "Other devices" "Retired"]}
+                agent_device_filter := Select {width: 160 labels: [#(crate::i18n::tr("This device")) #(crate::i18n::tr("All devices")) #(crate::i18n::tr("Other devices")) #(crate::i18n::tr("Retired"))] i18n_labels: ["This device" "All devices" "Other devices" "Retired"]}
             }
             project_list_holder := View {width: Fill height: Fill project_list := Cards {}}
             agent_list_holder := View {visible: false width: Fill height: Fill agent_list := Cards {}}
@@ -830,7 +858,7 @@ script_mod! {
             projects_page := View {width: Fill height: Fit flow: Down spacing: 10
                 View {visible: false width: 0 height: 0 projects := Select {labels: [#(crate::i18n::tr("Select a Project"))]}}
                 project_detail := View {visible: false width: Fill height: Fit flow: Down spacing: 10
-                    View {width: Fill height: 40 spacing: 8
+                    View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
                         overview_tab := Action {text: #(crate::i18n::tr("Overview")) i18n_text: "Overview"}
                         rooms_tab := Action {text: #(crate::i18n::tr("Rooms")) i18n_text: "Rooms"}
                         members_tab := Action {text: #(crate::i18n::tr("Members")) i18n_text: "Members"}
@@ -846,7 +874,7 @@ script_mod! {
                     new_room := Action {text: #(crate::i18n::tr("Add discussion Room")) i18n_text: "Add discussion Room"}
                     rooms := Select {labels: [#(crate::i18n::tr("Select a Room"))]}
                     room_details := Text {}
-                    View {width: Fill height: 40 spacing: 8
+                    View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
                         room_members := Action {text: #(crate::i18n::tr("Room members")) i18n_text: "Room members"}
                         open_room := Action {text: #(crate::i18n::tr("Open Room")) i18n_text: "Open Room"}
                     }
@@ -866,7 +894,7 @@ script_mod! {
                             save_creation_policy := Primary {text: #(crate::i18n::tr("Save Agent access permissions")) i18n_text: "Save Agent access permissions"}
                             Hr {width: Fill height: 1}
                             Text {text: #(crate::i18n::tr("Service availability")) i18n_text: "Service availability"}
-                            scope_pause := CheckBox {text: #(crate::i18n::tr("Pause Agent services in this Project or Room")) i18n_text: "Pause Agent services in this Project or Room"}
+                            scope_pause := Check {text: #(crate::i18n::tr("Pause Agent services in this Project or Room")) i18n_text: "Pause Agent services in this Project or Room"}
                             save_scope_pause := Primary {text: #(crate::i18n::tr("Apply service pause")) i18n_text: "Apply service pause"}
                             Text {text: #(crate::i18n::tr("Access permissions and service pause are separate. Resuming services does not change access permissions.")) i18n_text: "Access permissions and service pause are separate. Resuming services does not change access permissions." draw_text.color: mod.widgets.RINX_MUTED}
                         }
@@ -875,7 +903,7 @@ script_mod! {
                         members_heading := Text {text: #(crate::i18n::tr("Members")) i18n_text: "Members"}
                         members_note := Text {}
                         members_status := Text {}
-                        View {width: Fill height: 40 spacing: 8
+                        View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
                             refresh_members := Action {text: #(crate::i18n::tr("Refresh members")) i18n_text: "Refresh members"}
                             invite_member := Action {text: #(crate::i18n::tr("Invite to Space")) i18n_text: "Invite to Space" enabled: false}
                         }
@@ -896,7 +924,7 @@ script_mod! {
                     creation_source := Select {labels: [#(crate::i18n::tr("Create a new Space (default)")) #(crate::i18n::tr("Connect an existing Space"))]}
                     creation_name_holder := View {width: Fill height: Fit flow: Down spacing: 4 Text {text: #(crate::i18n::tr("Name")) i18n_text: "Name"} creation_name := Input {empty_text: "Project name"}}
                     project_encryption := View {visible: false width: Fill height: Fit flow: Down spacing: 4
-                        encrypt_project_room := CheckBox {text: #(crate::i18n::tr("End-to-end encryption")) i18n_text: "End-to-end encryption"}
+                        encrypt_project_room := Check {text: #(crate::i18n::tr("End-to-end encryption")) i18n_text: "End-to-end encryption"}
                         Text {text: #(crate::i18n::tr("Off by default: hosted agents only answer in unencrypted rooms.")) i18n_text: "Off by default: hosted agents only answer in unencrypted rooms."}
                     }
                     candidates_holder := View {visible: false width: Fill height: Fit flow: Down spacing: 4 Text {text: #(crate::i18n::tr("Space")) i18n_text: "Space"}
@@ -927,7 +955,7 @@ script_mod! {
                         Text {text: #(crate::i18n::tr("Coding agent")) i18n_text: "Coding agent"}
                         create_runtime_kind := Select {labels: ["Codex" "Claude Code" "Octos" "Antigravity"]}
                         create_provider_status := Text {draw_text.color: mod.widgets.RINX_MUTED}
-                        View {width: Fill height: Fit flow: Right spacing: 8
+                        View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
                             create_use_local_provider := Action {visible: false text: #(crate::i18n::tr("Connect my local account")) i18n_text: "Connect my local account"}
                             create_refresh_models := Action {text: #(crate::i18n::tr("Refresh available models")) i18n_text: "Refresh available models"}
                         }
@@ -936,14 +964,14 @@ script_mod! {
                         Text {text: #(crate::i18n::tr("Reasoning effort")) i18n_text: "Reasoning effort"}
                         create_effort := Select {labels: [#(crate::i18n::tr("Checking model choices…"))]}
                         create_web_search_holder := View {width: Fill height: Fit flow: Down spacing: 4
-                            create_web_search := CheckBox {active: true text: #(crate::i18n::tr("Live web search")) i18n_text: "Live web search"}
+                            create_web_search := Check {active: true text: #(crate::i18n::tr("Live web search")) i18n_text: "Live web search"}
                         }
                     }
                     create_agent := Primary {text: #(crate::i18n::tr("Create local agent")) i18n_text: "Create local agent"}
                     bind_agent := Primary {text: #(crate::i18n::tr("Bind selected existing Agent to Room")) i18n_text: "Bind selected existing Agent to Room"}
                 }
                 agent_detail := View {visible: false width: Fill height: Fit flow: Down spacing: 10
-                    View {width: Fill height: 40 spacing: 8
+                    View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
                         setup_tab := Action {text: #(crate::i18n::tr("Agent")) i18n_text: "Agent"}
                         model_tab := Action {text: #(crate::i18n::tr("Model & resources")) i18n_text: "Model & resources"}
                         policy_tab := Action {text: #(crate::i18n::tr("Limits")) i18n_text: "Limits"}
@@ -953,7 +981,7 @@ script_mod! {
                     configuration_refresh := Action {visible: false text: #(crate::i18n::tr("Refresh execution device environment")) i18n_text: "Refresh execution device environment"}
                     local_device_notice := Section {visible: false width: Fill height: Fit flow: Down spacing: 8
                         local_device_message := Text {}
-                        assignment_confirm := CheckBox {text: #(crate::i18n::tr("Switching devices stops the previous lease. Its configuration is not copied. Restore this owner's complete ledger and configure resources before running here.")) i18n_text: "Switching devices stops the previous lease. Its configuration is not copied. Restore this owner's complete ledger and configure resources before running here."}
+                        assignment_confirm := Check {text: #(crate::i18n::tr("Switching devices stops the previous lease. Its configuration is not copied. Restore this owner's complete ledger and configure resources before running here.")) i18n_text: "Switching devices stops the previous lease. Its configuration is not copied. Restore this owner's complete ledger and configure resources before running here."}
                         assign_current_device := Primary {text: #(crate::i18n::tr("Handle on this device")) i18n_text: "Handle on this device"}
                     }
                     setup_section := View {width: Fill height: Fit flow: Down spacing: 10
@@ -963,7 +991,7 @@ script_mod! {
                         Text {text: #(crate::i18n::tr("Execution device")) i18n_text: "Execution device"}
                         execution_badge := DeviceBadge {}
                         owner_direct_status := Text {}
-                        View {width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                        View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8 align: Align{y: 0.5}
                             ensure_owner_direct := Action {text: #(crate::i18n::tr("Set up / retry private chat")) i18n_text: "Set up / retry private chat"}
                             open_owner_direct := Action {visible: false text: #(crate::i18n::tr("Open private chat")) i18n_text: "Open private chat" enabled: false}
                             enable_owner_direct_encryption := Action {visible: false text: #(crate::i18n::tr("Turn on end-to-end encryption")) i18n_text: "Turn on end-to-end encryption"}
@@ -973,7 +1001,7 @@ script_mod! {
                             }
                         }
                     }
-                    View {width: Fill height: 40 spacing: 8
+                    View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
                         pause_agent := Action {text: #(crate::i18n::tr("Pause Agent")) i18n_text: "Pause Agent"}
                         resume_agent := Action {text: #(crate::i18n::tr("Resume Agent")) i18n_text: "Resume Agent"}
                         another_binding := Action {text: #(crate::i18n::tr("Add Room binding")) i18n_text: "Add Room binding"}
@@ -982,7 +1010,7 @@ script_mod! {
                     retirement_section := Section {visible: false width: Fill height: Fit padding: 12 spacing: 6
                     Text {text: #(crate::i18n::tr("Retire / remove Agent")) i18n_text: "Retire / remove Agent" draw_text.text_style: theme.font_bold{font_size: (13 * mod.widgets.RINX_TEXT_SCALE)}}
                     Text {text: #(crate::i18n::tr("Permanently stops this Agent in all Rooms and removes it from your active list. Its Matrix ID stays reserved for history.")) i18n_text: "Permanently stops this Agent in all Rooms and removes it from your active list. Its Matrix ID stays reserved for history." draw_text.color: mod.widgets.RINX_MUTED}
-                    retire_confirm := CheckBox {text: #(crate::i18n::tr("I confirm retirement stops every Room; this identity remains mine")) i18n_text: "I confirm retirement stops every Room; this identity remains mine"}
+                    retire_confirm := Check {text: #(crate::i18n::tr("I confirm retirement stops every Room; this identity remains mine")) i18n_text: "I confirm retirement stops every Room; this identity remains mine"}
                     retire_agent := Danger {text: #(crate::i18n::tr("Retire Agent permanently")) i18n_text: "Retire Agent permanently"}
                     }
                     policy_section := Section {visible: false width: Fill height: Fit flow: Down spacing: 8
@@ -1041,7 +1069,7 @@ script_mod! {
                         provider_status := Text {}
                         provider_controls := View {width: Fill height: Fit flow: Down spacing: 8
                             use_local_provider := Action {text: #(crate::i18n::tr("Connect my local account")) i18n_text: "Connect my local account"}
-                            View {width: Fill height: 40 spacing: 8
+                            View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
                                 provider_check := Action {text: #(crate::i18n::tr("Check local account")) i18n_text: "Check local account"}
                             }
                         }
@@ -1052,14 +1080,14 @@ script_mod! {
                         effort := Select {labels: [#(crate::i18n::tr("Checking model choices…"))]}
                         effort_note := Text {draw_text.color: mod.widgets.RINX_MUTED}
                         web_search_holder := View {width: Fill height: Fit flow: Down spacing: 4
-                            web_search := CheckBox {text: #(crate::i18n::tr("Live web search")) i18n_text: "Live web search"}
+                            web_search := Check {text: #(crate::i18n::tr("Live web search")) i18n_text: "Live web search"}
                             Text {text: #(crate::i18n::tr("Enabled by default. Save and restart the service to apply changes.")) i18n_text: "Enabled by default. Save and restart the service to apply changes." draw_text.color: mod.widgets.RINX_MUTED}
                         }
                         refresh_models := Action {text: #(crate::i18n::tr("Refresh available models")) i18n_text: "Refresh available models"}
                         advanced_toggle := Action {text: #(crate::i18n::tr("Advanced settings")) i18n_text: "Advanced settings" spacing: 6 icon_walk: Walk{width: 12 height: 12} draw_icon.svg: ICON_CHEVRON_RIGHT}
                         advanced_settings := View {visible: false width: Fill height: Fit flow: Down spacing: 8
                         Text {text: #(crate::i18n::tr("Local account")) i18n_text: "Local account"}
-                        View {width: Fill height: 40 spacing: 8
+                        View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
                             provider_advanced_check := Action {text: #(crate::i18n::tr("Check local account")) i18n_text: "Check local account"}
                             disconnect_provider := Action {visible: false text: #(crate::i18n::tr("Disconnect local account")) i18n_text: "Disconnect local account"}
                         }
@@ -1087,16 +1115,16 @@ script_mod! {
                         start_requirements := Text {draw_text.color: mod.widgets.RINX_MUTED}
                         service_advanced_toggle := Action {text: #(crate::i18n::tr("Advanced service options")) i18n_text: "Advanced service options" spacing: 6 icon_walk: Walk{width: 12 height: 12} draw_icon.svg: ICON_CHEVRON_RIGHT}
                         service_advanced := View {visible: false width: Fill height: Fit flow: Down spacing: 8
-                        takeover := CheckBox {text: #(crate::i18n::tr("Explicitly take over this Agent's device lease")) i18n_text: "Explicitly take over this Agent's device lease"}
-                        host_files := CheckBox {visible: false text: #(crate::i18n::tr("Enable this Room's scoped host files (list/read/create)")) i18n_text: "Enable this Room's scoped host files (list/read/create)"}
+                        takeover := Check {text: #(crate::i18n::tr("Explicitly take over this Agent's device lease")) i18n_text: "Explicitly take over this Agent's device lease"}
+                        host_files := Check {visible: false text: #(crate::i18n::tr("Enable this Room's scoped host files (list/read/create)")) i18n_text: "Enable this Room's scoped host files (list/read/create)"}
                         shared_workspace_path := Text {draw_text.color: mod.widgets.RINX_MUTED}
-                        shared_workspace := CheckBox {text: #(crate::i18n::tr("Allow this Agent to edit the selected workspace in all current and future connected Rooms")) i18n_text: "Allow this Agent to edit the selected workspace in all current and future connected Rooms"}
+                        shared_workspace := Check {text: #(crate::i18n::tr("Allow this Agent to edit the selected workspace in all current and future connected Rooms")) i18n_text: "Allow this Agent to edit the selected workspace in all current and future connected Rooms"}
                         Text {text: #(crate::i18n::tr("Codex and Octos; UTF-8 files up to 128 KiB. File changes require tool permissions and may require approval. Updates preserve mode bits but not extended attributes or ACLs; concurrent external edits may be overwritten.")) i18n_text: "Codex and Octos; UTF-8 files up to 128 KiB. File changes require tool permissions and may require approval. Updates preserve mode bits but not extended attributes or ACLs; concurrent external edits may be overwritten." draw_text.color: mod.widgets.RINX_MUTED}
                         }
                         }
                         runtime_model_settings := Text {draw_text.color: mod.widgets.RINX_MUTED}
                         runtime_restart_note := Text {visible: false text: #(crate::i18n::tr("Stop responding before changing start options, then start again.")) i18n_text: "Stop responding before changing start options, then start again." draw_text.color: mod.widgets.RINX_MUTED}
-                        View {width: Fill height: 40 spacing: 8
+                        View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
                             service_toggle := Primary {spacing: 6 icon_walk: Walk{width: 16 height: 16} draw_icon.svg: ICON_SERVICE_PLAY text: #(crate::i18n::tr("Checking…"))}
                             runtime_check := Action {text: #(crate::i18n::tr("Refresh status")) i18n_text: "Refresh status"}
                         }
@@ -1126,7 +1154,7 @@ script_mod! {
                         approval_feedback := Text {}
                         // Before the request text: a long command must not push
                         // the answer below the window.
-                        approval_actions := View {width: Fill height: 40 spacing: 8
+                        approval_actions := View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
                             approve := Action {text: #(crate::i18n::tr("Approve exact request once")) i18n_text: "Approve exact request once"}
                             reject := Danger {text: #(crate::i18n::tr("Reject request")) i18n_text: "Reject request"}
                         }
@@ -1148,12 +1176,12 @@ script_mod! {
                         open_binding_chat := Action {text: #(crate::i18n::tr("Open selected Room chat")) i18n_text: "Open selected Room chat"}
                         room_roster_check := Action {text: #(crate::i18n::tr("Agents in this Room")) i18n_text: "Agents in this Room"}
                         room_roster := Text {}
-                        room_service_actions := View {width: Fill height: 40 spacing: 8
+                        room_service_actions := View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
                             pause_binding := Action {text: #(crate::i18n::tr("Pause Room")) i18n_text: "Pause Room"}
                             resume_binding := Action {text: #(crate::i18n::tr("Resume Room")) i18n_text: "Resume Room"}
                         }
                         room_danger_heading := Text {text: #(crate::i18n::tr("Dangerous actions")) i18n_text: "Dangerous actions" draw_text.color: mod.widgets.RINX_MUTED}
-                        leave_confirm := CheckBox {text: #(crate::i18n::tr("I want this Agent to leave the selected Room")) i18n_text: "I want this Agent to leave the selected Room"}
+                        leave_confirm := Check {text: #(crate::i18n::tr("I want this Agent to leave the selected Room")) i18n_text: "I want this Agent to leave the selected Room"}
                         leave_binding := Danger {text: #(crate::i18n::tr("Leave this Room")) i18n_text: "Leave this Room"}
                     }
                     }
@@ -1169,6 +1197,16 @@ pub struct HagencyPanel {
     source: ScriptObjectRef,
     #[deref]
     view: View,
+    /// Set when mounted directly as the standalone Agents root page (e.g. mobile bottom tab),
+    /// exposing in-panel page switching between Agents, Agent spaces, and Resource pools.
+    #[live]
+    standalone_tabs: bool,
+    #[rust]
+    force_no_local_hosting: bool,
+    #[rust]
+    narrow_layout: bool,
+    #[rust]
+    applied_mobile_page_tab: Option<(u64, Page)>,
     #[rust]
     active: bool,
     #[rust]
@@ -1397,8 +1435,18 @@ impl HagencyPanel {
             self.view.view(cx,ids!(details_scroll)).set_scroll_pos(cx,dvec2(0.0,0.0));self.detail_scroll_key=key;
         }
     }
+    fn supports_local_hosting(&self) -> bool {
+        SUPPORTS_LOCAL_HOSTING && !self.force_no_local_hosting
+    }
+    fn agents_heading(&self) -> &'static str {
+        if self.supports_local_hosting() {
+            "Local agents"
+        } else {
+            "Agents"
+        }
+    }
     fn refresh_runtime_list(&mut self,cx:&mut Cx) {
-        if self.runtime_list_loading || !self.active || self.page!=Page::Agents || !self.view.view(cx,ids!(agent_list_holder)).visible() {return;}
+        if !self.supports_local_hosting() || self.runtime_list_loading || !self.active || self.page!=Page::Agents || !self.view.view(cx,ids!(agent_list_holder)).visible() {return;}
         let Ok(service)=Service::for_current() else {return;};
         if service.identity()!=self.identity {return;}
         let agents=self.agents.iter().filter(|a| !agent_is_retired(a) && agent_device_state(a,&self.current_device_id,&self.execution_devices,self.devices_loaded)==AgentDeviceState::Here).map(|a|string(a,"id").to_owned()).collect::<Vec<_>>();
@@ -1775,6 +1823,10 @@ impl HagencyPanel {
             .set_selected_item(cx, selected);
     }
     fn open_agent_create(&mut self, cx: &mut Cx, load_models: bool) {
+        if !self.supports_local_hosting() {
+            self.create_auto_probe = false;
+            return;
+        }
         self.view
             .view(cx, ids!(agent_list_holder))
             .set_visible(cx, false);
@@ -1895,6 +1947,10 @@ impl HagencyPanel {
     /// Check every local runtime's account at once; the first signed-in one,
     /// in the picker's order, is chosen when the ones before it have answered.
     fn probe_create_runtimes(&mut self, cx: &mut Cx) {
+        if !self.supports_local_hosting() {
+            self.create_auto_probe = false;
+            return;
+        }
         self.create_probe_request = nonce();
         self.create_probe_results = vec![None; CREATE_RUNTIMES.len()];
         let service = match Service::for_current() {
@@ -1977,11 +2033,19 @@ impl HagencyPanel {
         self.view.redraw(cx);
     }
     fn filtered_agent_indices(&self) -> Vec<usize> {
+        let local_hosting = self.supports_local_hosting();
         self.agents
             .iter()
             .enumerate()
             .filter_map(|(index, agent)| {
                 let retired = agent_is_retired(agent);
+                if !local_hosting {
+                    let keep = match self.agent_device_filter {
+                        3 => retired,
+                        _ => !retired,
+                    };
+                    return keep.then_some(index);
+                }
                 let here = agent_device_state(
                     agent,
                     &self.current_device_id,
@@ -2012,8 +2076,10 @@ impl HagencyPanel {
         else {script_apply_eval!(cx,toggle,{draw_icon.svg: mod.widgets.ICON_CHEVRON_RIGHT});}
     }
     fn render_model_advanced(&self, cx:&mut Cx) {
-        self.view.view(cx,ids!(advanced_settings)).set_visible(cx,self.model_advanced);
-        self.view.view(cx,ids!(provider_controls)).set_visible(cx,!self.provider_authenticated);
+        let local_hosting = self.supports_local_hosting();
+        self.view.button(cx,ids!(advanced_toggle)).set_visible(cx,local_hosting);
+        self.view.view(cx,ids!(advanced_settings)).set_visible(cx,local_hosting && self.model_advanced);
+        self.view.view(cx,ids!(provider_controls)).set_visible(cx,local_hosting && !self.provider_authenticated);
         let mut toggle=self.view.button(cx,ids!(advanced_toggle));
         if self.model_advanced {script_apply_eval!(cx,toggle,{draw_icon.svg: mod.widgets.ICON_CHEVRON_DOWN});}
         else {script_apply_eval!(cx,toggle,{draw_icon.svg: mod.widgets.ICON_CHEVRON_RIGHT});}
@@ -2172,6 +2238,10 @@ impl HagencyPanel {
             ids!(takeover),
             ids!(host_files),
             ids!(shared_workspace),
+            ids!(mobile_new_item),
+            ids!(mobile_agents_tab),
+            ids!(mobile_projects_tab),
+            ids!(mobile_pools_tab),
         ] {
             self.view.widget(cx, id).set_disabled(cx, busy);
         }
@@ -2179,7 +2249,7 @@ impl HagencyPanel {
     fn list_page(&self, cx: &mut Cx) {
         self.view.label(cx, ids!(heading)).set_text(
             cx,
-            crate::i18n::tr(if self.page == Page::Projects {"Agent spaces"} else {"Local agents"}),
+            crate::i18n::tr(if self.page == Page::Projects {"Agent spaces"} else {self.agents_heading()}),
         );
         self.view
             .view(cx, ids!(project_list_holder))
@@ -2452,14 +2522,22 @@ impl HagencyPanel {
     /// Reads where this account's local Agents run. A failed read keeps what
     /// was known.
     fn read_local_host(&mut self) {
+        if !self.supports_local_hosting() {
+            self.local_host = None;
+            return;
+        }
         if let Ok(host) = Service::for_current().and_then(|service| service.local_agent_host()) {
             self.local_host = Some(host);
         }
     }
     fn no_local_host(&self) -> Option<&'static str> {
+        if !self.supports_local_hosting() {
+            return None;
+        }
         no_local_host_text(self.local_host?)
     }
     fn sync_navigation(&mut self, cx: &mut Cx) {
+        let local_hosting = self.supports_local_hosting();
         self.render_owner_direct(cx);
         let selected_project_room = self.selected(cx, ids!(rooms), &self.rooms).is_some();
         for id in [ids!(room_members), ids!(open_room), ids!(room_permissions)] {self.view.button(cx, id).set_visible(cx, selected_project_room);}
@@ -2509,12 +2587,13 @@ impl HagencyPanel {
         self.view.button(cx, ids!(assign_current_device)).set_enabled(cx, assignable && !assigned_here && !self.busy && self.view.check_box(cx, ids!(assignment_confirm)).active(cx));
         // Moving an Agent to a computer that runs nothing for this account
         // would only strand it.
-        let assignable = assignable && no_host.is_none();
+        let assignable = local_hosting && assignable && no_host.is_none();
         self.view.check_box(cx, ids!(assignment_confirm)).set_visible(cx, assignable && !assigned_here);
         self.view.button(cx, ids!(assign_current_device)).set_visible(cx, assignable && !assigned_here);
         for id in [ids!(model_tab), ids!(policy_tab)] {self.view.button(cx, id).set_enabled(cx, (assigned_here || remote) && !self.busy);}
         self.sync_issue_watch(cx, assigned_here);
-        self.view.button(cx,ids!(runtime_tab)).set_enabled(cx,assigned_here && !self.busy);
+        self.view.button(cx,ids!(runtime_tab)).set_visible(cx,local_hosting);
+        self.view.button(cx,ids!(runtime_tab)).set_enabled(cx,local_hosting && assigned_here && !self.busy);
         self.view.drop_down(cx,ids!(policy_layer)).set_disabled(cx,remote || self.busy);
         self.view.button(cx,ids!(reset_policy)).set_visible(cx,!remote);
         self.view.button(cx,ids!(configuration_refresh)).set_enabled(cx,!self.busy);
@@ -2604,7 +2683,11 @@ impl HagencyPanel {
         let model_selected=self.selected(cx,ids!(model),&self.provider_models).is_some();
         self.view.button(cx, ids!(save_model)).set_enabled(cx, configurable && model_exact && self.provider_authenticated && !self.credential_ref.is_empty() && model_selected && !self.runtime_efforts.is_empty() && !self.busy);
         let policy_visible = self.view.view(cx, ids!(policy_section)).visible();
-        if !assigned_here && ((!remote && (self.view.view(cx, ids!(model_section)).visible() || self.view.view(cx, ids!(policy_section)).visible())) || self.view.view(cx, ids!(runtime_section)).visible()) {self.section(cx, ids!(setup_section));}
+        if (!local_hosting && self.view.view(cx, ids!(runtime_section)).visible())
+            || (!assigned_here && ((!remote && (self.view.view(cx, ids!(model_section)).visible() || self.view.view(cx, ids!(policy_section)).visible())) || self.view.view(cx, ids!(runtime_section)).visible()))
+        {
+            self.section(cx, ids!(setup_section));
+        }
         self.view.label(cx, ids!(runtime_chat_target)).set_text(cx, crate::i18n::tr("Automatically serves all connected Rooms, including Rooms added later."));
         let room_scoped = self.view.view(cx, ids!(setup_section)).visible();
         let setup_visible = self.view.view(cx, ids!(setup_section)).visible();
@@ -2657,12 +2740,57 @@ impl HagencyPanel {
             ] { self.view.label(cx,id).set_text(cx,crate::i18n::tr(text)); }
             self.view.view(cx,ids!(context_project_icon)).set_visible(cx,projects);
             self.view.view(cx,ids!(context_agent_icon)).set_visible(cx,!projects);
-            self.view.view(cx,ids!(list_intro)).set_visible(cx,projects || no_host.is_some());
-            self.view.label(cx,ids!(heading)).set_text(cx,crate::i18n::tr(if self.page==Page::Projects {"Agent spaces"} else {"Local agents"}));
-            self.view.button(cx,ids!(new_item)).set_text(cx,crate::i18n::tr(if self.page==Page::Projects {"Create a space or room…"} else {"New local agent"}));
+            let show_intro = if projects {
+                !self.narrow_layout || self.projects.is_empty()
+            } else {
+                local_hosting && no_host.is_some()
+            };
+            self.view.view(cx,ids!(list_intro)).set_visible(cx,show_intro);
+            self.view.label(cx,ids!(heading)).set_text(cx,crate::i18n::tr(if self.page==Page::Projects {"Agent spaces"} else {self.agents_heading()}));
+            let new_item_label = crate::i18n::tr(if self.page==Page::Projects {"Create a space or room…"} else {"New local agent"});
+            self.view.button(cx,ids!(new_item)).set_text(cx,new_item_label);
+            self.view.button(cx,ids!(mobile_new_item)).set_text(cx,new_item_label);
+        }
+        let show_mobile_sections = (self.standalone_tabs || !local_hosting) && !detail && !self.display_blocked;
+        self.view.view(cx, ids!(mobile_section_bar)).set_visible(cx, show_mobile_sections);
+        if show_mobile_sections {
+            if self.applied_mobile_page_tab != Some((theme_rev, self.page)) {
+                self.applied_mobile_page_tab = Some((theme_rev, self.page));
+                for (tab, page) in [
+                    (ids!(mobile_agents_tab), Page::Agents),
+                    (ids!(mobile_projects_tab), Page::Projects),
+                ] {
+                    let mut button = self.view.button(cx, tab);
+                    if self.page == page {
+                        script_apply_eval!(cx, button, {
+                            draw_bg +: {color: mod.widgets.RINX_ACCENT color_hover: mod.widgets.RINX_ACCENT_HOVER color_down: mod.widgets.RINX_ACCENT_DOWN}
+                            draw_text +: {color: mod.widgets.RINX_ON_ACCENT color_hover: mod.widgets.RINX_ON_ACCENT color_down: mod.widgets.RINX_ON_ACCENT}
+                        });
+                    } else {
+                        script_apply_eval!(cx, button, {
+                            draw_bg +: {color: mod.widgets.RINX_SURFACE color_hover: mod.widgets.RINX_HOVER color_down: mod.widgets.RINX_PRESSED}
+                            draw_text +: {color: mod.widgets.RINX_INK color_hover: mod.widgets.RINX_INK color_down: mod.widgets.RINX_INK}
+                        });
+                    }
+                }
+            }
+            let tool_approvals = crate::hagency::pending_approvals::total();
+            let pool_admissions = crate::hagency::pending_admissions::total();
+            let pending_total = tool_approvals + pool_admissions;
+            self.view.view(cx, ids!(mobile_approvals_banner)).set_visible(cx, pending_total > 0);
+            if pending_total > 0 {
+                self.view.label(cx, ids!(mobile_approvals_text)).set_text(
+                    cx,
+                    &crate::i18n::format("{count} pending approvals", &[("count", pending_total.to_string())]),
+                );
+                self.view
+                    .button(cx, ids!(mobile_open_approval_rooms))
+                    .set_visible(cx, cfg!(feature = "agent_chat") && tool_approvals > 0);
+            }
         }
         let show_agent_filter = !detail && self.page == Page::Agents && !self.agents.is_empty();
         self.view.view(cx, ids!(agent_filter_bar)).set_visible(cx, show_agent_filter);
+        self.view.drop_down(cx, ids!(agent_device_filter)).set_visible(cx, local_hosting);
         if show_agent_filter {
             let mut here_count = 0usize;
             let mut other_count = 0usize;
@@ -2713,9 +2841,13 @@ impl HagencyPanel {
             }
         }
         // A local Agent is offered only where one can run.
+        let can_create_new = !detail && (self.page == Page::Projects || (local_hosting && no_host.is_none()));
         self.view
             .button(cx, ids!(new_item))
-            .set_visible(cx, !detail && (self.page == Page::Projects || no_host.is_none()));
+            .set_visible(cx, can_create_new && !self.narrow_layout);
+        self.view
+            .view(cx, ids!(mobile_primary_bar))
+            .set_visible(cx, can_create_new && self.narrow_layout && !self.display_blocked);
         self.view.button(cx, ids!(refresh)).set_visible(cx, !detail);
         self.view.button(cx, ids!(back)).set_visible(cx, detail);
         if self.page == Page::Projects && self.view.view(cx, ids!(project_form)).visible() {
@@ -2787,10 +2919,7 @@ impl HagencyPanel {
         }
         false
     }
-    fn back_to_list(&mut self, cx: &mut Cx, actions: &Actions) -> bool {
-        if !self.view.button(cx, ids!(back)).clicked(actions) {
-            return false;
-        }
+    fn return_to_list_page(&mut self, cx: &mut Cx) {
         self.cancel_direct_retry(cx);
         self.cancel_read_retry(cx);
         self.wanted_project = None;
@@ -2799,6 +2928,12 @@ impl HagencyPanel {
         self.list_page(cx);
         self.refresh_runtime_list(cx);
         self.status(cx, "");
+    }
+    fn back_to_list(&mut self, cx: &mut Cx, actions: &Actions) -> bool {
+        if !self.view.button(cx, ids!(back)).clicked(actions) {
+            return false;
+        }
+        self.return_to_list_page(cx);
         true
     }
     fn section(&self, cx: &mut Cx, selected: &[LiveId]) {
@@ -2930,12 +3065,11 @@ impl HagencyPanel {
         }
         self.view.label(cx, ids!(heading)).set_text(
             cx,
-            crate::i18n::tr(if page == Page::Projects {"Agent spaces"} else {"Local agents"}),
+            crate::i18n::tr(if page == Page::Projects {"Agent spaces"} else {self.agents_heading()}),
         );
-        self.view.button(cx, ids!(new_item)).set_text(
-            cx,
-            crate::i18n::tr(if page == Page::Projects {"Create a space or room…"} else {"New local agent"}),
-        );
+        let new_item_label = crate::i18n::tr(if page == Page::Projects {"Create a space or room…"} else {"New local agent"});
+        self.view.button(cx, ids!(new_item)).set_text(cx, new_item_label);
+        self.view.button(cx, ids!(mobile_new_item)).set_text(cx, new_item_label);
         self.view
             .view(cx, ids!(projects_page))
             .set_visible(cx, page == Page::Projects);
@@ -3315,17 +3449,21 @@ impl HagencyPanel {
                 }
                 crate::hagency::agent_presence::set_has_agent(!self.agents.is_empty());
                 if !self.agent_filter_user_selected {
-                    let here_active = self.agents.iter().any(|a| {
-                        !agent_is_retired(a)
-                            && agent_device_state(a, &self.current_device_id, &self.execution_devices, self.devices_loaded)
-                                == AgentDeviceState::Here
-                    });
-                    let other_active = self.agents.iter().any(|a| {
-                        !agent_is_retired(a)
-                            && agent_device_state(a, &self.current_device_id, &self.execution_devices, self.devices_loaded)
-                                != AgentDeviceState::Here
-                    });
-                    self.agent_device_filter = if here_active || !other_active { 0 } else { 1 };
+                    if !self.supports_local_hosting() {
+                        self.agent_device_filter = 1;
+                    } else {
+                        let here_active = self.agents.iter().any(|a| {
+                            !agent_is_retired(a)
+                                && agent_device_state(a, &self.current_device_id, &self.execution_devices, self.devices_loaded)
+                                    == AgentDeviceState::Here
+                        });
+                        let other_active = self.agents.iter().any(|a| {
+                            !agent_is_retired(a)
+                                && agent_device_state(a, &self.current_device_id, &self.execution_devices, self.devices_loaded)
+                                    != AgentDeviceState::Here
+                        });
+                        self.agent_device_filter = if here_active || !other_active { 0 } else { 1 };
+                    }
                     self.view
                         .drop_down(cx, ids!(agent_device_filter))
                         .set_selected_item(cx, self.agent_device_filter);
@@ -4307,6 +4445,20 @@ impl Widget for HagencyPanel {
             }
             return;
         }
+        if !self.busy
+            && self.view.button(cx, ids!(back)).visible()
+            && (!self.standalone_tabs
+                || scope
+                    .data
+                    .get::<crate::app::AppState>()
+                    .is_some_and(|a| a.selected_tab == crate::home::navigation_tab_bar::SelectedTab::Agents))
+            && event.back_pressed()
+        {
+            self.return_to_list_page(cx);
+            self.sync_navigation(cx);
+            self.view.redraw(cx);
+            return;
+        }
         let Event::Actions(actions) = event else {
             return;
         };
@@ -4543,14 +4695,60 @@ impl Widget for HagencyPanel {
         if self.back_to_list(cx, actions) {
             return;
         }
-        if self.view.button(cx, ids!(new_item)).clicked(actions) {
+        if self.view.button(cx, ids!(mobile_agents_tab)).clicked(actions) {
+            if self.page != Page::Agents {
+                self.cancel_read_retry(cx);
+                self.set_page(cx, Page::Agents);
+                self.list_page(cx);
+                self.run(cx, Target::AgentJournal, Command::AgentCommands);
+            }
+            return;
+        }
+        if self.view.button(cx, ids!(mobile_projects_tab)).clicked(actions) {
+            if self.page != Page::Projects {
+                self.cancel_read_retry(cx);
+                self.set_page(cx, Page::Projects);
+                self.list_page(cx);
+                self.run(cx, Target::Journal, Command::Creations);
+            }
+            return;
+        }
+        if self.view.button(cx, ids!(mobile_pools_tab)).clicked(actions) {
+            cx.action(crate::octoscript_apps::MiniAppsAction::OpenAgent);
+            return;
+        }
+        if self.view.button(cx, ids!(mobile_review_approvals)).clicked(actions) {
+            if crate::hagency::pending_admissions::total() > 0 {
+                if let Some(owner) = crate::sliding_sync::current_user_id() {
+                    cx.action(crate::octoscript_apps::MiniAppsAction::ReviewOwnerApprovals { owner });
+                } else {
+                    cx.action(crate::octoscript_apps::MiniAppsAction::OpenAgent);
+                }
+            } else {
+                #[cfg(feature = "agent_chat")]
+                if crate::hagency::pending_approvals::total() > 0 {
+                    cx.action(crate::agent_chat::approval_inbox::ApprovalInboxAction::Open { project: None });
+                    return;
+                }
+                cx.action(crate::octoscript_apps::MiniAppsAction::OpenAgent);
+            }
+            return;
+        }
+        if self.view.button(cx, ids!(mobile_open_approval_rooms)).clicked(actions) {
+            #[cfg(feature = "agent_chat")]
+            cx.action(crate::agent_chat::approval_inbox::ApprovalInboxAction::Open { project: None });
+            return;
+        }
+        if self.view.button(cx, ids!(new_item)).clicked(actions)
+            || self.view.button(cx, ids!(mobile_new_item)).clicked(actions)
+        {
             self.cancel_read_retry(cx);
             self.reset_detail_scroll(cx);
             self.list_page(cx);
             if self.page == Page::Projects {
                 cx.action(HagencyAction::NewProject);
                 return;
-            } else if self.no_local_host().is_some() {
+            } else if !self.supports_local_hosting() || self.no_local_host().is_some() {
                 self.sync_navigation(cx);
                 return;
             } else {
@@ -5490,7 +5688,45 @@ impl Widget for HagencyPanel {
         }
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let available_width = cx.peek_walk_turtle(walk).size.x;
+        let narrow = available_width > 0.0 && available_width < 520.0;
+        self.narrow_layout = narrow;
+        let side_pad = if narrow { 12.0 } else { 20.0 };
+        self.view.layout.padding = Inset {
+            top: if narrow { 12.0 } else { 16.0 },
+            left: side_pad,
+            right: 0.0,
+            bottom: 0.0,
+        };
+        self.view.layout.spacing = if narrow { 10.0 } else { 12.0 };
+        for id in [ids!(header_bar), ids!(mobile_section_bar), ids!(mobile_primary_bar)] {
+            if let Some(mut bar) = self.view.view(cx, id).borrow_mut() {
+                bar.walk.margin.right = side_pad;
+            }
+        }
+        if let Some(mut lists_pane) = self.view.view(cx, ids!(lists_pane)).borrow_mut() {
+            lists_pane.walk.margin.right = side_pad;
+            lists_pane.walk.margin.bottom = if narrow { 12.0 } else { 16.0 };
+        }
+        if let Some(mut filter_bar) = self.view.view(cx, ids!(agent_filter_bar)).borrow_mut() {
+            filter_bar.layout.flow = if narrow { Flow::Down } else { Flow::right() };
+            filter_bar.layout.align = Align { x: 0.0, y: if narrow { 0.0 } else { 0.5 } };
+        }
+        if let Some(mut details_scroll) = self.view.view(cx, ids!(details_scroll)).borrow_mut() {
+            details_scroll.layout.padding.right = side_pad;
+            details_scroll.layout.padding.bottom = 16.0;
+        }
         self.sync_navigation(cx);
+        let local_hosting = self.supports_local_hosting();
+        let apply_card_layout = |row: &WidgetRef| {
+            if let Some(mut card) = row.borrow_mut::<View>() {
+                let pad = if narrow { 12.0 } else { 16.0 };
+                card.layout.flow = if narrow { Flow::Down } else { Flow::right() };
+                card.layout.padding = Inset { top: pad, right: pad, bottom: pad, left: pad };
+                card.layout.spacing = if narrow { 10.0 } else { 16.0 };
+                card.layout.align = Align { x: 0.0, y: if narrow { 0.0 } else { 0.5 } };
+            }
+        };
         while let Some(step) = self.view.draw_walk(cx, scope, walk).step() {
             let is_members =
                 step.widget_uid() == self.view.portal_list(cx, ids!(members_list)).widget_uid();
@@ -5503,6 +5739,10 @@ impl Widget for HagencyPanel {
                 while let Some(index)=list.next_visible_item(cx) {
                     let Some(binding)=rooms.get(index) else {list.item(cx,index,if index==0 && rooms.is_empty() {id!(Empty)} else {id!(Filler)}).draw_all(cx,scope);continue;};
                     let row=list.item(cx,index,id!(Room));
+                    if let Some(mut room_view) = row.borrow_mut::<View>() {
+                        room_view.layout.flow = if narrow { Flow::Down } else { Flow::right() };
+                        room_view.layout.align = Align { x: 0.0, y: if narrow { 0.0 } else { 0.5 } };
+                    }
                     self.service_row_targets.insert(row.widget_uid(),(self.agent(cx).unwrap_or_default(),string(binding,"id").into()));
                     let name=self.binding_label(cx,binding);
                     row.label(cx,ids!(room_name)).set_text(cx,&name);
@@ -5573,6 +5813,7 @@ impl Widget for HagencyPanel {
             while let Some(index) = list.next_visible_item(cx) {
                 if let Some(setup) = setups.get(index) {
                     let row = list.item(cx, index, id!(Provisioning));
+                    apply_card_layout(&row);
                     draw_provisioning_card(cx, &row, setup);
                     row.draw_all(cx, scope);
                     continue;
@@ -5589,6 +5830,12 @@ impl Widget for HagencyPanel {
                             cx,
                             crate::i18n::tr(if self.page == Page::Projects {
                                 "No Agent spaces yet. Choose Agent space in the creation wizard to get started."
+                            } else if !local_hosting && self.agents_loaded && !self.agents_loading {
+                                if !self.agents.is_empty() && self.agent_device_filter == 3 {
+                                    "No retired Agents."
+                                } else {
+                                    "No remote Agents yet. Mention a shared Agent in a project Room, or manage Agents running on your desktop devices here."
+                                }
                             } else if !self.agents.is_empty() && self.agent_device_filter == 0 {
                                 "No active local Agents on this device yet. Create one or switch the filter above."
                             } else if !self.agents.is_empty() && self.agent_device_filter == 1 {
@@ -5606,6 +5853,7 @@ impl Widget for HagencyPanel {
                     continue;
                 };
                 let row = list.item(cx, index, id!(Card));
+                apply_card_layout(&row);
                 let title = if self.page == Page::Projects {
                     string(value, "name")
                 } else {
@@ -5633,10 +5881,18 @@ impl Widget for HagencyPanel {
                     crate::i18n::tr("Setting up…").to_owned()
                 } else {
                     match agent_device_state(value,&self.current_device_id,&self.execution_devices,self.devices_loaded) {
-                        AgentDeviceState::Here=>runtime_service_description(self.runtime_list.get(string(value,"id")),string(value,"id")),
-                        AgentDeviceState::Other=>crate::i18n::tr("Runs on another device under your account. Open details to move it here.").to_owned(),
+                        AgentDeviceState::Here if local_hosting=>runtime_service_description(self.runtime_list.get(string(value,"id")),string(value,"id")),
+                        AgentDeviceState::Other | AgentDeviceState::Here=>crate::i18n::tr(if local_hosting {
+                            "Runs on another device under your account. Open details to move it here."
+                        } else {
+                            "Runs on an execution device under your account. Open details to manage rooms and limits."
+                        }).to_owned(),
                         AgentDeviceState::Checking=>crate::i18n::tr("Checking execution device…").to_owned(),
-                        _=>crate::i18n::tr("Open details to assign this device.").to_owned(),
+                        _=>crate::i18n::tr(if local_hosting {
+                            "Open details to assign this device."
+                        } else {
+                            "Not assigned to an execution device yet."
+                        }).to_owned(),
                     }
                 };
                 let retired = self.page == Page::Agents && agent_is_retired(value);
@@ -5656,14 +5912,14 @@ impl Widget for HagencyPanel {
                     } else {
                         badge.label(cx, ids!(device_label)).set_text(cx, &badge_text);
                     }
-                    let runtime=row.view(cx,ids!(runtime_badge));runtime.set_visible(cx,state==AgentDeviceState::Here && !retired);
+                    let runtime=row.view(cx,ids!(runtime_badge));runtime.set_visible(cx,local_hosting && state==AgentDeviceState::Here && !retired);
                     let label=runtime_list_label(self.runtime_list.get(string(value,"id")),string(value,"id"));
                     let badge=if label.starts_with("Not running") {"Not running"} else if label.starts_with("Running") || label.starts_with("Processing") {"Running"} else if label.starts_with("Service enabled") {"Enabled"} else if label.starts_with("Starting") {"Starting…"} else if label.starts_with("Checking") {"Checking…"} else if label=="Waiting for the previous runtime lease to be released…" {"Waiting for lease"} else {"Needs attention"};
                     runtime.label(cx,ids!(device_label)).set_text(cx,crate::i18n::tr(badge));
                 }
                 self.agent_card_targets.insert(row.widget_uid(),string(value,"id").into());
                 let control=row.button(cx,ids!(service_control));
-                let here=self.page==Page::Agents && !retired && agent_device_state(value,&self.current_device_id,&self.execution_devices,self.devices_loaded)==AgentDeviceState::Here;
+                let here=local_hosting && self.page==Page::Agents && !retired && agent_device_state(value,&self.current_device_id,&self.execution_devices,self.devices_loaded)==AgentDeviceState::Here;
                 control.set_visible(cx,here);
                 let status=self.runtime_list.get(string(value,"id")).and_then(|r|r.as_ref().ok());
                 let enabled=status.is_some_and(|v|service_enabled(v));
@@ -5846,7 +6102,10 @@ impl HagencyPanelRef {
                 panel.set_page(cx, Page::Agents);
                 if let HagencyAction::AgentRun {agent_id,binding_id}=action {panel.wanted_agent=Some(agent_id.clone()); panel.wanted_run=Some((agent_id.clone(),binding_id.clone()));}
                 if let HagencyAction::OpenAgent {agent_id}=action {panel.wanted_agent=Some(agent_id.clone());}
-                if matches!(action, HagencyAction::NewAgent { .. }) && panel.no_local_host().is_none() {
+                if matches!(action, HagencyAction::NewAgent { .. })
+                    && panel.supports_local_hosting()
+                    && panel.no_local_host().is_none()
+                {
                     panel.open_agent_create(cx, false);
                 }
                 if let HagencyAction::NewAgent { project_id } = action {
@@ -5855,6 +6114,18 @@ impl HagencyPanelRef {
                 panel.run(cx, Target::AgentJournal, Command::AgentCommands);
             }
             HagencyAction::Close => {}
+        }
+    }
+
+    /// Ensures a standalone mobile panel has loaded the current account's Agents page
+    /// when first switched to via the bottom navigation bar.
+    pub fn ensure_open_default(&self, cx: &mut Cx) {
+        let needs_open = self.borrow().is_some_and(|panel| {
+            !panel.active
+                || Service::for_current().is_ok_and(|s| s.identity_str() != panel.identity)
+        });
+        if needs_open {
+            self.action(cx, &HagencyAction::OpenAgents);
         }
     }
 }
@@ -8091,5 +8362,181 @@ mod tests {
         assert!(!panel.create_auto_probe);
         assert_eq!(panel.create_provider_runtime(&mut cx), "codex");
         assert!(panel.view.button(&mut cx, ids!(create_use_local_provider)).visible());
+    }
+
+    #[test]
+    fn mobile_mode_hides_local_cli_hosting_and_keeps_remote_agents_and_spaces() {
+        use crate::hagency::backend::LocalAgentHost;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut panel = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.HagencyPanel {standalone_tabs: true} });
+            HagencyPanel::script_from_value(vm, value)
+        });
+        panel.force_no_local_hosting = true;
+        panel.local_host = Some(LocalAgentHost::HostingNotSetUp);
+        panel.set_page(&mut cx, Page::Agents);
+        panel.list_page(&mut cx);
+        panel.sync_navigation(&mut cx);
+
+        // Mobile never displays desktop Hosting warnings or local CLI Agent creation.
+        assert!(panel.no_local_host().is_none());
+        assert!(!panel.view.view(&mut cx, ids!(list_intro)).visible());
+        assert!(!panel.view.button(&mut cx, ids!(new_item)).visible());
+        assert!(!panel.view.view(&mut cx, ids!(mobile_primary_bar)).visible());
+        assert!(panel.view.view(&mut cx, ids!(mobile_section_bar)).visible());
+        assert_eq!(panel.view.label(&mut cx, ids!(heading)).text(), crate::i18n::tr("Agents"));
+        panel.open_agent_create(&mut cx, true);
+        assert!(!panel.view.view(&mut cx, ids!(agent_create)).visible());
+
+        // Remote Agents remain visible without being hidden behind a "This device" filter.
+        panel.apply(
+            &mut cx,
+            Target::Agents,
+            &json!({
+                "currentDeviceId": "phone-ios",
+                "devices": [
+                    {"id": "phone-ios", "name": "iPhone", "revoked": false},
+                    {"id": "mac-studio", "name": "Mac Studio", "revoked": false}
+                ],
+                "agents": [
+                    {"id": "agent-remote", "displayName": "Remote Worker", "state": "active", "generation": 2, "executionDeviceId": "mac-studio"},
+                    {"id": "agent-retired", "displayName": "Retired Worker", "state": "retired", "generation": 1, "executionDeviceId": "mac-studio"}
+                ],
+                "projects": [
+                    {"id": "prj-1", "name": "Mobile Space", "spaceId": "!space:example.org"}
+                ]
+            }),
+        );
+        panel.sync_navigation(&mut cx);
+        assert_eq!(panel.filtered_agent_indices(), vec![0]);
+        assert!(!panel.view.drop_down(&mut cx, ids!(agent_device_filter)).visible());
+
+        // Opening remote Agent details hides local Service tab, "Handle on this device",
+        // and local account / local workspace directory controls while keeping Room binding & Limits.
+        panel.execution_agent_record = panel.agents[0].clone();
+        panel.view.drop_down(&mut cx, ids!(agents)).set_selected_item(&mut cx, 1);
+        panel.view.view(&mut cx, ids!(agent_list_holder)).set_visible(&mut cx, false);
+        panel.view.view(&mut cx, ids!(agent_detail)).set_visible(&mut cx, true);
+        panel.section(&mut cx, ids!(runtime_section));
+        panel.render_model_advanced(&mut cx);
+        panel.sync_navigation(&mut cx);
+        assert!(!panel.view.button(&mut cx, ids!(runtime_tab)).visible());
+        assert!(!panel.view.view(&mut cx, ids!(runtime_section)).visible());
+        assert!(panel.view.view(&mut cx, ids!(setup_section)).visible());
+        assert!(!panel.view.check_box(&mut cx, ids!(assignment_confirm)).visible());
+        assert!(!panel.view.button(&mut cx, ids!(assign_current_device)).visible());
+        assert!(!panel.view.button(&mut cx, ids!(advanced_toggle)).visible());
+        assert!(!panel.view.view(&mut cx, ids!(advanced_settings)).visible());
+        assert!(!panel.view.view(&mut cx, ids!(provider_controls)).visible());
+        assert!(panel.view.button(&mut cx, ids!(another_binding)).visible());
+        assert!(panel.view.button(&mut cx, ids!(policy_tab)).borrow().unwrap().enabled());
+        assert!(panel.view.button(&mut cx, ids!(model_tab)).borrow().unwrap().enabled());
+
+        // Agent spaces creation remains available on mobile.
+        panel.return_to_list_page(&mut cx);
+        panel.set_page(&mut cx, Page::Projects);
+        panel.sync_navigation(&mut cx);
+        assert!(panel.view.button(&mut cx, ids!(new_item)).visible());
+    }
+
+    #[test]
+    fn narrow_mobile_viewport_stacks_cards_and_keeps_controls_within_bounds() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut panel = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.HagencyPanel {standalone_tabs: true} });
+            HagencyPanel::script_from_value(vm, value)
+        });
+        panel.force_no_local_hosting = true;
+        panel.agents_loaded = true;
+        panel.devices_loaded = true;
+        panel.current_device_id = "phone-android".into();
+        panel.execution_devices = vec![
+            json!({"id": "phone-android", "name": "Pixel", "revoked": false}),
+            json!({"id": "office-mac", "name": "Office Mac mini", "revoked": false}),
+        ];
+        panel.agents = vec![json!({
+            "id": "agent-1",
+            "displayName": "Long Remote Agent Title For Narrow Portrait Screen",
+            "state": "active",
+            "generation": 1,
+            "executionDeviceId": "office-mac"
+        })];
+        panel.projects = vec![json!({
+            "id": "project-1",
+            "name": "Mobile Project Space",
+            "spaceId": "!mobile:example.org"
+        })];
+        panel.set_page(&mut cx, Page::Agents);
+        panel.list_page(&mut cx);
+
+        let draw_panel = |cx: &mut Cx, panel: &mut HagencyPanel, width: f64, height: f64| {
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, dvec2(width, height));
+            let mut list = DrawList2d::new(cx);
+            let event = std::mem::take(&mut cx.new_draw_event);
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(dvec2(width, height), Layout::flow_down());
+            let _ = panel.draw_walk(&mut cx2d, &mut Scope::empty(), Walk::fixed(width, height));
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        };
+
+        for width in [360.0, 390.0] {
+            draw_panel(&mut cx, &mut panel, width, 760.0);
+            assert!(panel.narrow_layout);
+            for id in [
+                ids!(header_bar),
+                ids!(refresh),
+                ids!(mobile_section_bar),
+                ids!(mobile_agents_tab),
+                ids!(mobile_projects_tab),
+                ids!(mobile_pools_tab),
+                ids!(lists_pane),
+            ] {
+                let rect = panel.view.widget(&mut cx, id).area().rect(&cx);
+                assert!(
+                    rect.size.x > 0.0 && rect.pos.x >= -0.5 && rect.pos.x + rect.size.x <= width + 0.5,
+                    "widget {id:?} overflowed {width}pt mobile viewport: {rect:?}"
+                );
+            }
+            let list = panel.view.portal_list(&mut cx, ids!(agent_list));
+            let card = list.item(&mut cx, 0, id!(Card));
+            let card_rect = card.area().rect(&cx);
+            let open_rect = card.button(&mut cx, ids!(open)).area().rect(&cx);
+            let title_rect = card.label(&mut cx, ids!(title)).area().rect(&cx);
+            assert!(
+                card_rect.size.x > 0.0 && card_rect.pos.x + card_rect.size.x <= width + 0.5,
+                "agent card overflowed {width}pt viewport: {card_rect:?}"
+            );
+            assert!(
+                open_rect.pos.y >= title_rect.pos.y + title_rect.size.y - 0.5,
+                "narrow card must stack action button below title/summary: title={title_rect:?}, open={open_rect:?}"
+            );
+            assert!(
+                open_rect.pos.x + open_rect.size.x <= width + 0.5,
+                "card open button overflowed {width}pt viewport: {open_rect:?}"
+            );
+        }
+
+        // Projects list on narrow screen moves primary CTA to full-width mobile_primary_bar.
+        panel.set_page(&mut cx, Page::Projects);
+        panel.list_page(&mut cx);
+        draw_panel(&mut cx, &mut panel, 360.0, 760.0);
+        assert!(!panel.view.button(&mut cx, ids!(new_item)).visible());
+        assert!(panel.view.view(&mut cx, ids!(mobile_primary_bar)).visible());
+        let cta_rect = panel.view.button(&mut cx, ids!(mobile_new_item)).area().rect(&cx);
+        assert!(
+            cta_rect.size.x > 300.0 && cta_rect.pos.x + cta_rect.size.x <= 360.5,
+            "mobile primary CTA must span narrow width without overflow: {cta_rect:?}"
+        );
     }
 }
