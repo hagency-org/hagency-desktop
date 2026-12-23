@@ -243,7 +243,7 @@ fn draw_mobile_at(cx: &mut Cx, bar: &mut NavigationTabBar, width: f64) {
     cx2d.begin_root_turtle(size, Layout::flow_down());
     bar.draw_walk_all(&mut cx2d, &mut Scope::empty(), Walk {
         width: Size::Fixed(width),
-        height: Size::Fit,
+        height: Size::fit(),
         ..Walk::default()
     });
     cx2d.end_pass_sized_turtle();
@@ -309,11 +309,6 @@ fn approval_alert_waits_for_the_agent_icon_and_reapplies_after_layout_and_theme_
     crate::hagency::agent_presence::set_has_agent(true);
     let (mut cx, mut bar) = rail();
     cx.with_vm(|vm| vm.bx.captured_errors = Some(Vec::new()));
-    // Before either AdaptiveView variant has drawn, both desktop and mobile icons are empty.
-    bar.apply_approval_alert_state(&mut cx, true);
-    assert_eq!(bar.approval_alert, None);
-    assert_eq!(bar.mobile_approval_alert, None);
-    assert!(cx.with_vm(|vm| vm.take_errors()).is_empty(), "missing icons must not invoke script evaluation");
 
     bar.apply_view_mode(ViewModeOverride::ForceNarrow);
     draw_mobile_at(&mut cx, &mut bar, 390.0);

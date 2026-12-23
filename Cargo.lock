@@ -4922,18 +4922,22 @@ version = "0.1.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
+ "core-foundation 0.10.1",
  "getrandom 0.3.4",
  "hagency-core",
  "hagency-metering",
  "hagency-platform",
  "hagency-runtime",
  "hmac 0.12.1",
+ "jni 0.21.1",
  "keyring",
  "matrix-sdk-store-encryption",
  "palpo-hagency-contract",
+ "robius-android-env",
  "rusqlite",
  "secret-service",
  "security-framework 3.7.0",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6504,16 +6508,7 @@ version = "1.0.0"
 name = "makepad-android-state"
 version = "0.1.0"
 dependencies = [
- "makepad-jni-sys 0.4.0",
-]
-
-[[package]]
-name = "makepad-android-state"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd004cda8be459fd76954218b76a1249a079fb9360bbca4e724cb7ddb2962857"
-dependencies = [
- "makepad-jni-sys 0.4.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "makepad-jni-sys",
 ]
 
 [[package]]
@@ -6702,7 +6697,7 @@ dependencies = [
  "makepad-dbus-wire",
  "makepad-font-core",
  "makepad-gpu-trace",
- "makepad-jni-sys 0.4.0",
+ "makepad-jni-sys",
  "makepad-key-code",
  "makepad-math",
  "makepad-micro-serde",
@@ -6745,12 +6740,6 @@ dependencies = [
 [[package]]
 name = "makepad-jni-sys"
 version = "0.4.0"
-
-[[package]]
-name = "makepad-jni-sys"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9775cbec5fa0647500c3e5de7c850280a88335d1d2d770e5aa2332b801ba7064"
 
 [[package]]
 name = "makepad-jobs"
@@ -6889,13 +6878,13 @@ dependencies = [
  "foldhash 0.2.0",
  "makepad-a11y",
  "makepad-alloc-epoch",
- "makepad-android-state 0.1.0",
+ "makepad-android-state",
  "makepad-apple-sys",
  "makepad-cpu-budget",
  "makepad-futures",
  "makepad-gpu-trace",
  "makepad-hal",
- "makepad-jni-sys 0.4.0",
+ "makepad-jni-sys",
  "makepad-key-code",
  "makepad-live-reload-core",
  "makepad-network",
@@ -10697,7 +10686,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "087fcb3061ccc432658a605cb868edd44e0efb08e7a159b486f02804a7616bef"
 dependencies = [
  "jni 0.21.1",
- "makepad-android-state 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "makepad-android-state",
  "ndk-context",
 ]
 

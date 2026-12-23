@@ -4720,7 +4720,7 @@ impl Widget for HagencyPanel {
         if self.view.button(cx, ids!(mobile_review_approvals)).clicked(actions) {
             if crate::hagency::pending_admissions::total() > 0 {
                 if let Some(owner) = crate::sliding_sync::current_user_id() {
-                    cx.action(crate::octoscript_apps::MiniAppsAction::ReviewOwnerApprovals { owner });
+                    cx.action(crate::octoscript_apps::MiniAppsAction::ReviewOwnerApprovals { owner: owner.to_string() });
                 } else {
                     cx.action(crate::octoscript_apps::MiniAppsAction::OpenAgent);
                 }

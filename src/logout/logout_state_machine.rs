@@ -361,12 +361,6 @@ impl LogoutStateMachine {
                         log!("Warning: Failed to delete latest user ID: {}", e);
                     }
                 } else {
-                    // Restart sync service since we haven't reached point of no return
-                    #[cfg(any(target_os = "ios", target_os = "android"))]
-                    if let Some(sync_service) = get_sync_service() {
-                        sync_service.start().await;
-                    }
-
                     self.transition_to(
                         LogoutState::Failed(e.clone()),
                         format!("Server logout failed: {}", e),
@@ -551,46 +545,28 @@ impl LogoutStateMachine {
             return Err(LogoutError::Recoverable(RecoverableError::Cancelled));
         }
 
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        {
-            client.send_queue().set_enabled(false).await;
-            let pending = crate::persistence::credential_state::begin_logout(&client).await
-                .map_err(|_| LogoutError::Unrecoverable(UnrecoverableError::PostPointOfNoReturnFailure(
-                    "Local sign-out is not durably confirmed. Sync and sending remain stopped; keep this account's local data and retry after credential storage is available.".into()
-                )))?;
-            // The revoke-only tombstone, including the actual pair, is durable.
-            // Later outcomes are remote pending, never a reason to resume sync.
-            self.point_of_no_return.store(true, Ordering::Release);
-            set_logout_point_of_no_return(true);
-            match crate::persistence::credential_state::retry_revocation(pending).await {
-                Ok(true) => (),
-                Ok(false) | Err(_) => {
-                    self.revocation_pending.store(true, Ordering::Release);
-                    log!("Local sign-out is durable; remote token revocation remains pending");
-                    Cx::post_action(LogoutAction::ProgressUpdate {
-                        epoch: crate::account_session::epoch(),
-                        message: "Signed out locally. Remote token revocation is pending and will be retried.".into(),
-                        percentage: 45,
-                    });
-                }
+        client.send_queue().set_enabled(false).await;
+        let pending = crate::persistence::credential_state::begin_logout(&client).await
+            .map_err(|_| LogoutError::Unrecoverable(UnrecoverableError::PostPointOfNoReturnFailure(
+                "Local sign-out is not durably confirmed. Sync and sending remain stopped; keep this account's local data and retry after credential storage is available.".into()
+            )))?;
+        // The revoke-only tombstone, including the actual pair, is durable.
+        // Later outcomes are remote pending, never a reason to resume sync.
+        self.point_of_no_return.store(true, Ordering::Release);
+        set_logout_point_of_no_return(true);
+        match crate::persistence::credential_state::retry_revocation(pending).await {
+            Ok(true) => (),
+            Ok(false) | Err(_) => {
+                self.revocation_pending.store(true, Ordering::Release);
+                log!("Local sign-out is durable; remote token revocation remains pending");
+                Cx::post_action(LogoutAction::ProgressUpdate {
+                    epoch: crate::account_session::epoch(),
+                    message: "Signed out locally. Remote token revocation is pending and will be retried.".into(),
+                    percentage: 45,
+                });
             }
-            Ok(())
         }
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        match tokio::time::timeout(
-            self.config.server_logout_timeout,
-            crate::login::homeserver::logout_sdk(&client),
-        )
-        .await
-        {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(e)) => Err(LogoutError::Recoverable(
-                RecoverableError::ServerLogoutFailed(e.to_string()),
-            )),
-            Err(_) => Err(LogoutError::Recoverable(RecoverableError::Timeout(
-                "Server logout timed out".to_string(),
-            ))),
-        }
+        Ok(())
     }
 
     async fn close_all_tabs(&self) -> Result<()> {

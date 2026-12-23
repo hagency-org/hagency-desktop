@@ -47,6 +47,7 @@ echo "==> Profile:  $PROFILE_UUID"
 echo "==> Build:    $BUILD_NUMBER"
 
 # ---- 1. Build (run-device errors with "device not found"; the .app is still built) ----
+AWS_LC_SYS_CMAKE_BUILDER="${AWS_LC_SYS_CMAKE_BUILDER:-1}" \
 CARGO_PROFILE_RELEASE_DEBUG=false \
 CARGO_PROFILE_RELEASE_STRIP=symbols \
 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
@@ -124,6 +125,13 @@ for key in NSMicrophoneUsageDescription NSSpeechRecognitionUsageDescription; do
         exit 1
     fi
 done
+
+if ! schemes=$(/usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes:0:CFBundleURLSchemes" "$PLIST" 2>/dev/null) \
+    || [[ "$schemes" != *"org.hagency.hagency"* ]]; then
+    echo "Error: $PLIST is missing org.hagency.hagency in CFBundleURLTypes, so OAuth PKCE callbacks would fail." >&2
+    echo "       Check packaging/ios/Info.additions.plist and cargo-makepad's plist merge." >&2
+    exit 1
+fi
 
 # ---- 4. Extract entitlements from the App Store profile ----
 security cms -D -i "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision" \
