@@ -93,8 +93,9 @@ if [[ $inputs != "$previous_inputs" || ! -f $bundle/Contents/MacOS/hagency ]]; t
     fi
     cp "$packaging_dir/macos/Info.plist" "$staging/Hagency Desktop.app/Contents/Info.plist"
     plist="$staging/Hagency Desktop.app/Contents/Info.plist"
-    /usr/libexec/PlistBuddy -c 'Set :CFBundleIconFile icon.icns' "$plist"
-    /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier org.hagency.desktop.development' "$plist"
+    /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string icon.icns' "$plist" 2>/dev/null \
+        || /usr/libexec/PlistBuddy -c 'Set :CFBundleIconFile icon.icns' "$plist"
+    /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier org.hagency.hagency.development' "$plist"
     /usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName Hagency Desktop Development' "$plist"
     /usr/libexec/PlistBuddy -c 'Set :CFBundleName Hagency Desktop Development' "$plist"
     # Development builds must not register URL handlers over an installed Rinx.

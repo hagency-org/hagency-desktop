@@ -252,7 +252,7 @@ jobs:
               assert os.environ['TAG'] == 'v' + version, 'Tag must match Desktop version'
           p = Path('packaging/macos/Info.plist')
           data = plistlib.loads(p.read_bytes())
-          data.update(CFBundleIdentifier='org.hagency.desktop', CFBundleName='Hagency Desktop',
+          data.update(CFBundleIdentifier='org.hagency.hagency', CFBundleName='Hagency Desktop',
                       CFBundleDisplayName='Hagency Desktop', CFBundleShortVersionString=version.split('-')[0],
                       HagencyReleaseVersion=version,
                       CFBundleVersion=os.environ['GITHUB_RUN_NUMBER'])
@@ -345,7 +345,7 @@ jobs:
       - name: Signed and notarized macOS package
         if: runner.os == 'macOS' && vars.MACOS_SIGNED_RELEASE == 'true'
         env:
-          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_SIGNING_IDENTITY: "${{ vars.APPLE_SIGNING_IDENTITY || 'Developer ID Application: GOSIM FOUNDATION LTD. (HMX6XGJZ3R)' }}"
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -533,3 +533,21 @@ jobs:
           else
             gh release edit "$TAG" --draft=false --latest
           fi
+      - name: Trigger website release sync
+        continue-on-error: true
+        env:
+          DISPATCH_TOKEN: ${{ secrets.WEBSITE_DISPATCH_TOKEN }}
+          WEBSITE_REPO: ${{ vars.WEBSITE_REPOSITORY || 'hagency-org/hagency-website' }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          if [[ -z "${DISPATCH_TOKEN:-}" ]]; then
+            echo "WEBSITE_DISPATCH_TOKEN is not configured; $WEBSITE_REPO will pick up $TAG via scheduled sync."
+            exit 0
+          fi
+          GH_TOKEN="$DISPATCH_TOKEN" gh api --method POST "repos/$WEBSITE_REPO/dispatches" \
+            -f event_type="hagency-desktop-release" \
+            -f "client_payload[repository]=${GITHUB_REPOSITORY}" \
+            -f "client_payload[tag]=${TAG}" \
+            -f "client_payload[sha]=${SOURCE_SHA}"
+          echo "Dispatched hagency-desktop-release ($TAG) to $WEBSITE_REPO"

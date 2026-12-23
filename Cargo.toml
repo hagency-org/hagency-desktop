@@ -443,7 +443,7 @@ info_plist = "packaging/ios/Info.additions.plist"
 ## Configuration for `cargo packager`
 [package.metadata.packager]
 product_name = "Hagency Desktop"
-identifier = "org.hagency.desktop"
+identifier = "org.hagency.hagency"
 category = "SocialNetworking"
 authors = [
     "Project Robius <contact@robius.rs>",

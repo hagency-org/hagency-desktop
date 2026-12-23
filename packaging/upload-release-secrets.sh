@@ -30,7 +30,7 @@ fi
 # shellcheck disable=SC1090
 source "$ENV_FILE"
 
-REPO="${RELEASE_REPO:-upstreamlabs/Rinx}"
+REPO="${RELEASE_REPO:-hagency-org/hagency-desktop}"
 echo "==> Uploading secrets to $REPO"
 errors=0
 
@@ -83,6 +83,9 @@ set_str      APP_STORE_CONNECT_KEY_ID          "${APP_STORE_CONNECT_KEY_ID:-}"
 set_str      APP_STORE_CONNECT_ISSUER_ID       "${APP_STORE_CONNECT_ISSUER_ID:-}"
 set_file_b64 APPLE_PROVISIONING_PROFILE        "${APPLE_PROVISIONING_PROFILE_FILE:-}"
 set_str      APPLE_KEYCHAIN_PASSWORD           "${APPLE_KEYCHAIN_PASSWORD:-}"
+
+echo "-- Website auto-sync (optional) --"
+set_str WEBSITE_DISPATCH_TOKEN "${WEBSITE_DISPATCH_TOKEN:-}"
 
 echo "-- Release token --"
 set_str RINX_RELEASE "${RINX_RELEASE:-}"

@@ -2,33 +2,32 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>NSAppTransportSecurity</key>
-    <dict>
-        <key>NSAllowsArbitraryLoadsInWebContent</key>
-        <true/>
-    </dict>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoadsInWebContent</key>
+		<true/>
+	</dict>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>English</string>
 	<key>CFBundleDisplayName</key>
-	<string>Rinx</string>
+	<string>Hagency Desktop</string>
 	<key>CFBundleExecutable</key>
 	<string>hagency</string>
-	<key>CFBundleIconFile</key>
-	<string>Rinx.icns</string>
 	<key>CFBundleIdentifier</key>
-	<string>org.octosense.rinx</string>
+	<string>org.hagency.hagency</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Rinx</string>
+	<string>Hagency Desktop</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
-	<!-- Both are overwritten from Cargo.toml at build time by build-macos-dmg.sh.
-	     Keep them roughly current anyway, so the committed file isn't misleading. -->
+	<!-- Overwritten from Cargo.toml at build time by build-macos-dmg.sh and release.yml. -->
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.0-alpha.2</string>
+	<string>0.5.0</string>
+	<key>HagencyReleaseVersion</key>
+	<string>0.5.0-rc.25</string>
 	<key>CFBundleVersion</key>
-	<string>20260812.1415</string>
+	<string>20261223.1330</string>
 	<key>CSResourcesFileMapped</key>
 	<true/>
 	<key>LSApplicationCategoryType</key>
@@ -40,11 +39,12 @@
 		<dict>
 			<key>CFBundleURLSchemes</key>
 			<array>
+				<string>hagency</string>
 				<string>rinx</string>
 				<string>matrix</string>
 			</array>
 			<key>CFBundleURLName</key>
-			<string>org.octosense.rinx rinx</string>
+			<string>org.hagency.hagency</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 		</dict>
@@ -54,19 +54,18 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>Copyright 2023-2026, Project Robius</string>
+	<string>Copyright 2023-2026, Hagency and Project Robius</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Rinx uses your microphone for speech-to-text dictation.</string>
+	<string>Hagency Desktop uses your microphone for speech-to-text dictation.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Rinx uses speech recognition to let you dictate messages that you can review before sending.</string>
+	<string>Hagency Desktop uses speech recognition to let you dictate messages that you can review before sending.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>Rinx needs permission to share your current location to a Matrix room.</string>
+	<string>Hagency Desktop needs permission to share your current location to a Matrix room.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Rinx needs permission to share your current location to a Matrix room.</string>
+	<string>Hagency Desktop needs permission to share your current location to a Matrix room.</string>
 	<key>NSLocationUsageDescription</key>
-	<string>Rinx needs permission to share your current location to a Matrix room.</string>
+	<string>Hagency Desktop needs permission to share your current location to a Matrix room.</string>
 	<key>NSLocationDefaultAccuracyReduced</key>
 	<false/>
-	
 </dict>
 </plist>

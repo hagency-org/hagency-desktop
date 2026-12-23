@@ -92,7 +92,7 @@ jobs:
           version = re.search(r'^version\s*=\s*"([^"]+)"', Path('Cargo.toml').read_text(), re.M)[1]
           p = Path('packaging/macos/Info.plist')
           data = plistlib.loads(p.read_bytes())
-          data.update(CFBundleIdentifier='org.hagency.desktop', CFBundleName='Hagency Desktop',
+          data.update(CFBundleIdentifier='org.hagency.hagency', CFBundleName='Hagency Desktop',
                       CFBundleDisplayName='Hagency Desktop', CFBundleShortVersionString=version.split('-')[0],
                       HagencyReleaseVersion=version, CFBundleVersion=os.environ['GITHUB_RUN_NUMBER'])
           data.pop('CFBundleIconFile', None)
