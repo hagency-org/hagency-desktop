@@ -49,6 +49,14 @@ script_mod! {
         }
     }
 
+    // A wrapping variant of RobrixSettingsPopupMenuItem for long dynamic labels
+    // (such as account device and session descriptions).
+    mod.widgets.RobrixWrappingSettingsPopupMenuItem = mod.widgets.RobrixSettingsPopupMenuItem {
+        height: Fit
+        flow: Flow.Right{wrap: true, row_align: RowAlign.Top}
+        padding: Inset{top: 8, bottom: 8, left: 28, right: 14}
+    }
+
     // A DropDown styled to match other Rinx settings controls.
     mod.widgets.RobrixSettingsDropDown = DropDownFlat {
         width: 218, height: (mod.widgets.SETTINGS_BUTTON_HEIGHT),
@@ -149,6 +157,27 @@ pub(crate) fn fit_agent_menu(cx: &mut Cx, mut picker: DropDownRef, last_width: &
                 height: 36
                 padding: Inset{top: 0, bottom: 0, left: 28, right: 14}
             }
+        }
+    });
+    *last_width = width;
+}
+
+/// Syncs a full-width settings dropdown's overlay popup width to the control's
+/// rendered width while allowing long labels (such as device display names) to
+/// wrap onto multiple lines instead of clipping horizontally.
+pub(crate) fn fit_wrapping_dropdown_menu(
+    cx: &mut Cx,
+    mut picker: DropDownRef,
+    last_width: &mut f64,
+) {
+    let width = picker.area().rect(cx).size.x;
+    if width <= 0.0 || width == *last_width {
+        return;
+    }
+    script_apply_eval!(cx, picker, {
+        popup_menu: mod.widgets.RobrixSettingsPopupMenu {
+            width: #(width)
+            menu_item: mod.widgets.RobrixWrappingSettingsPopupMenuItem {}
         }
     });
     *last_width = width;
