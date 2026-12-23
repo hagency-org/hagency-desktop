@@ -75,6 +75,23 @@ fn main() {
         println!("cargo:rustc-link-arg-bin=hagency=-Wl,-sectcreate,__TEXT,__info_plist,{}", plist.display());
     }
 
+    // On iOS Simulator, Xcode embeds Keychain entitlements (`application-identifier`
+    // and `keychain-access-groups`) into `__TEXT,__entitlements` rather than the
+    // Mach-O code-signature blob (which macOS `amfid` rejects for ad-hoc simulator
+    // binaries). Without `__TEXT,__entitlements`, Simulator `securityd` rejects
+    // `SecItemAdd` / `SecItemCopyMatching` with `errSecMissingEntitlement (-34018)`.
+    if target_os == "ios"
+        && (std::env::var("CARGO_CFG_TARGET_ABI").as_deref() == Ok("sim")
+            || std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64"))
+    {
+        let entitlements = root.join("packaging/ios/SimulatorEntitlements.plist");
+        println!("cargo:rerun-if-changed=packaging/ios/SimulatorEntitlements.plist");
+        println!(
+            "cargo:rustc-link-arg-bin=hagency=-Wl,-sectcreate,__TEXT,__entitlements,{}",
+            entitlements.display()
+        );
+    }
+
     if target_os == "windows" {
         println!("cargo:rerun-if-changed=resources/icon.ico");
         #[cfg(windows)]
