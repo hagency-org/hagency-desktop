@@ -1,6 +1,6 @@
 //! Best-effort, bounded history in the private owner directory. No free-form
 //! fields, identifiers, URLs or credentials. Never consulted for authorization.
-use super::*;
+use super::{Path, Serialize, Deserialize, read_private_json, wall_now_ms};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

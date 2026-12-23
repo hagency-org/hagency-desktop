@@ -189,7 +189,7 @@ fn a_taken_name_says_what_to_do() {
 fn model_probe_preserves_account_errors_and_never_exposes_raw_details() {
     let mut state = ready(None, None);
     assert_eq!(state.unavailable().0, "No Claude Code or Codex login found");
-    for code in ["native_resume_revoked", "native_resume_missing", "matrix_authorization_required"] {
+    for code in ["native_resume_revoked", "native_resume_missing"] {
         for index in 0..2 {
             let mut denied = ready(None, None);
             denied.probes[index] = Some(Err(code.into()));
@@ -197,6 +197,8 @@ fn model_probe_preserves_account_errors_and_never_exposes_raw_details() {
             assert_eq!(denied.spec(default_spec).err(), Some(denied.unavailable().1));
         }
     }
+    state.probes[1] = Some(Err("matrix_authorization_required".into()));
+    assert_eq!(state.unavailable().0, "Matrix sign-in required");
     state.probes[1] = Some(Err("matrix_authorization_unavailable".into()));
     assert_eq!(state.unavailable().0, "Cannot verify Hagency access");
     state.probes[1] = Some(Err("private detail".into()));

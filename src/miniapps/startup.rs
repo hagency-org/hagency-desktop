@@ -1651,9 +1651,9 @@ let cf_assert_ready_and_noop_timer = fn(){{
                 "The Hagency hosting service on this computer isn’t running. Click Hosting at the top right to start it, then try again."
             };
             let reauth_notice = if cn {
-                "Hagency 需要重新登录。"
+                "Hagency 需要设备授权。"
             } else {
-                "A fresh sign-in is needed for Hagency."
+                "Hagency needs device authorization."
             };
 
             // 1. Initial !H.ready state: retry button enabled with connect label; notice hidden.
@@ -1729,6 +1729,7 @@ let cf_assert_ready_and_noop_timer = fn(){{
             cx.handle_script_tasks();
             let signin = cx.widget_tree().find_within(card.widget_uid(), ids!(signin_again));
             assert!(!signin.is_empty(), "cn={cn}: signin_again button must appear immediately");
+            assert_eq!(signin.text(), if cn { "重新授权此设备" } else { "Reauthorize device" });
             assert!(signin.borrow::<crate::miniapps::design::MiniAppButton>().unwrap().enabled());
             let notice = cx.widget_tree().find_within(card.widget_uid(), ids!(notice));
             assert!(notice.visible());

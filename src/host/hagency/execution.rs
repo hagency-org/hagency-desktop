@@ -247,7 +247,7 @@ mod tests {
             identity: identity.clone(),
             epoch: 0,
             retired: AtomicBool::new(false),
-            reauthentication_required: AtomicBool::new(false),
+            recovery: Default::default(),
             initialising: Default::default(),
             manager: Default::default(),
             grant_access: Default::default(),

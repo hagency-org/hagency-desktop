@@ -195,10 +195,12 @@ impl DialogState {
             return ("Checking this Mac's logins…", "");
         }
         let mut errors = self.probes.iter().filter_map(|p| p.as_ref()?.as_ref().err().map(String::as_str));
-        if errors.clone().any(|e| matches!(e, "native_resume_missing" | "native_resume_revoked"
-            | "matrix_oauth_sign_in_required" | "matrix_authorization_required" | "matrix_sign_in_required"
+        if errors.clone().any(|e| matches!(e, "matrix_oauth_sign_in_required" | "matrix_authorization_required" | "matrix_sign_in_required"
             | "sign_in_required" | "owner_authorization_required" | "device_authorization_required")) {
-            return ("Hagency authorization required", "Close this dialog and sign in again with the same Matrix account to restore Agent access.");
+            return ("Matrix sign-in required", "Close this dialog and sign in again with the same Matrix account to restore Agent access.");
+        }
+        if errors.clone().any(|e| matches!(e, "native_resume_missing" | "native_resume_revoked")) {
+            return ("Hagency authorization required", "Close this dialog and reauthorize this device in the Agent panel.");
         }
         if errors.clone().any(|e| matches!(e, "matrix_authorization_unavailable" | "native_resume_unavailable"
             | "matrix_account_changed" | "matrix_account_changing" | "matrix_account_mismatch")) {

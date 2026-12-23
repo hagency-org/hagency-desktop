@@ -492,17 +492,14 @@ script_mod! {
         }
         account_confirmation := View {visible: false width: Fill height: Fill flow: Down spacing: 16
             sheet_scroll := ScrollYView {width: Fill height: Fill flow: Down spacing: 16
-                RinxPageTitle {width: Fill text: #(crate::i18n::tr("Sign in again")) i18n_text: "Sign in again"}
+                title := RinxPageTitle {width: Fill text: ""}
                 RinxLabel {width: Fill flow: Flow.Right{wrap: true} text: #(crate::i18n::tr("Continue with this Matrix account")) i18n_text: "Continue with this Matrix account"}
                 account := RinxLabel {width: Fill flow: Flow.Right{wrap: true}}
-                RinxHint {width: Fill flow: Flow.Right{wrap: true}
-                    text: #(crate::i18n::tr("Hagency needs a fresh sign-in to restore native access. Existing chats, resource records and saved requests remain on this device."))
-                    i18n_text: "Hagency needs a fresh sign-in to restore native access. Existing chats, resource records and saved requests remain on this device."
-                }
+                hint := RinxHint {width: Fill flow: Flow.Right{wrap: true} text: ""}
             }
             buttons := View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 12
                 cancel := RinxButton {text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"}
-                confirm := RinxPrimaryButton {text: #(crate::i18n::tr("Sign in again")) i18n_text: "Sign in again"}
+                confirm := RinxPrimaryButton {text: ""}
             }
         }
         provider_confirmation := View {visible: false width: Fill height: Fill flow: Down spacing: 16

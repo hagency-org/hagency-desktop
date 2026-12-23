@@ -45,11 +45,26 @@ A.reauthenticate()
 assert(H.calls[1].service=="hagency.account.reauthenticate" && H.calls[1].args.to_json()=="{}")
 H.host_callback({is_ok:true data:{state:"cancelled"}})
 assert(H.needs_signin && H.command.args.commandId=="original" && H.calls.len()==2)
-assert(H.notice==A.t("Sign-in cancelled. Your existing records and requests are unchanged.","已取消重新登录，已有记录和请求保持不变。"))'''),
+assert(H.notice==A.t("Cancelled. Your existing records and requests are unchanged.","已取消，已有记录和请求保持不变。"))'''),
  'revoked':('', 'A.request("hagency.session",{},fn(data){})\nH.host_callback({is_ok:false error:"native_resume_revoked"})\nassert(H.needs_signin && H.calls.len()==1)'),
  'network':('', 'A.request("hagency.session",{},fn(data){})\nH.host_callback({is_ok:false error:"server_unavailable"})\nassert(!H.needs_signin && H.calls.len()==1)'),
  'button':('H.needs_signin=true','assert(button("signin_again")!=nil)\nbutton("signin_again").on_click()\nassert(H.calls.len()==1 && H.calls[0].service=="hagency.account.reauthenticate")'),
- 'notice_once':('H.needs_signin=true H.notice=A.error_text("native_resume_missing")','assert(has(A.t("A fresh sign-in is needed for Hagency.","Hagency 需要重新登录。")))\nlet count=0 for text in texts {if text==A.error_text("native_resume_missing") {count=count+1}}\nassert(count==1)'),
+ 'device_success':('H.needs_signin=true', '''assert(button("signin_again").text==A.t("Reauthorize device","重新授权此设备"))
+A.reauthenticate()
+H.host_callback({is_ok:true data:{state:"authorized"}})
+assert(!H.needs_signin && H.calls.len()==2 && H.calls[1].service=="hagency.session")
+assert(H.command.args.commandId=="original" && H.saved_commands.len()==1)'''),
+ 'matrix_required':('H.needs_signin=true H.matrix_login=true', '''assert(button("signin_again").text==A.t("Sign in again","重新登录"))
+A.reauthenticate()
+H.host_callback({is_ok:true data:{state:"signing_in"}})
+assert(H.needs_signin && H.calls.len()==1)'''),
+ 'device_network':('H.needs_signin=true', '''A.reauthenticate()
+H.host_callback({is_ok:false error:"matrix_authorization_unavailable"})
+assert(H.needs_signin && !H.matrix_login && H.calls.len()==1)'''),
+ 'device_requires_login':('H.needs_signin=true', '''A.reauthenticate()
+H.host_callback({is_ok:false error:"matrix_authorization_required"})
+assert(H.needs_signin && H.matrix_login && H.calls.len()==1)'''),
+ 'notice_once':('H.needs_signin=true H.notice=A.error_text("native_resume_missing")','assert(has(A.t("Hagency needs device authorization.","Hagency 需要设备授权。")))\nlet count=0 for text in texts {if text==A.error_text("native_resume_missing") {count=count+1}}\nassert(count==1)'),
  'notice_other':('H.needs_signin=true H.notice="different-status"','assert(has("different-status"))'),
  'busy':('H.needs_signin=true H.busy=true','assert(!button("signin_again").enabled)\nA.reauthenticate()\nassert(H.calls.len()==0)'),
  }

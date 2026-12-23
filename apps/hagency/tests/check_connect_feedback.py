@@ -127,7 +127,7 @@ let v = render_welcome()
 let s = find(v, "signin_again")
 assert(s != nil && s.enabled)
 assert(find(v, "retry") == nil)
-assert(find(v, "notice").visible && find(v, "notice").text == A.t("A fresh sign-in is needed for Hagency.", "Hagency 需要重新登录。"))
+assert(find(v, "notice").visible && find(v, "notice").text == A.t("Hagency needs device authorization.", "Hagency 需要设备授权。"))
 ''',
     'first_run_opens_the_agent_dialog_while_the_page_loads': '''
 A.open_accounts = fn(){}

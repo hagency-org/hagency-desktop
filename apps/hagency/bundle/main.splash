@@ -118,7 +118,8 @@ let {onboarding=nil,onboarding_connections=[],onboarding_after=nil,onboarding_re
 H.onboarding=onboarding H.onboarding_connections=onboarding_connections H.onboarding_after=onboarding_after H.onboarding_result=onboarding_result
 let {allocation_list=nil,allocation_project="",allocation_after=nil,allocation_page=1,allocation_detail=nil,allocation_id="",allocation_confirmation="",allocation_from_inbox=false}=H
 H.allocation_list=allocation_list H.allocation_project=allocation_project H.allocation_after=allocation_after H.allocation_page=allocation_page H.allocation_detail=allocation_detail H.allocation_id=allocation_id H.allocation_confirmation=allocation_confirmation H.allocation_from_inbox=allocation_from_inbox
-let {needs_signin=false}=H
+let {needs_signin=false,matrix_login=false}=H
+H.matrix_login=matrix_login
 H.needs_signin=needs_signin
 let {execution_page=nil,execution_after=nil,execution_result=nil}=H
 H.execution_page=execution_page H.execution_after=execution_after H.execution_result=execution_result
@@ -251,7 +252,7 @@ A.error_text = fn(code){
     if code=="pool_containers_unavailable" {return A.t("This computer could not keep the container choice, so the pool was not created. Check the Hosting dashboard, or turn containers off and create it again.","这台电脑无法保存容器选项，因此没有创建资源池。请查看托管控制台，或关闭容器后重新创建。")}
     if code == "authorization_time_window_unavailable" {return A.t("The server authorization is outside its time window. Check the device and server clocks, then retry.","服务器授权不在有效时间内。请核对本机和服务器的时钟后重试。")}
     if code=="pool_agent_resource_mismatch" && H.entry_role=="owner" {return A.t("This request is above the pool’s current per-request limit, so it can’t be approved. Decline it, or raise the per-request limit first.","这个申请超过了资源池现在的每次申请上限，不能批准。可以拒绝，或先调高每次申请上限。")}
-    if code == "native_resume_missing" || code == "native_resume_revoked" {return A.t("Sign in again with this Matrix account to restore Hagency access. Existing records and saved requests stay on this device.", "请使用当前 Matrix 账号重新登录以恢复 Hagency 访问。此设备上的已有记录和已保存请求会保留。")}
+    if code == "native_resume_missing" || code == "native_resume_revoked" {return A.t("Reauthorize this device with your current Matrix session. Existing records and requests stay on this device.", "请使用当前 Matrix 登录状态重新授权此设备。已有记录和已保存的请求将保留。")}
 
     if code == "invalid_project_request" {return A.t("Check the project name, purpose and requested monthly tokens before submitting again.", "请检查项目名称、用途与申请的每月 token 数量后重新提交。")}
     if code == "contribution_not_admitted" {return A.t("This resource is no longer admitted. Refresh and review the resource's latest status.", "此资源已不再获准，请刷新并查看资源的最新状态。")}
@@ -308,7 +309,7 @@ A.notice_inline = fn(){return H.page=="resources" || H.page=="resource_detail" |
 A.notice_text = fn(){
     let {connecting=false,connect_hold=false}=H
     if !H.needs_signin && (connecting || connect_hold) {return A.t("Connecting…", "正在连接…")}
-    if H.needs_signin && H.notice == A.error_text("native_resume_missing") {return A.t("A fresh sign-in is needed for Hagency.", "Hagency 需要重新登录。")}
+    if H.needs_signin && H.notice == A.error_text("native_resume_missing") {return A.t("Hagency needs device authorization.", "Hagency 需要设备授权。")}
     return H.notice
 }
 A.onboarding_reason = fn(code){
@@ -1552,7 +1553,7 @@ A.nav_unwind=fn(key){
 // Deep links: the hub opens at the section that was tapped, once its rows are in.
 A.nav_scroll=fn(){let n=H.nav if n.anchor=="" {return} let name=n.anchor n.anchor="" ui.content.scroll_to(name)}
 A.read_error=fn(code){
-    if code=="native_resume_missing" || code=="native_resume_revoked" {return A.t("Sign in again to continue.","需要重新登录后才能继续。")}
+    if code=="native_resume_missing" || code=="native_resume_revoked" {return A.t("Reauthorize this device to continue.","请重新授权此设备后继续。")}
     if code=="management_permission_required" || code=="management_scope_changed" || code=="management_access_required" {return A.t("Your access changed. Reopen Hagency from your account.","你的访问权限已变化，请从你的账号重新打开 Hagency。")}
     if code=="management_not_found" || code=="management_resource_unavailable" {return A.t("This pool isn’t available on this device any more.","这台电脑上已经没有这个资源池了。")}
     if code=="management_busy" {return A.t("The service is busy. Try again in a moment.","服务正忙，请稍后再试。")}
@@ -3469,8 +3470,12 @@ A.save_soon = fn(){
 A.reauthenticate = fn(){
     if H.busy || !H.needs_signin {return}
     A.request("hagency.account.reauthenticate",{},fn(data){
-        if data.state == "cancelled" {H.notice=A.t("Sign-in cancelled. Your existing records and requests are unchanged.", "已取消重新登录，已有记录和请求保持不变。")}
-        else {H.notice=A.t("Continue signing in with the same account in Rinx.", "请在 Rinx 中继续使用同一账号登录。")}
+        if data.state == "cancelled" {H.notice=A.t("Cancelled. Your existing records and requests are unchanged.", "已取消，已有记录和请求保持不变。")}
+        else if data.state == "authorized" {
+            H.needs_signin=false H.matrix_login=false H.connect_hold=false
+            A.connect()
+        }
+        else if data.state == "signing_in" {H.notice=A.t("Continue signing in with the same Matrix account.", "请继续使用同一 Matrix 账号登录。")}
     })
 }
 A.request = fn(service, args, done){
@@ -3484,7 +3489,11 @@ A.request = fn(service, args, done){
         H.ux.errorCode=if r.is_ok{""}else{r.error}
         if !r.is_ok && H.page=="overview" {H.ux.dashboardError=true}
         if !r.is_ok && H.page=="inbox" {H.ux.inboxError=true H.ux.inboxReady=false}
-        if !r.is_ok && (r.error == "native_resume_missing" || r.error == "native_resume_revoked") {H.needs_signin=true H.connect_hold=false}
+        if !r.is_ok && (r.error == "native_resume_missing" || r.error == "native_resume_revoked") {H.needs_signin=true H.matrix_login=false H.connect_hold=false}
+        if !r.is_ok && (service=="hagency.session" || service=="hagency.account.reauthenticate") && (r.error=="matrix_oauth_sign_in_required" || r.error=="matrix_authorization_required" || r.error=="matrix_sign_in_required") {
+            H.needs_signin=true H.matrix_login=true H.connect_hold=false
+        }
+        if !r.is_ok && service=="hagency.account.reauthenticate" && A.hosting_error(r.error) {H.needs_signin=false H.ready=false}
         if r.is_ok { H.notice = "" done(r.data) } else { H.notice = if service=="hagency.connections.history" || H.page=="connection_reoffer" {A.readmission_error(r.error)} else if service == "hagency.agents.settlement.get" {A.settlement_reason(r.error)} else if H.page == "agent_budget" || H.page == "agent_topup" {A.budget_reason(r.error)} else if H.page == "agent_control" {A.control_reason(r.error)} else if H.page == "device_execution" {A.execution_reason(r.error)} else if H.page == "onboarding" {A.onboarding_reason(r.error)} else if H.page == "project_setup" {A.setup_reason(r.error)} else if H.page == "allocations" || H.page == "allocation_action" {A.allocation_reason(r.error)} else if H.page=="stopped_task" || H.page=="stopped_tasks" {A.stopped_error(r.error)} else if H.page=="workspace" || H.page=="workspaces" {A.workspace_error(r.error)} else if H.page=="execution_policy" || H.page=="execution_policies" || H.page=="tool_request" || H.page=="tool_approvals" || H.page=="tool_grants" || H.page=="tool_grant_review" || H.page=="tool_grant_result" {A.tool_error(r.error)} else if H.page=="approval_bindings" || H.page=="approval_binding_review" || H.page=="approval_binding_result" {A.binding_error(r.error)} else if H.page=="resource_alerts" || H.page=="resource_alert" {A.alert_error(r.error)} else if H.page == "resource_detail" && service=="hagency.grants.review" {A.pool_grant_error(r.error)} else if H.page == "resource_detail" {A.resource_error(r.error)} else if H.page == "personal_agents" || H.page == "personal_agent" {A.personal_reason(r.error)} else if H.page == "agents" || H.page == "agent_action" || H.page == "agent_wizard" || H.page == "agent_status" || H.page == "agent_work" || H.page == "agent_work_list" || H.page == "agent_removals" || H.page == "agent_removal" {A.agent_reason(r.error)} else {A.error_text(r.error)} }
         A.redraw()
     })
@@ -4482,7 +4491,7 @@ A.connect = fn(){
     A.request("hagency.session", {}, fn(data){
         H.connecting = false H.connect_hold = false
         if data.protocol != "hagency-management-v1" { H.notice = A.t("This server needs a compatible Hagency update.", "此服务器需要更新到兼容的 Hagency 版本。") return }
-        H.session = data H.ready = true H.needs_signin=false
+        H.session = data H.ready = true H.needs_signin=false H.matrix_login=false
         if !H.restored {
             H.restored = true
             A.pool_dels_load() A.my_hidden_load()
@@ -11972,8 +11981,8 @@ A.render_page = fn(){
     }
     if H.needs_signin {mod.widgets.HagencyCard{
         mod.widgets.HagencyTitle{text:A.t("Restore Hagency access", "恢复 Hagency 访问")}
-        mod.widgets.HagencyCopy{text:A.error_text("native_resume_missing")}
-        mod.widgets.HagencyActions{signin_again := mod.widgets.RinxKeyPrimaryButton{enabled:!H.busy text:A.t("Sign in again", "重新登录") on_click: || A.reauthenticate()}}
+        mod.widgets.HagencyCopy{text:if H.matrix_login {A.error_text("matrix_authorization_required")} else {A.error_text("native_resume_missing")}}
+        mod.widgets.HagencyActions{signin_again := mod.widgets.RinxKeyPrimaryButton{enabled:!H.busy text:if H.matrix_login {A.t("Sign in again", "重新登录")} else {A.t("Reauthorize device", "重新授权此设备")} on_click: || A.reauthenticate()}}
     }}
     if !H.ready {
         mod.widgets.HagencyCard{
