@@ -283,11 +283,11 @@ pub(crate) fn event_cache(client: &Client) -> &matrix_sdk::event_cache::EventCac
     client.event_cache().expect("Desktop enables the event cache")
 }
 
-/// Fix the SDK to use standard webpki TLS root certificates, only relevant on Android.
+/// Fix the SDK to use standard webpki TLS root certificates on Android and OpenHarmony.
 ///
 /// This is necessary because of: <https://github.com/matrix-org/matrix-rust-sdk/pull/6645>.
 pub(crate) fn use_android_tls_roots(builder: matrix_sdk::ClientBuilder) -> matrix_sdk::ClientBuilder {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     let builder = {
         builder
             .disable_built_in_root_certificates()
@@ -5259,24 +5259,31 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
 
     let most_recent_user_id = persistence::most_recent_user_id().await;
     log!("Most recent user ID: {most_recent_user_id:?}");
-    let cli_parse_result = Cli::try_parse();
-    let cli_has_valid_username_password = cli_parse_result.as_ref()
-        .is_ok_and(|cli| !cli.user_id.is_empty() && !cli.password.is_empty());
+    #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
+    let cli_parse_result: Option<Cli> = None;
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
+    let cli_parse_result: Option<Cli> = Cli::try_parse().ok();
+    let cli_has_valid_username_password = cli_parse_result
+        .as_ref()
+        .is_some_and(|cli| !cli.user_id.is_empty() && !cli.password.is_empty());
     log!("CLI parsing succeeded? {}. CLI has valid UN+PW? {}",
-        cli_parse_result.as_ref().is_ok(),
+        cli_parse_result.is_some(),
         cli_has_valid_username_password,
     );
-    let wait_for_login = !cli_has_valid_username_password && (
-        most_recent_user_id.is_none()
-            || std::env::args().any(|arg| arg == "--login-screen" || arg == "--force-login")
-    );
+    #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
+    let force_login_from_cli = false;
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
+    let force_login_from_cli = std::env::args()
+        .any(|arg| arg == "--login-screen" || arg == "--force-login");
+    let wait_for_login = !cli_has_valid_username_password
+        && (most_recent_user_id.is_none() || force_login_from_cli);
     log!("Waiting for login? {}", wait_for_login);
 
     if wait_for_login && refresh_result.is_ok() && get_client().is_none() {
         Cx::post_action(LoginAction::AccountPickerReady);
     }
     let new_login_opt = if !wait_for_login {
-        let specified_username = cli_parse_result.as_ref().ok().and_then(|cli|
+        let specified_username = cli_parse_result.as_ref().and_then(|cli|
             username_to_full_user_id(
                 &cli.user_id,
                 cli.homeserver.as_deref(),
@@ -5311,7 +5318,7 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
                     Cx::post_action(LoginAction::LoginFailure(status_err.to_string()));
                 }
 
-                if cli_has_valid_username_password && let Ok(cli) = &cli_parse_result {
+                if cli_has_valid_username_password && let Some(cli) = &cli_parse_result {
                     log!("Attempting auto-login from CLI arguments as user '{}'...", cli.user_id);
                     Cx::post_action(LoginAction::CliAutoLogin {
                         user_id: cli.user_id.clone(),
@@ -5338,7 +5345,7 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
     } else {
         None
     };
-    let cli: Cli = cli_parse_result.unwrap_or(Cli::default());
+    let cli: Cli = cli_parse_result.unwrap_or_default();
     // `initial_client_opt` holds the client obtained from the session restore or CLI auto-login.
     // On subsequent iterations of the login loop (after a post-auth setup failure), it is `None`,
     // which causes the loop to wait for the user to submit a new manual login request.
