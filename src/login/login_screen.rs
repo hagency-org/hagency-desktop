@@ -437,6 +437,7 @@ impl LoginScreen {
 
 impl Widget for LoginScreen {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        super::ohos_bridge::process_incoming_open_urls();
         self.view.handle_event(cx, event, scope);
         self.match_event(cx, event);
     }
@@ -1061,5 +1062,67 @@ mod browser_login_tests {
             screen.handle_actions(&mut cx, &select);
             assert!(screen.view.button(&mut cx, ids!(continue_server_button)).borrow().unwrap().enabled());
         }
+    }
+
+    #[test]
+    fn login_screen_drains_ohos_bridge_on_signal_and_resets_on_cancel_sso() {
+        use super::*;
+        use crate::login::{homeserver, ohos_bridge};
+        let _bridge_serial = ohos_bridge::OHOS_BRIDGE_TEST_LOCK.blocking_lock();
+        ohos_bridge::reset_for_tests();
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut screen = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, {mod.widgets.LoginScreen {}});
+            let screen = LoginScreen::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            screen
+        });
+
+        // 1) Signal event drains queued HarmonyOS Want deep-link callbacks.
+        assert!(ohos_bridge::rinx_deliver_open_url(
+            "org.hagency.hagency:/oauth/callback?code=abc&state=xyz".into()
+        ));
+        assert_eq!(ohos_bridge::pending_incoming_open_url_count(), 1);
+        screen.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
+        assert_eq!(ohos_bridge::pending_incoming_open_url_count(), 0);
+
+        // 2) CancelSsoLogin -> LoginAction::Cancelled resets sso_pending/login_pending,
+        //    closes the status modal, and re-enables sign-in buttons.
+        screen.show_methods(
+            &mut cx,
+            LoginMethods {
+                homeserver: "https://hagency.meldry.com/".to_owned(),
+                password: false,
+                sso: false,
+                oauth: true,
+                oauth_aware_preferred: true,
+                browser_registration: true,
+                providers: Vec::new(),
+            },
+        );
+        screen.login_pending = true;
+        screen.sso_pending = true;
+        screen.show_status(&mut cx, "Continue in your browser", "Waiting…", "Cancel", true);
+        screen.sync_button_states(&mut cx);
+        assert!(screen.sso_pending);
+        assert!(screen.login_pending);
+        assert!(screen.view.modal(&mut cx, ids!(login_status_modal)).is_open());
+        assert!(!screen.view.button(&mut cx, ids!(browser_login_button)).borrow().unwrap().enabled());
+
+        let cancel_actions = cx.capture_actions(|cx| {
+            cx.action(LoginAction::SsoPending(false));
+            cx.action(LoginAction::Cancelled);
+        });
+        screen.handle_actions(&mut cx, &cancel_actions);
+        assert!(!screen.sso_pending);
+        assert!(!screen.login_pending);
+        assert!(!screen.view.modal(&mut cx, ids!(login_status_modal)).is_open());
+        assert!(screen.view.button(&mut cx, ids!(browser_login_button)).borrow().unwrap().enabled());
+        assert!(screen.view.button(&mut cx, ids!(register_option_button)).borrow().unwrap().enabled());
+        assert!(!homeserver::has_pending_mobile_oauth());
     }
 }

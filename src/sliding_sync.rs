@@ -26,7 +26,7 @@ use matrix_sdk::event_cache::RedecryptorReport;
 use matrix_sdk_ui::{
     RoomListService, Timeline, encryption_sync_service, room_list_service::{RoomListItem, RoomListLoadingState, SyncIndicator, filters}, sync_service::{self, SyncService}, timeline::{AttachmentSource, EventSendState, LatestEventValue, RedactError, RoomExt, TimelineDetails, TimelineEventItemId, TimelineFocus, TimelineItem, TimelineItemContent, TimelineReadReceiptTracking, default_event_filter}
 };
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_env = "ohos")))]
 use robius_open::Uri;
 use ruma::{OwnedRoomAliasId, OwnedRoomOrAliasId, RoomId, events::tag::Tags};
 use tokio::{
@@ -8557,7 +8557,7 @@ async fn run_platform_oauth_login<Fut>(
 where
     Fut: std::future::Future<Output = Result<()>>,
 {
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
     {
         crate::login::homeserver::oauth_browser_login_with_metadata(
             client,
@@ -8576,7 +8576,7 @@ where
         )
         .await
     }
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     {
         crate::login::homeserver::oauth_mobile_login_with_metadata(
             client,
@@ -8732,7 +8732,15 @@ where
     });
     #[cfg(not(target_os = "ios"))]
     crate::login::homeserver::browser_login(&client, provider_id.as_deref(), register, |sso_url| async move {
-        Uri::new(&sso_url).open().map_err(|_| Error::Io(io::Error::other("Unable to open your browser.")))
+        #[cfg(target_env = "ohos")]
+        {
+            crate::login::ohos_bridge::request_open_oauth_url(&sso_url)
+                .map_err(|_| Error::Io(io::Error::other("Unable to open your browser.")))
+        }
+        #[cfg(not(target_env = "ohos"))]
+        {
+            Uri::new(&sso_url).open().map_err(|_| Error::Io(io::Error::other("Unable to open your browser.")))
+        }
     }).await?;
     #[cfg(target_os = "ios")]
     run_ios_sso_flow(&client, provider_id.as_deref(), register).await?;
