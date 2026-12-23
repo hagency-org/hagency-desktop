@@ -334,8 +334,34 @@ impl Ledger {
         hagency_platform::legacy_writer::test_support::initialize_process_root()?;
         let legacy_writer =
             hagency_platform::legacy_writer::LegacyWriterAdmission::acquire()?;
+        // Concurrent first opens can race the switch to WAL after COMMIT.
+        // SQLite can return BUSY without calling its busy handler. Drop the
+        // failed connection before retrying so it holds no locks or snapshot.
+        let timeout = std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + timeout;
+        let db = loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match Self::open_database(path.as_ref(), owner, remaining) {
+                Err(Error::Sql(error))
+                    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => break result?,
+            }
+        };
+        db.busy_timeout(timeout)?;
+        Ok(Self {
+            db,
+            owner: owner.into(),
+            _legacy_writer: legacy_writer,
+        })
+    }
+
+    fn open_database(path: &Path, owner: &str, timeout: std::time::Duration) -> Result<Connection> {
         let db = Connection::open(path)?;
-        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.busy_timeout(timeout)?;
         // Serialize the decision as well as DDL: a waiter must see the schema
         // committed by the first opener rather than its own pre-lock snapshot.
         db.execute_batch("BEGIN IMMEDIATE")?;
@@ -388,12 +414,9 @@ impl Ledger {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         db.pragma_update(None, "foreign_keys", true)?;
-        Ok(Self {
-            db,
-            owner: owner.into(),
-            _legacy_writer: legacy_writer,
-        })
+        Ok(db)
     }
+
     /// Recheck both immutable pins without a schema transaction on a warm connection.
     pub fn check_scope(&self, owner: &str, profile: &str) -> Result<()> {
         self.owner(owner)?;
