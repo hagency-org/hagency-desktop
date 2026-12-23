@@ -3149,6 +3149,7 @@ fn approval_directory(cwd: &Path, arguments: &Value) -> std::path::PathBuf {
     let target = arguments["typed_details"]["command"]["cwd"]
         .as_str()
         .or_else(|| arguments["file_path"].as_str())
+        .or_else(|| arguments["notebook_path"].as_str())
         .or_else(|| arguments["path"].as_str())
         .or_else(|| arguments["cwd"].as_str())
         .or_else(|| arguments["working_directory"].as_str());
@@ -3171,6 +3172,19 @@ fn approval_directory(cwd: &Path, arguments: &Value) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn notebook_approval_uses_the_notebook_parent_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let notebooks = cwd.join("notebooks");
+        std::fs::create_dir(&notebooks).unwrap();
+        for path in [PathBuf::from("notebooks/demo.ipynb"), notebooks.join("demo.ipynb")] {
+            let input = serde_json::json!({"notebook_path": path});
+            assert_eq!(approval_directory(&cwd, &input), notebooks);
+        }
+        assert_eq!(approval_directory(&cwd, &serde_json::json!({})), cwd);
+    }
+
     #[test]
     fn personal_claude_agent_never_loads_the_owners_own_customizations() {
         for web in [false, true] {
