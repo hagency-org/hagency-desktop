@@ -49,6 +49,9 @@ pub(super) fn bind_and_prompt(input: &mut impl BufRead, status: Value) -> io::Re
         "metadata-ready",
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
     )?;
+    let catalog=mcp(input,"metadata-tools",json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))?;
+    let tools:Vec<Value>=catalog["result"]["tools"].as_array().ok_or(io::ErrorKind::InvalidData)?
+        .iter().map(|d|json!({"name":d["name"]})).collect();
     ack(
         &bind,
         json!({"added":["hagency_matrix"],"removed":[],"errors":{}}),
@@ -61,7 +64,7 @@ pub(super) fn bind_and_prompt(input: &mut impl BufRead, status: Value) -> io::Re
         &status,
         json!({"mcpServers":[{
         "name":"hagency_matrix","status":"connected","transport":"sdk","scope":"dynamic",
-        "source":"sdk","tools":[{"name":"read_room_history"}]}]}),
+        "source":"sdk","tools":tools}]}),
     )?;
     read(input)
 }

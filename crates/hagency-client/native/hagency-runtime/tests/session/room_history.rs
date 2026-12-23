@@ -37,7 +37,7 @@ async fn file_ready() -> (Session, Peer) {
     let (started, request) = tokio::join!(session.start_thread(), exchange(&mut peer, thread_result(false), vec![]));
     started.unwrap();
     let tools=request["params"]["dynamicTools"].as_array().unwrap();
-    assert_eq!(tools.len(),12);
+    assert_eq!(tools.len(),14);
     for name in hagency_runtime::codex::session::ROOM_FILE_TOOLS { assert!(tools.iter().any(|t|t["name"]==name)); }
     let (started, _) = tokio::join!(session.start_turn("Read my file and send the result".into()), exchange(&mut peer,json!({"turn":turn("inProgress")}),vec![]));
     started.unwrap();

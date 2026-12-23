@@ -790,6 +790,20 @@ impl MiniAppPanelRef {
 mod tests {
     use super::*;
     #[test]
+    fn room_tool_article_round_trips_through_the_editor() {
+        let markdown="# Heading\n\nParagraph\n\n### More\n> Quote\n- First\n1. Second\n---\n```rust\nlet n = 1;\n```";
+        let wire=hagency::room_article::article_content("tx","原生长文",Some("摘要"),markdown,Some("$root"),true).unwrap();
+        let parsed=ArticleContent::parse(&wire).unwrap();
+        assert_eq!((parsed.schema,parsed.version),(2,1));
+        assert_eq!(parsed.document.title,"原生长文");
+        assert_eq!(parsed.document.summary,"摘要");
+        assert_eq!(parsed.document.blocks.len(),8);
+        assert!(parsed.assets.is_empty());
+        assert_eq!(wire["m.relates_to"]["event_id"],"$root");
+        assert!(wire["body"].as_str().unwrap().contains("let n = 1;"));
+    }
+
+    #[test]
     fn published_article_card_preserves_summary_cover_and_encrypted_source_after_edits() {
         use crate::article_app::backend::{ARTICLE_KEY, wire_content};
         use article_core::document::Document;

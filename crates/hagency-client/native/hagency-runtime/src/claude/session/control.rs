@@ -139,7 +139,7 @@ impl State {
             if serde_json::to_vec(input)
                 .map_err(|_| Error::Capacity)?
                 .len()
-                > MAX_INPUT_BYTES
+                > if tool_name=="mcp__hagency_matrix__publish_room_article" {320*1024} else {MAX_INPUT_BYTES}
             {
                 return Err(Error::Capacity);
             }

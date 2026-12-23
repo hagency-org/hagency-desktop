@@ -564,7 +564,7 @@ impl Connection {
                     && serde_json::to_vec(&params)
                         .map_err(|_| Error::Envelope)?
                         .len()
-                        <= super::approval::MAX_APPROVAL_BYTES
+                        <= if history {320*1024} else {super::approval::MAX_APPROVAL_BYTES}
                 {
                     params.clone()
                 } else {

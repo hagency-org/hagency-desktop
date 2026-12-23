@@ -385,7 +385,7 @@ impl RoomTools {
             let read = matches!(name, ROOM_HISTORY_TOOL | "list_received_files" | "get_file_delivery" |
                 "list_wakeups" | "get_room_role" | "memory_list" | "skill_read") || awareness::TOOLS.contains(&name);
             let idempotent = read || matches!(name, "receive_file" | "send_file" | "cancel_wakeup" |
-                "set_room_role" | "memory_propose" | "skill_propose" | "react_to_message" | "silence_wakeup_turn");
+                "set_room_role" | "memory_propose" | "skill_propose" | "react_to_message" | "publish_room_article" | "silence_wakeup_turn");
             d["annotations"] = json!({"readOnlyHint":read,"destructiveHint":matches!(name,"cancel_wakeup"|"set_room_role"),"idempotentHint":idempotent});
         }
         definitions

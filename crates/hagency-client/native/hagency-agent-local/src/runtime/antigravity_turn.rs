@@ -54,7 +54,7 @@ use tokio::{
 
 pub const ACCOUNTING_VERSION: &str = "antigravity-reported-v1";
 const MCP_SERVER_NAME: &str = "hagency_matrix";
-const MCP_MAX_BODY: usize = 16 * 1024;
+const MCP_MAX_BODY: usize = 320 * 1024;
 const MCP_CALL_WAIT: Duration = Duration::from_secs(65);
 const MAX_BUFFERED_EVENTS: usize = 256;
 const MAX_TURN_EVENTS: usize = 16_384;

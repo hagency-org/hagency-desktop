@@ -15,6 +15,9 @@ pub(super) struct Turn {
     pages: HashMap<String, Continuation>,
     serial: u64,
     reactions: HashMap<String, Option<String>>,
+    notices: HashMap<String, Option<String>>,
+    progress_calls: u8,
+    articles: HashMap<String, (String, Option<String>)>,
 }
 struct Continuation {
     root: String,
@@ -69,6 +72,103 @@ impl<S: HistoryIo> Reader<S> {
                     return json!({"error":"reaction_outcome_unknown","reason":"Retry only the same target and emoji"}).to_string();
                 };
                 self.extra.reactions.insert(txn, Some(id.clone()));
+                return json!({"event_id":id}).to_string();
+            }
+            RoomOperation::Post(hagency_runtime::room_tools::Post::PostProgressNotice {
+                text,
+                update_key,
+            }) => {
+                use sha2::{Digest, Sha256};
+                if self.extra.progress_calls >= 5 {
+                    return json!({"error":"progress_limit","limit":5,"reason":"Continue working and include remaining updates in your final answer"}).to_string();
+                }
+                let previous = update_key.as_ref().and_then(|k| self.extra.notices.get(k));
+                if matches!(previous, Some(None)) {
+                    return json!({"error":"notice_outcome_unknown","reason":"Do not post a duplicate notice"}).to_string();
+                }
+                let original = previous.and_then(|id| id.as_deref());
+                let content = hagency_runtime::room_article::notice(
+                    text,
+                    self.extra.thread.as_deref(),
+                    original,
+                );
+                self.extra.progress_calls += 1;
+                let txn = format!(
+                    "{:x}",
+                    Sha256::digest(format!(
+                        "{}\0progress\0{}",
+                        self.extra.dispatch, self.extra.progress_calls
+                    ))
+                );
+                if let Some(key) = update_key {
+                    self.extra.notices.entry(key.clone()).or_insert(None);
+                }
+                let Ok(id) = device.send_room_message(&self.room, &txn, content).await else {
+                    return json!({"error":"notice_outcome_unknown"}).to_string();
+                };
+                let root = update_key.as_ref().map(|k| {
+                    self.extra
+                        .notices
+                        .entry(k.clone())
+                        .or_default()
+                        .get_or_insert_with(|| id.clone())
+                        .clone()
+                });
+                return json!({"event_id":id,"original_event_id":root}).to_string();
+            }
+            RoomOperation::Post(hagency_runtime::room_tools::Post::PublishRoomArticle {
+                call_id,
+                title,
+                summary,
+                markdown,
+            }) => {
+                use sha2::{Digest, Sha256};
+                let txn = format!(
+                    "{:x}",
+                    Sha256::digest(format!("{}\0article\0{call_id}", self.extra.dispatch))
+                );
+                let fingerprint = format!(
+                    "{:x}",
+                    Sha256::digest(json!([title, summary, markdown]).to_string())
+                );
+                if let Some((old, id)) = self.extra.articles.get(call_id) {
+                    if old != &fingerprint {
+                        return bad(
+                            "Use the same title, summary and markdown when replaying call_id",
+                        );
+                    }
+                    if let Some(id) = id {
+                        return json!({"event_id":id}).to_string();
+                    }
+                } else if self.extra.articles.len() >= 2 {
+                    return json!({"error":"article_limit","limit":2}).to_string();
+                }
+                let Ok(encrypted) = device.room_encrypted(&self.room).await else {
+                    return offline();
+                };
+                let content = match hagency_runtime::room_article::article_content(
+                    &txn,
+                    title,
+                    summary.as_deref(),
+                    markdown,
+                    self.extra.thread.as_deref(),
+                    encrypted,
+                ) {
+                    Ok(value) => value,
+                    Err(error) => return error.to_string(),
+                };
+                self.extra
+                    .articles
+                    .insert(call_id.clone(), (fingerprint.clone(), None));
+                let Ok(id) = device
+                    .send_room_message_if_state_matches(&self.room, &txn, content, encrypted)
+                    .await
+                else {
+                    return json!({"error":"article_outcome_unknown","reason":"Retry only with identical call_id and arguments"}).to_string();
+                };
+                self.extra
+                    .articles
+                    .insert(call_id.clone(), (fingerprint, Some(id.clone())));
                 return json!({"event_id":id}).to_string();
             }
             RoomOperation::Memory(MemoryOperation::List) => {
