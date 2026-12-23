@@ -253,7 +253,7 @@ pub fn accept(proposal: &Entry, acceptor: &str, levels: &PowerLevels, storage: S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::room_tools::{Error, RoomOperation, RoomTools};
+    use crate::room_tools::{RoomOperation, RoomTools};
 
     #[test]
     fn tools_are_opt_in_and_closed() {
@@ -263,10 +263,10 @@ mod tests {
         assert!(names.contains(&MEMORY_LIST_TOOL.to_string()) && names.contains(&MEMORY_PROPOSE_TOOL.to_string()));
         assert!(names.iter().all(|n| !n.contains("write") && !n.contains("delete") && !n.contains("save")));
         assert!(matches!(tools.parse(MEMORY_LIST_TOOL, &json!({})), Ok(RoomOperation::Memory(MemoryOperation::List))));
-        assert_eq!(tools.parse(MEMORY_LIST_TOOL, &json!({"x":1})).err(), Some(Error::Malformed));
-        assert_eq!(tools.parse(MEMORY_PROPOSE_TOOL, &json!({"text":"a"})).err(), Some(Error::Malformed));
+        assert!(matches!(tools.parse(MEMORY_LIST_TOOL, &json!({"x":1})), Ok(RoomOperation::Invalid { .. })));
+        assert!(matches!(tools.parse(MEMORY_PROPOSE_TOOL, &json!({"text":"a"})), Ok(RoomOperation::Invalid { .. })));
         let long = "x".repeat(MEMORY_TEXT_BYTES + 1);
-        assert!(tools.parse(MEMORY_PROPOSE_TOOL, &json!({"text":long,"reason":"r"})).is_err());
+        assert!(matches!(tools.parse(MEMORY_PROPOSE_TOOL, &json!({"text":long,"reason":"r"})), Ok(RoomOperation::Invalid { .. })));
     }
 
     #[test]

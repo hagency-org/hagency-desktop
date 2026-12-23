@@ -24,6 +24,7 @@ use matrix_sdk::{
 };
 use sha2::{Digest, Sha256};
 mod history;
+mod awareness;
 mod recent;
 mod documents;
 mod files;

@@ -2374,7 +2374,7 @@ fn octos_room_tools(tools: hagency_runtime::room_tools::RoomTools) -> Result<Vec
             name: format!("hagency.{name}"),
             description: description.into(),
             input_schema: definition["inputSchema"].clone(),
-            read_only: matches!(name, "read_room_history" | "list_received_files" | "get_file_delivery"),
+            read_only: definition["annotations"]["readOnlyHint"] == true,
         })
     }).collect()
 }

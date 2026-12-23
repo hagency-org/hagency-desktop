@@ -346,7 +346,7 @@ impl Connection {
         self.tick(now_ms)?;
         let pending = self.server_pending.get(id).ok_or(Error::Identity)?;
         if pending.responded || pending.method != "item/tool/call"
-            || pending.params.as_ref().and_then(|p| p["tool"].as_str()) != Some(super::session::ROOM_HISTORY_TOOL)
+            || !pending.params.as_ref().and_then(|p| p["tool"].as_str()).is_some_and(|name|crate::room_tools::shared_names().any(|n|n==name))
             || content.len() > super::session::ROOM_HISTORY_RESULT_BYTES
         { return Err(Error::Identity); }
         let bytes = encode(Message::Response { id: id.clone(), result: json!({"contentItems":[{"type":"inputText","text":content}],"success":true}) })?;
@@ -557,7 +557,7 @@ impl Connection {
                         | "mcpServer/elicitation/request"
                 );
                 let history = method == "item/tool/call"
-                    && params.as_ref().and_then(|p|p["tool"].as_str()) == Some(super::session::ROOM_HISTORY_TOOL);
+                    && params.as_ref().and_then(|p|p["tool"].as_str()) .is_some_and(|name|crate::room_tools::shared_names().any(|n|n==name));
                 let files = method == "item/tool/call"
                     && params.as_ref().and_then(|p|p["tool"].as_str()).is_some_and(|tool|super::session::ROOM_FILE_TOOLS.contains(&tool));
                 let response_params = if (approval || history || files)

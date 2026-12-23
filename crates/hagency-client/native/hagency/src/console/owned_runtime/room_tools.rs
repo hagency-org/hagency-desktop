@@ -11,8 +11,8 @@ use crate::console::native::{
 use hagency_agent_local::room_tools::{PendingRoomCall, RoomReply};
 use hagency_runtime::room_tools::RoomOperation;
 use serde_json::{Value, json};
-mod memory;
-mod skills;
+pub(in crate::console) mod memory;
+pub(in crate::console) mod skills;
 /// Leave the provider's 64 KiB turn bound room for the bounded context block.
 const ENCRYPTED_CONTEXT_INPUT_LIMIT: usize = 40 * 1024;
 
@@ -56,6 +56,10 @@ impl Source {
     }
 }
 impl HistoryIo for Source {
+    async fn admitted_device(&self,room:&str)->Option<Arc<e2ee::AgentDevice>> {
+        self.authorize(Some(room)).await.ok()?;
+        Some(self.device.clone())
+    }
     async fn document(
         &self,
         room: &str,
@@ -224,6 +228,7 @@ impl Host {
                 &self.records,
             )?;
             let mut history = Reader::from_source(source.clone(), &dispatch.room_id, &dispatch.event_id);
+            history.bind(&dispatch.id,&dispatch.requester_mxid,&dispatch.thread_root);
             // Claude Code compacts, and Octos trims its messages to the
             // model's window before each call; neither reports Codex's
             // context samples that would refill a byte allowance.
@@ -313,6 +318,9 @@ impl Host {
         operation: &RoomOperation,
         context: Option<&hagency_runtime::codex::session::ContextUsage>,
     ) -> RoomReply {
+        if let RoomOperation::Invalid{tool,reason}=operation {
+            return RoomReply::new(json!({"error":"invalid_arguments","tool":tool,"reason":reason}).to_string(),true).unwrap_or_else(|_| RoomReply::unavailable());
+        }
         if let RoomOperation::Timer(operation) = operation {
             // The host keeps a timer for the conversation of the run this
             // call belongs to. Setting one sends nothing and reads nothing
@@ -356,6 +364,10 @@ impl Host {
         };
         let text = match operation {
             RoomOperation::Timer(_) | RoomOperation::Role(_) => return RoomReply::unavailable(),
+            RoomOperation::Invalid{..} | RoomOperation::Awareness(_) => {
+                let key=context.filter(|v|!v.is_root()).map(|v|(v.thread_id(),v.turn_id()));
+                state.history.extra(operation,key).await
+            }
             RoomOperation::History { cursor } => {
                 match state.history.read_native(cursor.as_deref(), context).await {
                     Ok(text) => text,

@@ -28,7 +28,7 @@ impl SkillIo for Source {
 }
 
 /// Current skills. State is never consulted in an encrypted room.
-fn current(room: &MemoryRoom) -> Vec<Skill> {
+pub(in crate::console) fn current(room: &MemoryRoom) -> Vec<Skill> {
     match storage_for(room.encrypted) {
         Storage::State => skills::reduce_state(&room.events),
         Storage::Timeline => skills::reduce_timeline(&room.scan.events, &room.levels).0,
@@ -48,6 +48,7 @@ pub(super) async fn handle<I: SkillIo>(io: &I, operation: &SkillOperation) -> St
         Err(code) => return json!({"error": code}).to_string(),
     };
     match operation {
+        SkillOperation::Directory {offset} => skills::directory(&current(&room), *offset),
         SkillOperation::Read { name, offset } => skills::render_read(&current(&room), name, *offset),
         SkillOperation::Propose { skill, reason } => {
             let edit = current(&room).iter().any(|s| s.name == skill.name);

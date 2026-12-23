@@ -71,7 +71,7 @@ pub(super) fn tool(
             // The reason is one of the host's own sentences, never the model's words.
             tracing::info!(code = "agent_timer_tool_invalid", tool, reason,
                 "A timer tool was called with arguments that cannot be used");
-            json!({ "error": "invalid_arguments", "hint": reason }).to_string()
+            json!({ "error": "invalid_arguments", "tool":tool, "reason":reason, "hint": reason }).to_string()
         }
         RoomTimerOperation::ScheduleWakeup { delay_seconds, note, repeat_seconds } => {
             let set = timers::list(root).iter().filter(|timer| same_chat(timer, dispatch)).count();
@@ -507,7 +507,7 @@ mod tests {
         let tools = RoomTools::personal();
         assert!(
             tools
-                == RoomTools::history_and_files()
+                == RoomTools::history_and_files().with_shared_reads()
                     .with_timers()
                     .with_roles()
                     .with_memory()

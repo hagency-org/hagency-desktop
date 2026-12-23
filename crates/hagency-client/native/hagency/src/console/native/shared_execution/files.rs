@@ -236,9 +236,13 @@ impl<S: FileIo> Files<S> {
         operation: &RoomFileOperation,
         history: &super::history::Reader<H>,
     ) -> String {
+        if let RoomFileOperation::Invalid { reason, .. } = operation {
+            return json!({"error":"invalid_arguments","tool":operation.name(),"reason":reason}).to_string();
+        }
         let result = async {
             operation.validate().map_err(|_| "invalid_file_arguments")?;
             match operation {
+                RoomFileOperation::Invalid { .. } => Err("invalid_file_arguments"),
                 RoomFileOperation::ListReceivedFiles { after, limit } => {
                     Ok(history.list_attachments(*after, *limit))
                 }

@@ -6,6 +6,7 @@ use crate::console::owned_runtime::e2ee::{AgentDevice, HistoryBatch};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 mod documents;
+mod extra;
 #[cfg(test)]
 mod native_compaction_tests;
 use documents::Documents;
@@ -26,6 +27,7 @@ impl Default for ChildBudget {
 }
 
 pub(in crate::console) trait HistoryIo {
+    fn admitted_device(&self,_room:&str)->impl std::future::Future<Output=Option<Arc<AgentDevice>>> + Send { async {None} }
     fn request(&self, _room: &str, _event: &str) -> impl std::future::Future<Output = Result<Option<Value>, NativeError>> + Send {
         async { Ok(None) }
     }
@@ -78,6 +80,12 @@ pub(super) enum Source {
     Fixture(Arc<Fixture>),
 }
 impl HistoryIo for Source {
+    async fn admitted_device(&self,_room:&str)->Option<Arc<AgentDevice>> {
+        match self {
+            Self::Device(device)=>Some(device.clone()),
+            #[cfg(test)] Self::Fixture(_)=>None
+        }
+    }
     async fn request(&self, room: &str, event: &str) -> Result<Option<Value>, NativeError> {
         match self {
             Self::Device(device) => HistoryIo::request(device.as_ref(), room, event).await,
@@ -116,6 +124,7 @@ impl HistoryIo for Source {
 }
 
 pub(in crate::console) struct Reader<S> {
+    extra:extra::Turn,
     device: Arc<S>,
     room: String,
     anchor: String,
@@ -212,7 +221,9 @@ impl Reader<Source> {
             // Never admit that input without its promised room history tool.
             return if native { Err(failure(503, "shared_native_history_unavailable")) } else { Ok(None) };
         };
-        Ok(Some(Self::from_source(device, &work.room_id, &work.event_id)))
+        let mut reader=Self::from_source(device,&work.room_id,&work.event_id);
+        reader.bind(&work.id,&work.requester_mxid,&work.thread_root);
+        Ok(Some(reader))
     }
 
     async fn source(io: &Io, b: &Bound, work: &SharedWorkItem) -> Result<Option<Arc<Source>>, NativeError> {
@@ -257,7 +268,7 @@ impl<S: HistoryIo> Reader<S> {
         Self { device, room: room.into(), anchor: anchor.into(), started: false,
             next: None, pages: Vec::new(), visited: HashSet::new(), records: Records::default(),
             documents: Documents::default(), native_compaction: false, context_remaining: 32 * 1024,
-            last_usage: None, child_budgets: HashMap::new(), later: None }
+            last_usage: None, extra:Default::default(), child_budgets: HashMap::new(), later: None }
     }
     /// For an Agent that starts each request without its earlier session. A
     /// request sent while the one before it was being answered comes before
@@ -362,23 +373,34 @@ impl<S: HistoryIo> Reader<S> {
     pub(in crate::console) async fn read_native(&mut self, cursor: Option<&str>, evidence: Option<&hagency_runtime::codex::session::ContextUsage>) -> Result<String, NativeError> {
         if let Some(evidence) = evidence { self.observe_context(evidence); }
         let context = evidence.filter(|v| !v.is_root()).map(|v| (v.thread_id(), v.turn_id()));
-        self.read_scoped(cursor, context).await
+        self.read_tool(cursor, context).await
+    }
+    async fn read_tool(&mut self,cursor:Option<&str>,context:ContextKey<'_>)->Result<String,NativeError>{
+        match self.read_scoped(cursor,context).await {
+            Err(e) if cursor.is_some() && e.code==invalid().code =>
+                Ok(json!({"error":"invalid_arguments","tool":"read_room_history","reason":"Use nextCursor or readCursor returned in this turn, or null to start"}).to_string()),
+            other=>other,
+        }
     }
     pub(super) async fn read_call(&mut self, call: &hagency_runtime::codex::session::RoomHistoryCall) -> Result<String, NativeError> {
         let context = (!call.is_root()).then(|| (call.thread_id(), call.turn_id()));
-        self.read_scoped(call.cursor.as_deref(), context).await
+        if matches!(call.operation,hagency_runtime::room_tools::RoomOperation::History{..}){
+            self.read_tool(call.cursor.as_deref(), context).await
+        } else { Ok(self.extra(&call.operation,context).await) }
     }
     fn available(&self, context: ContextKey<'_>) -> usize {
         if self.native_compaction {
             return hagency_runtime::room_tools::ROOM_HISTORY_RESULT_BYTES;
         }
+        self.remaining(context)
+    }
+    fn remaining(&self, context:ContextKey<'_>)->usize{
         match context {
             None => self.context_remaining,
             Some((thread, turn)) => self.child_budgets.get(&(thread.into(), turn.into())).map_or(32 * 1024, |budget| budget.remaining),
         }
     }
     fn charge(&mut self, context: ContextKey<'_>, bytes: usize) {
-        if self.native_compaction { return; }
         let remaining = match context {
             None => &mut self.context_remaining,
             Some((thread, turn)) => &mut self.child_budgets.entry((thread.into(), turn.into())).or_default().remaining,
@@ -728,7 +750,7 @@ mod tests {
             documents: Documents::default(),
             native_compaction: false,
             context_remaining: 32 * 1024,
-            last_usage: None, child_budgets: HashMap::new(), later: None,
+            last_usage: None, extra:Default::default(), child_budgets: HashMap::new(), later: None,
         }
     }
 
@@ -824,7 +846,7 @@ mod tests {
             documents: Documents::default(),
             native_compaction: false,
             context_remaining: 32 * 1024,
-            last_usage: None, child_budgets: HashMap::new(), later: None,
+            last_usage: None, extra:Default::default(), child_budgets: HashMap::new(), later: None,
         };
         let first: Value = serde_json::from_str(&reader.read(None).await.unwrap()).unwrap();
         let ids: Vec<&str> = first["messages"].as_array().unwrap().iter().map(|m| m["eventId"].as_str().unwrap()).collect();
@@ -875,7 +897,7 @@ mod tests {
             visited: HashSet::new(), records: Records::default(),
             documents: Documents::default(),
             native_compaction: false,
-            context_remaining: 32 * 1024, last_usage: None, child_budgets: HashMap::new(), later: None,
+            context_remaining: 32 * 1024, last_usage: None, extra:Default::default(), child_budgets: HashMap::new(), later: None,
         };
         let mut cursor = None;
         let mut bodies = HashMap::<String, String>::new();

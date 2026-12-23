@@ -87,13 +87,7 @@ pub(super) async fn handle<I: MemoryIo>(io: &I, operation: &MemoryOperation) -> 
         Err(code) => return json!({"error": code}).to_string(),
     };
     match operation {
-        MemoryOperation::List => {
-            let (list, gaps) = entries(&room);
-            let notes: Vec<(&str, Value)> = gaps
-                .map(|g| vec![("unreadable_events", json!(g.unreadable)), ("scan_truncated", json!(g.truncated))])
-                .unwrap_or_default();
-            memory::render_list_with(&list, &notes)
-        }
+        MemoryOperation::List => list(&room),
         MemoryOperation::Propose { text, reason } => propose(io, text, reason).await,
     }
 }
@@ -113,3 +107,11 @@ async fn propose<I: MemoryIo>(io: &I, text: &str, reason: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+pub(in crate::console) fn list(room:&MemoryRoom)->String {
+    let (list, gaps) = entries(room);
+    let notes: Vec<(&str, Value)> = gaps
+        .map(|g| vec![("unreadable_events", json!(g.unreadable)), ("scan_truncated", json!(g.truncated))])
+        .unwrap_or_default();
+    memory::render_list_with(&list, &notes)
+}

@@ -37,7 +37,7 @@ async fn file_ready() -> (Session, Peer) {
     let (started, request) = tokio::join!(session.start_thread(), exchange(&mut peer, thread_result(false), vec![]));
     started.unwrap();
     let tools=request["params"]["dynamicTools"].as_array().unwrap();
-    assert_eq!(tools.len(),5);
+    assert_eq!(tools.len(),11);
     for name in hagency_runtime::codex::session::ROOM_FILE_TOOLS { assert!(tools.iter().any(|t|t["name"]==name)); }
     let (started, _) = tokio::join!(session.start_turn("Read my file and send the result".into()), exchange(&mut peer,json!({"turn":turn("inProgress")}),vec![]));
     started.unwrap();
@@ -74,7 +74,11 @@ async fn native_room_file_tools_require_writable_opt_in_and_reject_scope_injecti
         let mut message=request(thread,"receive_file");
         message["params"]["arguments"]=args;
         write(&mut peer,message).await;
-        assert!(session.next_update().await.is_err());
+        if thread=="foreign" { assert!(session.next_update().await.is_err()); }
+        else {
+            let Update::RoomFile(call)=session.next_update().await.unwrap() else {panic!()};
+            assert!(matches!(call.operation,hagency_runtime::room_tools::RoomFileOperation::Invalid{..}));
+        }
     }
     let (mut session,mut peer)=ready().await;
     let mut message=request("thread-one","receive_file");

@@ -12,6 +12,7 @@ pub struct RoomHistoryCall {
     pub(crate) thread: String,
     pub(crate) turn: String,
     pub(super) root: bool,
+    pub operation: crate::room_tools::RoomOperation,
     pub cursor: Option<String>,
 }
 
@@ -26,14 +27,15 @@ impl RoomHistoryCall {
         self.root
     }
     pub(super) fn parse(id: RequestId, params: &Value) -> Result<Self, Error> {
-        if params["tool"] != ROOM_HISTORY_TOOL
+        if !params["tool"].as_str().is_some_and(|name|crate::room_tools::shared_names().any(|n|n==name))
             || params.get("namespace").is_some_and(|v| !v.is_null())
         {
             return Err(Error::UnsupportedRequest);
         }
         valid_id(params["callId"].as_str().ok_or(Error::Malformed)?)?;
-        let cursor = crate::room_tools::history_cursor(&params["arguments"])
-            .map_err(|_| Error::Malformed)?;
+        let operation=crate::room_tools::RoomTools::history().with_shared_reads()
+            .parse(params["tool"].as_str().ok_or(Error::Malformed)?, &params["arguments"]).map_err(|_|Error::Malformed)?;
+        let cursor=match &operation {crate::room_tools::RoomOperation::History{cursor}=>cursor.clone(),_=>None};
         let thread = params["threadId"].as_str().ok_or(Error::Scope)?;
         let turn = params["turnId"].as_str().ok_or(Error::Scope)?;
         valid_id(thread)?;
@@ -43,15 +45,18 @@ impl RoomHistoryCall {
             thread: thread.into(),
             turn: turn.into(),
             root: false,
+            operation,
             cursor,
         })
     }
 }
 
-pub(super) fn definition() -> Value {
-    let mut tool = crate::room_tools::history_definition();
-    tool["type"] = "function".into();
-    tool
+pub(super) fn definitions() -> Vec<Value> {
+    crate::room_tools::RoomTools::history().with_shared_reads().definitions().into_iter().map(|mut tool|{
+        tool.as_object_mut().unwrap().remove("annotations");
+        tool["type"]="function".into();
+        tool
+    }).collect()
 }
 
 #[cfg(test)]
@@ -63,7 +68,7 @@ mod tests {
         let mut p = json!({"threadId":"thread","turnId":"turn","tool":ROOM_HISTORY_TOOL,"callId":"call_1","arguments":{"cursor":null}});
         assert!(RoomHistoryCall::parse(RequestId::Number(1), &p).is_ok());
         p["arguments"]["roomId"] = "!other:example.test".into();
-        assert!(RoomHistoryCall::parse(RequestId::Number(1), &p).is_err());
+        assert!(matches!(RoomHistoryCall::parse(RequestId::Number(1), &p).unwrap().operation,crate::room_tools::RoomOperation::Invalid{..}));
         p["arguments"] = json!({"cursor":null});
         p["tool"] = "send_message".into();
         assert!(RoomHistoryCall::parse(RequestId::Number(1), &p).is_err());

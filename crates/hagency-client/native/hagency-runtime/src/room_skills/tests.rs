@@ -20,9 +20,9 @@ fn skill_read_is_opt_in_closed_and_read_only() {
     assert!(names.iter().all(|n| !n.starts_with("skill_") || n == SKILL_READ_TOOL || n == SKILL_PROPOSE_TOOL), "no skill write tool");
     assert!(matches!(tools.parse(SKILL_READ_TOOL, &json!({"name":"release-notes"})),
         Ok(RoomOperation::Skill(SkillOperation::Read { offset: 0, .. }))));
-    for bad in [json!({}), json!({"name":"Bad Name"}), json!({"name":"a","x":1}), json!({"name":"a","offset":-1}),
+    for bad in [json!({"name":"Bad Name"}), json!({"name":"a","x":1}), json!({"name":"a","offset":-1}),
         json!({"name":"a".repeat(SKILL_NAME_BYTES + 1)})] {
-        assert!(tools.parse(SKILL_READ_TOOL, &bad).is_err(), "{bad}");
+        assert!(matches!(tools.parse(SKILL_READ_TOOL, &bad), Ok(RoomOperation::Invalid { .. })), "{bad}");
     }
 }
 
@@ -106,7 +106,7 @@ fn propose_then_accept_writes_the_next_revision_only_for_the_privileged() {
     let Ok(RoomOperation::Skill(SkillOperation::Propose { skill: proposed, reason })) = tools.parse(SKILL_PROPOSE_TOOL, &args) else { panic!() };
     for bad in [json!({"name":"release"}), json!({"name":"Bad","description":"d","body_md":"b","reason":"r"}),
         json!({"name":"a","description":"d","body_md":"b","reason":"r","rev":5})] {
-        assert!(tools.parse(SKILL_PROPOSE_TOOL, &bad).is_err(), "{bad}");
+        assert!(matches!(tools.parse(SKILL_PROPOSE_TOOL, &bad), Ok(RoomOperation::Invalid { .. })), "{bad}");
     }
     let card = proposal::proposal_content("sk_1", &proposed, &reason, "$req", "@agent:x", false);
     let (id, parsed, why) = proposal::proposal_from_content(&card).unwrap();
@@ -128,4 +128,30 @@ fn propose_then_accept_writes_the_next_revision_only_for_the_privileged() {
     let (now, _) = reduce_timeline(&events, &levels);
     let read: Value = serde_json::from_str(&render_read(&now, "release", 0)).unwrap();
     assert_eq!(read["body"], "1. cargo test --locked\n2. tag");
+}
+
+#[test]
+fn directory_enumerates_past_the_prompt_index_without_bodies() {
+    let tools = RoomTools::history().with_shared_reads();
+    for args in [json!({}), json!({"name":null})] {
+        assert!(matches!(tools.parse(SKILL_READ_TOOL,&args),
+            Ok(RoomOperation::Skill(SkillOperation::Directory{offset:0}))));
+    }
+    let skills:Vec<_>=(0..128).map(|i|skill(&format!("s{i}"),&"a".repeat(200),"private-body",9)).collect();
+    let mut offset=0;
+    loop {
+        let text=directory(&skills,offset);
+        assert!(text.len()<=SKILL_RESULT_BYTES && !text.contains("private-body"));
+        let page:Value=serde_json::from_str(&text).unwrap();
+        let entries=page["skills"].as_array().unwrap();
+        assert!(!entries.is_empty());
+        for entry in entries {
+            assert_eq!(entry["name"],skills[offset].name);
+            assert_eq!(entry["rev"],9);
+            offset+=1;
+        }
+        if page["next_offset"].is_null(){break}
+        assert_eq!(page["next_offset"],offset);
+    }
+    assert_eq!(offset,skills.len());
 }

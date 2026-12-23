@@ -1,5 +1,7 @@
 //! Provider-neutral Matrix room tool data. These values grant no access. The
 //! host supplies the immutable room, requester, workspace and current dispatch.
+mod awareness;
+pub use awareness::Awareness;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -110,6 +112,7 @@ impl RoomTimerOperation {
             };
             Ok(Self::ScheduleWakeup { delay_seconds, note: note.to_owned(), repeat_seconds })
         } else if tool == ROOM_TIMER_TOOLS[1] {
+            if !fields.is_empty() { return Err("list_wakeups takes no arguments"); }
             Ok(Self::ListWakeups {})
         } else {
             let wakeup_id = fields
@@ -178,6 +181,7 @@ impl RoomRoleOperation {
             _ => return Err("the arguments must be a JSON object"),
         };
         if tool == ROOM_ROLE_TOOLS[1] {
+            if !fields.is_empty() { return Err("get_room_role takes no arguments"); }
             return Ok(Self::Get {});
         }
         if !fields.keys().all(|key| key == "role") {
@@ -210,6 +214,8 @@ pub fn host_kept(name: &str) -> bool {
     deny_unknown_fields
 )]
 pub enum RoomFileOperation {
+    #[serde(skip)]
+    Invalid { tool: usize, reason: String },
     ListReceivedFiles {
         #[serde(default)]
         after: usize,
@@ -237,6 +243,7 @@ fn page_size() -> usize {
 impl RoomFileOperation {
     pub fn name(&self) -> &'static str {
         match self {
+            Self::Invalid { tool, .. } => ROOM_FILE_TOOLS[*tool],
             Self::ListReceivedFiles { .. } => ROOM_FILE_TOOLS[0],
             Self::ReceiveFile { .. } => ROOM_FILE_TOOLS[1],
             Self::SendFile { .. } => ROOM_FILE_TOOLS[2],
@@ -245,11 +252,12 @@ impl RoomFileOperation {
     }
     pub fn validate(&self) -> Result<(), Error> {
         fn text(v: &str, max: usize) -> bool {
-            !v.is_empty() && v.len() <= max && !v.chars().any(char::is_control)
+            !v.trim().is_empty() && v.len() <= max && !v.chars().any(char::is_control)
         }
         let valid = match self {
+            Self::Invalid { .. } => false,
             Self::ListReceivedFiles { after, limit } => *after <= 64 && (1..=16).contains(limit),
-            Self::ReceiveFile { event_id } => event_id.starts_with('$') && text(event_id, 255),
+            Self::ReceiveFile { event_id } => event_id.len() > 1 && event_id.starts_with('$') && !event_id.contains(char::is_whitespace) && text(event_id, 255),
             Self::SendFile {
                 call_id,
                 path,
@@ -258,6 +266,7 @@ impl RoomFileOperation {
             } => {
                 text(call_id, 128)
                     && text(path, 4096)
+                    && !path.contains(['\\', ':']) && path.split('/').all(|p| !matches!(p, "" | "." | ".."))
                     && filename.as_ref().is_none_or(|v| text(v, 255))
                     && caption
                         .as_ref()
@@ -274,6 +283,7 @@ impl RoomFileOperation {
 /// Host-selected definitions, never configuration supplied by the model.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RoomTools {
+    shared_reads: bool,
     files: bool,
     timers: bool,
     roles: bool,
@@ -282,10 +292,10 @@ pub struct RoomTools {
 }
 impl RoomTools {
     pub fn history() -> Self {
-        Self { files: false, timers: false, roles: false, memory: false, skills: false }
+        Self { shared_reads: false, files: false, timers: false, roles: false, memory: false, skills: false }
     }
     pub fn history_and_files() -> Self {
-        Self { files: true, timers: false, roles: false, memory: false, skills: false }
+        Self { shared_reads: false, files: true, timers: false, roles: false, memory: false, skills: false }
     }
     /// Also the conversation's timers. Only a host that keeps and fires them
     /// offers these: an owner's own computer, for the owner's local Agents.
@@ -306,11 +316,15 @@ impl RoomTools {
     pub fn with_skills(self) -> Self {
         Self { skills: true, ..self }
     }
+    pub fn with_shared_reads(self) -> Self {
+        Self { shared_reads: true, ..self }
+    }
     /// Every tool of a personal Agent's session. Its turns and its timer
     /// wakeups open the same retained session, so both use this one set: a
     /// session opened with a different set is replaced as "room tools changed".
     pub fn personal() -> Self {
         Self::history_and_files()
+            .with_shared_reads()
             .with_timers()
             .with_roles()
             .with_memory()
@@ -333,9 +347,33 @@ impl RoomTools {
         if self.skills {
             definitions.extend(crate::room_skills::definitions());
         }
+        if self.shared_reads {
+            if !self.memory { definitions.push(crate::room_memory::definitions().remove(0)); }
+            if !self.skills { definitions.push(crate::room_skills::definitions().remove(0)); }
+            definitions.extend(awareness::definitions());
+        }
+        for d in &mut definitions {
+            let name = d["name"].as_str().unwrap();
+            let read = matches!(name, ROOM_HISTORY_TOOL | "list_received_files" | "get_file_delivery" |
+                "list_wakeups" | "get_room_role" | "memory_list" | "skill_read") || awareness::TOOLS.contains(&name);
+            let idempotent = read || matches!(name, "receive_file" | "send_file" | "cancel_wakeup" |
+                "set_room_role" | "memory_propose" | "skill_propose");
+            d["annotations"] = json!({"readOnlyHint":read,"destructiveHint":matches!(name,"cancel_wakeup"|"set_room_role"),"idempotentHint":idempotent});
+        }
         definitions
     }
     pub fn parse(self, name: &str, arguments: &Value) -> Result<RoomOperation, Error> {
+        match self.parse_checked(name, arguments) {
+            Err(Error::Malformed) => {
+                let tool = shared_names().chain(ROOM_FILE_TOOLS).chain(["memory_propose","skill_propose"])
+                    .find(|n| *n == name).ok_or(Error::Unsupported)?;
+                let schema = self.definitions().into_iter().find(|d| d["name"] == name).ok_or(Error::Unsupported)?;
+                Ok(RoomOperation::Invalid { tool, reason: format!("Use only these fields and bounds (lengths in bytes), omit empty cursors, and use relative workspace paths without traversal: {}", schema["inputSchema"]) })
+            }
+            other => other,
+        }
+    }
+    fn parse_checked(self, name: &str, arguments: &Value) -> Result<RoomOperation, Error> {
         if name == ROOM_HISTORY_TOOL {
             Ok(RoomOperation::History {
                 cursor: history_cursor(arguments)?,
@@ -354,9 +392,11 @@ impl RoomTools {
             && self.roles
         {
             Ok(RoomOperation::Role(RoomRoleOperation::read(tool, arguments)))
-        } else if self.memory && crate::room_memory::is_memory_tool(name) {
+        } else if self.shared_reads && awareness::TOOLS.contains(&name) {
+            Awareness::parse(name, arguments).map(RoomOperation::Awareness)
+        } else if (self.memory || self.shared_reads && name == "memory_list") && crate::room_memory::is_memory_tool(name) {
             crate::room_memory::parse(name, arguments).map(RoomOperation::Memory)
-        } else if self.skills && crate::room_skills::is_skill_tool(name) {
+        } else if (self.skills || self.shared_reads && name == "skill_read") && crate::room_skills::is_skill_tool(name) {
             crate::room_skills::parse(name, arguments).map(RoomOperation::Skill)
         } else {
             Err(Error::Unsupported)
@@ -365,6 +405,8 @@ impl RoomTools {
 }
 #[derive(Clone)]
 pub enum RoomOperation {
+    Invalid { tool: &'static str, reason: String },
+    Awareness(Awareness),
     History { cursor: Option<String> },
     File(RoomFileOperation),
     Timer(RoomTimerOperation),
@@ -375,6 +417,8 @@ pub enum RoomOperation {
 impl RoomOperation {
     pub fn name(&self) -> &'static str {
         match self {
+            Self::Invalid { tool, .. } => tool,
+            Self::Awareness(op) => op.name(),
             Self::History { .. } => ROOM_HISTORY_TOOL,
             Self::File(operation) => operation.name(),
             Self::Timer(operation) => operation.name(),
@@ -384,6 +428,9 @@ impl RoomOperation {
         }
     }
 }
+pub fn shared_names() -> impl Iterator<Item=&'static str> {
+    [ROOM_HISTORY_TOOL,"memory_list","skill_read"].into_iter().chain(awareness::TOOLS)
+}
 pub(crate) fn history_cursor(arguments: &Value) -> Result<Option<String>, Error> {
     let args = arguments.as_object().ok_or(Error::Malformed)?;
     if args.keys().any(|key| key != "cursor") {
@@ -391,7 +438,7 @@ pub(crate) fn history_cursor(arguments: &Value) -> Result<Option<String>, Error>
     }
     match args.get("cursor") {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) if s.len() <= 128 && !s.is_empty() => Ok(Some(s.clone())),
+        Some(Value::String(s)) if s.len() <= 128 && !s.trim().is_empty() && !s.chars().any(char::is_control) => Ok(Some(s.clone())),
         _ => Err(Error::Malformed),
     }
 }
