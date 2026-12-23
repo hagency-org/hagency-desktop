@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Hagency 移动客户端"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Hagency 主入口"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Hagency"
+    }
+  ]
+}

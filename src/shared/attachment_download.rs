@@ -430,6 +430,11 @@ fn playable_path(path: &std::path::Path) -> bool {
     path.extension().and_then(|v|v.to_str()).is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(),
         "mp3"|"m4a"|"aac"|"wav"|"flac"|"ogg"|"oga"|"opus"|"mp4"|"m4v"|"webm"|"mkv"|"mov"|"ogv"))
 }
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
 fn open_saved_media(path: &std::path::Path) -> Result<(), String> {
     if !path.is_file() || !playable_path(path) { return Err("The file was saved. Choose a supported audio or video extension before opening it in your player.".into()); }
     let url=url::Url::from_file_path(path).map_err(|_|"The file was saved, but its path could not be opened.".to_owned())?;
@@ -644,9 +649,17 @@ enum DownloadOutcome {
     Cancelled,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
 static SAVE_DIALOGS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
 fn submit_save_operation(operation: impl FnOnce() + Send + 'static) -> Result<(), String> {
     let permit = SAVE_DIALOGS
         .try_acquire()
@@ -660,7 +673,11 @@ fn submit_save_operation(operation: impl FnOnce() + Send + 'static) -> Result<()
 /// The permit belongs to the original native operation, not an abortable async
 /// observer. Win/Linux use our owned consumer thread. macOS dispatches only the
 /// native selection to main and returns its actual result to that same worker.
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
 fn show_file_save_dialog(
     filename: String,
     file: crate::attachment_transport::DownloadedFile,
@@ -755,7 +772,11 @@ fn show_file_save_dialog(
         );
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(target_os = "linux", not(target_env = "ohos"))
+)))]
 fn show_file_save_dialog(
     _filename: String,
     _file: crate::attachment_transport::DownloadedFile,
@@ -976,7 +997,11 @@ mod download_callback_tests {
 
 #[cfg(all(
     test,
-    any(target_os = "macos", target_os = "windows", target_os = "linux")
+    any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    )
 ))]
 mod original_save_request_tests {
     use super::*;
