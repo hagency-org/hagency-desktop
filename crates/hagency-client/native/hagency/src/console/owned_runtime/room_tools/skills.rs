@@ -51,9 +51,14 @@ pub(super) async fn handle<I: SkillIo>(io: &I, operation: &SkillOperation) -> St
         SkillOperation::Directory {offset} => skills::directory(&current(&room), *offset),
         SkillOperation::Read { name, offset } => skills::render_read(&current(&room), name, *offset),
         SkillOperation::Propose { skill, reason,archive } => {
-            let base=current(&room).iter().find(|s|s.name==skill.name).map(|s|s.rev);
+            let existing = current(&room).into_iter().find(|s| s.name == skill.name);
+            let base = existing.as_ref().map(|s| s.rev);
             if *archive && base.is_none(){return json!({"error":"invalid_arguments","tool":"skill_propose","reason":"Choose an existing skill name from skill_read"}).to_string()}
-            propose(io, skill, reason, base,*archive).await
+            let mut proposed = skill.clone();
+            if *archive && let Some(prev) = &existing {
+                proposed.description = prev.description.clone();
+            }
+            propose(io, &proposed, reason, base, *archive).await
         }
     }
 }

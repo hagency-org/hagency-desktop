@@ -378,6 +378,9 @@ impl Host {
         let text = match operation {
             RoomOperation::Timer(_) | RoomOperation::Role(_) => return RoomReply::unavailable(),
             RoomOperation::Invalid{..} | RoomOperation::Awareness(_) | RoomOperation::Post(_) => {
+                if let Some(evidence) = context {
+                    state.history.observe_context(evidence);
+                }
                 let key=context.filter(|v|!v.is_root()).map(|v|(v.thread_id(),v.turn_id()));
                 state.history.extra(operation,key).await
             }

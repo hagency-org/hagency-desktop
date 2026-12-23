@@ -216,7 +216,7 @@ impl<S: HistoryIo> Reader<S> {
             _ => (None, None, false),
         };
         let scope = key.map(|(t, u)| (t.to_owned(), u.to_owned()));
-        let cap = self.remaining(key).min(PAGE_BYTES);
+        let cap = self.available(key).min(PAGE_BYTES);
         if cap < 1024 {
             return json!({"error":"context_budget","complete":false}).to_string();
         }

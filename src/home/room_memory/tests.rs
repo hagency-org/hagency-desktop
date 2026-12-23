@@ -375,4 +375,30 @@ fn targeted_cards_preserve_pins_require_current_revision_and_archive() {
             else{assert!(entries[0].pinned);assert_eq!(entries[0].text,"revised");}
         }
     }
+
+    // Verify revise and archive cards never leak raw entry IDs or lose archived text after acceptance.
+    TEST_ME.with(|t| *t.borrow_mut() = Some(ADMIN.into()));
+    let (mut cx, mut widget) = build_card();
+    let room = room("!card-targeted:s");
+    content[room_memory::MEMORY_PROPOSAL_KEY]["previous_text"] = json!("old");
+    content[room_memory::MEMORY_PROPOSAL_KEY]["action"] = json!("upsert");
+    let revise_card = parse_proposal(&content).unwrap();
+    store::lock().set_loaded(loaded(&room, ADMIN, vec![old.clone()]));
+    widget.context = Some((room.clone(), revise_card));
+    widget.sync(&mut cx);
+    assert_eq!(widget.view.label(&mut cx, ids!(memory_title)).text(), "Revise memory");
+    assert_eq!(widget.view.label(&mut cx, ids!(memory_text)).text(), "old\n→ revised");
+
+    content[room_memory::MEMORY_PROPOSAL_KEY]["action"] = json!("archive");
+    let archive_card = parse_proposal(&content).unwrap();
+    widget.context = Some((room.clone(), archive_card));
+    widget.sync(&mut cx);
+    assert_eq!(widget.view.label(&mut cx, ids!(memory_title)).text(), "Archive memory");
+    assert_eq!(widget.view.label(&mut cx, ids!(memory_text)).text(), "old");
+    let mut after_archive = loaded(&room, ADMIN, vec![]);
+    after_archive.retired.insert("p1".into());
+    store::lock().set_loaded(after_archive);
+    widget.sync(&mut cx);
+    assert_eq!(widget.view.label(&mut cx, ids!(memory_text)).text(), "old", "archived text remains readable after tombstone removal");
+    assert_eq!(widget.view.label(&mut cx, ids!(memory_status)).text(), "Archived");
 }

@@ -189,19 +189,31 @@ impl AgentDevice {
             };
             next
         };
-        let mut opts = MessagesOptions::forward().from(from.as_str());
-        opts.limit = 50u32.into();
-        let page = room
-            .messages(opts)
-            .await
-            .map_err(|_| RuntimeError::Transport)?;
-        batch.events.extend(
-            page.chunk
-                .iter()
-                .filter_map(read)
-                .filter(|v| v["thread_root"] == root),
-        );
-        batch.next = page.end.filter(|v| v != &from && !page.chunk.is_empty());
+        let mut cursor_from = from;
+        let initial_len = batch.events.len();
+        for _ in 0..4 {
+            let mut opts = MessagesOptions::forward().from(cursor_from.as_str());
+            opts.limit = 50u32.into();
+            let page = room
+                .messages(opts)
+                .await
+                .map_err(|_| RuntimeError::Transport)?;
+            batch.events.extend(
+                page.chunk
+                    .iter()
+                    .filter_map(read)
+                    .filter(|v| v["thread_root"] == root),
+            );
+            let next = page.end.filter(|v| v != &cursor_from && !page.chunk.is_empty());
+            batch.next = next.clone();
+            if batch.events.len() > initial_len {
+                break;
+            }
+            let Some(next) = next else {
+                break;
+            };
+            cursor_from = next;
+        }
         Ok(batch)
     }
 }
@@ -239,13 +251,21 @@ impl AgentDevice {
             .get_room(&OwnedRoomId::try_from(id).map_err(|_| RuntimeError::Request)?)
             .ok_or(RuntimeError::Transport)?;
         let txn: OwnedTransactionId = txn.into();
-        room.send_raw(
-            "m.reaction",
-            json!({"m.relates_to":{"rel_type":"m.annotation","event_id":target,"key":emoji}}),
-        )
-        .with_transaction_id(&txn)
-        .await
-        .map(|sent| sent.response.event_id.to_string())
-        .map_err(|_| RuntimeError::Transport)
+        match room
+            .send_raw(
+                "m.reaction",
+                json!({"m.relates_to":{"rel_type":"m.annotation","event_id":target,"key":emoji}}),
+            )
+            .with_transaction_id(&txn)
+            .await
+        {
+            Ok(sent) => Ok(sent.response.event_id.to_string()),
+            Err(error) => {
+                if unknown_token(&error) {
+                    self.revoked.store(true, Ordering::Release);
+                }
+                Err(RuntimeError::Transport)
+            }
+        }
     }
 }

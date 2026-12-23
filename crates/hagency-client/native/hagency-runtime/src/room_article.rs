@@ -11,11 +11,11 @@ pub fn thread(content: &mut Value, root: Option<&str>) {
 
 pub fn notice(text: &str, root: Option<&str>, replace: Option<&str>) -> Value {
     let mut content = json!({"msgtype":"m.notice","body":text,"m.mentions":{}});
-    thread(&mut content, root);
     if let Some(event) = replace {
         json!({"msgtype":"m.notice","body":format!("* {text}"),"m.mentions":{},
             "m.new_content":content,"m.relates_to":{"rel_type":"m.replace","event_id":event}})
     } else {
+        thread(&mut content, root);
         content
     }
 }
@@ -165,9 +165,13 @@ pub fn article_content(
 
 #[test]
 fn notices_and_event_limits() {
+    let first = notice("starting", Some("$root"), None);
+    assert_eq!(first["m.relates_to"]["rel_type"], "m.thread");
+    assert_eq!(first["m.relates_to"]["event_id"], "$root");
     let update = notice("ready", Some("$root"), Some("$first"));
+    assert_eq!(update["m.relates_to"]["rel_type"], "m.replace");
     assert_eq!(update["m.relates_to"]["event_id"], "$first");
-    assert_eq!(update["m.new_content"]["m.relates_to"]["event_id"], "$root");
+    assert!(update["m.new_content"].get("m.relates_to").is_none());
     let text = "a".repeat(23 * 1024);
     assert!(article_content("tx", "Title", None, &text, None, false).is_ok());
     assert_eq!(

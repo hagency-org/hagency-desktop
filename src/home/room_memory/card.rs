@@ -73,12 +73,30 @@ impl MemoryProposalCard {
         self.view.set_visible(cx, true);
         let title=if proposal.archive{crate::i18n::tr("Archive memory")}else if proposal.base_rev.is_some(){crate::i18n::tr("Revise memory")}else{crate::i18n::tr("Memory suggestion")};
         self.view.label(cx,ids!(memory_title)).set_text(cx,title);
-        let mut text=proposal.entry.text.clone();
-        if proposal.base_rev.is_some(){
-            let store=store::lock();
-            let old=store.loaded(room,me.as_deref()).and_then(|l|l.entries.iter().find(|e|e.id==proposal.entry.id)).map(|e|e.text.as_str()).unwrap_or_default();
-            text=format!("{}\n{old}\n{text}",proposal.entry.id);
-        }
+        let text = if proposal.base_rev.is_some() {
+            let live_old = store::lock()
+                .loaded(room, me.as_deref())
+                .and_then(|l| l.entries.iter().find(|e| e.id == proposal.entry.id))
+                .map(|e| e.text.clone());
+            let old = proposal
+                .previous_text
+                .as_deref()
+                .or(live_old.as_deref())
+                .unwrap_or_default();
+            if proposal.archive {
+                if !old.is_empty() {
+                    old.to_owned()
+                } else {
+                    proposal.entry.id.clone()
+                }
+            } else if !old.is_empty() && old != proposal.entry.text {
+                format!("{old}\n→ {}", proposal.entry.text)
+            } else {
+                proposal.entry.text.clone()
+            }
+        } else {
+            proposal.entry.text.clone()
+        };
         self.view.label(cx, ids!(memory_text)).set_text(cx, &text);
         self.view.label(cx, ids!(memory_reason)).set_visible(cx, !proposal.reason.is_empty());
         self.view.label(cx, ids!(memory_reason)).set_text(cx, &crate::i18n::format("Reason: {reason}", &[("reason", proposal.reason.clone())]));

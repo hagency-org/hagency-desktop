@@ -109,6 +109,7 @@ pub struct Proposal {
     pub entry: Entry,
     pub archive:bool,
     pub base_rev:Option<u64>,
+    pub previous_text:Option<String>,
     pub card_id:String,
     pub reason: String,
 }
@@ -122,8 +123,12 @@ pub fn parse_proposal(content: &Value) -> Option<Proposal> {
         if p["replaces_id"]!=entry.id || reason.is_empty(){return None}
         Some(p["base_rev"].as_u64()?)
     }else{None};
+    let previous_text = p["previous_text"]
+        .as_str()
+        .map(tidy)
+        .filter(|s| !s.is_empty() && s.len() <= room_memory::MEMORY_TEXT_BYTES);
     let card_id=if base_rev.is_some(){p["proposal_id"].as_str().filter(|id|!id.is_empty() && id.len()<=64)?.to_owned()}else{entry.id.clone()};
-    Some(Proposal { entry,archive,base_rev,card_id, reason: reason.chars().take(MEMORY_REASON_BYTES).collect() })
+    Some(Proposal { entry,archive,base_rev,previous_text,card_id, reason: reason.chars().take(MEMORY_REASON_BYTES).collect() })
 }
 
 /// A proposal from the event that carried it. Only a Hagency Agent on the

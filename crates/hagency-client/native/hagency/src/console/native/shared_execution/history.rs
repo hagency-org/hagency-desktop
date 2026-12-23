@@ -401,6 +401,9 @@ impl<S: HistoryIo> Reader<S> {
         }
     }
     fn charge(&mut self, context: ContextKey<'_>, bytes: usize) {
+        if self.native_compaction {
+            return;
+        }
         let remaining = match context {
             None => &mut self.context_remaining,
             Some((thread, turn)) => &mut self.child_budgets.entry((thread.into(), turn.into())).or_default().remaining,

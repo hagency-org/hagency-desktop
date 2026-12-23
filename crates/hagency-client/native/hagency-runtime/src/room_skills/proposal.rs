@@ -75,7 +75,13 @@ pub fn proposal_from_content(content: &Value) -> Option<(String, Skill, String)>
         let name=p["name"].as_str().filter(|n|valid_name(n))?;
         let reason=clean(p["reason"].as_str()?);
         if reason.is_empty() || reason.len()>SKILL_REASON_BYTES{return None}
-        return Some((id.into(),Skill{name:name.into(),body:String::new(),description:String::new(),author:String::new(),rev:0},reason))
+        let description = clean(p["description"].as_str().unwrap_or_default());
+        let description = if description.len() <= SKILL_DESCRIPTION_BYTES {
+            description
+        } else {
+            String::new()
+        };
+        return Some((id.into(),Skill{name:name.into(),body:String::new(),description,author:String::new(),rev:0},reason))
     }
     let (skill, deleted) = skill_from(p["name"].as_str()?, &json!({"description":p["description"],"body_md":p["body_md"],"rev":0}))?;
     if deleted || skill.body.trim().is_empty() {

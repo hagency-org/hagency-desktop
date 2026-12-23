@@ -107,9 +107,14 @@ async fn propose<I: MemoryIo>(io: &I, text: &str, reason: &str,target:Option<&En
         let p=&mut content[memory::MEMORY_PROPOSAL_KEY];
         p["replaces_id"]=json!(id);
         p["base_rev"]=entry.rev.into();
+        p["previous_text"]=json!(entry.text);
         p["action"]=json!(if archive{"archive"}else{"upsert"});
         p["proposal_id"]=json!(format!("mp_{}",&digest[..16]));
-        content["body"]=json!(format!("{} memory {id}: {text}\nReason: {reason}",if archive{"Archive"}else{"Revise"}));
+        content["body"]=json!(if archive{
+            format!("Archive memory: {}\nReason: {reason}", entry.text)
+        }else{
+            format!("Revise memory: {} -> {text}\nReason: {reason}", entry.text)
+        });
     }
     match io.post(&format!("hagency_memory_{}", &digest[..24]), content).await {
         Ok(event_id) => json!({"status":"proposed","entry_id":id,"event_id":event_id,
