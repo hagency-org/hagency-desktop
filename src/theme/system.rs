@@ -211,29 +211,33 @@ mod desktop {
 
 /// Native adapters and hosts can deliver appearance changes without a renderer fork.
 pub fn handle_event(cx: &mut Cx, event: &Event) {
-    #[cfg(target_os = "android")]
-    if matches!(event, Event::Startup | Event::Foreground) {
-        cx.android_integration("rinx.appearance", "");
-    }
     #[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
     let mut changed = desktop::handle(cx, event);
     #[cfg(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos")))))]
     let mut changed = None;
+    #[cfg(target_os = "android")]
+    if matches!(
+        event,
+        Event::Startup | Event::Foreground | Event::Resume | Event::LiveEdit | Event::WindowGeomChange(_)
+    ) {
+        if let OsType::Android(params) = cx.os_type() {
+            let next = if params.night_mode {
+                Appearance::Dark
+            } else {
+                Appearance::Light
+            };
+            if matches!(event, Event::Startup)
+                || (next == Appearance::Dark) != DARK.load(Ordering::Relaxed)
+            {
+                changed = Some(next);
+            }
+        }
+    }
     if let Event::Actions(actions) = event {
         for action in actions {
             if let Some(value) = action.downcast_ref::<SystemAppearanceChanged>() {
                 changed = Some(value.0);
             }
-        }
-    }
-    #[cfg(target_os = "android")]
-    if let Event::AndroidIntegration { channel, payload } = event {
-        if channel == "rinx.appearance" {
-            changed = match payload.as_str() {
-                "dark" => Some(Appearance::Dark),
-                "light" => Some(Appearance::Light),
-                _ => None,
-            };
         }
     }
     if let Some(appearance) = changed {

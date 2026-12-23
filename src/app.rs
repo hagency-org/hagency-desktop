@@ -2106,15 +2106,9 @@ impl AppMain for App {
             self.sync_caption_controls(cx);
         }
         self.handle_lifecycle_event(cx, event);
-        // Back that nothing in Rinx took is at the root of its navigation. A
-        // host decides what that means; standalone on Android, Makepad's view
-        // has swallowed the key, so Rinx's Android extension backgrounds the
-        // app as Android does for a root activity.
-        #[cfg(target_os = "android")]
-        if !self.embedded && matches!(event, Event::BackPressed { handled } if !handled.get()) {
-            cx.android_integration("rinx.back", "");
-        }
-
+        // Note: on Android, JIT-line Makepad HAL automatically forwards any
+        // unhandled `Event::BackPressed` (`!handled.get()`) to
+        // `MakepadActivity.onBackUnhandled()`, backgrounding the root activity.
     }
 }
 

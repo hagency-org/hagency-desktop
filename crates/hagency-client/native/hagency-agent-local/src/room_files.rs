@@ -571,6 +571,18 @@ impl Workspace {
         }
         Ok(None)
     }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn create(
+        &self,
+        _prepared: &PreparedCall,
+        _path: &str,
+        _content: &str,
+        _nonce: &str,
+    ) -> Result<FileResult> {
+        Err(FileError::Io)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn create(
         &self,
         prepared: &PreparedCall,
@@ -600,7 +612,6 @@ impl Workspace {
         file.write_all(content.as_bytes())
             .map_err(|_| FileError::Unknown)?;
         file.sync_all().map_err(|_| FileError::Unknown)?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         fs::renameat_with(
             &parent,
             &temporary,
@@ -609,8 +620,6 @@ impl Workspace {
             fs::RenameFlags::NOREPLACE,
         )
         .map_err(|_| FileError::Conflict)?;
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        return Err(FileError::Io);
         parent.sync_all().map_err(|_| FileError::Unknown)?;
         let (dev, ino, modified, changed) = identity(&file)?;
         let published = read_file(&parent, &name).map_err(|_| FileError::Unknown)?;
