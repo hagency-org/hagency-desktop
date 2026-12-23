@@ -1,6 +1,39 @@
 mod sdk_resume_tests {
     use super::*;
 
+    #[test]
+    fn ohos_resume_binds_the_entire_sandbox_and_owner_path() {
+        let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let haps = root.path().join("data/storage/el2/base/haps");
+        let state = haps.join("entry/files/native-owner/owner_a");
+        std::fs::create_dir_all(&state).unwrap();
+        let origin = "https://example.org/";
+        let owner = "@owner:test";
+        NativeOwner::write_test_resume_record(&state, origin, owner, "sdk-client", true);
+        assert_eq!(
+            NativeOwner::matrix_resume_client_id(&state, origin, owner).unwrap(),
+            "sdk-client"
+        );
+        let file = "server-login-sdk-resume.json";
+        let bytes = std::fs::read(state.join(file)).unwrap();
+        let record: Value = serde_json::from_slice(&bytes).unwrap();
+        let canonical = state.canonicalize().unwrap();
+        assert_eq!(record["version"], 1);
+        assert_eq!(
+            record["scope"],
+            URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.to_str().unwrap().as_bytes()))
+        );
+        for other in ["entry/files/native-owner/owner_b", "other/files/native-owner/owner_a"] {
+            let copy = haps.join(other);
+            std::fs::create_dir_all(&copy).unwrap();
+            hagency_store::private::write_new(&copy.join(file), &bytes).unwrap();
+            assert_eq!(
+                NativeOwner::matrix_resume_client_id(&copy, origin, owner).unwrap_err().code,
+                "native_resume_unavailable"
+            );
+        }
+    }
+
     fn source() -> Arc<Source> {
         Arc::new(Source {
             token: std::sync::Mutex::new("sdk-first".into()),

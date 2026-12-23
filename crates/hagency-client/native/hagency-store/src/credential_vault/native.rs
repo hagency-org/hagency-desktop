@@ -2,6 +2,10 @@
 mod android;
 #[cfg(any(target_os = "ios", test))]
 mod ios;
+#[cfg(any(target_env = "ohos", test))]
+mod ohos;
+#[cfg(any(target_os = "android", target_env = "ohos", test))]
+mod sealed;
 
 use super::{Error, MAX_NATIVE_BYTES, SecretRef, SecretStore};
 use std::sync::Mutex;
@@ -18,13 +22,17 @@ impl NativeStore {
     pub fn new() -> Self {
         Self::default()
     }
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos")),
+        windows
+    ))]
     fn entry(reference: &SecretRef) -> Result<keyring::Entry, Error> {
         let user = reference.entry_name()?;
         let service = "org.hagency.desktop.credentials.v1";
         #[cfg(target_os = "macos")]
         let builder = keyring::macos::default_credential_builder();
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         let builder = keyring::secret_service::default_credential_builder();
         #[cfg(windows)]
         let builder = keyring::windows::default_credential_builder();
@@ -32,7 +40,11 @@ impl NativeStore {
         Ok(keyring::Entry::new_with_credential(credential))
     }
 }
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos")),
+    windows
+))]
 fn classify(error: keyring::Error) -> Error {
     match &error {
         keyring::Error::PlatformFailure(source) | keyring::Error::NoStorageAccess(source) => {
@@ -44,7 +56,7 @@ fn classify(error: keyring::Error) -> Error {
                     _ => {}
                 }
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             if let Some(status) = source.downcast_ref::<secret_service::Error>() {
                 match status {
                     secret_service::Error::Locked => return Error::Locked,
@@ -68,7 +80,11 @@ fn classify(error: keyring::Error) -> Error {
         _ => Error::Unavailable,
     }
 }
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos")),
+    windows
+))]
 fn classify_write(error: keyring::Error) -> Error {
     #[cfg(windows)]
     if let keyring::Error::PlatformFailure(source) | keyring::Error::NoStorageAccess(source) =
@@ -97,7 +113,11 @@ impl SecretStore for NativeStore {
     fn get(&self, reference: &SecretRef) -> Result<Zeroizing<Vec<u8>>, Error> {
         native_access()?;
         let _guard = self.serial.lock().map_err(|_| Error::Unavailable)?;
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        #[cfg(any(
+            target_os = "macos",
+            all(target_os = "linux", not(target_env = "ohos")),
+            windows
+        ))]
         {
             let secret = Zeroizing::new(Self::entry(reference)?.get_secret().map_err(classify)?);
             if secret.len() > MAX_NATIVE_BYTES {
@@ -112,6 +132,10 @@ impl SecretStore for NativeStore {
         #[cfg(target_os = "android")]
         {
             android::get(reference)
+        }
+        #[cfg(target_env = "ohos")]
+        {
+            ohos::get(reference)
         }
         #[cfg(not(any(
             target_os = "macos",
@@ -131,7 +155,11 @@ impl SecretStore for NativeStore {
         if bytes.len() > MAX_NATIVE_BYTES {
             return Err(Error::Invalid);
         }
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        #[cfg(any(
+            target_os = "macos",
+            all(target_os = "linux", not(target_env = "ohos")),
+            windows
+        ))]
         {
             Self::entry(reference)?
                 .set_secret(bytes)
@@ -144,6 +172,10 @@ impl SecretStore for NativeStore {
         #[cfg(target_os = "android")]
         {
             android::put(reference, bytes)
+        }
+        #[cfg(target_env = "ohos")]
+        {
+            ohos::put(reference, bytes)
         }
         #[cfg(not(any(
             target_os = "macos",
@@ -160,7 +192,11 @@ impl SecretStore for NativeStore {
     fn remove(&self, reference: &SecretRef) -> Result<(), Error> {
         native_access()?;
         let _guard = self.serial.lock().map_err(|_| Error::Unavailable)?;
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        #[cfg(any(
+            target_os = "macos",
+            all(target_os = "linux", not(target_env = "ohos")),
+            windows
+        ))]
         {
             Self::entry(reference)?
                 .delete_credential()
@@ -173,6 +209,10 @@ impl SecretStore for NativeStore {
         #[cfg(target_os = "android")]
         {
             android::remove(reference)
+        }
+        #[cfg(target_env = "ohos")]
+        {
+            ohos::remove(reference)
         }
         #[cfg(not(any(
             target_os = "macos",
