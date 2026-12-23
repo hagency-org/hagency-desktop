@@ -1,8 +1,13 @@
+#[cfg(any(target_os = "android", test))]
+mod android;
+#[cfg(any(target_os = "ios", test))]
+mod ios;
+
 use super::{Error, MAX_NATIVE_BYTES, SecretRef, SecretStore};
 use std::sync::Mutex;
 use zeroize::Zeroizing;
 
-/// Explicit desktop native implementations. Construction performs no OS IO.
+/// Explicit desktop and mobile native implementations. Construction performs no OS IO.
 /// Calls can display native unlock/permission prompts; automated tests inject a
 /// fake SecretStore and must never instantiate a live native qualification.
 #[derive(Default)]
@@ -100,7 +105,21 @@ impl SecretStore for NativeStore {
             }
             Ok(secret)
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        #[cfg(target_os = "ios")]
+        {
+            ios::get(reference)
+        }
+        #[cfg(target_os = "android")]
+        {
+            android::get(reference)
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            windows,
+            target_os = "ios",
+            target_os = "android",
+        )))]
         {
             let _ = reference;
             Err(Error::Unsupported)
@@ -118,7 +137,21 @@ impl SecretStore for NativeStore {
                 .set_secret(bytes)
                 .map_err(classify_write)
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        #[cfg(target_os = "ios")]
+        {
+            ios::put(reference, bytes)
+        }
+        #[cfg(target_os = "android")]
+        {
+            android::put(reference, bytes)
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            windows,
+            target_os = "ios",
+            target_os = "android",
+        )))]
         {
             let _ = reference;
             Err(Error::Unsupported)
@@ -133,7 +166,21 @@ impl SecretStore for NativeStore {
                 .delete_credential()
                 .map_err(classify)
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        #[cfg(target_os = "ios")]
+        {
+            ios::remove(reference)
+        }
+        #[cfg(target_os = "android")]
+        {
+            android::remove(reference)
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            windows,
+            target_os = "ios",
+            target_os = "android",
+        )))]
         {
             let _ = reference;
             Err(Error::Unsupported)
