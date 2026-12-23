@@ -23,21 +23,15 @@ script_mod! {
         body := ModalBody {}
 
         buttons_view := ModalButtonsRow {
-            cancel_button := RobrixNegativeIconButton {
-                width: Fit{min: FitBound.Abs(120.0)},
-                align: Align{x: 0.5, y: 0.5}
-                padding: 15,
+            cancel_button := RinxModalNegativeButton {
+                width: Fit{min: FitBound.Abs(108.0)}
                 draw_icon.svg: (ICON_FORBIDDEN)
-                icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1} }
                 text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"
             }
 
-            accept_button := RobrixPositiveIconButton {
-                width: Fit{min: FitBound.Abs(120.0)},
-                align: Align{x: 0.5, y: 0.5}
-                padding: 15,
+            accept_button := RinxModalPositiveButton {
+                width: Fit{min: FitBound.Abs(108.0)}
                 draw_icon.svg: (ICON_CHECKMARK)
-                icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1} }
                 text: #(crate::i18n::tr("Yes")) i18n_text: "Yes"
             }
         }

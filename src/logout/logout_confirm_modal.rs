@@ -24,21 +24,15 @@ script_mod! {
         }
 
         buttons_view := ModalButtonsRow {
-            cancel_button := RobrixNeutralIconButton {
-                width: Fit{min: FitBound.Abs(120.0)},
-                align: Align{x: 0.5, y: 0.5}
-                padding: Inset{left: 12 right: 12 top: 0 bottom: 0},
+            cancel_button := RinxModalNeutralButton {
+                width: Fit{min: FitBound.Abs(108.0)}
                 draw_icon.svg: (ICON_FORBIDDEN)
-                icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1} }
                 text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"
             }
 
-            confirm_button := RobrixNegativeIconButton {
-                width: Fit{min: FitBound.Abs(120.0)}
-                align: Align{x: 0.5, y: 0.5}
-                padding: Inset{left: 12 right: 12 top: 0 bottom: 0},
+            confirm_button := RinxModalNegativeButton {
+                width: Fit{min: FitBound.Abs(108.0)}
                 draw_icon.svg: (ICON_LOGOUT)
-                icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1} }
                 text: #(crate::i18n::tr("Log out now")) i18n_text: "Log out now"
             }
         }
@@ -214,7 +208,19 @@ impl WidgetMatchEvent for LogoutConfirmModal {
                         confirm_button.set_text(cx, crate::i18n::tr("Restart now"));
                         script_apply_eval!(cx, confirm_button, {
                             draw_bg +: {
-                                color: mod.widgets.COLOR_FG_DANGER_RED
+                                color: mod.widgets.RINX_DANGER_FG
+                                color_focus: mod.widgets.RINX_DANGER_FG
+                                color_hover: mod.widgets.RINX_DANGER_FG
+                                color_down: mod.widgets.RINX_DANGER_FG
+                            }
+                            draw_text +: {
+                                color: mod.widgets.RINX_ON_ACCENT
+                                color_hover: mod.widgets.RINX_ON_ACCENT
+                                color_down: mod.widgets.RINX_ON_ACCENT
+                                color_focus: mod.widgets.RINX_ON_ACCENT
+                            }
+                            draw_icon +: {
+                                color: mod.widgets.RINX_ON_ACCENT
                             }
                         });
                         confirm_button.set_enabled(cx, true);
@@ -242,7 +248,19 @@ impl WidgetMatchEvent for LogoutConfirmModal {
                     confirm_button.set_text(cx, crate::i18n::tr("Restart now"));
                     script_apply_eval!(cx, confirm_button, {
                         draw_bg +: {
-                            color: mod.widgets.COLOR_FG_DANGER_RED
+                            color: mod.widgets.RINX_DANGER_FG
+                            color_focus: mod.widgets.RINX_DANGER_FG
+                            color_hover: mod.widgets.RINX_DANGER_FG
+                            color_down: mod.widgets.RINX_DANGER_FG
+                        }
+                        draw_text +: {
+                            color: mod.widgets.RINX_ON_ACCENT
+                            color_hover: mod.widgets.RINX_ON_ACCENT
+                            color_down: mod.widgets.RINX_ON_ACCENT
+                            color_focus: mod.widgets.RINX_ON_ACCENT
+                        }
+                        draw_icon +: {
+                            color: mod.widgets.RINX_ON_ACCENT
                         }
                     });
                     confirm_button.set_enabled(cx, true);
@@ -289,11 +307,12 @@ impl LogoutConfirmModal {
         if self.running && (super::logout_state_machine::is_logout_in_progress()
             || self.running_epoch == Some(crate::account_session::epoch())) { return; }
         let cancel_button = self.button(cx, ids!(cancel_button));
-        let confirm_button = self.button(cx, ids!(confirm_button));
+        let mut confirm_button = self.button(cx, ids!(confirm_button));
         self.final_success = None;
         self.running = false;
         self.running_epoch = None;
         self.set_message(cx, crate::i18n::tr("Are you sure you want to logout?"));
+        crate::shared::styles::apply_negative_button_style(cx, &mut confirm_button);
         confirm_button.set_enabled(cx, true);
         confirm_button.set_text(cx, crate::i18n::tr("Log out now"));
         cancel_button.set_visible(cx, true);

@@ -5,6 +5,9 @@ pub mod mobile_chat_info;
 pub mod room_memory;
 pub mod room_skills;
 pub mod account_menu;
+pub mod caption_menu;
+pub mod caption_tabs;
+pub mod caption_new_tab_popover;
 pub mod account_list;
 pub mod add_room;
 pub(crate) mod back_swipe;
@@ -114,6 +117,9 @@ pub fn script_mod(vm: &mut ScriptVm) {
     spaces_bar::script_mod(vm);
     // `account_menu` only depends on base + shared widgets; it must precede the rail.
     account_menu::script_mod(vm);
+    caption_menu::script_mod(vm);
+    caption_tabs::script_mod(vm);
+    caption_new_tab_popover::script_mod(vm);
     navigation_tab_bar::script_mod(vm);
     upload_progress::script_mod(vm);
     // Keep HomeScreen last, it references many widgets registered above.

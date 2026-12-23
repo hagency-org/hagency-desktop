@@ -215,15 +215,15 @@ script_mod! {
                     draw_text.color: mod.widgets.RINX_MUTED
                 }
                 buttons_view := ModalButtonsRow {
-                    close_agent_picker := RobrixNeutralIconButton {
-                        width: Fit{min: FitBound.Abs(120.0)} height: 44 align: Align{x: 0.5 y: 0.5} padding: 12
+                    close_agent_picker := RinxModalNeutralButton {
+                        width: Fit{min: FitBound.Abs(108.0)}
                         text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"
-                        draw_icon.svg: ICON_FORBIDDEN icon_walk: Walk{width: 16 height: 16 margin: Inset{left: -2 right: -1}}
+                        draw_icon.svg: ICON_FORBIDDEN
                     }
-                    invite_selected_agent := RobrixPositiveIconButton {
-                        width: Fit{min: FitBound.Abs(120.0)} height: 44 align: Align{x: 0.5 y: 0.5} padding: 12
+                    invite_selected_agent := RinxModalPositiveButton {
+                        width: Fit{min: FitBound.Abs(108.0)}
                         text: #(crate::i18n::tr("Add agent")) i18n_text: "Add agent"
-                        draw_icon.svg: ICON_ROBOT icon_walk: Walk{width: 16 height: 16 margin: Inset{left: -2 right: -1}}
+                        draw_icon.svg: ICON_ROBOT
                     }
                 }
                 agent_status := ModalBody {}

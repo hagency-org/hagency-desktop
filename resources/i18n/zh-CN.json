@@ -139,6 +139,7 @@
   "Blocked Users": "黑名单",
   "Browse rooms ›": "浏览聊天室 ›",
   "Browser SSO": "浏览器单点登录",
+  "Can't confirm": "无法确认",
   "Cancel": "取消",
   "Cancel Send": "取消发送",
   "Cancelling sign-in": "正在取消登录",
@@ -383,6 +384,7 @@
   "Membership is still syncing. Refresh and retry.": "成员名单仍在同步，请刷新后重试。",
   "Mentions": "提及我的消息",
   "Mentions and Keywords": "提及我的消息与关键词",
+  "Menu": "菜单",
   "Message": "消息",
   "Message (unencrypted)": "消息（未加密）",
   "Message Details": "消息详情",
@@ -654,6 +656,7 @@
   "Updating Moments…": "正在更新朋友圈…",
   "Updating…": "正在更新…",
   "Upload": "上传",
+  "Use recovery key": "使用恢复密钥",
   "Upload Avatar": "上传头像",
   "Upload File": "上传文件",
   "Upload file": "上传文件",
@@ -3864,5 +3867,12 @@
   "The space type changed. Reopen or refresh before creating the room.": "空间类型已变更，请重新打开弹窗后再创建聊天室。",
   "Finishing setup…": "正在继续完成设置…",
   "A saved creation needs review in Rooms and spaces before creating another room in a space.": "有一条未完成的创建记录需先在“房间与空间”中恢复核对，之后才能在空间中新建聊天室。",
-  "Open recovery": "前往恢复"
+  "Open recovery": "前往恢复",
+  "Open in a new tab...": "在新标签页中打开...",
+  "Open in a new tab": "在新标签页中打开",
+  "Recently Closed": "最近关闭",
+  "Previous Channels": "历史会话",
+  "No matching rooms": "无匹配房间",
+  "Close tab": "关闭标签页",
+  "Direct message": "私聊"
 }

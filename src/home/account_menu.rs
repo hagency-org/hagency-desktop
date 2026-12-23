@@ -201,13 +201,17 @@ script_mod! {
     }
 }
 
-/// Action to request showing the account menu, anchored so the card's *bottom-left*
-/// corner sits at `pos` (already computed by the emitter — the bottom-right of the
-/// account-switcher button, so the menu opens upward). The App clamps this into the
-/// overlay container using the size returned by [`AccountMenuRef::show`].
+/// Action to request showing the account menu:
+/// - `Open`: card's *bottom-left* corner sits at `pos` (grows upward from the
+///   bottom-left navigation rail button).
+/// - `OpenDown`: card's *top-left* corner sits at `pos` (grows downward from the
+///   top-left caption dropdown menu).
+/// The App clamps either into the overlay container using the size returned by
+/// [`AccountMenuRef::show`].
 #[derive(Clone, Debug, Default)]
 pub enum AccountMenuAction {
     Open { pos: DVec2 },
+    OpenDown { pos: DVec2 },
     #[default]
     None,
 }
@@ -355,6 +359,14 @@ impl AccountMenuRef {
     pub fn show(&self, cx: &mut Cx) -> DVec2 {
         let Some(mut inner) = self.borrow_mut() else { return DVec2::default() };
         inner.show(cx)
+    }
+
+    pub fn close(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() {
+            if inner.visible {
+                inner.close(cx);
+            }
+        }
     }
 
     pub fn is_currently_shown(&self) -> bool {

@@ -287,4 +287,6 @@ pub enum NavigationBarAction {
     /// This is only applicable in the Mobile view mode, because the SpacesBar
     /// is always shown in Desktop view mode.
     ToggleSpacesBar,
+    /// Collapse or expand the entire desktop left sidebar (navigation rail + rooms list).
+    SetSidebarCollapsed(bool),
 }

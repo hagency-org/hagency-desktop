@@ -5,6 +5,7 @@ use super::back_swipe::BackSwipe;
 use crate::{
     app::{AppState, AppStateAction, SelectedRoom},
     home::{
+        main_desktop_ui::MainDesktopUIWidgetExt,
         mobile_chat_info::MobileChatInfoWidgetRefExt,
         invite_screen::InviteScreenWidgetRefExt,
         navigation_tab_bar::{NavigationBarAction, SelectedTab},
@@ -155,8 +156,11 @@ script_mod! {
                     color: (COLOR_SECONDARY)
                 }
 
-                AccountCachedWidget {
-                    navigation_tab_bar := mod.widgets.NavigationTabBar {}
+                desktop_nav_rail := View {
+                    width: Fit, height: Fill
+                    AccountCachedWidget {
+                        navigation_tab_bar := mod.widgets.NavigationTabBar {}
+                    }
                 }
 
                 // To the right of that, we use the PageFlip widget to show either
@@ -497,6 +501,9 @@ pub struct HomeScreen {
 
     /// The frame (redraw id) the mini-apps region was last laid out for.
     #[rust] mini_apps_side_redraw: u64,
+
+    /// Whether the desktop left sidebar (navigation rail + rooms list) is collapsed.
+    #[rust] sidebar_collapsed: bool,
 }
 
 impl ScriptHook for HomeScreen {
@@ -575,10 +582,35 @@ impl Widget for HomeScreen {
                     }
                 }
                 if effective_is_desktop(cx) && (
-                    matches!(action.downcast_ref::<crate::home::main_desktop_ui::MainDesktopUiAction>(), Some(crate::home::main_desktop_ui::MainDesktopUiAction::ShowChats))
+                    matches!(
+                        action.downcast_ref::<crate::home::main_desktop_ui::MainDesktopUiAction>(),
+                        Some(
+                            crate::home::main_desktop_ui::MainDesktopUiAction::ShowChats
+                                | crate::home::main_desktop_ui::MainDesktopUiAction::OpenRoomInNewTab(_)
+                                | crate::home::main_desktop_ui::MainDesktopUiAction::SelectRoomTab(_)
+                        )
+                    )
                     || matches!(action.downcast_ref::<RoomsListAction>(), Some(RoomsListAction::Selected(_)))
                 ) {
-                    self.switch_to_tab(cx, app_state, SelectedTab::Home);
+                    if !matches!(app_state.selected_tab, SelectedTab::Home | SelectedTab::Space { .. }) {
+                        let target = if matches!(self.previous_selection, SelectedTab::Home | SelectedTab::Space { .. }) {
+                            self.previous_selection.clone()
+                        } else {
+                            SelectedTab::Home
+                        };
+                        self.switch_to_tab(cx, app_state, target);
+                    }
+                    self.view.mini_apps_side_region(cx, ids!(mini_apps_side)).reveal_chat(cx);
+                }
+                if effective_is_desktop(cx)
+                    && let Some(crate::home::main_desktop_ui::MainDesktopUiAction::CloseRoomTab(tab_id)) = action.downcast_ref()
+                    && !matches!(app_state.selected_tab, SelectedTab::Home | SelectedTab::Space { .. })
+                {
+                    // `home_page` is currently inactive in PageFlip, so forward CloseRoomTab
+                    // directly to MainDesktopUI without leaving Settings/Contacts/AddRoom.
+                    self.view
+                        .main_desktop_ui(cx, ids!(Desktop.home_screen_page_flip.home_page.desktop_ui))
+                        .close_room_tab(cx, *tab_id);
                 }
                 if let Some(super::room_history::RoomHistoryAction::Jump {room, event}) = action.downcast_ref() {
                     if !effective_is_desktop(cx) {
@@ -600,6 +632,13 @@ impl Widget for HomeScreen {
                 }
                 if matches!(action.downcast_ref(), Some(NavigationBarAction::GoToTab(_) | NavigationBarAction::GoToHome | NavigationBarAction::GoToAddRoom | NavigationBarAction::GoToSpace { .. } | NavigationBarAction::OpenSettings | NavigationBarAction::OpenOwnProfile)) || matches!(action.downcast_ref(), Some(crate::logout::logout_confirm_modal::LogoutAction::ClearAppState { .. })) {
                     self.pending_new_chat = false;
+                }
+                if matches!(action.downcast_ref(), Some(crate::logout::logout_confirm_modal::LogoutAction::ClearAppState { .. })) {
+                    self.sidebar_collapsed = false;
+                    let desktop_nav_rail = self.view.widget(cx, ids!(Desktop.desktop_nav_rail));
+                    if !desktop_nav_rail.is_empty() {
+                        desktop_nav_rail.set_visible(cx, true);
+                    }
                 }
                 match action.downcast_ref() {
                     Some(NavigationBarAction::GoToTab(tab)) => {
@@ -666,6 +705,17 @@ impl Widget for HomeScreen {
                         self.is_spaces_bar_shown = !self.is_spaces_bar_shown;
                         self.view.spaces_bar_wrapper(cx, ids!(spaces_bar_wrapper))
                             .show_or_hide(cx, self.is_spaces_bar_shown);
+                    }
+                    Some(NavigationBarAction::SetSidebarCollapsed(collapsed)) => {
+                        self.sidebar_collapsed = *collapsed;
+                        let desktop_nav_rail = self.view.widget(cx, ids!(Desktop.desktop_nav_rail));
+                        if !desktop_nav_rail.is_empty() {
+                            desktop_nav_rail.set_visible(cx, !*collapsed);
+                        }
+                        self.view
+                            .main_desktop_ui(cx, ids!(Desktop.home_screen_page_flip.home_page.desktop_ui))
+                            .sync_sidebar_collapsed(cx, *collapsed);
+                        self.view.redraw(cx);
                     }
                     // We're the ones who emitted this action, so we don't need to handle it again.
                     Some(NavigationBarAction::TabSelected(SelectedTab::Contacts)) if self.pending_new_chat => {
@@ -797,6 +847,13 @@ impl Widget for HomeScreen {
         let show_tabs = matches!(app_state.selected_tab, SelectedTab::Home | SelectedTab::Contacts | SelectedTab::Discover | SelectedTab::Me | SelectedTab::Space {..})
             && !(app_state.selected_tab == SelectedTab::Contacts && self.mobile_detail_open);
         self.view.view(cx, ids!(mobile_navigation)).set_visible(cx, show_tabs);
+        let desktop_nav_rail = self.view.widget(cx, ids!(Desktop.desktop_nav_rail));
+        if !desktop_nav_rail.is_empty() && desktop_nav_rail.visible() == self.sidebar_collapsed {
+            desktop_nav_rail.set_visible(cx, !self.sidebar_collapsed);
+        }
+        self.view
+            .main_desktop_ui(cx, ids!(Desktop.home_screen_page_flip.home_page.desktop_ui))
+            .sync_sidebar_collapsed(cx, self.sidebar_collapsed);
 
         // Contact details share the stack's single mobile header. Query the
         // current view rather than retaining any released room widget.
@@ -851,8 +908,13 @@ impl HomeScreen {
                 vm.bx.heap.value(widgets, LiveId::from_str(name).into(), NoTrap).as_number().unwrap_or(0.0)
             })
         });
-        let rooms = self.view.dock(cx, ids!(dock)).splitter_position(id!(root))
-            .unwrap_or(ROOMS_DEFAULT);
+        let rail = if self.sidebar_collapsed { 0.0 } else { rail };
+        let rooms = if self.sidebar_collapsed {
+            0.0
+        } else {
+            self.view.dock(cx, ids!(dock)).splitter_position(id!(root))
+                .unwrap_or(ROOMS_DEFAULT)
+        };
         let covers = side.prepare(cx, size.x - rail - inset, rooms, desktop, saved_width);
         // Only the desktop page beside the left bar gives way to an overlay;
         // an unswitched Mobile variant this frame is never touched.
@@ -1488,6 +1550,43 @@ pub(crate) mod responsive_layout_tests {
             draw_pane(&mut cx, &mut home, &mut state, 375.0);
             assert_layout(&mut cx, &home, desktop);
         }
+    }
+
+    #[test]
+    fn sidebar_collapse_hides_desktop_nav_rail_and_syncs_across_settings() {
+        let (mut cx, mut home, mut state) = home();
+        state.selected_tab = SelectedTab::Home;
+        draw_pane(&mut cx, &mut home, &mut state, 1280.0);
+        assert!(home.view.widget(&cx, ids!(Desktop.desktop_nav_rail)).visible());
+        let expanded_page_x = home.view.widget(&cx, ids!(Desktop.home_screen_page_flip)).area().rect(&cx).pos.x;
+        assert!(expanded_page_x > 60.0, "nav rail occupies left side when expanded: {expanded_page_x}");
+
+        // Switch to Settings, then collapse the sidebar.
+        let open_settings = cx.capture_actions(|cx| cx.action(NavigationBarAction::OpenSettings));
+        home.handle_event(&mut cx, &Event::Actions(open_settings), &mut Scope::with_data(&mut state));
+        assert_eq!(state.selected_tab, SelectedTab::Settings);
+        let collapse = cx.capture_actions(|cx| cx.action(NavigationBarAction::SetSidebarCollapsed(true)));
+        home.handle_event(&mut cx, &Event::Actions(collapse), &mut Scope::with_data(&mut state));
+        draw_pane(&mut cx, &mut home, &mut state, 1280.0);
+        assert!(!home.view.widget(&cx, ids!(Desktop.desktop_nav_rail)).visible());
+        let collapsed_page = home.view.widget(&cx, ids!(Desktop.home_screen_page_flip)).area().rect(&cx);
+        assert!(collapsed_page.pos.x < 1.0, "page starts at left edge when collapsed: {collapsed_page:?}");
+        assert!((collapsed_page.size.x - 1280.0).abs() < 1.0, "page spans full width: {collapsed_page:?}");
+
+        // Return to Home: rooms sidebar must still be collapsed.
+        let go_home = cx.capture_actions(|cx| cx.action(NavigationBarAction::GoToHome));
+        home.handle_event(&mut cx, &Event::Actions(go_home), &mut Scope::with_data(&mut state));
+        draw_pane(&mut cx, &mut home, &mut state, 1280.0);
+        let dock_state = home.view.dock(&cx, ids!(dock)).clone_state().unwrap();
+        assert!(!dock_state.contains_key(&id!(rooms_sidebar_tabs)));
+
+        // Expand again: nav rail and rooms sidebar both return.
+        let expand = cx.capture_actions(|cx| cx.action(NavigationBarAction::SetSidebarCollapsed(false)));
+        home.handle_event(&mut cx, &Event::Actions(expand), &mut Scope::with_data(&mut state));
+        draw_pane(&mut cx, &mut home, &mut state, 1280.0);
+        assert!(home.view.widget(&cx, ids!(Desktop.desktop_nav_rail)).visible());
+        let dock_state = home.view.dock(&cx, ids!(dock)).clone_state().unwrap();
+        assert!(dock_state.contains_key(&id!(rooms_sidebar_tabs)));
     }
 }
 

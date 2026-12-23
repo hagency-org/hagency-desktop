@@ -19,18 +19,16 @@ script_mod! {
         body := ModalBody {}
 
         buttons_view := ModalButtonsRow {
-            cancel_button := RobrixNeutralIconButton {
-                width: Fit{min: FitBound.Abs(120.0)},
-                align: Align{x: 0.5, y: 0.5}
-                padding: 15,
+            cancel_button := RinxModalNeutralButton {
+                width: Fit{min: FitBound.Abs(108.0)}
+                spacing: 0
                 icon_walk: Walk{width: 0, height: 0, margin: 0}
                 text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"
             }
 
-            accept_button := RobrixPositiveIconButton {
-                width: Fit{min: FitBound.Abs(120.0)}
-                align: Align{x: 0.5, y: 0.5}
-                padding: 15,
+            accept_button := RinxModalPositiveButton {
+                width: Fit{min: FitBound.Abs(108.0)}
+                spacing: 0
                 icon_walk: Walk{width: 0, height: 0, margin: 0}
                 text: #(crate::i18n::tr("Confirm")) i18n_text: "Confirm"
             }
@@ -42,33 +40,29 @@ script_mod! {
     mod.widgets.PositiveConfirmationModal = mod.widgets.ConfirmationModal {
         buttons_view +: {
             cancel_button +: {
+                spacing: 8
                 draw_icon +: { svg: (ICON_FORBIDDEN) }
-                icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1}}
+                icon_walk: Walk{width: 16, height: 16, margin: 0}
             }
             accept_button +: {
+                spacing: 8
                 draw_icon +: { svg: (ICON_CHECKMARK) }
-                icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1}}
+                icon_walk: Walk{width: 16, height: 16, margin: 0}
             }
         }
     }
 
     // A confirmation modal for a negative action.
-    // The accept button is red with a forbidden icon.
+    // The accept button is red with a trash icon.
     mod.widgets.NegativeConfirmationModal = mod.widgets.ConfirmationModal {
         buttons_view +: {
-            cancel_button := RobrixNeutralIconButton {
-                width: Fit{min: FitBound.Abs(120.0)},
-                align: Align{x: 0.5, y: 0.5}
-                padding: 15,
+            cancel_button := RinxModalNeutralButton {
+                width: Fit{min: FitBound.Abs(108.0)}
                 draw_icon +: { svg: (ICON_FORBIDDEN) }
-                icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1}}
             }
-            accept_button := RobrixNegativeIconButton {
-                width: Fit{min: FitBound.Abs(120.0)},
-                align: Align{x: 0.5, y: 0.5}
-                padding: 15,
+            accept_button := RinxModalNegativeButton {
+                width: Fit{min: FitBound.Abs(108.0)}
                 draw_icon +: { svg: (ICON_TRASH) }
-                icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1}}
             }
         }
     }
