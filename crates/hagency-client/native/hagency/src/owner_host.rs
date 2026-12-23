@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+pub(crate) const REVOCATION_HISTORY: &str = "server-login-revocation-history.json";
 const MARKER: &str = "hagency-client-owned-v1.json";
 const MARKER_BYTES: &[u8] = b"{\"format\":\"hagency-owned-agent-client\",\"version\":1}\n";
 const LOCK: &str = ".owner-client.lock";
@@ -30,7 +31,7 @@ struct State {
 }
 fn allowed_entry(name: &str) -> bool {
     // Accept a retired browser socket left in an existing root; never open or recreate it.
-    matches!(name,MARKER|LOCK|"server-login.json"|"server-login-sdk-resume.json"|"server-login-revocations.json"|"server-login-profiles.json"|"owned-agent-owners"|"shared-matrix-devices"|"owner-console.sock")
+    matches!(name,MARKER|LOCK|REVOCATION_HISTORY|"server-login.json"|"server-login-sdk-resume.json"|"server-login-revocations.json"|"server-login-profiles.json"|"owned-agent-owners"|"shared-matrix-devices"|"owner-console.sock")
         || (cfg!(feature = "resource-adoption") && name == "adopted-management-initializer-v1.json")
         // Interrupted private JSON replacement files are never opened/imported.
         || (name.len()==21 && name.starts_with('.') && name.ends_with(".tmp") && name.as_bytes()[1..17].iter().all(|b|b.is_ascii_hexdigit()))
@@ -288,6 +289,22 @@ mod tests {
         assert!(!temp.path().join("domain.sqlite3").exists());
         assert!(!temp.path().join("operator.token").exists());
     }
+    #[test]
+    fn revocation_history_preserves_exclusive_access_and_reopen() {
+        let temp = temporary();
+        let state = prepare(temp.path()).unwrap();
+        let path = state.path.join(REVOCATION_HISTORY);
+        hagency_store::private::replace(&path, b"[]").unwrap();
+        assert!(matches!(prepare(temp.path()), Err(Error::AlreadyRunning)));
+        drop(state);
+        #[cfg(unix)]
+        assert!(is_owner_root_format(temp.path()));
+        drop(prepare(temp.path()).unwrap());
+        assert_eq!(std::fs::read(path).unwrap(), b"[]");
+        std::fs::write(temp.path().join("server-login-foreign.json"), b"[]").unwrap();
+        assert!(matches!(prepare(temp.path()), Err(Error::State)));
+    }
+
     #[test]
     fn shared_matrix_device_storage_survives_owner_restart() {
         let temp = temporary();

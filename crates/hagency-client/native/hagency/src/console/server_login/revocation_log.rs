@@ -20,7 +20,7 @@ struct Event {
 }
 
 pub(super) fn record(journal: &Path, reason: Reason) {
-    let path = journal.with_file_name("server-login-revocation-history.json");
+    let path = journal.with_file_name(crate::owner_host::REVOCATION_HISTORY);
     let unix_ms = wall_now_ms();
     tracing::info!(?reason, unix_ms, "Native session resumption revoked");
     let mut history: Vec<Event> = read_private_json(&path, 8192)
