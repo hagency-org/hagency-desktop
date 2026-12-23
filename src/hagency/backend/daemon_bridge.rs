@@ -139,6 +139,9 @@ impl Service {
     /// does. An account that only manages from this computer has nothing
     /// here to run a local Agent.
     pub fn local_agent_host(&self) -> Result<LocalAgentHost, String> {
+        if !crate::hagency::ui::SUPPORTS_LOCAL_HOSTING {
+            return Ok(LocalAgentHost::HostingNotSetUp);
+        }
         let execution = self.execution()?;
         // Per-account daemon homes make a different owner's enrollment
         // look like NotEnrolled. Distinguish it only in the UI hint.
@@ -155,10 +158,16 @@ impl Service {
 
     pub(crate) fn require_local_agent_host(&self) -> Result<(), String> {
         self.check()?;
+        if !crate::hagency::ui::SUPPORTS_LOCAL_HOSTING {
+            return LocalAgentHost::HostingNotSetUp.require();
+        }
         LocalAgentHost::of(&self.execution()?).require()
     }
 
     pub(super) fn local_management_only(&self) -> Result<bool, String> {
+        if !crate::hagency::ui::SUPPORTS_LOCAL_HOSTING {
+            return Ok(true);
+        }
         match self.execution()? {
             Execution::InProcess => Ok(false),
             Execution::Setup(_) => Ok(true),
