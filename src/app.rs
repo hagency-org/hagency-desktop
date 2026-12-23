@@ -335,11 +335,12 @@ script_mod! {
 
 // iOS 18+ / 27 ships `PingFangUI.ttc` with proprietary `hvgl` outlines that
 // `ttf-parser` cannot extract on iOS (`makepad_font_core`'s CoreText outline
-// extractor is macOS-only), so bundle `FontSet::International` on iOS to ensure
-// Chinese (`LXGWWenKai`) and Emoji (`NotoColorEmoji`) render cleanly.
-#[cfg(all(feature = "standalone", target_os = "ios"))]
+// extractor is macOS-only), and HarmonyOS NEXT runs without desktop fontconfig,
+// so bundle `FontSet::International` on both iOS and OpenHarmony to ensure
+// Latin (`IBMPlexSans`), Chinese (`LXGWWenKai`), and Emoji (`NotoColorEmoji`) render cleanly.
+#[cfg(all(feature = "standalone", any(target_os = "ios", target_env = "ohos")))]
 app_main!(App, font_set: International);
-#[cfg(all(feature = "standalone", not(target_os = "ios")))]
+#[cfg(all(feature = "standalone", not(any(target_os = "ios", target_env = "ohos"))))]
 app_main!(App);
 
 #[derive(Script)]

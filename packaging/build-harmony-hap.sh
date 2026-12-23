@@ -124,7 +124,9 @@ if [[ "$SKIP_CARGO" -eq 0 ]]; then
     fi
 
     CARGO_CMD=(
-        cargo rustc
+        cargo
+        --config "$REPO_ROOT/.jit/ohos/cargo-ohos.toml"
+        rustc
         -p rinx
         --lib
         --crate-type=cdylib
@@ -139,19 +141,14 @@ if [[ "$SKIP_CARGO" -eq 0 ]]; then
         CARGO_CMD+=("${EXTRA_CARGO_ARGS[@]}")
     fi
 
-    CMAKE_TOOLCHAIN="$OHOS_NATIVE_DIR/build/cmake/ohos.toolchain.cmake"
     EXTRA_ENV=(
         "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER=$OHOS_CLANG"
         "CC_aarch64_unknown_linux_ohos=$OHOS_CLANG"
         "CXX_aarch64_unknown_linux_ohos=$OHOS_CLANGXX"
         "AR_aarch64_unknown_linux_ohos=$OHOS_AR"
         "RANLIB_aarch64_unknown_linux_ohos=$OHOS_RANLIB"
-        "BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_ohos=--sysroot=$OHOS_NATIVE_DIR/sysroot -D__MUSL__"
-        "AWS_LC_SYS_CMAKE_BUILDER=${AWS_LC_SYS_CMAKE_BUILDER:-1}"
+        "BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_ohos=--target=aarch64-linux-ohos --sysroot=$OHOS_NATIVE_DIR/sysroot -D__MUSL__"
     )
-    if [[ -f "$CMAKE_TOOLCHAIN" ]]; then
-        EXTRA_ENV+=("CMAKE_TOOLCHAIN_FILE=$CMAKE_TOOLCHAIN")
-    fi
     if [[ "$FORWARD_LAUNCH_PARAMS" -eq 1 ]]; then
         EXTRA_ENV+=("MAKEPAD_OHOS_FORWARD_LAUNCH_PARAMETERS=1")
     fi
@@ -166,7 +163,13 @@ if [[ "$SKIP_CARGO" -eq 0 ]]; then
     fi
     mkdir -p "$(dirname "$STAGED_SO")"
     cp -f "$BUILT_SO" "$STAGED_SO"
-    echo "==> Staged native library: $STAGED_SO"
+    if [[ -x "$OHOS_LLVM_BIN/llvm-strip" ]]; then
+        "$OHOS_LLVM_BIN/llvm-strip" --strip-unneeded "$STAGED_SO"
+    fi
+    if [[ -f "$REPO_ROOT/.jit/ohos/verify-elf.py" ]]; then
+        OHOS_NATIVE_DIR="$OHOS_NATIVE_DIR" python3 "$REPO_ROOT/.jit/ohos/verify-elf.py" "$STAGED_SO"
+    fi
+    echo "==> Staged & verified native library: $STAGED_SO"
 fi
 
 # ---- 3. Stage FontSet::International fonts and crate resources into rawfile/makepad ----
@@ -187,6 +190,11 @@ INTERNATIONAL_FONTS=(
     "LiberationMono-Regular.ttf"
     "NotoColorEmoji.ttf"
     "fa-solid-900.ttf"
+    "RobotoFlex.ttf"
+    "Inter.ttf"
+    "NotoSans-Regular.ttf"
+    "NewCMMath-Regular.otf"
+    "jetbrains_mono_variable.ttf"
 )
 
 echo "==> Staging FontSet::International fonts into $WIDGETS_RES_DST"
