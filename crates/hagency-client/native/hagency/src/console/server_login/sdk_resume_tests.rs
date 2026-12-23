@@ -630,11 +630,12 @@ mod sdk_resume_tests {
     }
 
     #[tokio::test]
-    async fn sdk_only_explicit_new_signin_can_replace_a_durable_logout() {
+    async fn sdk_device_replacement_requires_consent_and_reuses_the_current_matrix_session() {
         let (origin, records, task) = fixture("@owner:test", None).await;
         let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
         let state = root.path().join("state");
-        let native = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", source())
+        let sdk = source();
+        let native = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", sdk.clone())
             .await
             .unwrap();
         native.shutdown_checked().await.unwrap();
@@ -644,20 +645,23 @@ mod sdk_resume_tests {
             "saved and live native session queue one original revoke"
         );
         drop(native);
-        let restored = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", source())
+        let restored = NativeOwner::open_with_matrix(&state, &origin, "@owner:test", sdk.clone())
             .await
             .err()
             .unwrap();
         assert_eq!(restored.code, "native_resume_revoked");
         assert_eq!(count(&records, "/devices"), 1);
+        let approved = Arc::new(ExplicitSignIn(sdk.clone(), AtomicBool::new(true)));
         let fresh = NativeOwner::open_with_matrix(
             &state,
             &origin,
             "@owner:test",
-            Arc::new(ExplicitSignIn(source(), AtomicBool::new(true))),
+            approved.clone(),
         )
         .await
         .unwrap();
+        assert!(!approved.permits_explicit_reenrollment());
+        assert_eq!(sdk.refreshes.load(Ordering::Acquire), 0);
         assert_eq!(count(&records, "/devices"), 2);
         assert_eq!(count(&records, "/sessions/pasion"), 2);
         let history = records.lock().unwrap().clone();
