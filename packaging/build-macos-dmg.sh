@@ -1,7 +1,7 @@
 #!/bin/bash
 #
-# Build a fully codesigned, notarized, and stapled macOS DMG for Rinx,
-# with the Applications-folder icon fix applied.
+# Build a codesigned (and by default notarized + stapled) macOS DMG for
+# Hagency Desktop, with the Applications-folder icon fix applied.
 #
 # Why this script exists:
 #   1. cargo-packager's built-in DMG output triggers a macOS Tahoe bug
@@ -22,48 +22,70 @@
 # Flow:
 #   1. Comment out signing_identity in Cargo.toml so cargo-packager
 #      skips both codesign and notarize entirely.
-#   2. Run `cargo packager --release` with APPLE_* unset. Produces an
-#      unsigned .app and unsigned DMG.
-#   3. Codesign the standalone .app (binary first, then bundle) with
+#   2. Run `cargo packager --release --formats app,dmg` with APPLE_* unset.
+#      Produces an unsigned .app and unsigned DMG.
+#   3. Codesign the standalone .app (binaries first, then bundle) with
 #      hardened runtime + entitlements + timestamp, retrying on
 #      timestamp-service transient failures.
 #   4. Apply the Applications-folder icon fix to the DMG.
 #   5. Mount the fixed DMG read-write, replace the unsigned .app inside
 #      with our signed copy, recompress.
 #   6. Codesign the DMG itself (with retry on timestamp failures).
-#   7. Submit the DMG to Apple's notary service via xcrun notarytool.
+#   7. Submit the DMG to Apple's notary service via xcrun notarytool
+#      (unless --skip-notarize or APPLE_NOTARIZE=false is set).
 #   8. Staple the notarization ticket and verify with spctl.
 #
-# Required environment variables (none are written into this script):
-#   APPLE_ID        Apple ID email used for notarization
-#   APPLE_PASSWORD  App-specific password for that Apple ID
-#   APPLE_TEAM_ID   Apple Developer Team ID
-#
-# The Developer ID signing certificate name is read from
-# APPLE_SIGNING_IDENTITY or package.metadata.packager.macos.signing_identity in Cargo.toml.
+# Environment variables:
+#   APPLE_SIGNING_IDENTITY  Signing certificate name or SHA-1
+#                           (default: "Developer ID Application: GOSIM FOUNDATION LTD. (HMX6XGJZ3R)")
+#   APPLE_TEAM_ID           Apple Developer Team ID (default: HMX6XGJZ3R)
+#   APPLE_ID                Apple ID email used for notarization (required when notarizing)
+#   APPLE_PASSWORD          App-specific password for that Apple ID (required when notarizing)
+#   APPLE_NOTARIZE          "true" (default) or "false" (same as --skip-notarize)
+#   APPLE_KEYCHAIN          Optional explicit keychain path passed to `codesign --keychain`
+#   MACOS_BUILD_NUMBER      Optional CFBundleVersion override (default: YYYYMMDD.HHMM)
 #
 # Usage:
-#   APPLE_ID=… APPLE_PASSWORD=… APPLE_TEAM_ID=… ./packaging/build-macos-dmg.sh
+#   # Production signed + notarized DMG:
+#   APPLE_ID=… APPLE_PASSWORD=… ./packaging/build-macos-dmg.sh
+#
+#   # Local signed DMG test without notarization (e.g. Apple Development cert):
+#   APPLE_SIGNING_IDENTITY="Apple Development: …" ./packaging/build-macos-dmg.sh --skip-notarize
 
 set -euo pipefail
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH"
+
+APPLE_NOTARIZE="${APPLE_NOTARIZE:-true}"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --skip-notarize)
+            APPLE_NOTARIZE="false"
+            shift
+            ;;
+        -h|--help)
+            sed -n '2,55p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            echo "Error: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 CARGO_TOML="$PROJECT_DIR/Cargo.toml"
+INFO_PLIST="$PROJECT_DIR/packaging/macos/Info.plist"
 ENTITLEMENTS="$PROJECT_DIR/packaging/macos/Entitlements.plist"
 BG_IMAGE="$PROJECT_DIR/packaging/macos/dmg-background.png"
+DEFAULT_PROD_IDENTITY="Developer ID Application: GOSIM FOUNDATION LTD. (HMX6XGJZ3R)"
+APPLE_TEAM_ID="${APPLE_TEAM_ID:-HMX6XGJZ3R}"
 
 cd "$PROJECT_DIR"
 
 # --- Validate required env vars and config files ------------------------------
-
-for var in APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
-    if [[ -z "${!var:-}" ]]; then
-        echo "Error: $var is not set." >&2
-        echo "Required env vars: APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID" >&2
-        exit 1
-    fi
-done
 
 if [[ ! -f "$ENTITLEMENTS" ]]; then
     echo "Error: Entitlements file not found at $ENTITLEMENTS" >&2
@@ -74,19 +96,67 @@ if [[ ! -f "$BG_IMAGE" ]]; then
     exit 1
 fi
 
-# Read signing_identity from Cargo.toml. Use [[:space:]] -- BSD sed on macOS
-# does not understand \s.
-SIGNING_IDENTITY=${APPLE_SIGNING_IDENTITY:-$(sed -n 's/^signing_identity[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$CARGO_TOML")}
-if [[ -z "$SIGNING_IDENTITY" ]]; then
-    echo "Error: set APPLE_SIGNING_IDENTITY or signing_identity in Cargo.toml for notarization." >&2
-    exit 1
+# Resolve signing identity: explicit env var -> non-adhoc Cargo.toml entry -> team Developer ID default.
+TOML_IDENTITY=$(sed -n 's/^signing_identity[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$CARGO_TOML")
+if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+    SIGNING_IDENTITY="$APPLE_SIGNING_IDENTITY"
+elif [[ -n "$TOML_IDENTITY" && "$TOML_IDENTITY" != "-" ]]; then
+    SIGNING_IDENTITY="$TOML_IDENTITY"
+else
+    SIGNING_IDENTITY="$DEFAULT_PROD_IDENTITY"
 fi
 
+if [[ "$APPLE_NOTARIZE" == "true" ]]; then
+    if [[ "$SIGNING_IDENTITY" == "-" ]]; then
+        echo "Error: notarization requires a Developer ID Application certificate, not ad-hoc signing ('-')." >&2
+        exit 1
+    fi
+    for var in APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+        if [[ -z "${!var:-}" ]]; then
+            echo "Error: $var is not set (required when APPLE_NOTARIZE=true; pass --skip-notarize for local build testing)." >&2
+            exit 1
+        fi
+    done
+fi
+
+if [[ "$SIGNING_IDENTITY" != "-" ]]; then
+    FIND_ARGS=(-v -p codesigning)
+    if [[ -n "${APPLE_KEYCHAIN:-}" ]]; then
+        FIND_ARGS+=("$APPLE_KEYCHAIN")
+    fi
+    if ! security find-identity "${FIND_ARGS[@]}" | grep -Fq "$SIGNING_IDENTITY"; then
+        echo "Error: signing identity '$SIGNING_IDENTITY' was not found in the keychain." >&2
+        echo "Available identities:" >&2
+        security find-identity "${FIND_ARGS[@]}" >&2 || true
+        exit 1
+    fi
+fi
+
+echo "==> Signing identity: $SIGNING_IDENTITY"
+echo "==> Team ID:          $APPLE_TEAM_ID"
+echo "==> Notarize:         $APPLE_NOTARIZE"
+
+# --- Cleanup trap (always restores Cargo.toml, Info.plist, and temp mounts) ---
+
+DEV_NAME=""
+DMG_RW=""
+cleanup_all() {
+    if [[ -n "$DEV_NAME" ]]; then
+        hdiutil detach "$DEV_NAME" -force >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$DMG_RW" && -f "$DMG_RW" ]]; then
+        rm -f "$DMG_RW"
+    fi
+    if [[ -f "$CARGO_TOML.bak" ]]; then
+        mv "$CARGO_TOML.bak" "$CARGO_TOML" && echo "Restored Cargo.toml"
+    fi
+    if [[ -f "$INFO_PLIST.bak" ]]; then
+        mv "$INFO_PLIST.bak" "$INFO_PLIST" && echo "Restored Info.plist"
+    fi
+}
+trap cleanup_all EXIT
+
 # --- Codesign helper with timestamp-failure retry -----------------------------
-#
-# Apple's timestamp service occasionally returns "A timestamp was expected
-# but was not found." That's transient -- the next attempt, possibly
-# minutes later, usually succeeds. We retry with exponential backoff.
 #
 # kind=app : adds --entitlements + --options runtime (for .app bundles
 #            and Mach-O binaries). Required for hardened runtime.
@@ -95,7 +165,20 @@ fi
 codesign_with_retry() {
     local target="$1"
     local kind="$2"
-    local cs_args=(--force --sign "$SIGNING_IDENTITY" --timestamp)
+    local cs_args=(--force --sign "$SIGNING_IDENTITY")
+    if [[ -n "${APPLE_KEYCHAIN:-}" ]]; then
+        cs_args+=(--keychain "$APPLE_KEYCHAIN")
+    fi
+
+    if [[ "$SIGNING_IDENTITY" == "-" ]]; then
+        if [[ "$kind" == "app" ]]; then
+            cs_args+=(--entitlements "$ENTITLEMENTS")
+        fi
+        codesign "${cs_args[@]}" "$target"
+        return 0
+    fi
+
+    cs_args+=(--timestamp)
     if [[ "$kind" == "app" ]]; then
         cs_args+=(--entitlements "$ENTITLEMENTS" --options runtime)
     fi
@@ -108,19 +191,13 @@ codesign_with_retry() {
 
     while (( attempt <= max_attempts )); do
         if codesign "${cs_args[@]}" "$target" >"$logfile" 2>&1; then
-            # Show codesign's stderr lines (e.g. "replacing existing signature")
-            # so the user can see what happened.
             cat "$logfile" >&2
             rm -f "$logfile"
             return 0
         fi
 
-        # Codesign exited non-zero. Print what it said.
         cat "$logfile" >&2
 
-        # Anything mentioning "timestamp" in a failure is the Apple
-        # timestamp service flaking -- retry. Other failures are real
-        # codesign errors and should not retry.
         if grep -qi 'timestamp' "$logfile"; then
             if (( attempt < max_attempts )); then
                 echo "  -> Apple timestamp service transient failure; sleeping ${delay}s before retry $((attempt+1))/${max_attempts}..." >&2
@@ -145,6 +222,8 @@ codesign_with_retry() {
 PRODUCT_NAME=$(sed -n 's/^product_name[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$CARGO_TOML")
 test -n "$PRODUCT_NAME"
 PRODUCT_VERSION=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$CARGO_TOML" | head -1)
+SHORT_VERSION="${PRODUCT_VERSION%%-*}"
+BUILD_NUMBER="${MACOS_BUILD_NUMBER:-$(date +%Y%m%d.%H%M)}"
 case "$(uname -m)" in
     arm64)  PACKAGER_ARCH=aarch64 ;;
     x86_64) PACKAGER_ARCH=x86_64 ;;
@@ -156,31 +235,25 @@ echo "==> Cleaning prior build artifacts in dist/..."
 rm -rf "$PROJECT_DIR/dist/$PRODUCT_NAME.app" \
        "$PROJECT_DIR/dist/.cargo-packager" \
        "$CANONICAL_DMG"
+find "$PROJECT_DIR/dist" -maxdepth 1 -name '*.dmg' -delete 2>/dev/null || true
 
 # --- Step 2: Run cargo-packager with signing disabled -------------------------
-#
-# We comment out signing_identity so cargo-packager's codesign + notarize
-# block (gated on `signing_identity.as_ref()` in app/mod.rs:134) is
-# completely skipped. We also unset APPLE_* so cargo-packager has no
-# way to find notarization credentials. Result: unsigned .app + DMG.
 
 sed -i.bak 's/^signing_identity[[:space:]]*=/#&/' "$CARGO_TOML"
 
-# cargo-packager copies our custom Info.plist verbatim, so the version keys in it
-# would otherwise stay frozen at whatever was committed. Stamp them from Cargo.toml.
-INFO_PLIST="$PROJECT_DIR/packaging/macos/Info.plist"
 cp "$INFO_PLIST" "$INFO_PLIST.bak"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $PRODUCT_VERSION" "$INFO_PLIST"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(date +%Y%m%d.%H%M)" "$INFO_PLIST"
-echo "==> Info.plist version set to $PRODUCT_VERSION (build $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$INFO_PLIST"))"
-
-trap 'mv "$CARGO_TOML.bak" "$CARGO_TOML" 2>/dev/null && echo "Restored Cargo.toml"; mv "$INFO_PLIST.bak" "$INFO_PLIST" 2>/dev/null && echo "Restored Info.plist"' EXIT
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $SHORT_VERSION" "$INFO_PLIST"
+/usr/libexec/PlistBuddy -c "Add :HagencyReleaseVersion string $PRODUCT_VERSION" "$INFO_PLIST" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Set :HagencyReleaseVersion $PRODUCT_VERSION" "$INFO_PLIST"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$INFO_PLIST"
+/usr/libexec/PlistBuddy -c "Delete :CFBundleIconFile" "$INFO_PLIST" 2>/dev/null || true
+echo "==> Info.plist version set to $SHORT_VERSION (release $PRODUCT_VERSION, build $BUILD_NUMBER)"
 
 TS_MARKER=$(mktemp)
 
-echo "==> Running cargo packager (unsigned: we sign + notarize ourselves with retries)..."
-env -u APPLE_ID -u APPLE_PASSWORD -u APPLE_TEAM_ID \
-    cargo packager --verbose --release --out-dir "$PROJECT_DIR/dist"
+echo "==> Running cargo packager (unsigned: we sign + optionally notarize ourselves with retries)..."
+env -u APPLE_ID -u APPLE_PASSWORD -u APPLE_TEAM_ID -u APPLE_SIGNING_IDENTITY \
+    cargo packager --verbose --release --formats app,dmg --out-dir "$PROJECT_DIR/dist"
 
 APP_PATH="$PROJECT_DIR/dist/$PRODUCT_NAME.app"
 DMG_FILE=$(find "$PROJECT_DIR/dist" -maxdepth 1 -name '*.dmg' -newer "$TS_MARKER" -print -quit)
@@ -203,7 +276,7 @@ xattr -cr "$APP_PATH"
 codesign_with_retry "$APP_PATH/Contents/MacOS/octos" app
 codesign_with_retry "$APP_PATH/Contents/MacOS/hagency" app
 codesign_with_retry "$APP_PATH" app
-codesign --verify --verbose=2 "$APP_PATH"
+codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 
 # --- Step 4: Apply Applications-folder icon fix to DMG ------------------------
 
@@ -211,12 +284,6 @@ echo "==> Applying Applications folder icon fix to DMG..."
 "$SCRIPT_DIR/fix-dmg-applications-icon.sh" "$DMG_FILE" "$BG_IMAGE" "$PRODUCT_NAME.app"
 
 # --- Step 5: Embed signed .app into DMG ---------------------------------------
-#
-# The DMG produced by cargo-packager contains the unsigned .app from
-# step 2. The icon fix didn't touch the .app inside (only the
-# Applications symlink and DMG-level metadata). We mount the fixed DMG
-# read-write, ditto the signed .app over the unsigned one (same name,
-# so the .DS_Store icon position survives), unmount, recompress.
 
 echo "==> Embedding signed .app into DMG..."
 DMG_DIR="$(dirname "$DMG_FILE")"
@@ -230,15 +297,8 @@ DEV_NAME=$(echo "$MOUNT_OUTPUT" | head -1 | awk '{print $1}')
 
 if [[ -z "$MOUNT_DIR" || -z "$DEV_NAME" ]]; then
     echo "Error: failed to mount $DMG_RW" >&2
-    rm -f "$DMG_RW"
     exit 1
 fi
-
-cleanup_rw() {
-    hdiutil detach "$DEV_NAME" -force >/dev/null 2>&1 || true
-    rm -f "$DMG_RW"
-}
-trap 'cleanup_rw; mv "$CARGO_TOML.bak" "$CARGO_TOML" 2>/dev/null && echo "Restored Cargo.toml"' EXIT
 
 if [[ ! -d "$MOUNT_DIR/$PRODUCT_NAME.app" ]]; then
     echo "Error: $PRODUCT_NAME.app not found inside mounted DMG at $MOUNT_DIR" >&2
@@ -250,42 +310,41 @@ ditto "$APP_PATH" "$MOUNT_DIR/$PRODUCT_NAME.app"
 sync
 sleep 2
 hdiutil detach "$DEV_NAME" >/dev/null
+DEV_NAME=""
 sleep 1
 
 rm -f "$DMG_FILE"
 hdiutil convert "$DMG_RW" -format UDZO -imagekey zlib-level=9 -o "$DMG_FILE" >/dev/null
 rm -f "$DMG_RW"
-
-# RW DMG is gone; drop that part of the trap.
-trap 'mv "$CARGO_TOML.bak" "$CARGO_TOML" 2>/dev/null && echo "Restored Cargo.toml"' EXIT
+DMG_RW=""
 
 # --- Step 6: Codesign the DMG itself ------------------------------------------
 
 echo "==> Codesigning DMG..."
 codesign_with_retry "$DMG_FILE" dmg
 
-# --- Step 7: Notarize ---------------------------------------------------------
-#
-# notarytool exits non-zero if the submission ends in any state other
-# than "Accepted", so set -e catches a rejection.
+# --- Step 7 & 8: Notarize + Staple (when enabled) -----------------------------
 
-echo "==> Submitting DMG for notarization (this can take several minutes)..."
-xcrun notarytool submit "$DMG_FILE" \
-    --apple-id "$APPLE_ID" \
-    --password "$APPLE_PASSWORD" \
-    --team-id "$APPLE_TEAM_ID" \
-    --wait
+if [[ "$APPLE_NOTARIZE" == "true" ]]; then
+    echo "==> Submitting DMG for notarization (this can take several minutes)..."
+    xcrun notarytool submit "$DMG_FILE" \
+        --apple-id "$APPLE_ID" \
+        --password "$APPLE_PASSWORD" \
+        --team-id "$APPLE_TEAM_ID" \
+        --wait
 
-# --- Step 8: Staple and verify ------------------------------------------------
+    echo "==> Stapling notarization ticket to DMG..."
+    xcrun stapler staple "$DMG_FILE"
+    xcrun stapler validate "$DMG_FILE"
 
-echo "==> Stapling notarization ticket to DMG..."
-xcrun stapler staple "$DMG_FILE"
-xcrun stapler validate "$DMG_FILE"
-
-echo "==> Verifying DMG with spctl..."
-spctl --assess --type open --context context:primary-signature --verbose "$DMG_FILE" || true
+    echo "==> Verifying DMG with spctl..."
+    spctl --assess --type open --context context:primary-signature --verbose "$DMG_FILE" || true
+else
+    echo "==> Skipping notarization and stapling (APPLE_NOTARIZE=false)."
+fi
 
 echo ""
 echo "==> Done!"
 echo "    DMG:      $DMG_FILE"
+echo "    App:      $APP_PATH"
 echo "    Identity: $SIGNING_IDENTITY"

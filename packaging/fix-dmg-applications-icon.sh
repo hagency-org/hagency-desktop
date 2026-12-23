@@ -19,7 +19,7 @@ set -euo pipefail
 
 DMG_PATH="${1:?Usage: $0 <path-to.dmg> <background-image>}"
 BG_IMAGE="${2:?Usage: $0 <path-to.dmg> <background-image>}"
-APP_NAME="${3:-Rinx.app}"
+APP_NAME="${3:-Hagency Desktop.app}"
 
 if [[ ! -f "$DMG_PATH" ]]; then
     echo "Error: DMG file not found: $DMG_PATH"

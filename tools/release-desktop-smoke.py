@@ -51,7 +51,7 @@ assert tool.is_file(), f'No makepad-remote tool at {tool}'
 
 with tempfile.TemporaryDirectory(
     prefix='hagency-release-smoke-',
-    ignore_cleanup_errors=(sys.platform == 'win32'),
+    **({'ignore_cleanup_errors': True} if sys.platform == 'win32' else {}),
 ) as temporary:
     temporary = Path(temporary)
     if sys.platform == 'darwin':
