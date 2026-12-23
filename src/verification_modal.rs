@@ -72,40 +72,30 @@ script_mod! {
         }
 
         buttons_view := ModalButtonsRow {
-            margin: Inset{top: 30}
-            wrap_spacing: 10
-
-            cancel_button := RobrixNegativeIconButton {
-                align: Align{x: 0.5, y: 0.5}
-                padding: Inset{left: 15 right: 15 top: 0 bottom: 0},
+            cancel_button := RinxModalNegativeButton {
+                width: Fit{min: FitBound.Abs(96.0)}
                 draw_icon.svg: (ICON_FORBIDDEN)
-                icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1} }
                 text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"
             }
 
-            cant_confirm_button := RobrixNeutralIconButton {
+            cant_confirm_button := RinxModalNeutralButton {
                 visible: false
-                align: Align{x: 0.5, y: 0.5}
-                padding: Inset{left: 15 right: 15 top: 0 bottom: 0},
+                width: Fit{min: FitBound.Abs(96.0)}
                 spacing: 0
                 icon_walk: Walk{width: 0, height: 0, margin: 0}
-                text: "Can't confirm"
+                text: #(crate::i18n::tr("Can't confirm")) i18n_text: "Can't confirm"
             }
 
-            use_recovery_key_button := RobrixPositiveIconButton {
+            use_recovery_key_button := RinxModalPositiveButton {
                 visible: false
-                align: Align{x: 0.5, y: 0.5}
-                padding: Inset{left: 15 right: 15 top: 0 bottom: 0},
+                width: Fit{min: FitBound.Abs(96.0)}
                 draw_icon.svg: (ICON_CHECKMARK)
-                icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1} }
-                text: "Use recovery key"
+                text: #(crate::i18n::tr("Use recovery key")) i18n_text: "Use recovery key"
             }
 
-            accept_button := RobrixPositiveIconButton {
-                align: Align{x: 0.5, y: 0.5}
-                padding: Inset{left: 15 right: 15 top: 0 bottom: 0},
+            accept_button := RinxModalPositiveButton {
+                width: Fit{min: FitBound.Abs(96.0)}
                 draw_icon.svg: (ICON_CHECKMARK)
-                icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1} }
                 text: #(crate::i18n::tr("Yes")) i18n_text: "Yes"
             }
         }

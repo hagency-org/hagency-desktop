@@ -80,8 +80,12 @@ script_mod! {
     mod.widgets.ICON_SERVICE_PLAY = crate_resource("self://resources/icons/service_play.svg")
     mod.widgets.ICON_SERVICE_STOP = crate_resource("self://resources/icons/service_stop.svg")
     mod.widgets.ICON_SERVICE_PAUSE = crate_resource("self://resources/icons/service_pause.svg")
+    mod.widgets.ICON_PANEL_LEFT       = crate_resource("self://resources/icons/panel_left.svg")
+    mod.widgets.ICON_PANEL_LEFT_OPEN  = crate_resource("self://resources/icons/panel_left_open.svg")
     mod.widgets.ICON_PANEL_RIGHT      = crate_resource("self://resources/icons/panel_right.svg")
     mod.widgets.ICON_PANEL_RIGHT_OPEN = crate_resource("self://resources/icons/panel_right_open.svg")
+    mod.widgets.ICON_HAMBURGER_MENU   = crate_resource("self://resources/icons/hamburger_menu.svg")
+    mod.widgets.ICON_PERSON           = crate_resource("self://resources/icons/person.svg")
     mod.widgets.ICON_ADD_ATTACHMENT   = crate_resource("self://resources/icons/add_attachment.svg")
     mod.widgets.ICON_FILE             = crate_resource("self://resources/icons/file.svg")
 
@@ -426,18 +430,23 @@ pub const COLOR_UNKNOWN_ROOM_AVATAR: Vec4 = vec4(1.0, 0.431, 0.0, 1.0); // theme
 pub fn apply_positive_button_style(cx: &mut Cx, button: &mut ButtonRef) {
     script_apply_eval!(cx, button, {
         draw_bg +: {
-            border_color: mod.widgets.COLOR_FG_ACCEPT_GREEN,
-            color: mod.widgets.COLOR_BG_ACCEPT_GREEN,
-            color_hover: mod.widgets.RINX_SUCCESS_BG,
-            color_down: mod.widgets.RINX_SUCCESS_BG,
+            color: mod.widgets.RINX_SUCCESS_BG,
+            color_focus: mod.widgets.RINX_SUCCESS_BG,
+            color_hover: mix(mod.widgets.RINX_SUCCESS_BG, mod.widgets.RINX_SUCCESS_FG, 0.12),
+            color_down: mix(mod.widgets.RINX_SUCCESS_BG, mod.widgets.RINX_SUCCESS_FG, 0.22),
+            border_color: mod.widgets.RINX_SUCCESS_FG,
+            border_color_hover: mod.widgets.RINX_SUCCESS_FG,
+            border_color_down: mod.widgets.RINX_SUCCESS_FG,
+            border_color_focus: mod.widgets.RINX_SUCCESS_FG,
         }
         draw_text +: {
-            color: mod.widgets.COLOR_FG_ACCEPT_GREEN,
-            color_hover: mod.widgets.COLOR_FG_ACCEPT_GREEN,
-            color_down: mod.widgets.COLOR_FG_ACCEPT_GREEN,
+            color: mod.widgets.RINX_SUCCESS_FG,
+            color_hover: mod.widgets.RINX_SUCCESS_FG,
+            color_down: mod.widgets.RINX_SUCCESS_FG,
+            color_focus: mod.widgets.RINX_SUCCESS_FG,
         }
         draw_icon +: {
-            color: mod.widgets.COLOR_FG_ACCEPT_GREEN,
+            color: mod.widgets.RINX_SUCCESS_FG,
         }
     });
 }
@@ -446,18 +455,23 @@ pub fn apply_positive_button_style(cx: &mut Cx, button: &mut ButtonRef) {
 pub fn apply_negative_button_style(cx: &mut Cx, button: &mut ButtonRef) {
     script_apply_eval!(cx, button, {
         draw_bg +: {
-            border_color: mod.widgets.COLOR_FG_DANGER_RED,
-            color: mod.widgets.COLOR_BG_DANGER_RED,
-            color_hover: mod.widgets.RINX_DANGER_BG,
-            color_down: mod.widgets.RINX_DANGER_BG,
+            color: mod.widgets.RINX_DANGER_BG,
+            color_focus: mod.widgets.RINX_DANGER_BG,
+            color_hover: mix(mod.widgets.RINX_DANGER_BG, mod.widgets.RINX_DANGER_FG, 0.12),
+            color_down: mix(mod.widgets.RINX_DANGER_BG, mod.widgets.RINX_DANGER_FG, 0.22),
+            border_color: mod.widgets.RINX_DANGER_FG,
+            border_color_hover: mod.widgets.RINX_DANGER_FG,
+            border_color_down: mod.widgets.RINX_DANGER_FG,
+            border_color_focus: mod.widgets.RINX_DANGER_FG,
         }
         draw_text +: {
-            color: mod.widgets.COLOR_FG_DANGER_RED,
-            color_hover: mod.widgets.COLOR_FG_DANGER_RED,
-            color_down: mod.widgets.COLOR_FG_DANGER_RED,
+            color: mod.widgets.RINX_DANGER_FG,
+            color_hover: mod.widgets.RINX_DANGER_FG,
+            color_down: mod.widgets.RINX_DANGER_FG,
+            color_focus: mod.widgets.RINX_DANGER_FG,
         }
         draw_icon +: {
-            color: mod.widgets.COLOR_FG_DANGER_RED,
+            color: mod.widgets.RINX_DANGER_FG,
         }
     });
 }
@@ -466,18 +480,23 @@ pub fn apply_negative_button_style(cx: &mut Cx, button: &mut ButtonRef) {
 pub fn apply_neutral_button_style(cx: &mut Cx, button: &mut ButtonRef) {
     script_apply_eval!(cx, button, {
         draw_bg +: {
-            border_color: mod.widgets.COLOR_BG_DISABLED,
-            color: mod.widgets.COLOR_SECONDARY,
+            color: mod.widgets.RINX_SURFACE,
+            color_focus: mod.widgets.RINX_SURFACE,
             color_hover: mod.widgets.RINX_HOVER,
             color_down: mod.widgets.RINX_PRESSED,
+            border_color: mod.widgets.RBX_STROKE_STRONG,
+            border_color_hover: mod.widgets.RBX_STROKE_STRONG,
+            border_color_down: mod.widgets.RBX_STROKE_STRONG,
+            border_color_focus: mod.widgets.RBX_STROKE_STRONG,
         }
         draw_text +: {
-            color: mod.widgets.COLOR_TEXT,
-            color_hover: mod.widgets.COLOR_TEXT,
-            color_down: mod.widgets.COLOR_TEXT,
+            color: mod.widgets.RINX_INK,
+            color_hover: mod.widgets.RINX_INK,
+            color_down: mod.widgets.RINX_INK,
+            color_focus: mod.widgets.RINX_INK,
         }
         draw_icon +: {
-            color: mod.widgets.COLOR_TEXT,
+            color: mod.widgets.RINX_INK,
         }
     });
 }
@@ -486,20 +505,23 @@ pub fn apply_neutral_button_style(cx: &mut Cx, button: &mut ButtonRef) {
 pub fn apply_primary_button_style(cx: &mut Cx, button: &mut ButtonRef) {
     script_apply_eval!(cx, button, {
         draw_bg +: {
-            color: mod.widgets.COLOR_ACTIVE_PRIMARY,
-            color_hover: mod.widgets.COLOR_ACTIVE_PRIMARY_DARKER,
+            color: mod.widgets.RINX_ACCENT,
+            color_focus: mod.widgets.RINX_ACCENT,
+            color_hover: mod.widgets.RINX_ACCENT_HOVER,
             color_down: mod.widgets.RINX_ACCENT_DOWN,
-            border_color: #0000,
-            border_color_hover: #0000,
-            border_color_down: #0000,
+            border_color: mod.widgets.RINX_ACCENT,
+            border_color_hover: mod.widgets.RINX_ACCENT_HOVER,
+            border_color_down: mod.widgets.RINX_ACCENT_DOWN,
+            border_color_focus: mod.widgets.RINX_ACCENT,
         }
         draw_text +: {
-            color: mod.widgets.COLOR_PRIMARY,
-            color_hover: mod.widgets.COLOR_PRIMARY,
-            color_down: mod.widgets.COLOR_PRIMARY,
+            color: mod.widgets.RINX_ON_ACCENT,
+            color_hover: mod.widgets.RINX_ON_ACCENT,
+            color_down: mod.widgets.RINX_ON_ACCENT,
+            color_focus: mod.widgets.RINX_ON_ACCENT,
         }
         draw_icon +: {
-            color: mod.widgets.COLOR_PRIMARY,
+            color: mod.widgets.RINX_ON_ACCENT,
         }
     });
 }
@@ -805,6 +827,122 @@ mod button_alignment_tests {
                     let run = run_for_widget(&cx, &runs, &widget);
                     let ctx = format!("{name} scale={text_scale} idx={selected_idx}");
                     assert_text_vertically_centered(&cx, container, run, &ctx, 2.5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn modal_buttons_keep_comfortable_height_and_center_icon_and_label() {
+        let labels = [
+            ("en_cancel", "Cancel"),
+            ("en_action", "Log out now"),
+            ("cjk_cancel", "\u{53D6}\u{6D88}"),
+            ("cjk_action", "\u{7ACB}\u{5373}\u{9000}\u{51FA}"),
+        ];
+        for text_scale in [1.0_f32, 1.35_f32] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.init_cx_os();
+            let root = cx.with_vm(|vm| {
+                register_with_text_scale(vm, text_scale);
+                let widgets_mod = vm.module(id!(widgets));
+                for name in [
+                    "RinxModalNeutralButton",
+                    "RinxModalPrimaryButton",
+                    "RinxModalPositiveButton",
+                    "RinxModalNegativeButton",
+                ] {
+                    let proto = vm
+                        .value(widgets_mod, LiveId::from_str(name))
+                        .as_object()
+                        .unwrap_or_else(|| panic!("missing widget {name}"));
+                    let draw_bg = vm
+                        .value(proto, id!(draw_bg))
+                        .as_object()
+                        .unwrap_or_else(|| panic!("missing draw_bg on {name}"));
+                    let radius = vm.value(draw_bg, id!(border_radius)).as_f64().unwrap_or(0.0);
+                    let border = vm.value(draw_bg, id!(border_size)).as_f64().unwrap_or(0.0);
+                    assert!(radius >= 2.0, "{name} border_radius={radius}");
+                    assert!(border >= 1.0, "{name} border_size={border}");
+                }
+
+                let value = script_eval!(vm, {
+                    use mod.prelude.widgets.*
+                    use mod.widgets.*
+                    View {
+                        width: Fill height: Fill flow: Down spacing: 8
+                        neutral_icon := RinxModalNeutralButton {
+                            draw_icon.svg: ICON_FORBIDDEN
+                            text: "Cancel"
+                        }
+                        negative_icon := RinxModalNegativeButton {
+                            draw_icon.svg: ICON_LOGOUT
+                            text: "Log out now"
+                        }
+                        positive_icon := RinxModalPositiveButton {
+                            draw_icon.svg: ICON_CHECKMARK
+                            text: "Confirm"
+                        }
+                        primary_plain := RinxModalPrimaryButton {
+                            spacing: 0
+                            icon_walk: Walk{width: 0, height: 0, margin: 0}
+                            text: "Okay"
+                        }
+                        neutral_plain := RinxModalNeutralButton {
+                            spacing: 0
+                            icon_walk: Walk{width: 0, height: 0, margin: 0}
+                            text: "Can't confirm"
+                        }
+                    }
+                });
+                WidgetRef::script_from_value(vm, value)
+            });
+
+            let buttons = [
+                ("RinxModalNeutralButton+icon", ids!(neutral_icon), true),
+                ("RinxModalNegativeButton+icon", ids!(negative_icon), true),
+                ("RinxModalPositiveButton+icon", ids!(positive_icon), true),
+                ("RinxModalPrimaryButton-plain", ids!(primary_plain), false),
+                ("RinxModalNeutralButton-plain", ids!(neutral_plain), false),
+            ];
+            let min_height = 36.0 * text_scale as f64;
+
+            for (label_name, text) in labels {
+                for (_, path, _) in buttons {
+                    root.button(&cx, path).set_text(&mut cx, text);
+                }
+                let runs = draw_tree(&mut cx, &root);
+                let tol = 2.0 * text_scale as f64;
+                for (name, path, has_icon) in buttons {
+                    let widget = root.widget(&cx, path);
+                    let container = widget.area().rect(&cx);
+                    let ctx = format!("{name} scale={text_scale} label={label_name}");
+                    assert!(
+                        container.size.y >= min_height,
+                        "{ctx}: collapsed height {:.1}px < {min_height:.1}px ({container:?})",
+                        container.size.y
+                    );
+                    let run = run_for_widget(&cx, &runs, &widget);
+                    assert_text_vertically_centered(&cx, container, run, &ctx, tol);
+                    if has_icon {
+                        let icon_rect = widget
+                            .borrow::<Button>()
+                            .expect("Button")
+                            .draw_icon
+                            .draw_vars
+                            .area
+                            .rect(&cx);
+                        assert!(
+                            icon_rect.size.x > 0.0 && icon_rect.size.y > 0.0,
+                            "{ctx}: icon was not drawn ({icon_rect:?})"
+                        );
+                        let icon_delta = (rect_center_y(icon_rect) - rect_center_y(container)).abs();
+                        assert!(
+                            icon_delta <= 0.5,
+                            "{ctx}: icon vertical offset {icon_delta:.2}px exceeds 0.5px \
+                             (icon={icon_rect:?}, container={container:?})"
+                        );
+                    }
                 }
             }
         }

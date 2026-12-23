@@ -45,7 +45,11 @@ use crate::settings::theme_studio::{ThemeStudioAction, ThemeStudioWidgetRefExt};
 use crate::article_app::{ArticleAction, ArticlePanelWidgetRefExt};
 use crate::mini_app::{MiniAppAction, MiniAppPanelWidgetRefExt};
 use crate::forwarding::{ForwardAction, ForwardPanelWidgetRefExt};
+use crate::home::caption_menu::CaptionMenuWidgetRefExt;
+use crate::home::caption_new_tab_popover::{CaptionNewTabAction, CaptionNewTabPopoverWidgetRefExt};
+use crate::home::caption_tabs::{CaptionTabBarAction, CaptionTabBarWidgetRefExt, CaptionTabsSnapshot};
 use crate::home::sidebar_action_menu::{SidebarMenuAction, SidebarActionMenuWidgetRefExt};
+use crate::shared::navigation_bar_button::NavigationBarButtonWidgetRefExt;
 use crate::home::room_history::{RoomHistoryAction, RoomHistoryPanelWidgetRefExt};
 use crate::home::space_management::{SpaceManagementAction, SpaceManagementPanelWidgetRefExt};
 
@@ -148,6 +152,8 @@ mod account_overlay {
                 reaction_picker_modal := Modal {can_dismiss: false content := ReactionPicker {}}
                 room_context_menu := RoomContextMenu { }
                 sidebar_action_menu := SidebarActionMenu {}
+                caption_menu := CaptionMenu {}
+                caption_new_tab_popover := CaptionNewTabPopover {}
 
                 // The account menu popup, anchored at the desktop rail's
                 // bottom-left button. Same self-positioning overlay pattern.
@@ -263,10 +269,35 @@ script_mod! {
             main_window := Window {
                 window.inner_size: vec2(1280, 800)
                 window.title: "Hagency"
+                window.caption_bar_height_override: 36.0
                 pass.clear_color: #FFFFFF00
                 caption_bar +: {
                     draw_bg.color: mod.widgets.RINX_PAGE
                     caption_label +: {
+                        flow: Overlay
+                        align: Align{x: 0.0, y: 0.5}
+                        caption_left_controls := View {
+                            visible: false
+                            width: Fit, height: Fill
+                            flow: Right
+                            align: Align{x: 0.0, y: 0.5}
+                            padding: Inset{left: 6, right: 4}
+                            spacing: 4
+
+                            caption_window_gap := View {
+                                visible: false
+                                width: 74, height: Fit
+                            }
+                            caption_sidebar_toggle := mod.widgets.RinxCaptionIconButton {
+                                tooltip_text: #(crate::i18n::tr("Collapse sidebar"))
+                                icon +: { draw_icon +: { svg: mod.widgets.ICON_PANEL_LEFT_OPEN } }
+                            }
+                            caption_menu_button := mod.widgets.RinxCaptionIconButton {
+                                tooltip_text: #(crate::i18n::tr("Menu"))
+                                icon +: { draw_icon +: { svg: mod.widgets.ICON_HAMBURGER_MENU } }
+                            }
+                            caption_tab_bar := mod.widgets.CaptionTabBar {}
+                        }
                         label +: {
                             draw_text +: { color: mod.widgets.RINX_INK }
                             text: "Hagency"
@@ -330,12 +361,26 @@ pub struct App {
     #[rust] waiting_to_navigate_to_room: Option<(BasicRoomDetails, Option<OwnedRoomId>)>,
     /// Preserve the exact signup event while its invitation is accepted/synced.
     #[rust] pending_signup_navigation: Option<(crate::miniapps::palpo::SignupApprovalTarget, std::time::Instant)>,
+    /// Whether the desktop left sidebar (navigation rail + rooms list) is collapsed.
+    #[rust] sidebar_collapsed: bool,
+    /// Prevents a primary click on the caption menu button from closing on MouseDown
+    /// and immediately reopening on MouseUp.
+    #[rust] suppress_caption_menu_reopen: bool,
+    /// Prevents a primary click on the caption `+` button from closing on MouseDown
+    /// and immediately reopening on MouseUp.
+    #[rust] suppress_new_tab_popover_reopen: bool,
+    /// Latest room tab strip + recently closed snapshot published by `MainDesktopUI`.
+    #[rust] caption_tabs_snapshot: CaptionTabsSnapshot,
+    /// Last synced state of the caption bar controls `(visible, sidebar_collapsed, menu_open, new_tab_open, lang)`
+    /// so we only patch icon/tooltip/visibility when state actually changes.
+    #[rust] caption_controls_state: RefCell<Option<(bool, bool, bool, bool, crate::i18n::Language)>>,
 }
 
 impl ScriptHook for App {
     /// After a hot-reload update, refresh the login/home screen visibility.
     fn on_after_reload(&mut self, vm: &mut ScriptVm) {
         vm.with_cx_mut(|cx| {
+            self.caption_controls_state.borrow_mut().take();
             self.update_login_visibility(cx);
         });
     }
@@ -475,6 +520,99 @@ impl MatchEvent for App {
         }
         if self.ui.button(cx, ids!(hagency_management_modal.content.close)).clicked(actions) {
             cx.action(HagencyAction::Close);
+        }
+        if !self.embedded && self.ui.navigation_bar_button(cx, ids!(caption_sidebar_toggle)).clicked(actions) {
+            self.ui.callout_tooltip(cx, ids!(app_tooltip)).hide(cx);
+            let caption_menu = self.ui.caption_menu(cx, ids!(caption_menu));
+            if caption_menu.is_currently_shown() {
+                caption_menu.close(cx);
+            }
+            let new_tab_popover = self.ui.caption_new_tab_popover(cx, ids!(caption_new_tab_popover));
+            if new_tab_popover.is_currently_shown() {
+                new_tab_popover.close(cx);
+            }
+            self.sidebar_collapsed = !self.sidebar_collapsed;
+            cx.action(NavigationBarAction::SetSidebarCollapsed(self.sidebar_collapsed));
+            self.sync_caption_controls(cx);
+        }
+        if !self.embedded && self.ui.navigation_bar_button(cx, ids!(caption_menu_button)).clicked(actions) {
+            self.ui.callout_tooltip(cx, ids!(app_tooltip)).hide(cx);
+            if std::mem::take(&mut self.suppress_caption_menu_reopen) {
+                self.sync_caption_controls(cx);
+            } else {
+                let caption_menu = self.ui.caption_menu(cx, ids!(caption_menu));
+                if caption_menu.is_currently_shown() {
+                    caption_menu.close(cx);
+                } else {
+                    self.ui.caption_new_tab_popover(cx, ids!(caption_new_tab_popover)).close(cx);
+                    self.ui.account_menu(cx, ids!(account_menu)).close(cx);
+                    let btn_rect = self.ui.widget(cx, ids!(caption_menu_button)).area().rect(cx);
+                    let overlay_rect = self.ui.widget(cx, ids!(overlay_container)).area().rect(cx);
+                    caption_menu.show(cx, dvec2(btn_rect.pos.x, overlay_rect.pos.y + 4.0), overlay_rect);
+                }
+                self.sync_caption_controls(cx);
+            }
+        }
+        if !self.embedded {
+            for action in actions {
+                if let Some(MainDesktopUiAction::CaptionTabsUpdated(snapshot)) = action.downcast_ref() {
+                    self.caption_tabs_snapshot = snapshot.clone();
+                    self.ui
+                        .caption_tab_bar(cx, ids!(caption_tab_bar))
+                        .set_tabs(cx, &self.caption_tabs_snapshot);
+                } else if let Some(tab_action) = action.downcast_ref::<CaptionTabBarAction>() {
+                    self.ui.callout_tooltip(cx, ids!(app_tooltip)).hide(cx);
+                    match tab_action {
+                        CaptionTabBarAction::SelectTab(tab_id) => {
+                            self.ui.caption_menu(cx, ids!(caption_menu)).close(cx);
+                            self.ui.caption_new_tab_popover(cx, ids!(caption_new_tab_popover)).close(cx);
+                            self.leave_mini_apps(cx);
+                            cx.action(MainDesktopUiAction::SelectRoomTab(*tab_id));
+                            self.sync_caption_controls(cx);
+                        }
+                        CaptionTabBarAction::CloseTab(tab_id) => {
+                            self.ui.caption_menu(cx, ids!(caption_menu)).close(cx);
+                            self.ui.caption_new_tab_popover(cx, ids!(caption_new_tab_popover)).close(cx);
+                            cx.action(MainDesktopUiAction::CloseRoomTab(*tab_id));
+                            self.sync_caption_controls(cx);
+                        }
+                        CaptionTabBarAction::ToggleNewTabPopover { anchor_rect } => {
+                            if std::mem::take(&mut self.suppress_new_tab_popover_reopen) {
+                                self.sync_caption_controls(cx);
+                            } else {
+                                let popover = self.ui.caption_new_tab_popover(cx, ids!(caption_new_tab_popover));
+                                if popover.is_currently_shown() {
+                                    popover.close(cx);
+                                } else {
+                                    self.ui.caption_menu(cx, ids!(caption_menu)).close(cx);
+                                    self.ui.account_menu(cx, ids!(account_menu)).close(cx);
+                                    let overlay_rect = self.ui.widget(cx, ids!(overlay_container)).area().rect(cx);
+                                    let open_tab_ids: std::collections::HashSet<LiveId> = self
+                                        .caption_tabs_snapshot
+                                        .tabs
+                                        .iter()
+                                        .map(|t| t.tab_id)
+                                        .collect();
+                                    popover.show(
+                                        cx,
+                                        *anchor_rect,
+                                        overlay_rect,
+                                        &self.caption_tabs_snapshot.recently_closed,
+                                        &open_tab_ids,
+                                    );
+                                }
+                                self.sync_caption_controls(cx);
+                            }
+                        }
+                    }
+                } else if let Some(CaptionNewTabAction::OpenRoom(room)) = action.downcast_ref() {
+                    self.ui.callout_tooltip(cx, ids!(app_tooltip)).hide(cx);
+                    self.ui.caption_menu(cx, ids!(caption_menu)).close(cx);
+                    self.leave_mini_apps(cx);
+                    cx.action(MainDesktopUiAction::OpenRoomInNewTab(room.clone()));
+                    self.sync_caption_controls(cx);
+                }
+            }
         }
         for action in actions {
             match action.downcast_ref::<crate::hagency::owner_dashboard::HostingAction>() {
@@ -974,24 +1112,43 @@ impl MatchEvent for App {
                 continue;
             }
 
-            // Handle an action requesting to open the account menu. Unlike the context
-            // menus, `pos` is the desired BOTTOM-left corner of the card (the button sits
-            // low in the rail), so we subtract the card height to grow it upward.
-            if let Some(AccountMenuAction::Open { pos }) = action.downcast_ref::<AccountMenuAction>() {
+            // Handle an action requesting to open the account menu.
+            // `Open` anchors its BOTTOM-left corner (rail button near the bottom);
+            // `OpenDown` anchors its TOP-left corner (caption bar menu near the top).
+            if let Some(account_action) = action.downcast_ref::<AccountMenuAction>()
+                && !matches!(account_action, AccountMenuAction::None)
+            {
                 self.ui.callout_tooltip(cx, ids!(app_tooltip)).hide(cx);
                 let account_menu = self.ui.account_menu(cx, ids!(account_menu));
                 let expected_dimensions = account_menu.show(cx);
                 let rect = self.ui.widget(cx, ids!(overlay_container)).area().rect(cx);
-                let pos_x = (pos.x - rect.pos.x).min(rect.size.x - expected_dimensions.x).max(0.0);
-                let pos_y = (pos.y - expected_dimensions.y - rect.pos.y)
-                    .min(rect.size.y - expected_dimensions.y)
-                    .max(0.0);
+                let (pos_x, pos_y) = match account_action {
+                    AccountMenuAction::Open { pos } => (
+                        (pos.x - rect.pos.x).min((rect.size.x - expected_dimensions.x).max(0.0)).max(0.0),
+                        (pos.y - expected_dimensions.y - rect.pos.y)
+                            .min((rect.size.y - expected_dimensions.y).max(0.0))
+                            .max(0.0),
+                    ),
+                    AccountMenuAction::OpenDown { pos } => (
+                        (pos.x - rect.pos.x).min((rect.size.x - expected_dimensions.x).max(0.0)).max(0.0),
+                        (pos.y - rect.pos.y)
+                            .min((rect.size.y - expected_dimensions.y).max(0.0))
+                            .max(0.0),
+                    ),
+                    AccountMenuAction::None => unreachable!(),
+                };
                 let margin = Inset { left: pos_x, top: pos_y, right: 0.0, bottom: 0.0 };
                 let mut main_content_view = account_menu.view(cx, ids!(main_content));
                 script_apply_eval!(cx, main_content_view, {
                     margin: #(margin)
                 });
                 self.ui.redraw(cx);
+                continue;
+            }
+
+            if let Some(NavigationBarAction::SetSidebarCollapsed(collapsed)) = action.downcast_ref() {
+                self.sidebar_collapsed = *collapsed;
+                self.sync_caption_controls(cx);
                 continue;
             }
 
@@ -1044,6 +1201,7 @@ impl MatchEvent for App {
             }
 
             if action.downcast_ref::<ContextMenuClosed>().is_some() {
+                self.sync_caption_controls(cx);
                 continue;
             }
 
@@ -1508,6 +1666,18 @@ impl App {
         self.ui.modal(cx, ids!(verification_modal)).close(cx);
         clear_all_app_state(cx);
         self.waiting_to_navigate_to_room = None;
+        self.sidebar_collapsed = false;
+        self.suppress_caption_menu_reopen = false;
+        self.suppress_new_tab_popover_reopen = false;
+        self.caption_tabs_snapshot = CaptionTabsSnapshot::default();
+        self.caption_controls_state.borrow_mut().take();
+        self.ui.caption_menu(cx, ids!(caption_menu)).close(cx);
+        self.ui.caption_new_tab_popover(cx, ids!(caption_new_tab_popover)).close(cx);
+        if !self.embedded {
+            self.ui
+                .caption_tab_bar(cx, ids!(caption_tab_bar))
+                .set_tabs(cx, &self.caption_tabs_snapshot);
+        }
         self.app_state.clear_for_session_end();
         self.app_state.app_prefs.broadcast_all(cx);
         self.replace_session_views(cx);
@@ -1831,7 +2001,35 @@ impl AppMain for App {
             }
         }
         if let Event::LiveEdit = event {
+            self.caption_controls_state.borrow_mut().take();
             self.app_state.app_prefs.broadcast_all(cx);
+        }
+        if !self.embedded
+            && let Event::MouseDown(me) = event
+            && me.button == MouseButton::PRIMARY
+        {
+            self.suppress_caption_menu_reopen = false;
+            self.suppress_new_tab_popover_reopen = false;
+            let caption_menu = self.ui.caption_menu(cx, ids!(caption_menu));
+            if caption_menu.is_currently_shown()
+                && self.ui.widget(cx, ids!(caption_menu_button)).area().rect(cx).contains(me.abs)
+            {
+                caption_menu.close(cx);
+                self.suppress_caption_menu_reopen = true;
+                self.sync_caption_controls(cx);
+            }
+            let new_tab_popover = self.ui.caption_new_tab_popover(cx, ids!(caption_new_tab_popover));
+            if new_tab_popover.is_currently_shown()
+                && self
+                    .ui
+                    .caption_tab_bar(cx, ids!(caption_tab_bar))
+                    .new_tab_button_rect(cx)
+                    .contains(me.abs)
+            {
+                new_tab_popover.close(cx);
+                self.suppress_new_tab_popover_reopen = true;
+                self.sync_caption_controls(cx);
+            }
         }
 
         // Sync up our UI zoom override with the OS's DPI factor when it changes.
@@ -1883,6 +2081,9 @@ impl AppMain for App {
         crate::theme::packages::after_event(cx, event);
         if matches!(event, Event::LiveEdit) {
             crate::i18n::refresh_ui(cx, &self.ui);
+        }
+        if matches!(event, Event::Actions(_) | Event::WindowGeomChange(_) | Event::LiveEdit) {
+            self.sync_caption_controls(cx);
         }
         self.handle_lifecycle_event(cx, event);
         // Back that nothing in Rinx took is at the root of its navigation. A
@@ -2408,6 +2609,69 @@ impl App {
         self.ui.view(cx, ids!(restoring_view)).set_visible(cx, restoring);
         self.ui.widget(cx, ids!(overlay_container)).set_visible(cx, !show_login);
         self.ui.view(cx, ids!(home_screen_view)).set_visible(cx, !show_login);
+        self.sync_caption_controls(cx);
+    }
+
+    fn sync_caption_controls(&self, cx: &mut Cx) {
+        if self.embedded {
+            return;
+        }
+        let controls = self.ui.view(cx, ids!(caption_left_controls));
+        if controls.is_empty() {
+            return;
+        }
+        let visible = self.app_state.logged_in && crate::home::account_menu::is_desktop_layout(cx);
+        let caption_menu = self.ui.caption_menu(cx, ids!(caption_menu));
+        if !visible && caption_menu.is_currently_shown() {
+            caption_menu.close(cx);
+        }
+        let new_tab_popover = self.ui.caption_new_tab_popover(cx, ids!(caption_new_tab_popover));
+        if !visible && new_tab_popover.is_currently_shown() {
+            new_tab_popover.close(cx);
+        }
+        let menu_open = visible && caption_menu.is_currently_shown();
+        let new_tab_open = visible && new_tab_popover.is_currently_shown();
+        let lang = crate::i18n::language();
+        let next_state = (visible, self.sidebar_collapsed, menu_open, new_tab_open, lang);
+        if *self.caption_controls_state.borrow() == Some(next_state) {
+            return;
+        }
+        *self.caption_controls_state.borrow_mut() = Some(next_state);
+
+        controls.set_visible(cx, visible);
+        self.ui
+            .label(cx, ids!(main_window.caption_bar.caption_label.label))
+            .set_visible(cx, !visible);
+
+        let toggle_btn = self.ui.navigation_bar_button(cx, ids!(caption_sidebar_toggle));
+        if let Some(mut inner) = toggle_btn.borrow_mut() {
+            let tip = if self.sidebar_collapsed {
+                crate::i18n::tr("Expand sidebar")
+            } else {
+                crate::i18n::tr("Collapse sidebar")
+            };
+            inner.set_tooltip_text(tip);
+        }
+        let mut toggle_icon = self.ui.icon(cx, ids!(caption_sidebar_toggle.icon));
+        if self.sidebar_collapsed {
+            script_apply_eval!(cx, toggle_icon, {
+                draw_icon +: { svg: mod.widgets.ICON_PANEL_LEFT color: mod.widgets.RINX_INK }
+            });
+        } else {
+            script_apply_eval!(cx, toggle_icon, {
+                draw_icon +: { svg: mod.widgets.ICON_PANEL_LEFT_OPEN color: mod.widgets.RINX_INK }
+            });
+        }
+
+        let menu_btn = self.ui.navigation_bar_button(cx, ids!(caption_menu_button));
+        if let Some(mut inner) = menu_btn.borrow_mut() {
+            inner.set_tooltip_text(crate::i18n::tr("Menu"));
+        }
+        menu_btn.set_selected(cx, menu_open);
+
+        self.ui
+            .caption_tab_bar(cx, ids!(caption_tab_bar))
+            .set_new_tab_selected(cx, new_tab_open);
     }
 
     fn cancel_signup_navigation(&mut self) {
@@ -3739,5 +4003,297 @@ mod trace_backpressure_tests {
         producer.join().unwrap();
         assert!(finished_before_release);
         assert!(dropped.dropped_lines() > 0);
+    }
+}
+
+#[cfg(test)]
+mod caption_controls_tests {
+    use super::*;
+    use crate::shared::navigation_bar_button::NavigationBarButtonAction;
+
+    fn standalone_app(cx: &mut Cx) -> App {
+        cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            register_widgets(vm);
+            let value = self::script_mod(vm);
+            App::script_from_value(vm, value)
+        })
+    }
+
+    #[test]
+    fn caption_controls_visibility_toggle_and_downward_account_menu() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.display_context.screen_size = dvec2(1280.0, 800.0);
+        crate::home::home_screen::set_effective_is_desktop_for_test(&mut cx, Some(true));
+        let mut app = standalone_app(&mut cx);
+
+        // Logged out: caption controls remain hidden and window title stays visible.
+        app.update_login_visibility(&mut cx);
+        assert!(!app.ui.view(&cx, ids!(caption_left_controls)).visible());
+        assert!(app.ui.label(&cx, ids!(main_window.caption_bar.caption_label.label)).visible());
+
+        // Logged in on desktop: caption controls become visible and centered window title hides.
+        app.app_state.logged_in = true;
+        app.update_login_visibility(&mut cx);
+        assert!(app.ui.view(&cx, ids!(caption_left_controls)).visible());
+        assert!(!app.ui.label(&cx, ids!(main_window.caption_bar.caption_label.label)).visible());
+
+        // Mobile layout: caption controls hide automatically and window title returns.
+        crate::home::home_screen::set_effective_is_desktop_for_test(&mut cx, Some(false));
+        app.sync_caption_controls(&mut cx);
+        assert!(!app.ui.view(&cx, ids!(caption_left_controls)).visible());
+        assert!(app.ui.label(&cx, ids!(main_window.caption_bar.caption_label.label)).visible());
+
+        // Back to desktop: visible again and window title hides.
+        crate::home::home_screen::set_effective_is_desktop_for_test(&mut cx, Some(true));
+        app.sync_caption_controls(&mut cx);
+        assert!(app.ui.view(&cx, ids!(caption_left_controls)).visible());
+        assert!(!app.ui.label(&cx, ids!(main_window.caption_bar.caption_label.label)).visible());
+
+        // Clicking sidebar toggle flips state and updates tooltip text.
+        let toggle_uid = app.ui.widget(&cx, ids!(caption_sidebar_toggle)).widget_uid();
+        let click_toggle = cx.capture_actions(|cx| {
+            cx.widget_action(toggle_uid, NavigationBarButtonAction::Clicked);
+        });
+        let emitted = cx.capture_actions(|cx| {
+            app.handle_actions(cx, &click_toggle);
+        });
+        assert!(app.sidebar_collapsed);
+        assert!(emitted.iter().any(|a| matches!(
+            a.downcast_ref(),
+            Some(NavigationBarAction::SetSidebarCollapsed(true))
+        )));
+        assert_eq!(
+            app.ui.navigation_bar_button(&cx, ids!(caption_sidebar_toggle)).borrow().unwrap().tooltip_text(),
+            crate::i18n::tr("Expand sidebar")
+        );
+
+        // Clicking menu button opens CaptionMenu; clicking again toggles it closed.
+        let menu_uid = app.ui.widget(&cx, ids!(caption_menu_button)).widget_uid();
+        let click_menu = cx.capture_actions(|cx| {
+            cx.widget_action(menu_uid, NavigationBarButtonAction::Clicked);
+        });
+        app.handle_actions(&mut cx, &click_menu);
+        assert!(app.ui.caption_menu(&cx, ids!(caption_menu)).is_currently_shown());
+        assert!(app.ui.navigation_bar_button(&cx, ids!(caption_menu_button)).borrow().unwrap().is_selected(&cx));
+
+        let click_menu_again = cx.capture_actions(|cx| {
+            cx.widget_action(menu_uid, NavigationBarButtonAction::Clicked);
+        });
+        app.handle_actions(&mut cx, &click_menu_again);
+        assert!(!app.ui.caption_menu(&cx, ids!(caption_menu)).is_currently_shown());
+        assert!(!app.ui.navigation_bar_button(&cx, ids!(caption_menu_button)).borrow().unwrap().is_selected(&cx));
+
+        // AccountMenuAction::OpenDown from near the top clamps safely inside the viewport.
+        let open_down = cx.capture_actions(|cx| {
+            cx.action(AccountMenuAction::OpenDown { pos: dvec2(120.0, 40.0) });
+        });
+        app.handle_actions(&mut cx, &open_down);
+        let account_menu = app.ui.account_menu(&cx, ids!(account_menu));
+        assert!(account_menu.is_currently_shown());
+        let margin = account_menu.view(&cx, ids!(main_content)).walk(&mut cx).margin;
+        assert!(margin.top >= 0.0, "OpenDown must not clip above top edge: {margin:?}");
+        assert!(margin.left >= 0.0, "OpenDown must not clip past left edge: {margin:?}");
+    }
+
+    #[test]
+    fn caption_tab_bar_is_fit_width_and_leaves_right_caption_bar_draggable() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let size = dvec2(1280.0, 800.0);
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.display_context.screen_size = size;
+        crate::home::home_screen::set_effective_is_desktop_for_test(&mut cx, Some(true));
+        let mut app = standalone_app(&mut cx);
+        app.app_state.logged_in = true;
+        app.update_login_visibility(&mut cx);
+
+        let r1 = SelectedRoom::JoinedRoom {
+            room_name_id: RoomNameId::new(
+                matrix_sdk::RoomDisplayName::Named("dioxus".into()),
+                ruma::owned_room_id!("!dioxus:example.org"),
+            ),
+        };
+        let r2 = SelectedRoom::JoinedRoom {
+            room_name_id: RoomNameId::new(
+                matrix_sdk::RoomDisplayName::Named("general".into()),
+                ruma::owned_room_id!("!general:example.org"),
+            ),
+        };
+        let snapshot = CaptionTabsSnapshot {
+            tabs: vec![
+                crate::home::caption_tabs::CaptionTabEntry::from_room(r1.clone()),
+                crate::home::caption_tabs::CaptionTabEntry::from_room(r2.clone()),
+            ],
+            active_tab: Some(r2.tab_id()),
+            recently_closed: Vec::new(),
+        };
+        app.ui
+            .caption_tab_bar(&cx, ids!(caption_tab_bar))
+            .set_tabs(&mut cx, &snapshot);
+
+        // Make caption bar visible as a desktop window does and draw one frame.
+        app.ui
+            .view(&cx, ids!(main_window.caption_bar))
+            .set_visible(&mut cx, true);
+        cx.redraw_all();
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
+        let event = std::mem::take(&mut cx.new_draw_event);
+        {
+            let mut draw = CxDraw::new(&mut cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            overlay.begin(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_overlay());
+            app.ui
+                .view(cx2d.cx, ids!(main_window.caption_bar))
+                .draw_walk_all(&mut cx2d, &mut Scope::with_data(&mut app.app_state), Walk::fixed(size.x, 36.0));
+            cx2d.end_pass_sized_turtle();
+            overlay.end(&mut cx2d);
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        }
+
+        let tab_bar = app.ui.caption_tab_bar(&cx, ids!(caption_tab_bar));
+        assert_eq!(tab_bar.walk(&mut cx).width, Size::fit());
+        let tab_bar_rect = tab_bar.area().rect(&cx);
+        let plus_rect = tab_bar.new_tab_button_rect(&cx);
+        assert!(tab_bar_rect.size.x > 0.0 && tab_bar_rect.pos.x + tab_bar_rect.size.x < 700.0,
+            "caption_tab_bar must only wrap actual tabs and + button: {tab_bar_rect:?}");
+        assert!(plus_rect.size.x > 0.0);
+
+        let window_id = app.ui.window(&cx, ids!(main_window)).window_id().unwrap();
+        let query = |cx: &mut Cx, app: &mut App, abs: DVec2| {
+            let response = std::rc::Rc::new(std::cell::Cell::new(WindowDragQueryResponse::NoAnswer));
+            let ev = Event::WindowDragQuery(WindowDragQueryEvent {
+                window_id,
+                abs,
+                response: response.clone(),
+            });
+            app.ui.handle_event(cx, &ev, &mut Scope::with_data(&mut app.app_state));
+            response.get()
+        };
+
+        // Clicking on a tab or '+' is a client interaction.
+        assert!(matches!(
+            query(&mut cx, &mut app, plus_rect.pos + plus_rect.size * 0.5),
+            WindowDragQueryResponse::Client
+        ));
+        // Empty caption space to the right of '+' remains native window drag area.
+        let right_empty_spot = dvec2(plus_rect.pos.x + plus_rect.size.x + 120.0, 18.0);
+        assert!(matches!(
+            query(&mut cx, &mut app, right_empty_spot),
+            WindowDragQueryResponse::Caption
+        ));
+    }
+
+    #[test]
+    fn caption_new_tab_flow_opens_tabs_and_switches_back_from_settings() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let size = dvec2(1280.0, 800.0);
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.display_context.screen_size = size;
+        crate::home::home_screen::set_effective_is_desktop_for_test(&mut cx, Some(true));
+        let mut app = standalone_app(&mut cx);
+        app.app_state.logged_in = true;
+        app.update_login_visibility(&mut cx);
+
+        // Draw one frame so HomeScreen's AdaptiveView activates the Desktop layout.
+        cx.redraw_all();
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
+        let event = std::mem::take(&mut cx.new_draw_event);
+        {
+            let mut draw = CxDraw::new(&mut cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            overlay.begin(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_overlay());
+            app.ui
+                .view(cx2d.cx, ids!(main_window.body))
+                .draw_walk_all(&mut cx2d, &mut Scope::with_data(&mut app.app_state), Walk::fixed(size.x, size.y - 36.0));
+            cx2d.end_pass_sized_turtle();
+            overlay.end(&mut cx2d);
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        }
+
+        let r1 = SelectedRoom::JoinedRoom {
+            room_name_id: RoomNameId::new(
+                matrix_sdk::RoomDisplayName::Named("dioxus".into()),
+                ruma::owned_room_id!("!dioxus:example.org"),
+            ),
+        };
+        let r2 = SelectedRoom::JoinedRoom {
+            room_name_id: RoomNameId::new(
+                matrix_sdk::RoomDisplayName::Named("general".into()),
+                ruma::owned_room_id!("!general:example.org"),
+            ),
+        };
+
+        // Clicking '+' toggles the quick-open popover on and off.
+        let toggle = cx.capture_actions(|cx| {
+            cx.action(CaptionTabBarAction::ToggleNewTabPopover {
+                anchor_rect: Rect { pos: dvec2(180.0, 4.0), size: dvec2(28.0, 28.0) },
+            });
+        });
+        app.handle_actions(&mut cx, &toggle);
+        assert!(app.ui.caption_new_tab_popover(&cx, ids!(caption_new_tab_popover)).is_currently_shown());
+
+        // Picking r1 and r2 from the popover opens both in new tabs and syncs CaptionTabBar.
+        let dispatch_all = |cx: &mut Cx, app: &mut App, initial: ActionsBuf| {
+            let mut queue = initial;
+            for _ in 0..5 {
+                if queue.is_empty() {
+                    break;
+                }
+                let batch = std::mem::take(&mut queue);
+                queue = cx.capture_actions(|cx| {
+                    AppMain::handle_event(app, cx, &Event::Actions(batch));
+                });
+            }
+        };
+
+        let open_r1 = cx.capture_actions(|cx| {
+            cx.action(CaptionNewTabAction::OpenRoom(r1.clone()));
+        });
+        dispatch_all(&mut cx, &mut app, open_r1);
+        let open_r2 = cx.capture_actions(|cx| {
+            cx.action(CaptionNewTabAction::OpenRoom(r2.clone()));
+        });
+        dispatch_all(&mut cx, &mut app, open_r2);
+
+        assert_eq!(app.caption_tabs_snapshot.tabs.len(), 2);
+        assert_eq!(app.caption_tabs_snapshot.active_tab, Some(r2.tab_id()));
+        assert_eq!(app.ui.caption_tab_bar(&cx, ids!(caption_tab_bar)).tab_count(&cx), 2);
+
+        // Navigate to Settings, then click tab r1 -> returns to home chat view on r1.
+        let open_settings = cx.capture_actions(|cx| {
+            cx.action(NavigationBarAction::OpenSettings);
+        });
+        dispatch_all(&mut cx, &mut app, open_settings);
+        assert_eq!(app.app_state.selected_tab, SelectedTab::Settings);
+
+        let select_r1 = cx.capture_actions(|cx| {
+            cx.action(CaptionTabBarAction::SelectTab(r1.tab_id()));
+        });
+        dispatch_all(&mut cx, &mut app, select_r1);
+        assert_eq!(app.app_state.selected_tab, SelectedTab::Home);
+        assert_eq!(app.caption_tabs_snapshot.active_tab, Some(r1.tab_id()));
+
+        // Close tab r2 -> stays on r1 and records r2 in recently_closed.
+        let close_r2 = cx.capture_actions(|cx| {
+            cx.action(CaptionTabBarAction::CloseTab(r2.tab_id()));
+        });
+        dispatch_all(&mut cx, &mut app, close_r2);
+        assert_eq!(app.caption_tabs_snapshot.tabs.len(), 1);
+        assert_eq!(app.caption_tabs_snapshot.active_tab, Some(r1.tab_id()));
+        assert_eq!(app.caption_tabs_snapshot.recently_closed, vec![r2]);
     }
 }

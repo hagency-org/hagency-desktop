@@ -4,9 +4,11 @@ use tokio::sync::Notify;
 use std::{collections::{HashMap, HashSet}, sync::Arc};
 
 use crate::settings::app_preferences::{AppPreferencesAction, AppPreferencesGlobal};
-use crate::{app::{AppState, AppStateAction, SavedDockState, SelectedRoom}, home::{navigation_tab_bar::{NavigationBarAction, SelectedTab}, rooms_list::RoomsListRef, space_lobby::SpaceLobbyScreenWidgetRefExt}, utils::RoomNameId};
+use crate::{app::{AppState, AppStateAction, SavedDockState, SelectedRoom}, home::{caption_tabs::{CaptionTabEntry, CaptionTabsSnapshot}, navigation_tab_bar::{NavigationBarAction, SelectedTab}, rooms_list::RoomsListRef, space_lobby::SpaceLobbyScreenWidgetRefExt}, utils::RoomNameId};
 use super::{invite_screen::InviteScreenWidgetRefExt, room_screen::RoomScreenWidgetRefExt, rooms_list::{AcceptedInviteKind, RoomsListAction}, spaces_bar::SpacesBarAction};
 use crate::moments::ui::{MomentsAction, MomentsPanelWidgetRefExt};
+
+const MAX_RECENTLY_CLOSED_ROOMS: usize = 10;
 
 #[cfg(test)]
 #[path = "chat_layout_tests.rs"]
@@ -48,6 +50,7 @@ script_mod! {
             main_tabs := DockTabs{
                 tabs: [@home_tab]
                 selected: 0
+                hide_tab_bar: true
             }
 
             rooms_sidebar_tab := DockTab {
@@ -85,6 +88,17 @@ script_mod! {
     }
 }
 
+#[derive(Clone, Debug)]
+struct CollapsedRootSplit {
+    axis: SplitterAxis,
+    align: SplitterAlign,
+    sidebar_tabs_id: LiveId,
+    sidebar_tabs: DockItem,
+    sidebar_tab_id: LiveId,
+    sidebar_tab: DockItem,
+    content_id: LiveId,
+}
+
 #[derive(Script, Widget)]
 pub struct MainDesktopUI {
     #[deref]
@@ -103,6 +117,19 @@ pub struct MainDesktopUI {
     /// from oldest at the front to most recent at the end.
     #[rust]
     room_order: Vec<SelectedRoom>,
+
+    /// Stable visual order of open room tabs shown in the top caption bar.
+    #[rust]
+    tab_strip_order: Vec<SelectedRoom>,
+
+    /// Most recently closed rooms (deduped, newest at front, capped at `MAX_RECENTLY_CLOSED_ROOMS`),
+    /// shown in the `"Recently Closed"` section of the `+` quick-open popover.
+    #[rust]
+    recently_closed_rooms: Vec<SelectedRoom>,
+
+    /// Last snapshot published to the window caption bar tab strip.
+    #[rust]
+    last_published_tabs: Option<CaptionTabsSnapshot>,
 
     /// The most recently selected room, used to prevent re-selecting the same room in Dock
     /// which would trigger redraw of whole Widget.
@@ -133,6 +160,11 @@ pub struct MainDesktopUI {
     /// Moments temporarily occupies a chat pane without changing the saved chats.
     #[rust] moments_open: bool,
     #[rust] last_dock_sweep: Option<std::time::Instant>,
+    /// Whether the left rooms sidebar is currently collapsed via the caption bar toggle.
+    #[rust] sidebar_collapsed: bool,
+    /// Saved root splitter + rooms sidebar structure while collapsed, so expanding
+    /// restores the exact user-dragged width and `save_dock_state` never persists a collapsed tree.
+    #[rust] collapsed_root_split: Option<CollapsedRootSplit>,
 }
 
 impl ScriptHook for MainDesktopUI {
@@ -229,6 +261,9 @@ impl MainDesktopUI {
     }
 
     fn reveal_rooms(&mut self, cx: &mut Cx) {
+        if self.sidebar_collapsed {
+            return;
+        }
         let dock=self.view.dock(cx,ids!(dock));
         let collapsed=matches!(dock.clone_state().and_then(|items|items.get(&id!(root)).cloned()),Some(DockItem::Splitter {align:SplitterAlign::FromA(width),..}) if width < 160.0);
         if collapsed {
@@ -236,6 +271,146 @@ impl MainDesktopUI {
             self.view.redraw(cx);
             cx.action(MainDesktopUiAction::SaveDockIntoAppState);
         }
+    }
+
+    fn apply_sidebar_collapsed_to_dock(&mut self, cx: &mut Cx) {
+        if self.collapsed_root_split.is_some() {
+            return;
+        }
+        let dock = self.view.dock(cx, ids!(dock));
+        let Some(mut dock_items) = dock.clone_state() else { return };
+        let Some(DockItem::Splitter { axis, align, a, b }) = dock_items.get(&id!(root)).cloned() else {
+            return;
+        };
+        if a != id!(rooms_sidebar_tabs) {
+            return;
+        }
+        let Some(sidebar_tabs) = dock_items.remove(&a) else { return };
+        let Some(sidebar_tab) = dock_items.remove(&id!(rooms_sidebar_tab)) else { return };
+        let Some(content_item) = dock_items.remove(&b) else { return };
+
+        let saved_align = match align {
+            SplitterAlign::FromA(width) if !width.is_finite() || width < 160.0 => {
+                SplitterAlign::FromA(300.0)
+            }
+            other => other,
+        };
+        dock_items.insert(id!(root), content_item);
+        self.collapsed_root_split = Some(CollapsedRootSplit {
+            axis,
+            align: saved_align,
+            sidebar_tabs_id: a,
+            sidebar_tabs,
+            sidebar_tab_id: id!(rooms_sidebar_tab),
+            sidebar_tab,
+            content_id: b,
+        });
+        dock.load_state_preserving_items(cx, dock_items);
+        if self.moments_open {
+            dock.select_tab(cx, id!(moments_tab));
+        } else if let Some(room) = self.most_recently_selected_room.as_ref() {
+            dock.select_tab(cx, room.tab_id());
+        } else {
+            dock.select_tab(cx, id!(home_tab));
+        }
+        self.redraw(cx);
+    }
+
+    fn reconstruct_expanded_dock_items(
+        &self,
+        mut dock_items: HashMap<LiveId, DockItem>,
+    ) -> HashMap<LiveId, DockItem> {
+        let Some(saved) = &self.collapsed_root_split else {
+            return dock_items;
+        };
+        let Some(current_root) = dock_items.remove(&id!(root)) else {
+            return dock_items;
+        };
+        let content_id = if !dock_items.contains_key(&saved.content_id) {
+            saved.content_id
+        } else {
+            let mut candidate = LiveId::from_str("restored_chat_workspace");
+            let mut suffix = 1u32;
+            while dock_items.contains_key(&candidate) {
+                candidate = LiveId::from_str(&format!("restored_chat_workspace_{suffix}"));
+                suffix += 1;
+            }
+            candidate
+        };
+        dock_items.insert(content_id, current_root);
+        dock_items.insert(saved.sidebar_tabs_id, saved.sidebar_tabs.clone());
+        dock_items.insert(saved.sidebar_tab_id, saved.sidebar_tab.clone());
+        dock_items.insert(
+            id!(root),
+            DockItem::Splitter {
+                axis: saved.axis,
+                align: saved.align,
+                a: saved.sidebar_tabs_id,
+                b: content_id,
+            },
+        );
+        dock_items
+    }
+
+    fn set_sidebar_collapsed(&mut self, cx: &mut Cx, collapsed: bool) {
+        self.sidebar_collapsed = collapsed;
+        if collapsed {
+            self.apply_sidebar_collapsed_to_dock(cx);
+        } else if self.collapsed_root_split.is_some() {
+            let dock = self.view.dock(cx, ids!(dock));
+            if let Some(dock_items) = dock.clone_state() {
+                let restored = self.reconstruct_expanded_dock_items(dock_items);
+                self.collapsed_root_split = None;
+                dock.load_state_preserving_items(cx, restored);
+                if self.moments_open {
+                    dock.select_tab(cx, id!(moments_tab));
+                } else if let Some(room) = self.most_recently_selected_room.as_ref() {
+                    dock.select_tab(cx, room.tab_id());
+                } else {
+                    dock.select_tab(cx, id!(home_tab));
+                }
+                self.init_all_visible_tabs(cx);
+                self.redraw(cx);
+            } else {
+                self.collapsed_root_split = None;
+            }
+        }
+    }
+
+    fn build_caption_tabs_snapshot(&self) -> CaptionTabsSnapshot {
+        CaptionTabsSnapshot {
+            tabs: self
+                .tab_strip_order
+                .iter()
+                .cloned()
+                .map(CaptionTabEntry::from_room)
+                .collect(),
+            active_tab: self
+                .most_recently_selected_room
+                .as_ref()
+                .map(SelectedRoom::tab_id),
+            recently_closed: self.recently_closed_rooms.clone(),
+        }
+    }
+
+    fn publish_caption_tabs(&mut self, cx: &mut Cx) {
+        let snapshot = self.build_caption_tabs_snapshot();
+        if self.last_published_tabs.as_ref() != Some(&snapshot) {
+            self.last_published_tabs = Some(snapshot.clone());
+            cx.action(MainDesktopUiAction::CaptionTabsUpdated(snapshot));
+        }
+    }
+
+    fn record_recently_closed(&mut self, room: SelectedRoom) {
+        self.recently_closed_rooms.retain(|r| r != &room);
+        self.recently_closed_rooms.insert(0, room);
+        if self.recently_closed_rooms.len() > MAX_RECENTLY_CLOSED_ROOMS {
+            self.recently_closed_rooms.truncate(MAX_RECENTLY_CLOSED_ROOMS);
+        }
+    }
+
+    fn remove_from_recently_closed(&mut self, room: &SelectedRoom) {
+        self.recently_closed_rooms.retain(|r| r != room);
     }
 
     /// Moves or adds the given room the the end of the `room_order`, the most recent spot.
@@ -266,21 +441,121 @@ impl MainDesktopUI {
             cx.action(AppStateAction::FocusNone);
             self.most_recently_selected_room = None;
         }
+        self.publish_caption_tabs(cx);
         // Hidden tab bars cannot invalidate the visible single-chat content.
         self.redraw(cx);
     }
 
-    /// Focuses on a room if it is already open, otherwise creates a new tab for the room.
-    fn focus_or_create_tab(&mut self, cx: &mut Cx, room: SelectedRoom) {
+    fn create_tab_in_dock(
+        &self,
+        cx: &mut Cx,
+        room: &SelectedRoom,
+        insertion: Option<(LiveId, usize)>,
+    ) -> bool {
+        let dock = self.view.dock(cx, ids!(dock));
+        let (tab_bar, insert_after) = insertion.unwrap_or_else(|| {
+            self.tab_strip_order
+                .last()
+                .and_then(|last_room| dock.find_tab_bar_of_tab(last_room.tab_id()))
+                .or_else(|| {
+                    self.most_recently_selected_room
+                        .as_ref()
+                        .and_then(|curr_room| dock.find_tab_bar_of_tab(curr_room.tab_id()))
+                })
+                .unwrap_or_else(|| dock.find_tab_bar_of_tab(id!(home_tab)).unwrap())
+        });
+        let new_tab_widget = dock.create_and_select_tab(
+            cx,
+            tab_bar,
+            room.tab_id(),
+            room.dock_kind(),
+            room.display_name(),
+            id!(CloseableTab),
+            Some(insert_after),
+        );
+        let Some(new_widget) = new_tab_widget else {
+            error!("BUG: failed to create tab for {room:?}");
+            return false;
+        };
+        match room {
+            SelectedRoom::JoinedRoom { room_name_id } => {
+                new_widget
+                    .as_room_screen()
+                    .set_displayed_room(cx, room_name_id, None);
+            }
+            SelectedRoom::Thread {
+                room_name_id,
+                thread_root_event_id,
+            } => {
+                new_widget.as_room_screen().set_displayed_room(
+                    cx,
+                    room_name_id,
+                    Some(thread_root_event_id.clone()),
+                );
+            }
+            SelectedRoom::InvitedRoom { room_name_id } => {
+                new_widget
+                    .as_invite_screen()
+                    .set_displayed_invite(cx, room_name_id);
+            }
+            SelectedRoom::Space { space_name_id } => {
+                new_widget
+                    .as_space_lobby_screen()
+                    .set_displayed_space(cx, space_name_id);
+            }
+        }
+        true
+    }
+
+    /// Opens a room in a new tab (from the caption bar `+` quick-open popover),
+    /// preserving all other open tabs regardless of `app_prefs.tabbed_chats`.
+    /// If the room is already open in a tab, switches to that existing tab.
+    fn open_room_in_new_tab(&mut self, cx: &mut Cx, room: SelectedRoom) {
         self.close_moments(cx);
-        // Do nothing if the room to select is already created and focused.
-        if self.most_recently_selected_room.as_ref().is_some_and(|sr| sr == &room) {
+        self.remove_from_recently_closed(&room);
+
+        let room_tab_id = room.tab_id();
+        if self.open_rooms.contains_key(&room_tab_id) {
+            self.select_room(cx, Some(room));
+            self.init_tab_if_needed(cx, room_tab_id);
+            cx.action(MainDesktopUiAction::SaveDockIntoAppState);
             return;
         }
 
-        let dock = self.view.dock(cx, ids!(dock));
+        if self.create_tab_in_dock(cx, &room, None) {
+            self.open_rooms.insert(room_tab_id, room.clone());
+            self.tab_strip_order.retain(|sr| sr != &room);
+            self.tab_strip_order.push(room.clone());
+            self.select_room(cx, Some(room));
+            cx.action(MainDesktopUiAction::SaveDockIntoAppState);
+        }
+    }
 
-        // If the room is already open, select (jump to) its existing tab
+    /// Selects an already-open room tab by its `tab_id` (from the caption bar tab strip).
+    fn select_tab_by_id(&mut self, cx: &mut Cx, tab_id: LiveId) {
+        let Some(selected_room) = self.open_rooms.get(&tab_id).cloned() else {
+            return;
+        };
+        self.select_room(cx, Some(selected_room));
+        self.init_tab_if_needed(cx, tab_id);
+        cx.action(MainDesktopUiAction::SaveDockIntoAppState);
+    }
+
+    /// Focuses on a room if it is already open; otherwise opens it according to `tabbed_chats`:
+    /// - When `tabbed_chats == true`: appends a new tab.
+    /// - When `tabbed_chats == false` (Discord default): replaces only the currently active tab
+    ///   in place (keeping its slot order and leaving all other open tabs intact).
+    fn focus_or_create_tab(&mut self, cx: &mut Cx, room: SelectedRoom) {
+        self.close_moments(cx);
+        self.remove_from_recently_closed(&room);
+
+        // Do nothing if the room to select is already created and focused.
+        if self.most_recently_selected_room.as_ref().is_some_and(|sr| sr == &room) {
+            self.publish_caption_tabs(cx);
+            return;
+        }
+
+        // If the room is already open, select (jump to) its existing tab without reordering.
         let room_tab_id = room.tab_id();
         if self.open_rooms.contains_key(&room_tab_id) {
             self.select_room(cx, Some(room));
@@ -290,63 +565,54 @@ impl MainDesktopUI {
             return;
         }
 
-        // Create a new tab for the room
-        let kind = room.dock_kind();
+        // In default Discord mode (`!tabbed_chats`), clicking an unopened room from the
+        // sidebar replaces only the active tab in place without closing other tabs.
+        if !self.tabbed_chats
+            && let Some(active_room) = self
+                .most_recently_selected_room
+                .clone()
+                .filter(|sr| self.open_rooms.contains_key(&sr.tab_id()))
+        {
+            let old_tab_id = active_room.tab_id();
+            let slot_idx = self.tab_strip_order.iter().position(|sr| sr == &active_room);
+            let dock = self.view.dock(cx, ids!(dock));
+            let insertion = dock
+                .find_tab_bar_of_tab(old_tab_id)
+                .map(|(bar_id, pos)| (bar_id, pos.saturating_sub(1)))
+                .or_else(|| dock.find_tab_bar_of_tab(id!(home_tab)));
 
-        // Insert the tab after the currently-selected room's tab, if possible.
-        // Otherwise, insert it after the home tab, which should always exist.
-        let (tab_bar, insert_after) = self.most_recently_selected_room.as_ref()
-            .and_then(|curr_room| dock.find_tab_bar_of_tab(curr_room.tab_id()))
-            .unwrap_or_else(|| dock.find_tab_bar_of_tab(id!(home_tab)).unwrap());
+            self.flush_room_tab_read_receipts(cx, old_tab_id);
+            active_room.close_thread_timeline(cx);
+            dock.close_tab(cx, old_tab_id);
+            self.open_rooms.remove(&old_tab_id);
+            self.room_order.retain(|sr| sr != &active_room);
 
-        let new_tab_widget = dock.create_and_select_tab(
-            cx,
-            tab_bar,
-            room_tab_id,
-            kind,
-            room.display_name(),
-            id!(CloseableTab),
-            Some(insert_after),
-        );
-
-        // if the tab was created, set the room screen
-        if let Some(new_widget) = new_tab_widget {
-            match &room {
-                SelectedRoom::JoinedRoom { room_name_id }  => {
-                    new_widget.as_room_screen().set_displayed_room(
-                        cx,
-                        room_name_id,
-                        None,
-                    );
+            if self.create_tab_in_dock(cx, &room, insertion) {
+                self.open_rooms.insert(room_tab_id, room.clone());
+                if let Some(idx) = slot_idx {
+                    if idx < self.tab_strip_order.len() {
+                        self.tab_strip_order[idx] = room.clone();
+                    } else {
+                        self.tab_strip_order.push(room.clone());
+                    }
+                } else {
+                    self.tab_strip_order.push(room.clone());
                 }
-                SelectedRoom::Thread { room_name_id, thread_root_event_id } => {
-                    new_widget.as_room_screen().set_displayed_room(
-                        cx,
-                        room_name_id,
-                        Some(thread_root_event_id.clone()),
-                    );
-                }
-                SelectedRoom::InvitedRoom { room_name_id } => {
-                    new_widget.as_invite_screen().set_displayed_invite(
-                        cx,
-                        room_name_id,
-                    );
-                }
-                SelectedRoom::Space { space_name_id } => {
-                    new_widget.as_space_lobby_screen().set_displayed_space(
-                        cx,
-                        space_name_id,
-                    );
-                }
+                self.select_room(cx, Some(room));
+                cx.action(MainDesktopUiAction::SaveDockIntoAppState);
+            } else {
+                self.tab_strip_order.retain(|sr| sr != &active_room);
+                self.select_room(cx, self.room_order.last().cloned());
             }
-            cx.action(MainDesktopUiAction::SaveDockIntoAppState);
+            return;
+        }
+
+        if self.create_tab_in_dock(cx, &room, None) {
             self.open_rooms.insert(room_tab_id, room.clone());
+            self.tab_strip_order.retain(|sr| sr != &room);
+            self.tab_strip_order.push(room.clone());
             self.select_room(cx, Some(room));
-            if !self.tabbed_chats {
-                self.close_background_tabs(cx);
-            }
-        } else {
-            error!("BUG: failed to create tab for {room:?}");
+            cx.action(MainDesktopUiAction::SaveDockIntoAppState);
         }
     }
 
@@ -374,6 +640,8 @@ impl MainDesktopUI {
         // If we're closing a thread timeline, free up its resources & bkgd async tasks.
         room_being_closed.close_thread_timeline(cx);
         self.room_order.retain(|sr| sr != &room_being_closed);
+        self.tab_strip_order.retain(|sr| sr != &room_being_closed);
+        self.record_recently_closed(room_being_closed.clone());
 
         let room_to_select = if is_active_tab {
             self.room_order.last().cloned()
@@ -400,44 +668,12 @@ impl MainDesktopUI {
         }
     }
 
-    /// Closes every room tab except the currently-selected one
-    /// (and its main room, when a thread is selected, so that going back works).
-    ///
-    /// Used in single-pane mode, where only the open chat is kept alive.
-    fn close_background_tabs(&mut self, cx: &mut Cx) {
-        let dock = self.view.dock(cx, ids!(dock));
-        let keep = self.most_recently_selected_room.as_ref().map(SelectedRoom::tab_id);
-        let parent_room_id = match self.most_recently_selected_room.as_ref() {
-            Some(SelectedRoom::Thread { room_name_id, .. }) => Some(room_name_id.room_id().clone()),
-            _ => None,
-        };
-        let to_close: Vec<LiveId> = self.open_rooms.iter()
-            .filter(|(tab_id, room)| Some(**tab_id) != keep && !(
-                matches!(room, SelectedRoom::JoinedRoom { .. })
-                    && parent_room_id.as_ref().is_some_and(|id| id == room.room_id())
-            ))
-            .map(|(tab_id, _)| *tab_id)
-            .collect();
-        for tab_id in to_close {
-            if let Some(room) = self.open_rooms.remove(&tab_id) {
-                room.close_thread_timeline(cx);
-                self.room_order.retain(|sr| sr != &room);
-            }
-            dock.close_tab(cx, tab_id);
-        }
-        // Closing tabs lets the dock pick an adjacent tab, so reassert our selection.
-        if let Some(tab_id) = keep {
-            dock.select_tab(cx, tab_id);
-        }
-        self.init_all_visible_tabs(cx);
-    }
-
-    /// Shows or hides the tab bars of all content panes (not the rooms sidebar),
-    /// according to `self.tabbed_chats`.
+    /// Keeps internal dock tab bars hidden on desktop panes because the window
+    /// caption bar hosts the room tab strip.
     fn apply_tab_bar_visibility(&self, cx: &mut Cx) {
         let dock = self.view.dock(cx, ids!(dock));
         let Some(mut dock_items) = dock.clone_state() else { return };
-        let hide = !self.tabbed_chats;
+        let hide = true;
         let mut changed = false;
         for item in dock_items.values_mut() {
             if let DockItem::Tabs { tabs, hide_tab_bar, .. } = item
@@ -453,13 +689,11 @@ impl MainDesktopUI {
         }
     }
 
-    /// Switches between single-pane and tabbed mode.
+    /// Switches sidebar click behavior between in-place active-tab replacement
+    /// (`false`, Discord default) and opening every chat in a new tab (`true`).
     fn set_tabbed_chats(&mut self, cx: &mut Cx, tabbed: bool) {
         self.close_moments(cx);
         self.tabbed_chats = tabbed;
-        if !tabbed {
-            self.close_background_tabs(cx);
-        }
         self.apply_tab_bar_visibility(cx);
         self.init_all_visible_tabs(cx);
         self.redraw(cx);
@@ -478,6 +712,7 @@ impl MainDesktopUI {
         // Clear tab-related dock UI state.
         self.open_rooms.clear();
         self.room_order.clear();
+        self.tab_strip_order.clear();
         self.select_room(cx, None);
         cx.action(MainDesktopUiAction::SaveDockIntoAppState);
     }
@@ -519,10 +754,13 @@ impl MainDesktopUI {
     fn upgrade_open_invites(&mut self, cx: &mut Cx, room_name_id: &RoomNameId, is_space: bool) {
         for selected_room in self.most_recently_selected_room.iter_mut()
             .chain(self.room_order.iter_mut())
+            .chain(self.tab_strip_order.iter_mut())
+            .chain(self.recently_closed_rooms.iter_mut())
             .chain(self.open_rooms.values_mut())
         {
             selected_room.upgrade_invite_to_joined(room_name_id.room_id(), is_space);
         }
+        self.publish_caption_tabs(cx);
         cx.action(AppStateAction::UpgradedInviteToJoinedRoom {
             room_id: room_name_id.room_id().clone(),
             is_space,
@@ -558,7 +796,7 @@ impl MainDesktopUI {
     /// An inner function that creates a `SavedDockState` from the current contents of this widget. 
     fn save_dock_state(&self, cx: &mut Cx) -> SavedDockState {
         let dock = self.view.dock(cx, ids!(dock));
-        let mut dock_items = dock.clone_state().unwrap_or_default();
+        let mut dock_items = self.reconstruct_expanded_dock_items(dock.clone_state().unwrap_or_default());
         // The temporary Moments pane is never restored as an empty room tab.
         dock_items.remove(&id!(moments_tab));
         let previous = self.most_recently_selected_room.as_ref().map(SelectedRoom::tab_id)
@@ -590,6 +828,7 @@ impl MainDesktopUI {
     /// defined in the DSL: one splitter with the RoomsList on the left and a Welcome tab on the right.
     fn load_dock_state_from(&mut self, cx: &mut Cx, app_state: &mut AppState) {
         self.close_moments(cx);
+        self.collapsed_root_split = None;
         let dock = self.view.dock(cx, ids!(dock));
 
         let saved_ref: Option<&SavedDockState> = if let Some(ss) = self.selected_space.as_ref() {
@@ -638,8 +877,28 @@ impl MainDesktopUI {
 
         let SavedDockState { dock_items, open_rooms, room_order, selected_room } = to_restore;
 
+        // Reconstruct stable tab strip order from the saved Dock tabs order,
+        // falling back to room_order for any remaining open rooms.
+        let mut restored_strip = Vec::with_capacity(open_rooms.len());
+        let mut seen_strip = HashSet::with_capacity(open_rooms.len());
+        if let Some(DockItem::Tabs { tabs, .. }) = dock_items.get(&id!(main_tabs)) {
+            for tab_id in tabs {
+                if let Some(room) = open_rooms.get(tab_id)
+                    && seen_strip.insert(*tab_id)
+                {
+                    restored_strip.push(room.clone());
+                }
+            }
+        }
+        for room in &room_order {
+            if open_rooms.contains_key(&room.tab_id()) && seen_strip.insert(room.tab_id()) {
+                restored_strip.push(room.clone());
+            }
+        }
+
         self.room_order = room_order;
         self.open_rooms = open_rooms;
+        self.tab_strip_order = restored_strip;
 
         dock.load_state(cx, dock_items);
         if let Some(DockItem::Splitter {align,axis:SplitterAxis::Horizontal,..}) = dock.clone_state().and_then(|items|items.get(&id!(root)).cloned()) {
@@ -654,7 +913,7 @@ impl MainDesktopUI {
         // If using the fallback, we re-add each tab from room_order so the user's opened rooms aren't lost.
         if let Some(orig_room_order) = recreate_from_room_order {
             for room in orig_room_order {
-                self.focus_or_create_tab(cx, room);
+                self.open_room_in_new_tab(cx, room);
             }
         }
 
@@ -663,14 +922,15 @@ impl MainDesktopUI {
         // for ex, it doesn't mistakenly save a now-closed invite screen as the selected room.
         let selected_room = selected_room.clone();
         match selected_room.clone() {
-            Some(selected_room) => self.focus_or_create_tab(cx, selected_room),
+            Some(selected_room) => self.open_room_in_new_tab(cx, selected_room),
             None => self.most_recently_selected_room = None,
-        }
-        if !self.tabbed_chats {
-            self.close_background_tabs(cx);
         }
         self.apply_tab_bar_visibility(cx);
         self.init_all_visible_tabs(cx);
+        if self.sidebar_collapsed {
+            self.apply_sidebar_collapsed_to_dock(cx);
+        }
+        self.publish_caption_tabs(cx);
         app_state.selected_room = selected_room;
         self.redraw(cx);
     }
@@ -792,6 +1052,10 @@ impl WidgetMatchEvent for MainDesktopUI {
                 }
                 continue;
             }
+            if let Some(NavigationBarAction::SetSidebarCollapsed(collapsed)) = action.downcast_ref() {
+                self.set_sidebar_collapsed(cx, *collapsed);
+                continue;
+            }
             if matches!(action.downcast_ref(),Some(NavigationBarAction::GoToHome)) {
                 self.close_moments(cx);
                 self.reveal_rooms(cx);
@@ -839,9 +1103,14 @@ impl WidgetMatchEvent for MainDesktopUI {
                     dock.close_tab(cx, tab);
                 }
                 self.room_order.clear();
+                self.tab_strip_order.clear();
+                self.recently_closed_rooms.clear();
+                self.last_published_tabs = None;
                 self.most_recently_selected_room = None;
                 self.selected_space = None;
                 self.drawn_previously = false;
+                self.sidebar_collapsed = false;
+                self.collapsed_root_split = None;
                 dock.select_tab(cx, id!(home_tab));
                 self.redraw(cx);
                 continue;
@@ -889,8 +1158,10 @@ impl WidgetMatchEvent for MainDesktopUI {
             match widget_action.cast() {
                 DockAction::SplitPanelChanged {panel_id,axis:SplitterAxis::Horizontal,align} if panel_id==id!(root)
                     && widget_action.is_some_and(|action|action.widget_uid == self.view.dock(cx,ids!(dock)).widget_uid()) => {
-                    let width=self.view.dock(cx,ids!(dock)).area().rect(cx).size.x;
-                    self.normalize_rooms_width(cx,align,width,true);
+                    if self.collapsed_root_split.is_none() {
+                        let width=self.view.dock(cx,ids!(dock)).area().rect(cx).size.x;
+                        self.normalize_rooms_width(cx,align,width,true);
+                    }
                     should_save_dock_action=true;
                 }
                 // Whenever a tab (except for the home_tab) is pressed, notify the app state.
@@ -989,16 +1260,23 @@ impl WidgetMatchEvent for MainDesktopUI {
                 | AppStateAction::RoomLoadedSuccessfully { room_name_id: new_room_name, .. }
             ) = action.downcast_ref() {
                 let dock = self.view.dock(cx, ids!(dock));
+                let mut any_updated = false;
                 for (tab_id, room) in self.open_rooms.iter_mut() {
                     if room.update_room_name(new_room_name) {
                         dock.set_tab_title(cx, *tab_id, room.display_name());
+                        any_updated = true;
                     }
                 }
                 for room in self.most_recently_selected_room
                     .iter_mut()
                     .chain(self.room_order.iter_mut())
+                    .chain(self.tab_strip_order.iter_mut())
+                    .chain(self.recently_closed_rooms.iter_mut())
                 {
-                    room.update_room_name(new_room_name);
+                    any_updated |= room.update_room_name(new_room_name);
+                }
+                if any_updated {
+                    self.publish_caption_tabs(cx);
                 }
                 continue;
             }
@@ -1014,6 +1292,17 @@ impl WidgetMatchEvent for MainDesktopUI {
                     let app_state = scope.data.get_mut::<AppState>().unwrap();
                     self.save_dock_state_to(cx, app_state);
                 }
+                Some(MainDesktopUiAction::OpenRoomInNewTab(room)) => {
+                    self.open_room_in_new_tab(cx, room.clone());
+                }
+                Some(MainDesktopUiAction::SelectRoomTab(tab_id)) => {
+                    self.select_tab_by_id(cx, *tab_id);
+                }
+                Some(MainDesktopUiAction::CloseRoomTab(tab_id)) => {
+                    self.close_tab(cx, *tab_id);
+                    self.redraw(cx);
+                    should_save_dock_action = true;
+                }
                 _ => {}
             }
         }
@@ -1021,6 +1310,23 @@ impl WidgetMatchEvent for MainDesktopUI {
         if should_save_dock_action {
             cx.action(MainDesktopUiAction::SaveDockIntoAppState);
         }
+    }
+}
+
+impl MainDesktopUIRef {
+    pub(crate) fn sync_sidebar_collapsed(&self, cx: &mut Cx, collapsed: bool) {
+        let Some(mut inner) = self.borrow_mut() else { return };
+        if inner.sidebar_collapsed == collapsed && (collapsed == inner.collapsed_root_split.is_some()) {
+            return;
+        }
+        inner.set_sidebar_collapsed(cx, collapsed);
+    }
+
+    pub(crate) fn close_room_tab(&self, cx: &mut Cx, tab_id: LiveId) {
+        let Some(mut inner) = self.borrow_mut() else { return };
+        inner.close_tab(cx, tab_id);
+        inner.redraw(cx);
+        cx.action(MainDesktopUiAction::SaveDockIntoAppState);
     }
 }
 
@@ -1033,6 +1339,14 @@ pub enum MainDesktopUiAction {
     SaveDockIntoAppState,
     /// Load the room panel state from the AppState to the dock.
     LoadDockFromAppState,
+    /// Open a room in a new tab (or switch to it if already open), keeping all other open tabs.
+    OpenRoomInNewTab(SelectedRoom),
+    /// Switch to an already-open room tab in the dock.
+    SelectRoomTab(LiveId),
+    /// Close an open room tab in the dock.
+    CloseRoomTab(LiveId),
+    /// Published whenever the caption bar tab strip snapshot changes.
+    CaptionTabsUpdated(CaptionTabsSnapshot),
     /// Close all tabs; see [`MainDesktopUI::close_all_tabs()`]
     CloseAllTabs {
         on_close_all: Arc<Notify>,

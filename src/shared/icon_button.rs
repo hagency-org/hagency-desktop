@@ -137,4 +137,128 @@ script_mod! {
         icon := Icon {icon_walk: Walk{width: 20 height: 20} draw_icon +: {svg: ICON_PANEL_RIGHT color: mod.widgets.RINX_INK}}
         draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_SELECTED border_size: 0}
     }
+
+    mod.widgets.RinxCaptionIconButton = mod.widgets.NavigationBarButton {
+        tooltip_below: true
+        width: 28 height: 28 padding: 0 spacing: 0
+        align: Align{x: 0.5 y: 0.5}
+        icon := Icon {icon_walk: Walk{width: 17 height: 17} draw_icon +: {svg: ICON_PANEL_LEFT_OPEN color: mod.widgets.RINX_INK}}
+        draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_SELECTED border_size: 0 border_radius: 4.0}
+    }
+
+    // Standard action buttons for modal footers (`ModalButtonsRow`).
+    // Fixed scaled height with zero vertical padding keeps English, CJK, and
+    // 16px icons vertically centered across `RINX_TEXT_SCALE` 1.0x..1.35x.
+    mod.widgets.RinxModalButton = RinxFocusButton {
+        width: Fit{min: FitBound.Abs(104.0)}
+        height: (38.0 * mod.widgets.RINX_TEXT_SCALE)
+        flow: Flow.Right{wrap: false, row_align: RowAlign.Top}
+        align: Align{x: 0.5, y: 0.5}
+        padding: Inset{left: 16, right: 16, top: 0, bottom: 0}
+        spacing: 8
+        margin: 0
+        grab_key_focus: false
+        icon_walk: Walk{width: 16, height: 16, margin: 0}
+        animator.hover.off.from.all.duration: mod.widgets.RINX_MOTION
+        animator.hover.on.from.all.duration: mod.widgets.RINX_MOTION
+
+        draw_bg +: {
+            border_size: 1.0
+            border_radius: 5.0
+            color_disabled: (mod.widgets.RBX_BG_DISABLED)
+            border_color_disabled: mod.widgets.RINX_BORDER
+            color_2: vec4(-1.0, -1.0, -1.0, -1.0)
+            color_2_hover: vec4(-1.0, -1.0, -1.0, -1.0)
+            color_2_down: vec4(-1.0, -1.0, -1.0, -1.0)
+            color_2_focus: vec4(-1.0, -1.0, -1.0, -1.0)
+            border_color_2: vec4(-1.0, -1.0, -1.0, -1.0)
+        }
+
+        draw_text +: {
+            ink_centered: false
+            color_disabled: (mod.widgets.RBX_FG_DISABLED)
+            text_style: theme.font_regular {font_size: (11.5 * mod.widgets.RINX_TEXT_SCALE)}
+        }
+        text: ""
+    }
+
+    mod.widgets.RinxModalNeutralButton = mod.widgets.RinxModalButton {
+        draw_bg +: {
+            color: mod.widgets.RINX_SURFACE
+            color_focus: mod.widgets.RINX_SURFACE
+            color_hover: mod.widgets.RINX_HOVER
+            color_down: mod.widgets.RINX_PRESSED
+            border_color: mod.widgets.RBX_STROKE_STRONG
+            border_color_hover: mod.widgets.RBX_STROKE_STRONG
+            border_color_down: mod.widgets.RBX_STROKE_STRONG
+            border_color_focus: mod.widgets.RBX_STROKE_STRONG
+        }
+        draw_icon.color: mod.widgets.RINX_INK
+        draw_text +: {
+            color: mod.widgets.RINX_INK
+            color_hover: mod.widgets.RINX_INK
+            color_down: mod.widgets.RINX_INK
+            color_focus: mod.widgets.RINX_INK
+        }
+    }
+
+    mod.widgets.RinxModalPrimaryButton = mod.widgets.RinxModalButton {
+        draw_bg +: {
+            color: mod.widgets.RINX_ACCENT
+            color_focus: mod.widgets.RINX_ACCENT
+            color_hover: mod.widgets.RINX_ACCENT_HOVER
+            color_down: mod.widgets.RINX_ACCENT_DOWN
+            border_color: mod.widgets.RINX_ACCENT
+            border_color_hover: mod.widgets.RINX_ACCENT_HOVER
+            border_color_down: mod.widgets.RINX_ACCENT_DOWN
+            border_color_focus: mod.widgets.RINX_ACCENT
+        }
+        draw_icon.color: mod.widgets.RINX_ON_ACCENT
+        draw_text +: {
+            color: mod.widgets.RINX_ON_ACCENT
+            color_hover: mod.widgets.RINX_ON_ACCENT
+            color_down: mod.widgets.RINX_ON_ACCENT
+            color_focus: mod.widgets.RINX_ON_ACCENT
+        }
+    }
+
+    mod.widgets.RinxModalPositiveButton = mod.widgets.RinxModalButton {
+        draw_bg +: {
+            color: mod.widgets.RINX_SUCCESS_BG
+            color_focus: mod.widgets.RINX_SUCCESS_BG
+            color_hover: mix(mod.widgets.RINX_SUCCESS_BG, mod.widgets.RINX_SUCCESS_FG, 0.12)
+            color_down: mix(mod.widgets.RINX_SUCCESS_BG, mod.widgets.RINX_SUCCESS_FG, 0.22)
+            border_color: mod.widgets.RINX_SUCCESS_FG
+            border_color_hover: mod.widgets.RINX_SUCCESS_FG
+            border_color_down: mod.widgets.RINX_SUCCESS_FG
+            border_color_focus: mod.widgets.RINX_SUCCESS_FG
+        }
+        draw_icon.color: mod.widgets.RINX_SUCCESS_FG
+        draw_text +: {
+            color: mod.widgets.RINX_SUCCESS_FG
+            color_hover: mod.widgets.RINX_SUCCESS_FG
+            color_down: mod.widgets.RINX_SUCCESS_FG
+            color_focus: mod.widgets.RINX_SUCCESS_FG
+        }
+    }
+
+    mod.widgets.RinxModalNegativeButton = mod.widgets.RinxModalButton {
+        draw_bg +: {
+            color: mod.widgets.RINX_DANGER_BG
+            color_focus: mod.widgets.RINX_DANGER_BG
+            color_hover: mix(mod.widgets.RINX_DANGER_BG, mod.widgets.RINX_DANGER_FG, 0.12)
+            color_down: mix(mod.widgets.RINX_DANGER_BG, mod.widgets.RINX_DANGER_FG, 0.22)
+            border_color: mod.widgets.RINX_DANGER_FG
+            border_color_hover: mod.widgets.RINX_DANGER_FG
+            border_color_down: mod.widgets.RINX_DANGER_FG
+            border_color_focus: mod.widgets.RINX_DANGER_FG
+        }
+        draw_icon.color: mod.widgets.RINX_DANGER_FG
+        draw_text +: {
+            color: mod.widgets.RINX_DANGER_FG
+            color_hover: mod.widgets.RINX_DANGER_FG
+            color_down: mod.widgets.RINX_DANGER_FG
+            color_focus: mod.widgets.RINX_DANGER_FG
+        }
+    }
 }

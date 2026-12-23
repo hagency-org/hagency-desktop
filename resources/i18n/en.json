@@ -137,6 +137,7 @@
   "Blocked Users": "Blocked Users",
   "Browse rooms ›": "Browse rooms ›",
   "Browser SSO": "Browser SSO",
+  "Can't confirm": "Can't confirm",
   "Cancel": "Cancel",
   "Cancel Send": "Cancel Send",
   "Cancelling sign-in": "Cancelling sign-in",
@@ -652,6 +653,7 @@
   "Updating Moments…": "Updating Moments…",
   "Updating…": "Updating…",
   "Upload": "Upload",
+  "Use recovery key": "Use recovery key",
   "Upload Avatar": "Upload Avatar",
   "Upload File": "Upload File",
   "Upload file": "Upload file",
@@ -1371,6 +1373,7 @@
   "Execution device": "Execution device",
   "Overview": "Overview",
   "Members": "Members",
+  "Menu": "Menu",
   "Room details": "Room details",
   "Room ID": "Room ID",
   "Invite people": "Invite people",
@@ -3864,5 +3867,12 @@
   "The space type changed. Reopen or refresh before creating the room.": "The space type changed. Reopen or refresh before creating the room.",
   "Finishing setup…": "Finishing setup…",
   "A saved creation needs review in Rooms and spaces before creating another room in a space.": "A saved creation needs review in Rooms and spaces before creating another room in a space.",
-  "Open recovery": "Open recovery"
+  "Open recovery": "Open recovery",
+  "Open in a new tab...": "Open in a new tab...",
+  "Open in a new tab": "Open in a new tab",
+  "Recently Closed": "Recently Closed",
+  "Previous Channels": "Previous Channels",
+  "No matching rooms": "No matching rooms",
+  "Close tab": "Close tab",
+  "Direct message": "Direct message"
 }

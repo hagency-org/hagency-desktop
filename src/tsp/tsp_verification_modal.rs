@@ -21,21 +21,15 @@ script_mod! {
         body := ModalBody {}
 
         buttons_view := ModalButtonsRow {
-            margin: Inset{top: 30}
-
-            cancel_button := RobrixNegativeIconButton {
-                align: Align{x: 0.5, y: 0.5}
-                padding: 15,
+            cancel_button := RinxModalNegativeButton {
+                width: Fit{min: FitBound.Abs(108.0)}
                 draw_icon.svg: (ICON_FORBIDDEN)
-                icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1} }
                 text: "Ignore Request"
             }
 
-            accept_button := RobrixPositiveIconButton {
-                align: Align{x: 0.5, y: 0.5}
-                padding: 15,
+            accept_button := RinxModalPositiveButton {
+                width: Fit{min: FitBound.Abs(108.0)}
                 draw_icon.svg: (ICON_CHECKMARK)
-                icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1} }
                 text: "Accept Request"
             }
         }

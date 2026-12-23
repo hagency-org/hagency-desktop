@@ -552,6 +552,8 @@ pub struct RoomsList {
     #[rust] space_map: HashMap<OwnedRoomId, SpaceMapValue>,
     #[rust] saved_space_graph: SavedSpaceGraph,
     #[rust] space_graph_owner: Option<(OwnedUserId, u64)>,
+    #[cfg(test)]
+    #[rust] test_space_names: HashMap<OwnedRoomId, String>,
 
     /// Rooms that are explicitly hidden and should never be shown in the rooms list.
     #[rust] hidden_rooms: HashSet<OwnedRoomId>,
@@ -2478,6 +2480,211 @@ impl RoomsListRef {
             .space_map
             .get(space_id)
             .map(|smv| smv.parent_chain.clone())
+    }
+
+    /// Returns a snapshot of joined rooms ordered by recent activity for the
+    /// caption bar quick-open ("Open in a new tab...") popover.
+    pub fn joined_rooms_for_quick_open(&self) -> Vec<QuickOpenRoomEntry> {
+        let Some(inner) = self.borrow() else { return Vec::new(); };
+        let client = crate::sliding_sync::get_client();
+        let hidden = super::chat_actions::hidden_rooms();
+        let mut seen = HashSet::default();
+        let mut result = Vec::with_capacity(inner.all_joined_rooms.len());
+        let ordered_ids = inner
+            .all_known_rooms_order
+            .iter()
+            .chain(inner.all_joined_rooms.keys());
+        for room_id in ordered_ids {
+            if !seen.insert(room_id) {
+                continue;
+            }
+            if inner.hidden_rooms.contains(room_id) || hidden.contains(room_id) {
+                continue;
+            }
+            let Some(info) = inner.all_joined_rooms.get(room_id) else {
+                continue;
+            };
+            if info.is_tombstoned {
+                continue;
+            }
+            if let Some(room) = client.as_ref().and_then(|c| c.get_room(room_id)) {
+                if room.state() != RoomState::Joined
+                    || room.is_space()
+                    || crate::moments::is_moments(&room)
+                {
+                    continue;
+                }
+            }
+            result.push(inner.build_quick_open_entry(info, client.as_ref()));
+        }
+        result
+    }
+
+    /// Looks up quick-open metadata for a single joined room.
+    pub fn quick_open_room_entry(&self, room_id: &OwnedRoomId) -> Option<QuickOpenRoomEntry> {
+        let inner = self.borrow()?;
+        let info = inner.all_joined_rooms.get(room_id)?;
+        if info.is_tombstoned || inner.hidden_rooms.contains(room_id) {
+            return None;
+        }
+        let client = crate::sliding_sync::get_client();
+        if let Some(room) = client.as_ref().and_then(|c| c.get_room(room_id)) {
+            if room.state() != RoomState::Joined
+                || room.is_space()
+                || crate::moments::is_moments(&room)
+            {
+                return None;
+            }
+        }
+        Some(inner.build_quick_open_entry(info, client.as_ref()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_joined_room(
+        &self,
+        room_name_id: RoomNameId,
+        is_direct: bool,
+        parent_space: Option<(OwnedRoomId, &str)>,
+        canonical_alias: Option<OwnedRoomAliasId>,
+    ) {
+        let Some(mut inner) = self.borrow_mut() else { return };
+        let room_id = room_name_id.room_id().clone();
+        let initial = room_name_id.to_string();
+        inner.all_joined_rooms.insert(
+            room_id.clone(),
+            JoinedRoomInfo {
+                user_power_levels: None,
+                notification_mode: None,
+                room_name_id,
+                num_unread_messages: 0,
+                num_unread_mentions: 0,
+                is_marked_unread: false,
+                canonical_alias,
+                alt_aliases: Vec::new(),
+                tags: Tags::new(),
+                latest: None,
+                times: Default::default(),
+                room_avatar: FetchedRoomAvatar::Text(initial),
+                has_been_shown: true,
+                is_selected: false,
+                is_direct,
+                is_tombstoned: false,
+            },
+        );
+        inner.all_known_rooms_order.retain(|id| id != &room_id);
+        inner.all_known_rooms_order.push_back(room_id.clone());
+        if let Some((space_id, space_name)) = parent_space {
+            inner.test_space_names.insert(space_id.clone(), space_name.to_string());
+            let entry = inner.space_map.entry(space_id).or_default();
+            let mut rooms = (*entry.direct_child_rooms).clone();
+            rooms.insert(room_id);
+            entry.direct_child_rooms = Arc::new(rooms);
+        }
+    }
+}
+
+/// Read-only room metadata exposed by [`RoomsListRef`] for the caption bar
+/// tabs and the `"Open in a new tab..."` quick-open popover.
+#[derive(Clone, Debug)]
+pub struct QuickOpenRoomEntry {
+    pub room_name_id: RoomNameId,
+    pub room_avatar: FetchedRoomAvatar,
+    pub is_direct: bool,
+    pub parent_space_name: Option<String>,
+    pub canonical_alias: Option<OwnedRoomAliasId>,
+    pub alt_aliases: Vec<OwnedRoomAliasId>,
+}
+
+impl RoomsList {
+    fn resolve_space_name(
+        &self,
+        space_id: &OwnedRoomId,
+        client: Option<&matrix_sdk::Client>,
+    ) -> Option<String> {
+        #[cfg(test)]
+        if let Some(name) = self.test_space_names.get(space_id) {
+            if !name.trim().is_empty() {
+                return Some(name.clone());
+            }
+        }
+        if let Some(selected) = self.selected_space.as_ref()
+            && selected.room_id() == space_id
+        {
+            let name = selected.to_string();
+            if !name.trim().is_empty() {
+                return Some(name);
+            }
+        }
+        client
+            .and_then(|c| c.get_room(space_id))
+            .and_then(|r| r.name())
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+    }
+
+    fn parent_space_label_for_room(
+        &self,
+        room_id: &OwnedRoomId,
+        client: Option<&matrix_sdk::Client>,
+    ) -> Option<String> {
+        let mut best: Option<(usize, String)> = None;
+        for (space_id, space) in &self.space_map {
+            let contains = space.direct_child_rooms.contains(room_id)
+                || space
+                    .cached_children
+                    .as_ref()
+                    .is_some_and(|saved| saved.rooms.contains(room_id));
+            if !contains {
+                continue;
+            }
+            let mut parts: Vec<String> = Vec::new();
+            for ancestor_id in space.parent_chain.iter() {
+                if let Some(name) = self.resolve_space_name(ancestor_id, client) {
+                    if !parts.contains(&name) {
+                        parts.push(name);
+                    }
+                }
+            }
+            if let Some(name) = self.resolve_space_name(space_id, client) {
+                if !parts.contains(&name) {
+                    parts.push(name);
+                }
+            }
+            if parts.is_empty() {
+                continue;
+            }
+            let depth = parts.len();
+            let label = parts.join(" · ");
+            if best
+                .as_ref()
+                .is_none_or(|(best_depth, best_label)| {
+                    depth > *best_depth || (depth == *best_depth && label < *best_label)
+                })
+            {
+                best = Some((depth, label));
+            }
+        }
+        best.map(|(_, label)| label)
+    }
+
+    fn build_quick_open_entry(
+        &self,
+        info: &JoinedRoomInfo,
+        client: Option<&matrix_sdk::Client>,
+    ) -> QuickOpenRoomEntry {
+        let parent_space_name = if info.is_direct {
+            None
+        } else {
+            self.parent_space_label_for_room(info.room_name_id.room_id(), client)
+        };
+        QuickOpenRoomEntry {
+            room_name_id: info.room_name_id.clone(),
+            room_avatar: info.room_avatar.clone(),
+            is_direct: info.is_direct,
+            parent_space_name,
+            canonical_alias: info.canonical_alias.clone(),
+            alt_aliases: info.alt_aliases.clone(),
+        }
     }
 }
 
