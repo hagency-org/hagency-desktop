@@ -11,9 +11,9 @@ fn native_app_open_routes_matrix_urls_and_ignores_other_items() {
             AppOpenItem::Path("/tmp/example.txt".into()),
             AppOpenItem::Url("https://example.org/".into()),
             AppOpenItem::Url(
-                "org.hagency.hagency://oauth/callback?code=unsolicited&state=none".into(),
+                "org.hagency.hagency:/oauth/callback?code=unsolicited&state=none".into(),
             ),
-            AppOpenItem::Url("ORG.HAGENCY.HAGENCY://oauth/callback/extra".into()),
+            AppOpenItem::Url("ORG.HAGENCY.HAGENCY:/oauth/callback/extra".into()),
             AppOpenItem::Url("matrix:r/alias:test".into()),
         ],
     };

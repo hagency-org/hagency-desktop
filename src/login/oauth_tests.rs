@@ -1327,7 +1327,7 @@ async fn mobile_oauth_app_open_callback_completes_dcr_pkce_token_exchange_and_wh
         // same session after AppOpen already took the waiter must be a no-op.
         assert!(!complete_mobile_oauth_session(
             launch.session_id,
-            Ok("org.hagency.hagency://oauth/callback?code=wrong-account-code&state=stale".into()),
+            Ok("org.hagency.hagency:/oauth/callback?code=wrong-account-code&state=stale".into()),
         ));
         Ok(())
     })
@@ -1345,6 +1345,7 @@ async fn mobile_oauth_app_open_callback_completes_dcr_pkce_token_exchange_and_wh
         .expect("mobile OAuth must perform DCR against /auth/register");
     assert_eq!(register_payload["client_name"], "Hagency");
     assert_eq!(register_payload["application_type"], "native");
+    assert_eq!(register_payload["client_uri"], "https://hagency.org/");
     assert_eq!(
         register_payload["redirect_uris"],
         json!([MOBILE_OAUTH_REDIRECT_URI])
@@ -1371,10 +1372,12 @@ async fn mobile_oauth_rejects_invalid_callbacks_and_recovers_cleanly() {
         "org.hagency.hagency://login?loginToken=abc",
         "org.hagency.hagency://oauth:8443/callback?code=fixture-code&state=s",
         "org.hagency.hagency://user@oauth/callback?code=fixture-code&state=s",
-        "org.hagency.hagency://oauth/other?code=fixture-code&state=s",
+        "org.hagency.hagency://oauth/callback?code=fixture-code&state=s",
         "org.hagency.hagency://oauth/callback/extra?code=fixture-code&state=s",
-        "org.hagency.hagency://oauth/callback",
-        "org.hagency.hagency://oauth/callback?",
+        "org.hagency.hagency:/oauth/other?code=fixture-code&state=s",
+        "org.hagency.hagency:/oauth/callback/extra?code=fixture-code&state=s",
+        "org.hagency.hagency:/oauth/callback",
+        "org.hagency.hagency:/oauth/callback?",
     ] {
         assert!(
             validate_mobile_oauth_callback_url(bad).is_err(),
@@ -1398,7 +1401,7 @@ async fn mobile_oauth_rejects_invalid_callbacks_and_recovers_cleanly() {
     // 1) Invalid path delivered via AppOpen is intercepted, rejected, and cleans up PKCE state.
     let err = oauth_mobile_login_with_metadata(&client, false, None, None, |launch| async move {
         let actions = dispatch_app_open_url(
-            "org.hagency.hagency://oauth/callback/extra?code=fixture-code&state=bad".into(),
+            "org.hagency.hagency:/oauth/callback/extra?code=fixture-code&state=bad".into(),
         );
         assert!(actions.is_empty());
         assert!(!is_mobile_oauth_session_pending(launch.session_id));
@@ -1427,7 +1430,7 @@ async fn mobile_oauth_rejects_invalid_callbacks_and_recovers_cleanly() {
     // 3) Tampered CSRF state is rejected by SDK and cleans up without token exchange.
     let err = oauth_mobile_login_with_metadata(&client, false, None, None, |_launch| async move {
         let actions = dispatch_app_open_url(
-            "org.hagency.hagency://oauth/callback?code=fixture-code&state=forged-state".into(),
+            "org.hagency.hagency:/oauth/callback?code=fixture-code&state=forged-state".into(),
         );
         assert!(actions.is_empty());
         Ok(())

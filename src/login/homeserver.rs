@@ -322,7 +322,7 @@ pub(crate) fn open_login_url(url: &str) -> Result<()> {
 }
 
 pub(crate) const MOBILE_OAUTH_CALLBACK_SCHEME: &str = "org.hagency.hagency";
-pub(crate) const MOBILE_OAUTH_REDIRECT_URI: &str = "org.hagency.hagency://oauth/callback";
+pub(crate) const MOBILE_OAUTH_REDIRECT_URI: &str = "org.hagency.hagency:/oauth/callback";
 #[cfg(any(test, target_os = "ios", target_os = "android"))]
 const MAX_MOBILE_OAUTH_CALLBACK_BYTES: usize = 8192;
 
@@ -553,7 +553,7 @@ pub(crate) fn mobile_oauth_client_metadata() -> Result<
                 redirect_uris: vec![Url::parse(MOBILE_OAUTH_REDIRECT_URI)?],
             }],
             Localized::new(
-                Url::parse("https://github.com/hagency-org/hagency-desktop")?,
+                Url::parse("https://hagency.org")?,
                 None,
             ),
         )
@@ -570,11 +570,11 @@ pub(crate) fn validate_mobile_oauth_callback_url(
     );
     let url = Url::parse(raw).map_err(|_| anyhow::anyhow!("Invalid OAuth callback URL"))?;
     if url.scheme() != MOBILE_OAUTH_CALLBACK_SCHEME
-        || url.host_str() != Some("oauth")
+        || url.host_str().is_some()
         || url.port().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
-        || url.path() != "/callback"
+        || url.path() != "/oauth/callback"
     {
         bail!("Unexpected OAuth callback destination");
     }
