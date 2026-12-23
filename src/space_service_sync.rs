@@ -60,6 +60,12 @@ pub enum SpaceRequest {
         space_id: OwnedRoomId,
         parent_chain: ParentChain,
     },
+    /// Reset and re-paginate a space's room list from the homeserver after a space membership change
+    /// (such as creating and linking a new room into that space).
+    RefreshChildren {
+        space_id: OwnedRoomId,
+        parent_chain: ParentChain,
+    },
     /// Get fully-detailed info about all children (rooms and subspaces) in this space.
     ///
     /// This is intended for cases when you need all info about subspaces and child rooms.
@@ -92,6 +98,8 @@ enum SpaceRoomListRequest {
     GetDetailedChildren,
     /// Paginate this space to get info about more of its children.
     Paginate,
+    /// Reset the pagination cursor and fetch the first page again.
+    Refresh,
     /// Re-subscribe to this space's subspaces, restarting any backend space sync tasks
     /// that may have stopped due to another space being left.
     ResubscribeSubspaces,
@@ -227,6 +235,12 @@ pub async fn space_service_loop(client: Client) -> anyhow::Result<()> {
                     let sender = get_or_spawn_space_room_list(&mut space_room_list_tasks, &space_id, &parent_chain).await;
                     if sender.send(SpaceRoomListRequest::GetChildren).is_err() {
                         error!("BUG: failed to send GetRooms request to space room list loop for space {space_id}");
+                    }
+                }
+                SpaceRequest::RefreshChildren { space_id, parent_chain } => {
+                    let sender = get_or_spawn_space_room_list(&mut space_room_list_tasks, &space_id, &parent_chain).await;
+                    if sender.send(SpaceRoomListRequest::Refresh).is_err() {
+                        error!("BUG: failed to send Refresh request to space room list loop for space {space_id}");
                     }
                 }
                 SpaceRequest::SubscribeToSpaceRoomList { space_id, parent_chain } => {
@@ -879,6 +893,10 @@ async fn space_room_list_loop(
                     });
                 }
                 SpaceRoomListRequest::Paginate => {
+                    paginate_once().await;
+                }
+                SpaceRoomListRequest::Refresh => {
+                    space_room_list.reset().await;
                     paginate_once().await;
                 }
                 SpaceRoomListRequest::ResubscribeSubspaces => {

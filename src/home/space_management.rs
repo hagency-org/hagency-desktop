@@ -183,7 +183,7 @@ pub(super) async fn may_encrypt(room: &Room) -> Result<bool> {
         && state.levels.user_can_send_state(room.own_user_id(), StateEventType::RoomEncryption))
 }
 
-async fn editable_space(client: &Client, id: &RoomId, event: StateEventType) -> Result<Room> {
+pub(super) async fn editable_space(client: &Client, id: &RoomId, event: StateEventType) -> Result<Room> {
     matrix_context::ensure_current(client)?;
     let room = client
         .get_room(id)
@@ -278,7 +278,7 @@ pub(crate) async fn link(client: &Client, parent: &RoomId, child: &RoomId, add: 
 
 // Only a current, successful project listing distinguishes ordinary spaces from
 // Agent spaces. A failed lookup must never silently skip room registration.
-fn project_for_space(projects: &serde_json::Value, parent: &RoomId) -> Result<Option<String>> {
+pub(super) fn project_for_space(projects: &serde_json::Value, parent: &RoomId) -> Result<Option<String>> {
     let rows = projects["projects"].as_array().ok_or_else(|| anyhow!(crate::i18n::tr("Space types could not be checked. Refresh before adding a room.")))?;
     let mut selected = None;
     for row in rows.iter().filter(|row| row["spaceId"] == parent.as_str()) {
@@ -534,7 +534,7 @@ fn suggested_folder(name: &str) -> String {
 /// A remote registration is display metadata. Its project ID and management
 /// operations belong to the registering homeserver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RemoteKind {
+pub(super) enum RemoteKind {
     Agent,
     Ordinary,
     Unknown,
@@ -564,7 +564,7 @@ async fn remote_kind(client: &Client, room: &RoomId) -> RemoteKind {
     }
 }
 
-async fn ensure_remote_ordinary(client: &Client, id: &RoomId) -> Result<()> {
+pub(super) async fn ensure_remote_ordinary(client: &Client, id: &RoomId) -> Result<()> {
     ensure!(
         remote_kind(client, id).await == RemoteKind::Ordinary,
         "Space types could not be checked. Refresh before adding a room."
@@ -578,7 +578,7 @@ fn ensure_creation_adoption(value:&serde_json::Value,room:&RoomId,space:bool,pro
     ensure!(valid,"The original room's registration could not be confirmed. Retry Finish setup for this room.");Ok(())
 }
 
-async fn finish_recorded_creation(client:&Client,intent:super::creation_journal::Intent)->Result<(String,Option<RoomNameId>,bool)> {
+pub(super) async fn finish_recorded_creation(client:&Client,intent:super::creation_journal::Intent)->Result<(String,Option<RoomNameId>,bool)> {
     let room=intent.room.clone().ok_or_else(||anyhow!("The original creation is not confirmed yet."))?;
     matrix_context::ensure_current(client)?;
     // The raw one-shot create request cannot install SDK room state. Allow sync
@@ -591,17 +591,17 @@ async fn finish_recorded_creation(client:&Client,intent:super::creation_journal:
 }
 
 #[derive(Clone, Debug)]
-struct SpaceChoice {
-    name: RoomNameId,
-    can_link: bool,
-    can_edit: bool,
-    topic: String,
-    project_id: Option<String>,
-    remote_kind: Option<RemoteKind>,
+pub(super) struct SpaceChoice {
+    pub(super) name: RoomNameId,
+    pub(super) can_link: bool,
+    pub(super) can_edit: bool,
+    pub(super) topic: String,
+    pub(super) project_id: Option<String>,
+    pub(super) remote_kind: Option<RemoteKind>,
 }
 
 impl SpaceChoice {
-    fn type_label(&self, projects_known: bool) -> &'static str {
+    pub(super) fn type_label(&self, projects_known: bool) -> &'static str {
         if self.project_id.is_some() || self.remote_kind == Some(RemoteKind::Agent) {
             "Agent space"
         } else if projects_known && self.can_register_rooms() {
@@ -611,19 +611,19 @@ impl SpaceChoice {
         }
     }
 
-    fn can_register_rooms(&self) -> bool {
+    pub(super) fn can_register_rooms(&self) -> bool {
         matches!(self.remote_kind, None | Some(RemoteKind::Ordinary))
     }
 }
 #[derive(Clone, Debug, Default)]
-struct Snapshot {
-    projects_known: bool,
+pub(super) struct Snapshot {
+    pub(super) projects_known: bool,
     can_register_project: bool,
     pending_folder: Option<String>,
     confirmed_folder: Option<String>,
     can_set_folder: bool,
     folder_conflict: bool,
-    spaces: Vec<SpaceChoice>,
+    pub(super) spaces: Vec<SpaceChoice>,
     rooms: Vec<RoomNameId>,
     children: HashSet<OwnedRoomId>,
     registered_rooms: Option<HashMap<OwnedRoomId, bool>>,
@@ -649,7 +649,7 @@ impl Snapshot {
     }
 }
 
-async fn snapshot(client: &Client, parent: Option<&OwnedRoomId>) -> Result<Snapshot> {
+pub(super) async fn snapshot(client: &Client, parent: Option<&OwnedRoomId>) -> Result<Snapshot> {
     matrix_context::ensure_current(client)?;
     let user = client.user_id().ok_or_else(|| anyhow!("Sign in first."))?;
     let mut data = Snapshot::default();

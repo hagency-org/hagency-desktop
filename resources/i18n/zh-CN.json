@@ -3848,5 +3848,21 @@
   "Created": "已创建",
   "Recreate": "重新创建",
   "Read standing room roles saved for your local agent on this device": "读取本机上为本地 Agent 保存的房间常驻角色",
-  "Edit or clear standing room roles saved for your local agent on this device": "编辑或清除本机上为本地 Agent 保存的房间常驻角色"
+  "Edit or clear standing room roles saved for your local agent on this device": "编辑或清除本机上为本地 Agent 保存的房间常驻角色",
+  "None (standalone room)": "无（独立聊天室）",
+  "Checking space…": "正在检查空间…",
+  "Checking space permissions and type…": "正在检查空间权限与类型…",
+  "Loading joined spaces…": "正在加载已加入的空间…",
+  "Rooms in an Agent space are private and connected for Agents automatically.": "Agent 空间中的聊天室默认为私密，并会自动关联以支持添加 Agent。",
+  "You do not have permission to add rooms to \"{space}\". Defaulted to a standalone room.": "你没有权限向“{space}”添加聊天室，已默认切回独立聊天室。",
+  "Ask a project manager on the home server to add rooms to this Agent space. Defaulted to a standalone room.": "请联系主服务器上的项目管理员向此 Agent 空间添加聊天室，已默认切回独立聊天室。",
+  "Space types could not be checked, so \"{space}\" could not be preselected. Defaulted to a standalone room.": "暂时无法确认空间类型，未能默认选中“{space}”，已切回独立聊天室。",
+  "\"{space}\" is currently unavailable for new rooms. Defaulted to a standalone room.": "“{space}”当前无法添加新聊天室，已默认切回独立聊天室。",
+  "Could not check space permissions for \"{space}\". Defaulted to a standalone room.": "无法检查“{space}”的空间权限，已默认切回独立聊天室。",
+  "Could not load joined spaces. You can still create a standalone room.": "无法加载已加入的空间，你仍可以创建独立聊天室。",
+  "Space types could not be checked right now; only standalone rooms are available.": "暂时无法检查空间类型，当前仅支持创建独立聊天室。",
+  "The space type changed. Reopen or refresh before creating the room.": "空间类型已变更，请重新打开弹窗后再创建聊天室。",
+  "Finishing setup…": "正在继续完成设置…",
+  "A saved creation needs review in Rooms and spaces before creating another room in a space.": "有一条未完成的创建记录需先在“房间与空间”中恢复核对，之后才能在空间中新建聊天室。",
+  "Open recovery": "前往恢复"
 }
