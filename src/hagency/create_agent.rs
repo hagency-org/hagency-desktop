@@ -9,7 +9,7 @@ use ::hagency::simple_agent::{DEFAULT_REASONING_EFFORT, Runtime, SimpleAgentSpec
 use serde_json::Value;
 
 /// Local harnesses in dialog order.
-const HARNESSES: [Runtime; 2] = [Runtime::Claude, Runtime::Codex];
+const HARNESSES: [Runtime; 3] = [Runtime::Claude, Runtime::Codex, Runtime::Antigravity];
 /// Thinking levels offered; each is the model profile's `reasoning_effort`.
 pub(crate) const THINKING: [&str; 3] = ["low", "medium", "high"];
 /// The server's Agent display-name limit (owned_agents `Create`).
@@ -50,6 +50,9 @@ fn probe_models(reply: &Value) -> Result<Vec<ModelChoice>, String> {
         return Err("local_provider_not_signed_in".into());
     }
     let models = parse_models(reply);
+    if models.is_empty() && reply["authenticated"] == false && reply["runtime"] == "antigravity" {
+        return Err("local_provider_not_signed_in".into());
+    }
     if models.is_empty() && reply["authenticated"] == false {
         return Err("provider_connection_required".into());
     }
@@ -84,7 +87,11 @@ pub(crate) fn failure_message(step: &str, code: &str) -> String {
     let hint = match code {
         "invalid_arguments" => "The request was refused as malformed; update Hagency or report this.",
         "device_setup_required" => "This Mac is not set up to run Agents yet; open the Agent's Hosting tab once.",
-        "provider_models_unavailable" | "provider_credential_unavailable" => "Sign in to Claude Code or Codex on this Mac, then try again.",
+        "local_provider_not_signed_in" | "provider_models_unavailable" | "provider_credential_unavailable" => "Sign in to Claude Code, Codex or Antigravity on this Mac, then try again.",
+        "antigravity_binary_unavailable" => "Antigravity is not installed or could not be started. Check the local agy installation.",
+        "antigravity_version_unsupported" => "Update Antigravity CLI to version 1.5.16 or newer, then retry.",
+        "antigravity_account_unavailable" => "Check your local Antigravity sign-in, then connect the account again.",
+        "provider_model_changed" => "Reopen this dialog and choose an available model.",
         "codex_version_unsupported" => "Update the Codex CLI to 0.167.0 or newer, or choose Claude.",
         "sign_in_required" | "matrix_oauth_sign_in_required" => "Sign in again, then retry.",
         "agent_name_taken" => "You already have an Agent with this name. Choose another name, or open that Agent from the Agents list.",
@@ -100,7 +107,12 @@ pub(crate) fn failure_message(step: &str, code: &str) -> String {
 }
 
 pub(crate) fn harness_label(runtime: &Runtime) -> &'static str {
-    if *runtime == Runtime::Claude { "Claude" } else { "Codex" }
+    match runtime {
+        Runtime::Claude => "Claude",
+        Runtime::Codex => "Codex",
+        Runtime::Antigravity => "Antigravity",
+        Runtime::OpenAiCompatible { .. } => "OpenAI-compatible",
+    }
 }
 /// "ann-claude": the owner's name and the harness, like the demo Agents.
 pub(crate) fn default_name(localpart: &str, runtime: &Runtime) -> String {
@@ -127,7 +139,7 @@ pub(crate) fn taken_names(reply: &Value) -> Vec<String> {
 #[derive(Default)]
 pub(crate) struct DialogState {
     /// Per `HARNESSES` entry: `None` while checking, then the models or the error code.
-    pub probes: [Option<Result<Vec<ModelChoice>, String>>; 2],
+    pub probes: [Option<Result<Vec<ModelChoice>, String>>; HARNESSES.len()],
     pub harness: usize,
     pub model: usize,
     pub thinking: usize,
@@ -182,6 +194,35 @@ impl DialogState {
     pub fn probe_commands() -> impl Iterator<Item = (usize, Runtime)> {
         HARNESSES.into_iter().enumerate()
     }
+    // The dropdown indexes only successful probes. Keep its selection by
+    // runtime when an earlier entry finishes after the user has made a choice.
+    pub fn record_probe(&mut self, index: usize, models: Result<Vec<ModelChoice>, String>) {
+        let previous = self.runtime();
+        self.probes[index] = Some(models);
+        if let Some(runtime) = previous {
+            self.harness = self.available().iter().position(|i| HARNESSES[*i] == runtime).unwrap_or(0);
+        } else {
+            self.reset_thinking();
+        }
+    }
+
+    pub fn efforts(&self) -> Vec<&str> {
+        if self.runtime() == Some(Runtime::Antigravity) {
+            return self.models().get(self.model).filter(|m| !m.efforts.is_empty())
+                .map(|m| m.efforts.iter().map(String::as_str).collect()).unwrap_or_else(|| vec!["none"]);
+        }
+        THINKING.to_vec()
+    }
+
+    pub fn reset_thinking(&mut self) {
+        let default = if self.runtime() == Some(Runtime::Antigravity) {
+            self.models().get(self.model).map(|m| m.default_effort.as_str()).unwrap_or("none")
+        } else {
+            DEFAULT_REASONING_EFFORT
+        };
+        self.thinking = self.efforts().iter().position(|e| *e == default).unwrap_or(0);
+    }
+
     /// Harnesses whose provider answered with at least one model, as indexes into `HARNESSES`.
     pub fn available(&self) -> Vec<usize> {
         (0..HARNESSES.len()).filter(|i| matches!(&self.probes[*i], Some(Ok(models)) if !models.is_empty())).collect()
@@ -206,13 +247,19 @@ impl DialogState {
             | "matrix_account_changed" | "matrix_account_changing" | "matrix_account_mismatch")) {
             return ("Cannot verify Hagency access", "Check your account and connection, then reopen this dialog.");
         }
-        let binary = |e: &str| matches!(e, "codex_binary_unavailable" | "claude_binary_unavailable");
+        if errors.clone().any(|e| e == "antigravity_version_unsupported") {
+            return ("Antigravity", "Update Antigravity CLI to version 1.5.16 or newer, then retry.");
+        }
+        if errors.clone().any(|e| e == "antigravity_account_unavailable") {
+            return ("Antigravity", "Check your local Antigravity sign-in, then connect the account again.");
+        }
+        let binary = |e: &str| matches!(e, "codex_binary_unavailable" | "claude_binary_unavailable" | "antigravity_binary_unavailable");
         if errors.clone().count() == self.probes.len() {
             if errors.clone().all(binary) {
-                return ("Local tools unavailable", "Check that Claude Code or Codex is installed and can run on this Mac.");
+                return ("Local tools unavailable", "Check that Claude Code, Codex or Antigravity is installed and can run on this Mac.");
             }
             if errors.all(|e| binary(e) || matches!(e, "local_provider_not_signed_in" | "local_codex_account_not_signed_in")) {
-                return ("No Claude Code or Codex login found", "Sign in on this Mac first: run `claude login` or `codex login` in a terminal, then reopen this dialog.");
+                return ("No Claude Code, Codex or Antigravity login found", "Sign in on this Mac first: run `claude login`, `codex login` or `agy login` in a terminal, then reopen this dialog.");
             }
         }
         ("No models available", "Check the local provider connection and model list, then reopen this dialog.")
@@ -233,7 +280,7 @@ impl DialogState {
         let choice = self.models().get(self.model).ok_or("Choose a model.")?;
         let mut spec = defaults(name, runtime);
         spec.model = Some(choice.model.clone());
-        spec.reasoning_effort = Some(effort_for(choice, THINKING[self.thinking.min(THINKING.len() - 1)]));
+        spec.reasoning_effort = Some(effort_for(choice, self.efforts().get(self.thinking).ok_or("Choose a model.")?));
         Ok(spec)
     }
 }

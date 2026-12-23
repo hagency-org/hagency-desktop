@@ -29,6 +29,8 @@ impl CommandExecutor for NativeOwner {
 pub enum Runtime {
     Codex,
     Claude,
+    #[serde(alias = "agy")]
+    Antigravity,
     /// Any OpenAI-compatible chat endpoint (vLLM, Ollama, a hosted key).
     /// Accepted by the config surface now; the runtime is not implemented yet.
     OpenAiCompatible { endpoint: String },
@@ -39,7 +41,8 @@ impl std::str::FromStr for Runtime {
         match value.to_ascii_lowercase().as_str() {
             "codex" => Ok(Self::Codex),
             "claude" | "claude-code" | "claude_code" => Ok(Self::Claude),
-            other => Err(format!("unknown runtime {other:?}; use codex or claude")),
+            "antigravity" | "agy" => Ok(Self::Antigravity),
+            other => Err(format!("unknown runtime {other:?}; use codex, claude or antigravity")),
         }
     }
 }
@@ -179,6 +182,8 @@ async fn connect_provider(
     let listed = step(exec, "models", models).await?;
     let models = listed["models"].as_array().cloned().unwrap_or_default();
     let chosen = match wanted {
+        Some(wanted) if *runtime == Runtime::Antigravity => models.iter()
+            .find(|m| m["model"] == wanted).cloned().ok_or_else(|| failure("provider_model_changed"))?,
         Some(wanted) => models.iter().find(|m| m["model"] == wanted).cloned().unwrap_or(json!({"model":wanted})),
         None => models.first().cloned().ok_or_else(|| failure("provider_models_unavailable"))?,
     };
@@ -196,6 +201,7 @@ pub fn provider_command(runtime: &Runtime, action: ProviderAction) -> Option<Com
     match runtime {
         Runtime::Codex => Some(Command::Provider { action }),
         Runtime::Claude => Some(Command::RuntimeProvider { runtime: "claude".into(), action }),
+        Runtime::Antigravity => Some(Command::RuntimeProvider { runtime: "antigravity".into(), action }),
         Runtime::OpenAiCompatible { .. } => None,
     }
 }

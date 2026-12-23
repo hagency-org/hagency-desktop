@@ -10,6 +10,10 @@ impl CommandExecutor for Recorder {
             Command::Projects => json!({"projects":[{"id":"p1","spaceId":"!s:x","active":true}]}),
             Command::Agents => json!({"agents":[]}),
             Command::CreateAgent { .. } => json!({"creation":{"agent":{"id":"a1","puppetMxid":"@_hagency_agt_1:x"}},"commandState":"active"}),
+            Command::RuntimeProvider { action: ProviderAction::UseLocal, runtime } if runtime == "antigravity" =>
+                json!({"credentialRef":"antigravity-managed:shared-home:1"}),
+            Command::RuntimeProvider { action: ProviderAction::Models, runtime } if runtime == "antigravity" =>
+                json!({"models":[{"model":"gemini"}]}),
             Command::RuntimeProvider { action: ProviderAction::UseLocal, .. } => json!({"credentialRef":"claude-managed:1"}),
             Command::RuntimeProvider { action: ProviderAction::Models, .. } => json!({"models":[{"model":"sonnet"},{"model":"opus"}]}),
             Command::Local { action: LocalAction::AgentModel, .. } => json!({"modelProfile":null}),
@@ -52,4 +56,20 @@ fn provider_commands_follow_the_runtime() {
     assert!(matches!(provider_command(&Runtime::Codex, ProviderAction::Models), Some(Command::Provider { action: ProviderAction::Models })));
     assert!(matches!(provider_command(&Runtime::Claude, ProviderAction::Status), Some(Command::RuntimeProvider { runtime, .. }) if runtime == "claude"));
     assert!(provider_command(&Runtime::OpenAiCompatible { endpoint: "http://x".into() }, ProviderAction::Models).is_none());
+}
+
+#[tokio::test]
+async fn antigravity_connects_and_saves_its_own_model_and_credential() {
+    let mut chosen = spec(Some("gemini"), Some("none"));
+    chosen.runtime = "agy".parse().unwrap();
+    assert_eq!(chosen.runtime, Runtime::Antigravity);
+    assert_eq!(serde_json::to_value(&chosen.runtime).unwrap(), "antigravity");
+    let profile = saved_profile(&chosen).await;
+    assert_eq!(profile["credential_ref"], "antigravity-managed:shared-home:1");
+    assert_eq!(profile["model"], "gemini");
+    assert_eq!(profile["reasoning_effort"], "none");
+
+    let recorder = Recorder(Mutex::new(vec![]));
+    let error = connect_provider(&recorder, &chosen.runtime, Some("removed")).await.unwrap_err();
+    assert_eq!(error.code, "provider_model_changed");
 }

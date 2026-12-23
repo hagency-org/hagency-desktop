@@ -15,7 +15,7 @@ fn codex_models() -> Value {
 fn ready(claude: Option<Value>, codex: Option<Value>) -> DialogState {
     let mut state = DialogState::new(|runtime| default_name("ann", runtime));
     let probe = |reply: Option<Value>| Some(reply.map(|r| parse_models(&r)).ok_or_else(|| "local_provider_not_signed_in".to_owned()));
-    state.probes = [probe(claude), probe(codex)];
+    state.probes = [probe(claude), probe(codex), probe(None)];
     state
 }
 
@@ -188,9 +188,9 @@ fn a_taken_name_says_what_to_do() {
 #[test]
 fn model_probe_preserves_account_errors_and_never_exposes_raw_details() {
     let mut state = ready(None, None);
-    assert_eq!(state.unavailable().0, "No Claude Code or Codex login found");
+    assert_eq!(state.unavailable().0, "No Claude Code, Codex or Antigravity login found");
     for code in ["native_resume_revoked", "native_resume_missing"] {
-        for index in 0..2 {
+        for index in 0..HARNESSES.len() {
             let mut denied = ready(None, None);
             denied.probes[index] = Some(Err(code.into()));
             assert_eq!(denied.unavailable().0, "Hagency authorization required");
@@ -204,12 +204,52 @@ fn model_probe_preserves_account_errors_and_never_exposes_raw_details() {
     state.probes[1] = Some(Err("private detail".into()));
     assert_eq!(state.unavailable().0, "No models available");
     assert!(!state.unavailable().1.contains("private detail"));
-    state.probes = [Some(Err("claude_binary_unavailable".into())), Some(Err("codex_binary_unavailable".into()))];
+    state.probes = [Some(Err("claude_binary_unavailable".into())), Some(Err("codex_binary_unavailable".into())), Some(Err("antigravity_binary_unavailable".into()))];
     assert_eq!(state.unavailable().0, "Local tools unavailable");
     state.probes[1] = Some(probe_models(&json!({"models":[]})));
     assert_eq!(state.unavailable().0, "No models available");
     state.probes[1] = Some(probe_models(&json!({"state":"signed_out","models":[{"model":"cached"}]})));
-    assert_eq!(state.unavailable().0, "No Claude Code or Codex login found");
+    assert_eq!(state.unavailable().0, "No Claude Code, Codex or Antigravity login found");
     state.probes[1] = Some(probe_models(&codex_models()));
     assert_eq!(state.runtime(), Some(Runtime::Codex));
+}
+
+#[test]
+fn antigravity_preserves_the_selected_model_and_effort_across_late_probes() {
+    let mut state = DialogState::new(|r| default_name("ann", r));
+    let before = state.name_runtime();
+    let reply = json!({"runtime":"antigravity","models":[
+        {"model":"fast","supportedReasoningEfforts":[{"reasoningEffort":"none"}]},
+        {"model":"pro","isDefault":true,"defaultReasoningEffort":"high",
+         "supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"},{"reasoningEffort":"max"}]}
+    ]});
+    state.record_probe(2, probe_models(&reply));
+    assert!(state.harness_changed("ann", &before));
+    assert_eq!(state.name, "ann-antigravity");
+    assert_eq!(state.efforts(), vec!["low", "high", "max"]);
+    assert_eq!(state.thinking, 1);
+    state.thinking = 2;
+    state.record_probe(1, probe_models(&codex_models()));
+    state.record_probe(0, probe_models(&claude_models()));
+    assert!(!state.checking());
+    assert_eq!(state.available(), vec![0, 1, 2]);
+    let spec = state.spec(default_spec).unwrap();
+    assert_eq!(spec.runtime, Runtime::Antigravity);
+    assert_eq!(spec.model.as_deref(), Some("pro"));
+    assert_eq!(spec.reasoning_effort.as_deref(), Some("max"));
+    state.model = 1;
+    state.reset_thinking();
+    assert_eq!(state.efforts(), vec!["none"]);
+    assert_eq!(state.spec(default_spec).unwrap().reasoning_effort.as_deref(), Some("none"));
+}
+
+#[test]
+fn signed_out_antigravity_does_not_hide_usable_codex() {
+    let mut state = ready(None, Some(codex_models()));
+    let reply = json!({"runtime":"antigravity","authenticated":false,"models":[]});
+    state.record_probe(2, probe_models(&reply));
+    assert_eq!(state.available(), vec![1]);
+    assert_eq!(state.runtime(), Some(Runtime::Codex));
+    state.record_probe(1, Err("codex_binary_unavailable".into()));
+    assert!(state.unavailable().1.contains("agy login"));
 }
