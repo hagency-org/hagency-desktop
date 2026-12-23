@@ -1026,6 +1026,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, E: AsyncRead + Unpin> SessionD
                 }
                 if !self.settings.room_history { return Err(Error::UnsupportedRequest); }
                 let mut call = super::RoomHistoryCall::parse(id.clone(), &params)?;
+                if !self.settings.room_files && matches!(call.operation,crate::room_tools::RoomOperation::Post(_)){return Err(Error::UnsupportedRequest);}
                 call.root = self.state.thread.as_deref() == Some(call.thread.as_str())
                     && self.state.turn.as_deref() == Some(call.turn.as_str());
                 if !self.history_pending.insert(id) {

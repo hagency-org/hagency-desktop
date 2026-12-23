@@ -349,3 +349,30 @@ fn card_renders_its_states_for_each_viewer() {
     card.sync(&mut cx);
     assert!(!card.view.visible(), "a message without a proposal stays a plain notice");
 }
+
+#[test]
+fn targeted_cards_preserve_pins_require_current_revision_and_archive() {
+    let old=entry("p1","old",true,7);
+    let mut content=room_memory::proposal_content("p1","revised","correction","$event","Helper");
+    let p=&mut content[room_memory::MEMORY_PROPOSAL_KEY];
+    p["base_rev"]=json!(7);
+    p["replaces_id"]=json!("p1");
+    p["proposal_id"]=json!("mp_a");
+    for storage in [Storage::State,Storage::Timeline] {
+        for action in ["upsert","archive"]{
+            content[room_memory::MEMORY_PROPOSAL_KEY]["action"]=json!(action);
+            let card=parse_proposal(&content).unwrap();
+            let target=standing(&card,std::slice::from_ref(&old),&Default::default());
+            assert!(accept_plan(&card,target,GUEST,&levels(),storage).is_err());
+            assert_eq!(standing(&card,&[entry("p1","stale",false,9)],&Default::default()),Standing::Different);
+            let w=accept_plan(&card,target,ADMIN,&levels(),storage).unwrap();
+            assert_eq!(w.content["rev"],8);
+            let entries=match storage{
+                Storage::State=>room_memory::reduce(&[state_event(&w)]),
+                Storage::Timeline=>reduce_timeline(&scan(vec![timeline_event(&w,ADMIN)]),&levels()).entries,
+            };
+            if action=="archive"{assert!(entries.is_empty());assert_eq!(w.content["deleted"],true);}
+            else{assert!(entries[0].pinned);assert_eq!(entries[0].text,"revised");}
+        }
+    }
+}

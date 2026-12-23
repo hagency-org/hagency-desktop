@@ -124,6 +124,7 @@ pub(super) struct Host {
     /// The account this Agent runs for. Empty where the host was not told:
     /// the room's standing role is then neither read nor saved.
     owner: String,
+    silent:Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 impl Host {
     pub(super) fn new(
@@ -162,10 +163,14 @@ impl Host {
             records,
             namespace,
             state: None,
-            owner: String::new(),
+            owner: String::new(), silent:None,
         })
     }
     /// The role tools tell the owner's request from another member's.
+    pub(super) fn wakeup(mut self,flag:Arc<std::sync::atomic::AtomicBool>)->Self{
+        self.silent=Some(flag);
+        self
+    }
     pub(super) fn for_owner(mut self, owner: &str) -> Self {
         self.owner = owner.into();
         self
@@ -321,6 +326,14 @@ impl Host {
         if let RoomOperation::Invalid{tool,reason}=operation {
             return RoomReply::new(json!({"error":"invalid_arguments","tool":tool,"reason":reason}).to_string(),true).unwrap_or_else(|_| RoomReply::unavailable());
         }
+        if let RoomOperation::Timer(hagency_runtime::room_tools::RoomTimerOperation::Silence{reason})=operation {
+            let response=if let Some(flag)=&self.silent {
+                tracing::info!(reason=?reason,"Suppressing the final self-started report");
+                flag.store(true,std::sync::atomic::Ordering::Release);
+                json!({"status":"silent"})
+            }else{json!({"error":"not_a_wakeup_turn","reason":"Only self-started turns may suppress the final report"})};
+            return RoomReply::new(response.to_string(),self.silent.is_none()).unwrap_or_else(|_|RoomReply::unavailable());
+        }
         if let RoomOperation::Timer(operation) = operation {
             // The host keeps a timer for the conversation of the run this
             // call belongs to. Setting one sends nothing and reads nothing
@@ -364,7 +377,7 @@ impl Host {
         };
         let text = match operation {
             RoomOperation::Timer(_) | RoomOperation::Role(_) => return RoomReply::unavailable(),
-            RoomOperation::Invalid{..} | RoomOperation::Awareness(_) => {
+            RoomOperation::Invalid{..} | RoomOperation::Awareness(_) | RoomOperation::Post(_) => {
                 let key=context.filter(|v|!v.is_root()).map(|v|(v.thread_id(),v.turn_id()));
                 state.history.extra(operation,key).await
             }

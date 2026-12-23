@@ -731,6 +731,7 @@ fn owner_decides_on_peer_word(operation: Option<&hagency_runtime::room_tools::Ro
         room_tools::{RoomOperation, RoomRoleOperation, RoomTimerOperation},
     };
     match operation {
+        Some(RoomOperation::Post(_))=>true,
         Some(RoomOperation::Timer(timer)) => {
             !matches!(timer, RoomTimerOperation::ListWakeups {} | RoomTimerOperation::Invalid { .. })
         }

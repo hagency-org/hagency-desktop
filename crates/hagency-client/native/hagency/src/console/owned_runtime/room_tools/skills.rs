@@ -50,18 +50,26 @@ pub(super) async fn handle<I: SkillIo>(io: &I, operation: &SkillOperation) -> St
     match operation {
         SkillOperation::Directory {offset} => skills::directory(&current(&room), *offset),
         SkillOperation::Read { name, offset } => skills::render_read(&current(&room), name, *offset),
-        SkillOperation::Propose { skill, reason } => {
-            let edit = current(&room).iter().any(|s| s.name == skill.name);
-            propose(io, skill, reason, edit).await
+        SkillOperation::Propose { skill, reason,archive } => {
+            let base=current(&room).iter().find(|s|s.name==skill.name).map(|s|s.rev);
+            if *archive && base.is_none(){return json!({"error":"invalid_arguments","tool":"skill_propose","reason":"Choose an existing skill name from skill_read"}).to_string()}
+            propose(io, skill, reason, base,*archive).await
         }
     }
 }
 
-async fn propose<I: SkillIo>(io: &I, skill: &Skill, reason: &str, edit: bool) -> String {
+async fn propose<I: SkillIo>(io: &I, skill: &Skill, reason: &str, base: Option<u64>,archive:bool) -> String {
+    let edit=base.is_some();
     let (dispatch, event, agent) = io.identity();
     let digest = format!("{:x}", Sha256::digest(format!("{dispatch}\0{}\0{}", skill.name, skill.body)));
+    let digest=if archive{format!("{:x}",Sha256::digest(format!("archive:{base:?}:{digest}")))}else{digest};
     let id = format!("sk_{}", &digest[..16]);
-    let content = skills::proposal::proposal_content(&id, skill, reason, event, agent, edit);
+    let mut content = skills::proposal::proposal_content(&id, skill, reason, event, agent, edit);
+    if archive{
+        content[skills::SKILL_PROPOSAL_KEY]["action"]=json!("archive");
+        content[skills::SKILL_PROPOSAL_KEY]["base_rev"]=json!(base);
+        content["body"]=json!(format!("Archive team skill {}: {reason}",skill.name));
+    }
     match io.post(&format!("hagency_skill_{}", &digest[..24]), content).await {
         Ok(event_id) => json!({"status":"proposed","proposal_id":id,"event_id":event_id,"edit":edit,
             "note":"Not saved yet: a person with enough power level must accept the card."})

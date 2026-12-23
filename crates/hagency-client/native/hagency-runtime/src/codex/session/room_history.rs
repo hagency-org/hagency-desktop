@@ -33,7 +33,7 @@ impl RoomHistoryCall {
             return Err(Error::UnsupportedRequest);
         }
         valid_id(params["callId"].as_str().ok_or(Error::Malformed)?)?;
-        let operation=crate::room_tools::RoomTools::history().with_shared_reads()
+        let operation=crate::room_tools::RoomTools::history_and_files().with_shared_reads()
             .parse(params["tool"].as_str().ok_or(Error::Malformed)?, &params["arguments"]).map_err(|_|Error::Malformed)?;
         let cursor=match &operation {crate::room_tools::RoomOperation::History{cursor}=>cursor.clone(),_=>None};
         let thread = params["threadId"].as_str().ok_or(Error::Scope)?;
@@ -51,8 +51,10 @@ impl RoomHistoryCall {
     }
 }
 
-pub(super) fn definitions() -> Vec<Value> {
-    crate::room_tools::RoomTools::history().with_shared_reads().definitions().into_iter().map(|mut tool|{
+pub(super) fn definitions(files:bool) -> Vec<Value> {
+    use crate::room_tools::{RoomTools,ROOM_FILE_TOOLS};
+    let tools=if files{RoomTools::history_and_files()}else{RoomTools::history()};
+    tools.with_shared_reads().definitions().into_iter().filter(|d|!ROOM_FILE_TOOLS.contains(&d["name"].as_str().unwrap())).map(|mut tool|{
         tool.as_object_mut().unwrap().remove("annotations");
         tool["type"]="function".into();
         tool

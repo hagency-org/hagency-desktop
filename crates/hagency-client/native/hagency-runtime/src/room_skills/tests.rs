@@ -103,7 +103,7 @@ fn skill_read_pages_a_full_body_within_the_result_budget() {
 fn propose_then_accept_writes_the_next_revision_only_for_the_privileged() {
     let tools = RoomTools::history_and_files().with_skills();
     let args = json!({"name":"release","description":"Cut a release","body_md":"1. cargo test\n2. tag","reason":"we did this twice"});
-    let Ok(RoomOperation::Skill(SkillOperation::Propose { skill: proposed, reason })) = tools.parse(SKILL_PROPOSE_TOOL, &args) else { panic!() };
+    let Ok(RoomOperation::Skill(SkillOperation::Propose { skill: proposed, reason, .. })) = tools.parse(SKILL_PROPOSE_TOOL, &args) else { panic!() };
     for bad in [json!({"name":"release"}), json!({"name":"Bad","description":"d","body_md":"b","reason":"r"}),
         json!({"name":"a","description":"d","body_md":"b","reason":"r","rev":5})] {
         assert!(matches!(tools.parse(SKILL_PROPOSE_TOOL, &bad), Ok(RoomOperation::Invalid { .. })), "{bad}");

@@ -119,6 +119,7 @@ pub fn submit(room_id: &RoomId, subject: &str, plan: Planner) {
 
 async fn run(client: &matrix_sdk::Client, room_id: &RoomId, plan: Planner) -> Result<Option<Loaded>, String> {
     let loaded = io::load(client, room_id).await?;
+    // An acceptance can revise or archive an entry. Always plan against this fresh snapshot.
     let write = plan(&loaded).map_err(|error| crate::i18n::tr(error.message()).to_owned())?;
     io::send(client, room_id, loaded.storage, &write).await?;
     Ok(io::load(client, room_id).await.ok())

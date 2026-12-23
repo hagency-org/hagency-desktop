@@ -14,6 +14,7 @@ pub(super) struct Turn {
     thread: Option<String>,
     pages: HashMap<String, Continuation>,
     serial: u64,
+    reactions: HashMap<String, Option<String>>,
 }
 struct Continuation {
     root: String,
@@ -44,6 +45,32 @@ impl<S: HistoryIo> Reader<S> {
         };
         let request = &self.extra.requester;
         let query = match op {
+            RoomOperation::Post(hagency_runtime::room_tools::Post::ReactToMessage {
+                event_id,
+                emoji,
+            }) => {
+                use sha2::{Digest, Sha256};
+                let target = event_id.as_deref().unwrap_or(&self.anchor);
+                let txn = format!(
+                    "{:x}",
+                    Sha256::digest(format!("{}\0{target}\0{emoji}", self.extra.dispatch))
+                );
+                if let Some(Some(id)) = self.extra.reactions.get(&txn) {
+                    return json!({"event_id":id}).to_string();
+                }
+                if self.extra.reactions.len() >= 3 && !self.extra.reactions.contains_key(&txn) {
+                    return json!({"error":"reaction_limit","limit":3}).to_string();
+                }
+                if !device.message_target(&self.room, target).await {
+                    return bad("Use a readable message event_id in this room");
+                }
+                self.extra.reactions.insert(txn.clone(), None);
+                let Ok(id) = device.react(&self.room, target, emoji, &txn).await else {
+                    return json!({"error":"reaction_outcome_unknown","reason":"Retry only the same target and emoji"}).to_string();
+                };
+                self.extra.reactions.insert(txn, Some(id.clone()));
+                return json!({"event_id":id}).to_string();
+            }
             RoomOperation::Memory(MemoryOperation::List) => {
                 return device
                     .memory_room(&self.room)
@@ -107,7 +134,9 @@ impl<S: HistoryIo> Reader<S> {
             if thread {
                 root = root.or_else(|| self.extra.thread.clone());
                 if root.is_none() {
-                    return bad("No current thread. Provide event_id of a thread root in this room");
+                    return bad(
+                        "No current thread. Provide event_id of a thread root in this room",
+                    );
                 }
             }
             HistoryBatch {
@@ -147,8 +176,9 @@ impl<S: HistoryIo> Reader<S> {
                 }
             }
             self.documents.describe(&mut message);
-            if message.to_string().len()+200>cap {
-                message=json!({"eventId":message["eventId"],"status":"too_large","truncated":true});
+            if message.to_string().len() + 200 > cap {
+                message =
+                    json!({"eventId":message["eventId"],"status":"too_large","truncated":true});
             }
             if !rest.is_empty() || result.to_string().len() + message.to_string().len() + 100 > cap
             {

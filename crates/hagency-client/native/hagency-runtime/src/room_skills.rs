@@ -39,7 +39,7 @@ pub struct Skill {
 pub enum SkillOperation {
     Directory { offset: usize },
     Read { name: String, offset: usize },
-    Propose { skill: Skill, reason: String },
+    Propose { skill: Skill, reason: String, archive:bool },
 }
 impl SkillOperation {
     pub fn name(&self) -> &'static str {

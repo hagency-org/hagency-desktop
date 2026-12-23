@@ -205,3 +205,47 @@ impl AgentDevice {
         Ok(batch)
     }
 }
+
+impl AgentDevice {
+    pub(in crate::console) async fn message_target(&self, id: &str, target: &str) -> bool {
+        let (Ok(room_id), Ok(event_id)) =
+            (OwnedRoomId::try_from(id), OwnedEventId::try_from(target))
+        else {
+            return false;
+        };
+        let Some(room) = self.client.get_room(&room_id) else {
+            return false;
+        };
+        let Ok(security) = room.latest_encryption_state().await else {
+            return false;
+        };
+        let Ok(event) = room.event(&event_id, None).await else {
+            return false;
+        };
+        !security.is_unknown()
+            && event.kind.parse_event_id().as_ref() == Some(&event_id)
+            && record(&event, security.is_encrypted(), id)
+                .is_some_and(|v| v.get("messageType").is_some())
+    }
+    pub(in crate::console) async fn react(
+        &self,
+        id: &str,
+        target: &str,
+        emoji: &str,
+        txn: &str,
+    ) -> Result<String, RuntimeError> {
+        let room = self
+            .client
+            .get_room(&OwnedRoomId::try_from(id).map_err(|_| RuntimeError::Request)?)
+            .ok_or(RuntimeError::Transport)?;
+        let txn: OwnedTransactionId = txn.into();
+        room.send_raw(
+            "m.reaction",
+            json!({"m.relates_to":{"rel_type":"m.annotation","event_id":target,"key":emoji}}),
+        )
+        .with_transaction_id(&txn)
+        .await
+        .map(|sent| sent.response.event_id.to_string())
+        .map_err(|_| RuntimeError::Transport)
+    }
+}

@@ -325,8 +325,9 @@ pub(super) async fn run<T: Transport>(
         execution: anchor.execution.clone(),
         cancel: cancel.clone(),
     });
+    let silent=Arc::new(std::sync::atomic::AtomicBool::new(false));
     let room_bridge = match (
-        room_tools::Host::new(gate, config, &config.profile.cwd).map(|host| host.for_owner(owner)),
+        room_tools::Host::new(gate, config, &config.profile.cwd).map(|host| host.for_owner(owner).wakeup(silent.clone())),
         hagency_agent_local::room_tools::room_queue(&scope, &turn),
     ) {
         (Ok(room_host), Ok((channel, room_receiver))) => {
@@ -450,7 +451,7 @@ pub(super) async fn run<T: Transport>(
     };
     // The final answer of a requested turn is its reply. Here nobody waits
     // for a reply: the answer is the last report of the turn.
-    if let Some(completed) = &completed {
+    if let Some(completed) = &completed && !silent.load(std::sync::atomic::Ordering::Acquire) {
         let report_text = if !completed.text.is_empty() {
             Some(std::borrow::Cow::Borrowed(completed.text.as_str()))
         } else if !completed.denied_tools.is_empty() {

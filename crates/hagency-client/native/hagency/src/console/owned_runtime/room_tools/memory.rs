@@ -88,15 +88,29 @@ pub(super) async fn handle<I: MemoryIo>(io: &I, operation: &MemoryOperation) -> 
     };
     match operation {
         MemoryOperation::List => list(&room),
-        MemoryOperation::Propose { text, reason } => propose(io, text, reason).await,
+        MemoryOperation::Propose { text, reason,replaces_id,archive } => {
+            let current=entries(&room).0;
+            let target=current.iter().find(|e|Some(&e.id)==replaces_id.as_ref());
+            if replaces_id.is_some() && target.is_none(){return json!({"error":"invalid_arguments","tool":"memory_propose","reason":"Choose an existing id from memory_list"}).to_string()}
+            propose(io,text,reason,target,*archive).await
+        }
     }
 }
 
-async fn propose<I: MemoryIo>(io: &I, text: &str, reason: &str) -> String {
+async fn propose<I: MemoryIo>(io: &I, text: &str, reason: &str,target:Option<&Entry>,archive:bool) -> String {
     let (dispatch, event, agent) = io.identity();
-    let digest = format!("{:x}", Sha256::digest(format!("{dispatch}\0{text}")));
-    let id = format!("mem_{}", &digest[..16]);
-    let content = memory::proposal_content(&id, text, reason, event, agent);
+    let key=target.map_or_else(||format!("{dispatch}\0{text}"),|e|format!("{dispatch}\0{}\0{}\0{archive}\0{text}",e.id,e.rev));
+    let digest = format!("{:x}", Sha256::digest(key));
+    let id = target.map_or_else(||format!("mem_{}", &digest[..16]),|e|e.id.clone());
+    let mut content = memory::proposal_content(&id, text, reason, event, agent);
+    if let Some(entry)=target{
+        let p=&mut content[memory::MEMORY_PROPOSAL_KEY];
+        p["replaces_id"]=json!(id);
+        p["base_rev"]=entry.rev.into();
+        p["action"]=json!(if archive{"archive"}else{"upsert"});
+        p["proposal_id"]=json!(format!("mp_{}",&digest[..16]));
+        content["body"]=json!(format!("{} memory {id}: {text}\nReason: {reason}",if archive{"Archive"}else{"Revise"}));
+    }
     match io.post(&format!("hagency_memory_{}", &digest[..24]), content).await {
         Ok(event_id) => json!({"status":"proposed","entry_id":id,"event_id":event_id,
             "note":"Not saved yet: a person with enough power level must accept the card."})

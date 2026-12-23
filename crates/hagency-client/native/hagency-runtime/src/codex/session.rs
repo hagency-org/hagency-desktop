@@ -281,7 +281,7 @@ impl Settings {
         // Resume restores the native thread's persisted tool definitions.
         // The native resume protocol does not accept dynamicTools.
         if self.room_history && resume.is_none() {
-            params["dynamicTools"] = json!(room_history::definitions());
+            params["dynamicTools"] = json!(room_history::definitions(self.room_files));
             // Keep the model's own compaction point. A fixed 24,000-token limit
             // left only a few thousand tokens above the instructions, so every
             // step compacted away the last tool results and the Agent searched

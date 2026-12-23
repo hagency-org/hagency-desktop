@@ -107,13 +107,23 @@ pub fn plan_write(change: &Change, current: Option<&Entry>, id: &str, me: &str, 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Proposal {
     pub entry: Entry,
+    pub archive:bool,
+    pub base_rev:Option<u64>,
+    pub card_id:String,
     pub reason: String,
 }
 /// Parses a message's raw content. `None` means a plain notice.
 pub fn parse_proposal(content: &Value) -> Option<Proposal> {
     let entry = room_memory::proposal_from_content(content)?;
     let reason = tidy(content.get(MEMORY_PROPOSAL_KEY)?["reason"].as_str().unwrap_or_default());
-    Some(Proposal { entry, reason: reason.chars().take(MEMORY_REASON_BYTES).collect() })
+    let p=&content[MEMORY_PROPOSAL_KEY];
+    let archive=p["action"]=="archive";
+    let base_rev=if !p["replaces_id"].is_null(){
+        if p["replaces_id"]!=entry.id || reason.is_empty(){return None}
+        Some(p["base_rev"].as_u64()?)
+    }else{None};
+    let card_id=if base_rev.is_some(){p["proposal_id"].as_str().filter(|id|!id.is_empty() && id.len()<=64)?.to_owned()}else{entry.id.clone()};
+    Some(Proposal { entry,archive,base_rev,card_id, reason: reason.chars().take(MEMORY_REASON_BYTES).collect() })
 }
 
 /// A proposal from the event that carried it. Only a Hagency Agent on the
@@ -151,6 +161,7 @@ pub fn trusted_proposal(content: &Value, sender: &str, room: &str) -> Option<Pro
 /// Where a proposal's id stands in the room's memory right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Standing {
+    Target {rev:u64,pinned:bool},
     /// Never in memory: Accept adds it.
     Absent,
     /// In memory with the proposed text: accepted already.
@@ -163,7 +174,10 @@ pub enum Standing {
 pub fn standing(proposal: &Proposal, entries: &[Entry], retired: &BTreeSet<String>) -> Standing {
     match entries.iter().find(|e| e.id == proposal.entry.id) {
         Some(entry) if entry.text == proposal.entry.text => Standing::Same,
+        Some(entry) if proposal.base_rev==Some(entry.rev)=>Standing::Target{rev:entry.rev,pinned:entry.pinned},
         Some(_) => Standing::Different,
+        None if proposal.archive && retired.contains(&proposal.entry.id)=>Standing::Same,
+        None if proposal.base_rev.is_some()=>Standing::Deleted,
         None if retired.contains(&proposal.entry.id) => Standing::Deleted,
         None => Standing::Absent,
     }
@@ -174,12 +188,24 @@ pub fn retired<'a>(seen: impl Iterator<Item = &'a str>, entries: &[Entry]) -> BT
     seen.filter(|id| !entries.iter().any(|e| e.id == *id)).map(str::to_owned).collect()
 }
 
-/// The write Accept sends: a new entry at revision 1. Accept never replaces an
-/// entry someone edited since, nor revives one someone deleted; an entry that
-/// already holds the proposed text has nothing to add.
+/// Accept only the revision observed when the proposal was made.
 pub fn accept_plan(proposal: &Proposal, standing: Standing, me: &str, levels: &PowerLevels, storage: Storage) -> Result<Write, WriteError> {
     match standing {
-        Standing::Absent => {}
+        Standing::Target{rev,pinned} if proposal.base_rev==Some(rev)=>{
+            let mut entry=proposal.entry.clone();
+            entry.pinned=pinned;
+            entry.rev=rev.checked_add(1).ok_or(WriteError::Changed)?;
+            let mut content=room_memory::accept(&entry,me,levels,storage,entry.rev)?;
+            if proposal.archive{
+                content=match storage{
+                    Storage::State=>json!({"deleted":true,"rev":entry.rev}),
+                    Storage::Timeline=>revision_content(&entry,true)
+                };
+            }
+            return Ok(Write{delivery:delivery(storage,&entry.id),content})
+        }
+        Standing::Absent if proposal.base_rev.is_none() && !proposal.archive=>{}
+        Standing::Target{..}|Standing::Absent=>return Err(WriteError::Changed),
         Standing::Same | Standing::Different => return Err(WriteError::Changed),
         Standing::Deleted => return Err(WriteError::Removed),
     }

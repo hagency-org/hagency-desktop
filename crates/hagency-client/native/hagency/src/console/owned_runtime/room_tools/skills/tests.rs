@@ -95,7 +95,7 @@ async fn proposed_skill_is_a_card_until_accepted_then_indexed_and_readable() {
     use hagency_runtime::room_skills::proposal;
     for encrypted in [false, true] {
         let room = FakeRoom::new(encrypted);
-        let propose = |body: &str| SkillOperation::Propose { skill: skill("release", body, 0), reason: "did it twice".into() };
+        let propose = |body: &str| SkillOperation::Propose { archive:false,skill: skill("release", body, 0), reason: "did it twice".into() };
         let reply: Value = serde_json::from_str(&handle(&room, &propose("1. test\n2. tag")).await).unwrap();
         assert_eq!((reply["status"].as_str(), reply["edit"].as_bool()), (Some("proposed"), Some(false)));
         assert!(index(&room).await.is_none(), "a proposal alone writes nothing");

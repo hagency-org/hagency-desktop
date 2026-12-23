@@ -573,6 +573,7 @@ async fn serve_room(
             _=pending.closed()=>continue,
             result=tokio::time::timeout(Duration::from_secs(60),async{
                 if live.check_held().await.is_err(){return RoomReply::unavailable();}
+                if matches!(operation,RoomOperation::Post(_)) && files.is_none(){return RoomReply::unavailable();}
                 if !offered_to_shared_run(&operation){return RoomReply::unavailable();}
                 let Some(history)=history.as_mut()else{return RoomReply::unavailable()};
                 let text=match &operation{
