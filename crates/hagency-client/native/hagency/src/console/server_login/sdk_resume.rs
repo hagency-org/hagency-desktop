@@ -33,6 +33,7 @@ pub(super) struct Record {
 pub(super) struct Journal {
     path: Option<PathBuf>,
     scope: String,
+    version: u8,
     record: std::sync::Mutex<Option<Record>>,
 }
 pub(super) enum Resume {
@@ -48,28 +49,102 @@ fn token(value: &str) -> bool {
 fn field(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
 }
+fn is_ascii_uuid(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(idx, b)| match idx {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+/// iOS rotates the `<UUID>` segment of `.../Containers/Data/Application/<UUID>/...`
+/// whenever an app is reinstalled or updated (TestFlight, App Store, or `simctl install`)
+/// while migrating the container's files in place. Normalizing only that ephemeral
+/// container UUID keeps the device prefix and per-account owner-root suffix pinned.
+pub(super) fn normalize_ios_container_path(canonical: &str) -> Option<String> {
+    const MARKER: &str = "/Containers/Data/Application/";
+    let pos = canonical.find(MARKER)?;
+    let uuid_start = pos + MARKER.len();
+    let after = &canonical[uuid_start..];
+    let slash = after.find('/')?;
+    let candidate = &after[..slash];
+    if !is_ascii_uuid(candidate) {
+        return None;
+    }
+    let mut normalized = String::with_capacity(canonical.len());
+    normalized.push_str(&canonical[..uuid_start]);
+    normalized.push_str("<ios-app-container>");
+    normalized.push_str(&after[slash..]);
+    Some(normalized)
+}
+fn scope_digest(key: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(key.as_bytes()))
+}
+fn same_binding(a: &Binding, b: &Binding) -> bool {
+    a.origin == b.origin
+        && a.client_id == b.client_id
+        && a.installation_id == b.installation_id
+        && a.name == b.name
+        && a.owner == b.owner
+        && a.subject == b.subject
+}
+fn can_upgrade_legacy_ios_scope(canonical_root: &Path, record_binding: &Binding) -> bool {
+    if canonical_root
+        .parent()
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        != Some("native-owner")
+    {
+        return false;
+    }
+    if record_binding.owner.is_none() || record_binding.subject.is_none() {
+        return false;
+    }
+    let login_path = canonical_root.join("server-login.json");
+    let Ok(raw) = read_private_json(&login_path, LIMIT) else {
+        return false;
+    };
+    let Ok(saved): Result<Binding, _> = serde_json::from_slice(&raw) else {
+        return false;
+    };
+    same_binding(&saved, record_binding)
+}
 impl Journal {
     pub(super) fn open(state: Option<&Path>) -> Result<Self, Error> {
+        Self::open_inner(state, true)
+    }
+    fn open_readonly(state: Option<&Path>) -> Result<Self, Error> {
+        Self::open_inner(state, false)
+    }
+    fn open_inner(state: Option<&Path>, persist_upgrade: bool) -> Result<Self, Error> {
         let path = state.map(|p| p.join(FILE));
-        let scope = match state {
+        let (scope, version, legacy_ios) = match state {
             Some(p) => {
-                let p = p.canonicalize().map_err(|_| Error::Unavailable)?;
-                let p = p.to_str().ok_or(Error::Unavailable)?;
-                URL_SAFE_NO_PAD.encode(Sha256::digest(p.as_bytes()))
+                let canonical = p.canonicalize().map_err(|_| Error::Unavailable)?;
+                let canonical_str = canonical.to_str().ok_or(Error::Unavailable)?;
+                if let Some(normalized) = normalize_ios_container_path(canonical_str) {
+                    let raw_digest = scope_digest(canonical_str);
+                    (
+                        scope_digest(&normalized),
+                        2u8,
+                        Some((canonical, raw_digest)),
+                    )
+                } else {
+                    (scope_digest(canonical_str), 1u8, None)
+                }
             }
-            None => String::new(),
+            None => (String::new(), 1u8, None),
         };
-        let record: Option<Record> = match &path {
+        let mut record: Option<Record> = match &path {
             Some(p) if p.exists() => Some(
                 serde_json::from_slice(&read_private_json(p, LIMIT)?)
                     .map_err(|_| Error::Unavailable)?,
             ),
             _ => None,
         };
-        if let Some(r) = &record
-            && (r.version != 1
-                || r.scope != scope
-                || origin(&r.binding.origin).is_err()
+        let mut upgraded = false;
+        if let Some(r) = &mut record {
+            let invalid_fields = origin(&r.binding.origin).is_err()
                 || !field(&r.binding.client_id, 255)
                 || !field(&r.binding.installation_id, 128)
                 || !field(&r.binding.name, 128)
@@ -77,21 +152,45 @@ impl Journal {
                 || r.binding.subject.as_deref().is_none_or(|s| !field(s, 255))
                 || !field(&r.user_id, 128)
                 || !token(&r.session_token)
-                || r.state == State::Active && r.device.is_none()
+                || (r.state == State::Active && r.device.is_none())
                 || r.device.as_ref().is_some_and(|d| {
                     !field(&d.id, 128)
                         || d.generation == 0
                         || d.generation > 9_007_199_254_740_991
                         || !token(&d.token)
-                }))
-        {
-            return Err(Error::Unavailable);
+                });
+            if invalid_fields {
+                return Err(Error::Unavailable);
+            }
+            if r.version == version && r.scope == scope {
+                // Exact match for the current scope format.
+            } else if version == 2
+                && r.version == 1
+                && let Some((canonical_root, raw_scope)) = &legacy_ios
+                && (r.scope == *raw_scope
+                    || can_upgrade_legacy_ios_scope(canonical_root, &r.binding))
+            {
+                r.version = 2;
+                r.scope = scope.clone();
+                upgraded = true;
+            } else {
+                return Err(Error::Unavailable);
+            }
         }
-        Ok(Self {
+        let journal = Self {
             path,
             scope,
+            version,
             record: std::sync::Mutex::new(record),
-        })
+        };
+        if upgraded && persist_upgrade {
+            let snapshot = journal
+                .snapshot()
+                .map_err(|_| Error::Unavailable)?
+                .ok_or(Error::Unavailable)?;
+            journal.persist(&snapshot).map_err(|_| Error::Unavailable)?;
+        }
+        Ok(journal)
     }
     fn persist(&self, r: &Record) -> Result<(), &'static str> {
         let path = self.path.as_ref().ok_or("local_state_unavailable")?;
@@ -147,7 +246,7 @@ impl Journal {
             return Err("native_resume_required");
         }
         let record = Record {
-            version: 1,
+            version: self.version,
             scope: self.scope.clone(),
             state: State::Registering,
             binding: binding.clone(),
@@ -223,7 +322,7 @@ impl ServerLogin {
     pub(in crate::console) fn resume_client_id(
         state: &Path, expected_origin: &str, expected_owner: &str,
     ) -> Result<String, &'static str> {
-        let journal = Journal::open(Some(state)).map_err(|_| "native_resume_unavailable")?;
+        let journal = Journal::open_readonly(Some(state)).map_err(|_| "native_resume_unavailable")?;
         let record = journal.snapshot()?.ok_or("native_resume_missing")?;
         if record.binding.origin != expected_origin || record.binding.owner.as_deref() != Some(expected_owner) {
             return Err("matrix_account_mismatch");
@@ -507,7 +606,7 @@ impl super::super::native::NativeOwner {
     ) {
         let journal = Journal::open(Some(state)).unwrap();
         let record = Record {
-            version: 1,
+            version: journal.version,
             scope: journal.scope.clone(),
             state: if active {
                 State::Active

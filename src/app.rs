@@ -228,6 +228,7 @@ mod account_overlay {
 
                 article_app_modal := Modal {can_dismiss: false content := ArticlePanel {}}
                 octoscript_apps_modal := Modal {can_dismiss: false content := MiniAppsPanel {
+                    modal_host: true
                     padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(MODAL_CAPTION_PADDING) + 12 right: 20 bottom: 20 left: 20}
                 }}
                 // The assistant's read and send requests: answered only here.

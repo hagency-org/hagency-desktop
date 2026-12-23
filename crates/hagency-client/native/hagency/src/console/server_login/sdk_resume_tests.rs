@@ -911,4 +911,145 @@ mod sdk_resume_tests {
         );
         task.abort();
     }
+
+    #[tokio::test]
+    async fn ios_container_uuid_rotation_preserves_resumed_device_and_rejects_cross_root_copy() {
+        let (origin, records, task) = fixture("@owner:test", None).await;
+        let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let apps_dir = root.path().join("Devices/3C0AA924-214A-498C-A3B3-ACA76D82E644/data/Containers/Data/Application");
+        let container_v1 = apps_dir.join("11111111-2222-3333-4444-555555555555");
+        let state_v1 = container_v1.join("Library/Application Support/org.hagency.desktop/native-owner/owner_a");
+
+        let native = NativeOwner::open_with_matrix(&state_v1, &origin, "@owner:test", source())
+            .await
+            .unwrap();
+        let old_device = native
+            .test_console()
+            .0
+            .server_login
+            .authorized_device()
+            .await
+            .unwrap();
+        let v2_json: Value = serde_json::from_slice(
+            &std::fs::read(state_v1.join("server-login-sdk-resume.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v2_json["version"], 2);
+        native.suspend().await.unwrap();
+        drop(native);
+
+        // Simulate iOS reinstalling/updating the app by rotating the Data Container UUID.
+        let container_v2 = apps_dir.join("8AB79164-E855-4303-91F2-F8E759C78F77");
+        std::fs::rename(&container_v1, &container_v2).unwrap();
+        let state_v2 = container_v2.join("Library/Application Support/org.hagency.desktop/native-owner/owner_a");
+
+        assert_eq!(
+            NativeOwner::matrix_resume_client_id(&state_v2, &origin, "@owner:test").unwrap(),
+            "sdk-client"
+        );
+        let resumed = NativeOwner::open_with_matrix(&state_v2, &origin, "@owner:test", source())
+            .await
+            .unwrap();
+        let new_device = resumed
+            .test_console()
+            .0
+            .server_login
+            .authorized_device()
+            .await
+            .unwrap();
+        assert_eq!(new_device.device_id(), old_device.device_id());
+        assert_eq!(new_device.generation(), old_device.generation());
+        assert_eq!(count(&records, "/devices"), 1);
+        resumed.suspend().await.unwrap();
+        drop(resumed);
+
+        // Copying the v2 record (even alongside server-login.json) to another owner root inside
+        // the same iOS container is still rejected.
+        let other_root = container_v2.join("Library/Application Support/org.hagency.desktop/native-owner/owner_b");
+        crate::owner_host::initialize(&other_root).unwrap();
+        for name in ["server-login-sdk-resume.json", "server-login.json"] {
+            hagency_store::private::replace(
+                &other_root.join(name),
+                &std::fs::read(state_v2.join(name)).unwrap(),
+            )
+            .unwrap();
+        }
+        assert!(NativeOwner::revoke_saved_matrix_resumption(&other_root, &origin, "@owner:test").is_err());
+        assert!(NativeOwner::open_with_matrix(&other_root, &origin, "@owner:test", source()).await.is_err());
+        assert_eq!(count(&records, "/devices"), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn legacy_v1_ios_container_record_upgrades_across_uuid_rotation() {
+        let (origin, records, task) = fixture("@owner:test", None).await;
+        let root = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let apps_dir = root.path().join("Devices/3C0AA924-214A-498C-A3B3-ACA76D82E644/data/Containers/Data/Application");
+        let container_v1 = apps_dir.join("22222222-3333-4444-5555-666666666666");
+        let state_v1 = container_v1.join("Library/Application Support/org.hagency.desktop/native-owner/b5f9d5278644d5fb208ddff942eb2cbe122456dac8ee420aba4f9b73b69d623d");
+
+        let native = NativeOwner::open_with_matrix(&state_v1, &origin, "@owner:test", source())
+            .await
+            .unwrap();
+        let old_device = native
+            .test_console()
+            .0
+            .server_login
+            .authorized_device()
+            .await
+            .unwrap();
+        native.suspend().await.unwrap();
+        drop(native);
+
+        // Rewrite `server-login-sdk-resume.json` to pre-fix v1 raw-container-UUID format, then rotate container UUID.
+        let canon_v1 = state_v1.canonicalize().unwrap();
+        let raw_v1_scope = URL_SAFE_NO_PAD.encode(Sha256::digest(canon_v1.to_str().unwrap().as_bytes()));
+        let mut legacy: Value = serde_json::from_slice(
+            &std::fs::read(state_v1.join("server-login-sdk-resume.json")).unwrap(),
+        )
+        .unwrap();
+        legacy["version"] = json!(1);
+        legacy["scope"] = json!(raw_v1_scope);
+        hagency_store::private::replace(
+            &state_v1.join("server-login-sdk-resume.json"),
+            &serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let container_v2 = apps_dir.join("99999999-aaaa-bbbb-cccc-dddddddddddd");
+        std::fs::rename(&container_v1, &container_v2).unwrap();
+        let state_v2 = container_v2.join("Library/Application Support/org.hagency.desktop/native-owner/b5f9d5278644d5fb208ddff942eb2cbe122456dac8ee420aba4f9b73b69d623d");
+
+        // Copying the legacy v1 record alone into an unmatching root is rejected.
+        let foreign = container_v2.join("Library/Application Support/org.hagency.desktop/native-owner/foreign_root");
+        crate::owner_host::initialize(&foreign).unwrap();
+        hagency_store::private::replace(
+            &foreign.join("server-login-sdk-resume.json"),
+            &std::fs::read(state_v2.join("server-login-sdk-resume.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(NativeOwner::open_with_matrix(&foreign, &origin, "@owner:test", source()).await.is_err());
+
+        // Opening the legitimate rotated container upgrades the record to v2 and resumes without re-registering.
+        let resumed = NativeOwner::open_with_matrix(&state_v2, &origin, "@owner:test", source())
+            .await
+            .unwrap();
+        let new_device = resumed
+            .test_console()
+            .0
+            .server_login
+            .authorized_device()
+            .await
+            .unwrap();
+        assert_eq!(new_device.device_id(), old_device.device_id());
+        assert_eq!(new_device.generation(), old_device.generation());
+        assert_eq!(count(&records, "/devices"), 1);
+        let upgraded: Value = serde_json::from_slice(
+            &std::fs::read(state_v2.join("server-login-sdk-resume.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(upgraded["version"], 2);
+        resumed.shutdown().await;
+        task.abort();
+    }
 }
