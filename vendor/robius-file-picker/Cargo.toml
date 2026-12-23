@@ -74,7 +74,7 @@ objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, 
 ] }
 
 
-[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+[target.'cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "macos", target_os = "windows"))'.dependencies]
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 robius-directories = { git = "https://github.com/project-robius/robius" }
 

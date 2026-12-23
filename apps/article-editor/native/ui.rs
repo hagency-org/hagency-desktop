@@ -908,7 +908,7 @@ fn image_insertion(before: &str, image: &str, grid: bool) -> String {
 }
 
 /// The clipboard's image as PNG bytes, if it holds an image and no text.
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
 fn clipboard_png() -> Option<Vec<u8>> {
     let mut clipboard = arboard::Clipboard::new().ok()?;
     if clipboard.get_text().is_ok_and(|t| !t.trim().is_empty()) { return None; }
@@ -2370,7 +2370,7 @@ impl ArticlePanel {
         }
     }
     fn pick(&mut self, cx: &mut Cx) {
-        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
         if !self.selecting_cover && !self.replacing_image && self.page == Page::Write {
             self.pick_many();
             return;
@@ -2413,7 +2413,7 @@ impl ArticlePanel {
     /// Imports an image from the clipboard into the writing view, when the clipboard
     /// holds an image and no text (desktop only).
     fn paste_image(&mut self, _cx: &mut Cx) {
-        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
         {
             let Some(grant) = self.grant.clone() else { return };
             let document = self.doc.id.clone();
@@ -2425,7 +2425,7 @@ impl ArticlePanel {
         }
     }
     /// Picks one or more images to insert into the writing view (desktop).
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
     fn pick_many(&mut self) {
         let Some(grant) = self.grant.clone() else { return };
         let document = self.doc.id.clone();

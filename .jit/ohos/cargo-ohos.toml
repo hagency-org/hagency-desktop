@@ -1,0 +1,78 @@
+[profile.dev]
+debug = 0
+incremental = false
+
+[target.aarch64-unknown-linux-ohos]
+linker = "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/llvm/bin/aarch64-unknown-linux-ohos-clang"
+rustflags = ["-C", "link-arg=-Wl,--no-undefined"]
+
+[env]
+CC_aarch64_unknown_linux_ohos = "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/llvm/bin/aarch64-unknown-linux-ohos-clang"
+CXX_aarch64_unknown_linux_ohos = "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/llvm/bin/aarch64-unknown-linux-ohos-clang++"
+AR_aarch64_unknown_linux_ohos = "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/llvm/bin/llvm-ar"
+BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_ohos = "--target=aarch64-linux-ohos --sysroot=/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/sysroot -D__MUSL__"
+
+[patch."https://github.com/project-robius/robius"]
+robius-location = { path = "../.sources/ohos-deps/robius/crates/location" }
+robius-open = { path = "../.sources/ohos-deps/robius/crates/open" }
+
+[patch.crates-io]
+fontique = { path = "../.sources/ohos-deps/fontique" }
+makepad-android-state = { path = "../.sources/makepad-ohos/libs/android_state" }
+makepad-jni-sys = { path = "../.sources/makepad-ohos/libs/jni-sys" }
+bindgen = { path = "../.sources/ohos-deps/bindgen" }
+napi-derive-ohos = { path = "../.sources/ohos-deps/napi-derive-ohos" }
+
+# Keep the desktop resolver's source identities and versions unchanged.
+[resolver]
+lockfile-path = "../.sources/ohos-deps/Cargo.lock"
+
+[patch."https://www.github.com/OctoSense-org/makepad.git"]
+makepad-script = { path = "../.sources/makepad-ohos/platform/script" }
+makepad-script-compute = { path = "../.sources/makepad-ohos/platform/script/compute" }
+makepad-widgets = { path = "../.sources/makepad-ohos/widgets" }
+makepad-code-editor = { path = "../.sources/makepad-ohos/code_editor" }
+makepad-app-module = { path = "../.sources/makepad-ohos/libs/app_module" }
+makepad-studio-protocol = { path = "../.sources/makepad-ohos/platform/studio" }
+makepad-network = { path = "../.sources/makepad-ohos/platform/network" }
+makepad-wm-api = { path = "../.sources/makepad-ohos/libs/wm_api" }
+makepad-ai-services = { path = "../.sources/makepad-ohos/libs/ai/services" }
+makepad-strict-json = { path = "../.sources/makepad-ohos/libs/strict_json" }
+makepad-markdown = { path = "../.sources/makepad-ohos/compat/makepad-markdown" }
+makepad-markdown-widgets = { path = "../.sources/makepad-ohos/compat/makepad-markdown-widgets" }
+
+[patch."https://github.com/OctoSense-org/makepad.git"]
+makepad-script = { path = "../.sources/makepad-ohos/platform/script" }
+makepad-script-compute = { path = "../.sources/makepad-ohos/platform/script/compute" }
+makepad-widgets = { path = "../.sources/makepad-ohos/widgets" }
+makepad-code-editor = { path = "../.sources/makepad-ohos/code_editor" }
+makepad-app-module = { path = "../.sources/makepad-ohos/libs/app_module" }
+makepad-studio-protocol = { path = "../.sources/makepad-ohos/platform/studio" }
+makepad-network = { path = "../.sources/makepad-ohos/platform/network" }
+makepad-wm-api = { path = "../.sources/makepad-ohos/libs/wm_api" }
+makepad-ai-services = { path = "../.sources/makepad-ohos/libs/ai/services" }
+makepad-strict-json = { path = "../.sources/makepad-ohos/libs/strict_json" }
+makepad-markdown = { path = "../.sources/makepad-ohos/compat/makepad-markdown" }
+makepad-markdown-widgets = { path = "../.sources/makepad-ohos/compat/makepad-markdown-widgets" }
+
+[patch."https://github.com/OctoSense-org/makepad"]
+makepad-script = { path = "../.sources/makepad-ohos/platform/script" }
+makepad-script-compute = { path = "../.sources/makepad-ohos/platform/script/compute" }
+makepad-widgets = { path = "../.sources/makepad-ohos/widgets" }
+makepad-code-editor = { path = "../.sources/makepad-ohos/code_editor" }
+makepad-app-module = { path = "../.sources/makepad-ohos/libs/app_module" }
+makepad-studio-protocol = { path = "../.sources/makepad-ohos/platform/studio" }
+makepad-network = { path = "../.sources/makepad-ohos/platform/network" }
+makepad-wm-api = { path = "../.sources/makepad-ohos/libs/wm_api" }
+makepad-ai-services = { path = "../.sources/makepad-ohos/libs/ai/services" }
+makepad-strict-json = { path = "../.sources/makepad-ohos/libs/strict_json" }
+makepad-markdown = { path = "../.sources/makepad-ohos/compat/makepad-markdown" }
+makepad-markdown-widgets = { path = "../.sources/makepad-ohos/compat/makepad-markdown-widgets" }
+
+[patch."https://github.com/kevinaboos/makepad"]
+makepad-apple-sys = { path = "../.sources/makepad-ohos/libs/apple_sys" }
+makepad-widgets = { path = "../.sources/makepad-ohos/widgets" }
+makepad-code-editor = { path = "../.sources/makepad-ohos/code_editor" }
+
+[patch."https://github.com/ZhangHanDong/makepad.git"]
+makepad-widgets = { path = "../.sources/makepad-ohos/widgets" }

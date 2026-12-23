@@ -372,6 +372,7 @@ pub(crate) struct DialogOptions {
     pub(crate) media_representation: MediaRepresentation,
 }
 
+#[cfg(not(target_env = "ohos"))]
 impl DialogOptions {
     pub(crate) fn output_file_name(&self, source_path: &Path) -> Result<String> {
         self.file_name
@@ -397,6 +398,7 @@ impl DialogOptions {
     }
 }
 
+#[cfg(not(target_env = "ohos"))]
 fn file_name_component(file_name: &str) -> Option<&str> {
     Path::new(file_name)
         .file_name()

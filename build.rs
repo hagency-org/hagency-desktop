@@ -53,6 +53,15 @@ fn main() {
     // when cross-compiling (e.g., building for Android on a Windows CI runner).
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("ohos") {
+        // napi-derive-ohos emits this predicate into the consuming crate.
+        println!("cargo:rustc-check-cfg=cfg(feature, values(\"noop\"))");
+        // The shell resolves EGL/GLES functions dynamically. Keep both libraries
+        // in DT_NEEDED so the loader resolves them before the first surface.
+        println!("cargo:rustc-link-arg=-Wl,--push-state,--no-as-needed,-lEGL,-lGLESv3,--pop-state");
+        println!("cargo:rustc-link-arg=-Wl,-soname,libmakepad.so");
+    }
+
     // A macOS bundle keeps its resources in `Contents/Resources`, one folder away from the
     // executable in `Contents/MacOS`. The packaging tool passes `MAKEPAD_PACKAGE_DIR=.` for a
     // bundle and leaves finding `Contents/Resources` to a bundle switch of the earlier engine

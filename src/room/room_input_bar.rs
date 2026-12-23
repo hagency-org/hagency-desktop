@@ -26,7 +26,7 @@ use super::draft_attachment::{
     DraftAttachmentAction, MAX_STAGED_ATTACHMENTS, StagedAttachment, classify_paste_keystroke,
     extract_clipboard_image_sources, spawn_stage_clipboard_source,
 };
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use super::draft_attachment::spawn_stage_linux_clipboard_fallback;
 use super::speech_input::{SpeechInput, SpeechPhase};
 use matrix_sdk::room::RoomMember;
@@ -2235,7 +2235,7 @@ impl RoomInputBar {
         // Linux non-PNG fallback (Wayland `wl-paste` / X11 `arboard`) when Makepad's PNG-only
         // clipboard read returned no image and no text. Kept speculative so an empty clipboard
         // never flashes the 60px strip spinner or disables text sending.
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         if content.text.is_none()
             && refs.input_bar.visible()
             && !refs.editing_pane.is_currently_shown(cx)
