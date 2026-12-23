@@ -110,15 +110,15 @@ script_mod! {
             contacts := View {
                 width: Fill height: Fill flow: Down
                 search_area := SolidView {
-                    width: Fill height: 48 padding: Inset{left: 10 right: 10 bottom: 10}
+                    width: Fill height: 46 padding: Inset{left: 12 right: 12 top: 2 bottom: 8}
                     draw_bg.color: mod.widgets.MOBILE_BG
                     search := RobrixTextInput {
-                        width: Fill height: 36 padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
+                        width: Fill height: 36 min_height: 0 padding: Inset{left: 12 right: 12 top: 7 bottom: 7}
                         empty_text: #(crate::i18n::tr("Search")) i18n_empty_text: "Search" autocapitalize: None
                         draw_text +: {color: mod.widgets.MOBILE_INK text_style: theme.font_regular {font_size: (11.5 * mod.widgets.RINX_TEXT_SCALE)}}
                         draw_bg +: {
-                            color: mod.widgets.RINX_FIELD color_hover: mod.widgets.RINX_FIELD color_focus: mod.widgets.RINX_FIELD
-                            color_empty: mod.widgets.RINX_FIELD border_color: mod.widgets.RINX_BORDER border_color_focus: mod.widgets.RINX_ACCENT border_size: 1 border_radius: 6
+                            color: mod.widgets.RINX_SURFACE color_hover: mod.widgets.RINX_SURFACE color_focus: mod.widgets.RINX_SURFACE
+                            color_empty: mod.widgets.RINX_SURFACE border_color: mod.widgets.RINX_BORDER border_color_focus: mod.widgets.RINX_ACCENT border_size: 1 border_radius: 3.5
                         }
                     }
                 }

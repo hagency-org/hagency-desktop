@@ -181,19 +181,40 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
     let FilterButton = RobrixNeutralIconButton {
-        width: Fit, height: 28, margin: 0, padding: Inset{left: 10, right: 10}, spacing: 0
+        width: Fit, height: 26, min_height: 0
+        margin: 0, padding: Inset{left: 10, right: 10, top: 0, bottom: 0}, spacing: 0
+        icon_walk: Walk{width: 0, height: 0}
         enable_long_press: true
-        draw_bg +: {border_radius: 14}
-        draw_text +: {text_style: REGULAR_TEXT {font_size: 10}}
+        draw_bg +: {
+            color: mod.widgets.RINX_FIELD
+            color_hover: mod.widgets.RINX_HOVER
+            color_down: mod.widgets.RINX_PRESSED
+            border_radius: 3.0
+            border_size: 1.0
+            border_color: mod.widgets.RINX_BORDER
+            border_color_hover: mod.widgets.RINX_BORDER
+            border_color_down: mod.widgets.RINX_ACCENT
+        }
+        draw_text +: {
+            color: mod.widgets.RINX_INK
+            color_hover: mod.widgets.RINX_INK
+            color_down: mod.widgets.RINX_INK
+            text_style: REGULAR_TEXT {font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)}
+        }
     }
     mod.widgets.RoomFilterBubbles = #(RoomFilterBubbles::register_widget(vm)) {
-        // Reserve the scrollbar's 10px hit area below the 28px buttons.
+        ..mod.widgets.SolidView
+        show_bg: false
+        // Reserve the scrollbar's 10px hit area below the filter buttons.
         width: Fill, height: 38
         bubbles := ScrollXView {
             scroll_bars +: {
-                scroll_bar_x: mod.widgets.ChatScrollBar {drag_scrolling: true}
+                scroll_bar_x: mod.widgets.ChatScrollBar {
+                    drag_scrolling: true
+                    use_vertical_finger_scroll: true
+                }
             }
-            width: Fill, height: Fill, flow: Right, spacing: 4
+            width: Fill, height: Fill, flow: Right, spacing: 6
             clear := FilterButton {text: "×"}
             unreads := FilterButton {} mentions := FilterButton {}
             people := FilterButton {} rooms := FilterButton {} mod_admin := FilterButton {}
@@ -208,6 +229,8 @@ pub struct RoomFilterBubbles {
     source: ScriptObjectRef,
     #[deref]
     view: View,
+    #[rust]
+    styled_state: Option<(BubbleSelection, u64)>,
 }
 
 impl Widget for RoomFilterBubbles {
@@ -262,6 +285,9 @@ impl Widget for RoomFilterBubbles {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         let selection = cx.global::<FilterGlobal>().selection;
+        let theme_rev = crate::theme::revision(cx);
+        let style_changed = self.styled_state != Some((selection, theme_rev));
+        let theme_snap = style_changed.then(|| crate::theme::snapshot(cx));
         let count_invites = cx
             .global::<crate::settings::app_preferences::AppPreferencesGlobal>()
             .0
@@ -269,7 +295,7 @@ impl Widget for RoomFilterBubbles {
         self.button(cx, ids!(clear))
             .set_visible(cx, !selection.is_empty());
         for (id, filter, label) in BUBBLES {
-            let button = self.view.button(cx, &[id]);
+            let mut button = self.view.button(cx, &[id]);
             button.set_visible(
                 cx,
                 selection.active().contains(filter)
@@ -284,6 +310,36 @@ impl Widget for RoomFilterBubbles {
                 label.to_owned()
             };
             button.set_text(cx, &text);
+            if let Some(ref s) = theme_snap {
+                let (bg, bg_hover, border, fg) = if selection.excluded.contains(filter) {
+                    let dfg = s.role("color.status.danger.foreground");
+                    let dbg = s.role("color.status.danger.background");
+                    (dbg, dbg, dfg, dfg)
+                } else if selection.included.contains(filter) {
+                    (s.selected, s.selected, s.accent, s.accent)
+                } else {
+                    (s.field, s.hover, s.border, s.ink)
+                };
+                let pressed = s.pressed;
+                script_apply_eval!(cx, button, {
+                    draw_bg +: {
+                        color: #(bg)
+                        color_hover: #(bg_hover)
+                        color_down: #(pressed)
+                        border_color: #(border)
+                        border_color_hover: #(border)
+                        border_color_down: #(border)
+                    }
+                    draw_text +: {
+                        color: #(fg)
+                        color_hover: #(fg)
+                        color_down: #(fg)
+                    }
+                });
+            }
+        }
+        if style_changed {
+            self.styled_state = Some((selection, theme_rev));
         }
         self.view.draw_walk(cx, scope, walk)
     }

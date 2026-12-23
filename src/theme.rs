@@ -566,6 +566,7 @@ mod controls {
         // Keep these on the canonical prototypes here rather than re-wrapping in
         // another module so spreads like `RinxKeyButton` still copy `draw_bg`.
         mod.widgets.RinxFocusButton = Button {
+            min_height: 0
             flow: Flow.Right{wrap: false, row_align: RowAlign.Top}
             align: Align{x: 0.5, y: 0.5}
             draw_bg +: {

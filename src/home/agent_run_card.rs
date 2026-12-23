@@ -9,49 +9,147 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
+    let RunSecondaryButton = RinxFocusButton {
+        grab_key_focus: false
+        width: Fit height: 32 min_height: 0
+        spacing: 0
+        padding: Inset{left: 11 right: 11 top: 0 bottom: 0}
+        icon_walk: Walk{width: 0 height: 0}
+        draw_bg +: {
+            color: mod.widgets.RINX_SURFACE
+            color_hover: mod.widgets.RINX_HOVER
+            color_down: mod.widgets.RINX_PRESSED
+            color_focus: mod.widgets.RINX_SURFACE
+            color_disabled: mod.widgets.RINX_FIELD
+            color_2: vec4(-1.0, -1.0, -1.0, -1.0)
+            border_radius: 3.0
+            border_size: 1.0
+            border_color: mod.widgets.RINX_BORDER
+            border_color_hover: mod.widgets.RINX_BORDER
+            border_color_down: mod.widgets.RINX_BORDER
+            border_color_focus: mod.widgets.RINX_ACCENT
+        }
+        draw_text +: {
+            color: mod.widgets.RINX_INK
+            color_hover: mod.widgets.RINX_INK
+            color_down: mod.widgets.RINX_INK
+            color_focus: mod.widgets.RINX_INK
+            color_disabled: mod.widgets.RINX_DISABLED
+            text_style: theme.font_regular {font_size: (11.0 * mod.widgets.RINX_TEXT_SCALE)}
+        }
+    }
+
+    let RunPrimaryButton = RunSecondaryButton {
+        draw_bg +: {
+            color: mod.widgets.RINX_ACCENT
+            color_hover: mod.widgets.RINX_ACCENT_HOVER
+            color_down: mod.widgets.RINX_ACCENT_DOWN
+            color_focus: mod.widgets.RINX_ACCENT
+            border_color: mod.widgets.RINX_ACCENT
+            border_color_hover: mod.widgets.RINX_ACCENT_HOVER
+            border_color_down: mod.widgets.RINX_ACCENT_DOWN
+            border_color_focus: mod.widgets.RINX_ACCENT
+        }
+        draw_text +: {
+            color: mod.widgets.RINX_ON_ACCENT
+            color_hover: mod.widgets.RINX_ON_ACCENT
+            color_down: mod.widgets.RINX_ON_ACCENT
+            color_focus: mod.widgets.RINX_ON_ACCENT
+            text_style: theme.font_bold {font_size: (11.0 * mod.widgets.RINX_TEXT_SCALE)}
+        }
+    }
+
+    let RunDangerButton = RunSecondaryButton {
+        draw_bg +: {
+            color: mod.widgets.RINX_DANGER_BG
+            color_hover: mod.widgets.RINX_DANGER_BG
+            color_down: mod.widgets.RINX_PRESSED
+            color_focus: mod.widgets.RINX_DANGER_BG
+            border_color: mod.widgets.RINX_DANGER_FG
+            border_color_hover: mod.widgets.RINX_DANGER_FG
+            border_color_down: mod.widgets.RINX_DANGER_FG
+            border_color_focus: mod.widgets.RINX_DANGER_FG
+        }
+        draw_text +: {
+            color: mod.widgets.RINX_DANGER_FG
+            color_hover: mod.widgets.RINX_DANGER_FG
+            color_down: mod.widgets.RINX_DANGER_FG
+            color_focus: mod.widgets.RINX_DANGER_FG
+            text_style: theme.font_bold {font_size: (11.0 * mod.widgets.RINX_TEXT_SCALE)}
+        }
+    }
+
     mod.widgets.AgentRunCardBase = #(AgentRunCard::register_widget(vm))
     mod.widgets.AgentRunCard = set_type_default() do mod.widgets.AgentRunCardBase {
+        ..mod.widgets.RoundedView
         visible: false
         width: Fill height: Fit flow: Down spacing: 8
-        margin: Inset{top: 6 bottom: 6}
-        padding: 12
+        margin: Inset{top: 8 bottom: 4}
+        padding: Inset{left: 12 right: 12 top: 10 bottom: 12}
         show_bg: true
-        draw_bg +: {color: mod.widgets.RINX_FIELD}
+        draw_bg +: {
+            color: mod.widgets.RINX_FIELD
+            border_radius: 4.0
+            border_size: 1.0
+            border_color: mod.widgets.RINX_BORDER
+        }
         title := Label {
-            width: Fill height: Fit
-            draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: 12}}
+            width: Fill height: Fit flow: Flow.Right{wrap: true}
+            draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold {font_size: (11.5 * mod.widgets.RINX_TEXT_SCALE)}}
         }
         status := Label {
-            width: Fill height: Fit
-            draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: 11}}
+            width: Fill height: Fit flow: Flow.Right{wrap: true}
+            draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)}}
         }
         preview := HtmlOrPlaintext { width: Fill height: Fit selectable: true }
-        activity_toggle := Button {visible: false width: Fit height: Fit}
+        activity_toggle := RunSecondaryButton {
+            visible: false height: 28
+            padding: Inset{left: 10 right: 10 top: 0 bottom: 0}
+            draw_text +: {text_style: theme.font_regular {font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)}}
+        }
         activity_log := ScrollYView {
             visible: false width: Fill height: Fit{max: FitBound.Abs(180.0)}
             activity_text := Label {
                 width: Fill height: Fit flow: Flow.Right{wrap: true}
-                draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: 11}}
+                draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)}}
             }
         }
-        input := TextInput {
-            width: Fill height: Fit
+        input := RobrixTextInput {
+            width: Fill height: Fit min_height: 0
+            padding: Inset{left: 10 right: 10 top: 7 bottom: 7}
             empty_text: #(crate::i18n::tr("Add instruction…")) i18n_empty_text: "Add instruction…"
+            draw_bg +: {
+                color: mod.widgets.RINX_SURFACE
+                color_hover: mod.widgets.RINX_SURFACE
+                color_focus: mod.widgets.RINX_SURFACE
+                color_down: mod.widgets.RINX_SURFACE
+                color_empty: mod.widgets.RINX_SURFACE
+                border_radius: 3.0
+                border_size: 1.0
+                border_color: mod.widgets.RINX_BORDER
+                border_color_hover: mod.widgets.RINX_ACCENT
+                border_color_focus: mod.widgets.RINX_ACCENT
+                border_color_down: mod.widgets.RINX_ACCENT
+                border_color_empty: mod.widgets.RINX_BORDER
+            }
+            draw_text +: {
+                text_style: theme.font_regular {font_size: (11.0 * mod.widgets.RINX_TEXT_SCALE)}
+            }
         }
         buttons := View {
-            width: Fill height: Fit flow: Right spacing: 8
-            append := Button {text: #(crate::i18n::tr("Add to current run")) i18n_text: "Add to current run"}
-            stop := Button {text: #(crate::i18n::tr("Stop this run")) i18n_text: "Stop this run"}
-            restore := Button {text: #(crate::i18n::tr("Restore unsent instructions")) i18n_text: "Restore unsent instructions"}
+            width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 6
+            append := RunPrimaryButton {text: #(crate::i18n::tr("Add to current run")) i18n_text: "Add to current run"}
+            stop := RunDangerButton {text: #(crate::i18n::tr("Stop this run")) i18n_text: "Stop this run"}
+            restore := RunSecondaryButton {text: #(crate::i18n::tr("Restore unsent instructions")) i18n_text: "Restore unsent instructions"}
         }
         hint := Label {
-            width: Fill height: Fit
-            draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: 11}}
+            width: Fill height: Fit flow: Flow.Right{wrap: true}
+            draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)}}
         }
         unconfirmed_notice := Label {
-            visible: false width: Fill height: Fit
+            visible: false width: Fill height: Fit flow: Flow.Right{wrap: true}
             text: #(crate::i18n::tr("The result of the following instructions is unconfirmed. The original text can be copied. Check it first to avoid running it twice.")) i18n_text: "The result of the following instructions is unconfirmed. The original text can be copied. Check it first to avoid running it twice."
-            draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: 11}}
+            draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)}}
         }
         unconfirmed := ScrollYView {
             visible: false width: Fill height: 120
@@ -350,6 +448,75 @@ mod tests {
         show_preview(&mut cx, &preview, "正在读取文件");
         assert!(card.view(&mut cx, ids!(preview.plaintext_view)).visible());
         assert!(!card.view(&mut cx, ids!(preview.html_view)).visible());
+    }
+
+    #[test]
+    fn mobile_narrow_bubble_keeps_append_and_stop_buttons_inside_card() {
+        use ::hagency::agent_run_controls::State;
+        use makepad_widgets::desktop_style::{self, DesktopStyle};
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+
+        for style in [DesktopStyle::Ios, DesktopStyle::Android] {
+            for width in [235.0, 170.0] {
+                let mut cx = Cx::new(Box::new(|_, _| {}));
+                let mut card = cx.with_vm(|vm| {
+                    desktop_style::install(vm, crate::theme::Selection::default().stylesheet(style));
+                    makepad_widgets::script_mod(vm);
+                    crate::app::register_widgets(vm);
+                    let value = script_eval!(vm, {mod.widgets.AgentRunCard {}});
+                    let widget = WidgetRef::script_from_value(vm, value);
+                    widget.register_as_ui_root(vm);
+                    widget
+                });
+                let _guard = run_controls::test_cards(&[("!room:test", "$start", State::Running)]);
+                let entry = run_controls::for_event(matrix_sdk::ruma::room_id!("!room:test"), "$start", false)
+                    .pop()
+                    .unwrap();
+                card.as_agent_run_card().set_entry(&mut cx, Some(&entry));
+                card.button(&mut cx, ids!(buttons.append)).set_text(&mut cx, "追加到当前运行");
+                card.button(&mut cx, ids!(buttons.stop)).set_text(&mut cx, "停止本次运行");
+
+                cx.redraw_all();
+                let pass = DrawPass::new(&mut cx);
+                let win = dvec2(400.0, 600.0);
+                pass.set_size(&mut cx, win);
+                let mut list = DrawList2d::new(&mut cx);
+                let event = std::mem::take(&mut cx.new_draw_event);
+                {
+                    let mut draw = CxDraw::new(&mut cx, &event);
+                    let mut cx2d = Cx2d::new(&mut draw);
+                    cx2d.begin_pass(&pass, None);
+                    list.begin_always(&mut cx2d);
+                    cx2d.begin_root_turtle(win, Layout::flow_down());
+                    card.draw_walk_all(&mut cx2d, &mut Scope::empty(), Walk::new(Size::Fixed(width), Size::fit()));
+                    cx2d.end_pass_sized_turtle();
+                    list.end(&mut cx2d);
+                    cx2d.end_pass(&pass);
+                }
+
+                let card_rect = card.area().rect(&cx);
+                let input_rect = card.text_input(&mut cx, ids!(input)).area().rect(&cx);
+                let append_rect = card.button(&mut cx, ids!(buttons.append)).area().rect(&cx);
+                let stop_rect = card.button(&mut cx, ids!(buttons.stop)).area().rect(&cx);
+
+                assert!(
+                    (append_rect.size.y - 32.0).abs() < 0.5 && (stop_rect.size.y - 32.0).abs() < 0.5,
+                    "{style:?}@{width}: compact 32pt action buttons: append={append_rect:?} stop={stop_rect:?}"
+                );
+                assert!(
+                    input_rect.size.y < 38.0,
+                    "{style:?}@{width}: compact input height without 44/48pt mobile min_height bloat: {input_rect:?}"
+                );
+                for (name, btn) in [("append", append_rect), ("stop", stop_rect)] {
+                    assert!(
+                        btn.pos.x >= card_rect.pos.x - 0.5
+                            && btn.pos.x + btn.size.x <= card_rect.pos.x + card_rect.size.x + 0.5
+                            && btn.pos.y + btn.size.y <= card_rect.pos.y + card_rect.size.y + 0.5,
+                        "{style:?}@{width}: {name} stays inside card bounds: {btn:?} in {card_rect:?}"
+                    );
+                }
+            }
+        }
     }
 }
 
