@@ -393,6 +393,12 @@ impl LinkPreview {
 }
 
 impl LinkPreviewRef {
+    /// Returns `true` when this widget is visible and currently displays at least one preview card.
+    pub fn has_visible_previews(&self) -> bool {
+        self.borrow()
+            .is_some_and(|inner| inner.visible && !inner.children.is_empty())
+    }
+
     /// Clears any displayed link preview(s), resetting this widget to its empty state.
     ///
     /// Needed for messages that never show link previews (e.g. redacted messages).

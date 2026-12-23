@@ -2844,8 +2844,8 @@ impl Widget for RoomScreen {
 
 impl RoomScreen {
     fn has_agent_status(&self, cx: &mut Cx) -> bool {
-        self.agent_status.widget(cx, ids!(agent_runtime_notice)).visible()
-            || self.agent_status.widget(cx, ids!(shared_permission_notice)).visible()
+        is_widget_shown(&self.agent_status.widget(cx, ids!(agent_runtime_notice)))
+            || is_widget_shown(&self.agent_status.widget(cx, ids!(shared_permission_notice)))
     }
 
     fn room_id(&self) -> Option<&OwnedRoomId> {
@@ -9152,9 +9152,10 @@ pub struct Message {
     #[rust] is_toolbar_shown: bool,
     /// `True` while the thread-root summary chip has hover styling applied.
     #[rust] summary_hovered: bool,
-    /// Cached plaintext width `(text_hash, text_len, font_scale_bits, natural_width)`
-    /// for desktop `OwnMessage` and mobile bubbles, avoiding HarfBuzz shaping every frame.
-    #[rust] cached_bubble_width: Option<(u64, usize, u32, f64)>,
+    /// Cached natural bubble width for desktop `OwnMessage` and mobile bubbles,
+    /// avoiding HarfBuzz shaping every frame while invalidating on text, HTML mode,
+    /// font size/scale, or edited-indicator changes.
+    #[rust] cached_bubble_width: Option<CachedBubbleWidth>,
 
     // Belowhere: cached references to child widgets, for efficiency.
     #[rust] replied_to_message_view: Option<CollapsiblePreviewRef>,
@@ -9523,53 +9524,146 @@ impl Widget for Message {
         if self.mobile_bubble {
             let available = cx.turtle().rect().size.x;
             let max_width = (available - 100.0).min(available * 0.72).clamp(44.0, 640.0);
-            let plaintext = self.view.view(cx, ids!(content.message.plaintext_view));
+            let is_shown = |path: &[LiveId]| is_widget_shown(&self.view.widget(cx, path));
             let label = self.view.label(cx, ids!(content.message.plaintext_view.pt_label));
-            let mini_app = self.view.widget(cx, ids!(content.mini_app_card)).visible()
-                || self.view.widget(cx, ids!(content.forward_card)).visible();
-            // A card under the text (a run, an approval, a question, usage, a download) needs
-            // room of its own: a bubble shrunk to a two-letter message squeezed it into a strip.
-            let card = [
-                ids!(content.agent_run_card).as_slice(),
-                ids!(content.agent_run_card_1).as_slice(),
-                ids!(content.agent_run_card_2).as_slice(),
-                ids!(content.agent_approval_card).as_slice(),
-                ids!(content.agent_question_card).as_slice(),
-                ids!(content.agent_question_card_1).as_slice(),
-                ids!(content.agent_question_card_2).as_slice(),
-                ids!(content.octos_action_card).as_slice(),
-                ids!(content.memory_proposal_card).as_slice(),
-                ids!(content.skill_proposal_card).as_slice(),
-                ids!(content.gitfab_stage_card).as_slice(),
-                ids!(content.agent_reply).as_slice(),
-                ids!(content.agent_usage.card).as_slice(),
-                ids!(content.download_section).as_slice(),
-            ].into_iter().any(|path| self.view.widget(cx, path).visible());
-            let natural_width = if mini_app { max_width.min(280.0) } else if card { max_width } else if plaintext.visible() {
+            let mini_app = is_shown(ids!(content.mini_app_card))
+                || is_shown(ids!(content.forward_card));
+            let has_link_preview = self
+                .view
+                .widget(cx, ids!(content.link_preview_view))
+                .as_link_preview()
+                .has_visible_previews();
+            let agent_usage_expanded =
+                is_shown(ids!(content.agent_usage)) && is_shown(ids!(content.agent_usage.card));
+            // A card under the text (a run, an approval, a question, expanded usage, link preview,
+            // a download) needs room of its own: a bubble shrunk to a two-letter message squeezed it
+            // into a strip. Never call `.visible()` on an uninstantiated lazy widget directly,
+            // because `WidgetRef::empty().visible()` returns `true` in Makepad.
+            let card = has_link_preview
+                || agent_usage_expanded
+                || [
+                    ids!(content.agent_run_card).as_slice(),
+                    ids!(content.agent_run_card_1).as_slice(),
+                    ids!(content.agent_run_card_2).as_slice(),
+                    ids!(content.agent_approval_card).as_slice(),
+                    ids!(content.agent_question_card).as_slice(),
+                    ids!(content.agent_question_card_1).as_slice(),
+                    ids!(content.agent_question_card_2).as_slice(),
+                    ids!(content.octos_action_card).as_slice(),
+                    ids!(content.memory_proposal_card).as_slice(),
+                    ids!(content.skill_proposal_card).as_slice(),
+                    ids!(content.gitfab_stage_card).as_slice(),
+                    ids!(content.agent_reply).as_slice(),
+                    ids!(content.download_section).as_slice(),
+                ]
+                .into_iter()
+                .any(&is_shown);
+            let edited_label_info = if is_shown(ids!(content.edited_indicator)) {
+                let edit_label = self
+                    .view
+                    .lazy_view(cx, ids!(content.edited_indicator))
+                    .content()
+                    .label(cx, ids!(edit_label));
+                edit_label.borrow().map(|el| {
+                    let edit_text = el.text();
+                    let edit_hash = hash_str(&edit_text).max(1);
+                    let edit_font_bits = el.draw_text.text_style.font_size.to_bits();
+                    (edit_label.clone(), edit_text, edit_hash, edit_font_bits)
+                })
+            } else {
+                None
+            };
+            let edited_hash = edited_label_info.as_ref().map_or(0, |(_, _, h, _)| *h);
+            let edited_font_size_bits = edited_label_info.as_ref().map_or(0, |(_, _, _, f)| *f);
+            let show_plaintext = is_shown(ids!(content.message.plaintext_view));
+            let show_html = is_shown(ids!(content.message.html_view));
+            // a quoted message and a thread's summary take the full width, not the bubble's
+            let has_quote = is_shown(ids!(mobile_reply_preview))
+                || is_shown(ids!(content.thread_root_summary));
+            let natural_width = if mini_app {
+                max_width.min(280.0)
+            } else if card {
+                max_width
+            } else if show_plaintext {
                 label.borrow().map(|label| {
                     let text = label.text();
+                    let hash = hash_str(&text);
+                    let font_size_bits = label.draw_text.text_style.font_size.to_bits();
                     let scale_bits = label.draw_text.font_scale.to_bits();
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                    std::hash::Hash::hash(text.as_str(), &mut hasher);
-                    let hash = std::hash::Hasher::finish(&hasher);
-                    if let Some((cached_hash, cached_len, cached_scale, cached_w)) = self.cached_bubble_width
-                        && cached_hash == hash
-                        && cached_len == text.len()
-                        && cached_scale == scale_bits
+                    if let Some(cached) = self.cached_bubble_width
+                        && !cached.is_html
+                        && cached.text_hash == hash
+                        && cached.text_len == text.len()
+                        && cached.font_size_bits == font_size_bits
+                        && cached.font_scale_bits == scale_bits
+                        && cached.edited_hash == edited_hash
+                        && cached.edited_font_size_bits == edited_font_size_bits
                     {
-                        return cached_w;
+                        return cached.natural_width;
                     }
-                    let measured = label.draw_text.layout(cx, 0.0, 0.0, None, false, Align::default(), &text)
-                        .rows.iter().map(|row| (row.width_in_lpxs * label.draw_text.font_scale) as f64)
-                        .fold(0.0, f64::max).ceil() + 22.0;
-                    self.cached_bubble_width = Some((hash, text.len(), scale_bits, measured));
+                    let mut measured = measure_label_text_width(cx, &label.draw_text, &text) + 22.0;
+                    if let Some((ref el_ref, ref edit_text, _, _)) = edited_label_info
+                        && let Some(el) = el_ref.borrow()
+                    {
+                        measured = measured.max(measure_label_text_width(cx, &el.draw_text, edit_text) + 22.0);
+                    }
+                    self.cached_bubble_width = Some(CachedBubbleWidth {
+                        is_html: false,
+                        text_hash: hash,
+                        text_len: text.len(),
+                        font_size_bits,
+                        font_scale_bits: scale_bits,
+                        edited_hash,
+                        edited_font_size_bits,
+                        natural_width: measured,
+                    });
                     measured
                 }).unwrap_or(max_width)
-            } else { max_width };
+            } else if show_html {
+                let html_body = self.view.html(cx, ids!(content.message.html_view.html)).text();
+                label.borrow().map(|label| {
+                    let hash = hash_str(&html_body);
+                    let font_size_bits = label.draw_text.text_style.font_size.to_bits();
+                    let scale_bits = label.draw_text.font_scale.to_bits();
+                    if let Some(cached) = self.cached_bubble_width
+                        && cached.is_html
+                        && cached.text_hash == hash
+                        && cached.text_len == html_body.len()
+                        && cached.font_size_bits == font_size_bits
+                        && cached.font_scale_bits == scale_bits
+                        && cached.edited_hash == edited_hash
+                        && cached.edited_font_size_bits == edited_font_size_bits
+                    {
+                        return cached.natural_width;
+                    }
+                    let measured = if let Some(compact) = extract_compact_html_text(&html_body) {
+                        let base_w = measure_label_text_width(cx, &label.draw_text, &compact.text);
+                        let mut w = (base_w * compact.width_multiplier + compact.extra_padding).ceil() + 22.0;
+                        if let Some((ref el_ref, ref edit_text, _, _)) = edited_label_info
+                            && let Some(el) = el_ref.borrow()
+                        {
+                            w = w.max(measure_label_text_width(cx, &el.draw_text, edit_text) + 22.0);
+                        }
+                        w
+                    } else {
+                        f64::INFINITY
+                    };
+                    self.cached_bubble_width = Some(CachedBubbleWidth {
+                        is_html: true,
+                        text_hash: hash,
+                        text_len: html_body.len(),
+                        font_size_bits,
+                        font_scale_bits: scale_bits,
+                        edited_hash,
+                        edited_font_size_bits,
+                        natural_width: measured,
+                    });
+                    measured
+                }).unwrap_or(max_width)
+            } else {
+                max_width
+            };
             let bubble_width = natural_width.clamp(44.0, max_width);
-            // a quoted message and a thread's summary take the full width, not the bubble's
-            let has_quote = self.view.widget(cx, ids!(mobile_reply_preview)).visible()
-                || self.view.widget(cx, ids!(content.thread_root_summary)).visible();
             if let Some(mut content) = self.view.view(cx, ids!(body.content)).borrow_mut() {
                 content.walk.width = Size::Fixed(if has_quote { max_width } else { bubble_width });
             }
@@ -9664,7 +9758,7 @@ impl Message {
             ids!(content.agent_run_card_2),
         ].into_iter().any(|path| {
             let card = self.view.widget(cx, path);
-            card.visible() && card.area().clipped_rect(cx).contains(abs)
+            is_widget_shown(&card) && card.area().clipped_rect(cx).contains(abs)
         });
         in_card
             || (self.is_toolbar_shown && self.hover_toolbar_widget.as_message_hover_toolbar().contains(cx, abs))
@@ -9685,7 +9779,7 @@ impl Message {
     }
 
     fn open_context_menu(&mut self, cx: &mut Cx, room_screen_widget_uid: WidgetUid, mut details: MessageDetails, abs_pos: DVec2) {
-        let selected = if self.view.widget(cx, ids!(content.agent_reply)).visible() {
+        let selected = if is_widget_shown(&self.view.widget(cx, ids!(content.agent_reply))) {
             self.view.html_or_plaintext(cx, ids!(content.agent_reply.card.agent_reply_body)).selected_text(cx)
         } else {
             let body = self.view.html_or_plaintext(cx, ids!(content.message));
@@ -11139,6 +11233,182 @@ mod auto_read_tests {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CachedBubbleWidth {
+    is_html: bool,
+    text_hash: u64,
+    text_len: usize,
+    font_size_bits: u32,
+    font_scale_bits: u32,
+    edited_hash: u64,
+    edited_font_size_bits: u32,
+    natural_width: f64,
+}
+
+#[inline]
+fn is_widget_shown(widget: &WidgetRef) -> bool {
+    !widget.is_empty() && widget.visible()
+}
+
+fn hash_str(text: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(text, &mut hasher);
+    std::hash::Hasher::finish(&hasher)
+}
+
+fn measure_label_text_width(cx: &mut Cx, draw_text: &DrawText, text: &str) -> f64 {
+    draw_text
+        .layout(cx, 0.0, 0.0, None, false, Align::default(), text)
+        .rows
+        .iter()
+        .map(|row| (row.width_in_lpxs * draw_text.font_scale) as f64)
+        .fold(0.0, f64::max)
+        .ceil()
+}
+
+#[derive(Debug, PartialEq)]
+struct CompactHtmlBubbleText {
+    text: String,
+    width_multiplier: f64,
+    extra_padding: f64,
+}
+
+fn decode_html_entities(input: &str, out: &mut String) {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some(semi_rel) = bytes[i + 1..].iter().position(|&b| b == b';')
+        {
+            let entity = &input[i + 1..i + 1 + semi_rel];
+            let decoded_char = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded_char {
+                out.push(ch);
+                i += semi_rel + 2;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+}
+
+/// Extracts visible text lines and a small formatting allowance when an HTML message
+/// contains only simple paragraph/inline formatting (`<p>`, `<br>`, `<b>`/`<strong>`,
+/// `<i>`/`<em>`, `<u>`, `<s>`/`<del>`, `<code>`, `<span>`, `<font>`, ordinary `<a>`).
+///
+/// Returns `None` for block/complex elements (`<pre>`, `<table>`, `<blockquote>`,
+/// lists, headings, images, diagrams, `<details>`, or `matrix.to` / `matrix:` pill links),
+/// signaling the bubble to expand to `max_width`.
+fn extract_compact_html_text(html: &str) -> Option<CompactHtmlBubbleText> {
+    let mut out = String::with_capacity(html.len());
+    let mut has_bold = false;
+    let mut inline_code_spans = 0usize;
+    let mut link_spans = 0usize;
+    let mut rest = html;
+
+    while !rest.is_empty() {
+        if let Some(lt) = rest.find('<') {
+            if lt > 0 {
+                decode_html_entities(&rest[..lt], &mut out);
+            }
+            let after_lt = &rest[lt + 1..];
+            if let Some(comment_rest) = after_lt.strip_prefix("!--") {
+                let end = comment_rest.find("-->")?;
+                rest = &comment_rest[end + 3..];
+                continue;
+            }
+            let gt = after_lt.find('>')?;
+            let tag_inner = after_lt[..gt].trim();
+            rest = &after_lt[gt + 1..];
+
+            if tag_inner.is_empty() {
+                return None;
+            }
+            let (is_closing, tag_body) = match tag_inner.strip_prefix('/') {
+                Some(s) => (true, s.trim_start()),
+                None => (false, tag_inner),
+            };
+            let name_end = tag_body
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .unwrap_or(tag_body.len());
+            let tag_name = tag_body[..name_end].to_ascii_lowercase();
+            let attrs = &tag_body[name_end..];
+
+            match tag_name.as_str() {
+                "p" => {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+                "br" => {
+                    out.push('\n');
+                }
+                "b" | "strong" => {
+                    if !is_closing {
+                        has_bold = true;
+                    }
+                }
+                "code" => {
+                    if !is_closing {
+                        inline_code_spans += 1;
+                    }
+                }
+                "a" => {
+                    if !is_closing {
+                        let attrs_lower = attrs.to_ascii_lowercase();
+                        if attrs_lower.contains("matrix.to") || attrs_lower.contains("matrix:") {
+                            return None;
+                        }
+                        link_spans += 1;
+                    }
+                }
+                "i" | "em" | "u" | "s" | "del" | "span" | "font" => {}
+                _ => return None,
+            }
+        } else {
+            decode_html_entities(rest, &mut out);
+            break;
+        }
+    }
+
+    let trimmed = out.trim_end_matches('\n');
+    if trimmed.trim().is_empty() {
+        return None;
+    }
+    let width_multiplier = if has_bold {
+        1.08
+    } else if inline_code_spans > 0 {
+        1.06
+    } else {
+        1.0
+    };
+    let extra_padding = (inline_code_spans as f64) * 12.0
+        + (link_spans as f64) * 4.0
+        + if has_bold { 4.0 } else { 0.0 };
+
+    Some(CompactHtmlBubbleText {
+        text: trimmed.to_string(),
+        width_multiplier,
+        extra_padding,
+    })
+}
+
 #[cfg(test)]
 mod run_status_visibility_tests {
     use super::is_run_card_data;
@@ -11156,5 +11426,233 @@ mod run_status_visibility_tests {
             "roomId": "!room:test", "eventId": "$trigger", "threadRoot": "!room:test", "requester": "@requester:test",
             "owner": "@owner:test", "runtime": "codex", "state": "running", "revision": 0});
         assert!(is_run_card_data(MSGTYPE, &data(card)));
+    }
+}
+
+#[cfg(test)]
+mod compact_message_bubble_width_tests {
+    use super::*;
+    use crate::shared::agent_usage::AgentUsageWidgetRefExt;
+    use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+
+    fn make_message(cx: &mut Cx, template: &str) -> WidgetRef {
+        cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = match template {
+                "OwnMessage" => script_eval!(vm, { mod.widgets.OwnMessage {} }),
+                "MobileOwnMessage" => script_eval!(vm, { mod.widgets.MobileOwnMessage {} }),
+                other => panic!("unexpected template {other}"),
+            };
+            let widget = WidgetRef::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "script errors for {template}: {errors:?}");
+            widget
+        })
+    }
+
+    fn draw_message(cx: &mut Cx, msg: &WidgetRef, width: f64) {
+        let size = dvec2(width, 600.0);
+        cx.redraw_all();
+        let pass = DrawPass::new(cx);
+        pass.set_size(cx, size);
+        let mut list = DrawList2d::new(cx);
+        let event = std::mem::take(&mut cx.new_draw_event);
+        let mut draw = CxDraw::new(cx, &event);
+        let mut cx2d = Cx2d::new(&mut draw);
+        cx2d.begin_pass(&pass, None);
+        list.begin_always(&mut cx2d);
+        cx2d.begin_root_turtle(size, Layout::flow_down());
+        msg.draw_walk_all(&mut cx2d, &mut Scope::empty(), Walk::new(Size::Fixed(width), Size::fit()));
+        cx2d.end_pass_sized_turtle();
+        list.end(&mut cx2d);
+        cx2d.end_pass(&pass);
+    }
+
+    #[test]
+    fn plaintext_short_message_bubbles_stay_compact_and_hug_own_avatar() {
+        for template in ["OwnMessage", "MobileOwnMessage"] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let msg = make_message(&mut cx, template);
+            msg.html_or_plaintext(&cx, ids!(content.message)).show_plaintext(&mut cx, "hello?");
+
+            draw_message(&mut cx, &msg, 1000.0);
+
+            let bubble_rect = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+            assert!(
+                bubble_rect.size.x >= 44.0 && bubble_rect.size.x < 120.0,
+                "{template} short plaintext bubble must stay compact, got {:?}",
+                bubble_rect
+            );
+
+            if template == "OwnMessage" {
+                let profile_rect = msg.view(&cx, ids!(body.profile)).area().rect(&cx);
+                let gap = profile_rect.pos.x - (bubble_rect.pos.x + bubble_rect.size.x);
+                assert!(
+                    (gap - 10.0).abs() <= 1.5,
+                    "OwnMessage compact bubble must sit tightly beside right profile column (expected ~10px spacing, got {gap}, bubble={bubble_rect:?}, profile={profile_rect:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simple_html_is_compact_while_blocks_and_cards_expand_to_max_width() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let msg = make_message(&mut cx, "OwnMessage");
+
+        for html in [
+            "<p>hello?</p>",
+            "<strong>hello?</strong>",
+            "<code>hi</code>",
+            "<p>a &amp; b<br/>ok</p>",
+        ] {
+            msg.html_or_plaintext(&cx, ids!(content.message)).show_html(&mut cx, html);
+            draw_message(&mut cx, &msg, 1000.0);
+            let bubble_rect = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+            assert!(
+                bubble_rect.size.x >= 44.0 && bubble_rect.size.x < 140.0,
+                "simple HTML `{html}` must stay compact, got {:?}",
+                bubble_rect
+            );
+        }
+
+        for complex_html in [
+            "<pre><code>fn main() {}</code></pre>",
+            "<ul><li>item</li></ul>",
+            "<a href=\"https://matrix.to/#/@alice:example.org\">Alice</a>",
+        ] {
+            msg.html_or_plaintext(&cx, ids!(content.message)).show_html(&mut cx, complex_html);
+            draw_message(&mut cx, &msg, 1000.0);
+            let bubble_rect = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+            assert!(
+                (bubble_rect.size.x - 640.0).abs() <= 1.0,
+                "complex HTML `{complex_html}` must expand to 640px max_width, got {:?}",
+                bubble_rect
+            );
+        }
+
+        // Back to short plaintext, with a visible card slot (gitfab_stage_card) -> expands to 640px.
+        msg.html_or_plaintext(&cx, ids!(content.message)).show_plaintext(&mut cx, "hello?");
+        let _ = message_card_slot(&mut cx, &msg, ids!(content.gitfab_stage_card), true);
+        draw_message(&mut cx, &msg, 1000.0);
+        let with_card = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+        assert!(
+            (with_card.size.x - 640.0).abs() <= 1.0,
+            "visible gitfab_stage_card must expand bubble to 640px, got {:?}",
+            with_card
+        );
+        let _ = message_card_slot(&mut cx, &msg, ids!(content.gitfab_stage_card), false);
+
+        // Collapsed agent_usage (show_toggle: false, not expanded) must keep short bubble compact.
+        let usage_id = "compact-test-usage";
+        crate::shared::agent_usage::set_expanded_for_test(&mut cx, usage_id, false);
+        let usage_card = message_card_slot(&mut cx, &msg, ids!(content.agent_usage), true).unwrap();
+        usage_card
+            .as_agent_usage()
+            .populate_details(&mut cx, usage_id.to_string(), Some("3s · 50 tokens"));
+        draw_message(&mut cx, &msg, 1000.0);
+        let collapsed_usage = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+        assert!(
+            collapsed_usage.size.x < 120.0,
+            "collapsed agent_usage must not stretch short message to 640px, got {:?}",
+            collapsed_usage
+        );
+
+        // Expanded agent_usage expands bubble to 640px max_width.
+        crate::shared::agent_usage::set_expanded_for_test(&mut cx, usage_id, true);
+        usage_card.as_agent_usage().refresh_expansion(&mut cx);
+        draw_message(&mut cx, &msg, 1000.0);
+        let expanded_usage = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+        assert!(
+            (expanded_usage.size.x - 640.0).abs() <= 1.0,
+            "expanded agent_usage must expand bubble to 640px, got {:?}",
+            expanded_usage
+        );
+        crate::shared::agent_usage::set_expanded_for_test(&mut cx, usage_id, false);
+    }
+
+    #[test]
+    fn very_short_edited_message_fits_edited_indicator_and_stays_compact() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let msg = make_message(&mut cx, "OwnMessage");
+        msg.html_or_plaintext(&cx, ids!(content.message)).show_plaintext(&mut cx, "hi");
+
+        let edited = msg.lazy_view(&cx, ids!(content.edited_indicator));
+        edited.set_visible(&mut cx, true);
+        draw_message(&mut cx, &msg, 1000.0);
+
+        let bubble_rect = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+        let edit_label = edited.content().label(&cx, ids!(edit_label));
+        let edit_label_w = {
+            let inner = edit_label.borrow().unwrap();
+            measure_label_text_width(&mut cx, &inner.draw_text, &inner.text())
+        };
+        assert!(
+            bubble_rect.size.x >= edit_label_w + 20.0,
+            "bubble ({:?}) must accommodate edit_label width ({edit_label_w})",
+            bubble_rect
+        );
+        assert!(
+            bubble_rect.size.x < 140.0,
+            "very short edited message bubble must remain compact, got {:?}",
+            bubble_rect
+        );
+
+        // Increasing font_size invalidates cached_bubble_width and widens the bubble.
+        let initial_w = bubble_rect.size.x;
+        msg.html_or_plaintext(&cx, ids!(content.message)).show_plaintext(&mut cx, "hello?");
+        draw_message(&mut cx, &msg, 1000.0);
+        let before_scale = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx).size.x;
+        assert!(before_scale >= initial_w.min(44.0));
+        {
+            let pt = msg.label(&cx, ids!(content.message.plaintext_view.pt_label));
+            let mut pt_inner = pt.borrow_mut().unwrap();
+            pt_inner.draw_text.text_style.font_size *= 1.5;
+        }
+        draw_message(&mut cx, &msg, 1000.0);
+        let after_scale = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx).size.x;
+        assert!(
+            after_scale > before_scale + 5.0,
+            "font_size increase must invalidate bubble width cache: before={before_scale}, after={after_scale}"
+        );
+    }
+
+    #[test]
+    fn extract_compact_html_text_handles_entities_line_breaks_and_rejects_blocks() {
+        let plain = extract_compact_html_text("<p>a &amp; b &lt; c &gt; d &quot;e&quot; &#39;f&#x27;&nbsp;g</p>").unwrap();
+        assert_eq!(plain.text, "a & b < c > d \"e\" 'f' g");
+        assert_eq!(plain.width_multiplier, 1.0);
+
+        let multi = extract_compact_html_text("<p>line 1</p><p>line 2<br>line 3</p>").unwrap();
+        assert_eq!(multi.text, "line 1\nline 2\nline 3");
+
+        let bold = extract_compact_html_text("<strong>hello?</strong>").unwrap();
+        assert_eq!(bold.text, "hello?");
+        assert!(bold.width_multiplier > 1.0);
+
+        let inline_code = extract_compact_html_text("<code>hi</code>").unwrap();
+        assert_eq!(inline_code.text, "hi");
+        assert!(inline_code.extra_padding >= 12.0);
+
+        for blocked in [
+            "<pre><code>x</code></pre>",
+            "<table><tr><td>x</td></tr></table>",
+            "<blockquote>quoted</blockquote>",
+            "<ul><li>one</li></ul>",
+            "<ol><li>one</li></ol>",
+            "<hr/>",
+            "<img src=\"mxc://x/y\"/>",
+            "<h1>Title</h1>",
+            "<details><summary>more</summary>x</details>",
+            "<chatdiagram>graph TD; A-->B;</chatdiagram>",
+            "<a href=\"https://matrix.to/#/@alice:example.org\">Alice</a>",
+        ] {
+            assert!(
+                extract_compact_html_text(blocked).is_none(),
+                "expected None for complex HTML: {blocked}"
+            );
+        }
     }
 }
