@@ -13,8 +13,9 @@ pub(crate) fn install_over_theme_builds(vm: &mut makepad_widgets::ScriptVm) {
     install(vm);
 }
 
-/// On iOS, Makepad's HAL already uses zero-copy `FontSet::System` system fonts
-/// in `app_main!`, avoiding 26 MB of unpacked PingFang TTC resident memory.
+/// On iOS 18+ / 27, system `PingFangUI.ttc` stores outlines in Apple's private
+/// `hvgl` table rather than standard OpenType `CFF`/`glyf` tables, so iOS uses
+/// `app_main!(App, font_set: International)` bundled CJK/Emoji fonts directly.
 #[cfg(target_os = "ios")]
 pub(crate) fn install_over_theme_builds(_vm: &mut makepad_widgets::ScriptVm) {}
 

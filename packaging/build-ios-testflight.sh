@@ -133,6 +133,13 @@ if ! schemes=$(/usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes:0:CFBundleURL
     exit 1
 fi
 
+if ! scene_cls=$(/usr/libexec/PlistBuddy -c "Print :UIApplicationSceneManifest:UISceneConfigurations:UIWindowSceneSessionRoleApplication:0:UISceneDelegateClassName" "$PLIST" 2>/dev/null) \
+    || [[ "$scene_cls" != "HagencySceneDelegate" ]]; then
+    echo "Error: $PLIST is missing HagencySceneDelegate in UIApplicationSceneManifest, which traps at launch on iOS 27+ SDK." >&2
+    echo "       Check packaging/ios/Info.additions.plist and cargo-makepad's plist merge." >&2
+    exit 1
+fi
+
 # ---- 4. Extract entitlements from the App Store profile ----
 security cms -D -i "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision" \
   > /tmp/profile.plist
