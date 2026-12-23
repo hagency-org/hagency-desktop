@@ -9,6 +9,29 @@ use std::{
     sync::{Arc, LazyLock, Mutex, Weak},
 };
 
+/// Keep the existing per-batch limit without rejecting larger accounts.
+/// Responses stay paired with their original row even across batch boundaries.
+async fn discovery_rows<'a, F, Fut>(
+    rows: &'a [Value], active_only: bool, fetch: F,
+) -> Result<Vec<(&'a Value, &'a str, Value)>, String>
+where
+    F: Fn(&'a str) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    let mut results = Vec::new();
+    for batch in rows.chunks(128) {
+        let entries = batch.iter()
+            .filter(|row| !active_only || row["state"] == "active")
+            .filter_map(|row| row["id"].as_str().map(|id| (row, id)));
+        let requests = entries.map(|(row, id)| {
+            let response = fetch(id);
+            async move { response.await.map(|value| (row, id, value)) }
+        });
+        results.extend(futures_util::future::try_join_all(requests).await?);
+    }
+    Ok(results)
+}
+
 fn matching_binding_recovery(command: &Command, saved: &Value) -> Option<Command> {
     let Command::BindAgent { agent_id, input } = command else {return None;};
     let mut matches = saved["commands"].as_array()?.iter().filter(|record|
@@ -812,13 +835,10 @@ impl Service {
                 self.execute(Command::Projects),
             )?;
             let projects = projects["projects"].as_array().ok_or("room_discovery_unavailable")?;
-            if projects.len() > 128 { return Err("room_discovery_incomplete".into()); }
-            let project_ids: Vec<&str> = projects.iter().filter_map(|p| p["id"].as_str()).collect();
-            let room_lists = futures_util::future::try_join_all(
-                project_ids.iter().map(|&id| self.execute(Command::ProjectRooms { project_id: id.into() })),
-            )
-            .await?;
-            for (id, rooms) in project_ids.into_iter().zip(room_lists) {
+            let room_lists = discovery_rows(projects, false, |id| {
+                self.execute(Command::ProjectRooms { project_id: id.into() })
+            }).await?;
+            for (_, id, rooms) in room_lists {
                 if rooms["rooms"].as_array().is_some_and(|rooms| rooms.iter().any(|room| room["roomId"] == room_id && room["active"] == true)) {
                     self.check()?;
                     return Ok(serde_json::json!({"roomId":room_id,"projectId":id,"agents":roster["agents"]}));
@@ -848,20 +868,13 @@ impl Service {
                 },
             )?;
             let agents = roster["agents"].as_array().ok_or("room_discovery_unavailable")?;
-            if agents.len() > 128 {return Err("room_discovery_incomplete".into());}
-            let active_agents: Vec<(&Value, &str)> = agents
-                .iter()
-                .filter(|a| a["state"] == "active")
-                .filter_map(|a| a["id"].as_str().map(|id| (a, id)))
-                .collect();
-            let all_bindings = futures_util::future::try_join_all(
-                active_agents.iter().map(|(_, id)| self.execute(Command::Bindings { agent_id: (*id).into() })),
-            )
-            .await?;
+            let all_bindings = discovery_rows(agents, true, |id| {
+                self.execute(Command::Bindings { agent_id: id.into() })
+            }).await?;
             let current_device = devices["currentDeviceId"].as_str();
             let mut matched = Vec::new();
             let mut any_local = false;
-            for ((agent, id), bindings) in active_agents.into_iter().zip(all_bindings) {
+            for (agent, id, bindings) in all_bindings {
                 let Some(binding) = bindings["bindings"].as_array().and_then(|rows| {
                     rows.iter().find(|b| {
                         b["roomId"] == room_id
@@ -1449,6 +1462,24 @@ mod tests {
             assert_eq!(host, expected);
             assert_eq!(host.require().is_ok(), expected == LocalAgentHost::Here);
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_keeps_projects_and_active_agents_beyond_the_first_batch() {
+        let mut rows: Vec<_> = (0..129).map(|i|
+            serde_json::json!({"id":i.to_string(),"state":"suspended"})
+        ).collect();
+        rows[128]["state"] = Value::from("active");
+        let fetch = |id: &str| std::future::ready(Ok(Value::from(id)));
+        let projects = discovery_rows(&rows, false, fetch).await.unwrap();
+        assert_eq!(projects.len(), 129);
+        assert_eq!(projects[128], (&rows[128], "128", Value::from("128")));
+        let agents = discovery_rows(&rows, true, fetch).await.unwrap();
+        assert_eq!(agents, vec![projects[128].clone()]);
+        let result = discovery_rows(&rows, false, |id| std::future::ready(
+            if id == "128" { Err("unavailable".to_owned()) } else { Ok(Value::Null) }
+        )).await;
+        assert_eq!(result.unwrap_err(), "unavailable");
     }
 
     fn matrix_probe_api_error(
