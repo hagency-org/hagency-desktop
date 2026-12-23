@@ -1028,7 +1028,12 @@ impl Session {
                     .await
                     .map_err(|error| antigravity_session_open_error(error, profile))?;
                 }
-                antigravity_apply_model_and_effort(wire, profile).await?;
+                wire.apply_model_and_effort(&profile.model, &profile.effort)
+                    .await
+                    .map_err(|err| match err {
+                        acp::Error::Unsupported => Error::Profile("Antigravity model or effort unavailable"),
+                        _ => Error::Protocol("Antigravity model or effort selection failed"),
+                    })?;
                 *bound = Some(scope.clone());
                 Ok(())
             }
@@ -1494,70 +1499,6 @@ pub fn antigravity_uses_default_config(home: &Path, config: &Path) -> bool {
             .as_deref()
             == Some(config)
             || home.join(".gemini").canonicalize().ok().as_deref() == Some(config))
-}
-
-async fn antigravity_apply_model_and_effort(
-    wire: &mut Antigravity,
-    profile: &Profile,
-) -> Result<()> {
-    let effort = match profile.effort.as_str() {
-        "" | "none" => None,
-        other => Some(other),
-    };
-    if let Some(state) = wire.models().cloned() {
-        let target = if let Some(eff) = effort {
-            let suffixed = format!("{}-{eff}", profile.model);
-            if state.available_models.iter().any(|m| m.model_id == suffixed) {
-                Some(suffixed)
-            } else if state
-                .available_models
-                .iter()
-                .any(|m| m.model_id == profile.model)
-            {
-                Some(profile.model.clone())
-            } else {
-                None
-            }
-        } else if state
-            .available_models
-            .iter()
-            .any(|m| m.model_id == profile.model)
-        {
-            Some(profile.model.clone())
-        } else {
-            ["medium", "high", "low", "xhigh", "max"]
-                .iter()
-                .map(|pref| format!("{}-{pref}", profile.model))
-                .find(|cand| state.available_models.iter().any(|m| &m.model_id == cand))
-        };
-        if let Some(target) = target {
-            if state.current_model_id.as_deref() != Some(target.as_str()) {
-                let _ = wire.session_set_model(&target).await;
-            }
-            return Ok(());
-        }
-    }
-    if wire
-        .config_options()
-        .iter()
-        .any(|o| o.id == "model" || o.category.as_deref() == Some("model"))
-    {
-        let _ = wire
-            .session_set_config_option("model", serde_json::json!(profile.model), None)
-            .await;
-    }
-    if let Some(eff) = effort {
-        if wire
-            .config_options()
-            .iter()
-            .any(|o| o.id == "thought_level" || o.category.as_deref() == Some("thought_level"))
-        {
-            let _ = wire
-                .session_set_config_option("thought_level", serde_json::json!(eff), None)
-                .await;
-        }
-    }
-    Ok(())
 }
 
 struct PersonalAntigravityHost<'a> {

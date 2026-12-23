@@ -1,4 +1,6 @@
 //! Host-owned custody of one supervised `agy acp --stdio` child process.
+mod selection;
+
 use super::{
     Cleanup, SharedTextActivityControl, SharedTextProcessObservation, SharedTextProcessSource,
     StartError,
@@ -329,6 +331,11 @@ impl OwnedAntigravitySession {
 
     pub async fn session_set_mode(&mut self, mode_id: &str) -> Result<(), Error> {
         self.driver.session_set_mode(mode_id).await
+    }
+
+    /// Apply the requested profile before the caller binds the session.
+    pub async fn apply_model_and_effort(&mut self, model: &str, effort: &str) -> Result<(), Error> {
+        selection::apply(&mut self.driver, model, effort).await
     }
 
     pub async fn session_set_model(&mut self, model_id: &str) -> Result<(), Error> {
