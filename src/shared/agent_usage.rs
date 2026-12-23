@@ -136,6 +136,16 @@ pub fn clear_session(cx: &mut Cx) {
     cx.global::<ExpandedUsage>().0.clear();
 }
 
+#[cfg(test)]
+pub(crate) fn set_expanded_for_test(cx: &mut Cx, identity: &str, expanded: bool) {
+    let set = &mut cx.global::<ExpandedUsage>().0;
+    if expanded {
+        set.insert(identity.to_string());
+    } else {
+        set.remove(identity);
+    }
+}
+
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
