@@ -7,14 +7,18 @@ use super::provisioning::{AgentProvisioningAction, ProvisioningStage};
 use std::{collections::HashSet, time::Instant};
 use crate::sliding_sync::spawn_async_task;
 
-/// Mobile platforms (iOS, Android, HarmonyOS) do not bundle local CLI coding
-/// agents or a local `owner-daemon` hosting service; they manage remote/pooled
-/// Agents, Matrix project spaces, room bindings, approvals, and work reviews.
-pub const SUPPORTS_LOCAL_HOSTING: bool = cfg!(not(any(
-    target_os = "ios",
-    target_os = "android",
-    target_env = "ohos",
-)));
+/// Mobile platforms (iOS, Android, HarmonyOS) and CLI-free `--features mobile`
+/// builds do not bundle local CLI coding agents or a local `owner-daemon`
+/// hosting service; they manage remote/pooled Agents, Matrix project spaces,
+/// room bindings, approvals, and work reviews.
+pub const SUPPORTS_LOCAL_HOSTING: bool = cfg!(all(
+    feature = "octos-local",
+    not(any(
+        target_os = "ios",
+        target_os = "android",
+        target_env = "ohos",
+    )),
+));
 
 /// `shared_workspace` is the project directory shown to the owner when the
 /// shared-workspace opt-in is selected; the service refuses the start when the

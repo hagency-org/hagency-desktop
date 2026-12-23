@@ -75,8 +75,7 @@ fn root_code(error: ::hagency::owner_roots::RootError) -> String {
     error.code().to_owned()
 }
 
-/// Platforms without the per-user registry use one stable profile-local root.
-#[cfg(any(not(any(target_os = "macos", target_os = "linux")), test))]
+/// Platforms without the per-user registry (or CLI-free mobile builds) use one stable profile-local root.
 fn profile_owner_root(data_dir: &Path, origin: &str, owner: &str) -> Result<PathBuf, String> {
     let identity = serde_json::to_vec(&(origin, owner)).map_err(|_| "invalid_account_identity")?;
     Ok(data_dir.join("native-owner").join(blake3::hash(&identity).to_hex().as_str()))
@@ -84,6 +83,10 @@ fn profile_owner_root(data_dir: &Path, origin: &str, owner: &str) -> Result<Path
 
 /// Resolve the one registered owner root; new owners use the canonical path.
 pub fn select_root(locations: &Locations, data_dir: &Path, origin: &str, owner: &str) -> Result<PathBuf, String> {
+    if !crate::hagency::ui::SUPPORTS_LOCAL_HOSTING {
+        let _ = locations;
+        return profile_owner_root(data_dir, origin, owner);
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let _ = data_dir;
@@ -99,6 +102,10 @@ pub fn select_root(locations: &Locations, data_dir: &Path, origin: &str, owner: 
 /// Signing in does not claim an execution root on a daemon-hosted platform.
 /// Setup registers the canonical root; existing registered identities stay pinned.
 pub fn sign_in_root(locations: &Locations, data_dir: &Path, origin: &str, owner: &str) -> Result<PathBuf, String> {
+    if !crate::hagency::ui::SUPPORTS_LOCAL_HOSTING {
+        let _ = locations;
+        return profile_owner_root(data_dir, origin, owner);
+    }
     sign_in_root_with(locations, data_dir, origin, owner, cfg!(target_os = "macos"))
 }
 fn sign_in_root_with(locations: &Locations, data_dir: &Path, origin: &str, owner: &str, delegated: bool) -> Result<PathBuf, String> {
@@ -123,6 +130,10 @@ pub enum Execution {
 }
 
 pub fn execution(locations: &Locations, origin: &str, owner: &str) -> Result<Execution, String> {
+    if !crate::hagency::ui::SUPPORTS_LOCAL_HOSTING {
+        let _ = (locations, origin, owner);
+        return Ok(Execution::InProcess);
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use ::hagency::daemon::assignment::{Assignment, resolve_with};

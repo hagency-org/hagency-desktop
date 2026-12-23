@@ -445,10 +445,12 @@ impl MatchEvent for App {
         // Run-status lines this desktop's hosted Agents post follow the UI language.
         ::hagency::agent_run_controls::set_status_text(crate::home::agent_run_card::status_label);
         init_tracing();
-        // An update may have left the hosting service at this app's former executable.
-        let _ = std::thread::Builder::new()
-            .name("owner-hosting-service".into())
-            .spawn(crate::hagency::hosting::follow_renamed_executable);
+        if crate::hagency::ui::SUPPORTS_LOCAL_HOSTING {
+            // An update may have left the hosting service at this app's former executable.
+            let _ = std::thread::Builder::new()
+                .name("owner-hosting-service".into())
+                .spawn(crate::hagency::hosting::follow_renamed_executable);
+        }
 
         // On iOS (and potentially other devices), there is a very low limit
         // (albeit a soft limit) on max file descriptors, as little as 256.
