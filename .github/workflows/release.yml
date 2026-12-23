@@ -345,7 +345,7 @@ jobs:
       - name: Signed and notarized macOS package
         if: runner.os == 'macOS' && vars.MACOS_SIGNED_RELEASE == 'true'
         env:
-          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY || 'Developer ID Application: GOSIM FOUNDATION LTD. (HMX6XGJZ3R)' }}
+          APPLE_SIGNING_IDENTITY: "${{ vars.APPLE_SIGNING_IDENTITY || 'Developer ID Application: GOSIM FOUNDATION LTD. (HMX6XGJZ3R)' }}"
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
