@@ -439,6 +439,9 @@ fn logout_reservation_rejects_stale_accounts_and_duplicate_dispatch() {
         let current = SessionPin::capture(&bob).unwrap();
         assert!(reserve_logout(&current));
         assert!(!reserve_logout(&current));
+        assert!(!crate::sliding_sync::notify_invalid_matrix_session(&alice, old.epoch(), true));
+        assert!(!crate::sliding_sync::notify_invalid_matrix_session(&bob, current.epoch(), true));
+        assert!(!crate::sliding_sync::token_expired());
         assert!(!crate::sliding_sync::request_account_change(Some(old.owner().clone())));
         // Force replacement between reservation and task start, even though
         // the normal account picker cannot do this while logout is reserved.

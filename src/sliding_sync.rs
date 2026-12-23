@@ -4740,14 +4740,15 @@ pub(crate) fn token_expired() -> bool {
     TOKEN_EXPIRED.load(Ordering::Acquire)
 }
 
-fn mark_token_expired() {
+fn mark_token_expired(session: &crate::matrix_context::SessionPin) -> bool {
     let _transition = ACCOUNT_TRANSITION.lock().unwrap_or_else(|e| e.into_inner());
-    if account_changing() || is_logout_in_progress() { return; }
+    if !session.is_current() { return false; }
     // Publish the transition before retiring the current service so a concurrent
     // initializer cannot replace it while asynchronous SDK teardown is pending.
     TOKEN_EXPIRED.store(true, Ordering::Release);
     crate::hagency::backend::Service::retire_current();
     TOKEN_EXPIRED_NOTIFY.notify_one();
+    true
 }
 
 /// Whether the sync service currently reports the homeserver as unreachable.
@@ -5374,7 +5375,9 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
         // Start the new session watcher after clearing the old session's fence.
         // Its immediate check must neither exit on the old flag nor have a new
         // rejection cleared after it has synchronously retired native authority.
-        subscriber_task_handles.push(handle_session_changes(client.clone()));
+        let session = crate::matrix_context::SessionPin::capture(&client)
+            .expect("logged-in SDK client has session metadata");
+        subscriber_task_handles.push(handle_session_changes(client.clone(), session.clone()));
         let mut app_state = match app_state_res {
             Ok(state) => state.unwrap_or_default(),
             Err(error) => {
@@ -5384,11 +5387,9 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
             }
         };
         app_state.retain_accessible_rooms(|id| client.get_room(id).map(|room| room.state()));
-        let session = crate::matrix_context::SessionPin::capture(&client)
-            .expect("logged-in SDK client has session metadata");
-        Cx::post_action(crate::app::SessionReady { session, app_state });
+        Cx::post_action(crate::app::SessionReady { session: session.clone(), app_state });
         subscriber_task_handles.push(handle_sync_indicator_subscriber(&sync_service));
-        subscriber_task_handles.push(handle_sync_service_state_subscriber(sync_service.state()));
+        subscriber_task_handles.push(handle_sync_service_state_subscriber(sync_service.state(), session));
 
         let room_list_service = sync_service.room_list_service();
         subscriber_task_handles.push(handle_profile_sync_recovery(
@@ -6487,8 +6488,8 @@ pub(crate) fn set_app_foreground(foreground: bool) {
     }
 }
 
-fn handle_session_changes(client: Client) -> JoinHandle<()> {
-    let epoch = crate::account_session::epoch();
+fn handle_session_changes(client: Client, session: crate::matrix_context::SessionPin) -> JoinHandle<()> {
+    let epoch = session.epoch();
     let mut receiver = client.subscribe_to_session_changes();
     crate::account_session::spawn(async move {
         const HEALTHY_CHECK_INTERVAL: Duration = Duration::from_secs(120);
@@ -6529,7 +6530,7 @@ fn handle_session_changes(client: Client) -> JoinHandle<()> {
                         }
                         Ok(Err(error)) if crate::session_auth::http_requires_login(&error) => {
                             error!("Matrix authorization requires a new login (SDK refresh rejected).");
-                            mark_token_expired();
+                            if !mark_token_expired(&session) { break; }
                             Cx::post_action(LoginAction::LoginFailure("Your login session has expired. Please log in again.".into()));
                             break;
                         }
@@ -6553,7 +6554,7 @@ fn handle_session_changes(client: Client) -> JoinHandle<()> {
                         "Your login token is no longer valid.\n\nPlease log in again."
                     };
                     error!("Session token is no longer valid (soft_logout: {soft_logout}). Prompting re-login.");
-                    mark_token_expired();
+                    if !mark_token_expired(&session) { break; }
                     Cx::post_action(LoginAction::LoginFailure(msg.to_string()));
                     // Only prompt once — the SDK will keep emitting UnknownToken
                     // for every rejected request, but one re-login prompt suffices.
@@ -6781,10 +6782,14 @@ async fn cancel_hidden_failed_sends(echoes: Vec<LocalEcho>) {
     }
 }
 
-fn handle_sync_service_state_subscriber(mut subscriber: Subscriber<sync_service::State>) -> JoinHandle<()> {
+fn handle_sync_service_state_subscriber(
+    mut subscriber: Subscriber<sync_service::State>,
+    session: crate::matrix_context::SessionPin,
+) -> JoinHandle<()> {
     log!("Initial sync service state is {:?}", subscriber.get());
     crate::account_session::spawn(async move {
         while let Some(state) = subscriber.next().await {
+            if !session.matches_session() { break; }
             log!("Received a sync service state update: {state:?}");
             match state {
                 sync_service::State::Error(e) => {
@@ -6798,7 +6803,7 @@ fn handle_sync_service_state_subscriber(mut subscriber: Subscriber<sync_service:
                         // Setting TOKEN_EXPIRED signals the main monitoring loop to
                         // tear down the current session and wait for re-login.
                         error!("Sync service stopped due to invalid/expired access token: {e}.");
-                        mark_token_expired();
+                        if !mark_token_expired(&session) { break; }
                         if let Some(ss) = get_sync_service() {
                             ss.stop().await;
                             SYNC_SERVICE_ASSUMED_RUNNING.store(false, Ordering::Release);
@@ -8950,8 +8955,8 @@ pub(crate) fn install_link_test_client(client: Option<Client>) {
 
 /// Direct media transport must reproduce the SDK's terminal-session notification.
 pub(crate) fn notify_invalid_matrix_session(client: &matrix_sdk::Client, epoch: u64, soft_logout: bool) -> bool {
-    if epoch != crate::account_session::epoch() || !crate::matrix_context::is_current(client) { return false; }
-    mark_token_expired();
+    let Some(session) = crate::matrix_context::SessionPin::capture(client) else { return false; };
+    if epoch != session.epoch() || !mark_token_expired(&session) { return false; }
     let msg = if soft_logout { "Your login session has expired.\n\nPlease log in again." }
         else { "Your login token is no longer valid.\n\nPlease log in again." };
     Cx::post_action(LoginAction::LoginFailure(msg.into()));
