@@ -4812,9 +4812,27 @@ impl RoomScreen {
         let id = if self.chat_info_inline {ids!(desktop_chat_info_card)} else {ids!(compact_chat_info_card)};
         self.view.view(cx, self.info_panel_id()).visible() && self.view.view(cx, id).area().rect(cx).contains(abs)
     }
-    fn set_desktop_chat_info_visible(&mut self, cx: &mut Cx, visible: bool) {
+    pub fn open_room_settings(&mut self, cx: &mut Cx) {
+        self.view.action_room_board(cx, ids!(actions_board)).show_history(cx);
+        self.view.view(cx, ids!(room_screen_wrapper)).set_visible(cx, true);
+        self.set_desktop_chat_info_visible(cx, true);
+    }
+
+    pub fn set_desktop_chat_info_visible(&mut self, cx: &mut Cx, visible: bool) {
         self.chat_info_requested = visible;
         let available = self.view.area().rect(cx).size.x;
+        if available <= 0.0 {
+            // A newly created tab has not drawn yet. Clear `chat_info_inline` so the
+            // first `draw_walk` preserves `chat_info_requested` at both wide and compact widths.
+            self.chat_info_inline = false;
+            self.view.redraw(cx);
+            return;
+        }
+        if visible {
+            // An explicit request to open room info must not be auto-dismissed on a
+            // narrow (< 600px) pane because of a prior `chat_info_inline = true` state.
+            self.chat_info_inline = available >= 600.0;
+        }
         self.layout_desktop_chat_info(cx, available);
         self.view.redraw(cx);
     }
@@ -4935,13 +4953,14 @@ impl RoomScreen {
             self.view.redraw_self(cx);
             self.restore.clear(cx);
             self.is_loaded = false;
+            // Opening or restoring a conversation gives the timeline the full width.
+            // Information is shown only after an explicit click on its header icon
+            // or "Settings" in the room context menu.
+            self.chat_info_requested = false;
+            self.chat_info_inline = true;
+            self.view.mobile_chat_info(cx, ids!(desktop_chat_info)).clear();
+            self.view.mobile_chat_info(cx, ids!(compact_chat_info)).clear();
         }
-        // Opening or restoring a conversation gives the timeline the full width.
-        // Information is shown only after an explicit click on its header icon.
-        self.chat_info_requested = false;
-        self.chat_info_inline = true;
-        self.view.mobile_chat_info(cx, ids!(desktop_chat_info)).clear();
-        self.view.mobile_chat_info(cx, ids!(compact_chat_info)).clear();
         // Reset the the state of the inner loading pane.
         self.loading_pane(cx, ids!(loading_pane)).hide(cx);
         // Reset the user profile sliding pane so a previous room's open profile
@@ -5421,6 +5440,16 @@ impl RoomScreenRef {
             SignalToUI::set_ui_signal();
         }
     }
+    pub fn open_room_settings(&self, cx: &mut Cx) {
+        let Some(mut inner) = self.borrow_mut() else { return };
+        inner.open_room_settings(cx);
+    }
+
+    pub fn set_desktop_chat_info_visible(&self, cx: &mut Cx, visible: bool) {
+        let Some(mut inner) = self.borrow_mut() else { return };
+        inner.set_desktop_chat_info_visible(cx, visible);
+    }
+
     /// See [`RoomScreen::set_displayed_room()`].
     pub fn set_displayed_room(
         &self,
@@ -10683,6 +10712,39 @@ mod desktop_information_columns_tests {
                 assert_eq!(screen.view.view(&mut cx, ids!(chat_center)).area().rect(&cx).size.x, width);
                 screen.set_desktop_chat_info_visible(&mut cx, true);
             }
+        }
+    }
+
+    #[test]
+    fn open_room_settings_on_newly_created_undrawn_tab_expands_on_first_draw_at_wide_and_compact_widths() {
+        for width in [500.0, 840.0] {
+            let (mut cx, mut screen) = screen();
+            let room = RoomNameId::new(
+                matrix_sdk::RoomDisplayName::Named("General".into()),
+                matrix_sdk::ruma::RoomId::parse("!new-settings-tab:server").unwrap(),
+            );
+            // Simulate right-click -> Settings on an unopened room tab:
+            // `set_displayed_room` runs, then `open_room_settings` runs before the first draw (`area == 0`).
+            screen.set_displayed_room(&mut cx, &room, None);
+            assert_eq!(screen.view.area().rect(&cx).size.x, 0.0);
+            screen.open_room_settings(&mut cx);
+            assert!(screen.chat_info_requested, "request must survive zero initial width");
+
+            // Retrying initialization for the same loading conversation must not clear the request.
+            screen.set_displayed_room(&mut cx, &room, None);
+            assert!(screen.chat_info_requested, "same-room retry must preserve pending settings request");
+
+            // First draw at either wide (>= 600px) or compact (< 600px) width expands the matching panel.
+            draw(&mut cx, &mut screen, width);
+            assert!(screen.chat_info_requested, "first draw at width={width} must keep info open");
+            let inline = width >= 600.0;
+            assert_eq!(screen.view.view(&mut cx, ids!(desktop_chat_info_panel)).visible(), inline);
+            assert_eq!(screen.view.view(&mut cx, ids!(compact_chat_info_panel)).visible(), !inline);
+            let info_id = if inline { ids!(desktop_chat_info) } else { ids!(compact_chat_info) };
+            assert_eq!(
+                screen.view.mobile_chat_info(&mut cx, info_id).displayed_room_id(),
+                Some(room.room_id().clone())
+            );
         }
     }
 

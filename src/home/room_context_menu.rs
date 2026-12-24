@@ -4,7 +4,7 @@
 use makepad_widgets::*;
 use matrix_sdk::{ruma::OwnedRoomId, notification_settings::RoomNotificationMode};
 use super::rooms_list::RoomNotificationModeUpdated;
-use crate::{home::invite_modal::InviteModalAction, settings::app_preferences::preferred_receipt_type, shared::{context_menu::{ContextMenuClosed, expected_menu_size}, popup_list::{PopupKind, enqueue_popup_notification}}, sliding_sync::{MatrixRequest, submit_async_request}, utils::RoomNameId};
+use crate::{home::invite_modal::InviteModalAction, settings::app_preferences::preferred_receipt_type, shared::context_menu::{ContextMenuClosed, expected_menu_size}, sliding_sync::{MatrixRequest, submit_async_request}, utils::RoomNameId};
 
 /// Nothing here is conditionally shown, so keep these matching the DSL below.
 const NUM_BUTTONS: usize = 13;
@@ -62,8 +62,7 @@ script_mod! {
             shared_attachments_button := mod.widgets.ContextMenuButton {text: #(crate::i18n::tr("Shared Attachments")) i18n_text: "Shared Attachments" draw_icon.svg: ICON_COPY}
 
             notifications_button := mod.widgets.ContextMenuButton {
-                // TODO: use a proper bell icon
-                draw_icon +: { svg: (ICON_INFO) }
+                draw_icon +: { svg: (ICON_BELL) }
                 text: #(crate::i18n::tr("Notifications")) i18n_text: "Notifications"
             }
 
@@ -113,7 +112,7 @@ pub struct RoomContextMenuDetails {
 #[derive(Clone, Default, Debug)]
 pub enum RoomContextMenuAction {
     Notifications(OwnedRoomId),
-    OpenRoomSettings(OwnedRoomId),
+    OpenRoomSettings(RoomNameId),
     #[default]
     None,
 }
@@ -279,13 +278,10 @@ impl WidgetMatchEvent for RoomContextMenu {
             });
             close_menu = true;
         }
-         else if self.button(cx, ids!(room_settings_button)).clicked(actions) {
-            // TODO: handle/implement this
-            enqueue_popup_notification(
-                "The room settings page is not yet implemented.",
-                PopupKind::Warning,
-                Some(5.0),
-            );
+        else if self.button(cx, ids!(room_settings_button)).clicked(actions) {
+            cx.action(RoomContextMenuAction::OpenRoomSettings(
+                details.room_name_id.clone(),
+            ));
             close_menu = true;
         }
         else if self.button(cx, ids!(notifications_button)).clicked(actions) {
@@ -450,6 +446,48 @@ mod invite_permission_tests {
             menu.show_notification_choices(&mut cx, false);
             assert_eq!(menu.button(&cx, ids!(invite_button)).visible(), visible);
         }
+    }
+
+    #[test]
+    fn clicking_settings_emits_open_room_settings_action_and_closes_menu() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut menu = cx.with_vm(|vm| {
+            crate::theme::tests::install(vm, crate::theme::Selection::default());
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, {mod.widgets.RoomContextMenu {}});
+            let menu = RoomContextMenu::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty(), "RoomContextMenu DSL (including ICON_BELL) evaluates cleanly");
+            menu
+        });
+        let room_name_id = RoomNameId::new(
+            matrix_sdk::RoomDisplayName::Named("General".into()),
+            ruma::room_id!("!settings-target:test").to_owned(),
+        );
+        menu.show(&mut cx, RoomContextMenuDetails {
+            room_name_id: room_name_id.clone(),
+            can_invite: true,
+            notification_mode: None,
+            is_favorite: false,
+            is_low_priority: false,
+            has_unreads: false,
+        });
+        assert!(menu.is_currently_shown(&mut cx));
+        let settings_uid = menu.button(&cx, ids!(room_settings_button)).widget_uid();
+        let clicked = cx.capture_actions(|cx| {
+            cx.widget_action(settings_uid, ButtonAction::Clicked(KeyModifiers::default()));
+        });
+        let emitted = cx.capture_actions(|cx| {
+            menu.handle_actions(cx, &clicked, &mut Scope::empty());
+        });
+        assert!(!menu.is_currently_shown(&mut cx), "clicking Settings closes the context menu");
+        assert!(
+            emitted.iter().any(|action| matches!(
+                action.downcast_ref::<RoomContextMenuAction>(),
+                Some(RoomContextMenuAction::OpenRoomSettings(target)) if target.room_id() == room_name_id.room_id()
+            )),
+            "clicking Settings must emit RoomContextMenuAction::OpenRoomSettings with the target room"
+        );
     }
 }
 

@@ -591,6 +591,10 @@ impl Widget for HomeScreen {
                         )
                     )
                     || matches!(action.downcast_ref::<RoomsListAction>(), Some(RoomsListAction::Selected(_)))
+                    || matches!(
+                        action.downcast_ref::<super::room_context_menu::RoomContextMenuAction>(),
+                        Some(super::room_context_menu::RoomContextMenuAction::OpenRoomSettings(_))
+                    )
                 ) {
                     if !matches!(app_state.selected_tab, SelectedTab::Home | SelectedTab::Space { .. }) {
                         let target = if matches!(self.previous_selection, SelectedTab::Home | SelectedTab::Space { .. }) {
@@ -601,6 +605,12 @@ impl Widget for HomeScreen {
                         self.switch_to_tab(cx, app_state, target);
                     }
                     self.view.mini_apps_side_region(cx, ids!(mini_apps_side)).reveal_chat(cx);
+                }
+                if !effective_is_desktop(cx)
+                    && let Some(super::room_context_menu::RoomContextMenuAction::OpenRoomSettings(room_name_id)) =
+                        action.downcast_ref()
+                {
+                    self.open_mobile_room_settings(cx, app_state, room_name_id.clone());
                 }
                 if effective_is_desktop(cx)
                     && let Some(crate::home::main_desktop_ui::MainDesktopUiAction::CloseRoomTab(tab_id)) = action.downcast_ref()
@@ -1180,6 +1190,53 @@ impl HomeScreen {
         stack_navigation_view
             .space_lobby_screen(cx, ids!(space_lobby_screen))
             .hide_displayed_space(cx);
+    }
+
+    /// Opens the mobile room info/settings screen for `room_name_id`.
+    fn open_mobile_room_settings(
+        &mut self,
+        cx: &mut Cx,
+        app_state: &mut AppState,
+        room_name_id: RoomNameId,
+    ) {
+        if !matches!(app_state.selected_tab, SelectedTab::Home | SelectedTab::Space { .. }) {
+            let target = if matches!(self.previous_selection, SelectedTab::Home | SelectedTab::Space { .. }) {
+                self.previous_selection.clone()
+            } else {
+                SelectedTab::Home
+            };
+            self.switch_to_tab(cx, app_state, target);
+        }
+        let stack = self.view.stack_navigation(cx, ids!(view_stack));
+        let selected = SelectedRoom::JoinedRoom {
+            room_name_id: room_name_id.clone(),
+        };
+        if let Some(info_id) = self.mobile_chat_info {
+            stack
+                .view_by_id(cx, info_id)
+                .mobile_chat_info(cx, ids!(chat_info))
+                .show(cx, room_name_id);
+            app_state.selected_room = Some(selected);
+            self.view.redraw(cx);
+            return;
+        }
+        if stack.is_transitioning() {
+            return;
+        }
+        if stack.current_view().is_some()
+            && let Some(prev) = app_state.selected_room.take()
+            && prev != selected
+        {
+            self.mobile_screen_history.push(prev);
+        }
+        app_state.selected_room = Some(selected);
+        if let Some((info_id, info)) = stack.create_view_from_template(cx, id!(ChatInfoStackNavigationView)) {
+            info.mobile_chat_info(cx, ids!(chat_info)).show(cx, room_name_id);
+            stack.set_title(cx, info_id, crate::i18n::tr("Chat Info"));
+            self.mobile_chat_info = Some(info_id);
+            stack.push(cx, info_id);
+            self.view.redraw(cx);
+        }
     }
 
     /// Pushes the given screen onto the mobile screen history and animates it in.

@@ -6293,6 +6293,7 @@ async fn add_new_room(
                 is_selected: false,
                 is_direct: new_room.is_direct,
                 is_space: new_room.is_space,
+                parent_space_names: Vec::new(),
             }));
             Cx::post_action(AppStateAction::RoomLoadedSuccessfully {
                 room_name_id,
@@ -6355,6 +6356,7 @@ async fn add_new_room(
         is_selected: false,
         is_direct: new_room.is_direct,
         is_tombstoned: new_room.is_tombstoned,
+        parent_space_names: Vec::new(),
     }));
 
     Cx::post_action(AppStateAction::RoomLoadedSuccessfully {
