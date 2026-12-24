@@ -16,6 +16,7 @@ use tokio::{
 mod questions;
 mod room_mcp;
 mod approvals;
+pub use approvals::{ApprovalOutcome, owner_answer};
 mod controls;
 mod native_usage;
 mod inspection;
@@ -98,6 +99,9 @@ mod host_files {
     use super::*;
     pub(super) enum Answer {}
     impl Answer {
+        pub fn timed_out(&self) -> bool {
+            match *self {}
+        }
         pub fn active(&self, _: &hagency_runtime::codex::tree::TurnTree) -> bool {
             match *self {}
         }
@@ -914,6 +918,10 @@ fn async_message(item: &Value, text: &str) -> Result<Option<String>> {
     }
     Ok(Some(body))
 }
+// Room replies are shared by members with different UI languages.
+pub const APPROVAL_TIMEOUT_REPLY: &str =
+    "Approval timed out. No decision was received. Please retry.\n审批超时，未收到审批结果。请重试。";
+
 #[derive(Debug)]
 pub struct Completed {
     pub text: String,
@@ -1554,6 +1562,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
             .map(serde_json::from_str::<Counters>)
             .transpose()?
             .unwrap_or_default();
+        let mut approval_drain = Deadline::UNBOUNDED;
         let work = self.run_inner(
             charge.ledger,
             owner,
@@ -1568,13 +1577,19 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
             queue,
             started,
             controls,
+            &mut approval_drain,
         );
         // The execution host retains custody and continuously checks the live
         // lease/dispatch. Per-RPC, frame and approval deadlines stay separate
         // from the duration of native reasoning and tool execution.
         let result = work.await;
+        let timed_out = approval_drain.at().is_some();
+        if timed_out {
+            self.retained_turn = None;
+            tracing::info!(code = "approval_timed_out", "Approval timed out");
+        }
         match result {
-            Ok((completed, counters)) => {
+            Ok((mut completed, counters)) => {
                 if let Some(observer) = observer {
                     observer(&completed.usage);
                 }
@@ -1592,7 +1607,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                     return Err(error.into());
                 }
                 charge.settled = true;
-                if completed.status != TurnStatus::Failed {
+                if timed_out {
+                    // The native transport may describe a failed callback as a
+                    // user rejection. Only the host knows whether anyone voted.
+                    completed.text = APPROVAL_TIMEOUT_REPLY.into();
+                    completed.status = TurnStatus::Failed;
+                    Ok(completed)
+                } else if completed.status != TurnStatus::Failed {
                     Ok(completed)
                 } else {
                     Err(Error::Failed)
@@ -1620,6 +1641,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
         queue: &ApprovalQueue,
         started_notice: Option<tokio::sync::oneshot::Sender<()>>,
         mut stream: Option<crate::run_controls::Stream>,
+        approval_drain: &mut Deadline,
     ) -> Result<(Completed, Option<Counters>)> {
         // Host-file callbacks use the execution identity only on Unix.
         #[cfg(not(unix))]
@@ -1687,7 +1709,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                 controls.offer(pending);
             }
             controls.reconcile(&tree)?;
-            if controls.accepted_stop() && !callbacks_stopped {
+            if (controls.accepted_stop() || approval_drain.at().is_some()) && !callbacks_stopped {
                 approvals.clear();
                 approval_answer = None;
                 file_calls.clear();
@@ -1784,7 +1806,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
             } else {
                 let read = tokio::select! { biased;
                     _ = control_deadline.wait() => { controls.expire(); continue; }
-                    frame = self.read_until(Deadline::UNBOUNDED) => frame,
+                    frame = self.read_until(*approval_drain) => frame,
                     next = crate::run_controls::next(&mut stream), if controls.can_receive() => {
                         controls.offer(next);
                         continue;
@@ -1799,6 +1821,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                         if let Some(file) = file_answer.take() {
                             if file.active(&tree) {
                                 let key = format!("host:{}", file.call());
+                                if file.timed_out() {
+                                    *approval_drain = Deadline::after(Duration::from_secs(5));
+                                }
                                 let response = self.host_file_response(ledger, owner, file)?;
                                 self.write(response).await?;
                                 tools.returned.insert(key);
@@ -1806,9 +1831,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                         } else if let Some(approved) = approval_answer.take() {
                             if approved.active(&tree) {
                                 let tool = approved.tool().to_owned();
-                                let (response, allowed) = approved.response(ledger, owner);
-                                if !allowed {
-                                    tools.record_denied(&tool);
+                                let (response, decision) = approved.response(ledger, owner);
+                                match decision {
+                                    ApprovalOutcome::Approved => {}
+                                    ApprovalOutcome::Denied => tools.record_denied(&tool),
+                                    ApprovalOutcome::TimedOut => {
+                                        // Drain terminal usage, without starting another tool.
+                                        *approval_drain = Deadline::after(Duration::from_secs(5));
+                                    }
                                 }
                                 self.write(response).await?;
                             }
@@ -1848,7 +1878,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                 match read {
                     Ok(frame) => frame,
                     Err(error) => {
-                        if let Some(status) = root_status.take() {
+                        if let Some(status) = root_status.take().or_else(|| approval_drain.at().map(|_| TurnStatus::Failed)) {
                             // A completed root answer survives a lost child
                             // stream; its incomplete usage remains reserved.
                             return Ok((
@@ -1923,7 +1953,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                 file_answer = None;
             }
             if frame.get("id").is_some() {
-                if controls.accepted_stop() {
+                if callbacks_stopped {
                     self.write(value!({"id":frame["id"],"error":{"code":-32000,"message":"Execution is stopping"}})).await?;
                     continue;
                 }
@@ -1992,6 +2022,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                     &mut tools,
                 )
                 .await?;
+                continue;
+            }
+            if approval_drain.at().is_some() && !matches!(method, "turn/completed" | "thread/tokenUsage/updated") {
                 continue;
             }
             match method {
@@ -3010,6 +3043,15 @@ mod tests {
                                         let id = decision["id"].as_u64().unwrap();
                                         assert!((900..900 + count).contains(&id));
                                         assert!(seen.insert(id), "approval replayed");
+                            match kind {
+                                "approval_timeout" => {
+                                    assert_eq!(decision["error"]["message"], "Approval timed out");
+                                    assert!(decision.get("result").is_none());
+                                }
+                                "approval_refused" => assert_eq!(decision["result"]["decision"], "decline"),
+                                "approval_allowed" => assert_eq!(decision["result"]["decision"], "accept"),
+                                _ => {}
+                            }
                             if kind == "permissions" {
                                 assert_eq!(decision["result"]["scope"], "turn");
                                 assert!(

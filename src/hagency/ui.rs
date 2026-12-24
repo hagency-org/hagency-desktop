@@ -190,7 +190,7 @@ pub(crate) fn no_local_host_text(host: super::backend::LocalAgentHost) -> Option
     match host {
         Here => None,
         OtherAccount => Some("The hosting enrollment does not match this account. Check the homeserver and full Matrix ID in Agent → Hosting."),
-        HostingNotSetUp => Some("Set up resource hosting on this computer first. Local Agents run through it."),
+        HostingNotSetUp => Some("Open Agent → Hosting and set up resource hosting for this account before running local Agents."),
     }
 }
 fn service_requires_restart(service:&Value)->bool {
@@ -564,9 +564,16 @@ fn agent_empty_message(loaded: bool, loading: bool, retrying: bool) -> &'static 
     else if !loaded { "Your Agent list could not be loaded. Refresh to retry." }
     else { "No Agents yet. Create an Agent, then configure this device and add it to Rooms." }
 }
+pub(crate) fn hosting_required_text() -> &'static str {
+    let host = Service::for_current().and_then(|service| service.local_agent_host()).ok();
+    host.and_then(no_local_host_text).unwrap_or("Open Agent → Hosting and set up resource hosting for this account before running local Agents.")
+}
+
 fn user_error(error: &str) -> &str {
+    if error == "owner_daemon_hosting_required" { return hosting_required_text(); }
     if let Some(message) = provider_error_message(error) { return message; }
     match error {
+        "approval_expired" | "approval_timed_out" => "Approval timed out",
         "shared_workspace_changed" => "The workspace changed. Refresh its settings and confirm the directory again.",
         "storage_unavailable" => SERVER_STORAGE_UNAVAILABLE,
         "agent_service_not_running" => "Service needs attention. Refresh status or stop and start again.",
@@ -7533,7 +7540,7 @@ mod tests {
             (None, true, "Configure this account's local agents, their models, rooms and execution permissions."),
             (Some(LocalAgentHost::Here), true, "Configure this account's local agents, their models, rooms and execution permissions."),
             (Some(LocalAgentHost::OtherAccount), false, "The hosting enrollment does not match this account. Check the homeserver and full Matrix ID in Agent → Hosting."),
-            (Some(LocalAgentHost::HostingNotSetUp), false, "Set up resource hosting on this computer first. Local Agents run through it."),
+            (Some(LocalAgentHost::HostingNotSetUp), false, "Open Agent → Hosting and set up resource hosting for this account before running local Agents."),
         ] {
             panel.local_host = host;
             panel.sync_navigation(&mut cx);

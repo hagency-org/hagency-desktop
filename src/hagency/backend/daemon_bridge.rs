@@ -26,6 +26,13 @@ impl LocalAgentHost {
         }
     }
 
+    pub(crate) fn require(self) -> Result<(), String> {
+        match self {
+            Self::Here => Ok(()),
+            Self::OtherAccount | Self::HostingNotSetUp => Err("owner_daemon_hosting_required".into()),
+        }
+    }
+
     /// The word the mini app receives when no local Agent runs here.
     pub fn need(self) -> Option<&'static str> {
         match self {
@@ -96,7 +103,23 @@ impl Service {
     /// does. An account that only manages from this computer has nothing
     /// here to run a local Agent.
     pub fn local_agent_host(&self) -> Result<LocalAgentHost, String> {
-        Ok(LocalAgentHost::of(&self.execution()?))
+        let execution = self.execution()?;
+        // Per-account daemon homes make a different owner's enrollment
+        // look like NotEnrolled. Distinguish it only in the UI hint.
+        #[cfg(unix)]
+        if matches!(execution, Execution::Setup(hosting::SetupReason::NotEnrolled))
+            && ::hagency::daemon::accounts::has_other_enrollment(
+                self.0.locations.daemon_home(), &self.0.origin, &self.0.owner,
+            )
+        {
+            return Ok(LocalAgentHost::OtherAccount);
+        }
+        Ok(LocalAgentHost::of(&execution))
+    }
+
+    pub(crate) fn require_local_agent_host(&self) -> Result<(), String> {
+        self.check()?;
+        LocalAgentHost::of(&self.execution()?).require()
     }
 
     pub(super) fn local_management_only(&self) -> Result<bool, String> {

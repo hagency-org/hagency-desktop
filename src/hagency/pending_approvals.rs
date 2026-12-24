@@ -109,6 +109,12 @@ pub enum LocalDecision {
     Failed(String, String),
 }
 
+impl LocalDecision {
+    pub fn timed_out(&self) -> bool {
+        matches!(self, Self::Failed(_, code) if matches!(code.as_str(), "approval_expired" | "approval_timed_out"))
+    }
+}
+
 #[derive(Default)]
 struct State {
     identity: String,
@@ -539,6 +545,9 @@ pub fn decide(row: &Value, decision: &str) -> bool {
     if id.is_empty() || digest.is_empty() || row["canDecide"] != true || row["encryptedPending"] == true || !row["decision"].is_null() {
         return false;
     }
+    if row["approval"]["expiresAtMs"].as_u64().is_some_and(|time| time <= now_ms()) {
+        return false;
+    }
     // A local Agent's request is approved once or refused, nothing wider.
     let local = is_local(row).then(|| {
         (row["approval"]["agentId"].as_str().unwrap_or_default().to_owned(),
@@ -549,7 +558,8 @@ pub fn decide(row: &Value, decision: &str) -> bool {
     }
     {
         let Ok(mut state) = STATE.lock() else { return false };
-        if !matches!(state.local(&id), LocalDecision::None | LocalDecision::Failed(..)) {
+        let previous = state.local(&id);
+        if previous.timed_out() || !matches!(previous, LocalDecision::None | LocalDecision::Failed(..)) {
             return false;
         }
         if !state.rows.iter().any(|p| p.id() == id) {
@@ -847,7 +857,7 @@ fn decide_error(code: &str) -> &'static str {
         MANAGEMENT_NOT_CONFIGURED => crate::i18n::tr(MANAGEMENT_NOT_CONFIGURED_MESSAGE),
         "approval_request_changed" | "permission_request_changed" => "the request changed; reopen it / 请求已变化，请重新打开",
         "approval_already_decided" => "someone already decided / 已有人决定",
-        "approval_expired" => "the request expired / 请求已过期",
+        "approval_expired" | "approval_timed_out" => crate::i18n::tr("Approval timed out"),
         "resource_owner_required" => "only the resource owner can approve this / 只有资源所有者能批准",
         "encrypted_approval_unavailable" => "the encrypted details have not arrived / 加密详情尚未到达",
         // A local Agent's request that was answered, expired or ended.

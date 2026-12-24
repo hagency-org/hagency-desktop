@@ -438,6 +438,7 @@ pub async fn run<H: Host, C: Capture>(
                         select_permission_outcome(&request, answer)
                     };
                     if !stopping
+                        && answer != claude_turn::ToolAnswer::Unanswered
                         && (!matches!(answer, claude_turn::ToolAnswer::Allow)
                             || matches!(outcome, RequestPermissionOutcome::Cancelled))
                     {

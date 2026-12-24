@@ -621,6 +621,9 @@ impl SharedPermissionNotice {
         use crate::hagency::pending_approvals::{self as approvals,LocalDecision};
         use crate::i18n::{format,tr};
         let shows_error=self.shows_error();
+        if self.last_decision.as_ref().is_some_and(|(id,_)| matches!(approvals::local_decision(id),LocalDecision::Failed(..))) {
+            self.last_decision=None;
+        }
         let Some(row)=self.rows.get(self.selected) else {
             // No request: the run's state, and what was last decided here.
             let hint=match &self.last_decision {
@@ -651,7 +654,8 @@ impl SharedPermissionNotice {
         let local=approvals::local_decision(&id);
         let (asked,details)=approvals::describe_for_review(row);
         let recorded=row["decision"].as_str();
-        let open=recorded.is_none() && matches!(local,LocalDecision::None|LocalDecision::Failed(..));
+        let expired=recorded.is_none() && local.timed_out();
+        let open=!expired && recorded.is_none() && matches!(local,LocalDecision::None|LocalDecision::Failed(..));
         let can=open && row["canDecide"]==true && row["encryptedPending"]!=true && self.error.is_empty();
         // Once answered, the title says so at once; the Agent's next request
         // then replaces it and is marked as a new one.
@@ -659,6 +663,7 @@ impl SharedPermissionNotice {
             (LocalDecision::Sending(decision),_)=>format("Sending: {decision}…",&[("decision",tr(approvals::decision_label(decision)).to_owned())]),
             (LocalDecision::Sent(decision),_)=>tr(approvals::sent_status(decision)).to_owned(),
             (_,Some(decision))=>tr(approvals::sent_status(decision)).to_owned(),
+            _ if expired=>tr("Approval timed out").to_owned(),
             _=>asked,
         };
         let mut context=Vec::new();
@@ -673,6 +678,7 @@ impl SharedPermissionNotice {
             context.push(format("Requested by {requester}",&[("requester",requester.to_owned())]));
         }
         let hint=if shows_error {tr(&self.error).to_owned()}
+            else if expired {String::new()}
             else if matches!(local,LocalDecision::Failed(..)) {tr("Could not send the decision. Try again.").to_owned()}
             else if !open {String::new()}
             else if row["encryptedPending"]==true {tr("Approval becomes available after the encrypted details arrive.").to_owned()}
@@ -2098,10 +2104,17 @@ mod tests {
         assert_eq!(second.context,"Previous request: Approved once. This is a new request (2).");
         assert!(second.once && second.deny && !second.waiting);
         // A send that failed offers the buttons again.
-        record_for_test("sap_2",LocalDecision::Failed("deny".into(),"approval_expired".into()));
+        record_for_test("sap_2",LocalDecision::Failed("deny".into(),"transport_error".into()));
         let failed=n.display();
         assert!(failed.once && failed.deny && !failed.waiting);
         assert_eq!(failed.hint,"Could not send the decision. Try again.");
+        // An expired request cannot be retried or remembered as a denial.
+        n.last_decision=Some(("sap_2".into(),"deny".into()));
+        record_for_test("sap_2",LocalDecision::Failed("deny".into(),"approval_expired".into()));
+        let expired=n.display();
+        assert!(!expired.once && !expired.deny && !expired.session && !expired.waiting);
+        assert_eq!(expired.title,"Approval timed out");
+        assert!(n.last_decision.is_none());
         // A request decided on another device shows that, without buttons.
         let mut elsewhere=request("sap_3","pwd");
         elsewhere["decision"]=json!("deny");

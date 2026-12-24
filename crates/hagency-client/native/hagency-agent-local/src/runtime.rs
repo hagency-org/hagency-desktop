@@ -2093,21 +2093,17 @@ async fn permission_within(
         }
         Ok(ToolPolicy::AskOwner) => {
             let (pending, decision) = codex::pending_approval(proposal.clone());
-            if !queue.offer(pending) {
-                return ToolAnswer::Deny;
-            }
-            match tokio::time::timeout(Duration::from_secs(wait_secs), decision).await {
-                // The owner never answered: nobody refused.
-                Err(_) => ToolAnswer::Unanswered,
-                Ok(Ok(true)) => ToolAnswer::allowed(
+            let _ = queue.offer(pending);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+            match codex::owner_answer(deadline, decision).await {
+                codex::ApprovalOutcome::TimedOut => ToolAnswer::Unanswered,
+                codex::ApprovalOutcome::Denied => ToolAnswer::Deny,
+                codex::ApprovalOutcome::Approved => ToolAnswer::allowed(
                     ledger
                         .approve_tool(owner, &proposal, now())
                         .and_then(|_| ledger.authorize_tool(&proposal, now()))
                         .is_ok(),
                 ),
-                // Let go by the host once it expired: still nobody answered.
-                Ok(Err(_)) if now() >= proposal.expires => ToolAnswer::Unanswered,
-                Ok(_) => ToolAnswer::Deny,
             }
         }
         _ => ToolAnswer::Deny,
@@ -2597,6 +2593,7 @@ async fn run_octos(
     let mut requests = std::collections::BTreeSet::new();
     let mut returns = std::collections::BTreeSet::new();
     let mut denied_tools = Vec::new();
+    let mut approval_timed_out = false;
     let mut buffered = std::collections::VecDeque::new();
     let mut stopping = false;
     let mut steers = OctosSteers::default();
@@ -2641,7 +2638,7 @@ async fn run_octos(
                 tokio::pin!(decision);
                 let allow = loop {
                     match octos_wait(wire, decision.as_mut(), &mut controls).await? {
-                        OctosWait::Host(answer) => break Some(answer == claude_turn::ToolAnswer::Allow),
+                        OctosWait::Host(answer) => break Some(answer),
                         OctosWait::Control(action) => {
                             if octos_control(wire, action, &mut steers).await? {
                                 stopping = true;
@@ -2665,13 +2662,16 @@ async fn run_octos(
                 let Some(allow) = allow else {
                     continue;
                 };
-                if !allow && !stopping {
+                // Octos has only a binary wire decision. Fail closed, but
+                // never report a missing answer as an owner refusal.
+                approval_timed_out |= allow == claude_turn::ToolAnswer::Unanswered;
+                if allow == claude_turn::ToolAnswer::Deny && !stopping {
                     claude_turn::record_denied_tool(&mut denied_tools, &tool_label);
                 }
                 let mut prepared = wire
                     .prepare_approval(
                         &approval_id,
-                        if allow {
+                        if allow == claude_turn::ToolAnswer::Allow {
                             octos::session::PermissionDecision::Allow
                         } else {
                             octos::session::PermissionDecision::Deny
@@ -2766,7 +2766,11 @@ async fn run_octos(
                     session: evidence.session_totals().map(octos_usage).transpose()?,
                 };
                 return Ok(TurnResult {
-                    text: idle.reply.unwrap_or_default(),
+                    text: if approval_timed_out {
+                        crate::codex::APPROVAL_TIMEOUT_REPLY.into()
+                    } else {
+                        idle.reply.unwrap_or_default()
+                    },
                     usage: crate::unreported_usage(),
                     status: match idle.outcome {
                         octos::Outcome::Completed => TurnStatus::Completed,

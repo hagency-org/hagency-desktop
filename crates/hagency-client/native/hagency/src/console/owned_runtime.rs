@@ -347,8 +347,10 @@ pub(super) enum RuntimeError {
     StorageUnavailable,
     #[error("the current request is no longer executable")]
     Request,
-    #[error("invalid or expired tool approval")]
+    #[error("invalid tool approval")]
     Approval,
+    #[error("Approval timed out")]
+    ApprovalExpired,
     #[error("complete owner ledger recovery required")]
     LedgerRecovery,
     #[error("runtime stopped")]
@@ -557,7 +559,6 @@ impl Entry {
         let proposal = &slot.view.proposal;
         if slot.view.args_digest != digest
             || &slot.device != pin
-            || proposal.expires <= at
             || slot.pending.is_closed()
             || proposal.scope.agent != agent
             || !self.binding_active(&proposal.scope.binding)
@@ -569,6 +570,9 @@ impl Entry {
             })
         {
             return Err(RuntimeError::Approval);
+        }
+        if proposal.expires <= at {
+            return Err(RuntimeError::ApprovalExpired);
         }
         Ok(self
             .approvals
@@ -3074,7 +3078,7 @@ async fn review_request<T: Transport>(
     cwd: &std::path::Path,
     queue: &codex::ApprovalQueue,
     cancel: &mut watch::Receiver<bool>,
-) -> Result<bool, RuntimeError> {
+) -> Result<codex::ApprovalOutcome, RuntimeError> {
     let scope = prepared.dispatch.scope();
 
     use sha2::{Digest, Sha256};
@@ -3090,17 +3094,23 @@ async fn review_request<T: Transport>(
         expires: now() + 300,
     };
     let (pending, decision) = codex::pending_approval(proposal.clone());
-    let accepted = queue.offer(pending)
-        && tokio::select! {biased;_=canceled(cancel)=>false,r=tokio::time::timeout(Duration::from_secs(300),decision)=>matches!(r,Ok(Ok(true)))};
-    Ok(accepted
-        && fresh_running(
-            transport,
-            lease,
-            &prepared.dispatch,
-            &prepared.execution_id,
-            cancel,
-        )
-        .await
+    let _ = queue.offer(pending);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    let answer = tokio::select! {
+        biased;
+        _ = canceled(cancel) => return Err(RuntimeError::Stopped),
+        answer = codex::owner_answer(deadline, decision) => answer,
+    };
+    if answer != codex::ApprovalOutcome::Approved {
+        return Ok(answer);
+    }
+    let authorized = fresh_running(
+        transport,
+        lease,
+        &prepared.dispatch,
+        &prepared.execution_id,
+        cancel,
+    ).await
         && ledger
             .approve_request_exact(
                 owner,
@@ -3110,7 +3120,8 @@ async fn review_request<T: Transport>(
                 proposal.expires,
                 now(),
             )
-            .is_ok())
+            .is_ok();
+    Ok(if authorized { codex::ApprovalOutcome::Approved } else { codex::ApprovalOutcome::Denied })
 }
 /// The space project folder a turn works in: its Room's space has one, and the
 /// Agent works with native tools in a folder Hagency chooses. An Agent with
@@ -3247,10 +3258,10 @@ async fn run_turn<T: Transport>(
     });
     let _approval_bridge = bridge.map(|task| AbortHeartbeat(task.abort_handle()));
     let disposition = local(ledger.request_disposition(&scope, &prepared.dispatch.id))?;
-    let allow = match disposition {
-        hagency_agent_local::RequestPolicy::Allow => true,
-        hagency_agent_local::RequestPolicy::Deny => false,
-        hagency_agent_local::RequestPolicy::AskOwner if !has_approval_host => false,
+    let approval = match disposition {
+        hagency_agent_local::RequestPolicy::Allow => codex::ApprovalOutcome::Approved,
+        hagency_agent_local::RequestPolicy::Deny => codex::ApprovalOutcome::Denied,
+        hagency_agent_local::RequestPolicy::AskOwner if !has_approval_host => codex::ApprovalOutcome::Denied,
         hagency_agent_local::RequestPolicy::AskOwner => {
             review_request(
                 transport,
@@ -3266,7 +3277,7 @@ async fn run_turn<T: Transport>(
             .await?
         }
     };
-    if !allow {
+    if approval != codex::ApprovalOutcome::Approved {
         return if *cancel.borrow() {
             Err(RuntimeError::Stopped)
         } else {
@@ -3274,7 +3285,12 @@ async fn run_turn<T: Transport>(
                 owner,
                 &prepared.dispatch.id,
                 &prepared.execution_id,
-                "⏸️ 本次请求未获 Agent 主人的处理授权，未调用模型。",
+                if approval == codex::ApprovalOutcome::TimedOut {
+                    tracing::info!(code = "approval_timed_out", "Model request approval timed out");
+                    codex::APPROVAL_TIMEOUT_REPLY
+                } else {
+                    "⏸️ 本次请求未获 Agent 主人的处理授权，未调用模型。"
+                },
             ))?;
             Ok(None)
         };
@@ -3521,6 +3537,7 @@ async fn run_turn<T: Transport>(
             (Ok(Ok(completed)), Some(Ok(_))) if completed.status == codex::TurnStatus::Interrupted => {
                 State::Interrupted
             }
+            (Ok(Ok(completed)), _) if completed.status == codex::TurnStatus::Failed => State::Failed,
             (Ok(Ok(_)), Some(Ok(_))) => State::Completed,
             (Ok(Err(_)), _) => State::Failed,
             _ => State::Unknown,
@@ -6001,7 +6018,7 @@ for raw in sys.stdin:
                 &bindings,
                 100
             ),
-            Err(RuntimeError::Approval)
+            Err(RuntimeError::ApprovalExpired)
         ));
         assert!(matches!(
             entry.take_approval(&pin, "agent-a", "nonce", "exact-proposal-digest", &[], 10),
@@ -6175,10 +6192,10 @@ for raw in sys.stdin:
             ))
         }
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn model_request_review_binds_original_request_and_rechecks_remote_and_policy() {
         use hagency_agent_local::{Budget, Layer, Limit, Period, Policy, RequestPolicy, ToolPolicy};
-        for scenario in 0..3 {
+        for scenario in 0..6 {
             let temp =
                 hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
             let path = temp.path().join("ledger");
@@ -6215,10 +6232,18 @@ for raw in sys.stdin:
                     edit.set_policy(OWNER, &event().scope(), Layer::Room, 1, &policy)
                         .unwrap();
                 }
-                pending.decide(true);
+                match scenario {
+                    3 => pending.decide(false),
+                    4 => drop(pending),
+                    5 => {
+                        tokio::time::sleep(Duration::from_secs(301)).await;
+                        assert!(pending.is_closed());
+                    }
+                    _ => pending.decide(true),
+                }
             });
             let (_stop, mut cancel) = watch::channel(false);
-            let allowed = review_request(
+            let outcome = review_request(
                 &facts,
                 &lease(),
                 &mut ledger,
@@ -6232,8 +6257,12 @@ for raw in sys.stdin:
             .await
             .unwrap();
             decision.await.unwrap();
-            assert_eq!(allowed, scenario == 0);
-            if allowed {
+            assert_eq!(outcome, match scenario {
+                0 => codex::ApprovalOutcome::Approved,
+                4 | 5 => codex::ApprovalOutcome::TimedOut,
+                _ => codex::ApprovalOutcome::Denied,
+            });
+            if outcome == codex::ApprovalOutcome::Approved {
                 ledger
                     .reserve(&event().scope(), "execution-a", "dispatch-a", 10, now())
                     .unwrap();

@@ -118,6 +118,7 @@ fn runtime_error(e: super::owned_runtime::RuntimeError) -> OwnerError {
     use super::owned_runtime::{RuntimeError::*, STORAGE_UNAVAILABLE};
     match e {
         Approval => error(409, "invalid_tool_approval"),
+        ApprovalExpired => error(409, "approval_expired"),
         Authorization => error(401, "owner_authorization_required"),
         AlreadyActive => error(409, "agent_runtime_already_active"),
         LeaseBusy => error(409, "agent_lease_busy"),

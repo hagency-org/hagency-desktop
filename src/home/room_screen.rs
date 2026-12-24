@@ -7639,8 +7639,8 @@ fn populate_shared_permission_card(
     let decision = match &pending.local {
         LocalDecision::Sending(d) => ApprovalDecisionState::Sending(chosen(d)),
         LocalDecision::Sent(d) => ApprovalDecisionState::Confirmed(pending_approvals::sent_status(d).into()),
+        _ if pending.local.timed_out() || pending.expires_at_ms().is_some_and(|t| t <= now) => ApprovalDecisionState::Confirmed("Approval timed out".into()),
         LocalDecision::Failed(..) => ApprovalDecisionState::Pending,
-        LocalDecision::None if pending.expires_at_ms().is_some_and(|t| t <= now) => ApprovalDecisionState::Expired,
         LocalDecision::None if pending.row["encryptedPending"] == true => ApprovalDecisionState::Confirmed("Approval becomes available after the encrypted details arrive.".into()),
         LocalDecision::None if !pending.can_decide() => ApprovalDecisionState::Confirmed(crate::i18n::format("Waiting for resource owner {owner}", &[("owner", pending.owner_mxid().to_owned())])),
         LocalDecision::None => ApprovalDecisionState::Pending,
