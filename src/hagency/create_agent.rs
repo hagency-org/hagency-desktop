@@ -9,7 +9,7 @@ use ::hagency::simple_agent::{DEFAULT_REASONING_EFFORT, Runtime, SimpleAgentSpec
 use serde_json::Value;
 
 /// Local harnesses in dialog order.
-const HARNESSES: [Runtime; 3] = [Runtime::Claude, Runtime::Codex, Runtime::Antigravity];
+const HARNESSES: [Runtime; 4] = [Runtime::Claude, Runtime::Codex, Runtime::Octos, Runtime::Antigravity];
 /// Thinking levels offered; each is the model profile's `reasoning_effort`.
 pub(crate) const THINKING: [&str; 3] = ["low", "medium", "high"];
 /// The server's Agent display-name limit (owned_agents `Create`).
@@ -20,6 +20,7 @@ const NAME_MAX_CHARS: usize = 64;
 pub(crate) struct ModelChoice {
     pub model: String,
     pub label: String,
+    pub credential_ref: Option<String>,
     pub efforts: Vec<String>,
     pub default_effort: String,
 }
@@ -33,10 +34,15 @@ pub(crate) fn parse_models(reply: &Value) -> Vec<ModelChoice> {
         let efforts = row["supportedReasoningEfforts"].as_array().map(|list| {
             list.iter().filter_map(|e| e["reasoningEffort"].as_str().map(str::to_owned)).collect()
         }).unwrap_or_default();
+        let credential_ref = row["credentialRef"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         Some((row["isDefault"] == true, ModelChoice {
             label: row["displayName"].as_str().filter(|l| !l.is_empty()).unwrap_or(&model).to_owned(),
             default_effort: row["defaultReasoningEffort"].as_str().unwrap_or_default().to_owned(),
             model,
+            credential_ref,
             efforts,
         }))
     }).collect();
@@ -50,7 +56,10 @@ fn probe_models(reply: &Value) -> Result<Vec<ModelChoice>, String> {
         return Err("local_provider_not_signed_in".into());
     }
     let models = parse_models(reply);
-    if models.is_empty() && reply["authenticated"] == false && reply["runtime"] == "antigravity" {
+    if models.is_empty()
+        && reply["authenticated"] == false
+        && matches!(reply["runtime"].as_str(), Some("antigravity" | "octos"))
+    {
         return Err("local_provider_not_signed_in".into());
     }
     if models.is_empty() && reply["authenticated"] == false {
@@ -87,7 +96,9 @@ pub(crate) fn failure_message(step: &str, code: &str) -> String {
     let hint = match code {
         "invalid_arguments" => "The request was refused as malformed; update Hagency or report this.",
         "device_setup_required" => "This Mac is not set up to run Agents yet; open the Agent's Hosting tab once.",
-        "local_provider_not_signed_in" | "provider_models_unavailable" | "provider_credential_unavailable" => "Sign in to Claude Code, Codex or Antigravity on this Mac, then try again.",
+        "local_provider_not_signed_in" | "provider_models_unavailable" | "provider_credential_unavailable" => "Sign in to Claude Code, Codex, Octos or Antigravity on this Mac, then try again.",
+        "octos_binary_unavailable" => "Octos is not installed or could not be started. Check the local installation.",
+        "octos_profiles_unavailable" => "No usable Octos profiles were found. Configure a local Octos profile, then refresh.",
         "antigravity_binary_unavailable" => "Antigravity is not installed or could not be started. Check the local agy installation.",
         "antigravity_version_unsupported" => "Update Antigravity CLI to version 1.5.16 or newer, then retry.",
         "antigravity_account_unavailable" => "Check your local Antigravity sign-in, then connect the account again.",
@@ -110,6 +121,7 @@ pub(crate) fn harness_label(runtime: &Runtime) -> &'static str {
     match runtime {
         Runtime::Claude => "Claude",
         Runtime::Codex => "Codex",
+        Runtime::Octos => "Octos",
         Runtime::Antigravity => "Antigravity",
         Runtime::OpenAiCompatible { .. } => "OpenAI-compatible",
     }
@@ -207,7 +219,7 @@ impl DialogState {
     }
 
     pub fn efforts(&self) -> Vec<&str> {
-        if self.runtime() == Some(Runtime::Antigravity) {
+        if matches!(self.runtime(), Some(Runtime::Antigravity | Runtime::Octos)) {
             return self.models().get(self.model).filter(|m| !m.efforts.is_empty())
                 .map(|m| m.efforts.iter().map(String::as_str).collect()).unwrap_or_else(|| vec!["none"]);
         }
@@ -215,7 +227,7 @@ impl DialogState {
     }
 
     pub fn reset_thinking(&mut self) {
-        let default = if self.runtime() == Some(Runtime::Antigravity) {
+        let default = if matches!(self.runtime(), Some(Runtime::Antigravity | Runtime::Octos)) {
             self.models().get(self.model).map(|m| m.default_effort.as_str()).unwrap_or("none")
         } else {
             DEFAULT_REASONING_EFFORT
@@ -253,13 +265,28 @@ impl DialogState {
         if errors.clone().any(|e| e == "antigravity_account_unavailable") {
             return ("Antigravity", "Check your local Antigravity sign-in, then connect the account again.");
         }
-        let binary = |e: &str| matches!(e, "codex_binary_unavailable" | "claude_binary_unavailable" | "antigravity_binary_unavailable");
+        let binary = |e: &str| matches!(
+            e,
+            "codex_binary_unavailable"
+                | "claude_binary_unavailable"
+                | "octos_binary_unavailable"
+                | "antigravity_binary_unavailable"
+                | "local_provider_home_unavailable"
+        );
         if errors.clone().count() == self.probes.len() {
             if errors.clone().all(binary) {
-                return ("Local tools unavailable", "Check that Claude Code, Codex or Antigravity is installed and can run on this Mac.");
+                return ("Local tools unavailable", "Check that Claude Code, Codex, Octos or Antigravity is installed and can run on this Mac.");
             }
-            if errors.all(|e| binary(e) || matches!(e, "local_provider_not_signed_in" | "local_codex_account_not_signed_in")) {
-                return ("No Claude Code, Codex or Antigravity login found", "Sign in on this Mac first: run `claude login`, `codex login` or `agy login` in a terminal, then reopen this dialog.");
+            if errors.all(|e| {
+                binary(e)
+                    || matches!(
+                        e,
+                        "local_provider_not_signed_in"
+                            | "local_codex_account_not_signed_in"
+                            | "octos_profiles_unavailable"
+                    )
+            }) {
+                return ("No Claude Code, Codex, Octos or Antigravity login found", "Sign in on this Mac first: run `claude login`, `codex login`, `octos init` or `agy login` in a terminal, then reopen this dialog.");
             }
         }
         ("No models available", "Check the local provider connection and model list, then reopen this dialog.")
@@ -280,6 +307,7 @@ impl DialogState {
         let choice = self.models().get(self.model).ok_or("Choose a model.")?;
         let mut spec = defaults(name, runtime);
         spec.model = Some(choice.model.clone());
+        spec.credential_ref = choice.credential_ref.clone();
         spec.reasoning_effort = Some(effort_for(choice, self.efforts().get(self.thinking).ok_or("Choose a model.")?));
         Ok(spec)
     }

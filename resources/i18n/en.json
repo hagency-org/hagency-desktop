@@ -3889,5 +3889,9 @@
   "Previous Channels": "Previous Channels",
   "No matching rooms": "No matching rooms",
   "Close tab": "Close tab",
-  "Direct message": "Direct message"
+  "Direct message": "Direct message",
+  "Check that Claude Code, Codex, Octos or Antigravity is installed and can run on this Mac.": "Check that Claude Code, Codex, Octos or Antigravity is installed and can run on this Mac.",
+  "No Claude Code, Codex, Octos or Antigravity login found": "No Claude Code, Codex, Octos or Antigravity login found",
+  "Sign in on this Mac first: run `claude login`, `codex login`, `octos init` or `agy login` in a terminal, then reopen this dialog.": "Sign in on this Mac first: run `claude login`, `codex login`, `octos init` or `agy login` in a terminal, then reopen this dialog.",
+  "Sign in to Claude Code, Codex, Octos or Antigravity on this Mac, then try again.": "Sign in to Claude Code, Codex, Octos or Antigravity on this Mac, then try again."
 }

@@ -29,6 +29,7 @@ impl CommandExecutor for NativeOwner {
 pub enum Runtime {
     Codex,
     Claude,
+    Octos,
     #[serde(alias = "agy")]
     Antigravity,
     /// Any OpenAI-compatible chat endpoint (vLLM, Ollama, a hosted key).
@@ -41,8 +42,9 @@ impl std::str::FromStr for Runtime {
         match value.to_ascii_lowercase().as_str() {
             "codex" => Ok(Self::Codex),
             "claude" | "claude-code" | "claude_code" => Ok(Self::Claude),
+            "octos" => Ok(Self::Octos),
             "antigravity" | "agy" => Ok(Self::Antigravity),
-            other => Err(format!("unknown runtime {other:?}; use codex, claude or antigravity")),
+            other => Err(format!("unknown runtime {other:?}; use codex, claude, octos or antigravity")),
         }
     }
 }
@@ -53,6 +55,10 @@ pub struct SimpleAgentSpec {
     pub runtime: Runtime,
     /// Provider model id; the first advertised model when absent.
     pub model: Option<String>,
+    /// Optional per-model/per-profile provider credential reference (e.g. Octos
+    /// `octos-managed:shared-home:<hash>:<profile_id>`), distinguishing profiles
+    /// that share the same `model` string.
+    pub credential_ref: Option<String>,
     pub workspace_root: Option<String>,
     /// Token reservation for "Start responding"; 0 lets the runtime choose.
     pub reservation: u64,
@@ -172,24 +178,46 @@ async fn connect_provider(
     exec: &dyn CommandExecutor,
     runtime: &Runtime,
     wanted: Option<&str>,
+    wanted_credential_ref: Option<&str>,
 ) -> Result<(String, String), NativeError> {
     let (Some(use_local), Some(models)) = (provider_command(runtime, ProviderAction::UseLocal), provider_command(runtime, ProviderAction::Models)) else {
         // TODO: an OpenAI-compatible runtime (local models, API keys); the config surface exists already.
         return Err(failure("openai_compatible_runtime_not_implemented"));
     };
     let connected = step(exec, "use-local-login", use_local).await?;
-    let mut credential = text(&connected, "credentialRef");
     let listed = step(exec, "models", models).await?;
     let models = listed["models"].as_array().cloned().unwrap_or_default();
-    let chosen = match wanted {
-        Some(wanted) if *runtime == Runtime::Antigravity => models.iter()
-            .find(|m| m["model"] == wanted).cloned().ok_or_else(|| failure("provider_model_changed"))?,
-        Some(wanted) => models.iter().find(|m| m["model"] == wanted).cloned().unwrap_or(json!({"model":wanted})),
-        None => models.first().cloned().ok_or_else(|| failure("provider_models_unavailable"))?,
+    let wanted_credential_ref = wanted_credential_ref.filter(|r| !r.is_empty());
+    let chosen = if let Some(wanted_ref) = wanted_credential_ref {
+        models
+            .iter()
+            .find(|m| m["credentialRef"].as_str() == Some(wanted_ref))
+            .cloned()
+            .ok_or_else(|| failure("provider_model_changed"))?
+    } else {
+        match wanted {
+            Some(wanted) if matches!(runtime, Runtime::Antigravity | Runtime::Octos) => models
+                .iter()
+                .find(|m| m["model"] == wanted)
+                .cloned()
+                .ok_or_else(|| failure("provider_model_changed"))?,
+            Some(wanted) => models
+                .iter()
+                .find(|m| m["model"] == wanted)
+                .cloned()
+                .unwrap_or(json!({"model": wanted})),
+            None => models
+                .first()
+                .cloned()
+                .ok_or_else(|| failure("provider_models_unavailable"))?,
+        }
     };
-    if credential.is_empty() {
-        credential = text(&chosen, "credentialRef");
-    }
+    let row_credential = text(&chosen, "credentialRef");
+    let credential = if !row_credential.is_empty() {
+        row_credential
+    } else {
+        text(&connected, "credentialRef")
+    };
     if credential.is_empty() {
         return Err(failure("provider_credential_unavailable"));
     }
@@ -201,6 +229,7 @@ pub fn provider_command(runtime: &Runtime, action: ProviderAction) -> Option<Com
     match runtime {
         Runtime::Codex => Some(Command::Provider { action }),
         Runtime::Claude => Some(Command::RuntimeProvider { runtime: "claude".into(), action }),
+        Runtime::Octos => Some(Command::RuntimeProvider { runtime: "octos".into(), action }),
         Runtime::Antigravity => Some(Command::RuntimeProvider { runtime: "antigravity".into(), action }),
         Runtime::OpenAiCompatible { .. } => None,
     }
@@ -280,7 +309,7 @@ async fn run_setup(exec: &dyn CommandExecutor, spec: &SimpleAgentSpec, identity:
     // Only speculate on reads. Login must succeed before either creation;
     // report its failure first regardless of which request finished first.
     let (provider, projects, listed) = tokio::join!(
-        connect_provider(exec, &spec.runtime, spec.model.as_deref()),
+        connect_provider(exec, &spec.runtime, spec.model.as_deref(), spec.credential_ref.as_deref()),
         exec.execute(Command::Projects),
         async {
             if matches!(identity, AgentIdentity::Known(None)) {

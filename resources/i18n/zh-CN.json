@@ -3889,5 +3889,9 @@
   "Previous Channels": "历史会话",
   "No matching rooms": "无匹配房间",
   "Close tab": "关闭标签页",
-  "Direct message": "私聊"
+  "Direct message": "私聊",
+  "Check that Claude Code, Codex, Octos or Antigravity is installed and can run on this Mac.": "请检查这台 Mac 是否已安装 Claude Code、Codex、Octos 或 Antigravity，并确认工具可以运行。",
+  "No Claude Code, Codex, Octos or Antigravity login found": "未找到 Claude Code、Codex、Octos 或 Antigravity 登录或配置",
+  "Sign in on this Mac first: run `claude login`, `codex login`, `octos init` or `agy login` in a terminal, then reopen this dialog.": "请先在这台 Mac 上完成登录或配置：在终端运行 `claude login`、`codex login`、`octos init` 或 `agy login`，然后重新打开此窗口。",
+  "Sign in to Claude Code, Codex, Octos or Antigravity on this Mac, then try again.": "请先在这台 Mac 上登录或配置 Claude Code、Codex、Octos 或 Antigravity，然后重试。"
 }

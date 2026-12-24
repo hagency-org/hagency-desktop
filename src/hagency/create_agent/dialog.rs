@@ -232,8 +232,13 @@ impl CreateAgentDialog {
         let empty = vec![crate::i18n::tr(if self.state.checking() { "Checking model choices…" } else { "No models" }).into()];
         self.view.drop_down(cx, ids!(model)).set_labels(cx, if models.is_empty() { empty } else { models });
         self.view.drop_down(cx, ids!(model)).set_selected_item(cx, self.state.model);
+        let is_octos = self.state.runtime() == Some(simple_agent::Runtime::Octos);
         let efforts = self.state.efforts().into_iter().map(|level| crate::i18n::tr(match level {
-            "none" => "Default", "low" => "Low", "medium" => "Medium", "high" => "High",
+            "none" if is_octos => "Use profile settings",
+            "none" => "Default",
+            "low" => "Low",
+            "medium" => "Medium",
+            "high" => "High",
             other => other,
         }).to_owned()).collect();
         self.view.drop_down(cx, ids!(thinking)).set_labels(cx, efforts);
@@ -243,6 +248,9 @@ impl CreateAgentDialog {
     }
     fn render_lines(&mut self, cx: &mut Cx) {
         let runs_on = match self.state.runtime() {
+            Some(simple_agent::Runtime::Octos) => crate::i18n::tr(
+                "Octos runs the selected local profile. Provider credentials stay in Octos; reasoning uses the profile's settings.",
+            ).to_owned(),
             Some(runtime) => crate::i18n::tr("Runs on this Mac with your {harness} login; usage counts against that account.").replace("{harness}", harness_label(&runtime)),
             None => crate::i18n::tr(self.state.unavailable().1).into(),
         };

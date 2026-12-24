@@ -7,6 +7,12 @@ use serde_json::{Value, json};
 
 use std::path::{Path, PathBuf};
 
+fn octos_home_binary_candidate(octos_home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let home = octos_home.filter(|v| !v.is_empty())?;
+    let exe = if cfg!(windows) { "octos.exe" } else { "octos" };
+    Some(PathBuf::from(home).join("bin").join(exe))
+}
+
 pub(crate) fn executable(kind: Kind) -> Result<PathBuf, ProviderError> {
     if kind == Kind::Codex {
         return super::installed_executable();
@@ -23,6 +29,12 @@ pub(crate) fn executable(kind: Kind) -> Result<PathBuf, ProviderError> {
     }) {
         vec![PathBuf::from(path)]
     } else {
+        let mut candidates = Vec::new();
+        if kind == Kind::Octos
+            && let Some(path) = octos_home_binary_candidate(std::env::var_os("OCTOS_HOME").as_deref())
+        {
+            candidates.push(path);
+        }
         #[cfg(target_os = "macos")]
         let extra: Vec<PathBuf> = if kind == Kind::Antigravity {
             vec![PathBuf::from(
@@ -33,7 +45,8 @@ pub(crate) fn executable(kind: Kind) -> Result<PathBuf, ProviderError> {
         };
         #[cfg(not(target_os = "macos"))]
         let extra: Vec<PathBuf> = Vec::new();
-        super::search_binary_candidates(binary_name, &extra)
+        candidates.extend(super::search_binary_candidates(binary_name, &extra));
+        candidates
     };
     for candidate in candidates.drain(..) {
         if candidate.is_absolute()
@@ -621,6 +634,20 @@ async fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn custom_octos_home_candidate_resolves_bin_octos() {
+        let temp = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        assert!(octos_home_binary_candidate(None).is_none());
+        assert!(octos_home_binary_candidate(Some(std::ffi::OsStr::new(""))).is_none());
+        let candidate = octos_home_binary_candidate(Some(home.as_os_str())).unwrap();
+        let expected_name = if cfg!(windows) { "octos.exe" } else { "octos" };
+        assert_eq!(candidate, home.join("bin").join(expected_name));
+        std::fs::create_dir_all(candidate.parent().unwrap()).unwrap();
+        std::fs::write(&candidate, b"\x7fELF native").unwrap();
+        assert_eq!(native_octos(&candidate), Some(candidate));
+    }
+
     #[test]
     fn packaged_octos_launchers_resolve_to_native_binary() {
         let temp = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
