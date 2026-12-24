@@ -166,7 +166,6 @@ script_mod! {
     }
     mod.widgets.PopupRow = View {
         width: Fill height: Fit clip_x: false clip_y: false
-        align: Align{x: 0.5}
         popup_content := mod.widgets.PopupSurface {
             inner := View {
                 width: Fit height: Fit flow: Right spacing: 10
@@ -181,7 +180,6 @@ script_mod! {
     }
     mod.widgets.PopupCardRow = View {
         width: Fill height: Fit clip_x: false clip_y: false
-        align: Align{x: 1.0}
         popup_content := mod.widgets.PopupSurface {
             width: Fill{max: 364}
             inner := View {
@@ -215,7 +213,8 @@ script_mod! {
     mod.widgets.RobrixPopupNotificationRightToLeftProgress = set_type_default() do #(RobrixPopupNotification::register_widget(vm)) {
         ..mod.widgets.SolidView
         width: Fill height: Fit flow: Down spacing: 10
-        padding: Inset{left: 14 right: 14 top: 24 bottom: 18}
+        // The window body already clears the caption and the top safe area.
+        padding: Inset{left: 16 right: 16 top: 16 bottom: 18}
         draw_bg +: {color: (COLOR_TRANSPARENT)}
         content: mod.widgets.PopupCardRow {}
         toast: mod.widgets.PopupRow {}
@@ -247,11 +246,22 @@ struct PopupProgress {
     duration: f64,
 }
 
+// A compact desktop window still uses desktop notification placement.
+fn notification_alignment(os: &OsType) -> f64 {
+    match os {
+        OsType::Ios(_) | OsType::Android(_) => 0.5,
+        OsType::Web(params) if params.is_phone => 0.5,
+        _ => 1.0,
+    }
+}
+
 /// A widget that displays a vertical list of popups.
 #[derive(Script, Widget)]
 pub struct RobrixPopupNotification {
     #[rust]
     appearance: ThemeSnapshot,
+    #[rust]
+    row_alignment: f64,
     #[rust]
     restyle: bool,
     #[uid]
@@ -283,6 +293,7 @@ pub struct RobrixPopupNotification {
 
 impl ScriptHook for RobrixPopupNotification {
     fn on_after_new(&mut self, vm: &mut ScriptVm) {
+        self.row_alignment = notification_alignment(vm.cx().os_type());
         self.draw_list = Some(DrawList2d::script_new(vm));
     }
 
@@ -394,15 +405,16 @@ impl Widget for RobrixPopupNotification {
         let draw_list = self.draw_list.as_mut().unwrap();
         draw_list.begin_overlay_reuse(cx);
         if !self.popups.is_empty() {
-            let width = cx.turtle().width();
+            let width = cx.turtle().width() - self.layout.padding.left - self.layout.padding.right;
             self.draw_bg.begin(cx, walk, self.layout);
             for popup in &mut self.popups {
+                popup.view.layout.align.x = self.row_alignment;
                 if popup.manages_progress && !popup.card {
-                    // Badge, close button, gaps, surface padding and outer insets.
+                    // Badge, close button, two gaps and surface padding.
                     if let Some(mut label) = popup.view.label(cx, ids!(popup_label)).borrow_mut() {
                         label.walk.width = Size::Fit {
                             min: None,
-                            max: Some(FitBound::Abs((width - 128.).clamp(40., 360.))),
+                            max: Some(FitBound::Abs((width - 100.).clamp(40., 360.))),
                         };
                     }
                 }
@@ -434,7 +446,7 @@ impl RobrixPopupNotification {
         self.draw_bg.redraw(cx);
     }
 
-    /// Centers short toasts and right-aligns detailed notifications.
+    /// Stacks toasts and cards in arrival order, within the same safe area.
     ///
     /// The popup's content is a string given by the `PopupItem` parameter.
     /// New popup will be displayed below the previous ones.

@@ -24,7 +24,7 @@ fn fixture(appearance: Appearance, size: Vec2d) -> (Cx, RobrixPopupNotification)
     (cx, host)
 }
 
-fn draw(cx: &mut Cx, host: &mut RobrixPopupNotification, size: Vec2d) {
+fn draw(cx: &mut Cx, host: &mut RobrixPopupNotification, size: Vec2d, top: f64) {
     cx.redraw_all();
     let pass = DrawPass::new(cx);
     pass.set_size(cx, size);
@@ -38,7 +38,10 @@ fn draw(cx: &mut Cx, host: &mut RobrixPopupNotification, size: Vec2d) {
     cx.begin_pass(&pass, None);
     list.begin_always(&mut cx);
     overlay.begin(&mut cx);
-    cx.begin_root_turtle(size, Layout::flow_overlay());
+    // Reproduce the content origin below the desktop caption or phone safe area.
+    let mut body = Layout::flow_overlay();
+    body.padding.top = top;
+    cx.begin_root_turtle(size, body);
     host.draw_all(&mut cx, &mut Scope::empty());
     cx.end_pass_sized_turtle();
     overlay.end(&mut cx);
@@ -66,49 +69,91 @@ fn classification_counts_characters_and_respects_line_breaks() {
 }
 
 #[test]
-fn light_and_dark_layout_keeps_long_text_and_close_targets_inside_the_window() {
+fn desktop_and_phone_stack_mixed_messages_below_the_content_inset() {
     let text = "任务未完成，请检查网络连接。\n".repeat(50);
-    for appearance in [Appearance::Light, Appearance::Dark] {
-        let mut size = dvec2(1280., 800.);
-        let (mut cx, mut host) = fixture(appearance, size);
-        host.push(&mut cx, item("已复制", PopupKind::Success, Some(2.)));
-        host.push(&mut cx, item(text.clone(), PopupKind::Error, None));
-        assert!(!host.popups[0].card && host.popups[1].card);
-        for width in [1280., 320.] {
-            size.x = width;
-            draw(&mut cx, &mut host, size);
-            let mut bottom = 0.;
-            for entry in &host.popups {
-                let view = &entry.view;
-                let panel = view.view(&mut cx, ids!(popup_content)).area().rect(&cx);
-                let button = view.button(&mut cx, ids!(close_button)).area().rect(&cx);
-                assert!(
-                    panel.size.x > 80.
-                        && panel.pos.x >= 0.
-                        && panel.pos.x + panel.size.x <= width + 1.,
-                    "{width}: {panel:?}"
-                );
-                if width > 800. {
-                    if entry.card {
-                        assert!(panel.pos.x > width - 410., "{panel:?}");
-                    } else {
+    for (os, phone, top) in [
+        (OsType::Macos, false, 36.),
+        (OsType::Ios(Default::default()), true, 47.),
+        (OsType::Android(Default::default()), true, 28.),
+    ] {
+        for card_first in [false, true] {
+            let size = dvec2(1280., 800.);
+            let theme = if card_first {
+                Appearance::Dark
+            } else {
+                Appearance::Light
+            };
+            let (mut cx, mut host) = fixture(theme, size);
+            host.row_alignment = notification_alignment(&os);
+            if phone {
+                cx.display_context.safe_area_insets.top = top;
+            }
+            let short = item("已复制", PopupKind::Success, Some(2.));
+            let long = item(text.clone(), PopupKind::Error, None);
+            for entry in if card_first {
+                [long, short]
+            } else {
+                [short, long]
+            } {
+                host.push(&mut cx, entry);
+            }
+            assert_eq!(host.popups[0].card, card_first);
+            assert_eq!(host.popups[1].card, !card_first);
+            for width in [1280., 320., 1280.] {
+                draw(&mut cx, &mut host, dvec2(width, size.y), top);
+                let mut next_y = top + 16.;
+                for entry in &host.popups {
+                    let view = &entry.view;
+                    let panel = view.view(&mut cx, ids!(popup_content)).area().rect(&cx);
+                    let button = view.button(&mut cx, ids!(close_button)).area().rect(&cx);
+                    assert!(
+                        panel.size.x > 80. && panel.pos.x >= 15.,
+                        "{width}: {panel:?}"
+                    );
+                    let right = panel.pos.x + panel.size.x;
+                    assert!(right <= width - 15., "{width}: {panel:?}");
+                    if phone {
                         assert!(
-                            (panel.pos.x + panel.size.x / 2. - width / 2.).abs() < 2.,
-                            "{panel:?}"
+                            (panel.pos.x + panel.size.x / 2. - width / 2.).abs() <= 1.,
+                            "{width}: {panel:?}"
                         );
+                    } else {
+                        assert!((right - (width - 16.)).abs() <= 1., "{width}: {panel:?}");
+                    }
+                    assert!(
+                        (panel.pos.y - next_y).abs() <= 1. && panel.size.y < 260.,
+                        "expected y={next_y}: {panel:?}"
+                    );
+                    assert!(
+                        button.size.x >= 24.
+                            && button.size.y >= 24.
+                            && button.pos.x + button.size.x <= right
+                            && button.pos.y >= panel.pos.y,
+                        "{button:?}"
+                    );
+                    next_y = panel.pos.y + panel.size.y + 10.;
+                    if entry.card {
+                        assert_eq!(view.label(&mut cx, ids!(popup_label)).text(), text);
                     }
                 }
-                assert!(panel.pos.y >= bottom && panel.size.y < 260., "{panel:?}");
-                assert!(
-                    button.size.x >= 24. && button.pos.x + button.size.x <= width + 1.,
-                    "{button:?}"
-                );
-                bottom = panel.pos.y + panel.size.y;
             }
-            assert_eq!(
-                host.popups[1].view.label(&mut cx, ids!(popup_label)).text(),
-                text
-            );
+            let uid = host.popups[0]
+                .view
+                .button(&mut cx, ids!(close_button))
+                .widget_uid();
+            let click = cx.capture_actions(|cx| {
+                cx.widget_action(uid, ButtonAction::Clicked(Default::default()))
+            });
+            host.handle_actions(&mut cx, &click, &mut Scope::empty());
+            draw(&mut cx, &mut host, size, top);
+            assert_eq!(host.popups.len(), 1);
+            assert_eq!(host.popups[0].card, !card_first);
+            let remaining = host.popups[0]
+                .view
+                .view(&mut cx, ids!(popup_content))
+                .area()
+                .rect(&cx);
+            assert!((remaining.pos.y - top - 16.).abs() <= 1., "{remaining:?}");
         }
     }
 }
