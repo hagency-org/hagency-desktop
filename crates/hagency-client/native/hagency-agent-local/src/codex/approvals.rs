@@ -20,9 +20,29 @@ pub(super) struct Request {
     pub native: Option<ApprovalRequest>,
     pub proposal: ToolProposal,
 }
+/// Waiting ended with an answer or without one. An approval still
+/// requires the original policy, scope and execution to be current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalOutcome {
+    Approved,
+    Denied,
+    TimedOut,
+}
+
+pub async fn owner_answer(
+    until: tokio::time::Instant,
+    receiver: oneshot::Receiver<bool>,
+) -> ApprovalOutcome {
+    match tokio::time::timeout_at(until, receiver).await {
+        Ok(Ok(true)) => ApprovalOutcome::Approved,
+        Ok(Ok(false)) => ApprovalOutcome::Denied,
+        Ok(Err(_)) | Err(_) => ApprovalOutcome::TimedOut,
+    }
+}
+
 enum Decision {
     Rules,
-    Owner(bool),
+    Owner(ApprovalOutcome),
     Deny,
 }
 type Wait = Pin<Box<dyn Future<Output = Decision> + Send>>;
@@ -52,22 +72,14 @@ impl Approvals {
             }
             Some(ToolPolicy::AskOwner) => {
                 let (decision, receiver) = oneshot::channel();
-                let sent = queue
-                    .sender
-                    .try_send(PendingApproval {
-                        proposal: request.proposal.clone(),
-                        decision,
-                    })
-                    .is_ok();
+                // A failed enqueue drops the sender too. Only an explicit
+                // false from the owner is a refusal.
+                let _ = queue.sender.try_send(PendingApproval {
+                    proposal: request.proposal.clone(),
+                    decision,
+                });
                 let until = tokio::time::Instant::now() + Duration::from_secs(300);
-                Box::pin(async move {
-                    Decision::Owner(
-                        sent && matches!(
-                            tokio::time::timeout_at(until, receiver).await,
-                            Ok(Ok(true))
-                        ),
-                    )
-                })
+                Box::pin(async move { Decision::Owner(owner_answer(until, receiver).await) })
             }
             _ => Box::pin(std::future::ready(Decision::Deny)),
         };
@@ -117,17 +129,24 @@ impl Answer {
     pub fn tool(&self) -> &str {
         &self.request.proposal.tool
     }
-    pub fn response(self, ledger: &mut Ledger, owner: &str) -> (Value, bool) {
+    pub fn response(self, ledger: &mut Ledger, owner: &str) -> (Value, ApprovalOutcome) {
         let request = self.request;
         let allow = match self.decision {
             Decision::Rules => ledger
                 .authorize_tool(&request.proposal, super::now())
                 .is_ok(),
-            Decision::Owner(true) => ledger
+            Decision::Owner(ApprovalOutcome::Approved) => ledger
                 .approve_tool(owner, &request.proposal, super::now())
                 .and_then(|_| ledger.authorize_tool(&request.proposal, super::now()))
                 .is_ok(),
-            Decision::Owner(false) | Decision::Deny => false,
+            Decision::Owner(ApprovalOutcome::Denied) | Decision::Deny => false,
+            Decision::Owner(ApprovalOutcome::TimedOut) => {
+                // Callback failure, never a fabricated owner decline.
+                return (
+                    json!({"id":request.id,"error":{"code":-32000,"message":"Approval timed out"}}),
+                    ApprovalOutcome::TimedOut,
+                );
+            }
         };
         let result = if let Some(native) = request.native {
             native.response(allow).wire_result().clone()
@@ -136,6 +155,13 @@ impl Answer {
         } else {
             json!({"decision":if allow {"accept"} else {"decline"}})
         };
-        (json!({"id":request.id,"result":result}), allow)
+        (
+            json!({"id":request.id,"result":result}),
+            if allow {
+                ApprovalOutcome::Approved
+            } else {
+                ApprovalOutcome::Denied
+            },
+        )
     }
 }

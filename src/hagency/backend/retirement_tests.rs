@@ -1008,6 +1008,67 @@ mod management_whoami {
             .map(|r| r.headers["authorization"].to_str().unwrap().to_owned()).collect()
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn quick_create_agent_and_approvals_only_use_the_current_enrollment() {
+        use std::os::unix::fs::DirBuilderExt;
+        use ::hagency::daemon::{accounts, enrollment::Enrollment};
+        use crate::hagency::quick_setup;
+        const NAME: &str = "hagency::backend::retirement_tests::management_whoami::quick_create_agent_and_approvals_only_use_the_current_enrollment";
+        if isolated_case(NAME, "HAGENCY_QUICK_CREATE_CHILD") { return; }
+        let (f, server, _client, _tokens) = setup().await;
+        let service = &f.service;
+        let base = service.0.locations.daemon_home();
+        let origin = &service.0.origin;
+        let owner = &service.0.owner;
+        let private = |dir: &std::path::Path| {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).unwrap();
+        };
+        private(base);
+        // Both the legacy location and scoped homes may belong to somebody
+        // else, including the same Matrix ID on another server.
+        for case in 0..3 {
+            if case == 1 {
+                Enrollment::enroll(base, origin, "@other:test", None, &f._directory.0.join("b")).unwrap();
+            } else if case == 2 {
+                Enrollment::withdraw(base).unwrap();
+                let foreign = accounts::home(base, "https://other.test/", owner).unwrap();
+                private(&foreign);
+                Enrollment::enroll(&foreign, "https://other.test/", owner, None, &f._directory.0.join("c")).unwrap();
+            }
+            let host = if case == 0 { LocalAgentHost::HostingNotSetUp } else { LocalAgentHost::OtherAccount };
+            assert_eq!(service.local_agent_host().unwrap(), host);
+            assert!(service.local_management_only().unwrap());
+            assert_eq!(service.local_approvals().await.unwrap(), None);
+            for action in [LocalAction::RuntimeStart, LocalAction::StartAgentService] {
+                let cmd = Command::Local { agent_id: "a".into(), action, input: Some(json!({})),
+                    binding_id: None, requester: None };
+                assert_eq!(service.execute(cmd).await.unwrap_err(), "owner_daemon_hosting_required");
+            }
+            let spec = quick_setup::default_spec("agent".into(), ::hagency::simple_agent::Runtime::Codex);
+            assert_eq!(quick_setup::create_spec(service.clone(), spec, Default::default()).await.unwrap_err(),
+                "owner_daemon_hosting_required");
+            assert!(bearers(&server).await.is_empty());
+            assert!(service.0.native.lock().await.is_none());
+            assert!(service.0.remote.lock().unwrap().is_none());
+        }
+        let registered = ::hagency::owner_host::initialize(service.root().unwrap()).unwrap();
+        ::hagency::owner_roots::OwnerRoots::at(f._directory.0.join("resources")).unwrap()
+            .resolve(origin, owner, Some(&registered)).unwrap();
+        let here = accounts::home(base, origin, owner).unwrap();
+        private(&here);
+        Enrollment::enroll(&here, origin, owner, None, &registered).unwrap();
+        assert_eq!(service.local_agent_host().unwrap(), LocalAgentHost::Here);
+        assert_eq!(service.daemon_home().unwrap(), Some(here));
+        service.require_local_agent_host().unwrap();
+        // A disconnected daemon must not fall back to an in-process owner.
+        assert!(service.local_approvals().await.is_err());
+        assert!(service.0.native.lock().await.is_none());
+        crate::sliding_sync::test_set_current_client(None);
+        assert!(service.require_local_agent_host().is_err());
+        f.task.abort();
+    }
+
     #[tokio::test]
     async fn device_consent_is_one_shot_and_bound_to_the_current_sdk() {
         const NAME: &str = "hagency::backend::retirement_tests::management_whoami::device_consent_is_one_shot_and_bound_to_the_current_sdk";

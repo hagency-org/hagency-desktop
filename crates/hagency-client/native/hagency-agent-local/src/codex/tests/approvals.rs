@@ -116,3 +116,77 @@ async fn owner_wait_does_not_hide_a_second_native_approval() {
     drop(session);
     peer.await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn approval_timeout_is_not_an_owner_refusal_and_keeps_terminal_usage() {
+    for kind in [
+        "approval_allowed",
+        "approval_refused",
+        "approval_timeout",
+        "approval_closed",
+    ] {
+        let (_temp, mut ledger, profile) = setup(false);
+        let timeout = matches!(kind, "approval_timeout" | "approval_closed");
+        let (mut session, effects, peer) = fake(
+            profile.cwd.to_str().unwrap().into(),
+            true,
+            true,
+            10,
+            if timeout { "approval_timeout" } else { kind },
+        );
+        session.initialize().await.unwrap();
+        session
+            .open_context(&mut ledger, &scope(), &profile)
+            .await
+            .unwrap();
+        let (queue, mut ui) = approval_queue(1).unwrap();
+        let host = async {
+            let pending = ui.recv().await.unwrap();
+            match kind {
+                "approval_timeout" => {
+                    tokio::time::advance(Duration::from_secs(299)).await;
+                    assert!(!pending.is_closed());
+                    tokio::time::advance(Duration::from_secs(1)).await;
+                    while !pending.is_closed() {
+                        tokio::task::yield_now().await;
+                    }
+                    pending.decide(true); // A stale click grants nothing.
+                }
+                "approval_closed" => drop(pending),
+                _ => pending.decide(kind == "approval_allowed"),
+            }
+        };
+        let bound = scope();
+        let turn = session.run(
+            &mut ledger,
+            "@alice:test",
+            &bound,
+            "call",
+            "dispatch",
+            "hello",
+            BudgetMode::Postpaid,
+            &queue,
+        );
+        let (result, ()) = tokio::join!(turn, host);
+        let done = result.unwrap();
+        assert_eq!(done.usage.input, 10);
+        assert_eq!(
+            effects.load(Ordering::SeqCst),
+            usize::from(kind == "approval_allowed")
+        );
+        assert_eq!(!done.denied_tools.is_empty(), kind == "approval_refused");
+        if timeout {
+            assert_eq!(done.status, TurnStatus::Failed);
+            assert!(done.text.contains("Approval timed out") && done.text.contains("审批超时"));
+            assert!(!done.text.contains("rejected by user"));
+            assert!(!session.can_continue());
+        } else {
+            assert_eq!(done.status, TurnStatus::Completed);
+            assert_eq!(done.text, "hello");
+            assert!(done.elapsed_seconds < 300);
+        }
+        assert!(ledger.outstanding_calls("@alice:test").unwrap().is_empty());
+        drop(session);
+        peer.await.unwrap();
+    }
+}

@@ -73,6 +73,18 @@ fn invited_agent_joined(value: &Value, agent: &str, room: &str) -> Result<bool, 
     }
 }
 
+/// A management-only Desktop must not create an execution or authorize
+/// one here. Configuration and administration (including stopping) remain
+/// available. A configuration wrapper cannot smuggle in a runtime start.
+fn needs_local_agent_host(command: &Command) -> bool {
+    match command {
+        Command::Local { action, .. } => matches!(action,
+            LocalAction::StartAgentService | LocalAction::RuntimeStart | LocalAction::Decision { .. }),
+        Command::AgentConfiguration { command, .. } => needs_local_agent_host(command),
+        _ => false,
+    }
+}
+
 /// A UI waiting deadline may detach only these reads. The request itself must
 /// keep running: even a first read bootstraps owner authorization and a device.
 /// Never extend this list to actions that create, resume, save or run anything.
@@ -904,6 +916,10 @@ impl Service {
         if matches!(command, Command::BeginLogin) {
             return Err("matrix_oauth_sign_in_required".into());
         }
+        let needs_host = needs_local_agent_host(&command);
+        if needs_host {
+            self.require_local_agent_host()?;
+        }
         // Logout may always stop this pinned owner even when Matrix is offline.
         if !matches!(command, Command::Logout) {
             self.verify_matrix(false).await?;
@@ -935,6 +951,10 @@ impl Service {
                 })
             }
         } else {
+            // Assignment may have changed during Matrix verification.
+            if needs_host && self.local_management_only()? {
+                return Err("owner_daemon_hosting_required".into());
+            }
             self.native_owner().await?.execute(command).await
         }.map_err(|e| e.code);
         if let Err(e) = self.check() {
@@ -1360,6 +1380,39 @@ pub(crate) mod retirement_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_host_gate_blocks_execution_but_keeps_management_and_logout() {
+        use crate::hagency::hosting::{Execution, SetupReason};
+        let local = |action| Command::Local {
+            agent_id: "a".into(), action, input: None, binding_id: None, requester: None,
+        };
+        for action in [LocalAction::RuntimeStart, LocalAction::StartAgentService,
+            LocalAction::Decision { approval_id: "a".into() }] {
+            assert!(needs_local_agent_host(&local(action)));
+        }
+        assert!(needs_local_agent_host(&Command::AgentConfiguration {
+            agent_id: "a".into(), expected_generation: 1, idempotency_key: "k".into(),
+            command: Box::new(local(LocalAction::StartAgentService)),
+        }));
+        for command in [Command::Logout, Command::Projects, Command::Agents, Command::RoomAgents,
+            local(LocalAction::AgentModel), local(LocalAction::SaveAgentPolicy),
+            local(LocalAction::RuntimeStop), local(LocalAction::StopAgentService),
+            local(LocalAction::AgentServiceStatus)] {
+            assert!(!needs_local_agent_host(&command));
+        }
+        for (execution, expected) in [
+            (Execution::Setup(SetupReason::NotEnrolled), LocalAgentHost::HostingNotSetUp),
+            (Execution::Setup(SetupReason::StaleRoot), LocalAgentHost::HostingNotSetUp),
+            (Execution::Setup(SetupReason::OtherOwner), LocalAgentHost::OtherAccount),
+            (Execution::Daemon { home: "fixture".into() }, LocalAgentHost::Here),
+            (Execution::InProcess, LocalAgentHost::Here),
+        ] {
+            let host = LocalAgentHost::of(&execution);
+            assert_eq!(host, expected);
+            assert_eq!(host.require().is_ok(), expected == LocalAgentHost::Here);
+        }
+    }
+
     fn matrix_probe_api_error(
         status: u16,
         kind: matrix_sdk::ruma::api::error::ErrorKind,

@@ -92,6 +92,9 @@ pub(crate) fn validate_name(name: &str) -> Result<String, &'static str> {
 /// What the dialog shows when setup stops: the step, the code and, for the
 /// codes an owner can act on, what to do. Never a bare code.
 pub(crate) fn failure_message(step: &str, code: &str) -> String {
+    if code == "owner_daemon_hosting_required" {
+        return crate::i18n::tr(super::ui::hosting_required_text()).to_owned();
+    }
     let stopped = crate::i18n::tr("Create agent stopped at step");
     let hint = match code {
         "invalid_arguments" => "The request was refused as malformed; update Hagency or report this.",

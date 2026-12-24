@@ -477,6 +477,7 @@ pub(super) async fn run<T: Transport>(
         use crate::agent_run_controls::State;
         controls.finish(match &completed {
             Some(_) if stopped => State::Interrupted,
+            Some(turn) if turn.status == codex::TurnStatus::Failed => State::Failed,
             Some(_) => State::Completed,
             None => State::Failed,
         });

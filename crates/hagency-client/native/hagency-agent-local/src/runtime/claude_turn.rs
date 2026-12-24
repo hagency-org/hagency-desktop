@@ -568,7 +568,7 @@ async fn drive<H: Host, C: Capture>(
                         wire.prepare_question(&request_id, &answers)
                     }
                     Decision::Tool(answer) => {
-                        if answer != ToolAnswer::Allow {
+                        if answer == ToolAnswer::Deny {
                             record_denied_tool(denied_tools, &format!("claude.{tool_name}"));
                         }
                         wire.prepare_approval(

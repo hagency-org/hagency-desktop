@@ -134,12 +134,10 @@ pub(super) async fn handle(
     }
 
     let (pending, decision) = codex::pending_approval(prepared.proposal().clone());
-    if !queue.offer(pending) {
-        return reply(wire, &call.call_id, Err("host_file_denied".into())).await;
-    }
+    let _ = queue.offer(pending);
     // Octos's host-tool timeout is 60 seconds. Leave time to recheck the
     // server and return the result before Octos cancels the call.
-    let decision = tokio::time::timeout(Duration::from_secs(45), decision);
+    let decision = codex::owner_answer(tokio::time::Instant::now() + Duration::from_secs(45), decision);
     tokio::pin!(decision);
     let decision = octos_wait_tool(
         wire,
@@ -153,10 +151,9 @@ pub(super) async fn handle(
     .await?;
     match decision {
         None => return Ok(()),
-        Some(Ok(Ok(true))) => {}
-        // The owner never answered: nobody refused.
-        Some(Err(_)) => return reply(wire, &call.call_id, Err("host_file_unanswered".into())).await,
-        _ => return reply(wire, &call.call_id, Err("host_file_denied".into())).await,
+        Some(codex::ApprovalOutcome::Approved) => {}
+        Some(codex::ApprovalOutcome::TimedOut) => return reply(wire, &call.call_id, Err("host_file_unanswered".into())).await,
+        Some(codex::ApprovalOutcome::Denied) => return reply(wire, &call.call_id, Err("host_file_denied".into())).await,
     }
 
     let permitted =
