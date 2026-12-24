@@ -361,7 +361,9 @@ script_mod! {
 /// Metadata describing a file to be uploaded.
 #[derive(Clone, Debug)]
 pub struct FileUploadMetadata {
-    /// The local source file. For Android content selections this is a temp
+    /// Retain the original account through confirmation, avatar cropping and retries.
+    pub epoch: u64,
+    /// The local source file. For native mobile selections this can be a temp
     /// copy, auto-deleted once this metadata and all its clones drop.
     pub source: robius_file_picker::LocalFile,
     /// The optional user-editable caption to send with the attachment.
@@ -429,13 +431,9 @@ impl FileUploadMetadata {
         self.source.path()
     }
 
-    /// Returns the file name portion of the local path, or a fallback for invalid paths.
+    /// Use the document name even when the picker staged it under a cache key.
     pub fn file_name(&self) -> String {
-        self.path()
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("Unknown file")
-            .to_string()
+        picked_name(&self.source).to_owned()
     }
 }
 
@@ -546,6 +544,11 @@ impl Widget for FileUploadModal {
                     caption => Some(caption.to_string()),
                 };
                 if let Some(upload) = self.upload.take() {
+                    if !current_selection(upload.file_data().epoch) {
+                        self.reset(cx);
+                        cx.action(FileUploadModalAction::Hide);
+                        return;
+                    }
                     // The preview is only needed by this modal, not the bg matrix task.
                     match upload {
                         PendingUpload::Attachment(mut attachment) => {
@@ -606,7 +609,7 @@ fn submit_avatar_upload(cx: &mut Cx, file_data: FileUploadMetadata) {
 /// The settings screen shows the upload as started right away. A picture that
 /// can't be cropped ends it there, with the reason, as a failed upload does.
 fn submit_cropped_avatar_upload(cx: &mut Cx, file_data: FileUploadMetadata, crop: AvatarCrop) {
-    let epoch = crate::account_session::epoch();
+    let epoch = file_data.epoch;
     avatar_upload_started(cx);
     // Started from the UI thread, so that under the JIT runner the thread
     // still reaches the app's statics and can post actions.
@@ -614,7 +617,7 @@ fn submit_cropped_avatar_upload(cx: &mut Cx, file_data: FileUploadMetadata, crop
         .name("avatar-crop".into())
         .spawn(move || {
             let result = prepare_avatar_upload(file_data, crop);
-            if epoch != crate::account_session::epoch() { return; }
+            if !current_selection(epoch) { return; }
             match result {
                 Ok(file_data) => submit_async_request(MatrixRequest::UploadAvatar { file_data }),
                 Err(message) => Cx::post_action(AccountDataAction::AvatarChangeFailed(message)),
@@ -811,6 +814,7 @@ impl FileUploadModal {
     /// Clears state and frees every preview resource (texture, text, source file).
     fn reset(&mut self, cx: &mut Cx) {
         self.upload = None;
+        self.text_input(cx, ids!(caption_input)).set_text(cx, "");
         self.preview_id = None;
         self.is_text_preview = false;
         self.preview_truncated = false;
@@ -832,14 +836,14 @@ impl FileUploadModalRef {
     pub fn handle_file_previewer_action(&self, cx: &mut Cx, outer_modal: ModalRef, action: &FileUploadModalAction) {
         match action {
             FileUploadModalAction::Show { epoch, upload, preview_id } => {
-                if *epoch != crate::account_session::epoch() { return; }
+                if !current_selection(*epoch) || upload.file_data().epoch != *epoch { return; }
                 if let Some(mut inner) = self.borrow_mut() {
                     inner.set_upload(cx, upload.clone(), *preview_id);
                 }
                 outer_modal.open(cx);
             }
             FileUploadModalAction::PreviewReady { epoch, preview_id, preview } => {
-                if *epoch != crate::account_session::epoch() { return; }
+                if !current_selection(*epoch) { return; }
                 // Take from the payload so the decoded image isn't cloned.
                 if let Some(preview) = preview.take() {
                     if let Some(mut inner) = self.borrow_mut() {
@@ -859,6 +863,10 @@ fn next_file_preview_id() -> FileUploadAttemptId {
     NEXT_FILE_PREVIEW_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+pub(crate) fn current_selection(epoch: u64) -> bool {
+    epoch == crate::account_session::epoch() && !crate::account_session::is_closing()
+}
+
 /// Shows the upload modal for the file that the user just picked, if any.
 ///
 /// The `into_upload` callback closure converts the picked file into a specific
@@ -872,20 +880,28 @@ pub fn handle_picked_file(
     picked_file_result: robius_file_picker::Result<Option<robius_file_picker::PickedFile>>,
     into_upload: impl FnOnce(FileUploadMetadata) -> Result<PendingUpload, String>,
 ) {
-    if epoch != crate::account_session::epoch() { return; }
-    let picked = match picked_file_result {
-        Ok(Some(picked)) => picked,
-        // The user dismissed the picker, so there's nothing to do.
-        Ok(None) => return,
-        Err(err) => {
-            enqueue_popup_notification(format!("Error selecting a file: {err}"), PopupKind::Error, None);
-            return;
+    if let Some(file) = local_selection(epoch, picked_file_result).transpose() {
+        show_local_file(epoch, file, into_upload);
+    }
+}
+
+/// Adopt a temporary path even on stale callbacks, so its cleanup guard
+/// runs. A stale Android URI, on the other hand, need never be copied.
+pub(crate) fn local_selection(
+    epoch: u64,
+    result: robius_file_picker::Result<Option<robius_file_picker::PickedFile>>,
+) -> Result<Option<robius_file_picker::LocalFile>, String> {
+    if !current_selection(epoch) {
+        if let Ok(Some(file)) = result && file.path().is_some() {
+            drop(file.into_local_file());
         }
+        return Ok(None);
+    }
+    let Some(file) = result.map_err(|e| format!("Error selecting a file: {e}"))? else {
+        return Ok(None);
     };
-    let local_file = picked
-        .into_local_file()
-        .map_err(|e| format!("Failed to read selected file: {e}"));
-    show_local_file(epoch, local_file, into_upload);
+    let local = file.into_local_file().map_err(|e| format!("Failed to read selected file: {e}"))?;
+    Ok(current_selection(epoch).then_some(local))
 }
 
 /// Shows the upload modal for an image that the user pasted from the clipboard.
@@ -901,7 +917,7 @@ pub fn handle_pasted_image(
     image: makepad_widgets::makepad_platform::clipboard_read::ClipboardImage,
     into_upload: impl FnOnce(FileUploadMetadata) -> Result<PendingUpload, String>,
 ) {
-    if epoch != crate::account_session::epoch() { return; }
+    if !current_selection(epoch) { return; }
     let name = format!("pasted-image-{}.png", chrono::Local::now().format("%Y%m%d-%H%M%S"));
     show_local_file(epoch, pasted_image_file(&name, &image), into_upload);
 }
@@ -939,11 +955,13 @@ fn show_local_file(
     local_file: Result<robius_file_picker::LocalFile, String>,
     into_upload: impl FnOnce(FileUploadMetadata) -> Result<PendingUpload, String>,
 ) {
+    if !current_selection(epoch) { return; }
     let upload_and_preview = local_file
-        .and_then(load_file_metadata)
+        .and_then(|source| load_file_metadata(epoch, source))
         .and_then(|(file_data, preview_source)| {
             into_upload(file_data).map(|upload| (upload, preview_source))
         });
+    if !current_selection(epoch) { return; }
     let (upload, preview_source) = match upload_and_preview {
         Ok(pair) => pair,
         Err(e) => {
@@ -956,12 +974,11 @@ fn show_local_file(
     // to read the file and generate the preview.
     let preview_id = next_file_preview_id();
     let is_avatar = matches!(upload, PendingUpload::Avatar(_));
-    if epoch != crate::account_session::epoch() { return; }
     Cx::post_action(FileUploadModalAction::Show { epoch, upload, preview_id });
     let preview = preview_source.build();
     // A new avatar's picture goes to the crop tool instead.
     let preview = if is_avatar { preview.for_avatar() } else { preview };
-    if epoch != crate::account_session::epoch() { return; }
+    if !current_selection(epoch) { return; }
     Cx::post_action(FileUploadModalAction::PreviewReady {
         epoch,
         preview_id,
@@ -990,8 +1007,63 @@ pub fn handle_picker_launch_errors(result: robius_file_picker::Result<()>) {
     }
 }
 
+fn picked_name(source: &robius_file_picker::LocalFile) -> &str {
+    source.display_name()
+        .filter(|&name| !matches!(name.trim(), "" | "." | "..")
+            && std::path::Path::new(name).file_name().and_then(|s| s.to_str()) == Some(name)
+            && !name.contains('\\') && !name.chars().any(char::is_control))
+        .or_else(|| source.path().file_name()?.to_str())
+        .unwrap_or("Unknown file")
+}
+
+/// Matrix chooses m.image/m.video/m.file from the MIME type. Pickers may
+/// return a wildcard filter, an OpenHarmony type identifier, or just a
+/// cache path. A filter is not the selected document's content type.
+fn picked_mime(source: &robius_file_picker::LocalFile) -> (String, bool) {
+    if let Some(mime) = source.mime_type().and_then(|s| s.trim().parse::<mime::Mime>().ok())
+        && mime.type_() != mime::STAR && mime.subtype() != mime::STAR
+        && !matches!(mime.essence_str(), "application/octet-stream" | "binary/octet-stream")
+    {
+        return (mime.essence_str().to_owned(), true);
+    }
+    for name in [std::path::Path::new(picked_name(source)), source.path()] {
+        if let Some(mime) = mime_guess::from_path(name).first_raw()
+            && mime != "application/octet-stream"
+        {
+            return (mime.to_owned(), false);
+        }
+    }
+    let mime = media_header(source.path()).unwrap_or("application/octet-stream");
+    (mime.to_owned(), false)
+}
+
+/// Only look at the header when neither the native type nor the name is
+/// useful. Never load a whole video just to show the confirmation sheet.
+fn media_header(path: &std::path::Path) -> Option<&'static str> {
+    let mut header = Vec::new();
+    std::fs::File::open(path).ok()?.take(64).read_to_end(&mut header).ok()?;
+    if let Ok(format) = ::image::guess_format(&header) {
+        let mime = format.to_mime_type();
+        if crate::utils::is_supported_raster_image_mimetype(mime) || mime == "image/avif" {
+            return Some(mime);
+        }
+    }
+    if header.get(4..8)? != b"ftyp" {
+        return None;
+    }
+    match header.get(8..12)? {
+        b"heic" | b"heix" => Some("image/heic"),
+        b"mif1" | b"msf1" => Some("image/heif"),
+        b"qt  " => Some("video/quicktime"),
+        b"mp41" | b"mp42" | b"avc1" | b"isom" | b"iso2" | b"M4V " => Some("video/mp4"),
+        b"M4A " => Some("audio/mp4"),
+        _ => None,
+    }
+}
+
 /// Inspects the given picked file and returns upload-related metadata for it.
-fn load_file_metadata(
+pub(crate) fn load_file_metadata(
+    epoch: u64,
     source: robius_file_picker::LocalFile,
 ) -> Result<(FileUploadMetadata, PreviewSource), String> {
     let path = source.path();
@@ -1002,14 +1074,7 @@ fn load_file_metadata(
         return Err("Cannot upload directories or special files".to_string());
     }
     let file_size = metadata.len();
-    // We can trust a platform-provided MIME type, but not one that we guessed.
-    let (mime_type, is_mime_guaranteed) = match source
-        .mime_type()
-        .filter(|m| !m.is_empty() && *m != "application/octet-stream")
-    {
-        Some(m) => (m.to_owned(), true),
-        None => (mime_guess::from_path(path).first_or_octet_stream().to_string(), false),
-    };
+    let (mime_type, is_mime_guaranteed) = picked_mime(&source);
 
     let preview_source = PreviewSource {
         // Keep the source `LocalFile` object alive throughout the preview creation.
@@ -1020,6 +1085,7 @@ fn load_file_metadata(
     };
 
     let file_data = FileUploadMetadata {
+        epoch,
         source,
         caption: None,
         mime_type,
