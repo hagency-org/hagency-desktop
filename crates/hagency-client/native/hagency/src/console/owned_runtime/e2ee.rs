@@ -79,9 +79,33 @@ pub(in crate::console) struct AgentDevice {
     root: std::path::PathBuf,
     revoked: Arc<AtomicBool>,
     sync: tokio::task::AbortHandle,
+    /// Overlapping turns in the same room share a heartbeat.
+    typing: std::sync::Mutex<HashMap<OwnedRoomId, tokio::sync::mpsc::WeakSender<()>>>,
     /// Encrypted-room memory scans by room, valid while the newest event id holds.
     memory_scans: std::sync::Mutex<HashMap<String, hagency_runtime::room_memory_timeline::TimelineScan>>,
 }
+// The pinned SDK expires typing after 4s and coalesces the first 3s.
+// A stalled homeserver must never hold up a turn or its cancellation.
+async fn typing_heartbeat<F: std::future::Future>(
+    mut ended: tokio::sync::mpsc::Receiver<()>,
+    revoked: &AtomicBool,
+    send: impl Fn(bool) -> F,
+) {
+    let mut renew = tokio::time::interval(Duration::from_millis(3200));
+    renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            _ = ended.recv() => break,
+            _ = renew.tick() => {
+                if revoked.load(Ordering::Acquire) { break; }
+                let _ = tokio::time::timeout(Duration::from_secs(2), send(true)).await;
+            }
+        }
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), send(false)).await;
+}
+
 impl Drop for AgentDevice {
     fn drop(&mut self) {
         self.sync.abort();
@@ -603,6 +627,7 @@ impl AgentDevice {
             root,
             revoked,
             sync,
+            typing: Default::default(),
             memory_scans: Default::default(),
         })
     }
@@ -894,6 +919,26 @@ impl AgentDevice {
         )
         .await
     }
+    /// Each live turn holds a sender. Closing the last one, including on
+    /// cancellation, stops the room's heartbeat without awaiting Matrix I/O.
+    pub(in crate::console) fn typing(&self, id: &str) -> Option<tokio::sync::mpsc::Sender<()>> {
+        let id = OwnedRoomId::try_from(id).ok()?;
+        let room = self.client.get_room(&id)?;
+        if self.is_revoked() { return None; }
+        let mut rooms = self.typing.lock().ok()?;
+        if let Some(lease) = rooms.get(&id).and_then(|w| w.upgrade()) {
+            return Some(lease);
+        }
+        rooms.retain(|_, w| w.strong_count() > 0);
+        let (lease, ended) = tokio::sync::mpsc::channel::<()>(1);
+        rooms.insert(id, lease.downgrade());
+        let revoked = self.revoked.clone();
+        tokio::spawn(async move {
+            typing_heartbeat(ended, &revoked, |typing| room.typing_notice(typing)).await;
+        });
+        Some(lease)
+    }
+
     /// Best effort, like the server's processing reaction for plaintext Rooms.
     pub(super) async fn mark_processing(&self, dispatch: &inbox::Dispatch) {
         let Ok(event) = OwnedEventId::try_from(dispatch.event_id.as_str()) else {
@@ -1037,6 +1082,27 @@ fn sync_has_work(response: &matrix_sdk::sync::SyncResponse) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn typing_errors_are_harmless_and_only_the_last_turn_stops_typing() {
+        let (turn, ended) = tokio::sync::mpsc::channel(1);
+        let overlapping = turn.clone();
+        let (notices, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            super::typing_heartbeat(ended, &std::sync::atomic::AtomicBool::new(false), |typing| {
+                notices.send(typing).unwrap();
+                std::future::ready(Err::<(), _>("offline"))
+            }).await;
+        });
+        assert_eq!(observed.recv().await, Some(true));
+        drop(turn);
+        tokio::task::yield_now().await;
+        assert!(observed.try_recv().is_err());
+        drop(overlapping);
+        tokio::time::timeout(std::time::Duration::from_secs(2), task).await.unwrap().unwrap();
+        assert_eq!(observed.recv().await, Some(false));
+        assert_eq!(observed.recv().await, None);
+    }
+
     use super::*;
 
     #[tokio::test]

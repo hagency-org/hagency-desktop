@@ -1,5 +1,7 @@
 use makepad_widgets::ScriptVm;
 
+pub(crate) mod agent_service;
+pub(crate) mod agent_typing;
 pub mod mobile;
 pub mod mobile_chat_info;
 pub mod room_memory;

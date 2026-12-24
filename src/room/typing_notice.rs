@@ -61,7 +61,7 @@ script_mod! {
 
 // Matrix typing updates contain user IDs, not their remaining server TTL.
 // Bound stale UI when a stop/expiry update is lost. Fresh updates renew this lease.
-const STALE_TYPING_SECS: f64 = 30.0;
+pub(crate) const STALE_TYPING_SECS: f64 = 30.0;
 
 /// A notice that slides into view when someone is typing.
 #[derive(Script, ScriptHook, Widget, Animator)]

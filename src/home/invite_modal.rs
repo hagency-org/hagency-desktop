@@ -150,6 +150,11 @@ script_mod! {
             }
         }
 
+        agent_invite_help := Label {
+            visible: false, width: Fill, height: Fit, flow: Flow.Right{wrap: true}
+            draw_text.color: mod.widgets.RINX_MUTED
+            text: #(crate::i18n::tr("Ask a room administrator to invite the Hagency service and allow it to invite Agents.")) i18n_text: "Ask a room administrator to invite the Hagency service and allow it to invite Agents."
+        }
         status_label_view := View {
             visible: false
             width: Fill,
@@ -247,7 +252,7 @@ fn confirm_text(count: usize, only_pending_agents: bool) -> String {
 enum InvitePeopleAction {
     /// Everyone who shares a joined room with the user, and who is already
     /// joined to or invited into the target room.
-    Known { request: u64, people: Vec<Person>, joined: Vec<OwnedUserId>, invited: Vec<OwnedUserId> },
+    Known { service_banned: bool, request: u64, people: Vec<Person>, joined: Vec<OwnedUserId>, invited: Vec<OwnedUserId> },
     /// The homeserver directory's answer for a typed name.
     Searched { request: u64, query: String, people: Vec<Person> },
 }
@@ -278,6 +283,9 @@ pub struct InviteModal {
     #[rust] known_request: u64,
     #[rust] epoch: u64,
     #[rust] can_invite: bool,
+    #[rust] service_access: super::agent_service::Access,
+    #[rust] service_present: bool,
+    #[rust] service_banned: bool,
     #[cfg(feature = "onboarding-test-support")]
     #[rust] review_mode: bool,
 }
@@ -317,6 +325,9 @@ impl Widget for InviteModal {
                     let checked = self.selection.contains(id);
                     row.as_navigation_bar_button().set_selected(cx, checked);
                     row.view(cx, ids!(mark)).set_visible(cx, checked);
+                    if self.blocked_agent(id) {
+                        row.label(cx, ids!(person_id)).set_text(cx, crate::i18n::tr("Room administrator required"));
+                    }
                     self.rendered_people.insert(row.widget_uid(), id.clone());
                     row.draw_all(cx, scope);
                     if self.pending_focus == Some(index) {
@@ -379,9 +390,13 @@ impl WidgetMatchEvent for InviteModal {
                 && self.room_name_id.as_ref().is_some_and(|room| update.is_current_for(room.room_id()))
             {
                 self.can_invite = update.power_levels.can_invite();
+                self.service_access = update.power_levels.agent_access();
             }
             match action.downcast_ref() {
-                Some(InvitePeopleAction::Known { request, people, joined, invited }) if *request == self.known_request => {
+                Some(InvitePeopleAction::Known { service_banned, request, people, joined, invited }) if *request == self.known_request => {
+                    self.service_banned = *service_banned;
+                    self.service_present = crate::sliding_sync::current_user_id().is_some_and(|me|
+                        joined.iter().chain(invited).any(|id| super::mobile_chat_info::is_hagency_service(id, &me)));
                     self.joined = joined.clone();
                     self.invited = invited.clone();
                     for person in people {
@@ -419,6 +434,10 @@ impl WidgetMatchEvent for InviteModal {
         for (_, row) in list.items_with_actions(actions) {
             if !list.was_scrolling() && row.as_navigation_bar_button().clicked(actions)
                 && let Some(user) = self.rendered_people.get(&row.widget_uid()).cloned() {
+                if !self.selection.contains(&user) && self.blocked_agent(&user) {
+                    self.status(cx, crate::i18n::tr(super::agent_service::HELP), Tone::Info);
+                    break;
+                }
                 let name = self.name_of(&user);
                 self.selection.toggle(user, name);
                 self.selection_changed(cx);
@@ -490,6 +509,7 @@ impl InviteModal {
                 input.set_key_focus(cx);
                 return;
             };
+            if self.blocked_agent(&user_id) { self.status(cx, crate::i18n::tr(super::agent_service::HELP), Tone::Info); return; }
             let name = self.name_of(&user_id);
             self.selection.add(user_id.clone(), name);
             self.clear_query(cx);
@@ -725,6 +745,7 @@ impl InviteModal {
         match matches.as_slice() {
             [(id, name)] => {
                 let id = id.clone();
+                if self.blocked_agent(&id) { self.status(cx, crate::i18n::tr(super::agent_service::HELP), Tone::Info); return; }
                 self.selection.add(id.clone(), name.clone());
                 self.clear_query(cx);
                 let label = self.selection.get(&id).map_or_else(|| id.to_string(), |i| i.label().to_owned());
@@ -762,6 +783,7 @@ impl InviteModal {
         let request = self.request;
         spawn_async_task(async move {
             let me = client.user_id().map(ToOwned::to_owned);
+            let mut service_banned = false;
             let mut members_joined: Vec<OwnedUserId> = Vec::new();
             let mut invited: Vec<OwnedUserId> = Vec::new();
             let target = client.get_room(&room);
@@ -772,12 +794,14 @@ impl InviteModal {
             }
             if let Some(target) = target
                 && let Ok(members) = target
-                    .members_no_sync(matrix_sdk::RoomMemberships::JOIN | matrix_sdk::RoomMemberships::INVITE)
+                    .members_no_sync(matrix_sdk::RoomMemberships::JOIN | matrix_sdk::RoomMemberships::INVITE | matrix_sdk::RoomMemberships::BAN)
                     .await
             {
                 for member in members {
                     let id = member.user_id().to_owned();
-                    if *member.membership() == ruma::events::room::member::MembershipState::Invite {
+                    if *member.membership() == ruma::events::room::member::MembershipState::Ban {
+                        service_banned |= me.as_ref().is_some_and(|me| super::mobile_chat_info::is_hagency_service(&id, me));
+                    } else if *member.membership() == ruma::events::room::member::MembershipState::Invite {
                         invited.push(id);
                     } else {
                         members_joined.push(id);
@@ -808,7 +832,7 @@ impl InviteModal {
                     }
                 }
             }
-            Cx::post_action(InvitePeopleAction::Known { request, people, joined: members_joined, invited });
+            Cx::post_action(InvitePeopleAction::Known { service_banned, request, people, joined: members_joined, invited });
             SignalToUI::set_ui_signal();
         });
     }
@@ -823,6 +847,9 @@ impl InviteModal {
         self.known_request = self.request;
         self.epoch = crate::account_session::epoch();
         self.can_invite = false;
+        self.service_present = false;
+        self.service_banned = false;
+        self.service_access = Default::default();
         submit_async_request(MatrixRequest::GetRoomPowerLevels {room_id: room_name_id.room_id().clone()});
         self.known = settings
             .agent_registry
@@ -857,7 +884,9 @@ impl InviteModal {
 
     fn may_invite_user(&self, user_id: &ruma::UserId) -> bool {
         self.epoch == crate::account_session::epoch()
-            && (self.can_invite || crate::hagency::backend::is_agent_invitation(user_id))
+            && if crate::hagency::backend::is_agent_invitation(user_id) {
+                self.service_access.allowed(self.service_present, self.service_banned, self.can_invite)
+            } else { self.can_invite }
     }
 
     /// A complete Matrix ID typed in the field that is not selected yet. The
@@ -871,8 +900,15 @@ impl InviteModal {
             .filter(|id| !self.selection.contains(id))
     }
 
+    fn blocked_agent(&self, user: &ruma::UserId) -> bool {
+        crate::hagency::backend::is_agent_invitation(user) && !self.may_invite_user(user)
+    }
+
     fn update_invite_button(&mut self, cx: &mut Cx) {
         let typed = self.typed_invitee(cx);
+        let blocked = typed.as_ref().is_some_and(|id| self.blocked_agent(id))
+            || self.selection.entries().iter().any(|i| i.outcome.is_sendable() && self.blocked_agent(&i.id));
+        self.view.label(cx, ids!(agent_invite_help)).set_visible(cx, blocked);
         let count = self.selection.sendable_count() + usize::from(typed.is_some());
         let allowed = self.selection.entries().iter()
             .filter(|invitee| invitee.outcome.is_sendable())
@@ -885,7 +921,7 @@ impl InviteModal {
             confirm.set_text(cx, &text);
         }
         confirm.set_enabled(cx,
-            count > 0 && allowed && self.epoch == crate::account_session::epoch()
+            count > 0 && !blocked && allowed && self.epoch == crate::account_session::epoch()
                 && !self.selection.is_sending() && !self.selection.all_done());
     }
 }
@@ -900,6 +936,7 @@ impl InviteModalRef {
         inner.review_mode=true;
         // This offline fixture represents a room whose current user can invite people.
         inner.can_invite=true;
+        inner.service_access.powered=true;
         inner.update_invite_button(cx);
         if scenario=="ready" {
             inner.known=vec![("@_hagency_agt_cabbage:example.invalid".try_into().unwrap(),Some("小白菜".into())),("@friend:example.invalid".try_into().unwrap(),Some("Alex".into()))];
@@ -956,7 +993,21 @@ mod permission_tests {
         let person = ruma::user_id!("@person:test");
         let agent = ruma::user_id!("@_hagency_agt_example:test");
         assert!(!modal.may_invite_user(person));
-        assert!(modal.may_invite_user(agent), "Agent invitations still go through the Hagency service");
+        assert!(!modal.may_invite_user(agent));
+        modal.service_access.powered = true;
+        assert!(!modal.may_invite_user(agent), "service is missing");
+        modal.service_present = true;
+        assert!(modal.may_invite_user(agent));
+        modal.service_banned = true;
+        assert!(!modal.may_invite_user(agent));
+        modal.service_banned = false;
+        modal.service_present = false;
+        modal.can_invite = true;
+        assert!(modal.may_invite_user(agent));
+        modal.service_access.powered = false;
+        assert!(!modal.may_invite_user(agent));
+        modal.service_access.repairable = true;
+        assert!(modal.may_invite_user(agent));
         modal.can_invite = true;
         assert!(modal.may_invite_user(person));
         modal.can_invite = false;

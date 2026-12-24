@@ -1,4 +1,6 @@
 {
+  "Room administrator required": "需要聊天室管理员协助",
+  "Ask a room administrator to invite the Hagency service and allow it to invite Agents.": "请让聊天室管理员先邀请 Hagency 服务，并授予它邀请 Agent 的权限。",
   "Enter a wallet name, an existing local .sqlite file path and a password.": "请输入钱包名称、已有的本地 .sqlite 文件路径和密码。",
   "Could not delete wallet. Check the file and its permissions.": "无法删除钱包。请检查文件及其权限。",
   "Wallet deleted.": "已删除钱包。",

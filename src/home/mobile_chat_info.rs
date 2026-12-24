@@ -382,6 +382,7 @@ pub(crate) struct ChatMembershipChanged {
 struct ChatInfoData {
     room: RoomNameId,
     can_invite: bool,
+    can_add_agent: bool,
     topic: String,
     members: Vec<UserProfile>,
     banned_members: HashSet<OwnedUserId>,
@@ -960,7 +961,9 @@ impl MobileChatInfo {
                 let agent_only = !data.can_invite;
                 self.removing = false;
                 self.adding = choose;
-                if agent_only {self.open_agent_picker(cx);}
+                if !data.can_add_agent {
+                    enqueue_popup_notification(crate::i18n::tr(super::agent_service::HELP), PopupKind::Info, Some(6.0));
+                } else if agent_only {self.open_agent_picker(cx);}
             }
             CellTarget::Remove => {
                 self.removing = !self.removing && !data.removable.is_empty();
@@ -1065,8 +1068,10 @@ impl MobileChatInfo {
                 let can_rename = levels.as_ref().is_some_and(|levels| levels.user_can_send_state(&owner, StateEventType::RoomName));
                 Ok(ChatInfoData {
                     room: RoomNameId::from_room(&room).await,
-                    can_invite: crate::sliding_sync::UserPowerLevels::from_room(&room, &owner).await
-                        .is_some_and(crate::sliding_sync::UserPowerLevels::can_invite),
+                    can_invite: levels.as_ref().is_some_and(|l| l.user_can_invite(&owner)),
+                    can_add_agent: levels.as_ref().is_some_and(|l| super::agent_service::Access::for_levels(l, &owner).allowed(
+                        members.iter().any(|m| is_hagency_service(&m.user_id, &owner)),
+                        banned_members.iter().any(|m| is_hagency_service(m, &owner)), l.user_can_invite(&owner))),
                     topic: room.topic().unwrap_or_default(),
                     members,
                     banned_members,
@@ -1199,6 +1204,10 @@ impl MobileChatInfo {
     }
     fn request_agents(&mut self, cx: &mut Cx, binding: bool) {
         if self.agent_busy || !self.pin_is_current() {return;}
+        if self.data.as_ref().is_some_and(|data| !data.can_add_agent) {
+            enqueue_popup_notification(crate::i18n::tr(super::agent_service::HELP), PopupKind::Info, Some(6.0));
+            return;
+        }
         let (Some(owner),Some(room)) = (self.owner.clone(),self.room.clone()) else {return;};
         let service = crate::hagency::backend::Service::for_current().ok();
         #[cfg(feature = "onboarding-test-support")]
@@ -1376,6 +1385,9 @@ impl Widget for MobileChatInfo {
                     && update.is_current_for(data.room.room_id())
                 {
                     data.can_invite = update.power_levels.can_invite();
+                    data.can_add_agent = self.owner.as_ref().is_some_and(|owner| update.power_levels.agent_access().allowed(
+                        data.members.iter().any(|m| is_hagency_service(&m.user_id, owner)),
+                        data.banned_members.iter().any(|m| is_hagency_service(m, owner)), data.can_invite));
                     self.view.redraw(cx);
                 }
                 if let Some(update) = action.downcast_ref::<ChatMembershipChanged>()
@@ -1684,7 +1696,7 @@ impl Widget for MobileChatInfo {
                         InfoRow::AddChoice => {
                             let widget = list.item(cx, index, id!(AddChoice));
                             widget.button(cx, ids!(invite_people)).set_visible(cx, data.can_invite);
-                            widget.button(cx, ids!(invite_my_agent)).set_enabled(cx, self.owner.is_some());
+                            widget.button(cx, ids!(invite_my_agent)).set_enabled(cx, self.owner.is_some() && data.can_add_agent);
                             widget
                         }
                         InfoRow::Gap => list.item(cx, index, id!(Gap)),
@@ -1754,7 +1766,7 @@ impl MobileChatInfoRef {
         let room: OwnedRoomId="!review:example.invalid".try_into().unwrap();
         panel.room=Some(RoomNameId::new(matrix_sdk::RoomDisplayName::Named("Team room".into()),room.clone()));
         if scenario=="members" {
-            panel.data=Some(ChatInfoData {can_invite:true,room:panel.room.clone().unwrap(),topic:String::new(),members:Vec::new(),banned_members:HashSet::new(),removable:HashSet::new(),can_rename:false,invited:HashSet::new(),mode:None});
+            panel.data=Some(ChatInfoData {can_add_agent:true,can_invite:true,room:panel.room.clone().unwrap(),topic:String::new(),members:Vec::new(),banned_members:HashSet::new(),removable:HashSet::new(),can_rename:false,invited:HashSet::new(),mode:None});
             panel.view.redraw(cx);
             return;
         }
@@ -1814,7 +1826,7 @@ mod information_target_tests {
     fn member_count_names_pending_invitations() {
         let room=RoomNameId::empty(OwnedRoomId::try_from("!r:s").unwrap());
         let members=vec![member("@a:s","A"),member("@b:s","B"),member("@c:s","C")];
-        let mut data=ChatInfoData {can_invite:true,room,topic:String::new(),members,banned_members:HashSet::new(),invited:HashSet::new(),removable:HashSet::new(),can_rename:false,mode:None};
+        let mut data=ChatInfoData {can_add_agent:true,can_invite:true,room,topic:String::new(),members,banned_members:HashSet::new(),invited:HashSet::new(),removable:HashSet::new(),can_rename:false,mode:None};
         assert_eq!(member_count(&data),"3 members");
         data.invited.insert(OwnedUserId::try_from("@c:s").unwrap());
         assert_eq!(member_count(&data),"2 members · 1 invited");
@@ -1851,7 +1863,7 @@ mod information_target_tests {
         group_members(&mut members,&HashMap::new());
         let mut cx=Cx::new(Box::new(|_,_|{}));
         let mut info=new_panel(&mut cx);
-        info.data=Some(ChatInfoData {can_invite:true,room:RoomNameId::empty(OwnedRoomId::try_from("!r:s").unwrap()),topic:String::new(),members,banned_members:HashSet::from([user("@carol:s")]),removable:HashSet::new(),can_rename:false,invited:HashSet::new(),mode:None});
+        info.data=Some(ChatInfoData {can_add_agent:true,can_invite:true,room:RoomNameId::empty(OwnedRoomId::try_from("!r:s").unwrap()),topic:String::new(),members,banned_members:HashSet::from([user("@carol:s")]),removable:HashSet::new(),can_rename:false,invited:HashSet::new(),mode:None});
         draw_information(&mut info,&mut cx);
         let names = info.member_rows.as_ref().unwrap().labels.as_ptr();
         assert_eq!(info.last_avatar.len(), 5);
@@ -2186,7 +2198,7 @@ mod information_target_tests {
         let mut cx=Cx::new(Box::new(|_,_|{}));
         let mut info=new_panel(&mut cx);
         let room=RoomNameId::new(matrix_sdk::RoomDisplayName::Named("Room A".into()),matrix_sdk::ruma::room_id!("!a:server").to_owned());
-        info.room=Some(room.clone());info.data=Some(ChatInfoData{room,topic:"A topic".into(),members:vec![],banned_members:HashSet::new(),removable:HashSet::new(),can_rename:false,invited:HashSet::new(),mode:None,can_invite:true});
+        info.room=Some(room.clone());info.data=Some(ChatInfoData{can_add_agent:true,room,topic:"A topic".into(),members:vec![],banned_members:HashSet::new(),removable:HashSet::new(),can_rename:false,invited:HashSet::new(),mode:None,can_invite:true});
         info.agent_command=Some(("exact-original-input".into(),"original-key".into()));
         draw_information(&mut info,&mut cx);
         assert_eq!(info.view.label(&mut cx,ids!(summary_name)).text(),"Room A");
@@ -2296,7 +2308,7 @@ mod information_target_tests {
         let mut cx=Cx::new(Box::new(|_,_|{}));
         let mut info=new_panel(&mut cx);
         let room=RoomNameId::new(matrix_sdk::RoomDisplayName::Named("Room A".into()),matrix_sdk::ruma::room_id!("!a:server").to_owned());
-        info.room=Some(room.clone());info.data=Some(ChatInfoData{room,topic:String::new(),members:vec![],banned_members:HashSet::new(),removable:HashSet::new(),can_rename:false,invited:HashSet::new(),mode:None,can_invite:true});
+        info.room=Some(room.clone());info.data=Some(ChatInfoData{can_add_agent:true,room,topic:String::new(),members:vec![],banned_members:HashSet::new(),removable:HashSet::new(),can_rename:false,invited:HashSet::new(),mode:None,can_invite:true});
         #[cfg(feature = "onboarding-test-support")]
         {info.review_mode=true;}
         if !info.pin_is_current() {return;}
@@ -2342,7 +2354,7 @@ mod information_target_tests {
         let room=RoomNameId::new(matrix_sdk::RoomDisplayName::Named("Room A".into()),room_id.clone());
         let me=user("@me:server");
         info.room=Some(room.clone());
-        info.data=Some(ChatInfoData{room,topic:String::new(),members:vec![member("@me:server","Me"),member("@zed:server","Zed")],banned_members:HashSet::new(),removable:HashSet::new(),can_rename:false,invited:HashSet::new(),mode:None,can_invite:true});
+        info.data=Some(ChatInfoData{can_add_agent:true,room,topic:String::new(),members:vec![member("@me:server","Me"),member("@zed:server","Zed")],banned_members:HashSet::new(),removable:HashSet::new(),can_rename:false,invited:HashSet::new(),mode:None,can_invite:true});
         assert_eq!(own_nickname(&info.data.as_ref().unwrap().members,&me),"Me");
         assert_eq!(own_nickname(&info.data.as_ref().unwrap().members,&user("@nobody:server")),"");
         draw_information(&mut info,&mut cx);
@@ -2409,7 +2421,7 @@ mod information_target_tests {
         let mut info=new_panel(&mut cx);
         let room_id=matrix_sdk::ruma::room_id!("!a:server").to_owned();
         let room=RoomNameId::new(matrix_sdk::RoomDisplayName::Named("Room A".into()),room_id.clone());
-        info.room=Some(room.clone());info.data=Some(ChatInfoData{room,topic:String::new(),members:vec![],banned_members:HashSet::new(),removable:HashSet::new(),can_rename:false,invited:HashSet::new(),mode:None,can_invite:true});
+        info.room=Some(room.clone());info.data=Some(ChatInfoData{can_add_agent:true,room,topic:String::new(),members:vec![],banned_members:HashSet::new(),removable:HashSet::new(),can_rename:false,invited:HashSet::new(),mode:None,can_invite:true});
         draw_information(&mut info,&mut cx);
         let list=info.view.portal_list(&mut cx,ids!(list));
         // Under the grid's one row and the gap: the room by its name, not by its Matrix ID.
@@ -2519,7 +2531,7 @@ mod information_target_tests {
         let owner=matrix_sdk::ruma::user_id!("@owner:server").to_owned();
         let room=matrix_sdk::ruma::room_id!("!target:server").to_owned();
         info.owner=Some(owner.clone());info.origin="https://server/".into();info.epoch=4;info.room=Some(RoomNameId::empty(room.clone()));info.agent_request=8;
-        info.data=Some(ChatInfoData {can_invite:true,room:RoomNameId::empty(room.clone()),topic:String::new(),members:vec![member("@owner:server","Owner"),member("@reviewer:server","Reviewer")],banned_members:HashSet::new(),invited:HashSet::new(),removable:HashSet::new(),can_rename:false,mode:None});
+        info.data=Some(ChatInfoData {can_add_agent:true,can_invite:true,room:RoomNameId::empty(room.clone()),topic:String::new(),members:vec![member("@owner:server","Owner"),member("@reviewer:server","Reviewer")],banned_members:HashSet::new(),invited:HashSet::new(),removable:HashSet::new(),can_rename:false,mode:None});
         let agents=serde_json::json!([
             {"id":"a-review","displayName":"Reviewer","state":"active","puppetMxid":"@reviewer:server"},
             {"id":"a-impl","displayName":"Implementer","state":"active","puppetMxid":"@implementer:server"}
@@ -2564,7 +2576,7 @@ mod information_target_tests {
             room_id: room_a.clone(),
             request: 10,
             result: Ok(ChatInfoData {
-                can_invite: true,
+                can_add_agent: true, can_invite: true,
                 room: RoomNameId::empty(room_a),
                 topic: String::new(),
                 members: vec![], banned_members: HashSet::new(), removable: HashSet::new(), can_rename: false, invited: HashSet::new(),

@@ -82,16 +82,19 @@ impl CreateRoomConfig {
     }
 }
 
-struct FreshState {
+pub(super) struct FreshState {
+    pub(super) power_content: serde_json::Value,
+    pub(super) service_membership: String,
+    pub(super) viewer_joined: bool,
     creator_server: OwnedServerName,
-    space: bool,
+    pub(super) space: bool,
     name: RoomNameId,
     topic: String,
-    levels: matrix_sdk::ruma::events::room::power_levels::RoomPowerLevels,
+    pub(super) levels: matrix_sdk::ruma::events::room::power_levels::RoomPowerLevels,
     children: HashSet<OwnedRoomId>,
 }
 
-async fn fresh_state(client: &Client, room: &Room) -> Result<FreshState> {
+pub(super) async fn fresh_state(client: &Client, room: &Room) -> Result<FreshState> {
     use matrix_sdk::ruma::events::room::{
         create::RoomCreateEventContent,
         power_levels::{RoomPowerLevels, RoomPowerLevelsEventContent, RoomPowerLevelsSource},
@@ -164,7 +167,14 @@ async fn fresh_state(client: &Client, room: &Room) -> Result<FreshState> {
                 .and_then(|id| OwnedRoomId::try_from(id).ok())
         })
         .collect();
+    let membership = |id: &matrix_sdk::ruma::UserId| events.iter()
+        .find(|e| e["type"] == "m.room.member" && e["state_key"] == id.as_str())
+        .and_then(|e| e["content"]["membership"].as_str()).unwrap_or("").to_owned();
+    let viewer = room.own_user_id();
     Ok(FreshState {
+        viewer_joined: membership(viewer) == "join",
+        service_membership: super::agent_service::identity(viewer).map(|id| membership(&id)).unwrap_or_default(),
+        power_content: find("m.room.power_levels").map(|e| e["content"].clone()).unwrap_or_default(),
         creator_server,
         space: creation.room_type == Some(RoomType::Space),
         name: RoomNameId::new(

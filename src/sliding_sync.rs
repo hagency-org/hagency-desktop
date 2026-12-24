@@ -874,22 +874,28 @@ pub enum ComposerSendOutcome {
 }
 
 /// Wakes the UI even if the request is discarded before its worker runs.
-pub struct ComposerSendCompletion(Option<tokio::sync::oneshot::Sender<ComposerSendOutcome>>);
+pub struct ComposerSendCompletion {
+    outcome: Option<tokio::sync::oneshot::Sender<ComposerSendOutcome>>,
+    pub(crate) typing_id: Option<uuid::Uuid>,
+}
 
 impl ComposerSendCompletion {
     pub(crate) fn channel() -> (Self, tokio::sync::oneshot::Receiver<ComposerSendOutcome>) {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        (Self(Some(tx)), rx)
+        (Self {outcome: Some(tx), typing_id: None}, rx)
     }
 
     pub(crate) fn finish(mut self, outcome: ComposerSendOutcome) {
-        if let Some(tx) = self.0.take() { let _ = tx.send(outcome); }
+        if let Some(tx) = self.outcome.take() { let _ = tx.send(outcome); }
     }
 }
 
 impl Drop for ComposerSendCompletion {
     fn drop(&mut self) {
-        drop(self.0.take());
+        if let Some(id) = self.typing_id.take() {
+            Cx::post_action(crate::home::agent_typing::Queued {id, transaction: None});
+        }
+        drop(self.outcome.take());
         SignalToUI::set_ui_signal();
     }
 }
@@ -2748,6 +2754,7 @@ async fn matrix_worker_task(
                                     .unwrap_or_else(|| user_id.to_string())
                             }
                         }).await;
+                        let users = names.ids.iter().map(ToString::to_string).zip(users).collect();
                         if let Err(e) = timeline_update_sender.send(TimelineUpdate::TypingUsers { users }) {
                             error!("Error: timeline update sender couldn't send the list of typing users: {e:?}");
                         }
@@ -3142,8 +3149,15 @@ async fn matrix_worker_task(
                         message.clone().into()
                     };
                     match timeline.send_with_extra_content(content, routing).await {
-                        Ok(_send_handle) => {
-                            if let Some(completion) = completion { completion.finish(ComposerSendOutcome::Queued); }
+                        Ok(handle) => {
+                            if let Some(mut completion) = completion {
+                                if let Some(id) = completion.typing_id.take() {
+                                    Cx::post_action(crate::home::agent_typing::Queued {
+                                        id, transaction: Some(handle.transaction_id().to_string()),
+                                    });
+                                }
+                                completion.finish(ComposerSendOutcome::Queued);
+                            }
                             log!("Queued {r_or_m} for {timeline_kind}.");
                         }
                         Err(_e) => {
@@ -8802,6 +8816,8 @@ bitflags! {
         // const CallMember = 1 << 57;
         // const MemberHints = 1 << 58;
         const ModOrAdmin = 1 << 59;
+        const ServicePowered = 1 << 60;
+        const ServiceRepairable = 1 << 61;
     }
 }
 impl UserPowerLevels {
@@ -8811,6 +8827,9 @@ impl UserPowerLevels {
         retval.set(Self::ModOrAdmin, matrix_sdk::room::RoomMemberRole::suggested_role_for_power_level(user_power) != matrix_sdk::room::RoomMemberRole::User);
         retval.set(UserPowerLevels::Ban, user_power >= power_levels.ban);
         retval.set(UserPowerLevels::Invite, user_power >= power_levels.invite);
+        let service = crate::home::agent_service::Access::for_levels(power_levels, user_id);
+        retval.set(Self::ServicePowered, service.powered);
+        retval.set(Self::ServiceRepairable, service.repairable);
         retval.set(UserPowerLevels::Kick, user_power >= power_levels.kick);
         retval.set(UserPowerLevels::Redact, user_power >= power_levels.redact);
         retval.set(UserPowerLevels::NotifyRoom, user_power >= power_levels.notifications.room);
@@ -8830,7 +8849,7 @@ impl UserPowerLevels {
     }
 
     pub fn assumed_until_fetched() -> Self {
-        Self::all() - (Self::Ban | Self::Invite | Self::Kick | Self::Redact | Self::ModOrAdmin)
+        Self::all() - (Self::ServicePowered | Self::ServiceRepairable | Self::Ban | Self::Invite | Self::Kick | Self::Redact | Self::ModOrAdmin)
     }
 
     pub fn is_mod_or_admin(self) -> bool { self.contains(Self::ModOrAdmin) }
@@ -8841,6 +8860,13 @@ impl UserPowerLevels {
 
     pub fn can_unban(self) -> bool {
         self.can_ban() && self.can_kick()
+    }
+
+    pub(crate) fn agent_access(self) -> crate::home::agent_service::Access {
+        crate::home::agent_service::Access {
+            powered: self.contains(Self::ServicePowered),
+            repairable: self.contains(Self::ServiceRepairable),
+        }
     }
 
     pub fn can_invite(self) -> bool {

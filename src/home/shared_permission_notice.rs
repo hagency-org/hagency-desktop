@@ -30,7 +30,7 @@ impl PermissionScope {
 }
 
 #[derive(Debug)]
-struct PermissionResult {scope:PermissionScope,identity:String,room:String,thread:String,nonce:u64,value:Result<Value,PermissionFailure>}
+pub(super) struct PermissionResult {scope:PermissionScope,identity:String,room:String,thread:String,nonce:u64,value:Result<Value,PermissionFailure>}
 #[derive(Default)]
 struct RoomAllowances {
     supported: bool,
@@ -539,6 +539,7 @@ pub struct SharedPermissionNotice {
     #[rust] execution_source:Option<Value>,
     /// The rows of this room or thread as this notice's last read lists them.
     #[rust] listed:Vec<Value>,
+    #[rust] refresh_after_read:bool,
     /// The rows of the newest message this client says something of, as
     /// this notice's last read lists them (`newest_message`).
     #[rust] message:Vec<Value>,
@@ -848,6 +849,7 @@ impl SharedPermissionNotice {
     /// Stop the timer and the read in flight. A read that was cut off is due
     /// again at once; its late answer is dropped.
     fn interrupt(&mut self,cx:&mut Cx) {
+        self.refresh_after_read=false;
         cx.stop_timer(self.timer);
         self.timer=Timer::default();
         self.nonce=self.nonce.wrapping_add(1);
@@ -905,6 +907,9 @@ impl SharedPermissionNotice {
             // A missing or malformed list is not a fresh empty one.
             Ok(value) if value["approvals"].is_array()=>{
                 self.retry.success(Instant::now());
+                if std::mem::take(&mut self.refresh_after_read) {
+                    self.retry.sooner(Instant::now()+Duration::from_millis(200));
+                }
                 // The cards on the messages offer each message that can be
                 // sent again, and the notice says what the newest read that
                 // lists its message says: this read is kept first.
@@ -1034,6 +1039,32 @@ impl Widget for SharedPermissionNotice {
     fn draw_walk(&mut self,cx:&mut Cx2d,scope:&mut Scope,walk:Walk)->DrawStep{self.view.draw_walk(cx,scope,walk)}
 }
 impl SharedPermissionNoticeRef {
+    pub(crate) fn expedite(&self,cx:&mut Cx) {
+        let Some(mut this)=self.borrow_mut() else{return};
+        if !this.active || !this.account_scope.is_current(){return}
+        if this.loading { this.refresh_after_read=true; }
+        else {
+            this.retry.sooner(Instant::now()+Duration::from_millis(200));
+            this.arm_timer(cx);
+        }
+    }
+
+    pub(crate) fn typing(&self)->Vec<super::agent_typing::Run> {
+        use super::agent_typing::{Run, in_scope};
+        let Some(this)=self.borrow() else{return vec![]};
+        if !this.active || !this.account_scope.is_current() || !this.error.is_empty(){return vec![]}
+        this.listed.iter().filter_map(|row| {
+            let event=row["eventId"].as_str()?;
+            if !in_scope(&this.room,&this.thread,row["threadRoot"].as_str().unwrap_or_default(),event){return None}
+            let row=addressing::shown(&this.room,&[row]).pop()?;
+            let agent=row_agent(&row)?;
+            let name=this.execution_lines.iter().find(|line|line.agent.as_deref()==Some(agent))
+                .and_then(|line|line.name.clone()).unwrap_or_default();
+            Some(Run{event:event.into(), agent:agent.into(), name,
+                active:busy(&[&row]) && row["canSendAgain"]!=true})
+        }).collect()
+    }
+
     pub fn set_active(&self,cx:&mut Cx,active:bool){if let Some(mut this)=self.borrow_mut(){this.set_active_state(cx,active);}}
     pub fn set_room(&self,cx:&mut Cx,room:&str,thread:&str){
         let Some(mut this)=self.borrow_mut()else{return};
@@ -1308,6 +1339,33 @@ mod tests {
     fn row(event:&str,agent:&str,state:&str,reason:Option<&str>,again:bool)->Value {
         json!({"roomId":"!room:x","eventId":event,"threadRoot":event,"agentMxid":agent,"agentId":agent,"state":state,"reason":reason,"canSendAgain":again})
     }
+    #[test]
+    fn typing_follows_only_current_busy_rows_and_expedites_healthy_reads() {
+        let mut cx=Cx::new(Box::new(|_,_|{}));
+        let notice=notice(&mut cx);
+        {
+            let mut n=notice.borrow_mut().unwrap();
+            n.active=true;
+            n.account_scope=PermissionScope::capture();
+            n.room="!room:x".into();
+            n.retry.success(Instant::now());
+        }
+        notice.expedite(&mut cx);
+        assert!(notice.borrow().unwrap().retry.next.unwrap() <= Instant::now()+Duration::from_millis(250));
+        for state in ["pending","queued","acknowledged","bound","started","reply_pending","paused","blocked","failed","cancelled","expired","replied"] {
+            let mut other=row("$else","@b:x","started",None,false);
+            other["threadRoot"]=json!("$thread");
+            notice.borrow_mut().unwrap().listed=vec![other,row("$a","@a:x",state,None,false),
+                row("$b","@b:x","queued",Some("budget_blocked"),false),row("$c","@c:x","started",None,true)];
+            let runs=notice.typing();
+            assert_eq!(runs.len(),3);
+            assert_eq!(runs[0].active,matches!(state,"pending"|"queued"|"acknowledged"|"bound"|"started"|"reply_pending"));
+            assert!(!runs[1].active && !runs[2].active);
+        }
+        notice.set_active(&mut cx,false);
+        assert!(notice.typing().is_empty());
+    }
+
     /// Take in `value` as a read of the notice's room or thread is taken in:
     /// by the store of what the room's reads say, which the cards on the
     /// messages read too, and by the notice. Its callers take `test_turn`.

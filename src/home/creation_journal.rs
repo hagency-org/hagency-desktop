@@ -473,6 +473,7 @@ async fn create_in(
     crate::matrix_context::ensure_current(client)?;
     let intent = journal.begin_with_folder(config, agent_space, project, project_folder).await?;
     let mut request = intent.config.request()?;
+    super::agent_service::configure_group(client, &mut request).await;
     request
         .initial_state
         .push(matrix_sdk::ruma::serde::Raw::from_json_string(
@@ -744,6 +745,19 @@ mod tests {
                 client.matrix_auth().restore_session(serde_json::from_value(json!({"access_token":"fixture","user_id":"@alice:example.org","device_id":"CREATION"})).unwrap(),Default::default()).await.unwrap();
                 crate::sliding_sync::test_set_current_client(Some(client.clone()));
                 let mut j=Journal::for_client(&client).unwrap();j.root=root.path().join("private/journal");
+                // Exercise discovery and serialization in the same real createRoom request.
+                let metadata = json!({
+                    "product":"hagency-server", "version":"0.1.0", "protocolVersion":3,
+                    "capabilities":["pasion-oauth","owner-agent-appservice-v1","global-agent-identity-v2","execution-device-v1","owner-direct-v1"],
+                    "homeserver":format!("{}/",server.uri()), "issuer":format!("{}/auth/",server.uri()),
+                    "serverName":"example.org","serviceMxid":"@_hagency_service:example.org"
+                });
+                Mock::given(method("GET")).and(path_regex(".*/hagency/api/v1/discovery$"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(metadata)).mount(&server).await;
+                Mock::given(method("GET")).and(path_regex(".*/capabilities$"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({"capabilities":{
+                        "m.room_versions":{"default":"10","available":{"10":"stable"}}
+                    }}))).mount(&server).await;
                 let marker=std::sync::Arc::new(std::sync::Mutex::new(Value::Null));let retained=marker.clone();let disk=j.root.clone();
                 Mock::given(method("POST")).and(path_regex(".*/createRoom$")).respond_with(move|request:&wiremock::Request|{
                     let body:Value=serde_json::from_slice(&request.body).unwrap();let event=body["initial_state"].as_array().unwrap().iter().find(|e|e["type"]==MARKER).unwrap();*retained.lock().unwrap()=event["content"].clone();
@@ -758,6 +772,18 @@ mod tests {
                 let lost=create_in(&client,config.clone(),agent,project.clone(),None,&j).await;
                 assert!(lost.is_err());
                 assert_eq!(server.received_requests().await.unwrap().iter().filter(|r|r.url.path().ends_with("/createRoom")).count(),1,"SDK must not replay createRoom: {lost:?}");
+                let requests = server.received_requests().await.unwrap();
+                let create = requests.iter().find(|r|r.url.path().ends_with("/createRoom")).unwrap();
+                let body:Value = serde_json::from_slice(&create.body).unwrap();
+                if space {
+                    assert!(body.get("invite").is_none());
+                } else {
+                    let service = "@_hagency_service:example.org";
+                    assert_eq!(body["invite"],json!([service]));
+                    let power = &body["power_level_content_override"];
+                    assert_eq!(power["users"][service],50);
+                    assert_eq!(power["users"]["@alice:example.org"],100);
+                }
                 let saved=j.pending().await.unwrap().unwrap();assert!(saved.room.is_none());assert_eq!(saved.project,project);
                 assert!(create_in(&client,config.clone(),agent,None,None,&j).await.is_err());
                 Mock::given(method("GET")).and(path_regex(".*/joined_rooms$")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"joined_rooms":["!original:example.org"]}))).mount(&server).await;

@@ -552,7 +552,7 @@ async fn work(
 
     // Derive the room root and reserve the call under the same fresh proof.
     // A concurrent epoch change would be reported as a local authority failure.
-    let (call_id, message_root) = active
+    let (call_id, message_root, typing_device) = active
         .intake_unrenewed(cancel, async {
             let (bound, proof, _) = live.proof().await?;
             let root = super::e2ee::message_root(&live.io, &bound, &work.assignment_id)?;
@@ -561,7 +561,7 @@ async fn work(
                 .prepare_shared_input_call(proof, work.clone(), input.clone())
                 .await
                 .map_err(store)?;
-            Ok((call.call_id, root))
+            Ok((call.call_id, root, super::e2ee::typing_device(&live.io, &bound, &work)))
         })
         .await?;
     let scope = hagency_agent_local::Scope {
@@ -622,13 +622,14 @@ async fn work(
                 false,
             );
             tokio::pin!(native);
+            let mut _typing = None;
             let mut start_seen = false;
             loop {
                 tokio::select! { biased;
                     value = &mut began, if !start_seen => {
                         start_seen = true;
                         if value.is_ok() {
-                            turn.started();
+                            turn.started(); _typing = typing_device.as_ref().and_then(|d| d.typing(&work.room_id));
                         }
                     },
                     result = &mut native => return result.map_err(|error| {

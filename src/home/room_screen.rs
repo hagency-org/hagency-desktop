@@ -1735,6 +1735,9 @@ pub struct RoomScreen {
     #[rust] pending_media_timer: Timer,
     #[rust] notice_selected: Option<bool>,
     #[rust] dock_hidden_since: Option<std::time::Instant>,
+    #[rust] typing_state: super::agent_typing::State,
+    #[rust] typing_timer: Timer,
+    #[rust] typing_enabled: bool,
     #[rust] notice_session: Option<(u64, u64, bool)>,
 
     /// The name and ID of the currently-shown room, if any.
@@ -1880,6 +1883,23 @@ impl Widget for RoomScreen {
                 && matches!(app.selected_tab,crate::home::navigation_tab_bar::SelectedTab::Home | crate::home::navigation_tab_bar::SelectedTab::Space {..}));
         self.notice_selected=Some(selected);
         let session=(crate::account_session::epoch(),crate::sliding_sync::client_revision(),crate::sliding_sync::token_expired() || crate::sliding_sync::account_changing());
+        let typing_selected = selected && !session.2 && self.dock_hidden_since.is_none()
+            && !crate::account_session::is_closing()
+            && !crate::logout::logout_state_machine::is_logout_in_progress()
+            && (self.tl_state.is_none() || self.timeline_epoch == session.0)
+            && !matches!(event, Event::Background | Event::Shutdown)
+            && _scope.data.get::<crate::app::AppState>().map_or(self.typing_enabled || self.notice_session.is_none(), |app|
+                match (&app.selected_room, &self.timeline_kind) {
+                    (Some(SelectedRoom::JoinedRoom {..}), Some(TimelineKind::MainRoom {..})) => true,
+                    (Some(SelectedRoom::Thread {thread_root_event_id, ..}), Some(kind)) =>
+                        kind.thread_root_event_id() == Some(thread_root_event_id),
+                    _ => false,
+                });
+        let typing_opened = typing_selected && (!self.typing_enabled || self.notice_session != Some(session));
+        if (self.typing_enabled && !typing_selected) || self.notice_session != Some(session) {
+            self.clear_typing(cx);
+        }
+        self.typing_enabled = typing_selected;
         if !selected || self.notice_session!=Some(session) {
             notice.set_active(cx,false);
             permissions.set_active(cx,false);
@@ -1901,6 +1921,37 @@ impl Widget for RoomScreen {
         if self.agent_status_drawn || !event.requires_visibility() {
             notice.handle_event(cx,event,&mut Scope::empty());
             self.agent_status.shared_permission_notice(cx,ids!(shared_permission_notice)).handle_event(cx,event,&mut Scope::empty());
+        }
+        if self.typing_enabled {
+            let mut observe = typing_opened;
+            let mut status_changed = false;
+            if let Event::Actions(actions) = event {
+                for action in actions {
+                    status_changed |= action.downcast_ref::<super::shared_permission_notice::PermissionResult>().is_some()
+                        || action.downcast_ref::<crate::hagency::pending_questions::PendingQuestionsChanged>().is_some()
+                        || action.downcast_ref::<crate::hagency::resend_offers::ResendOffersChanged>().is_some();
+                    if let Some(sent) = action.downcast_ref::<super::agent_typing::Sent>()
+                        && sent.screen == self.widget_uid() && sent.epoch == session.0
+                        && Some(&sent.kind) == self.timeline_kind.as_ref() {
+                        self.typing_state.sent(sent, std::time::Instant::now());
+                        permissions.expedite(cx);
+                        observe = true;
+                    }
+                    if let Some(queued) = action.downcast_ref::<super::agent_typing::Queued>() {
+                        observe |= self.typing_state.queued(queued);
+                    }
+                }
+            }
+            if observe {
+                self.observe_typing();
+            }
+            if self.typing_timer.is_event(event).is_some() {
+                self.typing_state.renew();
+                status_changed = true;
+            }
+            if observe || status_changed {
+                self.refresh_typing(cx);
+            }
         }
         if had_agent_status != self.has_agent_status(cx) {
             self.view.redraw(cx);
@@ -2839,6 +2890,41 @@ impl Widget for RoomScreen {
 }
 
 impl RoomScreen {
+    fn clear_typing(&mut self, cx: &mut Cx) {
+        self.typing_state = Default::default();
+        cx.stop_timer(std::mem::take(&mut self.typing_timer));
+        self.view.typing_notice(cx, ids!(typing_notice)).clear(cx);
+    }
+
+    fn observe_typing(&mut self) {
+        if let Some(tl) = &self.tl_state {
+            self.typing_state.observe(tl.items.iter().rev().filter_map(|item|
+                item.as_event().map(|event| (item.unique_id().0.as_str(), event))),
+                tl.kind.thread_root_event_id().map(|id| id.as_str()));
+        }
+    }
+
+    fn refresh_typing(&mut self, cx: &mut Cx) {
+        let Some(kind) = &self.timeline_kind else {return};
+        let thread = kind.thread_root_event_id().map(|id| id.as_str()).unwrap_or_default();
+        let mut runs = crate::hagency::run_controls::typing(kind.room_id().as_str(), thread);
+        runs.extend(self.agent_status.shared_permission_notice(cx, ids!(shared_permission_notice)).typing());
+        if let Some(members) = self.tl_state.as_ref().and_then(|tl| tl.room_members.as_ref()) {
+            for run in runs.iter_mut().filter(|run| run.active && run.name.is_empty()) {
+                if let Some(member) = members.iter().find(|m| m.user_id().as_str() == run.agent) {
+                    run.name = member.display_name().unwrap_or(member.user_id().localpart()).to_owned();
+                }
+            }
+        }
+        if let Some((names, delay)) = self.typing_state.update(runs, std::time::Instant::now()) {
+            cx.stop_timer(std::mem::take(&mut self.typing_timer));
+            self.view.typing_notice(cx, ids!(typing_notice)).show_or_hide(cx, names);
+            if let Some(delay) = delay {
+                self.typing_timer = cx.start_timeout(delay.as_secs_f64().max(0.01));
+            }
+        }
+    }
+
     fn has_agent_status(&self, cx: &mut Cx) -> bool {
         is_widget_shown(&self.agent_status.widget(cx, ids!(agent_runtime_notice)))
             || is_widget_shown(&self.agent_status.widget(cx, ids!(shared_permission_notice)))
@@ -3003,7 +3089,7 @@ impl RoomScreen {
                         // leave or change their profile in this open Room.
                         submit_async_request(MatrixRequest::GetRoomMembers {
                             timeline_kind: tl.kind.clone(),
-                            memberships: matrix_sdk::RoomMemberships::JOIN,
+                            memberships: matrix_sdk::RoomMemberships::ACTIVE,
                             local_only: true,
                         });
                         cx.action(crate::home::mobile_chat_info::ChatMembershipChanged {
@@ -3330,7 +3416,7 @@ impl RoomScreen {
                     // we need to actually get the new list for use in this room screen.
                     submit_async_request(MatrixRequest::GetRoomMembers {
                         timeline_kind: tl.kind.clone(),
-                        memberships: matrix_sdk::RoomMemberships::JOIN,
+                        memberships: matrix_sdk::RoomMemberships::ACTIVE,
                         local_only: true,
                     });
                     // Here, to be most efficient, we could redraw only the user avatars and names in the timeline,
@@ -3548,10 +3634,12 @@ impl RoomScreen {
             self.view.identity_reset_banner(cx, ids!(identity_reset_banner)).show_or_hide(cx, resets.into_iter().next());
         }
 
-        if let Some(users) = typing_users {
-            self.view
-                .typing_notice(cx, ids!(typing_notice))
-                .show_or_hide(cx, &users);
+        if self.typing_enabled && (items_changed || typing_users.is_some()) {
+            if let Some(users) = typing_users {
+                self.typing_state.remote(users, std::time::Instant::now());
+            }
+            if items_changed { self.observe_typing(); }
+            self.refresh_typing(cx);
         }
 
         if let Some((event_id, searching_for)) = jump_to_read_receipt {
@@ -4436,7 +4524,7 @@ impl RoomScreen {
         }
 
         // Clear the previous room's typing notice and stop its animation.
-        self.view.typing_notice(cx, ids!(typing_notice)).clear(cx);
+        self.clear_typing(cx);
         self.view.identity_reset_banner(cx, ids!(identity_reset_banner)).show_or_hide(cx, None);
         // If the room is loaded, we need to get a few key states:
         // 1. Get the current user's power levels for this room so that we can
@@ -4451,7 +4539,7 @@ impl RoomScreen {
             });
             submit_async_request(MatrixRequest::GetRoomMembers {
                 timeline_kind: tl_state.kind.clone(),
-                memberships: matrix_sdk::RoomMemberships::JOIN,
+                memberships: matrix_sdk::RoomMemberships::ACTIVE,
                 // Fetch from the local cache, as we already requested to sync
                 // the room members from the homeserver above.
                 local_only: true,
@@ -4935,7 +5023,7 @@ impl RoomScreen {
         // Another room's history has no place over this one.
         self.close_room_history(cx);
 
-        self.view.typing_notice(cx, ids!(typing_notice)).clear(cx);
+        self.clear_typing(cx);
         self.view.identity_reset_banner(cx, ids!(identity_reset_banner)).show_or_hide(cx, None);
         crate::memory_budget::release_tree(cx, &self.child_by_path(ids!(timeline.list)));
         // A screen that is still waiting for this same conversation (its room just
@@ -4986,7 +5074,7 @@ impl RoomScreen {
         self.flush_read_receipts_before_hide(cx);
         self.close_room_history(cx);
         crate::memory_budget::release_tree(cx, &self.child_by_path(ids!(timeline.list)));
-        self.view.typing_notice(cx, ids!(typing_notice)).clear(cx);
+        self.clear_typing(cx);
         self.view.identity_reset_banner(cx, ids!(identity_reset_banner)).show_or_hide(cx, None);
         self.view.action_room_board(cx, ids!(actions_board)).select(cx, None);
         self.hide_timeline();
@@ -5370,7 +5458,7 @@ impl RoomScreenRef {
         if visible {
             if screen.dock_hidden_since.take().is_some() {
                 submit_async_request(MatrixRequest::GetRoomMembers {
-                    timeline_kind: kind, memberships: matrix_sdk::RoomMemberships::JOIN, local_only: true,
+                    timeline_kind: kind, memberships: matrix_sdk::RoomMemberships::ACTIVE, local_only: true,
                 });
                 screen.redraw(cx);
             }
@@ -5379,6 +5467,8 @@ impl RoomScreenRef {
         let input = screen.view.room_input_bar(cx, ids!(room_input_bar));
         let Some(since) = screen.dock_hidden_since else {
             screen.dock_hidden_since = Some(now);
+            screen.typing_enabled = false;
+            screen.clear_typing(cx);
             screen.tl_state.as_mut().unwrap().shed_previews();
             input.set_room_context(cx, screen.widget_uid(), kind, None);
             crate::memory_budget::release_tree(cx, &screen.child_by_path(ids!(timeline.list)));
@@ -5608,8 +5698,8 @@ pub enum TimelineUpdate {
     IdentityResets(Vec<IdentityReset>),
     /// A notice that one or more members of this room are currently typing.
     TypingUsers {
-        /// The list of users (their displayable name) who are currently typing in this room.
-        users: Vec<String>,
+        /// Keep MXIDs to merge Matrix typing and Agent run status reliably.
+        users: Vec<(String, String)>,
     },
     /// The result of a pin/unpin request ([`MatrixRequest::PinEvent`]).
     PinResult {
@@ -10308,6 +10398,44 @@ mod desktop_information_columns_tests {
             Walk {width: Size::Fixed(width), height: Size::Fixed(760.0), ..Walk::default()});
         overlay.end(&mut cx2d); cx2d.end_pass_sized_turtle(); list.end(&mut cx2d); cx2d.end_pass(&pass);
     }
+    #[test]
+    fn agent_typing_reaches_only_the_originating_screen_and_clears_on_failure_or_hide() {
+        use crate::home::agent_typing::{Queued, Sent};
+        let (mut cx, mut screen) = screen();
+        let room_id = matrix_sdk::ruma::room_id!("!typing:server").to_owned();
+        screen.room_name_id = Some(RoomNameId::empty(room_id.clone()));
+        let kind = TimelineKind::MainRoom {room_id: room_id.clone()};
+        screen.timeline_kind = Some(kind.clone());
+        let sent = Sent {
+            id: uuid::Uuid::new_v4(), screen: screen.widget_uid(), kind,
+            epoch: crate::account_session::epoch(),
+            agents: vec![("@_hagency_agt_al:server".into(), "Al".into())],
+        };
+        let label = screen.view.label(&mut cx, ids!(typing_notice.typing_label));
+        for other in [
+            Sent {epoch: sent.epoch.wrapping_add(1), ..sent.clone()},
+            Sent {screen: WidgetUid(sent.screen.0.wrapping_add(1)), ..sent.clone()},
+            Sent {kind: TimelineKind::Thread{room_id,thread_root_event_id:matrix_sdk::ruma::event_id!("$root").to_owned()}, ..sent.clone()},
+        ] {
+            let actions = cx.capture_actions(|cx| cx.action(other));
+            screen.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
+            assert!(label.text().is_empty());
+        }
+        for failed in [true, false] {
+            let actions = cx.capture_actions(|cx| cx.action(sent.clone()));
+            screen.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
+            assert!(label.text().contains("Al"));
+            assert!(!screen.typing_timer.is_empty());
+            if failed {
+                let actions = cx.capture_actions(|cx| cx.action(Queued {id:sent.id,transaction:None}));
+                screen.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
+            } else {
+                screen.hide_displayed_room(&mut cx);
+            }
+            assert!(label.text().is_empty() && screen.typing_timer.is_empty());
+        }
+    }
+
     #[test]
     fn thread_header_back_button_is_only_visible_for_a_thread() {
         let (mut cx,mut screen)=screen();

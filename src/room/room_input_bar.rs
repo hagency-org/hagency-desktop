@@ -553,6 +553,7 @@ pub struct RoomInputBar {
     #[rust] unsent_drafts: VecDeque<ComposerDraft>,
     /// The room or thread that this RoomInputBar is currently within.
     #[rust] timeline_kind: Option<TimelineKind>,
+    #[rust] outgoing: crate::hagency::addressing::Outgoing,
     /// The widget UID of the RoomScreen containing this RoomInputBar.
     #[rust] room_screen_widget_uid: Option<WidgetUid>,
     /// The currently-running speech-to-text dictation session.
@@ -1384,7 +1385,20 @@ impl RoomInputBar {
                             Err(error) => {enqueue_popup_notification(error, PopupKind::Error, Some(5.0)); return;}
                         };
                         let replied_to = self.build_reply_metadata(&timeline_kind);
-                        let completion = self.track_composer_send(cx, &mentionable_text_input);
+                        let agents = crate::sliding_sync::current_user_id().map(|viewer| self.outgoing.targets(
+                            &viewer, &message,
+                            self.replying_to.as_ref().and_then(|(event, _)| event.event_id().map(|_| event.sender())),
+                            routing.as_ref().and_then(|m| m.get("org.octos.target_user_id")?.as_str()),
+                        )).unwrap_or_default();
+                        let mut completion = self.track_composer_send(cx, &mentionable_text_input);
+                        if !agents.is_empty() {
+                            let id = uuid::Uuid::new_v4();
+                            completion.typing_id = Some(id);
+                            cx.action(crate::home::agent_typing::Sent {
+                                id, agents, epoch: crate::account_session::epoch(),
+                                screen: room_screen_widget_uid, kind: timeline_kind.clone(),
+                            });
+                        }
                         crate::hagency::pending_approvals::activity(cx);
                         submit_async_request(MatrixRequest::SendMessage {
                             completion: Some(completion),
@@ -2398,6 +2412,14 @@ impl RoomInputBarRef {
         }
         inner.room_screen_widget_uid = Some(room_screen_widget_uid);
         inner.timeline_kind = Some(timeline_kind);
+        inner.outgoing = room_members.as_ref().map(|members|
+            crate::hagency::addressing::Outgoing::from_room(&room_id, members)
+        ).unwrap_or_default();
+        let room_members = room_members.map(|members| {
+            use ruma::events::room::member::MembershipState;
+            if members.iter().all(|m| *m.membership()==MembershipState::Join) { members }
+            else { Arc::new(members.iter().filter(|m| *m.membership()==MembershipState::Join).cloned().collect()) }
+        });
         inner.mentionable_text_input(cx, ids!(mentionable_text_input))
             .set_room_context(cx, room_id.clone(), room_members.clone());
         inner.mentionable_text_input(cx, ids!(editing_pane.editing_content.edit_text_input))

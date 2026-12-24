@@ -716,6 +716,7 @@ async fn work_loop(
     let call = r.prepare_shared_input_call(p, work.clone(), input.clone())
         .await.map_err(store)?;
     let call_id = call.call_id.clone();
+    let typing_device = super::e2ee::typing_device(io, &b, &work);
     let message_root = super::e2ee::message_root(io, &b, &work.assignment_id)?;
     let mut run_controls = Some(super::run_controls::Controls::new(&work, &call_id, &message_root, a.held.clone())?);
     // A renewal that falls due within the start's asks is made before the
@@ -803,6 +804,7 @@ async fn work_loop(
         }
     };
     turn.started();
+    let _typing = typing_device.and_then(|d| d.typing(&work.room_id));
     if let Some(controls) = &mut run_controls {
         controls.activate(process);
     }
