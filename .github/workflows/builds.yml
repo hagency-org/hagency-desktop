@@ -84,7 +84,16 @@ jobs:
   build_macos:
     timeout-minutes: 120
     name: Build macOS (${{ matrix.arch }})
-    runs-on: ${{ matrix.os }}
+    # The project's own Mac runs the Apple Silicon build for pushes, manual
+    # runs and pull requests from this repository; forks stay on GitHub's
+    # runner so external pull requests never execute on project hardware.
+    # Set HAGENCY_MACOS_RUNNER=github to fall back to macos-15 without a commit.
+    runs-on: ${{ vars.HAGENCY_MACOS_RUNNER != 'github' && matrix.arch == 'arm64' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","ARM64","hagency-mac"]') || matrix.os }}
+    env:
+      HAGENCY_NATIVE_CREDENTIAL_IO: deny
+      # No step reads this. Naming the two secrets makes GitHub mask the
+      # self-hosted machine's name wherever it would appear in this public log.
+      MASKED_IN_LOGS: ${{ secrets.CI_MASK_MACHINE_NAME_A }} ${{ secrets.CI_MASK_MACHINE_NAME_B }}
     strategy:
       fail-fast: false
       matrix:
@@ -102,10 +111,24 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: if [ -f .jit/sources.sh ]; then bash .jit/sources.sh; fi
 
-      - name: Install Rust
+      - name: Install Rust (self-hosted)
+        if: runner.environment == 'self-hosted'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.0
+
+      - name: Install Rust (GitHub-hosted)
+        if: runner.environment != 'self-hosted'
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install macOS dependencies
+        if: runner.environment == 'self-hosted'
+        run: brew install cmake
+
+      # The project's own Mac keeps its cargo home and sccache between runs,
+      # and this action would empty that home's bin folder.
       - name: Cache Rust dependencies
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@v2
         with:
           key: macos-${{ matrix.arch }}-build-${{ hashFiles('Cargo.lock') }}
