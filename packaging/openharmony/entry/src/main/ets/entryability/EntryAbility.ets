@@ -12,6 +12,7 @@ import { display, window } from '@kit.ArkUI';
 import { BusinessError, deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import makepad from 'libmakepad.so';
 import { RinxExports } from './RinxExports';
+import { RinxPicker } from './RinxPicker';
 import { socketClose, socketOpen, socketSend } from './Sockets';
 
 const DOMAIN = 0xCA11;
@@ -26,6 +27,7 @@ export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | undefined = undefined;
   private density: number = 1;
   private rinxExports: RinxExports | undefined = undefined;
+  private rinxPicker: RinxPicker | undefined = undefined;
   private openUrlTimer: number = -1;
 
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
@@ -71,6 +73,7 @@ export default class EntryAbility extends UIAbility {
     this.deliverWantUri(want);
     this.rinxExports = new RinxExports(this.context);
     this.rinxExports.start();
+    this.rinxPicker = new RinxPicker(this.context);
     this.startOpenUrlPoller();
   }
 
@@ -84,12 +87,18 @@ export default class EntryAbility extends UIAbility {
         hilog.error(DOMAIN, 'makepad', 'loadContent failed: %{public}s', JSON.stringify(err) ?? '');
       }
     });
+    this.rinxPicker?.setWindowReady(true);
     try {
       windowStage.on('windowStageEvent', (event: window.WindowStageEventType) => {
         if (event === window.WindowStageEventType.ACTIVE) {
           makepad.focus(true);
+          this.rinxPicker?.setWindowVisible(true);
+        } else if (event === window.WindowStageEventType.SHOWN) {
+          this.rinxPicker?.setWindowVisible(true);
         } else if (event === window.WindowStageEventType.INACTIVE) {
           makepad.focus(false);
+        } else if (event === window.WindowStageEventType.HIDDEN) {
+          this.rinxPicker?.setWindowVisible(false);
         }
       });
     } catch (e) {
@@ -283,20 +292,29 @@ export default class EntryAbility extends UIAbility {
     makepad.nightMode(newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
   }
 
+  onWindowStageDestroy(): void {
+    this.rinxPicker?.setWindowReady(false);
+    this.mainWindow = undefined;
+  }
+
   onForeground(): void {
     makepad.foreground();
     this.rinxExports?.start();
+    this.rinxPicker?.setForeground(true);
     this.startOpenUrlPoller();
     this.reportAvoidArea();
   }
 
   onBackground(): void {
     this.stopOpenUrlPoller();
+    this.rinxPicker?.setForeground(false);
     makepad.background();
   }
 
   onDestroy(): void {
     this.stopOpenUrlPoller();
+    this.rinxPicker?.destroy();
+    this.rinxPicker = undefined;
     this.rinxExports?.stop();
     this.rinxExports = undefined;
     makepad.destroy();

@@ -25,7 +25,7 @@ export const socketData: (id: string, data: ArrayBuffer) => void;
 export const socketSent: (id: string, ok: boolean) => void;
 export const socketClosed: (id: string) => void;
 
-// Hagency / Rinx N-API extensions (sandbox paths, OAuth deep link & browser bridge, private export).
+// Hagency / Rinx N-API extensions (sandbox paths, OAuth deep link & browser bridge, private export, picker).
 export const rinxInitOhosEnv: ((filesDir: string, cacheDir: string, tempDir: string) => boolean) | undefined;
 export const rinxDeliverOpenUrl: ((url: string) => boolean) | undefined;
 export const rinxTakeOpenUrl: (() => string) | undefined;
@@ -33,3 +33,7 @@ export const rinxTakeExport: (() => string) | undefined;
 export const rinxAuthorizeExport: ((id: string) => boolean) | undefined;
 export const rinxWriteExport: ((id: string, fd: number) => boolean) | undefined;
 export const rinxFinishExport: ((id: string, status: number) => void) | undefined;
+export const rinxTakePicker: (() => string) | undefined;
+export const rinxFinishPicker: (
+  (id: string, status: number, fd: number, name: string, mime: string) => boolean
+) | undefined;
