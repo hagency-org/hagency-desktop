@@ -1,4 +1,4 @@
 # The source checkout the JIT line builds against, one per line:
 #   <directory under .sources>  <repository>  <commit>
 # `.jit/sources.sh` puts each one in place; Cargo.toml reaches them by path.
-makepad             https://github.com/OctoSense-org/makepad.git             31a43ccf471a263ba076c6e2eee9235fecca6efa
+makepad             https://github.com/OctoSense-org/makepad.git             378947cbe0249020bbb4e15503c13db272248452
