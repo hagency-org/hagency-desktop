@@ -26,7 +26,7 @@ script_mod! {
             color: COLOR_SECONDARY
         }
 
-        ScrollYView {
+        login_form := ScrollYView {
             width: Fill, height: Fill,
             flow: Down, // Required for vertical scrolling to work.
             align: Align{x: 0.5, y: 0.5}
@@ -377,7 +377,7 @@ pub struct LoginScreen {
     #[rust] recent_servers_dirty: bool,
     #[rust] recent_server_selected: String,
     #[rust] recent_server_prompt: String,
-
+    #[rust] form_focus: crate::home::mobile::FormFocus,
 }
 
 
@@ -471,6 +471,11 @@ impl Widget for LoginScreen {
             self.focus_server = false;
             self.view.text_input(cx, ids!(homeserver_input)).set_key_focus(cx);
         }
+        let form = self.view.view(cx, ids!(login_form));
+        self.form_focus.reveal(cx, form, &[
+            id!(homeserver_input), id!(user_id_input), id!(password_input),
+            id!(registration_username), id!(registration_password), id!(registration_token),
+        ]);
         DrawStep::done()
     }
 }
@@ -901,6 +906,55 @@ mod browser_login_tests {
             screen.show_methods(&mut cx, methods.clone());
             assert!(screen.view.button(&mut cx, ids!(browser_login_button)).visible());
         }
+    }
+
+    #[test]
+    fn mobile_keyboard_reveals_login_input_without_locking_manual_scroll() {
+        use super::*;
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let root = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, {mod.widgets.LoginScreen {}});
+            let root = WidgetRef::script_from_value(vm, value);
+            root.register_as_ui_root(vm);
+            root
+        });
+        root.view(&mut cx, ids!(manual_server_row)).set_visible(&mut cx, true);
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
+        let mut draw = |cx: &mut Cx, height| {
+            let size = dvec2(375.0, height);
+            pass.set_size(cx, size);
+            let event = DrawEvent {redraw_all: true, ..DrawEvent::default()};
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx = Cx2d::new(&mut draw);
+            cx.begin_pass(&pass, None);
+            list.begin_always(&mut cx);
+            overlay.begin(&mut cx);
+            cx.begin_root_turtle(size, Layout::flow_overlay());
+            root.draw_all(&mut cx, &mut Scope::empty());
+            cx.end_pass_sized_turtle();
+            overlay.end(&mut cx);
+            list.end(&mut cx);
+            cx.end_pass(&pass);
+        };
+        draw(&mut cx, 812.0);
+        let server = root.text_input(&cx, ids!(homeserver_input));
+        let form = root.view(&cx, ids!(login_form));
+        cx.set_key_focus(server.area());
+        cx.action(LoginAction::None);
+        cx.handle_actions();
+        draw(&mut cx, 200.0);
+        draw(&mut cx, 200.0);
+        let field = server.area().rect(&cx);
+        assert!(field.size.y > 0.0 && field.pos.y >= 0.0 && field.pos.y + field.size.y <= 200.0, "{field:?}");
+        assert!(form.scroll_extent().unwrap().pos.y > 0.0);
+        form.set_scroll_pos(&mut cx, dvec2(0.0, 0.0));
+        draw(&mut cx, 200.0);
+        assert_eq!(form.scroll_extent().unwrap().pos.y, 0.0);
     }
 
     #[test]

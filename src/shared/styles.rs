@@ -89,6 +89,8 @@ script_mod! {
     mod.widgets.ICON_PERSON           = crate_resource("self://resources/icons/person.svg")
     mod.widgets.ICON_ADD_ATTACHMENT   = crate_resource("self://resources/icons/add_attachment.svg")
     mod.widgets.ICON_FILE             = crate_resource("self://resources/icons/file.svg")
+    mod.widgets.ICON_MINIAPP_MORE     = crate_resource("self://resources/icons/miniapp_more.svg")
+    mod.widgets.ICON_MINIAPP_CLOSE    = crate_resource("self://resources/icons/miniapp_close.svg")
 
     mod.widgets.TITLE_TEXT = theme.font_regular {
         font_size: (13 * mod.widgets.RINX_TEXT_SCALE),
@@ -420,6 +422,57 @@ script_mod! {
                 comment: mod.widgets.RINX_CODE_FG,
             }
         }
+    }
+
+    // WeChat-style top-right miniapp capsule: left "More" (•••) and right "Close" (⊚).
+    mod.widgets.MiniAppCapsuleButton = mod.widgets.RinxButton {
+        width: 43 height: 32 margin: 0 padding: 0 spacing: 0
+        text: ""
+        align: Align{x: 0.5 y: 0.5}
+        icon_walk: Walk{width: 18 height: 18 margin: 0}
+        draw_bg +: {
+            color: #0000 color_focus: #0000
+            color_hover: mod.widgets.RINX_HOVER color_down: mod.widgets.RINX_PRESSED
+            border_size: 0 border_radius: 16.0
+        }
+        draw_icon +: {color: mod.widgets.RINX_INK}
+    }
+
+    mod.widgets.MiniAppCapsule = RoundedView {
+        width: 87 height: 32 flow: Right spacing: 0 padding: 0 align: Align{y: 0.5}
+        show_bg: true
+        draw_bg +: {
+            color: mod.widgets.RINX_SURFACE
+            border_color: mod.widgets.RINX_BORDER
+            border_size: 0.8
+            border_radius: 16.0
+        }
+        more := mod.widgets.MiniAppCapsuleButton {
+            icon_walk: Walk{width: 19 height: 19 margin: 0}
+            draw_icon +: {svg: mod.widgets.ICON_MINIAPP_MORE}
+        }
+        SolidView {
+            width: 1 height: 16
+            draw_bg.color: mod.widgets.RINX_BORDER
+        }
+        close := mod.widgets.MiniAppCapsuleButton {
+            icon_walk: Walk{width: 17 height: 17 margin: 0}
+            draw_icon +: {svg: mod.widgets.ICON_MINIAPP_CLOSE}
+        }
+    }
+
+    // Rounded-square icon tile used inside the WeChat-style miniapp "More" action sheet.
+    mod.widgets.MiniAppSheetTileButton = mod.widgets.RinxButton {
+        width: 56 height: 56 margin: 0 padding: 0 spacing: 0
+        text: ""
+        align: Align{x: 0.5 y: 0.5}
+        icon_walk: Walk{width: 22 height: 22 margin: 0}
+        draw_bg +: {
+            color: mod.widgets.RINX_SURFACE color_focus: mod.widgets.RINX_SURFACE
+            color_hover: mod.widgets.RINX_HOVER color_down: mod.widgets.RINX_PRESSED
+            border_size: 0 border_radius: 14.0
+        }
+        draw_icon +: {color: mod.widgets.RINX_INK}
     }
 }
 

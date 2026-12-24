@@ -15,6 +15,56 @@ use crate::{
     utils,
 };
 
+/// A Modal starts a fresh, full-pass layout even when the window's KeyboardView
+/// has already shrunk. Its ancestor clip still gives us the current keyboard
+/// edge, including during animation and when a modal opens mid-gesture.
+pub(crate) fn modal_walk(cx: &Cx2d, mut walk: Walk, safe_bottom: f64) -> Walk {
+    let host = cx.turtle().rect();
+    if walk.height.is_fill() && host.size.y == cx.current_pass_size().y {
+        let clipped = host.size.y - cx.turtle_ancestor_clip().1.y;
+        // The panel already paints and pads the safe area. Only reserve the
+        // part of the keyboard above it, keeping the top edge anchored.
+        walk.margin.bottom += (clipped - safe_bottom).max(0.0);
+    }
+    walk
+}
+
+/// Reveal a focused field after layout, once per focus or viewport change.
+/// Repeating this on every draw would fight a user's drag to the form buttons.
+#[derive(Default)]
+pub(crate) struct FormFocus(Option<(LiveId, f64)>);
+
+impl FormFocus {
+    pub(crate) fn reveal(&mut self, cx: &mut Cx, form: ViewRef, fields: &[LiveId]) {
+        let focus = cx.key_focus();
+        let Some(&id) = fields.iter().find(|&&id| {
+            !focus.is_empty() && form.text_input(cx, &[id]).area() == focus
+        }) else {
+            self.0 = None;
+            return;
+        };
+        let Some(extent) = form.scroll_extent() else { return };
+        let height = extent.visible.y;
+        let field = focus.rect(cx);
+        if height <= 0.0 || field.size.y <= 0.0 || self.0 == Some((id, height)) {
+            return;
+        }
+        self.0 = Some((id, height));
+        let top = field.pos.y - form.area().rect(cx).pos.y;
+        let gap = 8.0_f64.min(((height - field.size.y) * 0.5).max(0.0));
+        let delta = if top < gap || field.size.y > height {
+            top - gap
+        } else {
+            (top + field.size.y + gap - height).max(0.0)
+        };
+        let y = (extent.pos.y + delta).clamp(0.0, extent.max().y);
+        if y != extent.pos.y {
+            form.set_scroll_pos(cx, dvec2(extent.pos.x, y));
+            form.redraw(cx);
+        }
+    }
+}
+
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*

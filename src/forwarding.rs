@@ -623,6 +623,7 @@ impl Widget for ForwardPanel {
         }
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let walk = crate::home::mobile::modal_walk(cx, walk, self.view.layout.padding.bottom);
         while let Some(item) = self.view.draw_walk(cx, scope, walk).step() {
             let Some(mut list) = item.borrow_mut::<PortalList>() else {
                 continue;

@@ -229,11 +229,13 @@ mod account_overlay {
                 article_app_modal := Modal {can_dismiss: false content := ArticlePanel {}}
                 octoscript_apps_modal := Modal {can_dismiss: false content := MiniAppsPanel {
                     modal_host: true
-                    padding: Inset{
-                        top: mod.widgets.SAFE_INSET_PAD_TOP + #(MODAL_CAPTION_PADDING) + 12
-                        right: mod.widgets.SAFE_INSET_PAD_RIGHT + 20
-                        bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 20
-                        left: mod.widgets.SAFE_INSET_PAD_LEFT + 20
+                    panel_chrome +: {
+                        padding: Inset{
+                            top: mod.widgets.SAFE_INSET_PAD_TOP + #(MODAL_CAPTION_PADDING) + 6
+                            right: mod.widgets.SAFE_INSET_PAD_RIGHT + 20
+                            bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 12
+                            left: mod.widgets.SAFE_INSET_PAD_LEFT + 20
+                        }
                     }
                 }}
                 // The assistant's read and send requests: answered only here.
@@ -324,7 +326,8 @@ script_mod! {
                         left: 0,
                         right: 0,
                     }
-                    keyboard_min_shift: 12.0
+                    // Reflow the content above the IME so the stack header stays in place.
+                    keyboard_resize: true
 
                     content := RinxContent {}
                 } // end of body

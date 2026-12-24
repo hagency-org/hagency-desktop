@@ -39,6 +39,8 @@ use crate::room::reply_preview::CollapsiblePreviewWidgetRefExt;
 use crate::home::editing_pane::EditingPaneRef;
 use crate::shared::mentionable_text_input::MentionableTextInputRef;
 
+const MOBILE_INPUT_BOTTOM_GAP: f64 = 8.0;
+
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
@@ -475,8 +477,8 @@ script_mod! {
     mod.widgets.MobileRoomInputBar = mod.widgets.RoomInputBar {
         mobile: true
         replying_preview := mod.widgets.MobileReplyingPreview {}
-        padding: Inset{left: 8 right: 8 top: 6 bottom: 8}
-        draw_bg.color: mod.widgets.RINX_PAGE
+        padding: Inset{left: 8 right: 8 top: 6 bottom: #(MOBILE_INPUT_BOTTOM_GAP)}
+        draw_bg +: {color: mod.widgets.RINX_PAGE border_radius: 0}
         overlay_wrapper +: {
             input_bar +: {
                 padding: 0 spacing: 0
@@ -844,6 +846,16 @@ impl Widget for RoomInputBar {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        if self.mobile {
+            // The composer ends at the bottom of timeline_and_input_bar. In resize mode
+            // KeyboardView animates that edge and keeps cx.keyboard_shift at zero.
+            // Pad only the part of the physical safe area still inside the chat.
+            let chat = cx.turtle().rect();
+            let gap = (cx.owning_window_or_root_pass_size().y - (chat.pos.y + chat.size.y)).max(0.0);
+            let inset = (cx.display_context.safe_area_insets.bottom - gap).max(0.0);
+            self.view.layout.padding.bottom = MOBILE_INPUT_BOTTOM_GAP + inset;
+        }
+
         // Shrink the input_bar's height as the editing pane slides in,
         // and grow it back as the editing pane slides out.
         // slide=1.0 → editing pane hidden → input_bar at full Fit height.
@@ -2724,6 +2736,66 @@ mod typing_broadcast_tests {
 #[cfg(test)]
 mod composer_send_tests {
     use super::*;
+
+    #[test]
+    fn mobile_composer_pads_only_the_safe_area_above_the_keyboard() {
+        use makepad_widgets::makepad_draw::{cx_draw::CxDraw, event::Ease};
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.display_context.safe_area_insets.bottom = 34.0;
+        let body = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, {use mod.prelude.widgets.*
+                mod.widgets.KeyboardView {
+                    keyboard_resize: true
+                    flow: Down
+                    header := mod.widgets.View {width: Fill height: 45}
+                    timeline := mod.widgets.View {width: Fill height: Fill}
+                    composer := mod.widgets.MobileRoomInputBar {}
+                }
+            });
+            let body = WidgetRef::script_from_value(vm, value);
+            body.register_as_ui_root(vm);
+            body
+        });
+        let size = dvec2(390.0, 844.0);
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        for (height, padding) in [(0.0, 42.0), (14.0, 28.0), (320.0, 8.0), (0.0, 42.0)] {
+            let keyboard = if height > 0.0 {
+                VirtualKeyboardEvent::WillShow {time: 0.0, height, duration: 0.0, ease: Ease::Linear}
+            } else {
+                VirtualKeyboardEvent::WillHide {time: 0.0, height, duration: 0.0, ease: Ease::Linear}
+            };
+            body.handle_event(&mut cx, &Event::VirtualKeyboard(keyboard), &mut Scope::empty());
+            cx.redraw_all();
+            {
+                let event = std::mem::take(&mut cx.new_draw_event);
+                let mut draw = CxDraw::new(&mut cx, &event);
+                let mut cx = Cx2d::new(&mut draw);
+                cx.begin_pass(&pass, None);
+                list.begin_always(&mut cx);
+                cx.begin_root_turtle(size, Layout::flow_overlay());
+                body.draw_all(&mut cx, &mut Scope::empty());
+                cx.end_pass_sized_turtle();
+                list.end(&mut cx);
+                cx.end_pass(&pass);
+            }
+            let header = body.widget(&cx, ids!(header)).area().rect(&cx);
+            let timeline = body.widget(&cx, ids!(timeline)).area().rect(&cx);
+            let bar = body.widget(&cx, ids!(composer)).area().rect(&cx);
+            let input = body.widget(&cx, ids!(composer.input_bar)).area().rect(&cx);
+            assert_eq!(header.pos.y, 0.0);
+            assert_eq!(timeline.pos.y, 45.0);
+            assert!((timeline.pos.y + timeline.size.y - bar.pos.y).abs() < 0.5);
+            assert!((bar.pos.y + bar.size.y - (size.y - height)).abs() < 0.5);
+            assert!((input.pos.y + input.size.y - (size.y - height - padding)).abs() < 0.5);
+        }
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    }
 
     /// Each composer layout names its own icon-only buttons, in the UI language. The
     /// desktop `RoomInputBar` and the `MobileRoomInputBar` have different buttons.

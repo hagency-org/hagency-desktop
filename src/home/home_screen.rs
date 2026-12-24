@@ -323,6 +323,7 @@ script_mod! {
 
                     stack_templates: {
                         RoomScreenStackNavigationView := mod.widgets.RobrixStackNavigationView {
+                            draw_bg.color: mod.widgets.RINX_PAGE
                             header +: {content +: {
                                 title_container +: {padding: Inset{left: 62 right: 54}}
                                 info_controls := View {
@@ -331,6 +332,8 @@ script_mod! {
                                 }
                             }}
                             body +: {
+                                // Only the chat composer paints and pads the bottom safe area.
+                                padding +: {bottom: 0}
                                 room_screen := mod.widgets.RoomScreen {
                                     room_screen_wrapper +: {
                                         draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
@@ -1501,7 +1504,12 @@ pub(crate) mod responsive_layout_tests {
     }
 
     fn home() -> (Cx, HomeScreen, AppState) {
+        home_with_insets(SafeAreaInsets::default())
+    }
+
+    fn home_with_insets(insets: SafeAreaInsets) -> (Cx, HomeScreen, AppState) {
         let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.display_context.safe_area_insets = insets;
         // OctoSense's outer window stays wide while only the Rinx tile resizes.
         cx.display_context.screen_size = dvec2(1440.0, 900.0);
         let home = cx.with_vm(|vm| {
@@ -1514,6 +1522,27 @@ pub(crate) mod responsive_layout_tests {
             home
         });
         (cx, home, AppState::default())
+    }
+
+    #[test]
+    fn only_the_chat_stack_leaves_bottom_inset_to_its_composer() {
+        let insets = SafeAreaInsets {left: 12.0, right: 16.0, bottom: 34.0, ..Default::default()};
+        let (mut cx, mut home, mut state) = home_with_insets(insets);
+        draw_pane(&mut cx, &mut home, &mut state, 390.0);
+        let stack = home.view.stack_navigation(&cx, ids!(view_stack));
+        for (template, bottom) in [
+            (id!(RoomScreenStackNavigationView), 0.0),
+            (id!(ChatInfoStackNavigationView), insets.bottom),
+            (id!(InviteScreenStackNavigationView), insets.bottom),
+            (id!(SpaceLobbyScreenStackNavigationView), insets.bottom),
+        ] {
+            let (_, screen) = stack.create_view_from_template(&mut cx, template).unwrap();
+            let body = screen.view(&cx, ids!(body));
+            let padding = body.borrow().unwrap().layout.padding;
+            assert_eq!((padding.left, padding.right), (insets.left, insets.right), "{template}");
+            assert_eq!(padding.bottom, bottom, "{template}");
+        }
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
     }
 
     fn draw_pane(cx: &mut Cx, home: &mut HomeScreen, state: &mut AppState, width: f64) {

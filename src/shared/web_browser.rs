@@ -821,6 +821,7 @@ impl Widget for WebBrowser {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let walk = crate::home::mobile::modal_walk(cx, walk, self.view.layout.padding.bottom);
         while let Some(item) = self.view.draw_walk(cx, scope, walk).step() {
             if let Some(mut bar) = item.as_tab_bar().borrow_mut() {
                 let walk = bar.walk(cx);
