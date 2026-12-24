@@ -885,16 +885,13 @@ pub fn handle_picked_file(
     }
 }
 
-/// Adopt a temporary path even on stale callbacks, so its cleanup guard
-/// runs. A stale Android URI, on the other hand, need never be copied.
+/// Dropping a stale selection releases its temporary file without
+/// starting a copy for URI-backed selections.
 pub(crate) fn local_selection(
     epoch: u64,
     result: robius_file_picker::Result<Option<robius_file_picker::PickedFile>>,
 ) -> Result<Option<robius_file_picker::LocalFile>, String> {
     if !current_selection(epoch) {
-        if let Ok(Some(file)) = result && file.path().is_some() {
-            drop(file.into_local_file());
-        }
         return Ok(None);
     }
     let Some(file) = result.map_err(|e| format!("Error selecting a file: {e}"))? else {

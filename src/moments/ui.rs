@@ -198,12 +198,23 @@ fn stage_media(
     builder.create(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(name);
     let staged = Arc::new(DraftMedia(Mutex::new(Some(path.clone()))));
-    std::fs::copy(file.path(), &path).map_err(|e| e.to_string())?;
+    // Use ordinary reads and writes here too. Kernel file-copy shortcuts
+    // can be blocked by the HarmonyOS application sandbox.
+    use std::io::{Read, Write};
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| e.to_string())?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = options.open(&path).map_err(|e| e.to_string())?;
+    let mut input = std::fs::File::open(file.path()).map_err(|e| e.to_string())?.take(file.size);
+    let mut buffer = [0u8; 64 * 1024];
+    while input.limit() > 0 {
+        let count = input.limit().min(buffer.len() as u64) as usize;
+        input.read_exact(&mut buffer[..count]).map_err(|e| e.to_string())?;
+        output.write_all(&buffer[..count]).map_err(|e| e.to_string())?;
     }
     Ok(staged)
 }

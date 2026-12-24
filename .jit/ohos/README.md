@@ -29,9 +29,34 @@ The generated `.sources/makepad-ohos` and `.sources/ohos-deps` are disposable.
 Use the OHOS config only for the device target. The usual desktop command
 continues to resolve the original sources and lockfile.
 
-Robius location, URI launching, picking and sharing report unsupported on this
+Robius location, URI launching, saving and sharing remain unsupported on this
 target. ArkTS handles mobile OAuth and private export separately. Fontique
 can use explicitly registered fonts without desktop fontconfig.
+
+## Selecting attachments
+
+The chat, avatar and Moments flows use the vendored Robius picker. The Stage
+ability polls `rinxTakePicker` while visible, presents PhotoViewPicker or
+DocumentViewPicker for one item, and opens only the granted URI. On success
+`rinxFinishPicker` duplicates the read-only descriptor before ArkTS closes it.
+Rust stages the file in the private temp directory in 64 KiB chunks. Keep the
+`LocalFile` alive until preview, upload or retry has finished. No broad media
+permission is required. The five-minute timeout covers the picker response.
+
+Run `node --test packaging/openharmony/tests/rinx_picker_core.test.mjs` with
+DevEco's Node 24. Run the app tests with the pinned Makepad JIT and an isolated
+profile as described in [the JIT notes](../NOTES.md), using the filters
+`picked_upload_`, `shared::file_upload_modal::tests::`, `moments::ui::draft_tests::`
+and `ohos_bridge` with `--test-threads=1`.
+
+Rebuild both the native library and Stage project before testing on a phone.
+In a disposable room, cancel each picker and reopen it, switch apps during
+selection, then confirm a photo, a video and a document separately. Verify
+the received type, name and contents, cancel a transfer, and retry a failed
+upload. Check that switching accounts discards a late selection and that
+removing a draft releases its private copy.
+
+## Native verification
 
 The ELF check compares strong imports with the installed NDK stubs and checks
 OHOS/N-API functions against header annotations through API 12. It cannot
