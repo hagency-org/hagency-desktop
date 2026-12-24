@@ -1,8 +1,10 @@
 //! An indicator that is shown nearby a message that has been edited.
 //!
 //! The muted metadata label shows an edit timestamp tooltip on hover.
-//! Edit history is not implemented, so the label has no link styling.
+//! Clicking opens the latest edit in the event source modal.
 
+use super::event_source_modal::EventSourceModalAction;
+use matrix_sdk::ruma::OwnedRoomId;
 use chrono::{DateTime, Local};
 use makepad_widgets::*;
 use matrix_sdk_ui::timeline::EventTimelineItem;
@@ -40,22 +42,23 @@ script_mod! {
 #[derive(Script, ScriptHook, Widget)]
 pub struct EditedIndicator {
     #[deref] view: View,
+    #[rust] source_action: Option<EventSourceModalAction>,
     #[rust] latest_edit_ts: Option<DateTime<Local>>,
 }
 
 impl Widget for EditedIndicator {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if !self.visible { return; }
         self.view.handle_event(cx, event, scope);
 
         let area = self.view.area();
         let should_hover_in = match event.hits(cx, area) {
             Hit::FingerLongPress(_)
             | Hit::FingerHoverIn(..) => true,
-            // TODO: show edit history modal on click
-            // Hit::FingerUp(fue) if fue.is_over && fue.is_primary_hit() => {
-            //     log!("todo: show edit history.");
-            //     false
-            // },
+            Hit::FingerUp(up) if up.is_over && up.is_primary_hit() && up.was_tap() => {
+                self.open_source(cx);
+                false
+            }
             Hit::FingerHoverOut(_) => {
                 cx.widget_action(self.widget_uid(),  TooltipAction::HoverOut);
                 false
@@ -63,7 +66,7 @@ impl Widget for EditedIndicator {
             _ => false,
         };
         if should_hover_in {
-            // Follow the selected interface language.
+            cx.set_cursor(MouseCursor::Hand);
             let locale_extended_fmt_en_us = crate::i18n::full_date_format();
             let text = if let Some(ts) = self.latest_edit_ts {
                 crate::i18n::format("Last edited {0}", &[("0", (ts.format(locale_extended_fmt_en_us)).to_string())])
@@ -90,15 +93,27 @@ impl Widget for EditedIndicator {
 }
 
 impl EditedIndicator {
+    fn open_source(&self, cx: &mut Cx) {
+        if let Some(action) = self.source_action.clone() {
+            cx.widget_action(self.widget_uid(), TooltipAction::HoverOut);
+            cx.action(action);
+        }
+    }
+
     /// Sets this indicator to show the timestamp of the latest edit of the given `EventTimelineItem`.
-    pub fn set_latest_edit(&mut self, cx: &mut Cx, event_tl_item: &EventTimelineItem) {
+    pub fn set_latest_edit(&mut self, cx: &mut Cx, room_id: &OwnedRoomId, event_tl_item: &EventTimelineItem) {
+        let latest_json = event_tl_item.latest_edit_json().or_else(|| event_tl_item.latest_json())
+            .and_then(|raw| serde_json::to_value(raw).ok())
+            .and_then(|json| serde_json::to_string_pretty(&json).ok());
+        self.source_action = Some(EventSourceModalAction::Open {
+            room_id: room_id.clone(), event_id: event_tl_item.event_id().map(ToOwned::to_owned), latest_json,
+        });
         let new_ts = event_tl_item
             .latest_edit_json()
             .and_then(|json| json.deserialize().ok())
             .and_then(|aste: matrix_sdk::ruma::events::AnySyncTimelineEvent| {
                 unix_time_millis_to_datetime(aste.origin_server_ts())
-            })
-            .or(self.latest_edit_ts);
+            });
         if self.visible && self.latest_edit_ts == new_ts {
             return;
         }
@@ -109,6 +124,7 @@ impl EditedIndicator {
 
     /// Hides this indicator, e.g., for a message that has not been edited.
     pub fn hide(&mut self, cx: &mut Cx) {
+        self.source_action = None;
         self.latest_edit_ts = None;
         if !self.visible {
             return;
@@ -120,9 +136,9 @@ impl EditedIndicator {
 
 impl EditedIndicatorRef {
     /// See [`EditedIndicator::set_latest_edit()`].
-    pub fn set_latest_edit(&self, cx: &mut Cx, event_tl_item: &EventTimelineItem) {
+    pub fn set_latest_edit(&self, cx: &mut Cx, room_id: &OwnedRoomId, event_tl_item: &EventTimelineItem) {
         if let Some(mut inner) = self.borrow_mut() {
-            inner.set_latest_edit(cx, event_tl_item);
+            inner.set_latest_edit(cx, room_id, event_tl_item);
         }
     }
 
@@ -135,16 +151,6 @@ impl EditedIndicatorRef {
 }
 
 
-/// Actions emitted by an `EditedIndicator` widget.
-#[derive(Clone, Debug, Default)]
-pub enum EditedIndicatorAction {
-    /// The indicator was clicked, and thus we should open
-    /// a modal/dialog showing the message's full edit history.
-    ShowEditHistory,
-    #[default]
-    None,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,10 +159,8 @@ mod tests {
     fn repeated_hide_does_not_schedule_redraw_when_already_hidden() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.with_vm(|vm| {
-            crate::theme::tests::install(vm, crate::theme::Selection::default());
-            crate::shared::styles::script_mod(vm);
-            crate::shared::design_tokens::script_mod(vm);
-            script_mod(vm);
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
             let value = script_eval!(vm, { mod.widgets.EditedIndicator {} });
             let mut widget = EditedIndicator::script_from_value(vm, value);
             let cx = vm.cx_mut();
@@ -169,7 +173,14 @@ mod tests {
                 "hiding an already-hidden EditedIndicator must not request a redraw"
             );
             widget.visible = true;
+            widget.source_action = Some(EventSourceModalAction::Open {
+                room_id: matrix_sdk::ruma::owned_room_id!("!a:example.org"),
+                event_id: None, latest_json: Some("{}".into()),
+            });
+            let actions = cx.capture_actions(|cx| widget.open_source(cx));
+            assert!(actions.iter().any(|a| matches!(a.downcast_ref(), Some(EventSourceModalAction::Open {latest_json: Some(json), ..}) if json == "{}")));
             widget.hide(cx);
+            assert!(widget.source_action.is_none());
             assert!(!widget.visible);
         });
     }

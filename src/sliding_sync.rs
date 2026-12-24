@@ -1270,6 +1270,8 @@ pub enum MatrixRequest {
         /// The request event this verdict answers.
         source_event_id: OwnedEventId,
     },
+    SendPollResponse { room_id: OwnedRoomId, poll_event_id: OwnedEventId, selections: Vec<String> },
+    EndPoll { room_id: OwnedRoomId, poll_event_id: OwnedEventId, text: String },
     /// Toggles the given reaction to the given event in the given room.
     ToggleReaction {
         timeline_kind: TimelineKind,
@@ -3427,6 +3429,34 @@ async fn matrix_worker_task(
                 });
             },
 
+            MatrixRequest::EndPoll { room_id, poll_event_id, text } => {
+                use matrix_sdk::ruma::events::poll::unstable_end::UnstablePollEndEventContent;
+                let Some(room) = get_client().and_then(|c| c.get_room(&room_id)) else {
+                    enqueue_popup_notification(crate::i18n::tr("Could not send poll update."), PopupKind::Error, Some(5.0));
+                    continue;
+                };
+                crate::account_session::spawn(async move {
+                    if let Err(error) = room.send(UnstablePollEndEventContent::new(text, poll_event_id)).await {
+                        error!("Poll end failed: {error}");
+                        enqueue_popup_notification(crate::i18n::tr("Could not send poll update."), PopupKind::Error, Some(5.0));
+                    }
+                });
+            }
+
+            MatrixRequest::SendPollResponse { room_id, poll_event_id, selections } => {
+                use matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent;
+                let Some(room) = get_client().and_then(|c| c.get_room(&room_id)) else {
+                    enqueue_popup_notification(crate::i18n::tr("Could not send poll update."), PopupKind::Error, Some(5.0));
+                    continue;
+                };
+                crate::account_session::spawn(async move {
+                    if let Err(error) = room.send(UnstablePollResponseEventContent::new(selections, poll_event_id)).await {
+                        error!("Poll response failed: {error}");
+                        enqueue_popup_notification(crate::i18n::tr("Could not send poll update."), PopupKind::Error, Some(5.0));
+                    }
+                });
+            }
+
             MatrixRequest::ToggleReaction { timeline_kind, timeline_event_id, reaction } => {
                 let _toggle_reaction_task = crate::account_session::spawn(async move {
                     let Some(timeline) = get_timeline(&timeline_kind).await else {
@@ -5132,7 +5162,7 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
         .await
         .map_err(|error| anyhow!("accounts refresh worker failed: {error}"))
         .and_then(|res| res);
-    if let Err(error) = refresh_result {
+    if let Err(error) = &refresh_result {
         Cx::post_action(LoginAction::LoginFailure(format!("Could not load saved accounts: {error}")));
         // Never prune databases when discovery or migration failed.
     } else {
@@ -5167,6 +5197,9 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
     );
     log!("Waiting for login? {}", wait_for_login);
 
+    if wait_for_login && refresh_result.is_ok() && get_client().is_none() {
+        Cx::post_action(LoginAction::AccountPickerReady);
+    }
     let new_login_opt = if !wait_for_login {
         let specified_username = cli_parse_result.as_ref().ok().and_then(|cli|
             username_to_full_user_id(
@@ -5258,6 +5291,7 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
                                     return;
                                 }
                                 crate::account_session::open();
+                                if target.is_none() { Cx::post_action(LoginAction::AccountPickerReady); }
                                 ACCOUNT_CHANGING.store(false, Ordering::Release);
                                 if let Some(user) = target {
                                     match restore_previous_login(Some(user)).await {
@@ -5550,6 +5584,7 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
                 return;
             }
             crate::account_session::open();
+            if target.is_none() { Cx::post_action(LoginAction::AccountPickerReady); }
             ACCOUNT_CHANGING.store(false, Ordering::Release);
             if let Some(user) = target {
                 match restore_previous_login(Some(user)).await {
@@ -5580,12 +5615,15 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
                     return;
                 }
                 crate::account_session::open();
-                Cx::post_action(LoginAction::LoginFailure("This account's session expired. Sign in again or choose another saved account.".into()));
             }
             if was_token_expired && client.oauth().full_session().is_some() {
                 if let Some(user) = client.user_id() {
                     *OAUTH_REAUTH.lock().unwrap() = Some((client.homeserver().to_string(), user.to_owned()));
                 }
+            }
+            if was_token_expired && !was_logout {
+                Cx::post_action(LoginAction::AccountPickerReady);
+                Cx::post_action(LoginAction::LoginFailure("This account's session expired. Sign in again or choose another saved account.".into()));
             }
             if was_token_expired {
                 log!("Token expired; cleaning up session state and waiting for re-login.");
@@ -8939,7 +8977,6 @@ async fn change_account_ui() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(15), on_clear_appstate.notified()).await
         .map_err(|_| anyhow!("Timed out clearing the previous account. Please restart Rinx."))?;
     Cx::post_action(crate::home::navigation_tab_bar::NavigationBarAction::CloseSettings);
-    Cx::post_action(LoginAction::AccountPickerReady);
     Ok(())
 }
 

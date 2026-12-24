@@ -39,7 +39,7 @@ use matrix_sdk::{
     }
 };
 use matrix_sdk_ui::timeline::{
-    self, EmbeddedEvent, EncryptedMessage, EventSendState, EventTimelineItem, InReplyToDetails, LiveLocationState, MemberProfileChange, MsgLikeContent, MsgLikeKind, OtherMessageLike, PollState, RoomMembershipChange, TimelineDetails, TimelineEventItemId, TimelineItem, TimelineItemContent, TimelineItemKind, VirtualTimelineItem,
+    self, EmbeddedEvent, EncryptedMessage, EventSendState, EventTimelineItem, InReplyToDetails, LiveLocationState, MemberProfileChange, MsgLikeContent, MsgLikeKind, OtherMessageLike, RoomMembershipChange, TimelineDetails, TimelineEventItemId, TimelineItem, TimelineItemContent, TimelineItemKind, VirtualTimelineItem,
 };
 use ruma::{OwnedUserId, api::client::receipt::create_receipt::v3::ReceiptType, events::{AnyRedactionEvent, AnySyncMessageLikeEvent, AnySyncTimelineEvent, StateEventContentChange, SyncMessageLikeEvent, room::member::MembershipState,
     },
@@ -1159,6 +1159,7 @@ script_mod! {
             CondensedMessage := mod.widgets.CondensedMessage {}
             ImageMessage := mod.widgets.ImageMessage {}
             CondensedImageMessage := mod.widgets.CondensedImageMessage {}
+            PollCard := mod.widgets.PollCard {}
             SmallStateEvent := mod.widgets.SmallStateEvent {}
             MobileStateEvent := mod.widgets.MobileStateEvent {}
             Empty := mod.widgets.Empty {}
@@ -2624,18 +2625,13 @@ impl Widget for RoomScreen {
                                             }
                                             populated
                                         },
-                                        // TODO: properly implement `Poll` as a regular Message-like timeline item.
-                                        MsgLikeKind::Poll(poll_state) => populate_small_state_event(
-                                            cx,
-                                            list,
-                                            item_id,
-                                            &tl_state.kind,
-                                            event_tl_item,
-                                            poll_state,
-                                            item_drawn_status,
-                                            group_header,
-                                            tl_state.user_power.can_invite(),
-                                        ),
+                                        MsgLikeKind::Poll(poll) => {
+                                            let item = list.item(cx, item_id, id!(PollCard));
+                                            if let Some(mut card) = item.borrow_mut::<super::poll_card::PollCard>() {
+                                                card.populate(cx, tl_state.kind.room_id(), event_tl_item, poll, tl_state.user_power.can_redact_others());
+                                            }
+                                            (item, ItemDrawnStatus::both_drawn())
+                                        }
                                         MsgLikeKind::UnableToDecrypt(utd) => populate_small_state_event(
                                             cx,
                                             list,
@@ -7437,7 +7433,7 @@ fn populate_message_view(
             edited_indicator.set_visible(cx, false);
         } else {
             edited_indicator.set_visible(cx, true);
-            edited_indicator.content().as_edited_indicator().set_latest_edit(cx, event_tl_item);
+            edited_indicator.content().as_edited_indicator().set_latest_edit(cx, timeline_kind.room_id(), event_tl_item);
         }
     } else {
         edited_indicator.set_visible(cx, false);
@@ -8787,29 +8783,6 @@ impl SmallStateEventContent for OtherMessageLike {
         item.label(cx, ids!(content)).set_text(
             cx,
             &text_preview_of_other_message_like(self).format_with(username, false),
-        );
-        new_drawn_status.content_drawn = true;
-        (item, new_drawn_status)
-    }
-}
-
-// TODO: once we properly display polls, we should remove this,
-//       because Polls shouldn't be displayed using the SmallStateEvent widget.
-impl SmallStateEventContent for PollState {
-    fn populate_item_content(
-        &self,
-        cx: &mut Cx,
-        _list: &mut PortalList,
-        _item_id: usize,
-        item: WidgetRef,
-        _event_tl_item: &EventTimelineItem,
-        _username: &str,
-        _item_drawn_status: ItemDrawnStatus,
-        mut new_drawn_status: ItemDrawnStatus,
-    ) -> (WidgetRef, ItemDrawnStatus) {
-        item.label(cx, ids!(content)).set_text(
-            cx,
-            &format!("{}\n{}",self.fallback_text().unwrap_or_else(|| self.results().question),crate::i18n::tr("Poll voting is not supported in this client yet. Use another Matrix client to vote.")),
         );
         new_drawn_status.content_drawn = true;
         (item, new_drawn_status)

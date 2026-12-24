@@ -24,9 +24,10 @@ script_mod! {
             draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (14.0 * mod.widgets.RINX_TEXT_SCALE)}}
         }
         create_agent := mod.widgets.CreateAgentCta {}
-        View {width: Fill height: Fit flow: Right spacing: 12
+        View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 12
             open_agent := Button {text: #(crate::i18n::tr("Open Agent")) i18n_text: "Open Agent"}
             new_chat := Button {text: #(crate::i18n::tr("New chat")) i18n_text: "New chat"}
+            search_messages := mod.widgets.SearchMessagesButton {}
             explore := Button {text: #(crate::i18n::tr("Explore rooms")) i18n_text: "Explore rooms"}
         }
     }

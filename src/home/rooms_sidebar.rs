@@ -274,6 +274,13 @@ impl Widget for RoomsSideBar {
                     crate::home::navigation_tab_bar::SelectedTab::Contacts,
                 ));
             }
+            if actions.iter().any(|a| a.downcast_ref::<super::search_messages::FocusRoomSearch>().is_some()) {
+                if super::home_screen::effective_is_desktop(cx) {
+                    self.view.text_input(cx, ids!(room_filter_input_bar.input)).set_key_focus(cx);
+                } else {
+                    self.open_mobile_search(cx);
+                }
+            }
             if self.view.button(cx, ids!(title_bar.controls.search)).clicked(actions) {
                 self.open_mobile_search(cx);
             }

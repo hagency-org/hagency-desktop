@@ -1,4 +1,3 @@
-
 //! UI widgets for searching messages in one or more rooms.
 
 use makepad_widgets::*;
@@ -9,45 +8,42 @@ script_mod! {
 
 
     mod.widgets.SearchMessagesButton = set_type_default() do #(SearchMessagesButton::register_widget(vm)) {
-        ..mod.widgets.RoundedView
-
-        width: Fit,
-        height: 35,
-        margin: 0
-        enabled: false
-
-        draw_bg +: {
-            color: (COLOR_BG_DISABLED)
-            // color: (COLOR_ROBRIX_PURPLE) // or `color: (COLOR_ACTIVE_PRIMARY)`
-            // color_hover: (COLOR_PRIMARY_DARKER) // make it whiter (this value is mixed in with `color`)
-            border_radius: 4.0
-            border_color: (COLOR_SECONDARY)
-            border_size: 1.0
-        }
-        draw_icon +: {
-            svg: (ICON_SEARCH)
-            color: (COLOR_FG_DISABLED)
-            // color: (COLOR_PRIMARY),
-            // color_hover: (COLOR_PRIMARY),
-        }
-        icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -1, right: -2} }
-
-        // text: #(crate::i18n::tr("Search Messages")) i18n_text: "Search Messages"
-        text: #(crate::i18n::tr("Search (TODO)")) i18n_text: "Search (TODO)"
-        draw_text +: {
-            color: (COLOR_FG_DISABLED)
-            // color: (COLOR_PRIMARY),
-            // color_hover: (COLOR_PRIMARY),
-        }
+        ..mod.widgets.RobrixNeutralIconButton
+        width: Fit, height: 35
+        enabled: true
+        draw_icon +: {svg: (ICON_SEARCH), color: mod.widgets.RINX_MUTED}
+        icon_walk: Walk{width: 16, height: 16}
+        text: #(crate::i18n::tr("Search Messages")) i18n_text: "Search Messages"
     }
+}
 
-    
+use super::room_history::{HistoryFilter, RoomHistoryAction, opens_in_room};
+use crate::app::SelectedRoom;
+
+#[derive(Clone, Debug)]
+pub struct FocusRoomSearch;
+
+fn history_action(desktop: bool, selected: Option<&SelectedRoom>) -> Option<RoomHistoryAction> {
+    let room = match selected? {
+        SelectedRoom::JoinedRoom { room_name_id } | SelectedRoom::Thread { room_name_id, .. } => {
+            room_name_id.clone()
+        }
+        _ => return None,
+    };
+    let filter = HistoryFilter::Messages;
+    Some(if opens_in_room(desktop, selected, &room) {
+        RoomHistoryAction::OpenInRoom { room, filter }
+    } else {
+        RoomHistoryAction::Open { room, filter }
+    })
 }
 
 #[derive(Script, ScriptHook, Widget)]
 pub struct SearchMessagesButton {
-    #[live] i18n_text: String,
-    #[deref] button: Button,
+    #[live]
+    i18n_text: String,
+    #[deref]
+    button: Button,
 }
 
 impl Widget for SearchMessagesButton {
@@ -56,8 +52,17 @@ impl Widget for SearchMessagesButton {
 
         if let Event::Actions(actions) = event {
             if self.button.clicked(actions) {
-
-                // cx.action(AddRoomAction::SearchMessagesButtonClicked);
+                let selected = scope
+                    .data
+                    .get::<crate::app::AppState>()
+                    .and_then(|app| app.selected_room.as_ref());
+                if let Some(action) =
+                    history_action(super::home_screen::effective_is_desktop(cx), selected)
+                {
+                    cx.action(action);
+                } else {
+                    cx.action(FocusRoomSearch);
+                }
             }
         }
     }
@@ -66,7 +71,55 @@ impl Widget for SearchMessagesButton {
     }
 }
 
-#[derive(Debug)]
-pub enum AddRoomAction {
-    SearchMessagesButtonClicked,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_messages_button_requests_sidebar_focus_without_a_room() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut button = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, {mod.widgets.SearchMessagesButton {}});
+            let button = SearchMessagesButton::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            button
+        });
+        assert!(button.button.enabled());
+        let actions = cx.capture_actions(|cx| cx.widget_action(button.button.widget_uid(), ButtonAction::Clicked(Default::default())));
+        let output = cx.capture_actions(|cx| button.handle_event(cx, &Event::Actions(actions), &mut Scope::empty()));
+        assert!(output.iter().any(|a| a.downcast_ref::<FocusRoomSearch>().is_some()));
+    }
+
+    #[test]
+    fn search_messages_routes_by_layout_and_selection() {
+        let room_name_id =
+            crate::utils::RoomNameId::empty(matrix_sdk::ruma::owned_room_id!("!a:example.org"));
+        let joined = SelectedRoom::JoinedRoom {
+            room_name_id: room_name_id.clone(),
+        };
+        let thread = SelectedRoom::Thread {
+            room_name_id,
+            thread_root_event_id: matrix_sdk::ruma::owned_event_id!("$a"),
+        };
+        assert!(matches!(
+            history_action(true, Some(&joined)),
+            Some(RoomHistoryAction::OpenInRoom {
+                filter: HistoryFilter::Messages,
+                ..
+            })
+        ));
+        for (desktop, room) in [(false, &joined), (true, &thread)] {
+            assert!(matches!(
+                history_action(desktop, Some(room)),
+                Some(RoomHistoryAction::Open {
+                    filter: HistoryFilter::Messages,
+                    ..
+                })
+            ));
+        }
+        assert!(history_action(false, None).is_none());
+    }
 }
