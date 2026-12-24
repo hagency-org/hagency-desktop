@@ -5,7 +5,7 @@ use makepad_widgets::*;
 
 use crate::{
     app::ConfirmDeleteAction,
-    shared::{confirmation_modal::ConfirmationModalContent, popup_list::{enqueue_popup_notification, PopupKind}},
+    shared::confirmation_modal::ConfirmationModalContent,
     tsp::{submit_tsp_request, tsp_settings_screen::{WalletStatus, WalletStatusAndDefault}, TspRequest, TspWalletMetadata}
 };
 
@@ -110,7 +110,7 @@ script_mod! {
                 margin: Inset{left: 20}
                 draw_icon.svg: (ICON_TRASH)
                 icon_walk: Walk{ width: 16, height: 16 }
-                text: "Delete Wallet"
+                text: #(crate::i18n::tr("Delete Wallet")) i18n_text: "Delete Wallet"
             }
         }
 
@@ -157,12 +157,20 @@ impl Widget for WalletEntry {
             }
 
             if self.view.button(cx, ids!(delete_wallet_button)).clicked(actions) {
-                // TODO: Implement the delete wallet feature.
-                enqueue_popup_notification(
-                    "Delete wallet feature is not yet implemented.",
-                    PopupKind::Warning,
-                    None,
-                );
+                let wallet = metadata.clone();
+                let content = ConfirmationModalContent {
+                    title_text: crate::i18n::tr("Delete Wallet").into(),
+                    body_text: crate::i18n::format(
+                        "Permanently delete wallet {name} and its private keys? This cannot be undone.\n\n{path}",
+                        &[("name", wallet.wallet_name.clone()), ("path", wallet.url.get_path().map(|p| p.display().to_string()).unwrap_or_default())],
+                    ).into(),
+                    accept_button_text: Some(crate::i18n::tr("Delete").into()),
+                    on_accept_clicked: Some(Box::new(move |_cx| {
+                        submit_tsp_request(TspRequest::DeleteWallet(wallet));
+                    })),
+                    ..Default::default()
+                };
+                cx.action(ConfirmDeleteAction::Show(RefCell::new(Some(content))));
             }
         }
     }
