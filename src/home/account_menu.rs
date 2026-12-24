@@ -1,4 +1,4 @@
-//! A small popup menu, anchored at the account-switcher button in the bottom-left of the
+//! A small popup menu, anchored at the account avatar in the bottom-left of the
 //! desktop navigation rail — the "Feishu-style" account menu ported from robrix2.
 //!
 //! Structure of the anchored card (top → bottom; it opens *upward* from the bottom of the
@@ -17,9 +17,8 @@
 //! returns the card's computed size so the App can anchor it upward — the card is
 //! `height: Fit`, so there is no measurable height until it has been drawn.
 //!
-//! Desktop-only: opened from the rail's account-switcher button, and auto-closes if the
-//! layout crosses the desktop/mobile breakpoint while open. The top profile avatar keeps
-//! opening Settings directly, exactly as before.
+//! Desktop-only: opened from the rail's account avatar, and auto-closes if the
+//! layout crosses the desktop/mobile breakpoint while open.
 
 use makepad_widgets::*;
 
@@ -216,6 +215,10 @@ pub enum AccountMenuAction {
     None,
 }
 
+/// Lets the rail restore the avatar highlight on every dismissal path.
+#[derive(Clone, Debug)]
+pub(crate) struct AccountMenuClosed;
+
 /// Whether the app is currently laid out as desktop, honouring the user's
 /// view-mode override the same way the `HomeScreen`'s `AdaptiveView` does.
 pub fn is_desktop_layout(cx: &mut Cx) -> bool {
@@ -348,6 +351,7 @@ impl AccountMenu {
 
     fn close(&mut self, cx: &mut Cx) {
         self.visible = false;
+        cx.action(AccountMenuClosed);
         cx.revert_key_focus();
         cx.unblock_scrolling();
         self.redraw(cx);

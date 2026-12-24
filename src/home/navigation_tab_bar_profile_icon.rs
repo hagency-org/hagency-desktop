@@ -1,4 +1,4 @@
-//! The rail's avatar button: shows the signed-in user's avatar and opens Settings.
+//! The rail's avatar button: shows the signed-in user's avatar and opens the account menu.
 //! Split out of `navigation_tab_bar.rs` (R4) with no behavior change.
 
 use crate::theme::Snapshot as ThemeSnapshot;
@@ -34,7 +34,7 @@ script_mod! {
         // from Rust, so leave the built-in tooltip text empty.
         tooltip_text: ""
         // ...but it still needs a name for assistive technology.
-        a11y_name: #(crate::i18n::tr("Settings"))
+        a11y_name: #(crate::i18n::tr("Account"))
 
         // Use the same size/shape bounds as other buttons in the NavigationTabBar
         width: Fill,
@@ -85,18 +85,8 @@ script_mod! {
     }
 }
 
-/// The icon in the NavigationTabBar that shows the user's avatar.
-///
-/// This widget serves as both the visual user-avatar indicator AND the
-/// entry point to the SettingsScreen — clicking it opens settings and
-/// marks this button as the currently-selected navigation tab.
-///
-/// `ProfileIcon` derefs into [`NavigationBarButton`], so it inherits the
-/// hover/selected background animations and emits
-/// `NavigationBarButtonAction::Clicked` on tap (handled by `NavigationTabBar`
-/// to navigate to the Settings screen). Its dynamic tooltip (which includes
-/// verification badge state) is emitted by this widget itself rather than
-/// using `NavigationBarButton`'s built-in `tooltip_text`.
+/// The desktop account menu trigger. The inner button handles clicks and
+/// selection, while this widget adds the profile and verification tooltip.
 #[derive(Script, Widget)]
 pub struct ProfileIcon {
     #[rust]
@@ -281,18 +271,18 @@ impl Widget for ProfileIcon {
                         VerificationState::Verified => {
                             options.text_color = Some(self.appearance.role("color.status.success.foreground"));
                             options.bg_color = Some(self.appearance.role("color.status.success.background"));
-                            "Logged in and verified as \"{0}\".\n\nClick/tap to access all settings."
+                            "Logged in and verified as \"{0}\".\n\nClick to manage accounts."
                         }
                         VerificationState::Unverified => {
                             options.text_color = Some(self.appearance.role("color.status.danger.foreground"));
                             options.bg_color = Some(self.appearance.role("color.status.danger.background"));
-                            "Logged in but not verified as \"{0}\".\n\nClick/tap to access all settings."
+                            "Logged in but not verified as \"{0}\".\n\nClick to manage accounts."
                         }
-                        VerificationState::Unknown => "Logged in as \"{0}\".\n\nClick/tap to access all settings.",
+                        VerificationState::Unknown => "Logged in as \"{0}\".\n\nClick to manage accounts.",
                     };
                     crate::i18n::format(template, &[("0", profile.displayable_name().to_owned())])
                 } else {
-                    crate::i18n::tr("Not logged in (or disconnected).\n\nClick/tap to access all settings.").to_owned()
+                    crate::i18n::tr("Not logged in (or disconnected).\n\nClick to manage accounts.").to_owned()
                 };
                 cx.widget_action(
                     self.widget_uid(),
