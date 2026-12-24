@@ -71,7 +71,7 @@ jobs:
       artifact_name: ${{ inputs.artifact_name }}
   plan:
     if: ${{ !inputs.verify_only }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.HAGENCY_LINUX_RUNNER == 'own' && fromJSON('["self-hosted","linux","x64","hagency-linux"]') || 'ubuntu-24.04' }}
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       scope: ${{ steps.plan.outputs.scope }}
@@ -148,7 +148,7 @@ jobs:
   desktop-tests:
     needs: plan
     name: Desktop tests (${{ matrix.platform }}-${{ matrix.arch }})
-    runs-on: ${{ (matrix.platform == 'macos' && matrix.arch == 'arm64' && inputs.mac_checks != 'github') && fromJSON('["self-hosted","macOS","ARM64","hagency-mac"]') || matrix.runner }}
+    runs-on: ${{ vars.HAGENCY_LINUX_RUNNER == 'own' && matrix.platform == 'linux' && matrix.arch == 'amd64' && fromJSON('["self-hosted","linux","x64","hagency-linux"]') || (matrix.platform == 'macos' && matrix.arch == 'arm64' && inputs.mac_checks != 'github') && fromJSON('["self-hosted","macOS","ARM64","hagency-mac"]') || matrix.runner }}
     timeout-minutes: 90
     env:
       # As for the gate: masks the self-hosted machine's name in this public log.
@@ -171,7 +171,7 @@ jobs:
         with:
           toolchain: 1.98.0
       - name: Linux dependencies
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y libssl-dev libsqlite3-dev pkg-config cmake clang libclang-dev \
@@ -206,7 +206,7 @@ jobs:
   package:
     needs: plan
     name: Installer (${{ matrix.platform }}-${{ matrix.arch }})
-    runs-on: ${{ (matrix.platform == 'macos' && matrix.arch == 'arm64' && inputs.mac_installer != 'github' && vars.MACOS_SIGNED_RELEASE != 'true') && 'hagency-release' || matrix.runner }}
+    runs-on: ${{ vars.HAGENCY_LINUX_RUNNER == 'own' && matrix.platform == 'linux' && matrix.arch == 'amd64' && fromJSON('["self-hosted","linux","x64","hagency-linux"]') || (matrix.platform == 'macos' && matrix.arch == 'arm64' && inputs.mac_installer != 'github' && vars.MACOS_SIGNED_RELEASE != 'true') && 'hagency-release' || matrix.runner }}
     timeout-minutes: 180
     env:
       # No step reads this. Naming the secret makes GitHub mask the release
@@ -260,7 +260,7 @@ jobs:
           p.write_bytes(plistlib.dumps(data))
           PY
       - name: Linux dependencies
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y libssl-dev libsqlite3-dev pkg-config cmake clang libclang-dev \
@@ -451,7 +451,7 @@ jobs:
     name: Publish complete release
     needs: [plan, regression, desktop-tests, package]
     if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish)
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.HAGENCY_LINUX_RUNNER == 'own' && fromJSON('["self-hosted","linux","x64","hagency-linux"]') || 'ubuntu-24.04' }}
     timeout-minutes: 15
     permissions:
       contents: write

@@ -36,7 +36,7 @@ jobs:
   # a container, so the AUR key must not exist yet while it does.
   render:
     name: Render and test-build
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.HAGENCY_LINUX_RUNNER == 'own' && fromJSON('["self-hosted","linux","x64","hagency-linux","docker"]') || 'ubuntu-latest' }}
     timeout-minutes: 45
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
@@ -240,7 +240,7 @@ jobs:
     name: Push to the AUR
     needs: render
     if: needs.render.outputs.changed == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.HAGENCY_LINUX_RUNNER == 'own' && fromJSON('["self-hosted","linux","x64","hagency-linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     # Add a required reviewer here under Settings -> Environments -> aur. An AUR key
     # grants push to every package the account maintains, so this is worth doing.
