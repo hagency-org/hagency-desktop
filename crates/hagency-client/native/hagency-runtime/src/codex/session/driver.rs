@@ -1025,7 +1025,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, E: AsyncRead + Unpin> SessionD
                     return Ok(Update::RoomFile(call));
                 }
                 if !self.settings.room_history { return Err(Error::UnsupportedRequest); }
-                let mut call = super::RoomHistoryCall::parse(id.clone(), &params)?;
+                let mut call = super::RoomHistoryCall::parse(id.clone(), &params, self.settings.room_files)?;
                 call.root = self.state.thread.as_deref() == Some(call.thread.as_str())
                     && self.state.turn.as_deref() == Some(call.turn.as_str());
                 if !self.history_pending.insert(id) {

@@ -9,7 +9,7 @@ mod encrypted_context;
 mod provider_custody;
 pub(in crate::console) mod questions;
 mod roles;
-mod room_tools;
+pub(in crate::console) mod room_tools;
 pub(in crate::console) mod run_controls;
 mod service;
 pub(super) use service::ServiceRestart;

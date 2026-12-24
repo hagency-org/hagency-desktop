@@ -843,6 +843,12 @@ pub(super) mod timers {
         pub created: i64,
         pub note: String,
         pub repeat: Option<u64>,
+        #[serde(default)]
+        pub cron:Option<String>,
+        #[serde(default)]
+        pub requester:Option<String>,
+        #[serde(default)]
+        pub timezone:Option<String>,
         /// Turns started for the current due time. Written before a turn
         /// starts, so a restart in the middle of it is counted.
         pub attempts: u8,

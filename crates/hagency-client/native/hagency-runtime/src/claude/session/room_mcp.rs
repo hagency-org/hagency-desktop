@@ -3,7 +3,7 @@
 use super::{ControlOutcome, Error, Message, Operation, Phase, PreparedUpdate, SessionDriver, io};
 use crate::{
     deadline::Deadline,
-    room_tools::{RoomOperation, RoomTools, ROOM_HISTORY_RESULT_BYTES},
+    room_tools::{RoomOperation, RoomTools, ROOM_REPLY_BYTES},
 };
 use serde_json::{Value, json};
 use std::{
@@ -338,7 +338,7 @@ impl<R, W, E> SessionDriver<R, W, E> {
         is_error: bool,
     ) -> Result<PreparedRoomReply, Error> {
         let operation = Operation::new(self, Phase::Running)?;
-        let result = if text.len() > ROOM_HISTORY_RESULT_BYTES {
+        let result = if text.len() > ROOM_REPLY_BYTES {
             Err(Error::Capacity)
         } else {
             operation.driver.prepare_room_reply(

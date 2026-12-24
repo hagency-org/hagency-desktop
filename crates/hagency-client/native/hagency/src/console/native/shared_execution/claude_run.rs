@@ -316,9 +316,9 @@ async fn work(
         .await.inspect_err(failed("workspace_files", "owner_host"))?;
     if history.is_some() {
         let tools = if files.is_some() {
-            hagency_runtime::room_tools::RoomTools::history_and_files()
+            hagency_runtime::room_tools::RoomTools::history_and_files().with_shared_reads()
         } else {
-            hagency_runtime::room_tools::RoomTools::history()
+            hagency_runtime::room_tools::RoomTools::history().with_shared_reads()
         };
         active
             .wait_for_intake(cancel, async {

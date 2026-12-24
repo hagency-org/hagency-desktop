@@ -14,13 +14,14 @@ pub const SKILL_REASON_BYTES: usize = 300;
 
 pub(super) fn definition() -> Value {
     json!({"name":SKILL_PROPOSE_TOOL,
-        "description":"Propose a reusable team skill for this room, or an edit of an existing one (use its exact name). It only posts a card: a person with enough power level must accept it. Propose after you finished a multi-step task you had to figure out and that the team will repeat (build and test commands, a review checklist, release steps), written as a short Markdown procedure. Propose an edit when a skill you followed was wrong or incomplete, sending the full corrected body. Never propose one-off facts or preferences (use memory_propose) and never secrets.",
+        "description":"For action archive pass only name and reason. For upsert provide description and body_md too. Propose a reusable team skill for this room, or an edit of an existing one (use its exact name). It only posts a card: a person with enough power level must accept it. Propose after you finished a multi-step task you had to figure out and that the team will repeat (build and test commands, a review checklist, release steps), written as a short Markdown procedure. Propose an edit when a skill you followed was wrong or incomplete, sending the full corrected body. Never propose one-off facts or preferences (use memory_propose) and never secrets.",
         "inputSchema":{"type":"object","properties":{
+            "action":{"enum":["upsert","archive"],"default":"upsert"},
             "name":{"type":"string","minLength":1,"maxLength":super::SKILL_NAME_BYTES,"description":"lowercase letters, digits, - or _"},
-            "description":{"type":"string","minLength":1,"maxLength":SKILL_DESCRIPTION_BYTES},
-            "body_md":{"type":"string","minLength":1,"maxLength":SKILL_BODY_BYTES},
+            "description":{"type":"string","minLength":0,"maxLength":SKILL_DESCRIPTION_BYTES},
+            "body_md":{"type":"string","minLength":0,"maxLength":SKILL_BODY_BYTES},
             "reason":{"type":"string","minLength":1,"maxLength":SKILL_REASON_BYTES}},
-            "required":["name","description","body_md","reason"],"additionalProperties":false}})
+            "required":["name","reason"],"additionalProperties":false}})
 }
 
 fn text(args: &serde_json::Map<String, Value>, key: &str, max: usize) -> Result<String, Error> {
@@ -32,21 +33,25 @@ fn text(args: &serde_json::Map<String, Value>, key: &str, max: usize) -> Result<
 
 pub(super) fn parse(arguments: &Value) -> Result<SkillOperation, Error> {
     let args = arguments.as_object().ok_or(Error::Malformed)?;
-    if args.keys().any(|k| !matches!(k.as_str(), "name" | "description" | "body_md" | "reason")) {
+    if args.keys().any(|k| !matches!(k.as_str(), "action" | "name" | "description" | "body_md" | "reason")) {
         return Err(Error::Malformed);
     }
     let name = text(args, "name", super::SKILL_NAME_BYTES)?;
     if !valid_name(&name) {
         return Err(Error::Malformed);
     }
+    let archive=crate::room_memory::archive_action(args)?;
+    let part=|key:&str,max:usize|if archive{
+        if args.get(key).is_some_and(|v|v!=""){Err(Error::Malformed)}else{Ok(String::new())}
+    }else{text(args,key,max)};
     let skill = Skill {
         name,
-        description: clean(&text(args, "description", SKILL_DESCRIPTION_BYTES)?),
-        body: text(args, "body_md", SKILL_BODY_BYTES)?,
+        description: clean(&part("description", SKILL_DESCRIPTION_BYTES)?),
+        body: part("body_md", SKILL_BODY_BYTES)?,
         author: String::new(),
         rev: 0,
     };
-    Ok(SkillOperation::Propose { skill, reason: clean(&text(args, "reason", SKILL_REASON_BYTES)?) })
+    Ok(SkillOperation::Propose { skill, archive, reason: clean(&text(args, "reason", SKILL_REASON_BYTES)?) })
 }
 
 /// The card an Agent posts. `id` is stable per dispatch and content, so a
@@ -66,6 +71,18 @@ pub fn proposal_content(id: &str, skill: &Skill, reason: &str, source_event: &st
 pub fn proposal_from_content(content: &Value) -> Option<(String, Skill, String)> {
     let p = content.get(SKILL_PROPOSAL_KEY)?;
     let id = p["id"].as_str().filter(|id| !id.is_empty() && id.len() <= 64)?;
+    if crate::room_memory::archive_action(p.as_object()?).ok()?{
+        let name=p["name"].as_str().filter(|n|valid_name(n))?;
+        let reason=clean(p["reason"].as_str()?);
+        if reason.is_empty() || reason.len()>SKILL_REASON_BYTES{return None}
+        let description = clean(p["description"].as_str().unwrap_or_default());
+        let description = if description.len() <= SKILL_DESCRIPTION_BYTES {
+            description
+        } else {
+            String::new()
+        };
+        return Some((id.into(),Skill{name:name.into(),body:String::new(),description,author:String::new(),rev:0},reason))
+    }
     let (skill, deleted) = skill_from(p["name"].as_str()?, &json!({"description":p["description"],"body_md":p["body_md"],"rev":0}))?;
     if deleted || skill.body.trim().is_empty() {
         return None;

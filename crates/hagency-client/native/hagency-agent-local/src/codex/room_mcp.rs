@@ -28,7 +28,7 @@ use tokio::{
 };
 
 pub(super) const SERVER: &str = "hagency_matrix";
-const MAX_BODY: usize = 16 * 1024;
+const MAX_BODY: usize = 320 * 1024;
 const CALL_WAIT: Duration = Duration::from_secs(65);
 type Key = (String, String);
 type Shared = Arc<Mutex<Option<Active>>>;

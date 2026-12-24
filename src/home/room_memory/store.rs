@@ -172,7 +172,7 @@ impl Store {
     /// The state a proposal card shows right now.
     pub fn card_state(&mut self, room: &RoomId, me: Option<&str>, proposal: &Proposal) -> CardState {
         let standing = self.loaded(room, me).map_or(Standing::Absent, |l| super::model::standing(proposal, &l.entries, &l.retired));
-        let id = proposal.entry.id.as_str();
+        let id = proposal.card_id.as_str();
         let dismissed = self.is_dismissed(room, me, id);
         let (working, failure) = match self.progress(room, id) {
             Some(Progress::Working) => (true, None),

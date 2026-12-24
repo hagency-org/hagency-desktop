@@ -106,7 +106,8 @@ async fn names(room: &Room, loaded: &Loaded) -> std::collections::BTreeMap<Strin
 /// Sends one write under the signed-in person's own user.
 pub async fn send(client: &Client, room_id: &RoomId, storage: Storage, write: &Write) -> Result<(), String> {
     let (room, current) = open(client, room_id).await?;
-    if current != storage {
+    if current != storage || !matches!((&write.delivery,storage),
+        (Delivery::State{..},Storage::State)|(Delivery::Timeline,Storage::Timeline)) {
         return Err(unavailable());
     }
     let sent = match &write.delivery {

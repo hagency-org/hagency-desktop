@@ -76,6 +76,7 @@ pub fn plan_write(change: &Change, current: Option<&Skill>, me: &str, levels: &P
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Proposal {
     pub id: String,
+    pub archive_rev:Option<u64>,
     pub skill: Skill,
     pub reason: String,
 }
@@ -102,12 +103,18 @@ pub fn trusted_proposal(content: &serde_json::Value, sender: &str, room: &str) -
     }
     let (id, mut skill, reason) = proposal::proposal_from_content(content)?;
     skill.author = sender.to_owned();
-    Some(Proposal { id, skill, reason })
+    let payload=&content[skills::SKILL_PROPOSAL_KEY];
+    let archive_rev=if payload["action"]=="archive"{Some(payload["base_rev"].as_u64()?)}else{None};
+    Some(Proposal { id, skill, reason,archive_rev })
 }
 
 /// What Accept writes: the proposed skill at the next revision of its name.
 pub fn accept_plan(p: &Proposal, existing: Option<&Skill>, me: &str, levels: &PowerLevels, storage: Storage) -> Result<Write, WriteError> {
     let timeline = storage == Storage::Timeline;
+    if let Some(rev)=p.archive_rev{
+        let target=existing.filter(|s|s.name==p.skill.name && s.rev==rev && rev<u64::MAX).ok_or(WriteError::Missing)?;
+        return plan_write(&Change::Delete,Some(target),me,levels,storage)
+    }
     let content = proposal::accept(&p.skill, &p.skill.author, me, levels, existing.map(|s| s.rev), timeline).map_err(|_| WriteError::PowerLevel)?;
     let delivery = if timeline { Delivery::Timeline } else { Delivery::State { state_key: p.skill.name.clone() } };
     Ok(Write { delivery, content })
@@ -115,5 +122,6 @@ pub fn accept_plan(p: &Proposal, existing: Option<&Skill>, me: &str, levels: &Po
 
 /// A card is done once its exact body is the skill of that name.
 pub fn is_applied(p: &Proposal, current: &[Skill]) -> bool {
+    if p.archive_rev.is_some(){return !current.iter().any(|s|s.name==p.skill.name)}
     current.iter().any(|s| s.name == p.skill.name && s.body == p.skill.body && s.description == p.skill.description)
 }

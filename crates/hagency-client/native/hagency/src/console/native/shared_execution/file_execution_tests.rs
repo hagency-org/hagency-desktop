@@ -81,7 +81,23 @@ async fn native_shared_chat_files_cross_standard_yolo_successor_and_budget_runs(
                 "workspace-write"
             }
         );
-        assert_eq!(thread["dynamicTools"].as_array().unwrap().len(), 5);
+        // The writable shared tier includes room reads and publishing,
+        // but never personal tools such as knowledge proposals or timers.
+        let names = |tools: &[Value]| {
+            let mut names = tools
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let expected = hagency_runtime::room_tools::RoomTools::history_and_files()
+            .with_shared_reads()
+            .definitions();
+        assert_eq!(
+            names(thread["dynamicTools"].as_array().unwrap()),
+            names(&expected)
+        );
         let responses: Vec<Value> = std::fs::read_to_string(root.join("file-responses.jsonl"))
             .unwrap()
             .lines()

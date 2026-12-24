@@ -54,7 +54,7 @@ use tokio::{
 
 pub const ACCOUNTING_VERSION: &str = "antigravity-reported-v1";
 const MCP_SERVER_NAME: &str = "hagency_matrix";
-const MCP_MAX_BODY: usize = 16 * 1024;
+const MCP_MAX_BODY: usize = 320 * 1024;
 const MCP_CALL_WAIT: Duration = Duration::from_secs(65);
 const MAX_BUFFERED_EVENTS: usize = 256;
 const MAX_TURN_EVENTS: usize = 16_384;
@@ -799,7 +799,7 @@ async fn agy_missing_send_id_reports_the_advertised_contract_before_dispatch() {
     assert_eq!(result["isError"], true);
     let text = result["content"][0]["text"].as_str().unwrap();
     let error: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(error["error"], "invalid_room_tool_arguments");
+    assert_eq!(error["error"], "invalid_arguments");
     assert_eq!(error["executed"], false);
     assert_eq!(error["inputSchema"]["required"], json!(["call_id", "path"]));
     assert!(!text.contains("private-name.zip"));
@@ -847,7 +847,7 @@ async fn agy_room_bridge_exposes_and_validates_memory_tools_only_when_enabled() 
     assert_eq!(result["isError"], true);
     let text = result["content"][0]["text"].as_str().unwrap();
     let error: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(error["error"], "invalid_room_tool_arguments");
+    assert_eq!(error["error"], "invalid_arguments");
     assert_eq!(error["executed"], false);
     assert_eq!(error["tool"], "memory_propose");
     assert!(!text.contains("private-note"));
@@ -880,15 +880,15 @@ async fn call_room_tool(
         return text_result(RoomReply::unavailable());
     };
     let operation = match tools.parse(name, &params["arguments"]) {
-        Ok(operation) => operation,
-        Err(hagency_runtime::room_tools::Error::Malformed) => {
+        Ok(hagency_runtime::room_tools::RoomOperation::Invalid{reason,..}) => {
             // Only an advertised tool can be malformed. Report the published
             // contract without echoing input or allocating a delivery identity.
             let Some(definition) = tools.definitions().into_iter().find(|d| d["name"] == name) else {
                 return text_result(RoomReply::unavailable());
             };
             let error = json!({
-                "error": "invalid_room_tool_arguments",
+                "error": "invalid_arguments",
+                "reason":reason,
                 "executed": false,
                 "tool": name,
                 "description": definition["description"],
@@ -899,7 +899,8 @@ async fn call_room_tool(
                 "content": [{"type": "text", "text": error.to_string()}]
             });
         }
-        Err(hagency_runtime::room_tools::Error::Unsupported) => {
+        Ok(operation)=>operation,
+        Err(_) => {
             return text_result(RoomReply::unavailable());
         }
     };

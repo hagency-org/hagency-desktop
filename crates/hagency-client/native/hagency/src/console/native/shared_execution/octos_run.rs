@@ -175,8 +175,8 @@ async fn work(
         super::files::Files::for_workspace(&live.io, &b, &work, &workspace, launch.policy.tools(), Some(&input)).await
     }).await?;
     let room_tools = history.as_ref().map(|_| if files.is_some() {
-        hagency_runtime::room_tools::RoomTools::history_and_files()
-    } else { hagency_runtime::room_tools::RoomTools::history() });
+        hagency_runtime::room_tools::RoomTools::history_and_files().with_shared_reads()
+    } else { hagency_runtime::room_tools::RoomTools::history().with_shared_reads() });
     let call = active.intake_unrenewed(cancel, async {
         let (_, proof, _) = live.proof().await?;
         live.registry.prepare_shared_input_call(proof, work.clone(), input.clone()).await.map_err(store)

@@ -498,9 +498,9 @@ async fn work(
         .await?;
     let room_tools = history.as_ref().map(|_| {
         if files.is_some() {
-            hagency_runtime::room_tools::RoomTools::history_and_files()
+            hagency_runtime::room_tools::RoomTools::history_and_files().with_shared_reads()
         } else {
-            hagency_runtime::room_tools::RoomTools::history()
+            hagency_runtime::room_tools::RoomTools::history().with_shared_reads()
         }
     });
     // ACP setup can outlast an activity epoch, especially on a cold launch.

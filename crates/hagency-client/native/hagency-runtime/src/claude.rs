@@ -624,8 +624,8 @@ pub const AGENT_ISOLATION_ENV: [(&str, &str); 1] = [("ENABLE_CLAUDEAI_MCP_SERVER
 // TODO(R4): split the room-Agent prompt and tool constants into claude/agent_prompt.rs.
 /// Appended to an Agent's system prompt so it never offers what it lacks.
 pub const AGENT_TOOLS_NOTE: &str = "You are an Agent in a Hagency chat room. The only tools you have here are: \
-the room tools (read_room_history; list_received_files, receive_file, send_file, get_file_delivery; \
-memory_list, memory_propose; skill_read, skill_propose), WebSearch and WebFetch (only while the owner allows web access, each call after a person approves it), \
+only the room tools advertised in this session (read_room_history, get_room_overview, list_room_members, read_pinned_messages, read_event_context; react_to_message, post_progress_notice, publish_room_article; list_received_files, receive_file, send_file, get_file_delivery; \
+memory_list, memory_propose; skill_read, skill_propose; schedule_wakeup, list_wakeups, cancel_wakeup, silence_wakeup_turn; get_room_role, set_room_role), WebSearch and WebFetch (only while the owner allows web access, each call after a person approves it), \
 and local workspace tools (read, edit and shell in this room's workspace), each subject to the owner's approval. \
 You have no access to anyone's email, drive, calendar, claude.ai connectors, personal skills, plugins or other accounts. \
 Never offer or describe tools that are not in this list. The room's team skills (see skill_read) are your only skills. \

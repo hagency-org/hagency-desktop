@@ -61,7 +61,7 @@ fn levels(user: &str, level: i64) -> PowerLevels {
     PowerLevels { users: [(user.to_string(), level)].into(), ..Default::default() }
 }
 fn propose_op(text: &str) -> MemoryOperation {
-    MemoryOperation::Propose { text: text.into(), reason: "said twice".into() }
+    MemoryOperation::Propose { replaces_id:None,archive:false,text: text.into(), reason: "said twice".into() }
 }
 
 #[tokio::test]
@@ -183,7 +183,7 @@ async fn undecryptable_events_are_counted_not_guessed() {
 }
 
 /// The Agent device has no code path that writes room state or memory events:
-/// the only raw send in owned_runtime is `m.room.message`.
+/// raw sends are limited to messages and the scoped reaction endpoint.
 #[test]
 fn agent_device_source_never_writes_state_or_memory_events() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/console/owned_runtime");
@@ -200,7 +200,10 @@ fn agent_device_source_never_writes_state_or_memory_events() {
                 }
                 for (at, _) in text.match_indices("send_raw(") {
                     let after = text[at + "send_raw(".len()..].trim_start();
-                    assert!(after.starts_with("\"m.room.message\""), "{} sends a raw event other than a message", path.display());
+                    let reaction = path.ends_with("e2ee/awareness.rs")
+                        && after.starts_with("\"m.reaction\",");
+                    assert!(after.starts_with("\"m.room.message\",") || reaction,
+                        "{} sends an unexpected raw event", path.display());
                 }
             }
         }

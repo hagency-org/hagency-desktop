@@ -1,7 +1,7 @@
 //! Codex envelope adapter for the common host-bound room file operations.
 use super::{Error, valid_id};
 use crate::codex::RequestId;
-use serde_json::{Value, json};
+use serde_json::Value;
 pub use crate::room_tools::{RoomFileOperation, ROOM_FILE_TOOLS, ROOM_FILE_RESULT_BYTES};
 
 #[derive(Clone)]
@@ -27,10 +27,13 @@ impl RoomFileCall {
             .to_owned();
         valid_id(&thread)?;
         valid_id(&turn)?;
-        let operation: RoomFileOperation =
-            serde_json::from_value(json!({"tool":params["tool"],"arguments":params["arguments"]}))
-                .map_err(|_| Error::Malformed)?;
-        operation.validate().map_err(|_| Error::Malformed)?;
+        use crate::room_tools::{RoomTools,RoomOperation};
+        let name=params["tool"].as_str().ok_or(Error::Malformed)?;
+        let operation=match RoomTools::history_and_files().parse(name,&params["arguments"]){
+            Ok(RoomOperation::Invalid{tool,reason})=>RoomFileOperation::Invalid{tool:ROOM_FILE_TOOLS.iter().position(|n|*n==tool).ok_or(Error::Malformed)?,reason},
+            Ok(RoomOperation::File(op))=>op,
+            _=>return Err(Error::UnsupportedRequest),
+        };
         Ok(Self {
             id,
             thread,

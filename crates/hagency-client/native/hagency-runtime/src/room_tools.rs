@@ -1,5 +1,9 @@
 //! Provider-neutral Matrix room tool data. These values grant no access. The
 //! host supplies the immutable room, requester, workspace and current dispatch.
+mod awareness;
+mod post;
+pub use post::Post;
+pub use awareness::Awareness;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -23,7 +27,9 @@ pub const ROOM_FILE_RESULT_BYTES: usize = 12 * 1024;
 
 /// Timers the host keeps for a conversation (ADR 0013). They do not depend
 /// on the native process that set them.
-pub const ROOM_TIMER_TOOLS: [&str; 3] = ["schedule_wakeup", "list_wakeups", "cancel_wakeup"];
+pub const ROOM_TIMER_TOOLS: [&str; 4] = ["schedule_wakeup", "list_wakeups", "cancel_wakeup","silence_wakeup_turn"];
+// Eight 2,000-byte notes, including worst-case JSON escaping and metadata.
+pub const ROOM_REPLY_BYTES:usize=112*1024;
 pub const TIMER_MIN_DELAY_SECS: u64 = 10;
 pub const TIMER_MIN_REPEAT_SECS: u64 = 60;
 pub const TIMER_MAX_SECS: u64 = 30 * 24 * 3600;
@@ -35,7 +41,12 @@ pub enum RoomTimerOperation {
         delay_seconds: u64,
         note: String,
         repeat_seconds: Option<u64>,
+        at_iso8601:Option<String>,
+        cron:Option<String>,
+        timezone:Option<String>,
+        replace_wakeup_id:Option<String>,
     },
+    Silence {reason:String},
     ListWakeups {},
     CancelWakeup {
         wakeup_id: String,
@@ -52,6 +63,7 @@ impl RoomTimerOperation {
     pub fn name(&self) -> &'static str {
         match self {
             Self::ScheduleWakeup { .. } => ROOM_TIMER_TOOLS[0],
+            Self::Silence{..}=>ROOM_TIMER_TOOLS[3],
             Self::ListWakeups {} => ROOM_TIMER_TOOLS[1],
             Self::CancelWakeup { .. } => ROOM_TIMER_TOOLS[2],
             Self::Invalid { tool, .. } => tool,
@@ -82,14 +94,28 @@ impl RoomTimerOperation {
         };
         let only = |names: &[&str]| fields.keys().all(|key| names.contains(&key.as_str()));
         if tool == ROOM_TIMER_TOOLS[0] {
-            if !only(&["delay_seconds", "note", "repeat_seconds"]) {
+            if !only(&["delay_seconds", "note", "repeat_seconds","at_iso8601","timezone","cron","replace_wakeup_id"]) {
                 return Err(TIMER_FIELDS_HINT);
             }
-            let delay_seconds = fields
+            let field=|key:&str|match &arguments[key] {
+                Value::Null=>Ok(None),
+                Value::String(s) if !s.trim().is_empty() && s.len()<=128 && !s.contains(char::is_control)=>Ok(Some(s.clone())),
+                _=>Err("Optional time and replacement fields must be nonempty strings up to 128 bytes or null")
+            };
+            let at_iso8601=field("at_iso8601")?;
+            let cron=field("cron")?;
+            let timezone=field("timezone")?;
+            let replace_wakeup_id=field("replace_wakeup_id")?;
+            if replace_wakeup_id.as_ref().is_some_and(|v|!v.starts_with("wk_") || v.len()>64 || !v.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'_')) {return Err(TIMER_ID_HINT);}
+            let wall=at_iso8601.is_some() || cron.is_some();
+            if (wall && !arguments["delay_seconds"].is_null()) || (at_iso8601.is_some() && cron.is_some()) || (!wall && timezone.is_some()){
+                return Err("Choose exactly one of delay_seconds, at_iso8601 or cron. timezone applies only to wall time")
+            }
+            let delay_seconds = if wall {0} else {fields
                 .get("delay_seconds")
                 .and_then(seconds)
                 .filter(|delay| (TIMER_MIN_DELAY_SECS..=TIMER_MAX_SECS).contains(delay))
-                .ok_or(TIMER_DELAY_HINT)?;
+                .ok_or(TIMER_DELAY_HINT)?};
             let note = fields
                 .get("note")
                 .and_then(Value::as_str)
@@ -108,8 +134,13 @@ impl RoomTimerOperation {
                     _ => return Err(TIMER_REPEAT_HINT),
                 },
             };
-            Ok(Self::ScheduleWakeup { delay_seconds, note: note.to_owned(), repeat_seconds })
+            if wall && repeat_seconds.is_some(){return Err("repeat_seconds is only for delay_seconds")}
+            Ok(Self::ScheduleWakeup { delay_seconds, note: note.to_owned(), repeat_seconds,at_iso8601,cron,timezone,replace_wakeup_id })
+        } else if tool==ROOM_TIMER_TOOLS[3]{
+            let reason=arguments["reason"].as_str().filter(|v|only(&["reason"]) && !v.trim().is_empty() && v.len()<=300 && !v.contains('\0')).ok_or("Provide only reason (1..300 bytes)")?;
+            Ok(Self::Silence{reason:reason.to_owned()})
         } else if tool == ROOM_TIMER_TOOLS[1] {
+            if !fields.is_empty() { return Err("list_wakeups takes no arguments"); }
             Ok(Self::ListWakeups {})
         } else {
             let wakeup_id = fields
@@ -126,8 +157,7 @@ impl RoomTimerOperation {
         }
     }
 }
-const TIMER_FIELDS_HINT: &str = "schedule_wakeup takes only delay_seconds, note and \
-    repeat_seconds; the timer is always for this chat";
+const TIMER_FIELDS_HINT: &str = "schedule_wakeup takes only delay_seconds, note, repeat_seconds, at_iso8601, cron, timezone and replace_wakeup_id; the timer is always for this chat";
 const TIMER_DELAY_HINT: &str =
     "delay_seconds must be a whole number of seconds from 10 to 2592000 (30 days)";
 const TIMER_NOTE_HINT: &str = "note must be text of 1 to 2000 bytes";
@@ -178,6 +208,7 @@ impl RoomRoleOperation {
             _ => return Err("the arguments must be a JSON object"),
         };
         if tool == ROOM_ROLE_TOOLS[1] {
+            if !fields.is_empty() { return Err("get_room_role takes no arguments"); }
             return Ok(Self::Get {});
         }
         if !fields.keys().all(|key| key == "role") {
@@ -210,6 +241,8 @@ pub fn host_kept(name: &str) -> bool {
     deny_unknown_fields
 )]
 pub enum RoomFileOperation {
+    #[serde(skip)]
+    Invalid { tool: usize, reason: String },
     ListReceivedFiles {
         #[serde(default)]
         after: usize,
@@ -237,6 +270,7 @@ fn page_size() -> usize {
 impl RoomFileOperation {
     pub fn name(&self) -> &'static str {
         match self {
+            Self::Invalid { tool, .. } => ROOM_FILE_TOOLS[*tool],
             Self::ListReceivedFiles { .. } => ROOM_FILE_TOOLS[0],
             Self::ReceiveFile { .. } => ROOM_FILE_TOOLS[1],
             Self::SendFile { .. } => ROOM_FILE_TOOLS[2],
@@ -245,11 +279,12 @@ impl RoomFileOperation {
     }
     pub fn validate(&self) -> Result<(), Error> {
         fn text(v: &str, max: usize) -> bool {
-            !v.is_empty() && v.len() <= max && !v.chars().any(char::is_control)
+            !v.trim().is_empty() && v.len() <= max && !v.chars().any(char::is_control)
         }
         let valid = match self {
+            Self::Invalid { .. } => false,
             Self::ListReceivedFiles { after, limit } => *after <= 64 && (1..=16).contains(limit),
-            Self::ReceiveFile { event_id } => event_id.starts_with('$') && text(event_id, 255),
+            Self::ReceiveFile { event_id } => event_id.len() > 1 && event_id.starts_with('$') && !event_id.contains(char::is_whitespace) && text(event_id, 255),
             Self::SendFile {
                 call_id,
                 path,
@@ -258,6 +293,7 @@ impl RoomFileOperation {
             } => {
                 text(call_id, 128)
                     && text(path, 4096)
+                    && !path.contains(['\\', ':']) && path.split('/').all(|p| !matches!(p, "" | "." | ".."))
                     && filename.as_ref().is_none_or(|v| text(v, 255))
                     && caption
                         .as_ref()
@@ -274,6 +310,7 @@ impl RoomFileOperation {
 /// Host-selected definitions, never configuration supplied by the model.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RoomTools {
+    shared_reads: bool,
     files: bool,
     timers: bool,
     roles: bool,
@@ -282,10 +319,10 @@ pub struct RoomTools {
 }
 impl RoomTools {
     pub fn history() -> Self {
-        Self { files: false, timers: false, roles: false, memory: false, skills: false }
+        Self { shared_reads: false, files: false, timers: false, roles: false, memory: false, skills: false }
     }
     pub fn history_and_files() -> Self {
-        Self { files: true, timers: false, roles: false, memory: false, skills: false }
+        Self { shared_reads: false, files: true, timers: false, roles: false, memory: false, skills: false }
     }
     /// Also the conversation's timers. Only a host that keeps and fires them
     /// offers these: an owner's own computer, for the owner's local Agents.
@@ -306,11 +343,15 @@ impl RoomTools {
     pub fn with_skills(self) -> Self {
         Self { skills: true, ..self }
     }
+    pub fn with_shared_reads(self) -> Self {
+        Self { shared_reads: true, ..self }
+    }
     /// Every tool of a personal Agent's session. Its turns and its timer
     /// wakeups open the same retained session, so both use this one set: a
     /// session opened with a different set is replaced as "room tools changed".
     pub fn personal() -> Self {
         Self::history_and_files()
+            .with_shared_reads()
             .with_timers()
             .with_roles()
             .with_memory()
@@ -333,10 +374,37 @@ impl RoomTools {
         if self.skills {
             definitions.extend(crate::room_skills::definitions());
         }
+        if self.shared_reads {
+            if !self.memory { definitions.push(crate::room_memory::definitions().remove(0)); }
+            if !self.skills { definitions.push(crate::room_skills::definitions().remove(0)); }
+            definitions.extend(awareness::definitions());
+            if self.files { definitions.extend(post::definitions()); }
+        }
+        for d in &mut definitions {
+            let name = d["name"].as_str().unwrap();
+            let read = matches!(name, ROOM_HISTORY_TOOL | "list_received_files" | "get_file_delivery" |
+                "list_wakeups" | "get_room_role" | "memory_list" | "skill_read") || awareness::TOOLS.contains(&name);
+            let idempotent = read || matches!(name, "receive_file" | "send_file" | "cancel_wakeup" |
+                "set_room_role" | "memory_propose" | "skill_propose" | "react_to_message" | "publish_room_article" | "silence_wakeup_turn");
+            d["annotations"] = json!({"readOnlyHint":read,"destructiveHint":matches!(name,"cancel_wakeup"|"set_room_role"),"idempotentHint":idempotent});
+        }
         definitions
     }
     pub fn parse(self, name: &str, arguments: &Value) -> Result<RoomOperation, Error> {
-        if name == ROOM_HISTORY_TOOL {
+        match self.parse_checked(name, arguments) {
+            Err(Error::Malformed) => {
+                let tool = shared_names().chain(ROOM_FILE_TOOLS).chain(["memory_propose","skill_propose"])
+                    .find(|n| *n == name).ok_or(Error::Unsupported)?;
+                let schema = self.definitions().into_iter().find(|d| d["name"] == name).ok_or(Error::Unsupported)?;
+                Ok(RoomOperation::Invalid { tool, reason: format!("Use only these fields and bounds (lengths in bytes), omit empty cursors, and use relative workspace paths without traversal: {}", schema["inputSchema"]) })
+            }
+            other => other,
+        }
+    }
+    fn parse_checked(self, name: &str, arguments: &Value) -> Result<RoomOperation, Error> {
+        if self.shared_reads && self.files && post::TOOLS.contains(&name){
+            post::parse(name,arguments).map(RoomOperation::Post)
+        } else if name == ROOM_HISTORY_TOOL {
             Ok(RoomOperation::History {
                 cursor: history_cursor(arguments)?,
             })
@@ -354,9 +422,11 @@ impl RoomTools {
             && self.roles
         {
             Ok(RoomOperation::Role(RoomRoleOperation::read(tool, arguments)))
-        } else if self.memory && crate::room_memory::is_memory_tool(name) {
+        } else if self.shared_reads && awareness::TOOLS.contains(&name) {
+            Awareness::parse(name, arguments).map(RoomOperation::Awareness)
+        } else if (self.memory || self.shared_reads && name == "memory_list") && crate::room_memory::is_memory_tool(name) {
             crate::room_memory::parse(name, arguments).map(RoomOperation::Memory)
-        } else if self.skills && crate::room_skills::is_skill_tool(name) {
+        } else if (self.skills || self.shared_reads && name == "skill_read") && crate::room_skills::is_skill_tool(name) {
             crate::room_skills::parse(name, arguments).map(RoomOperation::Skill)
         } else {
             Err(Error::Unsupported)
@@ -365,6 +435,9 @@ impl RoomTools {
 }
 #[derive(Clone)]
 pub enum RoomOperation {
+    Invalid { tool: &'static str, reason: String },
+    Awareness(Awareness),
+    Post(Post),
     History { cursor: Option<String> },
     File(RoomFileOperation),
     Timer(RoomTimerOperation),
@@ -375,6 +448,9 @@ pub enum RoomOperation {
 impl RoomOperation {
     pub fn name(&self) -> &'static str {
         match self {
+            Self::Invalid { tool, .. } => tool,
+            Self::Awareness(op) => op.name(),
+            Self::Post(op)=>op.name(),
             Self::History { .. } => ROOM_HISTORY_TOOL,
             Self::File(operation) => operation.name(),
             Self::Timer(operation) => operation.name(),
@@ -384,6 +460,9 @@ impl RoomOperation {
         }
     }
 }
+pub fn shared_names() -> impl Iterator<Item=&'static str> {
+    [ROOM_HISTORY_TOOL,"memory_list","skill_read"].into_iter().chain(awareness::TOOLS).chain(post::TOOLS)
+}
 pub(crate) fn history_cursor(arguments: &Value) -> Result<Option<String>, Error> {
     let args = arguments.as_object().ok_or(Error::Malformed)?;
     if args.keys().any(|key| key != "cursor") {
@@ -391,7 +470,7 @@ pub(crate) fn history_cursor(arguments: &Value) -> Result<Option<String>, Error>
     }
     match args.get("cursor") {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) if s.len() <= 128 && !s.is_empty() => Ok(Some(s.clone())),
+        Some(Value::String(s)) if s.len() <= 128 && !s.trim().is_empty() && !s.chars().any(char::is_control) => Ok(Some(s.clone())),
         _ => Err(Error::Malformed),
     }
 }
@@ -415,9 +494,10 @@ pub(crate) fn file_definitions() -> Vec<Value> {
 
 pub(crate) fn timer_definitions() -> Vec<Value> {
     vec![
-        json!({"name":"schedule_wakeup","description":"Set a timer for THIS chat. When it is due you run again by yourself with your note as the instruction, and what you answer then is posted to this chat as your own message; nobody has to send you anything. Use it whenever you are asked to do, check or report something later, or on a schedule (repeat_seconds, until you cancel it). Do not wait inside a turn with sleep or a waiting command: set the timer, say that you did, and end your answer. Write the note so that it is enough on its own: what to do and what to answer. The host keeps the timer, so it survives a restart of the Agent. At most 8 timers per chat.","inputSchema":{"type":"object","properties":{"delay_seconds":{"type":"integer","minimum":TIMER_MIN_DELAY_SECS,"maximum":TIMER_MAX_SECS,"description":"Seconds from now until the timer fires."},"note":{"type":"string","minLength":1,"maxLength":TIMER_NOTE_BYTES,"description":"Your instruction to yourself for when it fires."},"repeat_seconds":{"type":"integer","maximum":TIMER_MAX_SECS,"description":"Fire again every this many seconds (60 or more) after the first time, for at most a week or 200 times. Leave out, or give 0, for a timer that fires once."}},"required":["delay_seconds","note"],"additionalProperties":false}}),
+        json!({"name":"schedule_wakeup","description":"Set a timer for THIS chat. Choose one of delay_seconds, at_iso8601 (offset or IANA timezone) or five-field cron (minute hour day month weekday, IANA timezone defaults to UTC, until cancelled). Replace a timer atomically with replace_wakeup_id. When it is due you run again by yourself with your note as the instruction, and what you answer then is posted to this chat as your own message; nobody has to send you anything. Use it whenever you are asked to do, check or report something later, or on a schedule (repeat_seconds, until you cancel it). Do not wait inside a turn with sleep or a waiting command: set the timer, say that you did, and end your answer. Write the note so that it is enough on its own: what to do and what to answer. The host keeps the timer, so it survives a restart of the Agent. At most 8 timers per chat.","inputSchema":{"type":"object","properties":{"replace_wakeup_id":{"type":["string","null"],"maxLength":64},"at_iso8601":{"type":["string","null"],"maxLength":128},"cron":{"type":["string","null"],"maxLength":128},"timezone":{"type":["string","null"],"maxLength":128},"delay_seconds":{"type":["integer","null"],"minimum":TIMER_MIN_DELAY_SECS,"maximum":TIMER_MAX_SECS,"description":"Seconds from now until the timer fires."},"note":{"type":"string","minLength":1,"maxLength":TIMER_NOTE_BYTES,"description":"Your instruction to yourself for when it fires."},"repeat_seconds":{"type":"integer","maximum":TIMER_MAX_SECS,"description":"Fire again every this many seconds (60 or more) after the first time, for at most a week or 200 times. Leave out, or give 0, for a timer that fires once."}},"required":["note"],"additionalProperties":false}}),
         json!({"name":"list_wakeups","description":"List the timers of this chat that are still set: id, due time, note and repeat interval.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"cancel_wakeup","description":"Remove one timer of this chat by the id schedule_wakeup or list_wakeups returned. A repeating timer stops for good.","inputSchema":{"type":"object","properties":{"wakeup_id":{"type":"string","maxLength":64}},"required":["wakeup_id"],"additionalProperties":false}}),
+        json!({"name":"silence_wakeup_turn","description":"On a self-started turn only, suppress the final room report. Earlier explicit sends remain visible.","inputSchema":{"type":"object","properties":{"reason":{"type":"string","minLength":1,"maxLength":300}},"required":["reason"],"additionalProperties":false}}),
     ]
 }
 
