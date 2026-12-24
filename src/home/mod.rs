@@ -1,5 +1,7 @@
 use makepad_widgets::ScriptVm;
 
+pub(crate) mod agent_service;
+pub(crate) mod agent_typing;
 pub mod mobile;
 pub mod mobile_chat_info;
 pub mod room_memory;
@@ -30,6 +32,7 @@ pub mod tombstone_footer;
 pub mod loading_pane;
 pub mod location_preview;
 pub mod main_desktop_ui;
+mod poll_card;
 pub mod room_screen;
 pub(crate) mod thread_root_reactions;
 pub mod agent_runtime_notice;
@@ -104,6 +107,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     shared_permission_notice::script_mod(vm);
     // The hover toolbar is used by RoomScreen's DSL, so it must exist first.
     room_screen::hover_toolbar::script_mod(vm);
+    poll_card::script_mod(vm);
     room_screen::script_mod(vm);
     navigation_tab_bar::account_bar_script_mod(vm);
     room_filter_bubbles::script_mod(vm);

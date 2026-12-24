@@ -212,8 +212,17 @@ pub async fn space_service_loop(client: Client) -> anyhow::Result<()> {
     // Start every loop from an empty spaces bar, so a session with no spaces
     // never shows the spaces of an earlier one.
     enqueue_spaces_list_update(SpacesListUpdate::ClearSpaces);
+    enqueue_rooms_list_update(RoomsListUpdate::ClearSpaceNames);
     for space in &initial_spaces {
         add_new_space(space, &client);
+        if is_still_in_space(space) {
+            let sender = get_or_spawn_space_room_list(
+                &mut space_room_list_tasks,
+                &space.room_id,
+                &ParentChain::new(),
+            ).await;
+            let _ = sender.send(SpaceRoomListRequest::GetChildren);
+        }
     }
     let mut all_joined_spaces: Vector<SpaceRoom> = initial_spaces;
     if LOG_SPACE_SERVICE_DIFFS { log!("space_service: initial set: {all_joined_spaces:?}"); }
@@ -485,6 +494,18 @@ pub async fn space_service_loop(client: Client) -> anyhow::Result<()> {
                         let _ = task.sender.send(SpaceRoomListRequest::ResubscribeSubspaces);
                     }
                 }
+                let added: Vec<OwnedRoomId> = all_joined_spaces.iter()
+                    .filter(|s| is_still_in_space(s) && !known_space_ids.contains(&s.room_id))
+                    .map(|s| s.room_id.clone())
+                    .collect();
+                for space_id in &added {
+                    let sender = get_or_spawn_space_room_list(
+                        &mut space_room_list_tasks,
+                        space_id,
+                        &ParentChain::new(),
+                    ).await;
+                    let _ = sender.send(SpaceRoomListRequest::GetChildren);
+                }
                 known_space_ids = all_joined_spaces.iter()
                     .filter(|s| is_still_in_space(s))
                     .map(|s| s.room_id.clone())
@@ -521,6 +542,10 @@ fn add_new_space(space: &SpaceRoom, client: &Client) {
     // If this space was renamed since the last time we received it,
     // Rinx might be showing an out-of-date name, so broadcast the new name.
     Cx::post_action(AppStateAction::RoomNameUpdated(jsi.space_name_id.clone()));
+    enqueue_rooms_list_update(RoomsListUpdate::UpsertSpaceName {
+        space_id: space.room_id.clone(),
+        name: space.display_name.clone(),
+    });
     enqueue_spaces_list_update(SpacesListUpdate::AddJoinedSpace(jsi));
 
     // now that we've enqueued the `AddJoinedSpace` update, we can fetch its avatar.
@@ -660,6 +685,10 @@ async fn update_space(
 
         if old_space.display_name != new_space.display_name {
             log!("Updating space {} name: {:?} --> {:?}", new_space_id, old_space.display_name, new_space.display_name);
+            enqueue_rooms_list_update(RoomsListUpdate::UpsertSpaceName {
+                space_id: new_space_id.clone(),
+                name: new_space.display_name.clone(),
+            });
             enqueue_spaces_list_update(SpacesListUpdate::UpdateSpaceName {
                 space_id: new_space_id.clone(),
                 new_space_name: new_space.display_name.clone(),
@@ -748,6 +777,9 @@ async fn update_space(
 
 /// Invoked when the space service has received an update to remove an existing space.
 fn remove_space(space: &SpaceRoom) {
+    enqueue_rooms_list_update(RoomsListUpdate::RemoveSpaceName {
+        space_id: space.room_id.clone(),
+    });
     enqueue_spaces_list_update(SpacesListUpdate::RemoveSpace {
         space_id: space.room_id.clone(),
         new_state: space.state,
@@ -927,6 +959,12 @@ async fn space_room_list_loop(
                 && latest_space_details.as_ref() != Some(&new_details)
             {
                 latest_space_details = Some(new_details.clone());
+                if !new_details.display_name.trim().is_empty() {
+                    enqueue_rooms_list_update(RoomsListUpdate::UpsertSpaceName {
+                        space_id: new_details.room_id.clone(),
+                        name: new_details.display_name.clone(),
+                    });
+                }
                 Cx::post_action(SpaceRoomListAction::SpaceDetails(new_details));
             }
         }
@@ -1021,6 +1059,12 @@ fn handle_subspaces<'a>(
     request_sender: &UnboundedSender<SpaceRequest>,
 ) {
     for sr in changed_space_rooms.filter(|&sr| sr.is_space()) {        
+        if !sr.display_name.trim().is_empty() {
+            enqueue_rooms_list_update(RoomsListUpdate::UpsertSpaceName {
+                space_id: sr.room_id.clone(),
+                name: sr.display_name.clone(),
+            });
+        }
         if known_subspaces.contains(&sr.room_id) {
             continue;
         }

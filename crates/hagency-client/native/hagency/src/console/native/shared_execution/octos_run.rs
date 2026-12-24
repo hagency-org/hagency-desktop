@@ -187,6 +187,7 @@ async fn work(
         room: work.room_id.clone(), requester: work.requester_mxid.clone(), thread: work.thread_root.clone(),
     };
     let (message_bound, _, _) = live.proof().await?;
+    let typing_device = super::e2ee::typing_device(&live.io, &message_bound, &work);
     let message_root = super::e2ee::message_root(&live.io, &message_bound, &work.assignment_id)?;
     let mut matrix = Matrix::new(live.clone(), work.clone(), scope.clone(), &call_id, &message_root, history, files)?;
     let stream = matrix.controls.claim(&scope, &work.id, &call_id).map_err(|_| invalid())?;
@@ -211,9 +212,10 @@ async fn work(
             let native = octos_turn::run(process, launch.profile_id(), &session, workspace, &id,
                 &scope, &work.id, &text, &queue, Some(started), Some(stream), room_tools, &mut host, &mut capture);
             tokio::pin!(native);
+            let mut _typing = None;
             let mut start_seen = false;
             loop { tokio::select! { biased;
-                value=&mut began, if !start_seen => { start_seen=true; if value.is_ok() { turn.started(); } },
+                value=&mut began, if !start_seen => { start_seen=true; if value.is_ok() { turn.started(); _typing = typing_device.as_ref().and_then(|d| d.typing(&work.room_id)); } },
                 result=&mut native => return result.map_err(|error| {
                     // The cause is a protocol label or an I/O error; it carries no message text.
                     tracing::warn!(%error, "Shared Octos turn ended with an error");

@@ -798,6 +798,7 @@ impl MatchEvent for App {
                     self.ui.modal(cx, ids!(logout_confirm_modal)).close(cx);
                     self.ui.login_screen(cx, ids!(login_screen_view.login_screen)).reset_after_login_success(cx);
                     self.update_login_visibility(cx);
+                    cx.action(LoginAction::AccountPickerReady);
                     self.ui.redraw(cx);
                     continue;
                 }
@@ -1678,6 +1679,8 @@ impl App {
                 .caption_tab_bar(cx, ids!(caption_tab_bar))
                 .set_tabs(cx, &self.caption_tabs_snapshot);
         }
+        // Retire any pending discovery and account-switch status along with the old session.
+        self.ui.login_screen(cx, ids!(login_screen_view.login_screen)).reset_after_login_success(cx);
         self.app_state.clear_for_session_end();
         self.app_state.app_prefs.broadcast_all(cx);
         self.replace_session_views(cx);
@@ -3280,7 +3283,7 @@ mod session_state_tests {
             assert!(!app.ui.view(&cx, ids!(login_screen_view)).visible());
             AppMain::handle_event(&mut app, &mut cx, &Event::Actions(follow_up));
 
-            // 3. Logout clears session state and returns to the login screen without AccountPickerReady.
+            // 3. Logout resets the picker before the next discovery action is delivered.
             let barrier = std::sync::Arc::new(tokio::sync::Notify::new());
             let clear = cx.capture_actions(|cx| {
                 cx.action(LogoutAction::ClearAppState { on_clear_appstate: barrier.clone() });
@@ -3298,7 +3301,7 @@ mod session_state_tests {
             assert!(!login.modal(&cx, ids!(login_status_modal)).is_open());
             assert!(login.text_input(&cx, ids!(user_id_input)).text().is_empty());
             assert!(login.text_input(&cx, ids!(password_input)).text().is_empty());
-            assert!(login.text_input(&cx, ids!(homeserver_input)).text().is_empty());
+            assert_eq!(login.text_input(&cx, ids!(homeserver_input)).text(), crate::login::login_screen::DEFAULT_HAGENCY_SERVER);
             assert!(login.button(&cx, ids!(continue_server_button)).borrow().unwrap().enabled());
 
             // 4. Switching servers in the dropdown must keep Continue enabled.

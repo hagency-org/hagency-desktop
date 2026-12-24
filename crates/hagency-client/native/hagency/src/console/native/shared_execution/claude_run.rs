@@ -349,6 +349,7 @@ async fn work(
         thread: work.thread_root.clone(),
     };
     let (message_bound, _, _) = live.proof().await?;
+    let typing_device = super::e2ee::typing_device(&live.io, &message_bound, &work);
     let message_root = super::e2ee::message_root(&live.io, &message_bound, &work.assignment_id)?;
     let mut matrix = bridge::Matrix::new(
         live.clone(),
@@ -379,9 +380,10 @@ async fn work(
             native_polled.store(true, std::sync::atomic::Ordering::Relaxed);
             let native=claude_turn::run(process,&launch.profile,&scope,&work.id,&text,&queue,Some(started),Some(stream),&mut host,&mut capture);
             tokio::pin!(native);
-            let mut start_seen=false;
+            let mut _typing = None;
+            let mut start_seen = false;
             loop{tokio::select!{biased;
-                value=&mut began,if !start_seen=>{start_seen=true;if value.is_ok(){turn.started();}},
+                value=&mut began,if !start_seen=>{start_seen=true;if value.is_ok(){turn.started(); _typing = typing_device.as_ref().and_then(|d| d.typing(&work.room_id));}},
                 result=&mut native=>return result.map_err(|_|failure(409,"shared_execution_event_unknown")),
             }}
         };

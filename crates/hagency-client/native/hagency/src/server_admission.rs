@@ -13,6 +13,7 @@ pub struct ServerMetadata {
     pub capabilities: Vec<String>,
     pub homeserver: String,
     pub issuer: String,
+    pub service_mxid: Option<String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdmissionError {
@@ -157,6 +158,10 @@ pub fn validate_metadata(origin: &str, value: &Value) -> Result<ServerMetadata, 
         capabilities,
         homeserver: server.to_string(),
         issuer,
+        service_mxid: value["serverName"].as_str().and_then(|server| {
+            let expected = format!("@_hagency_service:{server}");
+            (value["serviceMxid"] == expected).then_some(expected)
+        }),
     })
 }
 fn transport_failure(stage: &'static str, error: &reqwest::Error) -> AdmissionError {
@@ -256,6 +261,17 @@ mod tests {
     fn metadata() -> Value {
         json!({"product":"hagency-server","version":"0.1.0","protocolVersion":3,"capabilities":["pasion-oauth","owner-agent-appservice-v1","global-agent-identity-v2","execution-device-v1","owner-direct-v1"],"homeserver":"https://hagency.test/","issuer":"https://hagency.test/auth/"})
     }
+    #[test]
+    fn discovery_only_exposes_the_declared_servers_exact_service() {
+        let mut value = metadata();
+        value["serverName"] = json!("example.org");
+        for id in ["@other:example.org", "@_hagency_service:foreign.org", "@_hagency_service:example.org"] {
+            value["serviceMxid"] = json!(id);
+            let metadata = validate_metadata("https://hagency.test/", &value).unwrap();
+            assert_eq!(metadata.service_mxid.as_deref(), (id=="@_hagency_service:example.org").then_some(id));
+        }
+    }
+
     #[test]
     fn ordinary_matrix_and_service_identity_alone_cannot_gain_admission() {
         for value in [

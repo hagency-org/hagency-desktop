@@ -19,6 +19,7 @@ pub trait FilterableRoom {
     fn canonical_alias(&self) -> Option<Cow<'_, RoomAliasId>>;
     fn alt_aliases(&self) -> Cow<'_, [OwnedRoomAliasId]>;
     fn tags(&self) -> &Tags;
+    fn parent_space_names(&self) -> &[String] { &[] }
     fn is_direct(&self) -> bool;
     fn is_invite(&self) -> bool { false }
     fn has_unreads(&self) -> bool { self.unread_mentions() > 0 || self.unread_messages() > 0 }
@@ -64,6 +65,10 @@ impl FilterableRoom for JoinedRoomInfo {
         &self.tags
     }
 
+    fn parent_space_names(&self) -> &[String] {
+        &self.parent_space_names
+    }
+
     fn is_direct(&self) -> bool {
         self.is_direct
     }
@@ -103,6 +108,10 @@ impl FilterableRoom for InvitedRoomInfo {
 
     fn tags(&self) -> &Tags {
         &EMPTY_TAGS
+    }
+
+    fn parent_space_names(&self) -> &[String] {
+        &self.parent_space_names
     }
 
     fn is_direct(&self) -> bool {
@@ -191,7 +200,8 @@ bitflags! {
         const RoomName  = 0b0000_0010;
         const RoomAlias = 0b0000_0100;
         const RoomTags  = 0b0000_1000;
-        const All       = Self::RoomId.bits() | Self::RoomName.bits() | Self::RoomAlias.bits() | Self::RoomTags.bits();
+        const SpaceName = 0b0001_0000;
+        const All       = Self::RoomId.bits() | Self::RoomName.bits() | Self::RoomAlias.bits() | Self::RoomTags.bits() | Self::SpaceName.bits();
     }
 }
 
@@ -243,6 +253,12 @@ impl RoomDisplayFilterBuilder {
         room.room_name()
             .to_lowercase()
             .contains(keywords)
+    }
+
+    fn matches_space_name(room: &dyn FilterableRoom, keywords: &str) -> bool {
+        room.parent_space_names()
+            .iter()
+            .any(|space| space.to_lowercase().contains(keywords))
     }
 
     fn matches_room_alias(room: &dyn FilterableRoom, keywords: &str) -> bool {
@@ -328,6 +344,11 @@ impl RoomDisplayFilterBuilder {
                 }
                 if criteria.contains(RoomFilterCriteria::RoomName)
                     && Self::matches_room_name(room, &keywords)
+                {
+                    return true;
+                }
+                if criteria.contains(RoomFilterCriteria::SpaceName)
+                    && Self::matches_space_name(room, &keywords)
                 {
                     return true;
                 }

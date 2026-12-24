@@ -1085,6 +1085,22 @@ impl WidgetMatchEvent for MainDesktopUI {
                 self.focus_or_create_tab(cx, selected);
                 self.view.dock(cx, ids!(dock)).item(tab).as_room_screen().jump_to_history_event(cx, event.clone());
             }
+            if let Some(super::room_context_menu::RoomContextMenuAction::OpenRoomSettings(room_name_id)) =
+                action.downcast_ref()
+            {
+                let selected = SelectedRoom::JoinedRoom {
+                    room_name_id: room_name_id.clone(),
+                };
+                let tab = selected.tab_id();
+                self.reveal_rooms(cx);
+                self.focus_or_create_tab(cx, selected);
+                self.view
+                    .dock(cx, ids!(dock))
+                    .item(tab)
+                    .as_room_screen()
+                    .open_room_settings(cx);
+                continue;
+            }
 
             if let Some(AppPreferencesAction::TabbedChatsChanged(tabbed)) = action.downcast_ref() {
                 // Before the first draw, the dock hasn't been loaded yet;

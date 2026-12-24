@@ -646,7 +646,7 @@ impl Service {
     pub fn identity_str(&self) -> &str {
         &self.0.identity
     }
-    fn check(&self) -> Result<(), String> {
+    pub(crate) fn check(&self) -> Result<(), String> {
         if PROCESS_CLOSING.load(std::sync::atomic::Ordering::Acquire)
             || self.0.retired.load(std::sync::atomic::Ordering::Acquire)
             || self.0.epoch != crate::account_session::epoch()
@@ -974,6 +974,7 @@ impl Service {
         // Only the owner's own Agent: checked before the Room is registered for
         // it, so inviting someone else's `_hagency_agt_*` account changes nothing.
         invited_agent(&self.execute(Command::RoomAgents).await?, user)?;
+        crate::home::agent_service::prepare(self, room).await?;
         let context = crate::home::room_registration::agents_for_room(self, room).await?;
         let command = invited_agent_command(&context, room, user)?;
         let Command::BindAgent {agent_id, ..} = &command else {unreachable!()};

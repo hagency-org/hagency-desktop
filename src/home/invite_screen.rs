@@ -978,6 +978,7 @@ mod tests {
             is_selected: false,
             is_direct: false,
             is_space,
+            parent_space_names: Vec::new(),
         });
     }
 

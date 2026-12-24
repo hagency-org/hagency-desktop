@@ -5,8 +5,6 @@ use matrix_sdk::ruma::OwnedUserId;
 use crate::{shared::popup_list::{enqueue_popup_notification, PopupKind}, tsp::{submit_tsp_request, tsp_state_ref, TspIdentityAction, TspRequest}};
 
 script_mod! {
-    link tsp_enabled
-
     use mod.prelude.widgets.*
     use mod.widgets.*
 
@@ -63,7 +61,7 @@ script_mod! {
                     padding: Inset{top: 10, bottom: 10, left: 12, right: 15}
                     draw_icon.svg: (ICON_CLOSE)
                     icon_walk: Walk{width: 22, height: 16, margin: Inset{left: -5, right: -3, top: 1, bottom: -1} }
-                    text: "Remove TSP Association"
+                    text: #(crate::i18n::tr("Remove TSP Association")) i18n_text: "Remove TSP Association"
                 }
             }
 
@@ -136,16 +134,14 @@ impl Widget for TspVerifyUser {
 impl MatchEvent for TspVerifyUser {
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         if self.view.button(cx, ids!(remove_tsp_association_button)).clicked(actions) {
-            enqueue_popup_notification(
-                "Removing a TSP association is not yet implemented",
-                PopupKind::Warning,
-                Some(5.0),
-            );
+            if let Some(user_id) = self.user_id.clone() {
+                submit_tsp_request(TspRequest::RemoveDidAssociation { user_id });
+            }
         }
 
         let verify_user_button = self.view.button(cx, ids!(verify_user_button));
         if verify_user_button.clicked(actions) {
-            let did_input = self.view.view(cx, ids!(tsp_did_input));
+            let did_input = self.view.text_input(cx, ids!(tsp_did_input));
             let did = did_input.text().trim().to_string();
             log!("verify_user_button was clicked. DID: {}", did);
             if did.is_empty() {
@@ -163,6 +159,18 @@ impl MatchEvent for TspVerifyUser {
 
         for action in actions {
             match action.downcast_ref() {
+                Some(TspIdentityAction::DidAssociationRemoved { user_id, result })
+                    if Some(user_id) == self.user_id.as_ref() =>
+                {
+                    self.show(cx, user_id.clone());
+                    self.redraw(cx);
+                    let (message, kind) = if result.is_ok() {
+                        (crate::i18n::tr("TSP association removed."), PopupKind::Success)
+                    } else {
+                        (crate::i18n::tr("Could not remove the TSP association."), PopupKind::Error)
+                    };
+                    enqueue_popup_notification(message, kind, Some(5.0));
+                }
                 Some(TspIdentityAction::SentDidAssociationRequest { user_id, .. })
                     if Some(user_id) == self.user_id.as_ref() =>
                 {
@@ -251,5 +259,35 @@ impl TspVerifyUserRef {
     pub fn show(&self, cx: &mut Cx, user_id: OwnedUserId) {
         let Some(mut inner) = self.borrow_mut() else { return };
         inner.show(cx, user_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removal_refreshes_only_the_selected_user() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut panel = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, {mod.widgets.TspVerifyUser {}});
+            let panel = TspVerifyUser::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            panel
+        });
+        let alice = matrix_sdk::ruma::owned_user_id!("@alice:example.org");
+        let bob = matrix_sdk::ruma::owned_user_id!("@bob:example.org");
+        panel.user_id = Some(alice.clone());
+        panel.verified_info = TspVerifiedInfo::Verified { did: "did:alice".into() };
+        panel.refresh_from_verified_info(&mut cx);
+        for (user_id, verified) in [(bob, true), (alice, false)] {
+            let actions = cx.capture_actions(|cx| cx.action(TspIdentityAction::DidAssociationRemoved { user_id, result: Ok(()) }));
+            panel.handle_actions(&mut cx, &actions);
+            assert_eq!(panel.view.view(&mut cx, ids!(verified_tsp)).visible(), verified);
+            assert_eq!(panel.view.view(&mut cx, ids!(unverified_tsp)).visible(), !verified);
+        }
     }
 }

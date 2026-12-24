@@ -745,3 +745,118 @@ mod tests {
         assert_eq!(shown(room, &[&known]), vec![known.clone()]);
     }
 }
+/// Optimistic addressing uses only joined Agents. Include invitees in the
+/// direct-chat check, even though they do not belong in the mention menu.
+#[derive(Default)]
+pub(crate) struct Outgoing {
+    agents: Vec<(OwnedUserId, String)>,
+    small: Option<Members>,
+}
+
+fn named(body: &str, agent: &UserId) -> bool {
+    body.split(|c: char| c.is_whitespace() || ",;!?()[]<>，。！？、；：「」".contains(c))
+        .map(|token| token.trim_end_matches('.'))
+        .any(|token| token == agent.as_str() || token.strip_prefix('@') == Some(agent.localpart()))
+}
+
+impl Outgoing {
+    pub fn from_room(
+        room: &matrix_sdk::ruma::RoomId,
+        members: &[matrix_sdk::room::RoomMember],
+    ) -> Self {
+        use matrix_sdk::ruma::events::room::member::MembershipState;
+        let mut out = Self::default();
+        if members.len() <= 3
+            && crate::sliding_sync::get_client()
+                .and_then(|c| c.get_room(room))
+                .is_some_and(|r| r.active_members_count() as usize <= members.len())
+        {
+            out.small = Some(Members {
+                joined: vec![],
+                invited: vec![],
+            });
+        }
+        for m in members {
+            let id = m.user_id();
+            if *m.membership() == MembershipState::Join {
+                if let Some(s) = &mut out.small {
+                    s.joined.push(id.to_owned());
+                }
+                if ::hagency::agent_questions::is_agent(id.as_str()) {
+                    out.agents.push((
+                        id.to_owned(),
+                        m.display_name().unwrap_or(id.localpart()).to_owned(),
+                    ));
+                }
+            } else if let Some(s) = &mut out.small {
+                s.invited.push(id.to_owned());
+            }
+        }
+        out
+    }
+
+    pub fn targets(
+        &self,
+        viewer: &UserId,
+        message: &matrix_sdk::ruma::events::room::message::RoomMessageEventContent,
+        reply: Option<&UserId>,
+        route: Option<&str>,
+    ) -> Vec<(String, String)> {
+        self.agents
+            .iter()
+            .filter(|(id, _)| {
+                id != viewer
+                    && (message
+                        .mentions
+                        .as_ref()
+                        .is_some_and(|m| m.user_ids.contains(id))
+                        || reply == Some(id.as_ref())
+                        || route == Some(id.as_str())
+                        || named(message.msgtype.body(), id)
+                        || self.small.as_ref().is_some_and(|m| direct(m, viewer, id)))
+            })
+            .map(|(id, name)| (id.to_string(), name.clone()))
+            .collect()
+    }
+}
+
+#[test]
+fn outgoing_targets_joined_agents_and_respects_invites() {
+    use matrix_sdk::ruma::{
+        user_id,
+        events::{Mentions, room::message::RoomMessageEventContent as Text},
+    };
+    let me = user_id!("@me:test");
+    let agent = user_id!("@_hagency_agt_a:test");
+    let mut out = Outgoing {
+        agents: vec![(agent.to_owned(), "Al".into())],
+        small: Some(Members {
+            joined: vec![me.to_owned(), agent.to_owned()],
+            invited: vec![user_id!("@_hagency_service:test").to_owned()],
+        }),
+    };
+    let msg = Text::text_plain("hi");
+    assert_eq!(out.targets(me, &msg, None, None).len(), 1);
+    out.small
+        .as_mut()
+        .unwrap()
+        .invited
+        .push(user_id!("@other:test").to_owned());
+    assert!(out.targets(me, &msg, None, None).is_empty());
+    assert!(
+        out.targets(me, &Text::text_plain("@_hagency_agt_a:foreign"), None, None)
+            .is_empty()
+    );
+    assert_eq!(
+        out.targets(me, &Text::text_plain("@_hagency_agt_a，hi"), None, None)
+            .len(),
+        1
+    );
+    assert_eq!(out.targets(me, &msg, Some(agent), None).len(), 1);
+    assert_eq!(out.targets(me, &msg, None, Some(agent.as_str())).len(), 1);
+    let mut msg = msg;
+    msg.mentions = Some(Mentions::with_user_ids([agent.to_owned()]));
+    assert_eq!(out.targets(me, &msg, None, None).len(), 1);
+    out.agents.clear();
+    assert!(out.targets(me, &msg, None, None).is_empty());
+}

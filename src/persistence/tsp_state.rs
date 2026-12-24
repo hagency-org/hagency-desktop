@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use makepad_widgets::*;
+use std::{fs, io::Write, path::Path};
 use matrix_sdk::ruma::OwnedUserId;
 use serde::{Deserialize, Serialize};
 use crate::{app_data_dir, tsp::TspWalletMetadata};
@@ -42,6 +42,7 @@ impl SavedTspState {
         !self.wallets.is_empty()
             || self.default_wallet.is_some()
             || self.default_vid.is_some()
+            || !self.associations.is_empty()
     }
 
     pub fn num_wallets(&self) -> usize {
@@ -64,17 +65,42 @@ pub async fn load_tsp_state() -> anyhow::Result<SavedTspState> {
         .map_err(anyhow::Error::msg)
 }
 
-/// Asynchronously save the current TSP state to persistent storage.
-pub async fn save_tsp_state_async(tsp_state: SavedTspState) -> anyhow::Result<()> {
-    let path = app_data_dir().join(TSP_STATE_FILE_NAME);
-    if tsp_state.has_content() {
-        tokio::fs::write(path, serde_json::to_string(&tsp_state)?).await?;
-    } else {
-        // If the TSP state is empty, we must delete the existing file
-        // such that we don't leave behind stale data.
-        // Ignore errors: if it doesn't exist or can't be removed, nothing we can do.
-        let _ = tokio::fs::remove_file(path).await;
+pub(crate) fn tsp_state_path() -> std::path::PathBuf {
+    app_data_dir().join(TSP_STATE_FILE_NAME)
+}
+
+/// Metadata includes wallet passwords. Stage a private file beside the target
+/// so failed writes leave the last complete snapshot available.
+pub(crate) fn save_tsp_state(path: &Path, state: &SavedTspState) -> anyhow::Result<()> {
+    if !state.has_content() {
+        return match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        };
     }
-    log!("Successfully saved TSP state to persistent storage.");
-    Ok(())
+    let temp = path.with_extension(uuid::Uuid::new_v4().to_string());
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    let result = (|| -> anyhow::Result<()> {
+        file.write_all(&serde_json::to_vec(state)?)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+pub async fn save_tsp_state_async(state: SavedTspState) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || save_tsp_state(&tsp_state_path(), &state)).await?
 }

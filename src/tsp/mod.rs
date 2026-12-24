@@ -21,6 +21,7 @@ pub mod tsp_settings_screen;
 pub mod tsp_sign_indicator;
 pub mod tsp_verification_modal;
 pub mod wallet_entry;
+mod wallet_ops;
 pub mod verify_user;
 
 pub fn script_mod(vm: &mut ScriptVm) {
@@ -288,6 +289,7 @@ impl TspWalletEntry {
 
 /// A TSP wallet that exists and is currently opened / ready to use.
 pub struct OpenedTspWallet {
+    pub(crate) opened_file: Option<std::fs::Metadata>,
     pub vault: AskarSecureStorage,
     pub db: AsyncSecureStore,
     pub metadata: TspWalletMetadata,
@@ -353,11 +355,13 @@ impl TspWalletMetadata {
     pub async fn open_wallet(&self) -> Result<OpenedTspWallet, tsp_sdk::Error> {
         let encoded_url = self.url.to_url_encoded();
         log!("Opening TSP wallet at URL: {encoded_url}");
+        let opened_file = self.url.get_path().and_then(|p| std::fs::symlink_metadata(p).ok());
         let vault = AskarSecureStorage::open(&encoded_url, self.password.as_bytes()).await?;
         let (vids, aliases, keys) = vault.read().await?;
         let db = AsyncSecureStore::new();
         db.import(vids, aliases, keys)?;
         Ok(OpenedTspWallet {
+            opened_file,
             vault,
             db,
             metadata: self.clone(),
@@ -497,12 +501,14 @@ pub enum TspWalletAction {
     /// The default wallet was successfully or unsuccessfully changed.
     DefaultWalletChanged(Result<TspWalletMetadata, ()>),
     /// The given wallet was successfully or unsuccessfully opened.
-    WalletOpened(Result<TspWalletMetadata, tsp_sdk::Error>),
+    WalletOpened(Result<TspWalletMetadata, anyhow::Error>),
+    WalletDeleted(Result<(), anyhow::Error>),
 }
 
 /// Actions related to TSP identities (DIDs and VIDs).
 #[derive(Debug)]
 pub enum TspIdentityAction {
+    DidAssociationRemoved { user_id: OwnedUserId, result: anyhow::Result<()> },
     /// A new identity (DID) was successfully created or had an error.
     ///
     /// If successful, the result contains the created DID string.
@@ -552,6 +558,7 @@ pub enum TspIdentityAction {
 
 /// Requests that can be sent to the TSP async worker thread.
 pub enum TspRequest {
+    RemoveDidAssociation { user_id: OwnedUserId },
     /// Request to create a new TSP wallet.
     CreateWallet {
         metadata: TspWalletMetadata,
@@ -630,7 +637,7 @@ async fn async_tsp_worker(
     while let Some(req) = request_receiver.recv().await { match req {
         TspRequest::CreateWallet { metadata } => {
             log!("Received TspRequest::CreateWallet({metadata:?})");
-            Handle::current().spawn(async move {
+            async move {
                 if let Some(sqlite_path) = metadata.url.get_path() {
                     if let Ok(true) = tokio::fs::try_exists(sqlite_path).await {
                         error!("Wallet already exists at path: {}", sqlite_path.display());
@@ -660,6 +667,7 @@ async fn async_tsp_worker(
                         let db = AsyncSecureStore::new();
                         let mut tsp_state = tsp_state_ref().lock().unwrap();
                         let opened_wallet = OpenedTspWallet {
+                            opened_file: metadata.url.get_path().and_then(|p| std::fs::symlink_metadata(p).ok()),
                             vault,
                             db,
                             metadata: metadata.clone(),
@@ -689,7 +697,7 @@ async fn async_tsp_worker(
                         );
                     }
                 }
-            });
+            }.await;
         }
 
         TspRequest::SetDefaultWallet(metadata) => {
@@ -703,74 +711,57 @@ async fn async_tsp_worker(
             }
 
             // If the new default wallet exists and is already opened, set it as default.
-            Handle::current().spawn(async move {
-                let mut result = Err(());
-                let mut tsp_state = tsp_state_ref().lock().unwrap();
-                if let Some(TspWalletEntry::Opened(opened)) = tsp_state.other_wallets.iter()
-                    .position(|w| match w {
-                        TspWalletEntry::Opened(opened) => opened.metadata == metadata,
-                        _ => false,
-                    })
-                    .map(|idx| tsp_state.other_wallets.remove(idx))
-                {
-                    let prev_opt = tsp_state.current_wallet.replace(opened);
-                    if let Some(previous_active) = prev_opt {
-                        tsp_state.other_wallets.insert(0, TspWalletEntry::Opened(previous_active));
-                    }
-                    result = Ok(metadata);
+            let mut result = Err(());
+            let mut tsp_state = tsp_state_ref().lock().unwrap();
+            if let Some(TspWalletEntry::Opened(opened)) = tsp_state.other_wallets.iter()
+                .position(|w| match w {
+                    TspWalletEntry::Opened(opened) => opened.metadata == metadata,
+                    _ => false,
+                })
+                .map(|idx| tsp_state.other_wallets.remove(idx))
+            {
+                tsp_state.retire_identity();
+                let prev_opt = tsp_state.current_wallet.replace(opened);
+                if let Some(previous_active) = prev_opt {
+                    tsp_state.other_wallets.insert(0, TspWalletEntry::Opened(previous_active));
                 }
-                Cx::post_action(TspWalletAction::DefaultWalletChanged(result));
-            });
+                result = Ok(metadata);
+            }
+            Cx::post_action(TspWalletAction::DefaultWalletChanged(result));
         }
 
         TspRequest::OpenWallet { metadata } => {
-            log!("Received TspRequest::OpenWallet({metadata:?})");
-            Handle::current().spawn(async move {
-                let result = match metadata.open_wallet().await {
-                    Ok(opened_wallet) => {
-                        log!("Successfully opened wallet: {metadata:?}");
-                        let mut tsp_state = tsp_state_ref().lock().unwrap();
-                        // If the newly-opened wallet exists in the other wallets list,
-                        // convert it into an opened wallet in-place.
-                        // Otherwise, add it to the end of the other wallet list
-                        if let Some(w) = tsp_state.other_wallets.iter_mut().find(|w| w.metadata() == &metadata) {
-                            *w = TspWalletEntry::Opened(opened_wallet);
-                        } else {
-                            tsp_state.other_wallets.push(TspWalletEntry::Opened(opened_wallet));
-                        }
-                        Ok(metadata)
-                    }
-                    Err(error) => {
-                        error!("Error opening wallet {metadata:?}: {error:?}");
-                        Err(error)
-                    }
-                };
-                Cx::post_action(TspWalletAction::WalletOpened(result));
-            });
+            let result = wallet_ops::import(tsp_state_ref(), &persistence::tsp_state_path(), metadata).await;
+            Cx::post_action(TspWalletAction::WalletOpened(result));
         }
 
         TspRequest::RemoveWallet(metadata) => {
             log!("Received TspRequest::RemoveWallet({metadata:?})");
-            Handle::current().spawn(async move {
-                let mut tsp_state = tsp_state_ref().lock().unwrap();
-                let was_default = if tsp_state.current_wallet.as_ref().is_some_and(|cw| cw.metadata == metadata) {
-                    tsp_state.current_wallet = None;
-                    true
-                }
-                else if let Some(i) = tsp_state.other_wallets.iter().position(|w| w.metadata() == &metadata) {
-                    tsp_state.other_wallets.remove(i);
-                    false
-                } else {
-                    error!("BUG: failed to remove wallet not found in TSP state: {metadata:?}");
-                    return;
-                };
-                Cx::post_action(TspWalletAction::WalletRemoved { metadata, was_default });
-            });
+            let mut tsp_state = tsp_state_ref().lock().unwrap();
+            let was_default = if tsp_state.current_wallet.as_ref().is_some_and(|cw| cw.metadata == metadata) {
+                tsp_state.retire_identity();
+                tsp_state.current_wallet = None;
+                true
+            }
+            else if let Some(i) = tsp_state.other_wallets.iter().position(|w| w.metadata() == &metadata) {
+                tsp_state.other_wallets.remove(i);
+                false
+            } else {
+                error!("BUG: failed to remove wallet not found in TSP state: {metadata:?}");
+                continue;
+            };
+            Cx::post_action(TspWalletAction::WalletRemoved { metadata, was_default });
         }
 
         TspRequest::DeleteWallet(metadata) => {
-            log!("Received TspRequest::DeleteWallet({metadata:?})");
-            todo!("handle deleting a wallet");
+            let result = wallet_ops::delete(tsp_state_ref(), &persistence::tsp_state_path(), &metadata).await;
+            Cx::post_action(TspWalletAction::WalletDeleted(result));
+        }
+
+        TspRequest::RemoveDidAssociation { user_id } => {
+            let result = tsp_state_ref().lock().unwrap()
+                .remove_association(&user_id, &persistence::tsp_state_path());
+            Cx::post_action(TspIdentityAction::DidAssociationRemoved { user_id, result });
         }
 
         TspRequest::CreateDid { username, alias, server, did_server } => {
@@ -816,7 +807,7 @@ async fn async_tsp_worker(
             Handle::current().spawn(async move {
                 let result = respond_to_did_association_request(&details, &wallet_db, accepted).await;
                 // If all was successful, add this new association to the TSP state.
-                if result.is_ok() {
+                if accepted && result.is_ok() {
                     tsp_state_ref().lock().unwrap().associations.insert(
                         details.initiating_user_id.clone(),
                         details.initiating_vid.clone(),
@@ -863,7 +854,8 @@ async fn create_did_and_add_to_wallet(
         // associate our currently-logged-in Matrix User ID with it,
         // and start a receive loop to listen for incoming requests for it.
         let mut tsp_state = tsp_state_ref().lock().unwrap();
-        if tsp_state.current_local_vid.is_none() {
+        if tsp_state.current_wallet.as_ref().is_some_and(|w| w.db.has_private_vid(&new_vid).unwrap_or(false))
+            && tsp_state.current_local_vid.is_none() {
             log!("Setting new VID \"{}\" (from DID \"{}\") as current local VID and starting receive loop...", new_vid, did);
             tsp_state.current_local_vid = Some(new_vid.clone());
             tsp_state.get_or_spawn_receive_loop(
@@ -1104,10 +1096,12 @@ async fn receive_messages_for_vid(
                                     .position(|vreq| vreq == &details)
                                 {
                                     tsp_state.pending_verification_requests.swap_remove(idx);
-                                    tsp_state.associations.insert(
-                                        details.responding_user_id.clone(),
-                                        details.responding_vid.clone(),
-                                    );
+                                    if accepted {
+                                        tsp_state.associations.insert(
+                                            details.responding_user_id.clone(),
+                                            details.responding_vid.clone(),
+                                        );
+                                    }
                                     Cx::post_action(TspIdentityAction::ReceivedDidAssociationResponse {
                                         did: details.responding_vid,
                                         user_id: details.responding_user_id,

@@ -185,6 +185,13 @@ pub(super) fn opened(
         .and_then(|slot| slot.try_lock().ok().and_then(|d| d.clone()))
         .filter(|d| !d.is_revoked()))
 }
+/// Only an encrypted request that already opened the assigned device can
+/// advertise typing. This must never log in or block the turn.
+pub(super) fn typing_device(io: &Io, b: &Bound, work: &SharedWorkItem) -> Option<Arc<AgentDevice>> {
+    if !work.encrypted { return None; }
+    opened(io, b, &work.assignment_id).ok().flatten()
+}
+
 pub(super) async fn device(
     io: &Io,
     b: &Bound,

@@ -3444,6 +3444,7 @@ async fn run_turn<T: Transport>(
     let question_cancel = cancel.clone();
     let control_cancel = cancel.clone();
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let _typing = device.as_ref().and_then(|d| d.typing(&scope.room));
     let result = tokio::select! {biased; _=canceled(cancel)=>Err(RuntimeError::Stopped), error=monitor_running(transport,lease,&prepared,permission_cancel)=>Err(error), r=async {
         let model = async {
         if !retained {

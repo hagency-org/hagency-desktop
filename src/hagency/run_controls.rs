@@ -390,6 +390,16 @@ fn shown_state(entry: &Entry) -> RunState {
         _ => entry.card.state,
     }
 }
+pub(crate) fn typing(room: &str, thread: &str) -> Vec<crate::home::agent_typing::Run> {
+    use crate::home::agent_typing::{Run, in_scope};
+    STORE.lock().unwrap_or_else(|e| e.into_inner()).entries.iter()
+        .filter(|e| e.card.room_id == room && in_scope(room, thread, &e.card.thread_root, &e.card.event_id))
+        .map(|e| Run {
+            event: e.card.event_id.clone(), agent: e.agent.clone(),
+            name: e.name.clone(), active: shown_state(e).active(),
+        }).collect()
+}
+
 /// Whether this room's run for the message `event` ended because it was
 /// stopped, as its run card says: it stopped, or it is stopping, as the card
 /// shows a run that failed then (`told_end`). The Agent's record of such a

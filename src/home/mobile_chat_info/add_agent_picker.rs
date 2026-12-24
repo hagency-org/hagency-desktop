@@ -164,7 +164,7 @@ mod tests {
         assert!(!info.selected_agent_in_room(&mut cx), "ben2agent is neither joined nor this room's private Agent");
         assert_eq!(info.selected_agent_status(&mut cx), crate::i18n::tr("Choose an Agent you own to bind to this Room. Adding it lets members of this Room @ it; it does not contribute its resources to a pool."));
         // A puppet that joins after the list loaded counts too.
-        info.data = Some(ChatInfoData {room: RoomNameId::empty(room.clone()), can_invite: true, topic: String::new(),
+        info.data = Some(ChatInfoData {can_add_agent:true, room: RoomNameId::empty(room.clone()), can_invite: true, topic: String::new(),
             members: vec![crate::profile::user_profile::UserProfile {user_id: user_id!("@_hagency_agt_ben2:server").to_owned(), username: None, avatar_state: crate::shared::avatar::AvatarState::Known(None)}],
             banned_members: Default::default(), removable: Default::default(), can_rename: false, invited: Default::default(), mode: None});
         assert!(info.selected_agent_in_room(&mut cx));

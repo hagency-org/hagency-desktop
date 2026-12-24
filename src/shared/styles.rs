@@ -31,6 +31,7 @@ script_mod! {
     mod.widgets.ICON_HOME             = crate_resource("self://resources/icons/home.svg")
     mod.widgets.ICON_HTML_FILE        = crate_resource("self://resources/icons/html_file.svg")
     mod.widgets.ICON_INFO             = crate_resource("self://resources/icons/info.svg")
+    mod.widgets.ICON_BELL             = crate_resource("self://resources/icons/bell.svg")
     mod.widgets.ICON_USAGE            = crate_resource("self://resources/icons/usage_chart.svg")
     mod.widgets.ICON_INVITE           = crate_resource("self://resources/icons/invite.svg")
     mod.widgets.ICON_JOIN_ROOM        = crate_resource("self://resources/icons/join_room.svg")

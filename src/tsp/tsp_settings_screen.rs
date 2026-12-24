@@ -4,8 +4,6 @@ use makepad_widgets::*;
 use crate::{shared::{popup_list::{enqueue_popup_notification, PopupKind}}, tsp::{create_did_modal::CreateDidModalAction, create_wallet_modal::CreateWalletModalAction, submit_tsp_request, tsp_state_ref, TspIdentityAction, TspRequest, TspWalletAction, TspWalletEntry, TspWalletMetadata}};
 
 script_mod! {
-    link tsp_enabled
-
     use mod.prelude.widgets.*
     use mod.widgets.*
 
@@ -96,7 +94,7 @@ script_mod! {
 
                 grab_key_focus: true,
                 drag_scrolling: true,
-                scroll_bars: { show_scroll_x: false, show_scroll_y: false },
+                scroll_bars: ScrollBars {show_scroll_x: false, show_scroll_y: false},
 
                 wallet_entry := WalletEntry { }
             }
@@ -135,12 +133,43 @@ script_mod! {
                 height: mod.widgets.SETTINGS_BUTTON_HEIGHT,
                 padding: Inset{top: 10, bottom: 10, left: 12, right: 15}
                 margin: Inset{left: 5, top: 5, bottom: 5}
-                text: "Import Existing Wallet"
+                text: #(crate::i18n::tr("Import Existing Wallet")) i18n_text: "Import Existing Wallet"
                 draw_icon +: {
                     svg: (ICON_IMPORT)
                     color: (COLOR_PRIMARY)
                 }
                 icon_walk: Walk{width: 16, height: 16}
+            }
+        }
+
+        import_form := RoundedView {
+            visible: false, width: Fill, height: Fit, flow: Down
+            padding: 12, spacing: 8, margin: 5
+            draw_bg +: {color: mod.widgets.RINX_FIELD, border_radius: 6}
+            import_name := RobrixTextInput {
+                width: Fill, height: Fit, padding: 10
+                empty_text: #(crate::i18n::tr("Wallet name")) i18n_empty_text: "Wallet name"
+            }
+            import_path := RobrixTextInput {
+                width: Fill, height: Fit, padding: 10
+                autocapitalize: None, autocorrect: Disabled
+                empty_text: #(crate::i18n::tr("Absolute path to the .sqlite wallet")) i18n_empty_text: "Absolute path to the .sqlite wallet"
+            }
+            import_password := RobrixTextInput {
+                width: Fill, height: Fit, padding: 10
+                is_password: true, autocapitalize: None, autocorrect: Disabled, content_type: Password
+                empty_text: #(crate::i18n::tr("Wallet password")) i18n_empty_text: "Wallet password"
+            }
+            View {
+                width: Fill, height: Fit, flow: Right, spacing: 8
+                import_cancel := RobrixNeutralIconButton {
+                    width: Fill, height: 36, icon_walk: Walk{width: 0, height: 0}
+                    text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"
+                }
+                import_submit := RinxPrimaryButton {
+                    width: Fill, height: 36
+                    text: #(crate::i18n::tr("Import wallet")) i18n_text: "Import wallet"
+                }
             }
         }
     }
@@ -308,6 +337,7 @@ impl MatchEvent for TspSettingsScreen {
                     let Some(wallets) = &mut self.wallets.as_mut() else { continue };
                     if *was_default {
                         wallets.active_wallet = None;
+                        wallets.active_identity = None;
                     }
                     else if let Some(pos) = wallets.other_wallets.iter().position(|(w, _)| w == metadata) {
                         wallets.other_wallets.remove(pos);
@@ -337,6 +367,7 @@ impl MatchEvent for TspSettingsScreen {
                 // Update the default/active wallet.
                 Some(TspWalletAction::DefaultWalletChanged(Ok(metadata))) => {
                     let wallets = self.wallets.get_or_insert_default();
+                    wallets.active_identity = None;
                     let previous_active = wallets.active_wallet.replace(metadata.clone());
                     // If the newly-default wallet was in the other wallets list, remove it
                     // and then add the previous active wallet back to that other wallets list.
@@ -359,22 +390,26 @@ impl MatchEvent for TspSettingsScreen {
                 }
 
                 // Handle a newly-opened wallet.
-                Some(TspWalletAction::WalletOpened(Ok(metadata))) => {
-                    let wallets = self.wallets.get_or_insert_default();
-                    if let Some((_m, status)) = wallets.other_wallets.iter_mut().find(|(w, _)| w == metadata) {
-                        *status = WalletStatus::Opened;
+                Some(TspWalletAction::WalletOpened(result)) => {
+                    self.view.button(cx, ids!(import_submit)).set_enabled(cx, true);
+                    if result.is_ok() {
+                        self.close_import(cx);
+                        self.refresh_wallets();
+                        enqueue_popup_notification(crate::i18n::tr("Wallet imported."), PopupKind::Success, Some(4.0));
                     } else {
-                        wallets.other_wallets.push((metadata.clone(), WalletStatus::Opened));
+                        enqueue_popup_notification(crate::i18n::tr("Could not open wallet. Check the file, password and wallet list."), PopupKind::Error, Some(6.0));
                     }
-                    self.view.redraw(cx);
+                    self.redraw(cx);
                     continue;
                 }
-                Some(TspWalletAction::WalletOpened(Err(e))) => {
-                    enqueue_popup_notification(
-                        format!("Failed to open wallet: {e}"),
-                        PopupKind::Error,
-                        None,
-                    );
+                Some(TspWalletAction::WalletDeleted(result)) => {
+                    self.refresh_wallets();
+                    if result.is_ok() {
+                        enqueue_popup_notification(crate::i18n::tr("Wallet deleted."), PopupKind::Success, Some(4.0));
+                    } else {
+                        enqueue_popup_notification(crate::i18n::tr("Could not delete wallet. Check the file and its permissions."), PopupKind::Error, Some(6.0));
+                    }
+                    self.redraw(cx);
                     continue;
                 }
 
@@ -417,6 +452,7 @@ impl MatchEvent for TspSettingsScreen {
                     }
                     continue;
                 }
+                Some(TspIdentityAction::DidAssociationRemoved { .. }) => { continue; }
                 Some(TspIdentityAction::SentDidAssociationRequest { .. }) => { continue; } // handled in the TspVerifyUser widget
                 Some(TspIdentityAction::ErrorSendingDidAssociationRequest { .. }) => { continue; } // handled in the TspVerifyUser widget
                 Some(TspIdentityAction::ReceivedDidAssociationResponse { .. }) => { continue; } // handled in the TspVerifyUser widget
@@ -477,17 +513,45 @@ impl MatchEvent for TspSettingsScreen {
         }
 
         if self.view.button(cx, ids!(import_wallet_button)).clicked(actions) {
-            // TODO: support importing an existing wallet.
-            enqueue_popup_notification(
-                "Importing an existing wallet is not yet implemented.",
-                PopupKind::Warning,
-                Some(4.0),
+            self.view.view(cx, ids!(import_form)).set_visible(cx, true);
+            self.view.text_input(cx, ids!(import_name)).set_key_focus(cx);
+            self.redraw(cx);
+        }
+        if self.view.button(cx, ids!(import_cancel)).clicked(actions) {
+            self.close_import(cx);
+        }
+        let submit = self.view.button(cx, ids!(import_submit));
+        if submit.clicked(actions) {
+            let password = self.view.text_input(cx, ids!(import_password));
+            let metadata = TspWalletMetadata::for_import(
+                &self.view.text_input(cx, ids!(import_name)).text(),
+                &self.view.text_input(cx, ids!(import_path)).text(),
+                password.text(),
             );
+            match metadata {
+                Ok(metadata) => {
+                    password.set_text(cx, "");
+                    submit.set_enabled(cx, false);
+                    submit_tsp_request(TspRequest::OpenWallet { metadata });
+                }
+                Err(_) => enqueue_popup_notification(
+                    crate::i18n::tr("Enter a wallet name, an existing local .sqlite file path and a password."),
+                    PopupKind::Error, Some(5.0),
+                ),
+            }
         }
     }
 }
 
 impl TspSettingsScreen {
+    fn close_import(&mut self, cx: &mut Cx) {
+        for id in [ids!(import_name), ids!(import_path), ids!(import_password)] {
+            self.view.text_input(cx, id).set_text(cx, "");
+        }
+        self.view.view(cx, ids!(import_form)).set_visible(cx, false);
+        self.redraw(cx);
+    }
+
     /// Re-fetches the TSP state and populates this widget's list of wallets.
     fn refresh_wallets(&mut self) {
         let tsp_state = tsp_state_ref().lock().unwrap();
@@ -530,5 +594,38 @@ impl TspSettingsScreen {
             return false;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_form_opens_and_cancel_clears_credentials() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut screen = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.TspSettingsScreen {} });
+            let screen = TspSettingsScreen::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "{errors:?}");
+            screen
+        });
+        let form = screen.view.view(&mut cx, ids!(import_form));
+        let password = screen.view.text_input(&mut cx, ids!(import_password));
+        assert!(!form.visible());
+        for (id, visible) in [(ids!(import_wallet_button), true), (ids!(import_cancel), false)] {
+            let uid = screen.view.button(&mut cx, id).widget_uid();
+            let actions = cx.capture_actions(|cx| cx.widget_action(uid, ButtonAction::Clicked(Default::default())));
+            screen.handle_actions(&mut cx, &actions);
+            assert_eq!(form.visible(), visible);
+            if visible {
+                password.set_text(&mut cx, "test");
+            }
+        }
+        assert!(password.text().is_empty());
     }
 }

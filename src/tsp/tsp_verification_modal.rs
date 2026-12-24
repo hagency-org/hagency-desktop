@@ -5,8 +5,6 @@ use tsp_sdk::AsyncSecureStore;
 use crate::{shared::styles::apply_positive_button_style, sliding_sync::current_user_id, tsp::{submit_tsp_request, TspRequest, TspVerificationDetails}};
 
 script_mod! {
-    link tsp_enabled
-
     use mod.prelude.widgets.*
     use mod.widgets.*
 
