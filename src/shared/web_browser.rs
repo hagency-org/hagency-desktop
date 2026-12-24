@@ -1073,11 +1073,16 @@ mod session_tests {
             ..Default::default()
         }));
         inner.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
-        assert!(inner.tabs[0].status.is_some());
+        let load_error = crate::i18n::tr("Unable to load this page in the app. Use Open in browser.");
+        assert_eq!(inner.tabs[0].status.as_deref(), Some(load_error));
         assert!(inner.tabs[1].status.is_none());
         inner.select_tab(&mut cx, 0);
-        assert_eq!(inner.label(&mut cx, ids!(web_status)).text(),
-            crate::i18n::tr("Unable to load this page in the app. Use Open in browser."));
+        let expected = if cfg!(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "windows")) {
+            load_error
+        } else {
+            crate::i18n::tr("In-app browsing is unavailable on this platform. Use Open in browser.")
+        };
+        assert_eq!(inner.label(&mut cx, ids!(web_status)).text(), expected);
         let actions = cx.capture_actions(|cx| cx.action(NativeSystemBrowserNavigation {
             browser_id: first.0,
             loading: true,
