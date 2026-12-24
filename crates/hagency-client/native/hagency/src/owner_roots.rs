@@ -184,7 +184,7 @@ impl OwnerRoots {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
 mod unix {
     use super::*;
     use serde::{Deserialize, Serialize};
@@ -246,7 +246,7 @@ mod unix {
 
     /// Place `from` at `to` only if `to` does not exist, atomically.
     fn place_new(from: &Path, to: &Path) -> std::io::Result<()> {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
         {
             use rustix::{
                 fs::{CWD, RenameFlags, renameat_with},
@@ -390,7 +390,7 @@ mod unix {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")))))]
 impl OwnerRoots {
     /// No registry on this platform yet.
     pub fn lookup(&self, origin: &str, owner: &str) -> Result<Option<PathBuf>, RootError> {
@@ -412,7 +412,7 @@ impl OwnerRoots {
     }
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(test, any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")))))]
 mod tests {
     use super::*;
 

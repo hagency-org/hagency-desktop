@@ -31,7 +31,9 @@ pub(crate) async fn ensure_ready(
     message: &RoomMessageEventContent,
 ) -> Result<(), &'static str> {
     const KEYS_UNAVAILABLE: &str = "This Agent's device keys are not available; it may not have started on its computer yet. Your message was not sent. Check that its service is running, then try again.";
-    tokio::time::timeout(Duration::from_secs(30), async {
+    // Give a newly starting Agent ~5s (10 `/keys/query` polls) to publish device keys
+    // without freezing composer feedback for 30s when its host computer is offline.
+    tokio::time::timeout(Duration::from_secs(5), async {
         if !crate::room_encryption::confirmed_state(room)
             .await
             .map_err(|_| KEYS_UNAVAILABLE)?
@@ -64,7 +66,30 @@ pub(crate) async fn ensure_ready(
         let users = recipients(joined, &mentions);
         let client = room.client();
         for user in users {
-            wait_for_sendable_device(&client, &user).await.map_err(|_| KEYS_UNAVAILABLE)?;
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                wait_for_sendable_device(&client, &user),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    makepad_widgets::warning!(
+                        "Encrypted Agent send blocked in {}: failed to query E2EE device keys for {} ({err:?})",
+                        room.room_id(),
+                        user,
+                    );
+                    return Err(KEYS_UNAVAILABLE);
+                }
+                Err(_) => {
+                    makepad_widgets::warning!(
+                        "Encrypted Agent send blocked in {}: timed out waiting for E2EE device keys of {}",
+                        room.room_id(),
+                        user,
+                    );
+                    return Err(KEYS_UNAVAILABLE);
+                }
+            }
         }
         Ok(())
     })

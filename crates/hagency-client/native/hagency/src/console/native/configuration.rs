@@ -1328,6 +1328,11 @@ async fn tick(native: &NativeOwner) -> Result<(), NativeError> {
     Ok(())
 }
 pub(super) fn start(native: &NativeOwner) {
+    // A phone can submit configuration requests to another device, but
+    // cannot host an executor. Never claim work or advertise its heartbeat.
+    if cfg!(any(target_os = "ios", target_os = "android", target_env = "ohos")) {
+        return;
+    }
     let weak = Arc::downgrade(&native.0);
     let worker = tokio::spawn(async move {
         loop {

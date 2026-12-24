@@ -1,3 +1,5 @@
+pub(crate) const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios", target_env = "ohos"));
+
 pub mod addressing;
 pub mod agent_presence;
 pub mod bring_agent;

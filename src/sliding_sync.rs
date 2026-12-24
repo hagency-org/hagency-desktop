@@ -3111,6 +3111,7 @@ async fn matrix_worker_task(
 
                     #[cfg(feature = "agent_chat")]
                     if let Err(error) = crate::agent_chat::encrypted_send::ensure_ready(timeline.room(), &message).await {
+                        warning!("Pre-send Agent E2EE check rejected message in {timeline_kind}: {error}");
                         enqueue_popup_notification(crate::i18n::tr(error).to_string(), PopupKind::Error, None);
                         report_failure(message, replied_to, completion);
                         SignalToUI::set_ui_signal();
@@ -3256,6 +3257,7 @@ async fn matrix_worker_task(
 
                         #[cfg(feature = "agent_chat")]
                         if let Err(error) = crate::agent_chat::encrypted_send::ensure_ready(timeline.room(), &tm.message).await {
+                            warning!("Pre-send Agent E2EE check rejected attachment message in {timeline_kind}: {error}");
                             enqueue_popup_notification(
                                 crate::i18n::tr(error).to_string(),
                                 PopupKind::Error,

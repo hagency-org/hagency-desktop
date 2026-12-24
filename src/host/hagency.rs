@@ -663,7 +663,9 @@ impl Host {
             .await.map_err(|error| {self.note_reauthentication_error(&error);error})?;
         self.clear_recovery();
         #[cfg(feature = "resource-adoption")]
-        let grant_access = if lease.authorize(&self.0.identity.account, grants::REVIEW_GRANT, None).is_ok() {
+        let grant_access = if !crate::hagency::PHONE
+            && lease.authorize(&self.0.identity.account, grants::REVIEW_GRANT, None).is_ok()
+        {
             // Read the actual adopted inventory before enabling native consent.
             match service.current_grant_access_until(ManagementPackage {
                 digest: self.0.digest.clone(), instance: self.0.identity.generation,
@@ -916,7 +918,11 @@ impl Host {
         response: Option<&Value>,
     ) {
         match (service, response) {
-            ("hagency.session", Some(_)) => {
+            // The phone opens the overview and asks for its saved commands.
+            // Let the script request the pages it actually visits. Desktop's
+            // speculative account and resource reads also fan out into local
+            // model probes and per-resource diagnostics.
+            ("hagency.session", Some(_)) if !crate::hagency::PHONE => {
                 self.prefetch_read(lease, "hagency.accounts.list", json!({}));
                 self.prefetch_read(lease, "hagency.resources.list", json!({"after": "", "limit": 16}));
                 self.prefetch_read(lease, "hagency.onboarding.status", json!({}));
@@ -1300,7 +1306,12 @@ impl Host {
             "hagency.resources.publish" => Some(ResourceCall::Publish(parse(args)?)),
             _ => None,
         };
-        let manager = self.manager(&lease).await?;
+        let connect = (crate::hagency::PHONE && service == "hagency.session").then(Instant::now);
+        let manager = self.manager(&lease).await;
+        if let Some(start) = connect {
+            makepad_widgets::log!("Hagency connect manager_ms={} ok={}", start.elapsed().as_millis(), manager.is_ok());
+        }
+        let manager = manager?;
         let result = match (command, resource) {
             (None, Some(ResourceCall::Pending)) => manager.saved_commands().await.map_err(|e| e.code)
                 .map(|rows| json!({"commands":rows.into_iter().map(|r| {

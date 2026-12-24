@@ -4,7 +4,7 @@
 use super::*;
 use crate::hagency::hosting::{self, Execution};
 use ::hagency::daemon::bridge::ControllerClient;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
 use std::time::Duration;
 
 /// Whether this computer runs an account's local Agents, and if not, why.
@@ -44,7 +44,7 @@ impl LocalAgentHost {
 }
 
 /// An attempt returns true when the owner was released or the account left.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
 pub(super) async fn retry_daemon_handoff<F, Fut>(mut attempt: F)
 where
     F: FnMut() -> Fut + Send,
@@ -89,7 +89,7 @@ impl Service {
             || self.0.locations.registry_held()
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
     pub(in crate::hagency) fn current_holds_or_drains_local(account: &hosting::Account) -> bool {
         let service = super::CURRENT.lock().ok().and_then(|slot|slot.clone());
         service.is_some_and(|s|s.0.origin == account.origin && s.0.owner == account.owner
@@ -99,7 +99,7 @@ impl Service {
     /// The enrollment helper calls this when native registration begins.
     /// A progress message alone grants nothing: wait for the durable
     /// assignment of this exact account before draining its Desktop owner.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
     pub(in crate::hagency) fn request_current_daemon_handoff(account: &hosting::Account) {
         let service = super::CURRENT.lock().ok().and_then(|slot| {
             slot.as_ref().filter(|service| service.0.origin == account.origin && service.0.owner == account.owner).cloned()
@@ -145,7 +145,7 @@ impl Service {
         let execution = self.execution()?;
         // Per-account daemon homes make a different owner's enrollment
         // look like NotEnrolled. Distinguish it only in the UI hint.
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
         if matches!(execution, Execution::Setup(hosting::SetupReason::NotEnrolled))
             && ::hagency::daemon::accounts::has_other_enrollment(
                 self.0.locations.daemon_home(), &self.0.origin, &self.0.owner,
@@ -330,11 +330,11 @@ impl Service {
     }
 
     pub(super) fn watch_daemon_assignment(&self) {
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")))))]
         {
             let _ = self;
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
         {
             let weak = Arc::downgrade(&self.0);
             crate::sliding_sync::backend_runtime().spawn(async move {
@@ -367,7 +367,7 @@ impl Service {
     }
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(test, any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")))))]
 mod tests {
     use super::*;
 

@@ -569,9 +569,9 @@ impl AgentDevice {
         let store = root.join(&grant.device_id);
         private_directory(&store)?;
         let store_config = {
-            #[cfg(any(target_os = "ios", target_os = "android"))]
+            #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
             let base = matrix_sdk::SqliteStoreConfig::with_low_memory_config(&store);
-            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
             let base = matrix_sdk::SqliteStoreConfig::new(&store)
                 .cache_size(4 * 1024 * 1024)
                 .journal_size_limit(8 * 1024 * 1024);
