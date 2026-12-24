@@ -84,6 +84,10 @@ fn needs_invitation(state: &Value, owner: &str, service: &str) -> Result<bool, O
     if content("m.room.member", owner).is_none_or(|c| c["membership"] != "join") {
         return Err(OwnerError::new(403, "room_join_required"));
     }
+    let membership = content("m.room.member", service).and_then(|c| c["membership"].as_str());
+    if membership == Some("ban") {
+        return Err(OwnerError::new(403, "agent_service_banned"));
+    }
     let powers = content("m.room.power_levels", "")
         .ok_or_else(|| OwnerError::new(502, "invalid_matrix_response"))?;
     let level = |key: &str, default: i64| -> Result<i64, OwnerError> {
@@ -110,18 +114,74 @@ fn needs_invitation(state: &Value, owner: &str, service: &str) -> Result<bool, O
             "agent_service_invite_permission_required",
         ));
     }
-    match content("m.room.member", service).and_then(|c| c["membership"].as_str()) {
-        Some("join" | "invite") => Ok(false),
-        Some("ban") => Err(OwnerError::new(403, "agent_service_banned")),
-        _ if user_level(owner)? < invite => Err(OwnerError::new(403, "matrix_permission_denied")),
-        _ => Ok(true),
+    if matches!(membership, Some("join" | "invite")) {
+        return Ok(false);
     }
+    // From v12 creators have unbounded power and are absent from users.
+    // This exception applies to the inviting owner only, never to the service.
+    let creator = events
+        .iter()
+        .find(|e| e["type"] == "m.room.create" && e["state_key"] == "")
+        .is_some_and(|event| {
+            let create = &event["content"];
+            let Some(version) = create["room_version"].as_str() else {
+                return false;
+            };
+            if matches!(version, "" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11") {
+                return false;
+            }
+            event["sender"] == owner
+                || create["additional_creators"]
+                    .as_array()
+                    .is_some_and(|creators| creators.iter().any(|id| id == owner))
+        });
+    if !creator && user_level(owner)? < invite {
+        return Err(OwnerError::new(403, "matrix_permission_denied"));
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn v12_creator_can_repair_an_invite_but_never_bypasses_service_power() {
+        let owner = "@owner:test";
+        let service = "@_hagency_service:test";
+        let mut state = json!([
+            {"type":"m.room.member","state_key":owner,"content":{"membership":"join"}},
+            {"type":"m.room.create","state_key":"","sender":owner,"content":{"room_version":"12"}},
+            {"type":"m.room.power_levels","state_key":"","content":{"users":{},"invite":50}}
+        ]);
+        assert_eq!(
+            needs_invitation(&state, owner, service).unwrap_err().code,
+            "agent_service_invite_permission_required"
+        );
+        state[2]["content"]["users"][service] = json!(50);
+        assert!(needs_invitation(&state, owner, service).unwrap());
+        state[1]["sender"] = json!("@other:test");
+        assert_eq!(
+            needs_invitation(&state, owner, service).unwrap_err().code,
+            "matrix_permission_denied"
+        );
+        state[1]["content"]["additional_creators"] = json!([owner]);
+        assert!(needs_invitation(&state, owner, service).unwrap());
+        state[1]["content"]["room_version"] = json!("11");
+        state[1]["sender"] = json!(owner);
+        assert_eq!(
+            needs_invitation(&state, owner, service).unwrap_err().code,
+            "matrix_permission_denied"
+        );
+        for membership in ["invite", "join"] {
+            let mut existing = state.clone();
+            existing.as_array_mut().unwrap().push(json!({
+                "type":"m.room.member","state_key":service,"content":{"membership":membership}
+            }));
+            assert!(!needs_invitation(&existing, owner, service).unwrap());
+        }
+    }
+
     #[test]
     fn service_preparation_respects_membership_and_never_grants_power() {
         let mut state = json!([

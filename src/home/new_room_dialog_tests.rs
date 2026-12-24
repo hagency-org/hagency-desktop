@@ -183,6 +183,9 @@ fn opening_inside_an_agent_space_preselects_it_hides_public_and_shows_hint() {
     let config = dialog.config(&mut cx);
     assert_eq!(config.parent.as_ref(), Some(project_space.room_id()));
     assert!(!config.public);
+    // The server service invitation is independent of opting into a personal Agent.
+    assert!(!dialog.view.check_box(&mut cx, ids!(bring_agent)).active(&cx));
+    assert!(!crate::hagency::bring_agent::should_auto_join(dialog.bring_agent, Default::default()));
 }
 
 #[test]

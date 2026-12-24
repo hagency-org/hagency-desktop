@@ -13,6 +13,8 @@ pub struct ServerMetadata {
     pub capabilities: Vec<String>,
     pub homeserver: String,
     pub issuer: String,
+    /// Advertised service identity, only when it exactly matches the advertised server.
+    /// Callers must still parse it and match the signed-in account's server.
     pub service_mxid: Option<String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,17 +153,19 @@ pub fn validate_metadata(origin: &str, value: &Value) -> Result<ServerMetadata, 
     if value["homeserver"] != server.as_str() || value["issuer"] != issuer {
         return Err(AdmissionError::InvalidMetadata);
     }
+    let service_mxid = value["serverName"]
+        .as_str()
+        .filter(|server| !server.trim().is_empty())
+        .map(|server| format!("@_hagency_service:{server}"))
+        .filter(|expected| value["serviceMxid"].as_str() == Some(expected.as_str()));
     Ok(ServerMetadata {
+        service_mxid,
         product: "hagency-server".into(),
         version: version.into(),
         protocol_version,
         capabilities,
         homeserver: server.to_string(),
         issuer,
-        service_mxid: value["serverName"].as_str().and_then(|server| {
-            let expected = format!("@_hagency_service:{server}");
-            (value["serviceMxid"] == expected).then_some(expected)
-        }),
     })
 }
 fn transport_failure(stage: &'static str, error: &reqwest::Error) -> AdmissionError {
@@ -270,6 +274,37 @@ mod tests {
             let metadata = validate_metadata("https://hagency.test/", &value).unwrap();
             assert_eq!(metadata.service_mxid.as_deref(), (id=="@_hagency_service:example.org").then_some(id));
         }
+    }
+
+    #[test]
+    fn service_mxid_requires_the_exact_discovered_identity() {
+        let mut value = metadata();
+        let service = |v: &Value| {
+            validate_metadata("https://hagency.test/", v)
+                .unwrap()
+                .service_mxid
+        };
+        assert_eq!(service(&value), None);
+        value["serviceMxid"] = json!("@_hagency_service:matrix.test:8448");
+        assert_eq!(service(&value), None);
+        value["serverName"] = json!("matrix.test:8448");
+        assert_eq!(
+            service(&value).as_deref(),
+            Some("@_hagency_service:matrix.test:8448")
+        );
+        for mxid in [
+            json!(null),
+            json!(false),
+            json!("@admin:matrix.test:8448"),
+            json!("@_hagency_service:other.test"),
+            json!("@_hagency_service:matrix.test:8448 "),
+        ] {
+            value["serviceMxid"] = mxid;
+            assert_eq!(service(&value), None);
+        }
+        value["serverName"] = json!("");
+        value["serviceMxid"] = json!("@_hagency_service:");
+        assert_eq!(service(&value), None);
     }
 
     #[test]

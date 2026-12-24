@@ -1,18 +1,20 @@
-//! Desktop-only preparation of the signed-in owner's appservice. A puppet,
-//! remote room creator or caller never selects the recipient of a power grant.
+//! Desktop invitations target only the discovered local appservice.
+//! Neither room setup nor Agent binding may change room permissions.
+use super::space_management::{FreshState, fresh_state, project_service};
+use crate::{hagency::backend::Service, matrix_context};
 use matrix_sdk::{
     Client, RoomState,
+    config::RequestConfig,
     ruma::{
-        OwnedRoomId, OwnedUserId, UserId,
-        api::client::room::create_room::v3::{Request, RoomPreset},
+        OwnedRoomId, OwnedUserId, RoomId, UserId,
+        api::{
+            client::membership::invite_user::v3::{InvitationRecipient, InviteUserId, Request},
+            error::ErrorKind,
+        },
         events::room::power_levels::RoomPowerLevels,
-        serde::Raw,
     },
 };
-use serde_json::{Value, json};
 use std::time::Duration;
-use crate::{hagency::backend::Service, matrix_context};
-use super::space_management::fresh_state;
 
 pub(crate) const HELP: &str =
     "Ask a room administrator to invite the Hagency service and allow it to invite Agents.";
@@ -20,76 +22,6 @@ const DENIED: &str = "agent_service_invite_permission_required";
 
 pub(crate) fn identity(viewer: &UserId) -> Option<OwnedUserId> {
     UserId::parse(format!("@_hagency_service:{}", viewer.server_name())).ok()
-}
-
-async fn discover(client: &Client) -> Option<OwnedUserId> {
-    let viewer = client.user_id()?;
-    let expected = identity(viewer)?;
-    let metadata = tokio::time::timeout(
-        Duration::from_secs(4),
-        ::hagency::server_admission::discover(client.homeserver().as_str()),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    (metadata.service_mxid.as_deref() == Some(expected.as_str())).then_some(expected)
-}
-
-fn configure(
-    request: &mut Request,
-    owner: &UserId,
-    service: OwnedUserId,
-    privileged_creator: bool,
-) {
-    if request.is_direct || identity(owner).as_ref() != Some(&service) {
-        return;
-    }
-    if !request.invite.contains(&service) {
-        request.invite.push(service.clone());
-    }
-    if request.preset == Some(RoomPreset::PrivateChat) {
-        // Overrides can replace the entire users map. v12 instead forbids
-        // listing the implicit, privileged creator.
-        let mut content = json!({"invite":50,"users":{(service.as_str()):50}});
-        if !privileged_creator {
-            content["users"][owner.as_str()] = json!(100);
-        }
-        request.power_level_content_override = Raw::new(&content).ok().map(Raw::cast_unchecked);
-    }
-}
-
-pub(super) async fn configure_group(client: &Client, request: &mut Request) {
-    if request.is_direct
-        || request.creation_content.is_some()
-        || !matrix_context::is_current(client)
-    {
-        return;
-    }
-    let (Some(owner), Some(service)) = (client.user_id(), discover(client).await) else {
-        return;
-    };
-    let privileged = if request.preset == Some(RoomPreset::PrivateChat) {
-        let version = match tokio::time::timeout(
-            Duration::from_secs(3),
-            client.homeserver_capabilities().room_versions(),
-        )
-        .await
-        {
-            Ok(Ok(versions)) => versions.default,
-            _ => {
-                // Do not risk stripping the creator's permissions on an unknown
-                // room version. Binding will recheck the actual power event.
-                request.invite.push(service);
-                return;
-            }
-        };
-        version
-            .rules()
-            .is_some_and(|r| r.authorization.additional_room_creators)
-    } else {
-        false
-    };
-    configure(request, owner, service, privileged);
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq)]
@@ -104,23 +36,56 @@ impl Access {
         };
         Self {
             powered: levels.user_can_invite(&service),
-            repairable: levels.user_can_invite(viewer)
-                && levels.user_can_change_user_power_level(viewer, &service),
+            repairable: false,
         }
     }
     pub fn allowed(self, present: bool, banned: bool, can_invite: bool) -> bool {
-        !banned && (present || can_invite) && (self.powered || (can_invite && self.repairable))
+        !banned && (present || can_invite) && self.powered
     }
 }
 
-fn grant(content: &mut Value, service: &UserId, levels: &RoomPowerLevels) -> Result<(), String> {
-    let obj = content.as_object_mut().ok_or(DENIED)?;
-    let users = obj
-        .entry("users")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or(DENIED)?;
-    users.insert(service.to_string(), json!(levels.invite));
+pub(super) fn needs_invitation(
+    state: &FreshState,
+    owner: &UserId,
+    target: &UserId,
+) -> Result<bool, &'static str> {
+    if state.creator_server != owner.server_name() || identity(owner).as_deref() != Some(target) {
+        return Err("invalid_service_identity");
+    }
+    if state.service_membership == "ban" {
+        return Err("agent_service_banned");
+    }
+    if !state.levels.user_can_invite(target) {
+        return Err(DENIED);
+    }
+    if matches!(state.service_membership.as_str(), "join" | "invite") {
+        return Ok(false);
+    }
+    if !state.levels.user_can_invite(owner) {
+        return Err("matrix_permission_denied");
+    }
+    Ok(true)
+}
+
+pub(super) async fn invite_once(
+    client: &Client,
+    room: &RoomId,
+    service: OwnedUserId,
+) -> anyhow::Result<()> {
+    matrix_context::ensure_current(client)?;
+    let recipient = InvitationRecipient::UserId(InviteUserId::new(service));
+    // A lost response is resolved by reading membership on the next attempt.
+    let result = client
+        .send(Request::new(room.to_owned(), recipient))
+        .with_request_config(RequestConfig::new().retry_limit(0))
+        .await;
+    matrix_context::ensure_current(client)?;
+    if let Err(error) = result {
+        if error.client_api_error_kind() == Some(&ErrorKind::Forbidden) {
+            anyhow::bail!("matrix_permission_denied");
+        }
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -151,129 +116,91 @@ pub(crate) async fn prepare(service: &Service, id: &str) -> Result<(), String> {
     if room.is_direct().await.unwrap_or(true) {
         return Err(super::room_registration::DIRECT_CHAT.into());
     }
-    let target = discover(&client).await.ok_or("invalid_service_identity")?;
-    let mut raised = false;
-    let mut invited = false;
-    for delay in [0, 100, 200, 400, 800] {
-        if delay > 0 {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-        }
-        service.check()?;
-        let mut state = tokio::time::timeout(Duration::from_secs(4), fresh_state(&client, &room))
-            .await
-            .map_err(|_| "service_invitation_denied")?
-            .map_err(|_| "service_invitation_denied")?;
-        if state.space || !state.viewer_joined {
-            return Err("room_join_required".into());
-        }
-        let present = matches!(state.service_membership.as_str(), "join" | "invite");
-        let access = Access::for_levels(&state.levels, owner);
-        if state.service_membership == "ban" {
-            return Err("agent_service_banned".into());
-        }
-        if !access.allowed(present, false, state.levels.user_can_invite(owner)) {
-            return Err(DENIED.into());
-        }
-        if present && access.powered {
-            // A pending invitation is sufficient for binding. Give the
-            // appservice a short head start when we just changed its access.
-            if state.service_membership == "invite" && (raised || invited) && delay < 400 {
-                continue;
-            }
-            return service.check();
-        }
-        if !access.powered && !raised {
-            grant(&mut state.power_content, &target, &state.levels)?;
-            service.check()?;
-            room.send_state_event_raw("m.room.power_levels", "", state.power_content)
-                .await
-                .map_err(|_| DENIED)?;
-            raised = true;
-        }
-        if !present && !invited {
-            service.check()?;
-            // A racing invite or an uncertain response is resolved by reading
-            // membership, never by blindly repeating a write.
-            let _ = room.invite_user_by_id(&target).await;
-            invited = true;
-        }
+    let target = tokio::time::timeout(Duration::from_secs(4), project_service::discover(&client))
+        .await
+        .map_err(|_| "invalid_service_identity")?
+        .map_err(|_| "invalid_service_identity")?
+        .ok_or("invalid_service_identity")?;
+    service.check()?;
+    let state = tokio::time::timeout(Duration::from_secs(4), fresh_state(&client, &room))
+        .await
+        .map_err(|_| "service_invitation_denied")?
+        .map_err(|_| "service_invitation_denied")?;
+    service.check()?;
+    if state.space || !state.viewer_joined {
+        return Err("room_join_required".into());
     }
-    Err("service_invitation_denied".into())
+    if needs_invitation(&state, owner, &target)? {
+        invite_once(&client, &id, target)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    service.check()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use matrix_sdk::ruma::{user_id, events::room::power_levels::RoomPowerLevelsEventContent};
+    use matrix_sdk::ruma::{room_id, user_id};
+    use serde_json::json;
+
+    fn snapshot(creator: &UserId, membership: &str, power: u8) -> FreshState {
+        let viewer = user_id!("@alice:example.org");
+        let service = identity(viewer).unwrap();
+        super::super::space_management::parse_state(
+            room_id!("!opaque"),
+            &[
+                json!({"type":"m.room.create","state_key":"","sender":creator,"content":{"room_version":"12"}}),
+                json!({"type":"m.room.member","state_key":viewer,"content":{"membership":"join"}}),
+                json!({"type":"m.room.member","state_key":service,"content":{"membership":membership}}),
+                json!({"type":"m.room.power_levels","state_key":"","content":{"invite":50,"users":{(service.as_str()):power}}}),
+            ],
+            viewer,
+        ).unwrap()
+    }
+
     #[test]
-    fn private_group_preserves_creator_and_never_invites_foreign_service_or_dm() {
-        let owner = user_id!("@me:example.org");
+    fn administrator_cannot_automatically_raise_service_power() {
+        let owner = user_id!("@alice:example.org");
         let service = identity(owner).unwrap();
-        let mut request = Request::new();
-        request.preset = Some(RoomPreset::PrivateChat);
-        configure(
-            &mut request,
-            owner,
-            identity(user_id!("@x:foreign.org")).unwrap(),
-            false,
-        );
-        assert!(request.invite.is_empty());
-        request.is_direct = true;
-        configure(&mut request, owner, service.clone(), false);
-        assert!(request.invite.is_empty());
-        request.is_direct = false;
-        for privileged in [true, false] {
-            configure(&mut request, owner, service.clone(), privileged);
-            assert_eq!(request.invite, [service.clone()]);
-            let v: Value = serde_json::from_str(
-                request
-                    .power_level_content_override
-                    .as_ref()
-                    .unwrap()
-                    .json()
-                    .get(),
-            )
-            .unwrap();
-            assert_eq!(v["users"][service.as_str()], v["invite"]);
-            assert_eq!(v["users"][owner.as_str()].is_null(), privileged);
+        for membership in ["leave", "invite", "join"] {
+            let state = snapshot(owner, membership, 0);
+            assert!(state.levels.user_can_invite(owner));
+            let access = Access::for_levels(&state.levels, owner);
+            assert!(!access.repairable && !access.powered);
+            assert!(!access.allowed(membership != "leave", false, true));
+            assert_eq!(needs_invitation(&state, owner, &service), Err(DENIED));
+            assert_eq!(
+                state.power_content,
+                json!({"invite":50,"users":{(service.as_str()):0}})
+            );
         }
     }
 
     #[test]
-    fn old_room_grants_only_invite_level_and_checks_both_permissions() {
-        let owner = user_id!("@me:example.org");
+    fn binding_accepts_pending_or_joined_service_and_only_invites_when_permitted() {
+        let owner = user_id!("@alice:example.org");
+        let creator = user_id!("@bob:example.org");
         let service = identity(owner).unwrap();
-        let mut raw = json!({"invite":35,"users":{"@me:example.org":100,"@other:s":9},"custom":{"keep":true}});
-        let levels = |v: &Value| {
-            RoomPowerLevels::new(
-                Some(serde_json::from_value::<RoomPowerLevelsEventContent>(v.clone()).unwrap())
-                    .into(),
-                &matrix_sdk::ruma::RoomVersionId::V10
-                    .rules()
-                    .unwrap()
-                    .authorization,
-                [],
-            )
-        };
-        let mut restricted = raw.clone();
-        restricted["users"]["@inviter:example.org"] = json!(35);
-        let inviter = Access::for_levels(&levels(&restricted), user_id!("@inviter:example.org"));
-        assert!(
-            !inviter.allowed(false, false, true),
-            "inviting people cannot grant power levels"
-        );
-        let old = levels(&raw);
-        let access = Access::for_levels(&old, owner);
-        assert!(access.allowed(false, false, true));
-        assert!(!access.allowed(true, false, false));
-        assert!(!access.allowed(false, true, true));
-        grant(&mut raw, &service, &old).unwrap();
+        let decide = |state: FreshState| needs_invitation(&state, owner, &service);
+        for membership in ["invite", "join"] {
+            let state = snapshot(creator, membership, 50);
+            assert!(!state.levels.user_can_invite(owner));
+            assert!(Access::for_levels(&state.levels, owner).allowed(true, false, false));
+            assert_eq!(decide(state), Ok(false));
+        }
+        assert_eq!(decide(snapshot(owner, "leave", 50)), Ok(true));
         assert_eq!(
-            raw,
-            json!({"invite":35,"users":{"@me:example.org":100,"@other:s":9,"@_hagency_service:example.org":35},"custom":{"keep":true}})
+            decide(snapshot(creator, "leave", 50)),
+            Err("matrix_permission_denied")
         );
-        let ready = Access::for_levels(&levels(&raw), user_id!("@member:example.org"));
-        assert!(ready.allowed(true, false, false));
-        assert!(!ready.allowed(false, false, false));
+        assert_eq!(
+            decide(snapshot(owner, "ban", 0)),
+            Err("agent_service_banned")
+        );
+        assert_eq!(
+            decide(snapshot(user_id!("@bob:other.org"), "join", 50)),
+            Err("invalid_service_identity")
+        );
     }
 }

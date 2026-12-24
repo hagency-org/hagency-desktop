@@ -490,15 +490,22 @@ impl RoomAgentsSlow {
     }
 }
 
+pub(crate) fn service_invitation_error(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "service_invitation_denied" | "agent_service_invite_permission_required" => "The Hagency service needs permission to invite Agents. Ask a room administrator to allow it to invite members, then retry.",
+        "agent_service_banned" => "The Hagency service is banned from this room. Ask a room administrator to unban it, then retry.",
+        "matrix_permission_denied" => "You do not have permission to invite members to this room. Ask a room administrator to enable invitations.",
+        _ => return None,
+    })
+}
+
 pub(crate) fn agent_binding_error(code: &str) -> &'static str {
+    if let Some(message) = service_invitation_error(code) { return message; }
     match code {
         "room_project_registration_required" => "This room could not be registered for your Agents: create an Agent first (Agent → Create agent), then add it here again.",
         crate::home::room_registration::SPACE_LINK_FAILED => "This room could not be linked under your Agent space. Make sure you are joined and retry Add agent.",
         crate::home::room_registration::DIRECT_CHAT => "Agents join group rooms, not direct chats. To work with your Agent privately, open its chat from My Agents.",
         "room_join_required" | "room_membership_required" => "Join this room and its Agent space before adding an Agent.",
-        "service_invitation_denied" | "agent_service_invite_permission_required" => "The Hagency service needs permission to invite Agents. Ask a room administrator to allow it to invite members, then retry.",
-        "agent_service_banned" => "The Hagency service is banned from this room. Ask a room administrator to unban it, then retry.",
-        "matrix_permission_denied" => "You do not have permission to invite members to this room. Ask a room administrator to enable invitations.",
         "agent_creation_denied" => "This space or room does not allow you to add Agents. Ask its owner to update the Agent permissions.",
         "agent_owner_binding_required" => "This Agent is not available to add. Check that it belongs to you and its resource authorization is still valid in Agent → My Agents.",
         "private_agent_owner_direct_only" => "This Agent is private and could not be made available to this Room yet. Adding it lets members of this Room @ it; retry Add agent.",
