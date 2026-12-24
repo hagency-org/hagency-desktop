@@ -53,7 +53,7 @@ pub mod palpo;
 mod private_export;
 pub mod presentation;
 mod sandbox;
-mod space_pulse;
+pub(crate) mod space_pulse;
 pub mod ui;
 pub mod side;
 pub mod surface;

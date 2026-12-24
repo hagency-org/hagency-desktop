@@ -53,6 +53,10 @@ pub struct ControllerClient {
     ipc_pool: Mutex<Vec<PooledDaemonClient>>,
 }
 impl ControllerClient {
+    pub fn home(&self) -> &std::path::Path {
+        &self.home
+    }
+
     pub fn new(home: PathBuf, owner: String, origin: String, epoch: u64) -> Arc<Self> {
         Arc::new(Self {
             home,

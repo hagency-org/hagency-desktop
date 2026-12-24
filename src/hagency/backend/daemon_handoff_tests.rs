@@ -1,5 +1,6 @@
 //! Real registry locks and native drains, with no live account or database.
 use super::*;
+use crate::hagency::hosting;
 use ::hagency::native_owner::CurrentProfileSelection;
 use std::{fs::File, os::unix::fs::{OpenOptionsExt, PermissionsExt}, time::Duration};
 
@@ -121,19 +122,149 @@ async fn daemon_assignment_fences_cached_selection_and_local_owner_reopening() {
     let native = f.service.0.native.lock().await;
     let mut reopening = Box::pin(f.service.native_owner());
     assert!(tokio::time::timeout(Duration::from_millis(30), &mut reopening).await.is_err());
-    let state = f.service.root().unwrap();
-    ::hagency::owner_roots::OwnerRoots::at(f._directory.0.join("resources")).unwrap()
-        .resolve(&f.service.0.origin, &f.service.0.owner, Some(state)).unwrap();
-    std::fs::create_dir(f.service.0.locations.daemon_home()).unwrap();
-    std::fs::set_permissions(f.service.0.locations.daemon_home(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    ::hagency::daemon::enrollment::Enrollment::enroll(
-        f.service.0.locations.daemon_home(), &f.service.0.origin, &f.service.0.owner, None, state,
-    ).unwrap();
+    enroll(&f);
     assert_eq!(f.service.load_current_initialization().await.err().unwrap(), "owner_daemon_management_required");
     drop(native);
     assert_eq!(reopening.await.err().unwrap(), "owner_daemon_management_required");
     f.service.release_local_for_daemon().await.unwrap();
     assert_released(&f, &lock).await;
     // There is intentionally no running daemon or global SDK in this fixture.
+    f.task.abort();
+}
+
+fn enroll(f: &Fixture) -> hosting::Account {
+    let service = &f.service.0;
+    let state = f.service.root().unwrap();
+    ::hagency::owner_roots::OwnerRoots::at(f._directory.0.join("resources"))
+        .unwrap()
+        .resolve(&service.origin, &service.owner, Some(state))
+        .unwrap();
+    let home = service.locations.daemon_home();
+    std::fs::create_dir(home).unwrap();
+    std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    ::hagency::daemon::enrollment::Enrollment::enroll(home, &service.origin, &service.owner, None, state)
+        .unwrap();
+    hosting::Account {
+        origin: service.origin.clone(),
+        owner: service.owner.clone(),
+    }
+}
+
+fn package() -> ::hagency::native_owner::ManagementPackage {
+    use ::hagency::native_owner::{ManagementPackage, ManagementPermission::*};
+    ManagementPackage {
+        digest: "e".repeat(64),
+        instance: 1,
+        account_epoch: 1,
+        permissions: vec![ReadResources, PrepareSourceQuiescence],
+    }
+}
+
+#[tokio::test]
+async fn daemon_handoff_waits_for_live_call_but_releases_parked_review() {
+    let Some(_installation) = current_profile_process(
+        "hagency::backend::retirement_tests::daemon_handoff_tests::daemon_handoff_waits_for_live_call_but_releases_parked_review",
+    ) else {
+        return;
+    };
+    let f = Fixture::new().await;
+    let root = f.service.root().unwrap();
+    let lock = root.join(".owner-client.lock");
+    let owner = f.open(Source::normal(&f.service)).await.unwrap();
+    let review = ::hagency::daemon::bridge::DeviceSetupReview::local(
+        owner.review_device_setup(package(), None).await.unwrap(),
+    );
+    assert!(!review.expired());
+    *f.service.0.native.lock().await = Some(owner.clone());
+    let account = enroll(&f);
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _ = wait.await;
+        drop(owner);
+    });
+    assert_eq!(
+        f.service.release_local_for_daemon().await.unwrap_err(),
+        "desktop_owner_releasing"
+    );
+    assert!(review.expired());
+    assert!(f.service.0.remote.lock().unwrap().is_none());
+    assert!(::hagency::owner_host::held_in_this_process(root));
+    assert!(::hagency::service::lock_held(&lock));
+    assert_eq!(
+        hosting::handoff::holder(&f.service.0.locations, &account, hosting::Service::ThisApp),
+        owner_dashboard::HandoffHolder::ThisWindow
+    );
+    let retry = super::super::daemon_bridge::retry_daemon_handoff(|| async {
+        f.service.release_local_for_daemon().await.map(|_| true)
+    });
+    tokio::join!(retry, async {
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        release.send(()).unwrap();
+        task.await.unwrap();
+    });
+    assert!(!::hagency::owner_host::held_in_this_process(root));
+    assert!(!::hagency::service::lock_held(&lock));
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("server-login-sdk-resume.json")).unwrap()).unwrap();
+    assert_eq!(saved["state"], "active");
+    assert_eq!(f.revocations.load(Ordering::Acquire), 0);
+    f.task.abort();
+}
+
+#[tokio::test]
+async fn daemon_handoff_releases_parked_management_pulse_and_grant_access() {
+    let Some(_installation) = current_profile_process(
+        "hagency::backend::retirement_tests::daemon_handoff_tests::daemon_handoff_releases_parked_management_pulse_and_grant_access",
+    ) else {
+        return;
+    };
+    let f = Fixture::new().await;
+    let owner = f.open_current_profile().await;
+    let root = f.service.root().unwrap();
+    let service = &f.service.0;
+    let selected = CurrentProfileSelection::load_for_host(root, &service.origin, &service.owner)
+        .await
+        .unwrap()
+        .unwrap();
+    let access = ::hagency::daemon::bridge::OwnerGrantAccess::local(
+        selected.grant_access(&owner, package()).await.unwrap(),
+    );
+    let manager =
+        ::hagency::daemon::bridge::ManagementClient::local(owner.management(package()).await.unwrap());
+    let verify = crate::host::hagency::cache_tests::parked_management(&f.service, manager, access.clone());
+    *service.current_initialization.lock().unwrap() = Some(selected);
+    *service.native.lock().await = Some(owner);
+    enroll(&f);
+    let registry = ::hagency::native_owner::resource_activation_fixture_root()
+        .unwrap()
+        .join("canonical");
+    let busy = || ::hagency::service::lock_held(&root.join(".owner-client.lock"));
+    let writer = || ::hagency::service::lock_held(&registry.join("domain.lock"));
+    assert!(busy() && writer());
+    assert!(::hagency::native_owner::registry_held_in_this_process(&registry));
+    f.service.release_local_for_daemon().await.unwrap();
+    verify();
+    assert!(access.retired());
+    assert!(!busy() && !writer());
+    assert!(!::hagency::native_owner::registry_held_in_this_process(&registry));
+    assert_eq!(f.revocations.load(Ordering::Acquire), 0);
+    let selected = CurrentProfileSelection::load_for_host(root, &service.origin, &service.owner)
+        .await
+        .unwrap()
+        .unwrap();
+    let second = selected
+        .open_with_matrix_guarded(
+            root,
+            &service.origin,
+            &service.owner,
+            Source::normal(&f.service),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert!(busy() && writer());
+    second.suspend().await.unwrap();
+    drop(second);
+    drop(access);
     f.task.abort();
 }

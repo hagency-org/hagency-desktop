@@ -123,6 +123,20 @@ pub(crate) fn stray_daemons(ps: &str, uid: u32, own: u32) -> Vec<i32> {
         .collect()
 }
 
+/// A custom installation can only stop a positively identified daemon
+/// with an explicit matching absolute home. Never infer its working directory.
+fn stray_daemons_for_home(ps: &str, uid: u32, own: u32, home: &Path) -> Vec<i32> {
+    let Ok(expected) = crate::owner_roots::real_path(home) else {return vec![]};
+    ps.lines().filter_map(|line| {
+        let pid = stray_daemons(line, uid, own).into_iter().next()?;
+        let (_, args) = line.split_once(" daemon run")?;
+        let args = args.trim();
+        let path = args.strip_prefix("--home ").or_else(|| args.strip_prefix("--home="))?;
+        let actual = crate::owner_roots::real_path(Path::new(path)).ok()?;
+        (actual == expected).then_some(pid)
+    }).collect()
+}
+
 const OWNER_LOCK: &str = ".owner-client.lock";
 
 /// The shared owner-resource locks: the resource ledger's `domain.lock`, each
@@ -186,17 +200,32 @@ pub(super) fn applies(home_dir: &Path, installation: Option<&Path>) -> bool {
 /// daemon the way a service stop does and keeps its sign-in), and wait up to
 /// five seconds for the locks. Only for this computer's own hosting service.
 pub(super) fn drain_stray_daemons(home_dir: &Path, installation: Option<&Path>) {
-    if !applies(home_dir, installation) {
+    if installation.is_some() {
         return;
     }
+    let unscoped = applies(home_dir, installation);
     let Ok(roots) = crate::owner_roots::OwnerRoots::system() else { return };
     let base = roots.base();
-    if !shared_locks_held(base) {
+    if !shared_locks_held(base) && !lock_held(&home_dir.join(crate::daemon::LOCK)) {
         return;
     }
     let Ok(out) = std::process::Command::new("ps").args(["-A", "-ww", "-o", "pid=,uid=,args="]).output() else { return };
     let uid = rustix::process::getuid().as_raw();
-    let strays = stray_daemons(&String::from_utf8_lossy(&out.stdout), uid, std::process::id());
+    let ps = String::from_utf8_lossy(&out.stdout);
+    let own = std::process::id();
+    let mut strays = stray_daemons_for_home(&ps, uid, own, home_dir);
+    if unscoped {
+        // Legacy system services did not specify --home. Never stop a
+        // different explicitly scoped installation, even from the default.
+        strays.extend(
+            ps.lines()
+                .filter(|line| {
+                    line.split_once(" daemon run")
+                        .is_some_and(|(_, args)| args.trim().is_empty())
+                })
+                .flat_map(|line| stray_daemons(line, uid, own)),
+        );
+    }
     for pid in &strays {
         if let Some(pid) = rustix::process::Pid::from_raw(*pid) {
             let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
@@ -206,7 +235,8 @@ pub(super) fn drain_stray_daemons(home_dir: &Path, installation: Option<&Path>) 
         return;
     }
     let deadline = Instant::now() + DRAIN;
-    while shared_locks_held(base) && Instant::now() < deadline {
+    let daemon_lock = home_dir.join(crate::daemon::LOCK);
+    while (shared_locks_held(base) || lock_held(&daemon_lock)) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -276,6 +306,28 @@ mod tests {
         assert_eq!(stray_daemons(ps, 501, 1), vec![101, 104]);
         assert_eq!(stray_daemons(ps, 502, 1), vec![102]);
         assert!(stray_daemons(ps, 0, 1).is_empty());
+    }
+
+    #[test]
+    fn takeover_custom_home_excludes_other_daemons_desktop_and_isolated_installations() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("custom home");
+        std::fs::create_dir(&home).unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        let ps = format!(
+            "1 501 /bin/hagency daemon run --home {0}
+2 501 /bin/hagency daemon run --home={1}
+3 501 /bin/hagency daemon run --home {0}-other
+4 501 /bin/hagency daemon run
+5 501 /bin/hagency
+6 502 /bin/hagency daemon run --home {0}
+7 501 /bin/hagency --hagency-isolated-installation-root /test daemon run --home {0}
+8 501 /bin/hagency daemon run --home {0}",
+            home.display(),
+            alias.display()
+        );
+        assert_eq!(stray_daemons_for_home(&ps, 501, 8, &home), vec![1, 2]);
     }
 
     #[test]

@@ -310,6 +310,21 @@ struct Inner {
     grant_access: Mutex<Option<::hagency::daemon::bridge::OwnerGrantAccess>>,
     read_cache: Mutex<ReadCache>,
 }
+impl crate::hagency::backend::LocalCache for Inner {
+    fn release_local(&self) {
+        let mut manager = self.manager.lock().unwrap_or_else(|p| p.into_inner());
+        let mut grants = self.grant_access.lock().unwrap_or_else(|p| p.into_inner());
+        if manager
+            .as_deref()
+            .is_some_and(|m| matches!(m, NativeManagement::Local(_)) || m.is_retired())
+        {
+            manager.take();
+        }
+        if grants.as_ref().is_some_and(|a| a.is_local() || a.retired()) {
+            grants.take();
+        }
+    }
+}
 impl Drop for Inner {
     fn drop(&mut self) {
         if let Ok(access) = self.grant_access.get_mut()
@@ -618,6 +633,11 @@ impl Host {
             // but its native manager is permanently fenced. Drop its owner
             // handle before a new service tries to acquire the profile lock.
             drop(current.take());
+            self.0
+                .grant_access
+                .lock()
+                .map_err(|_| "management_unavailable")?
+                .take();
         }
         Ok(current.clone())
     }
@@ -632,6 +652,7 @@ impl Host {
             return Ok(manager);
         }
         let service = crate::hagency::backend::Service::for_current()?;
+        service.on_local_release(&self.0);
         let manager = service
             .management_until(ManagementPackage {
                 digest: self.0.digest.clone(),
@@ -1477,7 +1498,7 @@ fn central_command(service: &str, args: Value) -> Result<Option<ManagementComman
     }))
 }
 #[cfg(test)]
-mod cache_tests;
+pub(crate) mod cache_tests;
 
 #[cfg(test)]
 mod tests {

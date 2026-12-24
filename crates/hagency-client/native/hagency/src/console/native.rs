@@ -1367,6 +1367,7 @@ fn request(command: Command) -> Result<(&'static str, String, Option<Value>), Na
 }
 struct Inner {
     host: OwnerHost,
+    parked: StdMutex<Vec<Weak<dyn ReleaseLocal>>>,
     #[cfg(feature = "resource-adoption")]
     current_profile: std::sync::OnceLock<String>,
     service: salvo::Service,
@@ -1421,6 +1422,46 @@ impl Drop for Inner {
 /// standalone browser authentication listens only for its OAuth callback.
 #[derive(Clone)]
 pub struct NativeOwner(Arc<Inner>);
+
+pub struct WeakNativeOwner(Weak<Inner>);
+impl WeakNativeOwner {
+    pub fn alive(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
+
+pub fn registry_held_in_this_process(root: &Path) -> bool {
+    hagency_store::owner_resources::OwnerResourceRegistry::held_in_this_process(root)
+}
+
+// An idle consent dialog must not extend the native session. Only handles
+// still inside the slot are discarded. A confirmation already in flight
+// retains its original value and remains subject to normal native fencing.
+trait ReleaseLocal: Send + Sync {
+    fn release(&self);
+}
+impl<T: Send> ReleaseLocal for StdMutex<Option<T>> {
+    fn release(&self) {
+        self.lock().unwrap_or_else(|p| p.into_inner()).take();
+    }
+}
+impl NativeOwner {
+    pub fn downgrade(&self) -> WeakNativeOwner {
+        WeakNativeOwner(Arc::downgrade(&self.0))
+    }
+
+    pub(crate) fn park<T: Send + 'static>(&self, value: T) -> Arc<StdMutex<Option<T>>> {
+        let slot = Arc::new(StdMutex::new(Some(value)));
+        let mut parked = self.0.parked.lock().unwrap_or_else(|p| p.into_inner());
+        if self.is_retired() {
+            slot.release();
+        } else {
+            parked.retain(|weak| weak.strong_count() > 0);
+            parked.push(Arc::downgrade(&(slot.clone() as Arc<dyn ReleaseLocal>)));
+        }
+        slot
+    }
+}
 #[cfg(feature = "resource-adoption")]
 mod server_administration;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1584,6 +1625,7 @@ impl NativeOwner {
             })
             .ok_or(failure(503, "native_access_unavailable"))?;
         let native = Self(Arc::new(Inner {
+            parked: Default::default(),
             host,
             #[cfg(feature = "resource-adoption")]
             current_profile: std::sync::OnceLock::new(),
@@ -1872,13 +1914,17 @@ impl NativeOwner {
             .load(std::sync::atomic::Ordering::Acquire)
     }
     pub fn retire(&self) {
+        self.0
+            .configuration_stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        let parked = std::mem::take(&mut *self.0.parked.lock().unwrap_or_else(|p| p.into_inner()));
+        for slot in parked.into_iter().filter_map(|weak| weak.upgrade()) {
+            slot.release();
+        }
         self.0.shared_execution.close();
         self.0.managed_runtime.close();
         self.0.management.retire();
         self.0.host.console.retire();
-        self.0
-            .configuration_stopped
-            .store(true, std::sync::atomic::Ordering::Release);
         if let Ok(tasks) = self.0.configuration_tasks.lock() {
             let current = tokio::task::try_id();
             for task in tasks.iter() {

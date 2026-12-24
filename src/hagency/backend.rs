@@ -499,7 +499,22 @@ mod shared_intake;
 #[cfg(feature="shared-budget-execution")]
 mod shared_budget;
 
+/// Weak registrations let a hidden panel keep its UI and lease while
+/// dropping just the in-process clients when custody changes.
+pub(crate) trait LocalCache: Send + Sync {
+    fn release_local(&self);
+}
+
+#[derive(Default)]
+struct LocalCustody {
+    caches: Mutex<Vec<std::sync::Weak<dyn LocalCache>>>,
+    owners: Mutex<Vec<::hagency::native_owner::WeakNativeOwner>>,
+    drains: std::sync::atomic::AtomicUsize,
+    #[cfg(unix)]
+    requesting: std::sync::atomic::AtomicBool,
+}
 struct Inner {
+    local: LocalCustody,
     admission_poll: polling::PollSlot<Option<(std::time::Instant, bool)>>,
     approvals_poll: polling::PollSlot<()>,
     encrypted_approvals: Option<::hagency::encrypted_approvals::Inbox>,
@@ -628,6 +643,7 @@ impl Service {
             state,
             native: tokio::sync::Mutex::new(None),
             remote: Mutex::new(None),
+            local: Default::default(),
             native_retirement: Mutex::new(None),
             current_initialization: Mutex::new(None),
             setup_pending: std::sync::atomic::AtomicBool::new(false),
@@ -1340,10 +1356,32 @@ impl Service {
             }
             return Err("matrix_account_changed".into());
         }
+        let mut owners = self.0.local.owners.lock().unwrap_or_else(|p| p.into_inner());
+        owners.retain(|weak| weak.alive());
+        owners.push(owner.downgrade());
         *handle = Some(owner.clone());
         Ok(())
     }
+    pub(crate) fn on_local_release(&self, cache: &Arc<impl LocalCache + 'static>) {
+        let weak = Arc::downgrade(&(cache.clone() as Arc<dyn LocalCache>));
+        let mut caches = self.0.local.caches.lock().unwrap_or_else(|p| p.into_inner());
+        caches.retain(|w| w.strong_count() > 0);
+        if !caches.iter().any(|w| w.ptr_eq(&weak)) {
+            caches.push(weak);
+        }
+    }
+
     fn retire_poll_clients(&self) {
+        let caches = self
+            .0
+            .local
+            .caches
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        for cache in caches.iter().filter_map(std::sync::Weak::upgrade) {
+            cache.release_local();
+        }
         self.0.admission_poll.retire();
         self.0.approvals_poll.retire();
     }

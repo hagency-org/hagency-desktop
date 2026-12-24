@@ -4,7 +4,10 @@ use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
 #[cfg(unix)]
 mod takeover;
 #[cfg(unix)]
-pub use takeover::{DAEMON_EXECUTABLE, Fingerprint, record_daemon_executable, recorded_daemon_executable, runs_earlier_build};
+pub use takeover::{
+    lock_held, DAEMON_EXECUTABLE, Fingerprint, record_daemon_executable, recorded_daemon_executable,
+    runs_earlier_build,
+};
 
 /// Owner daemon home (ADR 0012, ADR-192), one location for Desktop, the
 /// command line and the LaunchAgent: `~/Library/Application Support/Hagency/owner-daemon`
@@ -14,7 +17,14 @@ pub use takeover::{DAEMON_EXECUTABLE, Fingerprint, record_daemon_executable, rec
 /// owner-client state directory, whose entries are a closed set.
 pub fn default_daemon_dir() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("HAGENCY_OWNER_DAEMON_HOME").filter(|p| !p.is_empty()) {
-        return Ok(PathBuf::from(path));
+        let path = PathBuf::from(path);
+        return if path.is_absolute() {
+            Ok(path)
+        } else {
+            std::env::current_dir()
+                .map(|base| base.join(path))
+                .map_err(|e| e.to_string())
+        };
     }
     Ok(daemon_dir(
         &home()?,
@@ -278,24 +288,33 @@ pub fn install_daemon(home_dir: &Path) -> Result<String, String> {
         let domain = format!("gui/{}", uid());
         let label = format!("{domain}/{DAEMON_LABEL}");
         let _ = launchctl(&["bootout", &label]);
+        let pending = "daemon_service_stop_pending: The previous hosting service is still stopping. Its saved installation was kept; retry after it has drained.";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while launchctl(&["print", &label])?.status.success() {
+            if Instant::now() >= deadline {
+                return Err(pending.into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // A stray daemon may itself own daemon.lock. Waiting to open the
+        // home before draining that process would always time out.
+        #[cfg(unix)]
+        takeover::drain_stray_daemons(home_dir, installation.as_deref());
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let registered=launchctl(&["print", &label])?.status.success();
             let drained=match crate::daemon::DaemonHome::open(home_dir) {
                 Ok(held)=>{drop(held);true},
                 Err(crate::daemon::HomeError::AlreadyRunning)=>false,
                 Err(error)=>return Err(error.to_string()),
             };
-            if !registered && drained { break; }
+            if drained {
+                break;
+            }
             if Instant::now() >= deadline {
-                return Err("daemon_service_stop_pending: The previous hosting service is still stopping. Its saved installation was kept; retry after it has drained.".into());
+                return Err(pending.into());
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        // Leftover headless daemons outside the service can still hold the
-        // shared owner resources, so the new service would only wait.
-        #[cfg(unix)]
-        takeover::drain_stray_daemons(home_dir, installation.as_deref());
         hagency_store::private::replace(&plist,
             daemon_launchd_plist_with_installation(&exe, home_dir, &path, &logs.join("owner-daemon.log"), installation.as_deref()).as_bytes())
             .map_err(|e| format!("{}: {e}", plist.display()))?;
@@ -319,10 +338,10 @@ pub fn install_daemon(home_dir: &Path) -> Result<String, String> {
             .map_err(|e| format!("{}: {e}", unit.display()))?;
         #[cfg(unix)]
         if takeover::applies(home_dir, installation.as_deref()) {
-            // Stop the earlier service first, then the daemons outside it.
             let _ = systemctl(&["stop", "hagency-owner-daemon.service"]);
-            takeover::drain_stray_daemons(home_dir, installation.as_deref());
         }
+        #[cfg(unix)]
+        takeover::drain_stray_daemons(home_dir, installation.as_deref());
         systemctl(&["daemon-reload"])?;
         systemctl(&["enable", "--now", "hagency-owner-daemon.service"])?;
         systemctl(&["restart", "hagency-owner-daemon.service"])?;
