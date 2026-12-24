@@ -110,6 +110,12 @@ messages! {
     StateStoppedBody => "Your resources and settings are saved. Resume hosting when you are ready.", "资源和设置已保留，您可以随时恢复托管。";
     StateOfflineTitle => "Hosting is offline", "托管离线";
     StateOfflineBody => "The Hagency server can't be reached. Work resumes when the connection returns.", "无法连接 Hagency 服务器。连接恢复后会继续工作。";
+    LocalReleaseTitle => "This window is handing off hosting", "此窗口正在交接托管";
+    LocalReleaseBody => "This Hagency window is finishing active tasks and releasing hosting data. Background hosting will start automatically. Your tasks and credentials are kept.", "此 Hagency 窗口正在完成当前任务并释放托管数据。后台托管随后会自动启动，已有任务和凭据都会保留。";
+    OtherWindowTitle => "Another Hagency window is using this account", "另一个 Hagency 窗口正在使用此账号";
+    OtherWindowBody => "Wait for tasks in the other window on this Mac to finish, or close that window to release the hosting data. We’ll check again automatically. Your tasks and credentials are kept.", "本机另一个 Hagency 窗口正在使用此账号的托管数据。请等待任务完成，或关闭那个窗口。系统会自动重试，已有任务和凭据都会保留。";
+    OldDaemonTitle => "An earlier hosting process is still running", "旧的后台托管进程仍在运行";
+    OldDaemonBody => "An earlier background process is using the hosting data. Choose Take over hosting to switch to this app’s service and keep your tasks and credentials.", "旧的后台托管进程仍占用托管数据。点击「接管本机托管」切换到当前应用的服务，已有任务和凭据都会保留。";
     StateOwnerHandoffTitle => "Waiting to take over hosting", "正在等待接管托管";
     StateOwnerHandoffBody => "Another Hagency process still holds this computer’s hosting data. Hosting retries when it is released. Choose Take over hosting to stop the leftover background hosting process and switch to this app’s service. If another Hagency window is open, close it.", "另一个 Hagency 进程仍在使用本机托管数据，释放后托管会自动重试。可直接点击「接管本机托管」，停止残留的后台托管进程并切换为当前应用的服务；若开了另一个 Hagency 窗口，请关闭该窗口。";
     TakeOverHosting => "Take over hosting", "接管本机托管";

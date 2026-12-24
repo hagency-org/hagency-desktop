@@ -42,7 +42,7 @@ fn current_profile_process(name: &str) -> Option<Directory> {
     const CASE: &str = "HAGENCY_RETIREMENT_CURRENT_PROFILE_CASE";
     if std::env::var(CASE).as_deref() != Ok(name) {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([name, "--exact", "--nocapture"])
+            .args([name, "--exact", "--nocapture", "--test-threads=1"])
             .env(CASE, name).output().unwrap();
         assert!(output.status.success(), "{} {}",
             String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
@@ -98,6 +98,7 @@ impl Fixture {
             state: Ok(directory.0.join("owner")),
             native: tokio::sync::Mutex::new(None),
             remote: Mutex::new(None),
+            local: Default::default(),
             native_retirement: Mutex::new(None),
             current_initialization: Mutex::new(None),
             setup_pending: std::sync::atomic::AtomicBool::new(false),

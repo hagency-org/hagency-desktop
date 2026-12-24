@@ -261,3 +261,22 @@ fn read_cache_handoff_requires_the_original_session_and_preserves_age() {
     other.restore_reads(&fresh, saved);
     assert!(other.0.read_cache.lock().unwrap().entries.is_empty());
 }
+
+#[cfg(all(unix, feature = "resource-adoption"))]
+pub(crate) fn parked_management(
+    service: &crate::hagency::backend::Service,
+    manager: Arc<NativeManagement>,
+    access: ::hagency::daemon::bridge::OwnerGrantAccess,
+) -> impl Fn() + use<> {
+    let (host, lease) = host_and_lease();
+    service.on_local_release(&host.0);
+    *host.0.manager.lock().unwrap() = Some(manager.clone());
+    *host.0.grant_access.lock().unwrap() = Some(access);
+    let pulse = crate::miniapps::space_pulse::SessionCache::default();
+    pulse.park_for_test(service, lease, manager);
+    move || {
+        assert!(host.0.manager.lock().unwrap().is_none());
+        assert!(host.0.grant_access.lock().unwrap().is_none());
+        assert!(pulse.empty());
+    }
+}

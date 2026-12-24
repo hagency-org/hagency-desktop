@@ -99,6 +99,7 @@ impl Host {
             manager.retire();
             return Err(error.code);
         }
+        service.on_local_release(&self.0);
         let access = match service.current_grant_access_until(package(), lease.expires()).await {
             Ok(access) => access,
             Err(error) => {

@@ -14,6 +14,8 @@
 use std::path::{Path, PathBuf};
 
 pub use ::hagency::daemon::assignment::SetupReason;
+#[cfg(unix)]
+pub(super) mod handoff;
 
 /// The argument that selects this binary's daemon command line.
 pub const SUBCOMMAND: &str = ::hagency::daemon::cli::SUBCOMMAND;
@@ -28,6 +30,13 @@ pub struct Locations {
 }
 
 impl Locations {
+    pub(super) fn registry_held(&self) -> bool {
+        #[cfg(unix)]
+        return ::hagency::native_owner::registry_held_in_this_process(self.roots.base());
+        #[cfg(not(unix))]
+        false
+    }
+
     /// The OS user's registry (`~/.hagency-owner-resources`, or a test-support
     /// build's isolated installation) and the one daemon home of every host.
     pub fn system() -> Result<Self, String> {
@@ -182,14 +191,35 @@ fn names_former_executable(plist: &str, exe: &Path, home: &Path) -> bool {
         && program.parent().and_then(|folder| folder.canonicalize().ok()).as_deref() == exe.parent()
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 fn service_at(plist: &Path, exe: &Path) -> Service {
+    service_at_home(plist, exe, None)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn service_at_home(plist: &Path, exe: &Path, home: Option<&Path>) -> Service {
     match std::fs::read_to_string(plist) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Service::NotInstalled,
         Err(_) => Service::Unknown,
         Ok(text) => match plist_program(&text) {
             None => Service::Unknown,
             Some(program) => {
+                #[cfg(unix)]
+                if let Some(home) = home {
+                    let args = plist_arguments(&text).unwrap_or_default();
+                    let mut paths = args.iter().enumerate().filter_map(|(i, arg)| {
+                        if arg == "--home" {
+                            args.get(i + 1).map(String::as_str)
+                        } else {
+                            arg.strip_prefix("--home=")
+                        }
+                    });
+                    let Some(path) = paths.next().map(Path::new) else {return Service::OtherProgram};
+                    if paths.next().is_some() || (path != home && !::hagency::owner_roots::real_path(path).ok()
+                        .zip(::hagency::owner_roots::real_path(home).ok()).is_some_and(|(a,b)|a==b)) {
+                        return Service::OtherProgram;
+                    }
+                }
                 let program = Path::new(&program);
                 if program == exe || program.canonicalize().is_ok_and(|p| p == exe) {
                     Service::ThisApp
@@ -226,10 +256,9 @@ pub fn installed_service() -> Service {
         let plist = PathBuf::from(home)
             .join("Library/LaunchAgents")
             .join(format!("{}.plist", ::hagency::service::DAEMON_LABEL));
-        let service = service_at(&plist, &exe);
         match ::hagency::service::default_daemon_dir() {
-            Ok(daemon_home) => running_build(service, &daemon_home, &exe),
-            Err(_) => service,
+            Ok(home) => running_build(service_at_home(&plist, &exe, Some(&home)), &home, &exe),
+            Err(_) => Service::Unknown,
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -488,13 +517,18 @@ fn released(home: &Path, timeout: std::time::Duration) -> bool {
 
 /// Wait until the service reports this owner in a settled hosting state.
 #[cfg(unix)]
-fn confirm(home: &Path, owner: &str, timeout: std::time::Duration, cancel: &helper::Cancellation) -> Progress {
-    use owner_dashboard::dto::HostingState;
+fn confirm(
+    locations: &Locations,
+    account: &Account,
+    home: &Path,
+    timeout: std::time::Duration,
+    cancel: &helper::Cancellation,
+) -> Progress {
     let start = std::time::Instant::now();
     while start.elapsed() < timeout && !cancel.cancelled() {
+        super::backend::Service::request_current_daemon_handoff(account);
         if let Some((_, hello)) = daemon::hello(home, std::time::Duration::from_secs(5))
-            && hello.owner_id.as_deref() == Some(owner)
-            && matches!(hello.hosting, HostingState::Running | HostingState::Paused | HostingState::Stopped)
+            && handoff::confirmed(locations, account, home, hello.owner_id.as_deref(), hello.hosting)
         {
             return Progress::Done;
         }
@@ -591,6 +625,7 @@ fn run_job(kind: JobKind, account: &Account, data_dir: &Path, cancel: &helper::C
             }
         }
     }
+    super::backend::Service::request_current_daemon_handoff(account);
     report(Progress::Enabling);
     // Starting the service always restarts it: the owner asked for this app's
     // service, and the running one may be an earlier build or wait for
@@ -607,7 +642,13 @@ fn run_job(kind: JobKind, account: &Account, data_dir: &Path, cancel: &helper::C
         }
     }
     report(Progress::Confirming);
-    let result = confirm(&account_home, owner, Duration::from_secs(45), cancel);
+    let result = confirm(
+        &locations,
+        account,
+        &account_home,
+        Duration::from_secs(45),
+        cancel,
+    );
     match (result, registration_pending) {
         (Progress::Unconfirmed, Some(code)) => Progress::Failed(code),
         (result, _) => result,
@@ -723,6 +764,7 @@ pub struct View {
     /// `None` until the first read for this account completes.
     pub execution: Option<Result<Execution, String>>,
     pub service: Option<Service>,
+    pub handoff_holder: owner_dashboard::HandoffHolder,
     /// The running job, or the last finished one, for this account.
     pub job: Option<(JobKind, Progress)>,
     /// Which pools' Claude Agents run in containers on this computer; `None`
@@ -738,6 +780,9 @@ struct Shared {
     view: View,
     reading: bool,
     read_at: Option<std::time::Instant>,
+    /// True while the daemon snapshot reports owner-root or registry contention,
+    /// enabling external lock-holder inspection without polling `lsof` when healthy.
+    handoff_waiting: bool,
     /// A pool's container change is running (one at a time); it, not a
     /// read, decides.
     containers_running: bool,
@@ -758,6 +803,23 @@ fn shared() -> std::sync::MutexGuard<'static, Shared> {
 const READ_EVERY_ACTIVE: std::time::Duration = std::time::Duration::from_secs(2);
 const READ_EVERY_IDLE: std::time::Duration = std::time::Duration::from_secs(6);
 
+/// Record whether the live daemon snapshot is waiting on an owner-lock handoff.
+/// Entering contention schedules an immediate status read to identify the holder.
+pub fn set_handoff_waiting(account: &Account, waiting: bool) {
+    let mut state = shared();
+    if state.account.as_ref() == Some(account) && state.handoff_waiting != waiting {
+        state.handoff_waiting = waiting;
+        if waiting {
+            state.read_at = None;
+        }
+        let wake = waiting && !state.reading;
+        drop(state);
+        if wake {
+            makepad_widgets::SignalToUI::set_ui_signal();
+        }
+    }
+}
+
 /// The page state for `account`, scheduling a background status read on the
 /// blocking pool when stale. Reads only memory.
 pub fn view(account: &Account) -> View {
@@ -772,16 +834,38 @@ pub fn view(account: &Account) -> View {
         let generation = state.view.generation + 1;
         state.view = View { generation, ..View::default() };
         state.read_at = None;
+        state.handoff_waiting = false;
     }
     let active_work = state.view.job.as_ref().is_some_and(|(_, p)| !p.finished())
-        || state.containers_running;
+        || state.containers_running
+        || state.handoff_waiting
+        || state.view.handoff_holder == owner_dashboard::HandoffHolder::ThisWindow;
     let interval = if active_work { READ_EVERY_ACTIVE } else { READ_EVERY_IDLE };
     if !state.reading && state.read_at.is_none_or(|at| at.elapsed() >= interval) {
         state.reading = true;
+        let inspect_external = state.handoff_waiting;
         let account = account.clone();
         crate::sliding_sync::backend_runtime().spawn_blocking(move || {
-            let execution = Locations::system().and_then(|l| execution(&l, &account.origin, &account.owner));
+            let locations = Locations::system();
+            let execution = locations
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|l| execution(l, &account.origin, &account.owner));
             let service = installed_service();
+            #[cfg(not(unix))]
+            let _ = inspect_external;
+            #[cfg(not(unix))]
+            let holder = owner_dashboard::HandoffHolder::Unknown;
+            #[cfg(unix)]
+            let holder = if let (Ok(locations), Ok(Execution::Daemon { .. })) = (&locations, &execution) {
+                let holder = handoff::holder_with_external(locations, &account, service, inspect_external);
+                if holder == owner_dashboard::HandoffHolder::ThisWindow {
+                    super::backend::Service::request_current_daemon_handoff(&account);
+                }
+                holder
+            } else {
+                owner_dashboard::HandoffHolder::Unknown
+            };
             let read = read_containers(&account);
             let mut state = shared();
             state.reading = false;
@@ -789,10 +873,12 @@ pub fn view(account: &Account) -> View {
             let containers = merged_containers(state.view.containers.as_ref(), read, state.containers_running);
             if state.account.as_ref() == Some(&account)
                 && (state.view.execution.as_ref() != Some(&execution)
+                    || state.view.handoff_holder != holder
                     || state.view.service != Some(service)
                     || state.view.containers != containers)
             {
                 state.view.execution = Some(execution);
+                state.view.handoff_holder = holder;
                 state.view.service = Some(service);
                 state.view.containers = containers;
                 state.view.generation += 1;
@@ -1619,6 +1705,114 @@ mod tests {
     }
 
     #[test]
+    fn hosting_confirmation_requires_matching_account_home_and_live_daemon_locks() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        use owner_dashboard::dto::HostingState::*;
+        for custom in [false, true] {
+            // Keep the Unix socket name below macOS's sun_path limit.
+            let temp = tempfile::tempdir_in("/tmp").unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            let mut locations = Locations::at(&base);
+            if custom {
+                locations.daemon_home = base.join("custom home");
+            }
+            let daemon = locations.daemon_home();
+            private(daemon);
+            let account = Account {
+                origin: ORIGIN.into(),
+                owner: OWNER.into(),
+            };
+            let root = select_root(&locations, &base.join("data"), ORIGIN, OWNER).unwrap();
+            ::hagency::owner_host::initialize(&root).unwrap();
+            // Cover legacy base enrollment and current multi-account routing.
+            let scoped = ::hagency::daemon::accounts::home(daemon, ORIGIN, OWNER).unwrap();
+            let home = if custom {
+                private(&scoped);
+                scoped.as_path()
+            } else {
+                daemon
+            };
+            Enrollment::enroll(home, ORIGIN, OWNER, None, &root).unwrap();
+            let confirmed = |status| handoff::confirmed(&locations, &account, home, Some(OWNER), status);
+            assert!(confirmed(Stopped));
+            assert!(!confirmed(Running));
+            // One isolated process must hold both real locks. EOF or unwinding
+            // closes the pipe, so even a failed assertion releases the helper.
+            let mut child = Command::new("python3")
+                .args([
+                    "-c",
+                    r#"
+import fcntl, json, os, socket, sys
+os.umask(0o077)
+files = [open(p, "a+") for p in sys.argv[1:3]]
+for f in files:
+    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+listener = socket.socket(socket.AF_UNIX)
+listener.bind(sys.argv[3])
+listener.listen()
+listener.settimeout(10)
+print("locked", flush=True)
+conn, _ = listener.accept()
+stream = conn.makefile("rb")
+request = json.loads(stream.read(int.from_bytes(stream.read(4), "big")))
+assert request.get("accountScope", "") == sys.argv[5]
+reply = json.dumps(dict(version=request["version"], requestId=request["requestId"],
+    result=dict(apiVersion=request["version"], dashboardVersion=1,
+                ownerId=sys.argv[4], hosting="running"))).encode()
+conn.sendall(len(reply).to_bytes(4, "big") + reply)
+sys.stdin.read()
+"#,
+                ])
+                .arg(root.join(".owner-client.lock"))
+                .arg(daemon.join(::hagency::daemon::LOCK))
+                .arg(daemon.join(owner_dashboard::transport::SOCKET))
+                .arg(OWNER)
+                .arg(if custom {
+                    scoped.file_name().unwrap().to_str().unwrap()
+                } else {
+                    ""
+                })
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut ready = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut ready)
+                .unwrap();
+            assert_eq!(ready.trim(), "locked");
+            assert_eq!(
+                confirm(
+                    &locations,
+                    &account,
+                    home,
+                    std::time::Duration::from_secs(3),
+                    &helper::Cancellation::default()
+                ),
+                Progress::Done
+            );
+            assert!(confirmed(Paused));
+            assert!(!handoff::confirmed(
+                &locations,
+                &account,
+                home,
+                Some(OTHER),
+                Running
+            ));
+            assert!(!handoff::confirmed(
+                &locations,
+                &account,
+                &base,
+                Some(OWNER),
+                Running
+            ));
+            assert!(child.wait().unwrap().success());
+            assert!(!confirmed(Running));
+        }
+    }
+
+    #[test]
     fn macos_requires_setup_and_never_runs_the_owner_in_this_process() {
         let temp = Temp::new();
         let locations = temp.locations();
@@ -1661,6 +1855,14 @@ mod tests {
         let write = |program: &Path| std::fs::write(&plist, ::hagency::service::daemon_launchd_plist(
             program, Path::new("/home/a/owner-daemon"), "/usr/bin", Path::new("/tmp/owner-daemon.log"))).unwrap();
         write(&exe);
+        assert_eq!(
+            service_at_home(&plist, &exe, Some(Path::new("/home/a/owner-daemon"))),
+            Service::ThisApp
+        );
+        assert_eq!(
+            service_at_home(&plist, &exe, Some(&temp.0)),
+            Service::OtherProgram
+        );
         assert_eq!(service_at(&plist, &exe), Service::ThisApp);
         write(&exe.with_file_name("rinx"));
         assert_eq!(service_at(&plist, &exe), Service::OtherProgram);

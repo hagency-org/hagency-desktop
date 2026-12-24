@@ -728,8 +728,6 @@ impl NewRoomDialog {
         let Some(selected) = self.selected_space().cloned() else {
             let name = config.name.clone();
             spawn_async_task(async move {
-                let mut request = request;
-                super::agent_service::configure_group(&client, &mut request).await;
                 if !crate::matrix_context::is_current(&client) {return;}
                 let outcome = match client.create_room(request).await {
                     Ok(room) => CreatedOutcome::Ready {

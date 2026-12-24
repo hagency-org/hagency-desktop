@@ -509,6 +509,40 @@ fn a_clock_ahead_tells_the_owner_to_set_the_clock_not_that_the_server_is_unreach
     assert!(zh.contains("时钟") && zh.contains("自动设置日期与时间"), "{zh}");
 }
 #[test]
+fn handoff_holder_gives_the_correct_action_in_both_languages() {
+    use crate::HandoffHolder::*;
+    for locale in [Locale::En, Locale::ZhHans] {
+        for (holder, title, body, takeover) in [
+            (
+                Unknown,
+                Msg::StateOwnerHandoffTitle,
+                Msg::StateOwnerHandoffBody,
+                true,
+            ),
+            (ThisWindow, Msg::LocalReleaseTitle, Msg::LocalReleaseBody, false),
+            (OtherWindow, Msg::OtherWindowTitle, Msg::OtherWindowBody, false),
+            (LeftoverDaemon, Msg::OldDaemonTitle, Msg::OldDaemonBody, true),
+        ] {
+            let mut state = fixtures::scenario("offline").unwrap();
+            state.locale = locale;
+            state.options = Some(crate::HostOptions {
+                handoff_holder: holder,
+                ..Default::default()
+            });
+            state.snapshot.as_mut().unwrap().hosting.detail = Some("native_owner_root_busy".into());
+            let card = state.present(clock()).hosting.unwrap();
+            assert_eq!(card.title, tr(locale, title));
+            assert_eq!(card.body, tr(locale, body));
+            assert_eq!(card.show_takeover, takeover);
+            state.options.as_mut().unwrap().foreign_service = true;
+            assert_eq!(
+                state.present(clock()).hosting.unwrap().show_takeover,
+                holder != ThisWindow
+            );
+        }
+    }
+}
+#[test]
 fn owner_writer_contention_shows_waiting_for_hosting_handoff() {
     for locale in [Locale::En, Locale::ZhHans] {
         let mut state = fixtures::scenario("offline").unwrap();

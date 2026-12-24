@@ -82,11 +82,14 @@ impl CreateRoomConfig {
     }
 }
 
+pub(super) mod project_service;
+
 pub(super) struct FreshState {
+    #[cfg(test)]
     pub(super) power_content: serde_json::Value,
     pub(super) service_membership: String,
     pub(super) viewer_joined: bool,
-    creator_server: OwnedServerName,
+    pub(super) creator_server: OwnedServerName,
     pub(super) space: bool,
     name: RoomNameId,
     topic: String,
@@ -95,24 +98,29 @@ pub(super) struct FreshState {
 }
 
 pub(super) async fn fresh_state(client: &Client, room: &Room) -> Result<FreshState> {
+    let events = state_events(client, room.room_id()).await?;
+    parse_state(room.room_id(), &events, room.own_user_id())
+}
+
+async fn state_events(client: &Client, room: &RoomId) -> Result<Vec<serde_json::Value>> {
+    use matrix_sdk::ruma::api::client::state::get_state_events;
+    matrix_context::ensure_current(client)?;
+    let response = client.send(get_state_events::v3::Request::new(room.to_owned())).await?;
+    matrix_context::ensure_current(client)?;
+    Ok(response.room_state.iter()
+        .map(|raw| serde_json::from_str(raw.json().get()))
+        .collect::<serde_json::Result<_>>()?)
+}
+
+pub(super) fn parse_state(
+    room: &RoomId,
+    events: &[serde_json::Value],
+    viewer: &matrix_sdk::ruma::UserId,
+) -> Result<FreshState> {
     use matrix_sdk::ruma::events::room::{
         create::RoomCreateEventContent,
         power_levels::{RoomPowerLevels, RoomPowerLevelsEventContent, RoomPowerLevelsSource},
     };
-    matrix_context::ensure_current(client)?;
-    let response = client
-        .send(
-            matrix_sdk::ruma::api::client::state::get_state_events::v3::Request::new(
-                room.room_id().to_owned(),
-            ),
-        )
-        .await?;
-    matrix_context::ensure_current(client)?;
-    let events = response
-        .room_state
-        .iter()
-        .map(|raw| serde_json::from_str::<serde_json::Value>(raw.json().get()))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
     let find = |kind: &str| {
         events
             .iter()
@@ -148,7 +156,7 @@ pub(super) async fn fresh_state(client: &Client, room: &Room) -> Result<FreshSta
     );
     let name = find("m.room.name")
         .and_then(|e| e["content"]["name"].as_str())
-        .unwrap_or(room.room_id().as_str());
+        .unwrap_or(room.as_str());
     let topic = find("m.room.topic")
         .and_then(|e| e["content"]["topic"].as_str())
         .unwrap_or_default()
@@ -170,16 +178,16 @@ pub(super) async fn fresh_state(client: &Client, room: &Room) -> Result<FreshSta
     let membership = |id: &matrix_sdk::ruma::UserId| events.iter()
         .find(|e| e["type"] == "m.room.member" && e["state_key"] == id.as_str())
         .and_then(|e| e["content"]["membership"].as_str()).unwrap_or("").to_owned();
-    let viewer = room.own_user_id();
     Ok(FreshState {
         viewer_joined: membership(viewer) == "join",
         service_membership: super::agent_service::identity(viewer).map(|id| membership(&id)).unwrap_or_default(),
+        #[cfg(test)]
         power_content: find("m.room.power_levels").map(|e| e["content"].clone()).unwrap_or_default(),
         creator_server,
         space: creation.room_type == Some(RoomType::Space),
         name: RoomNameId::new(
             matrix_sdk::RoomDisplayName::Named(name.into()),
-            room.room_id().to_owned(),
+            room.to_owned(),
         ),
         topic,
         levels,
@@ -341,14 +349,14 @@ where
             else { crate::i18n::tr(ROOM_SETUP_INCOMPLETE).to_owned() }
         }
         Ok(_) => crate::i18n::tr(ROOM_SETUP_INCOMPLETE).to_owned(),
-        Err(error) => format!("{}: {error}", crate::i18n::tr(ROOM_SETUP_INCOMPLETE)),
+        Err(error) => format!("{}: {}", crate::i18n::tr(ROOM_SETUP_INCOMPLETE), setup_error(&error)),
     };
     // A successful parent link can carry an advisory backlink warning. Keep it
     // visible even when the independent Project registration also succeeds.
     Ok(if linked == "Room added to space." { message } else { format!("{message}\n{linked}") })
 }
 
-async fn add_existing_room(client: &Client, parent: &RoomId, child: &RoomId) -> Result<String> {
+async fn add_existing_room(client: &Client, parent: &RoomId, child: &RoomId, finish: bool) -> Result<String> {
     matrix_context::ensure_current(client)?;
     let service = crate::hagency::backend::Service::for_current().map_err(|e| anyhow!(e))?;
     let projects = service.execute(crate::hagency::model::Command::Projects).await.map_err(|e| anyhow!(e))?;
@@ -356,6 +364,14 @@ async fn add_existing_room(client: &Client, parent: &RoomId, child: &RoomId) -> 
     let message = finish_existing_room_link(parent, child, &projects,
         || link(client, parent, child, true),
         |command| async {
+            // Only the explicit Finish setup action on an already-linked
+            // project room repairs invitations. Never invite into a DM or
+            // when the SDK cannot confirm that this is a group room.
+            if finish && let Some(room) = client.get_room(child)
+                && matches!(room.is_direct().await, Ok(false))
+            {
+                project_service::ensure_invited(client, child).await.map_err(|e| e.to_string())?;
+            }
             matrix_context::ensure_current(client).map_err(|e| e.to_string())?;
             service.execute(command).await
         },
@@ -458,6 +474,13 @@ async fn adopt_space(client: &Client, space: &RoomId, folder: Option<String>) ->
     Ok((message, reply))
 }
 
+fn setup_error(code: &str) -> &str {
+    match code {
+        "authorization_time_window_unavailable" => crate::i18n::tr("The server authorization is outside its time window. Check the device and server clocks, then retry."),
+        other => super::mobile_chat_info::service_invitation_error(other).map(crate::i18n::tr).unwrap_or(other),
+    }
+}
+
 async fn finish_creation(
     client: &Client,
     name: RoomNameId,
@@ -477,14 +500,10 @@ async fn finish_creation(
             ensure_creation_adoption(&reply, name.room_id(), true, None)?;
             note = Some(message);
         } else if let Some(project_id) = project {
-            matrix_context::ensure_current(client)?;
-            let service =
-                crate::hagency::backend::Service::for_current().map_err(|e| anyhow!(e))?;
-            let value = service.execute(crate::hagency::model::Command::AdoptRoom {
-                project_id: project_id.clone(),
-                room_id: name.room_id().to_string(),
-            }).await.map_err(|e| anyhow!(e))?;
-            ensure_creation_adoption(&value, name.room_id(), false, Some(&project_id))?;
+            project_service::finish(client, name.room_id(), &config, project_id, |command| async move {
+                let service = crate::hagency::backend::Service::for_current()?;
+                service.execute(command).await
+            }).await?;
         }
         matrix_context::ensure_current(client)?;
         Ok(note)
@@ -506,10 +525,7 @@ async fn finish_creation(
             format!(
                 "{}: {}",
                 crate::i18n::tr("Created, but setup is incomplete. Use Finish setup to retry."),
-                match error.to_string().as_str() {
-                    "authorization_time_window_unavailable" => crate::i18n::tr("The server authorization is outside its time window. Check the device and server clocks, then retry."),
-                    other => other,
-                }
+                setup_error(&error.to_string())
             ),
             true,
         ),
@@ -2008,7 +2024,7 @@ impl Widget for SpaceManagementPanel {
                         let remote_parent = self.choice().is_some_and(|space| space.remote_kind == Some(RemoteKind::Ordinary));
                         self.run(cx, async move {
                             if remote_parent { ensure_remote_ordinary(&client, &parent).await?; }
-                            Ok((add_existing_room(&client, &parent, &child).await?, None, false))
+                            Ok((add_existing_room(&client, &parent, &child, finish).await?, None, false))
                         });
                     } else {
                         // The confirmation callback carries the exact account/space/room,
@@ -2397,6 +2413,37 @@ mod tests {
         let wrong = finish_existing_room_link(&parent,&child,&agent,|| async {Ok("Room added to space.".into())},|_| async {Ok(serde_json::json!({"room":{"projectId":"p","roomId":"!other:test","active":true}}))}).await.unwrap();
         assert_eq!(wrong,crate::i18n::tr(ROOM_SETUP_INCOMPLETE));
     }
+    #[tokio::test]
+    async fn finish_setup_translates_service_permissions_for_existing_and_created_rooms() {
+        let parent = RoomId::parse("!space:test").unwrap();
+        let child = RoomId::parse("!existing:test").unwrap();
+        let projects = serde_json::json!({"projects":[{"id":"p","spaceId":parent,"active":true}]});
+        for code in [
+            "service_invitation_denied",
+            "agent_service_invite_permission_required",
+            "agent_service_banned",
+            "matrix_permission_denied",
+        ] {
+            let english = crate::home::mobile_chat_info::agent_binding_error(code);
+            assert_ne!(
+                crate::i18n::text_for(crate::i18n::Language::Chinese, english),
+                english
+            );
+            assert_eq!(setup_error(code), crate::i18n::tr(english));
+            let message = finish_existing_room_link(
+                &parent,
+                &child,
+                &projects,
+                || async { Ok("Room added to space.".into()) },
+                |_| async { Err(code.to_owned()) },
+            )
+            .await
+            .unwrap();
+            assert!(message.contains(crate::i18n::tr(english)));
+            assert!(!message.contains(code));
+        }
+    }
+
     #[test]
     fn manage_space_reconstructs_incomplete_registration_from_server_state() {
         let (_,mut panel)=panel();let candidate=space("!space:test",Some("p"),true);

@@ -24,9 +24,44 @@ pub enum Error {
     #[error("owner-client HTTP listener failed")]
     Server,
 }
+// Count by canonical path: a new open can win the kernel lock between
+// closing the file and dropping the previous registration.
+static HELD_ROOTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+struct HeldRoot(PathBuf);
+impl HeldRoot {
+    fn new(path: &Path) -> Self {
+        *HELD_ROOTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(path.to_owned())
+            .or_default() += 1;
+        Self(path.to_owned())
+    }
+}
+impl Drop for HeldRoot {
+    fn drop(&mut self) {
+        let mut roots = HELD_ROOTS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = roots.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                roots.remove(&self.0);
+            }
+        }
+    }
+}
+pub fn held_in_this_process(root: &Path) -> bool {
+    let path = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    HELD_ROOTS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(&path)
+}
 struct State {
     path: PathBuf,
     _lock: std::fs::File,
+    // Field order matters: close the file before reporting release.
+    _held: HeldRoot,
     directory: std::fs::File,
 }
 fn allowed_entry(name: &str) -> bool {
@@ -80,6 +115,7 @@ fn prepare(path: &Path) -> Result<State, Error> {
         .map_err(|_| Error::State)?
         .into_std_file();
     Ok(State {
+        _held: HeldRoot::new(&path),
         path,
         _lock: lock,
         directory,

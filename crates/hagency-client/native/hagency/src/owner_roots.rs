@@ -96,7 +96,7 @@ fn check_identity(origin: &str, owner: &str) -> Result<(), RootError> {
 
 /// Resolve symlink aliases through the nearest existing ancestor, without
 /// creating anything. `InvalidInput` for a relative or unnamed path.
-pub(crate) fn real_path(path: &Path) -> std::io::Result<PathBuf> {
+pub fn real_path(path: &Path) -> std::io::Result<PathBuf> {
     let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
     if !path.is_absolute() {
         return Err(invalid());

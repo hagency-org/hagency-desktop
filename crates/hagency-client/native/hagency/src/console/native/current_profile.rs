@@ -99,6 +99,15 @@ pub struct CurrentProfileSelection {
     pub(super) device: String,
 }
 impl CurrentProfileSelection {
+    pub async fn shutdown_registry(&self) -> Result<(), NativeError> {
+        if self.registry.writer_open() {
+            let result = self.registry.shutdown().await;
+            if self.registry.writer_open() {
+                result.map_err(registry_open_error)?;
+            }
+        }
+        Ok(())
+    }
     fn descriptor(&self) -> Descriptor {
         Descriptor {
             version: 4,

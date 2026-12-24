@@ -56,7 +56,50 @@ impl Drop for RetireGuard {
 // One slot per panel lease. Serialize overlapping refreshes so their combined
 // fan-out never exceeds the seven independent central reads below.
 #[derive(Clone, Default)]
-pub(super) struct SessionCache(Arc<tokio::sync::Mutex<Option<CachedSession>>>);
+pub(crate) struct SessionCache(Arc<SessionSlots>);
+#[derive(Default)]
+struct SessionSlots {
+    refresh: tokio::sync::Mutex<()>,
+    idle: std::sync::Mutex<Option<CachedSession>>,
+}
+impl crate::hagency::backend::LocalCache for SessionSlots {
+    fn release_local(&self) {
+        let mut slot = self.idle.lock().unwrap_or_else(|p| p.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|s| matches!(&*s.manager.0, ManagementClient::Local(_)))
+        {
+            slot.take();
+        }
+    }
+}
+impl SessionCache {
+    #[cfg(test)]
+    pub(crate) fn park_for_test(&self, service: &Service, lease: Lease, manager: Arc<ManagementClient>) {
+        self.keep(service, lease, service.identity(), RetireGuard(manager));
+        assert!(self.slot().is_some());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn empty(&self) -> bool {
+        self.slot().is_none()
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<CachedSession>> {
+        self.0.idle.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    fn keep(&self, service: &Service, lease: Lease, identity: String, manager: RetireGuard) {
+        service.on_local_release(&self.0);
+        let mut slot = self.slot();
+        if !manager.0.is_retired() {
+            *slot = Some(CachedSession {
+                lease,
+                identity,
+                manager,
+            });
+        }
+    }
+}
 struct CachedSession {
     lease: Lease,
     identity: String,
@@ -253,7 +296,7 @@ fn agent_stage_and_risk(state: &str, period_state: &str, needs_action: bool) -> 
 /// local hosting daemon is stopped or Hagency management is not configured on
 /// this server.
 pub(super) async fn fetch_hagency_snapshot(lease: Lease, cache: SessionCache) -> Result<Value, String> {
-    let mut slot = cache.0.lock().await;
+    let _refresh = cache.0.refresh.lock().await;
     let account_from_lease = verify_lease_current(&lease)?;
     let service = match Service::for_current() {
         Ok(service) => service,
@@ -272,15 +315,15 @@ pub(super) async fn fetch_hagency_snapshot(lease: Lease, cache: SessionCache) ->
 
     let identity = service.identity();
     let until = lease.expires().min(Instant::now() + MANAGEMENT_DEADLINE);
-    if slot.as_ref().is_some_and(|kept| {
+    if cache.slot().as_ref().is_some_and(|kept| {
         same_session(&kept.lease, &kept.identity, &lease, &identity) && !kept.manager.0.is_retired()
     }) {
         if let Err(reason) = service.verify_matrix(false).await {
-            slot.take();
+            cache.slot().take();
             return Ok(unavailable_snapshot(&account, &origin, local_hosting, &reason));
         }
     } else {
-        slot.take();
+        cache.slot().take();
         let package = ManagementPackage {
             digest: blake3::hash(b"rinx-space-pulse-readonly-v2").to_hex().to_string(),
             instance: lease.identity().generation,
@@ -292,10 +335,15 @@ pub(super) async fn fetch_hagency_snapshot(lease: Lease, cache: SessionCache) ->
             Err(reason) => return Ok(unavailable_snapshot(&account, &origin, local_hosting, &reason)),
         };
         verify_lease_current(&lease)?;
-        *slot = Some(CachedSession { lease: lease.clone(), identity, manager });
+        cache.keep(&service, lease.clone(), identity, manager);
     }
     verify_lease_current(&lease)?;
-    let manager = &slot.as_ref().unwrap().manager.0;
+    let client = cache
+        .slot()
+        .as_ref()
+        .map(|s| s.manager.0.clone())
+        .ok_or("management_scope_changed")?;
+    let manager = &client;
     let session = match tokio::time::timeout_at(until.into(), manager.central(ManagementCommand::Session {})).await {
         Ok(Ok(value)) => value,
         failed => {
@@ -303,7 +351,7 @@ pub(super) async fn fetch_hagency_snapshot(lease: Lease, cache: SessionCache) ->
                 Ok(Err(err)) => err.code,
                 _ => "management_timeout".into(),
             };
-            slot.take();
+            cache.slot().take();
             return Ok(unavailable_snapshot(&account, &origin, local_hosting, &reason));
         }
     };

@@ -166,6 +166,8 @@ pub struct OwnerDashboardHost {
     #[rust] started: bool,
     #[rust] account: Option<hosting::Account>,
     #[rust] connector: Option<DaemonConnector>,
+    #[rust] connector_home: Option<std::path::PathBuf>,
+    #[rust] holder: owner_dashboard::HandoffHolder,
     #[rust] refresh: Timer,
     /// Refresh ticks since shown: a dashboard whose snapshots stop changing is
     /// asked on fewer of them.
@@ -198,6 +200,8 @@ impl OwnerDashboardHost {
             // Drop the old event queue before changing identities. Late
             // replies cannot populate the next account's dashboard.
             self.connector = None;
+            self.connector_home = None;
+            self.holder = Default::default();
             self.applied = None;
             self.job = None;
             self.page = None;
@@ -212,17 +216,40 @@ impl OwnerDashboardHost {
         let Some(account) = account else { return };
         if !self.active { return }
         let view = hosting::view(&account);
+        let finished = self.job != view.job
+            && matches!(
+                view.job,
+                Some((_, Progress::Done | Progress::Unconfirmed | Progress::Failed(_)))
+            );
         if self.applied != Some(view.generation) {
             self.applied = Some(view.generation);
             self.apply(cx, &view);
         }
         let keep_running = cx.global::<crate::settings::app_preferences::AppPreferencesGlobal>().0.keep_hosting_after_quit;
         self.options(cx, keep_running);
-        if self.page.as_ref().is_some_and(|page| page.hosted) && self.connector.is_none()
+        if self.page.as_ref().is_some_and(|page| page.hosted)
             && let Some(Ok(Execution::Daemon { home })) = &view.execution {
-            self.connector = Some(DaemonConnector::spawn(DaemonEndpoint::new(home.clone()), OwnerScope::Fixed(account.owner.clone()), SignalToUI::set_ui_signal));
-            let view = dashboard.view_state(cx);
-            self.submit(cx, Job::Snapshot { period: view.period, usage_filter: Some(view.usage_filter()) });
+            let reconnect = self.connector.is_none() || self.connector_home.as_ref() != Some(home);
+            if reconnect {
+                self.connector = None;
+                self.connector_home = Some(home.clone());
+                self.connector = Some(DaemonConnector::spawn(
+                    DaemonEndpoint::new(home.clone()),
+                    OwnerScope::Fixed(account.owner.clone()),
+                    SignalToUI::set_ui_signal,
+                ));
+            }
+            if reconnect || finished {
+                self.refresh_ticks = 0;
+                let view = dashboard.view_state(cx);
+                self.submit(
+                    cx,
+                    Job::Snapshot {
+                        period: view.period,
+                        usage_filter: Some(view.usage_filter()),
+                    },
+                );
+            }
         }
     }
 
@@ -230,12 +257,14 @@ impl OwnerDashboardHost {
     /// in-app note, and a notice when a service step changed.
     fn apply(&mut self, cx: &mut Cx, view: &hosting::View) {
         let dashboard = self.dashboard(cx);
+        self.holder = view.handoff_holder;
         let page = page(view, self.last_need.unwrap_or(SetupNeed::NotSetUp));
         if let Some(setup) = &page.setup {
             self.last_need = Some(setup.need);
         }
         if !page.hosted {
             self.connector = None;
+            self.connector_home = None;
         }
         if page.in_app {
             dashboard.set_connection(cx, ConnectionStatus::UnsupportedPlatform);
@@ -245,7 +274,10 @@ impl OwnerDashboardHost {
             self.job = view.job.clone();
             if let Some(job) = &view.job {
                 let notice = job_notice(job, page.setup.is_some(), dashboard.locale());
-                if notice.is_some() || job.1 == Progress::Cancelled {
+                if job.1 == Progress::Failed("owner_handoff_waiting") {
+                    // The hosting card has the holder-specific explanation.
+                    dashboard.set_notice(cx, None);
+                } else if notice.is_some() || job.1 == Progress::Cancelled {
                     dashboard.set_notice(cx, notice);
                 }
             }
@@ -263,7 +295,8 @@ impl OwnerDashboardHost {
         let options = page.hosted.then(|| HostOptions {
             keep_running,
             busy: page.busy,
-            foreign_service: page.foreign_service,
+            handoff_holder: self.holder,
+            foreign_service: page.foreign_service && self.holder != owner_dashboard::HandoffHolder::ThisWindow,
             containers: page.containers.clone(),
         });
         self.dashboard(cx).set_options(cx, options);
@@ -296,7 +329,19 @@ impl OwnerDashboardHost {
                 ConnectorEvent::Owner(reported) if reported != owner => dashboard.set_connection(cx, ConnectionStatus::OwnerMismatch),
                 ConnectorEvent::Connection(status) => dashboard.set_connection(cx, status),
                 ConnectorEvent::PendingCommand(command) => dashboard.recover_command(cx, command),
-                ConnectorEvent::Snapshot { snapshot, period } => { dashboard.set_snapshot_for_period(cx, snapshot, period); },
+                ConnectorEvent::Snapshot { snapshot, period } => {
+                    if !self.fixture && let Some(account) = &self.account {
+                        let waiting = matches!(
+                            snapshot.hosting.state,
+                            owner_dashboard::dto::HostingState::Starting | owner_dashboard::dto::HostingState::Offline
+                        ) && matches!(
+                            snapshot.hosting.detail.as_deref(),
+                            Some("owner_resource_registry_busy" | "native_owner_root_busy")
+                        );
+                        hosting::set_handoff_waiting(account, waiting);
+                    }
+                    dashboard.set_snapshot_for_period(cx, snapshot, period);
+                },
                 ConnectorEvent::CommandResult { request_id, result } => dashboard.command_result(cx, &request_id, result),
                 _ => {},
             }
@@ -377,7 +422,9 @@ impl Widget for OwnerDashboardHost {
         }
         if self.active && self.refresh.is_event(event).is_some() {
             self.refresh_ticks = self.refresh_ticks.wrapping_add(1);
-            if self.refresh_ticks % refresh_every(self.dashboard(cx).unchanged_snapshots()) == 0 {
+            if self.holder == owner_dashboard::HandoffHolder::ThisWindow
+                || self.refresh_ticks % refresh_every(self.dashboard(cx).unchanged_snapshots()) == 0
+            {
                 let view = self.dashboard(cx).view_state(cx);
                 self.submit(cx, Job::Snapshot { period: view.period, usage_filter: Some(view.usage_filter()) });
             }
@@ -511,7 +558,7 @@ mod tests {
     }
 
     fn state(execution: Option<Result<Execution, String>>, job: Option<(JobKind, Progress)>, generation: u64) -> hosting::View {
-        hosting::View { execution, service: Some(hosting::Service::ThisApp), job, containers: None, generation }
+        hosting::View { execution, handoff_holder:Default::default(), service: Some(hosting::Service::ThisApp), job, containers: None, generation }
     }
 
     #[test]
@@ -543,6 +590,44 @@ mod tests {
         // A registry or journal error explains itself on the setup page.
         let error = page(&state(Some(Err("owner_root_record_invalid".into())), None, 4), SetupNeed::NotSetUp);
         assert_eq!(need(error), Some((SetupNeed::NotSetUp, SetupProgress::Failed { code: "owner_root_record_invalid".into() })));
+    }
+
+    #[test]
+    fn a_local_handoff_keeps_the_hosting_card_consistent_until_running() {
+        use owner_dashboard::{HandoffHolder, dto::HostingState};
+        let (mut cx, widget) = host();
+        let host = OwnerDashboardHostRef(widget.clone());
+        let dashboard = widget.borrow::<OwnerDashboardHost>().unwrap().dashboard(&mut cx);
+        dashboard.set_clock(&mut cx, Some(fixtures::clock()));
+        dashboard.set_owner_scope(&mut cx, Some(fixtures::OWNER));
+        let mut view = state(
+            Some(Ok(Execution::Daemon {
+                home: "/fixture".into(),
+            })),
+            Some((JobKind::StartService, Progress::Confirming)),
+            1,
+        );
+        view.service = Some(hosting::Service::OtherProgram);
+        view.handoff_holder = HandoffHolder::ThisWindow;
+        host.fixture_hosting(&mut cx, &view, true);
+        let mut snapshot = fixtures::ordinary(HostingState::Starting);
+        snapshot.hosting.detail = Some("native_owner_root_busy".into());
+        dashboard.set_snapshot(&mut cx, snapshot.clone());
+        view.job = Some((JobKind::StartService, Progress::Failed("owner_handoff_waiting")));
+        host.fixture_hosting(&mut cx, &view, true);
+        assert_eq!(
+            widget.label(&cx, ids!(od_hosting_state)).text(),
+            "This window is handing off hosting"
+        );
+        assert!(!widget.button(&cx, ids!(od_takeover)).visible());
+        assert!(!widget.button(&cx, ids!(od_use_this_service)).visible());
+        assert!(!widget.widget(&cx, ids!(od_notice)).visible());
+        snapshot.hosting.detail = None;
+        snapshot.hosting.state = HostingState::Running;
+        snapshot.revision += 1;
+        dashboard.set_snapshot(&mut cx, snapshot);
+        assert_eq!(widget.label(&cx, ids!(od_hosting_state)).text(), "Hosting is on");
+        assert!(!widget.widget(&cx, ids!(od_notice)).visible());
     }
 
     /// The headless check of the Hosting page: setup, running and stopped

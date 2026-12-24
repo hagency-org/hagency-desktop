@@ -27,6 +27,9 @@ pub struct DeviceSetupReview {
     generation: u64,
 }
 impl DeviceSetupReview {
+    pub(crate) fn park(self) -> std::sync::Arc<std::sync::Mutex<Option<Self>>> {
+        self.owner.clone().park(self)
+    }
     pub fn context(&self) -> &DeviceSetupContext {
         &self.context
     }

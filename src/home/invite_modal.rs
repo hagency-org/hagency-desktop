@@ -1007,7 +1007,7 @@ mod permission_tests {
         modal.service_access.powered = false;
         assert!(!modal.may_invite_user(agent));
         modal.service_access.repairable = true;
-        assert!(modal.may_invite_user(agent));
+        assert!(!modal.may_invite_user(agent), "editing power levels is never an automatic repair");
         modal.can_invite = true;
         assert!(modal.may_invite_user(person));
         modal.can_invite = false;

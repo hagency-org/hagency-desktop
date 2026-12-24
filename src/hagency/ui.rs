@@ -571,6 +571,7 @@ pub(crate) fn hosting_required_text() -> &'static str {
 
 fn user_error(error: &str) -> &str {
     if error == "owner_daemon_hosting_required" { return hosting_required_text(); }
+    if let Some(message) = crate::home::mobile_chat_info::service_invitation_error(error) { return message; }
     if let Some(message) = provider_error_message(error) { return message; }
     match error {
         "approval_expired" | "approval_timed_out" => "Approval timed out",
@@ -7262,6 +7263,20 @@ mod tests {
             assert!(!message.contains("/Users"));
         }
     }
+    #[test]
+    fn project_service_invitation_errors_use_the_room_permission_messages() {
+        for code in [
+            "service_invitation_denied",
+            "agent_service_invite_permission_required",
+            "agent_service_banned",
+            "matrix_permission_denied",
+        ] {
+            let message = crate::home::mobile_chat_info::agent_binding_error(code);
+            assert_eq!(user_error(code), message);
+            assert_eq!(visible_error(code), crate::i18n::tr(message));
+        }
+    }
+
     #[test]
     fn shared_protocol_errors_explain_update_or_reconnection_without_resending() {
         for (code, expected) in [
