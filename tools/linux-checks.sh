@@ -104,19 +104,20 @@ app)
     step theme-literals "" python3 tools/check_theme_literals.py
     ;;
 gate)
-    # The gate stops at its first failed check. Here its source is run with
-    # that one line taken out, so that the report names every check that
-    # fails on Linux. Nothing is written into the tree.
-    cat > "$out/gate-runner.py" <<'PY'
-import pathlib, sys
-source = pathlib.Path(sys.argv[1]).resolve()
-text = source.read_text()
-stop = 'raise SystemExit(f"Inspect {log}; no release until this check passes")'
-assert text.count(stop) == 1, "the gate's stop line changed"
-sys.argv = [str(source), "--output", ".run/linux-regressions"]
-exec(compile(text.replace(stop, "pass"), str(source), "exec"), {"__name__": "__main__", "__file__": str(source)})
-PY
-    step regression-gate "" python3 "$out/gate-runner.py" tools/check-hagency-regressions.py
+    # The PDF export test needs Chinese glyphs even on minimal Linux images.
+    # Expose the pinned Makepad fonts only to this job, alongside system fonts.
+    font_dir=$(mktemp -d "$out/pdf-fonts.XXXXXX") || exit 1
+    trap 'rm -rf "$font_dir"' EXIT
+    cp "$root"/.sources/makepad/widgets/resources/LXGWWenKai{Regular,Bold}.ttf "$font_dir/" || exit 1
+    cat > "$font_dir/fonts.conf" <<'XML' || exit 1
+<fontconfig>
+  <include>/etc/fonts/fonts.conf</include>
+  <dir prefix="relative">.</dir>
+</fontconfig>
+XML
+    # Preserve the gate's failure and diagnostic after it shuts down its pool.
+    step regression-gate "" env FONTCONFIG_FILE="$font_dir/fonts.conf" \
+        python3 tools/check-hagency-regressions.py --output .run/linux-regressions
     ;;
 *)
     echo "unknown part: $part" >&2
