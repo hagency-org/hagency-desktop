@@ -1,4 +1,3 @@
-use crate::theme::Snapshot as ThemeSnapshot;
 use makepad_widgets::*;
 use matrix_sdk::encryption::VerificationState;
 
@@ -125,8 +124,6 @@ script_mod! {
 
 #[derive(Script, Widget)]
 pub struct VerificationBadge {
-    #[rust]
-    appearance: ThemeSnapshot,
     #[deref]
     view: View,
     #[rust(VerificationState::Unknown)]
@@ -141,7 +138,6 @@ impl ScriptHook for VerificationBadge {
         _scope: &mut Scope,
         _value: ScriptValue,
     ) {
-        self.appearance = crate::theme::snapshot_for_vm(vm);
         vm.with_cx_mut(|cx| {
             if let Some(client) = get_client() {
                 self.verification_state = client.encryption().verification_state().get();
@@ -192,20 +188,9 @@ impl VerificationBadge {
 }
 
 impl VerificationBadgeRef {
-    /// Returns verification-related string content and background color for a tooltip.
-    pub fn tooltip_content(&self) -> (&'static str, Option<Vec4>) {
-        match self.borrow().map(|v| v.verification_state) {
-            Some(VerificationState::Verified) => (
-                "and verified ",
-                self.borrow()
-                    .map(|v| v.appearance.role("color.status.success.foreground")),
-            ),
-            Some(VerificationState::Unverified) => (
-                "but not verified ",
-                self.borrow()
-                    .map(|v| v.appearance.role("color.status.danger.foreground")),
-            ),
-            _ => ("", None),
-        }
+    pub fn verification_state(&self) -> VerificationState {
+        self.borrow()
+            .map(|badge| badge.verification_state)
+            .unwrap_or(VerificationState::Unknown)
     }
 }

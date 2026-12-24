@@ -683,6 +683,8 @@ pub(crate) mod tests {
                         (s.muted, s.page),
                         (s.muted, s.surface),
                         (s.on_accent, s.accent),
+                        (s.role("color.status.success.foreground"), s.role("color.status.success.background")),
+                        (s.role("color.status.danger.foreground"), s.role("color.status.danger.background")),
                     ] {
                         assert!(
                             contrast(ink, bg) >= 4.5,

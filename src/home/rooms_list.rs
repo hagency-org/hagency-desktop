@@ -516,6 +516,69 @@ struct GeneratedDisplayedRooms {
     direct_unread_messages: u64,
 }
 
+// Resolve UI strings when drawn so switching languages also updates an idle list.
+#[derive(Default)]
+enum RoomListStatus {
+    #[default]
+    Loading,
+    Waiting,
+    Message(String),
+    Count { filtered: bool, in_space: bool, count: usize },
+}
+
+impl RoomListStatus {
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        use crate::i18n::tr;
+        let (in_space, filtered, count) = match self {
+            Self::Loading => return tr("Loading rooms...").into(),
+            Self::Waiting => return tr("Loading rooms (waiting for homeserver)...").into(),
+            Self::Message(message) => return message.as_str().into(),
+            Self::Count { in_space, filtered, count } => (*in_space, *filtered, *count),
+        };
+        let template = match (in_space, filtered, count) {
+            (false, false, 0) => "No joined or invited rooms found.",
+            (false, false, 1) => "Loaded 1 room.",
+            (false, false, _) => "Loaded {n} rooms.",
+            (false, true, 0) => "No matching rooms found.",
+            (false, true, 1) => "Found 1 matching room.",
+            (false, true, _) => "Found {n} matching rooms.",
+            (true, false, 0) => "No joined or invited rooms found in this space.",
+            (true, false, 1) => "Loaded 1 room in this space.",
+            (true, false, _) => "Loaded {n} rooms in this space.",
+            (true, true, 0) => "No matching rooms found in this space.",
+            (true, true, 1) => "Found 1 matching room in this space.",
+            (true, true, _) => "Found {n} matching rooms in this space.",
+        };
+        if count < 2 {
+            tr(template).into()
+        } else {
+            crate::i18n::format(template, &[("n", count.to_string())]).into()
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn room_list_status_follows_language_changes() {
+    use crate::i18n::{Language, set_language};
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let empty = RoomListStatus::Count { filtered: false, in_space: false, count: 0 };
+    let single = RoomListStatus::Count { filtered: true, in_space: true, count: 1 };
+    let many = RoomListStatus::Count { filtered: true, in_space: false, count: 3 };
+    let message = RoomListStatus::Message("Server {n}".into());
+    let original = crate::i18n::language();
+    set_language(&mut cx, Language::Chinese).unwrap();
+    assert_eq!(empty.text(), "暂无已加入或受邀加入的聊天室。");
+    assert_eq!(single.text(), "当前空间内找到 1 个匹配的聊天室。");
+    assert_eq!(many.text(), "找到 3 个匹配的聊天室。");
+    assert_eq!(message.text(), "Server {n}");
+    set_language(&mut cx, Language::English).unwrap();
+    assert_eq!(empty.text(), "No joined or invited rooms found.");
+    assert_eq!(single.text(), "Found 1 matching room in this space.");
+    assert_eq!(many.text(), "Found 3 matching rooms.");
+    set_language(&mut cx, original).unwrap();
+}
+
 #[derive(Script, Widget)]
 pub struct RoomsList {
     #[rust] time_refresh: Timer,
@@ -600,7 +663,7 @@ pub struct RoomsList {
     #[rust] mobile_order: Vec<OwnedRoomId>,
 
     /// The latest status message that should be displayed in the bottom status label.
-    #[rust] status: String,
+    #[rust] status: RoomListStatus,
 
     /// The currently-selected room.
     #[rust] current_active_room: Option<SelectedRoom>,
@@ -1185,7 +1248,7 @@ impl RoomsList {
                     self.update_status();
                 }
                 RoomsListUpdate::NotLoaded => {
-                    self.status = "Loading rooms (waiting for homeserver)...".to_string();
+                    self.status = RoomListStatus::Waiting;
                 }
                 RoomsListUpdate::LoadedRooms { max_rooms } => {
                     self.max_known_rooms = max_rooms;
@@ -1219,7 +1282,7 @@ impl RoomsList {
                     }
                 }
                 RoomsListUpdate::Status { status } => {
-                    self.status = status;
+                    self.status = RoomListStatus::Message(status);
                 }
                 RoomsListUpdate::TombstonedRoom { room_id } => {
                     if let Some(room) = self.all_joined_rooms.get_mut(&room_id) {
@@ -1392,19 +1455,11 @@ impl RoomsList {
             + self.displayed_direct_rooms.len()
             + self.displayed_regular_rooms.len();
 
-        let mut text = match (self.display_filter.is_none() && self.bubble_selection.is_empty(), num_rooms) {
-            (true, 0)  => "No joined or invited rooms found".to_string(),
-            (true, 1)  => "Loaded 1 room".to_string(),
-            (true, n)  => crate::i18n::format("Loaded {n} rooms", &[("n", (n).to_string())]),
-            (false, 0) => "No matching rooms found".to_string(),
-            (false, 1) => "Found 1 matching room".to_string(),
-            (false, n) => crate::i18n::format("Found {n} matching rooms", &[("n", (n).to_string())]),
+        self.status = RoomListStatus::Count {
+            filtered: self.display_filter.is_some() || !self.bubble_selection.is_empty(),
+            in_space: self.selected_space.is_some(),
+            count: num_rooms,
         };
-        match self.selected_space.is_some() {
-            true => text.push_str(" in this space."),
-            false => text.push('.'),
-        };
-        self.status = text;
     }
 
     /// Updates the display filter and sort function based on the
@@ -1569,7 +1624,7 @@ impl RoomsList {
                     // Past the last row nothing is drawn, which ends the list there.
                     if show_status && index == rooms.len() {
                         let item = list.item(cx, index, id!(status_label));
-                        item.label(cx, ids!(label)).set_text(cx, &self.status);
+                        item.label(cx, ids!(label)).set_text(cx, &self.status.text());
                         item.draw_all(cx, &mut Scope::empty());
                     }
                     continue;
@@ -1976,7 +2031,6 @@ impl Widget for RoomsList {
                     self.mobile_order.clear();
                     self.current_active_room = None;
                     self.max_known_rooms = None;
-                    self.status = String::new();
                     self.update_status();
                     self.redraw(cx);
                     continue;
@@ -2308,7 +2362,7 @@ impl Widget for RoomsList {
                 // Draw the status label as the bottom entry.
                 else if portal_list_index == status_label_id {
                     let item = list.item(cx, portal_list_index, id!(status_label));
-                    item.label(cx, ids!(label)).set_text(cx, &self.status);
+                    item.label(cx, ids!(label)).set_text(cx, &self.status.text());
                     item.draw_all(cx, &mut scope);
                 }
                 // Past the status label there is nothing: drawing nothing ends the

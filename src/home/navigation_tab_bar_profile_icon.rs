@@ -3,6 +3,7 @@
 
 use crate::theme::Snapshot as ThemeSnapshot;
 use makepad_widgets::*;
+use matrix_sdk::encryption::VerificationState;
 use matrix_sdk::ruma::{OwnedMxcUri, OwnedUserId};
 use super::get_own_profile;
 use crate::{
@@ -270,20 +271,29 @@ impl Widget for ProfileIcon {
         let area = self.inner.view.area();
         match event.hits(cx, area) {
             Hit::FingerLongPress(_) | Hit::FingerHoverIn(_) => {
-                let (verification_str, bg_color) = self.inner.view
-                    .verification_badge(cx, ids!(verification_badge))
-                    .tooltip_content();
-                let text = self.own_profile.as_ref().map_or_else(
-                    || String::from("Not logged in (or disconnected).\n\nClick/tap to access all settings."),
-                    |p| crate::i18n::format("Logged in {verification_str}as \"{0}\".\n\nClick/tap to access all settings.", &[("verification_str", (verification_str).to_string()), ("0", (p.displayable_name()).to_string())]),
-                );
                 let mut options = CalloutTooltipOptions {
                     position: if effective_is_desktop(cx) { TooltipPosition::Right } else { TooltipPosition::Top },
                     ..Default::default()
                 };
-                if let Some(c) = bg_color {
-                    options.bg_color = Some(c);
-                }
+                let text = if let Some(profile) = &self.own_profile {
+                    let badge = self.inner.view.verification_badge(cx, ids!(verification_badge));
+                    let template = match badge.verification_state() {
+                        VerificationState::Verified => {
+                            options.text_color = Some(self.appearance.role("color.status.success.foreground"));
+                            options.bg_color = Some(self.appearance.role("color.status.success.background"));
+                            "Logged in and verified as \"{0}\".\n\nClick/tap to access all settings."
+                        }
+                        VerificationState::Unverified => {
+                            options.text_color = Some(self.appearance.role("color.status.danger.foreground"));
+                            options.bg_color = Some(self.appearance.role("color.status.danger.background"));
+                            "Logged in but not verified as \"{0}\".\n\nClick/tap to access all settings."
+                        }
+                        VerificationState::Unknown => "Logged in as \"{0}\".\n\nClick/tap to access all settings.",
+                    };
+                    crate::i18n::format(template, &[("0", profile.displayable_name().to_owned())])
+                } else {
+                    crate::i18n::tr("Not logged in (or disconnected).\n\nClick/tap to access all settings.").to_owned()
+                };
                 cx.widget_action(
                     self.widget_uid(),
                     TooltipAction::HoverIn {

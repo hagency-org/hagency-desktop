@@ -510,7 +510,8 @@ mod tests {
             let conversations = rect(&mut cx, &sidebar, ids!(conversations));
             let search = rect(&mut cx, &sidebar, ids!(room_filter_input_bar));
             assert!(conversations.size.y > 400.0, "{layout:?}: the list keeps the column: {conversations:?}");
-            assert!((filters.size.y - 32.0).abs() < 0.5 && filters.pos.y >= search.pos.y + search.size.y - 0.5,
+            // Keep the 10-point scrollbar hit area below the 28-point filter buttons.
+            assert!((filters.size.y - (28.0 + 10.0)).abs() < 0.5 && filters.pos.y >= search.pos.y + search.size.y - 0.5,
                 "{layout:?}: the filter row stays bounded below search: {filters:?}");
             assert!(conversations.pos.y >= filters.pos.y + filters.size.y - 0.5 && conversations.pos.y - (filters.pos.y + filters.size.y) < 60.0,
                 "{layout:?}: only the mobile tabs separate filters and list: {filters:?} {conversations:?}");
