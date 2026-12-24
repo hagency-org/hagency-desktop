@@ -47,6 +47,7 @@ struct QueuedOpenUrl {
 static OHOS_ENV_DIRS: LazyLock<Mutex<Option<OhosEnvDirs>>> = LazyLock::new(|| Mutex::new(None));
 static OPEN_URL_QUEUE: LazyLock<Mutex<VecDeque<QueuedOpenUrl>>> =
     LazyLock::new(|| Mutex::new(VecDeque::new()));
+static HAS_OUTBOUND_OPEN_URLS: AtomicBool = AtomicBool::new(false);
 static INCOMING_OPEN_URL_QUEUE: LazyLock<Mutex<VecDeque<String>>> =
     LazyLock::new(|| Mutex::new(VecDeque::new()));
 static HAS_INCOMING_OPEN_URLS: AtomicBool = AtomicBool::new(false);
@@ -187,6 +188,7 @@ fn enqueue_open_url(raw: &str, is_oauth: bool) -> Result<(), &'static str> {
         url: validated,
         is_oauth,
     });
+    HAS_OUTBOUND_OPEN_URLS.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -211,13 +213,20 @@ pub(crate) fn request_open_oauth_url(url: &str) -> Result<(), &'static str> {
 /// Exported to ArkTS as `rinxTakeOpenUrl(): string`.
 #[cfg_attr(target_env = "ohos", napi)]
 pub fn rinx_take_open_url() -> String {
+    if !HAS_OUTBOUND_OPEN_URLS.load(Ordering::Acquire) {
+        return String::new();
+    }
     let mut queue = OPEN_URL_QUEUE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    queue
+    let next = queue
         .pop_front()
         .map(|entry| entry.url)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if queue.is_empty() {
+        HAS_OUTBOUND_OPEN_URLS.store(false, Ordering::Release);
+    }
+    next
 }
 
 fn is_accepted_incoming_uri(raw: &str) -> bool {
@@ -292,6 +301,9 @@ pub fn clear_pending_oauth_bridge_state() {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         out_queue.retain(|entry| !entry.is_oauth);
+        if out_queue.is_empty() {
+            HAS_OUTBOUND_OPEN_URLS.store(false, Ordering::Release);
+        }
     }
     {
         let mut in_queue = INCOMING_OPEN_URL_QUEUE
@@ -306,10 +318,13 @@ pub fn clear_pending_oauth_bridge_state() {
 
 #[cfg(test)]
 pub(crate) fn reset_for_tests() {
-    OPEN_URL_QUEUE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clear();
+    {
+        let mut out_queue = OPEN_URL_QUEUE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        out_queue.clear();
+        HAS_OUTBOUND_OPEN_URLS.store(false, Ordering::Release);
+    }
     {
         let mut in_queue = INCOMING_OPEN_URL_QUEUE
             .lock()

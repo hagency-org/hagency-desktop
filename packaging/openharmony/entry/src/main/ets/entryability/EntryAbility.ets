@@ -145,7 +145,7 @@ export default class EntryAbility extends UIAbility {
     }
     this.openUrlTimer = setInterval(() => {
       this.pollOpenUrl();
-    }, 150);
+    }, 250);
   }
 
   private stopOpenUrlPoller(): void {

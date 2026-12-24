@@ -73,3 +73,88 @@
                  } else {
                      "unpack2x16snorm"
                  }
+--- a/platform/script/src/heap.rs
++++ b/platform/script/src/heap.rs
+@@ -423,6 +423,16 @@
+         self.allocation_budget.is_some() || self.heap_cap.is_some()
+     }
+
++    /// Whether a string native code builds without an allocation preflight is
++    /// charged its real length when it is stored, instead of being refused up
++    /// front. A scoped run budget refuses it unless its caller opted in; the
++    /// retained heap cap alone always charges it on storage, so an isolate under
++    /// a cap keeps working and the cap still holds.
++    #[inline]
++    pub(crate) fn charges_native_strings_after(&self) -> bool {
++        self.charge_native_strings_after || self.allocation_budget.is_none()
++    }
++
+     pub(crate) fn allocation_remaining(&self) -> usize {
+         let scoped = self
+             .allocation_budget
+@@ -2010,6 +2020,23 @@
+         // The scoped refusal is not a retained-cap refusal.
+         assert!(!vm.bx.heap.take_heap_limit_exceeded());
+         assert_eq!(vm.bx.heap.accounted_heap_bytes(), before);
++    }
++
++    #[test]
++    fn retained_cap_charges_native_strings_when_stored() {
++        let mut heap = ScriptHeap::empty();
++        heap.set_max_heap_bytes(Some(usize::MAX));
++        let before = heap.accounted_heap_bytes();
++        // Under the retained cap alone, a string native code builds without a
++        // preflight is stored and charged; refusing it would poison the heap.
++        let value = heap.new_string_with(|_, out| out.push_str("a native string long enough to live on the heap"));
++        assert!(value.as_string().is_some());
++        assert!(heap.accounted_heap_bytes() > before);
++        assert!(!heap.take_heap_limit_exceeded());
++        // A scoped run budget still refuses it unless its caller opted in.
++        let previous = heap.begin_allocation_budget(usize::MAX / 2);
++        assert!(heap.new_string_with(|_, out| out.push_str("refused under a scoped budget")).is_nil());
++        assert!(heap.end_allocation_budget(previous).exceeded);
+     }
+
+     #[test]
+--- a/platform/script/src/string_heap.rs
++++ b/platform/script/src/string_heap.rs
+@@ -393,5 +393,5 @@
+
+     pub fn new_string_with<F: FnOnce(&mut Self, &mut String)>(&mut self, cb: F) -> ScriptValue {
+-        if self.has_allocation_budget() && self.charge_native_strings_after {
++        if self.has_allocation_budget() && self.charges_native_strings_after() {
+             // Charged on its real length when it is stored.
+             let mut out = String::new();
+--- a/platform/script/src/vm_ctl.rs
++++ b/platform/script/src/vm_ctl.rs
+@@ -531,7 +531,7 @@
+                 0
+             }
+             CTL_NATIVE_STRING_PREFLIGHT => {
+-                if self.heap.has_allocation_budget() && !self.heap.charge_native_strings_after {
++                if self.heap.has_allocation_budget() && !self.heap.charges_native_strings_after() {
+                     let _ = self.heap.charge_allocation(usize::MAX, "building a native string without an allocation preflight");
+                     return 0;
+                 }
+--- a/widgets/core/src/splash.rs
++++ b/widgets/core/src/splash.rs
+@@ -314,7 +314,4 @@
+         crate::splash_host::set_prompts_for_heap(heap_key, self.host_prompts);
+         crate::splash_storage::set_quota_for_heap(heap_key, self.storage_quota);
+-        if let Some(bytes) = self.memory_bytes {
+-            cx.with_script_vm_id(self.vm_id, |vm| vm.bx.heap.set_max_heap_bytes(Some(bytes)));
+-        }
+         cx.set_splash_vm_time_budget(self.vm_id, self.time_budget);
+         self.apply_policy(heap_key);
+@@ -370,4 +367,11 @@
+             }
+             let (view, body_modules, errors) = cx.with_script_vm_id(vm_id, |vm| {
++                if let Some(bytes) = self.memory_bytes {
++                    // Later isolates register UI lazily. Finish the trusted registration
++                    // before metering guest allocations, as on the first mount. The cap
++                    // includes the registered library and is in force before guest code.
++                    vm.expand_lazy_key(id!(prelude));
++                    vm.bx.heap.set_max_heap_bytes(Some(bytes));
++                }
+                 // Everything on `mod` that is not the body's own; whatever the run
+                 // adds beyond this is the body's.

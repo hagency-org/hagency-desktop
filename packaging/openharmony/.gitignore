@@ -3,6 +3,7 @@
 /oh-package-lock.json5
 /.hvigor
 /.idea
+/.sign
 /local.properties
 /build
 /entry/build

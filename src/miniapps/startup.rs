@@ -1102,6 +1102,49 @@ host.request("fixture.pending",{},fn(result){ui.content.reply.set_text("original
     }
 
     #[test]
+    fn native_hagency_startup_capped_reopen_restores_draft_and_accepts_next_callback() {
+        let (mut cx, mut panel, directory) = fixture();
+        let card = panel.view.splash(&cx, ids!(card));
+        let mut settings = crate::miniapps::sandbox::IsolateSettings::for_app(
+            &panel.package.as_ref().unwrap().policy,
+            directory.path(),
+        );
+        settings.system_app();
+        std::fs::create_dir_all(&settings.jail_root).unwrap();
+        std::fs::write(
+            settings.jail_root.join("onboarding-v1.json"),
+            r#"{"version":1,"workspace":"manager"}"#,
+        ).unwrap();
+        // The first isolate registers its widgets eagerly. Reopening exercises
+        // the cached list of modules, with the same cap and saved draft.
+        for pass in ["first", "reopened"] {
+            panel.lease = Some(lease());
+            crate::miniapps::sandbox::apply(&card, &mut cx, &settings);
+            panel.install_script_source(&mut cx, r#"
+heading := View{}
+navigation := View{}
+notice := mod.widgets.RinxLabel{text:"Connect"}
+content := View{input := mod.widgets.RinxInput{}}
+let state = {workspace:""}
+let restore = fn(){
+    let stored = fs.read("onboarding-v1.json").parse_json()
+    state.workspace = stored.workspace
+}
+let follow_up = fn(tag){fs.write("result", state.workspace + ":" + tag)}
+"#).unwrap();
+            assert!(card.last_errors().is_empty(), "{:?}", card.last_errors());
+            assert!(card.call_script_fn(&mut cx, id!(restore), &[]));
+            assert!(card.call_script_fn_with_strings(&mut cx, id!(follow_up), &[pass]));
+            // The hook API only reports whether it found the function.
+            assert_eq!(
+                std::fs::read_to_string(settings.jail_root.join("result")).unwrap(),
+                format!("manager:{pass}"),
+            );
+            panel.stop(&mut cx);
+        }
+    }
+
+    #[test]
     fn shipped_hagency_bundle_defines_each_helper_once() {
         // A later `A.name = fn` silently replaces an earlier one. A second
         // `A.local_name` once broke every resource title in the bundle.
