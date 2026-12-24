@@ -32,7 +32,7 @@ impl NavigationTabBar {
         // list's "New or Join" menu, so it belongs to Home (as mobile marks Discover).
         home.set_selected(cx, matches!(self.selected_tab, SelectedTab::Home | SelectedTab::AddRoom));
         contacts.set_selected(cx, self.selected_tab == SelectedTab::Contacts);
-        profile.set_selected(cx, matches!(self.selected_tab, SelectedTab::Settings | SelectedTab::Me));
+        profile.set_selected(cx, self.avatar_menu_open || matches!(self.selected_tab, SelectedTab::Settings | SelectedTab::Me));
         let chats_uid = self.view.navigation_bar_button(cx, ids!(chats_tab)).widget_uid();
         let palette = (chats_uid, self.selected_tab.clone());
         let update_palette = self.mobile_palette.as_ref() != Some(&palette);
@@ -108,6 +108,7 @@ impl NavigationTabBar {
             // Upon login (mostly re-login), go back to the home tab
             // because the profile/settings tab will have been selected upon logout.
             if let Some(LoginAction::LoginSuccess) = action.downcast_ref() {
+                self.avatar_menu_open = false;
                 self.apply_selected_tab(cx, Some(SelectedTab::Home));
                 cx.action(NavigationBarAction::GoToHome);
                 continue;

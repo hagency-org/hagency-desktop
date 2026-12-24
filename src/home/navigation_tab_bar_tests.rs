@@ -10,10 +10,10 @@ use makepad_widgets::makepad_draw::cx_draw::CxDraw;
 
 /// The two primary items, top of the rail.
 const PRIMARY: [&[LiveId; 1]; 2] = [ids!(home_button), ids!(agent_button)];
-/// The bottom group: "More", then Settings (the avatar) and the account menu.
-const BOTTOM: [&[LiveId; 1]; 3] = [ids!(more_button), ids!(profile_icon), ids!(account_switcher_button)];
+/// The bottom group: "More", then the account avatar.
+const BOTTOM: [&[LiveId; 1]; 2] = [ids!(more_button), ids!(profile_icon)];
 /// Plain rail buttons that are on screen while "More" is closed, top to bottom.
-const CLOSED_BUTTONS: [&[LiveId; 1]; 4] = [ids!(home_button), ids!(agent_button), ids!(more_button), ids!(account_switcher_button)];
+const CLOSED_BUTTONS: [&[LiveId; 1]; 3] = [ids!(home_button), ids!(agent_button), ids!(more_button)];
 
 fn rail() -> (Cx, NavigationTabBar) {
     let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -85,7 +85,7 @@ fn emits<T: ActionTrait>(actions: &ActionsBuf, matches: impl Fn(&T) -> bool) -> 
     actions.iter().filter(|a| a.downcast_ref::<T>().is_some_and(&matches)).count()
 }
 
-fn click_settings(cx: &mut Cx, bar: &mut NavigationTabBar) -> ActionsBuf {
+fn click_avatar(cx: &mut Cx, bar: &mut NavigationTabBar) -> ActionsBuf {
     let uid = bar.view.profile_icon(cx, ids!(profile_icon)).borrow().expect("avatar exists").inner.widget_uid();
     let clicked = cx.capture_actions(|cx| cx.widget_action(uid, NavigationBarButtonAction::Clicked));
     cx.capture_actions(|cx| bar.handle_event(cx, &Event::Actions(clicked), &mut Scope::empty()))
@@ -97,7 +97,7 @@ fn open_more(cx: &mut Cx, bar: &mut NavigationTabBar) {
 }
 
 #[test]
-fn rail_shows_only_chats_and_agents_above_more_settings_and_account() {
+fn rail_shows_only_chats_and_agents_above_more_and_the_account_avatar() {
     let (mut cx, mut bar) = rail();
     draw(&mut cx, &mut bar);
     assert_eq!(bar.view.active_variant(), Some(id!(Desktop)));
@@ -113,10 +113,10 @@ fn rail_shows_only_chats_and_agents_above_more_settings_and_account() {
         assert!(!shown(&mut cx, &bar, item), "{item:?} waits behind More");
     }
     assert!(!shown(&mut cx, &bar, ids!(root_spaces_bar)) && !shown(&mut cx, &bar, ids!(top_separator)));
-    for gone in [ids!(new_or_join_button), ids!(add_room_button), ids!(appearance_button), ids!(toggle_spaces_bar_button)] {
+    for gone in [ids!(account_switcher_button), ids!(new_or_join_button), ids!(add_room_button), ids!(appearance_button), ids!(toggle_spaces_bar_button)] {
         assert!(bar.view.widget(&mut cx, gone).is_empty(), "{gone:?} is not on the rail");
     }
-    // Chats and Agents on top; More, Settings and Account pinned to the bottom.
+    // Chats and Agents on top; More and the account avatar pinned to the bottom.
     let agents = rect(&mut cx, &bar, PRIMARY[1]);
     let mut above = agents.pos.y + agents.size.y;
     assert!(rect(&mut cx, &bar, PRIMARY[0]).pos.y < agents.pos.y);
@@ -156,11 +156,9 @@ fn every_moved_entry_is_one_click_behind_more_and_does_what_it_did() {
     let files = click(&mut cx, &mut bar, ids!(file_transfer_button));
     assert_eq!(emits::<MomentsAction>(&files, |a| matches!(a, MomentsAction::FileTransfer)), 1);
     assert_eq!(emits::<NavigationBarAction>(&files, |_| true), 0, "File Transfer opens only its chat");
-    // Agents and Settings stay one click from the rail itself.
+    // Agents stays one click from the rail itself.
     let agents = click(&mut cx, &mut bar, ids!(agent_button));
     assert_eq!(emits::<MiniAppsAction>(&agents, |a| matches!(a, MiniAppsAction::OpenAgent)), 1);
-    let settings = click_settings(&mut cx, &mut bar);
-    assert_eq!(emits::<NavigationBarAction>(&settings, |a| *a == NavigationBarAction::OpenSettings), 1);
     // No rail button opens the New or Join menu.
     for button in CLOSED_BUTTONS.into_iter().chain(MORE_ITEMS.map(|(item, _)| item)) {
         let emitted = click(&mut cx, &mut bar, button);
@@ -187,9 +185,7 @@ fn more_closes_again_and_a_page_behind_it_reopens_it() {
 #[test]
 fn short_windows_keep_every_rail_button_on_screen_and_at_least_44_points() {
     for open in [false, true] {
-        // Open, the rail carries eight 44-point targets plus the avatar, which
-        // needs about 510 points; closed, it fits even a 400-point window.
-        let heights: &[f64] = if open { &[800.0, 600.0, 520.0] } else { &[800.0, 600.0, 480.0, 400.0] };
+        let heights: &[f64] = if open { &[800.0, 600.0, 520.0, 480.0] } else { &[800.0, 600.0, 480.0, 400.0] };
         for &height in heights {
             let (mut cx, mut bar) = rail();
             draw_at(&mut cx, &mut bar, height);
@@ -199,9 +195,9 @@ fn short_windows_keep_every_rail_button_on_screen_and_at_least_44_points() {
             }
             let items = MORE_ITEMS.map(|(item, _)| item);
             let buttons: Vec<_> = if open {
-                PRIMARY.into_iter().chain(items).chain([ids!(more_button), ids!(account_switcher_button)]).collect()
+                PRIMARY.into_iter().chain(items).chain(BOTTOM).collect()
             } else {
-                CLOSED_BUTTONS.to_vec()
+                PRIMARY.into_iter().chain(BOTTOM).collect()
             };
             let mut above = 0.0;
             for button in buttons {
@@ -279,4 +275,41 @@ fn approval_alert_waits_for_the_agent_icon_and_reapplies_after_layout_and_theme_
     bar.apply_approval_alert_state(&mut cx, false);
     assert!(bar.view.label(&mut cx, ids!(agent_button.label)).text().ends_with('●'));
     crate::hagency::agent_presence::reset();
+}
+
+#[test]
+fn expanded_rail_fits_two_spaces_at_800_points_and_scrolls_in_short_windows() {
+    use crate::home::spaces_bar::SpacesBarWidgetRefExt;
+    let (mut cx, mut bar) = rail();
+    draw(&mut cx, &mut bar);
+    open_more(&mut cx, &mut bar);
+    let spaces = bar.view.widget(&cx, ids!(root_spaces_bar)).as_spaces_bar();
+    spaces.borrow_mut().unwrap().add_test_spaces(2);
+    for (height, scrollable) in [(800.0, false), (600.0, true), (800.0, false)] {
+        draw_at(&mut cx, &mut bar, height);
+        let viewport = rect(&mut cx, &bar, ids!(more_spaces));
+        // One 64-point space entry plus its top and bottom margins.
+        assert!(viewport.size.y >= 70.0, "height {height}: {viewport:?}");
+        let list = bar.view.portal_list(&cx, ids!(spaces_list));
+        assert_eq!(list.borrow().unwrap().is_scrollable(), scrollable, "height {height}");
+    }
+}
+
+#[test]
+fn avatar_opens_account_menu_without_navigating() {
+    let (mut cx, mut bar) = rail();
+    draw(&mut cx, &mut bar);
+    let avatar = rect(&mut cx, &bar, ids!(profile_icon));
+    let actions = click_avatar(&mut cx, &mut bar);
+    assert_eq!(emits::<AccountMenuAction>(&actions, |action| matches!(
+        action, AccountMenuAction::Open { pos }
+            if *pos == dvec2(avatar.pos.x + avatar.size.x + 4.0, avatar.pos.y + avatar.size.y)
+    )), 1);
+    assert_eq!(emits::<NavigationBarAction>(&actions, |_| true), 0);
+    let profile = bar.view.profile_icon(&mut cx, ids!(profile_icon));
+    assert!(profile.borrow().unwrap().inner.is_selected(&cx));
+    let closed = cx.capture_actions(|cx| cx.action(AccountMenuClosed));
+    bar.handle_event(&mut cx, &Event::Actions(closed), &mut Scope::empty());
+    assert!(!profile.borrow().unwrap().inner.is_selected(&cx));
+    assert!(selected(&mut cx, &bar, ids!(home_button)));
 }

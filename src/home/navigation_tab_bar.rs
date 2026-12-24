@@ -18,7 +18,7 @@
 //!    Contacts, Moments, Mini apps and File Transfer (see `navigation_tab_bar_more`)
 //! 3. More
 //! 4. ----- separator -----
-//! 5. Settings (the user's avatar) and Account (appearance is in Settings → Preferences)
+//! 5. Account menu (the user’s avatar), including Account Settings
 //!
 //! "New or Join" is not a rail button: it is the "+" beside the chat list's
 //! search field (see `rooms_sidebar`). Explore Rooms, which its menu opens,
@@ -29,7 +29,7 @@ use crate::theme::Snapshot as ThemeSnapshot;
 use makepad_widgets::*;
 use serde::{Deserialize, Serialize};
 use crate::{
-    home::account_menu::{is_desktop_layout, AccountMenuAction},
+    home::account_menu::{is_desktop_layout, AccountMenuAction, AccountMenuClosed},
     settings::app_preferences::ViewModeOverride,
     shared::navigation_bar_button::NavigationBarButtonWidgetExt,
     utils::RoomNameId,
@@ -66,6 +66,7 @@ pub struct NavigationTabBar {
 
     /// Whether the group behind "More" is open.
     #[rust] more_open: bool,
+    #[rust] avatar_menu_open: bool,
 
     /// The most recently applied view-mode override,
     #[rust] applied_view_mode: ViewModeOverride,
@@ -126,25 +127,18 @@ impl Widget for NavigationTabBar {
                 self.apply_selected_tab(cx, Some(SelectedTab::Home));
                 cx.action(NavigationBarAction::GoToHome);
             }
-            else {
-                // ProfileIcon's inner NavigationBarButton emits the click action,
-                // and ProfileIcon derefs into it, so the same `clicked()` check works.
-                let profile_icon_ref = self.view.profile_icon(cx, ids!(profile_icon));
-                let profile_clicked = profile_icon_ref
-                    .borrow()
-                    .is_some_and(|p| p.inner.clicked(actions));
-                if profile_clicked {
-                    self.apply_selected_tab(cx, Some(SelectedTab::Settings));
-                    cx.action(NavigationBarAction::OpenSettings);
-                }
-            }
 
-            // The bottom account button opens the AccountMenu, anchored so the card's
-            // BOTTOM-left sits at the button's bottom-right (the App grows it upward).
-            if is_desktop_layout(cx)
-                && self.view.navigation_bar_button(cx, ids!(account_switcher_button)).clicked(actions)
-            {
-                let rect = self.view.widget(cx, ids!(account_switcher_button)).area().rect(cx);
+            if self.avatar_menu_open && actions.iter().any(|a| a.downcast_ref::<AccountMenuClosed>().is_some()) {
+                self.avatar_menu_open = false;
+                self.apply_selected_tab(cx, None);
+            }
+            let profile = self.view.profile_icon(cx, ids!(profile_icon));
+            let clicked = profile.borrow().is_some_and(|p| p.inner.clicked(actions));
+            if clicked && is_desktop_layout(cx) {
+                // Opening the menu keeps the current page and tab selected.
+                self.avatar_menu_open = true;
+                profile.set_selected(cx, true);
+                let rect = profile.area().rect(cx);
                 cx.action(AccountMenuAction::Open {
                     pos: dvec2(rect.pos.x + rect.size.x + 4.0, rect.pos.y + rect.size.y),
                 });
@@ -181,11 +175,10 @@ impl Widget for NavigationTabBar {
         let lang = crate::i18n::language();
         if self.applied_tooltips_lang != Some(lang) {
             self.applied_tooltips_lang = Some(lang);
-            let primary: [(&[LiveId; 1], &str); 4] = [
+            let primary: [(&[LiveId; 1], &str); 3] = [
                 (ids!(home_button), "Chats"),
                 (ids!(agent_button), "Agents"),
                 (ids!(more_button), "More"),
-                (ids!(account_switcher_button), "Account"),
             ];
             for (id, english) in primary.into_iter().chain(more::MORE_ITEMS) {
                 if let Some(mut button) = self.view.navigation_bar_button(cx, id).borrow_mut() {

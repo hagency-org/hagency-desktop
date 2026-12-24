@@ -887,6 +887,13 @@ impl SpacesBar {
 
 #[cfg(test)]
 impl SpacesBar {
+    pub(crate) fn add_test_spaces(&mut self, count: usize) {
+        for space in (0..count).map(test_space) {
+            self.all_joined_spaces.insert(space.space_name_id.room_id().clone(), space);
+        }
+        self.regenerate_displayed_joined_spaces();
+    }
+
     /// How many spaces this bar knows of, and how many of those it shows.
     pub(crate) fn joined_space_counts(&self) -> (usize, usize) {
         (self.all_joined_spaces.len(), self.displayed_joined_spaces.len())

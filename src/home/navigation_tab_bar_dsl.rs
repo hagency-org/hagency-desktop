@@ -128,18 +128,6 @@ script_mod! {
         label.text: #(crate::i18n::tr("Chats")) label.i18n_text: "Chats"
     }
 
-    // The bottom rail item that opens the account menu (ported from robrix2). A plain
-    // icon button, NOT a second ProfileIcon: the menu is an action, not the user's
-    // avatar, and this keeps the rail's icon language consistent with Home and the tools.
-    // The top avatar keeps opening Settings directly.
-    mod.widgets.AccountSwitcherButton = mod.widgets.NavigationTabButton {
-        tooltip_text: #(crate::i18n::tr("Account"))
-        icon +: {
-            draw_icon +: { svg: (mod.widgets.ICON_PEOPLE) }
-        }
-    }
-
-
     mod.widgets.Separator = LineH {
         margin: Inset{top: (SPACE_SM), bottom: (SPACE_SM), left: (SPACE_MD), right: (SPACE_MD)}
         draw_bg.color: (RBX_NAV_DIVIDER)
@@ -195,7 +183,10 @@ script_mod! {
             // (not one nested group) so short windows shrink them with the rest.
             top_separator := mod.widgets.Separator {visible: false}
             more_spaces := View {
-                visible: false width: Fill height: Fill
+                visible: false width: Fill
+                // Give spaces a share of the available height even when the
+                // buttons need to shrink. Keep growing into all spare room.
+                height: Fill{weight: 1.0 basis: FitBound.Abs(NAVIGATION_TAB_BAR_SIZE) shrink: 0.5}
                 AccountCachedWidget {
                     root_spaces_bar := mod.widgets.SpacesBar {}
                 }
@@ -230,12 +221,9 @@ script_mod! {
 
             bottom_separator := mod.widgets.Separator {}
 
-            // Settings (the avatar) and the account menu stay at the bottom.
+            // One pinned avatar leaves the remaining height for spaces.
             AccountCachedWidget {
                 profile_icon := mod.widgets.ProfileIcon {}
-            }
-            AccountCachedWidget {
-                account_switcher_button := mod.widgets.AccountSwitcherButton {}
             }
         }
 
