@@ -198,18 +198,16 @@ jobs:
         working-directory: crates/hagency-client
         run: cargo test --locked -p hagency-platform --lib native_windows_directory -- --test-threads=1
 
-      # Share `-D warnings` with the `Build` step below so Cargo reuses one
-      # compiled dependency graph instead of recompiling all 700 crates twice.
       - name: Test Windows account permission recovery
-        env:
-          RUSTFLAGS: "-D warnings"
         run: cargo test --locked --profile fast --lib windows_acl_ -- --test-threads=1
 
+      # Pass `-D warnings` via `cargo rustc` instead of `RUSTFLAGS` so Cargo
+      # reuses every dependency compiled by the `--profile fast` test step above
+      # rather than recompiling all 700 crates a second time.
       - name: Build
-        env:
-          RUSTFLAGS: "-D warnings"
         run: |
-          cargo build --locked --profile fast
+          cargo rustc --locked --profile fast --lib -- -D warnings
+          cargo rustc --locked --profile fast --bin hagency -- -D warnings
 
   # ═══════════════════════════════════════════════════════════════════════════════════════
   # CROSS-PLATFORM MOBILE BUILDS

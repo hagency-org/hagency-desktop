@@ -244,12 +244,13 @@ jobs:
       - run: python3 tools/test-release-kernel.py
       - run: python3 tools/check-release-icons.py
       - run: cargo test --locked --features agent_chat,octosense-module --lib
-      # Enforces -D warnings on Apple Silicon here so builds.yml does not need
+      # Enforces -D warnings on Apple Silicon here via `cargo rustc` (reusing
+      # the `dev` dependency graph compiled above) so builds.yml does not need
       # to run a second duplicate macOS arm64 desktop compile on every PR.
       - name: Build desktop with zero warnings
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: cargo build --locked --profile fast --features agent_chat
+        run: |
+          cargo rustc --locked --features agent_chat --lib -- -D warnings
+          cargo rustc --locked --features agent_chat --bin hagency -- -D warnings
       - run: cargo check --locked --tests --no-default-features --features agent_chat
       - run: python3 tools/wechat-ux/check_i18n.py
       - run: python3 tools/check_theme_literals.py
