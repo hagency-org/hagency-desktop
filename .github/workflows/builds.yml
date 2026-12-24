@@ -21,8 +21,34 @@ name: Hagency Desktop Build CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'book/**'
+      - 'docs/**'
+      - 'licenses/**'
+      - 'README.md'
+      - 'README.zh-CN.md'
+      - 'AGENTS.md'
+      - 'SPLASH.md'
+      - '.github/workflows/linux.yml'
+      - '.github/workflows/main.yml'
+      - '.github/workflows/book-pages.yml'
+      - '.github/workflows/aur-publish.yml'
+      - '.github/workflows/licenses.yml'
   pull_request:
     branches: [main]
+    paths-ignore:
+      - 'book/**'
+      - 'docs/**'
+      - 'licenses/**'
+      - 'README.md'
+      - 'README.zh-CN.md'
+      - 'AGENTS.md'
+      - 'SPLASH.md'
+      - '.github/workflows/linux.yml'
+      - '.github/workflows/main.yml'
+      - '.github/workflows/book-pages.yml'
+      - '.github/workflows/aur-publish.yml'
+      - '.github/workflows/licenses.yml'
   workflow_dispatch:
 
 env:
@@ -52,8 +78,14 @@ jobs:
 
       - name: Install system dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          sudo rm -f /var/lib/man-db/auto-update
+          mirrors=/etc/apt/apt-mirrors.txt
+          if [ -f "$mirrors" ] && grep -q '\.ec2\.archive\.ubuntu\.com/' "$mirrors"; then
+            sudo sed -i -E 's#^https?://[a-z0-9.-]+\.ec2\.archive\.ubuntu\.com/#http://azure.archive.ubuntu.com/#' "$mirrors"
+            echo "package mirror changed to Azure's:"; cat "$mirrors"
+          fi
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y \
             libssl-dev \
             libsqlite3-dev \
             pkg-config \
@@ -73,21 +105,23 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.runner }}-build-${{ hashFiles('Cargo.lock') }}
+          key: ${{ matrix.runner }}-build
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build
         env:
           RUSTFLAGS: "-D warnings"
         run: |
-          cargo build --profile fast
+          cargo build --locked --profile fast
 
   build_macos:
     timeout-minutes: 120
     name: Build macOS (${{ matrix.arch }})
-    # The project's own Mac runs the Apple Silicon build for pushes, manual
-    # runs and pull requests from this repository; forks stay on GitHub's
-    # runner so external pull requests never execute on project hardware.
-    # Set HAGENCY_MACOS_RUNNER=github to fall back to macos-15 without a commit.
+    # The project's own Mac runs the Apple Silicon build for manual runs (or
+    # when HAGENCY_SEPARATE_MACOS_BUILD=true); forks stay on GitHub's runner.
+    # On pull_request and push to main, main.yml's `Native build and unit tests`
+    # already compiles Apple Silicon desktop with `RUSTFLAGS="-D warnings"`, so
+    # matrix.include keeps only Intel x86_64 here to avoid a duplicate compile.
     runs-on: ${{ vars.HAGENCY_MACOS_RUNNER != 'github' && matrix.arch == 'arm64' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","ARM64","hagency-mac"]') || matrix.os }}
     env:
       HAGENCY_NATIVE_CREDENTIAL_IO: deny
@@ -97,13 +131,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Apple Silicon Macs (M1/M2/M3/M4 chips)
-          - os: macos-15
-            arch: arm64
-          # Intel Macs (x86_64 architecture)
-          - os: macos-15-intel
-            arch: x86_64
+        include: ${{ fromJSON((github.event_name == 'workflow_dispatch' || vars.HAGENCY_SEPARATE_MACOS_BUILD == 'true') && '[{"os":"macos-15","arch":"arm64"},{"os":"macos-15-intel","arch":"x86_64"}]' || '[{"os":"macos-15-intel","arch":"x86_64"}]') }}
     steps:
       - uses: actions/checkout@v7
       - name: JIT-line makepad checkout
@@ -131,13 +159,14 @@ jobs:
         if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-${{ matrix.arch }}-build-${{ hashFiles('Cargo.lock') }}
+          key: macos-${{ matrix.arch }}-build
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build
         env:
           RUSTFLAGS: "-D warnings"
         run: |
-          cargo build --profile fast
+          cargo build --locked --profile fast
 
   build_windows:
     timeout-minutes: 120
@@ -159,7 +188,11 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: windows-build-${{ hashFiles('Cargo.lock') }}
+          key: windows-build
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target
+            crates/hagency-client -> target
 
       - name: Test Windows directory durability
         working-directory: crates/hagency-client
@@ -168,11 +201,13 @@ jobs:
       - name: Test Windows account permission recovery
         run: cargo test --locked --profile fast --lib windows_acl_ -- --test-threads=1
 
+      # Pass `-D warnings` via `cargo rustc` instead of `RUSTFLAGS` so Cargo
+      # reuses every dependency compiled by the `--profile fast` test step above
+      # rather than recompiling all 700 crates a second time.
       - name: Build
-        env:
-          RUSTFLAGS: "-D warnings"
         run: |
-          cargo build --profile fast
+          cargo rustc --locked --profile fast --lib -- -D warnings
+          cargo rustc --locked --profile fast --bin hagency -- -D warnings
 
   # ═══════════════════════════════════════════════════════════════════════════════════════
   # CROSS-PLATFORM MOBILE BUILDS
@@ -393,7 +428,7 @@ jobs:
           echo "Android (Windows): ${{ needs.build_android_on_windows.result }}"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:

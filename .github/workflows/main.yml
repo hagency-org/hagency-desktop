@@ -3,12 +3,27 @@ name: Hagency Desktop CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'book/**'
+      - 'docs/**'
+      - 'README.md'
+      - 'README.zh-CN.md'
+      - 'AGENTS.md'
+      - 'SPLASH.md'
   pull_request:
     branches: [main]
+    paths-ignore:
+      - 'book/**'
+      - 'docs/**'
+      - 'README.md'
+      - 'README.zh-CN.md'
+      - 'AGENTS.md'
+      - 'SPLASH.md'
   workflow_dispatch:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -24,12 +39,111 @@ env:
   MASKED_IN_LOGS: ${{ secrets.CI_MASK_MACHINE_NAME_A }} ${{ secrets.CI_MASK_MACHINE_NAME_B }}
 
 jobs:
+  changes:
+    name: Detect changed scopes
+    runs-on: ubuntu-latest
+    outputs:
+      libraries: ${{ steps.filter.outputs.libraries }}
+      app: ${{ steps.filter.outputs.app }}
+      article: ${{ steps.filter.outputs.article }}
+    steps:
+      - name: Classify changed files
+        id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          event = os.environ["EVENT_NAME"]
+          repo = os.environ["REPO"]
+
+          def emit(libraries=True, app=True, article=True):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  out.write(f"libraries={'true' if libraries else 'false'}\n")
+                  out.write(f"app={'true' if app else 'false'}\n")
+                  out.write(f"article={'true' if article else 'false'}\n")
+              print(f"scopes: libraries={libraries} app={app} article={article}")
+
+          files = None
+          try:
+              if event == "pull_request":
+                  pr = os.environ["PR_NUMBER"]
+                  proc = subprocess.run(
+                      ["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr}/files", "--jq", ".[].filename"],
+                      capture_output=True, text=True, check=True, timeout=20,
+                  )
+                  files = [line for line in proc.stdout.splitlines() if line]
+              elif event == "push":
+                  before = os.environ.get("BEFORE_SHA", "")
+                  after = os.environ.get("AFTER_SHA", "")
+                  if before and set(before) != {"0"} and after:
+                      proc = subprocess.run(
+                          ["gh", "api", f"repos/{repo}/compare/{before}...{after}"],
+                          capture_output=True, text=True, check=True, timeout=20,
+                      )
+                      data = json.loads(proc.stdout)
+                      listed = data.get("files") or []
+                      if 0 < len(listed) < 300:
+                          files = [entry["filename"] for entry in listed if entry.get("filename")]
+          except Exception as exc:
+              print(f"falling back to full CI scopes ({exc})")
+              files = None
+
+          if not files:
+              emit(True, True, True)
+              raise SystemExit(0)
+
+          DOC_ONLY_EXACT = {
+              "README.md",
+              "README.zh-CN.md",
+              "AGENTS.md",
+              "SPLASH.md",
+              "LICENSE",
+              "LICENSE-MIT",
+              "NOTICE",
+          }
+          DOC_ONLY_PREFIXES = ("book/", "docs/", "licenses/")
+
+          def is_doc_or_unrelated_workflow(path: str) -> bool:
+              if path in DOC_ONLY_EXACT or path.startswith(DOC_ONLY_PREFIXES):
+                  return True
+              if path.startswith(".github/workflows/") and path != ".github/workflows/main.yml":
+                  return True
+              return False
+
+          LIB_EXACT = {
+              "rust-toolchain.toml",
+              "tools/parallel-tests.py",
+              "tools/check-current-profile.sh",
+              ".github/workflows/main.yml",
+          }
+          LIB_PREFIXES = ("crates/hagency-client/", ".cargo/")
+
+          ARTICLE_EXACT = {"rust-toolchain.toml", ".github/workflows/main.yml"}
+          ARTICLE_PREFIXES = ("crates/article-core/", "crates/theme-contract/", ".cargo/")
+
+          libraries = any(p in LIB_EXACT or p.startswith(LIB_PREFIXES) for p in files)
+          article = any(p in ARTICLE_EXACT or p.startswith(ARTICLE_PREFIXES) for p in files)
+          app = any(not is_doc_or_unrelated_workflow(p) for p in files)
+
+          emit(libraries=libraries, app=app, article=article)
+          PY
+
   libraries:
     name: Hagency library workspace
+    needs: changes
+    if: needs.changes.outputs.libraries == 'true'
     # The project's own Mac runs this job for pushes, manual runs and pull
-    # requests from this repository. A pull request from a fork stays on a
+    # requests from this repository. Set HAGENCY_MACOS_RUNNER=github to fall
+    # back to macos-15 without a commit. A pull request from a fork stays on a
     # GitHub machine: a fork never chooses what runs on the project's hardware.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","ARM64","hagency-mac"]') || 'macos-15' }}
+    runs-on: ${{ vars.HAGENCY_MACOS_RUNNER != 'github' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","ARM64","hagency-mac"]') || 'macos-15' }}
     # The serial all-target and feature-enabled suites can exceed two hours.
     timeout-minutes: 180
     env:
@@ -43,10 +157,6 @@ jobs:
         working-directory: crates/hagency-client
     steps:
       - uses: actions/checkout@v7
-      - name: JIT-line makepad checkout
-        shell: bash
-        working-directory: ${{ github.workspace }}
-        run: if [ -f .jit/sources.sh ]; then bash .jit/sources.sh; fi
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.98.0
@@ -98,10 +208,13 @@ jobs:
           --locked -p hagency-store --features shared-budget-execution,resource-adoption --lib
       - name: Check current-profile initialization in isolation
         run: bash ../../tools/check-current-profile.sh
+
   native:
     name: Native build and unit tests
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
     # As for the library workspace: the project's own Mac, except for forks.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","ARM64","hagency-mac"]') || 'macos-15' }}
+    runs-on: ${{ vars.HAGENCY_MACOS_RUNNER != 'github' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","ARM64","hagency-mac"]') || 'macos-15' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
@@ -131,6 +244,43 @@ jobs:
       - run: python3 tools/test-release-kernel.py
       - run: python3 tools/check-release-icons.py
       - run: cargo test --locked --features agent_chat,octosense-module --lib
+      # Enforces -D warnings on Apple Silicon here via `cargo rustc` (reusing
+      # the `dev` dependency graph compiled above) so builds.yml does not need
+      # to run a second duplicate macOS arm64 desktop compile on every PR.
+      - name: Build desktop with zero warnings
+        run: |
+          cargo rustc --locked --features agent_chat --lib -- -D warnings
+          cargo rustc --locked --features agent_chat --bin hagency -- -D warnings
+      - run: cargo check --locked --tests --no-default-features --features agent_chat
+      - run: python3 tools/wechat-ux/check_i18n.py
+      - run: python3 tools/check_theme_literals.py
+
+  gate:
+    name: Budget and chat regression gate
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
+    # Runs side by side with `native` instead of queued behind it in one 25m
+    # serial job, cutting wall-clock time on the critical path nearly in half.
+    runs-on: ${{ vars.HAGENCY_MACOS_RUNNER != 'github' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","ARM64","hagency-mac"]') || 'macos-15' }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - name: JIT-line makepad checkout
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: if [ -f .jit/sources.sh ]; then bash .jit/sources.sh; fi
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.0
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+        with:
+          workspaces: |
+            . -> target
+            tools/hagency-script-review -> target
+            crates/owner-dashboard -> target
+            crates/hagency-client -> target
+      - run: brew install cmake
       - name: Check how the regression gate runs its checks
         run: python3 tools/test-hagency-regressions-runner.py
       - name: Check how the library tests run a failed process once more
@@ -143,24 +293,22 @@ jobs:
         run: >-
           python3 tools/check-hagency-regressions.py --output .run/ci-regressions
           --jobs ${{ runner.environment == 'self-hosted' && 4 || 1 }} --second-run
-      - run: cargo build --locked --features agent_chat
-      - run: cargo check --locked --tests --no-default-features --features agent_chat
-      - run: python3 tools/wechat-ux/check_i18n.py
-      - run: python3 tools/check_theme_literals.py
+
   article-core:
     name: Portable article core
+    needs: changes
+    if: needs.changes.outputs.article == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: JIT-line makepad checkout
-        shell: bash
-        working-directory: ${{ github.workspace }}
-        run: if [ -f .jit/sources.sh ]; then bash .jit/sources.sh; fi
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.98.0
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates/article-core
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            crates/article-core -> target
+            crates/theme-contract -> target
       - run: cargo test --locked --manifest-path crates/article-core/Cargo.toml
       - run: cargo test --locked --manifest-path crates/theme-contract/Cargo.toml
