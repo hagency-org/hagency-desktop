@@ -187,8 +187,12 @@ script_mod! {
         draw_text +: {text_style: REGULAR_TEXT {font_size: 10}}
     }
     mod.widgets.RoomFilterBubbles = #(RoomFilterBubbles::register_widget(vm)) {
-        width: Fill, height: 32
+        // Reserve the scrollbar's 10px hit area below the 28px buttons.
+        width: Fill, height: 38
         bubbles := ScrollXView {
+            scroll_bars +: {
+                scroll_bar_x: mod.widgets.ChatScrollBar {drag_scrolling: true}
+            }
             width: Fill, height: Fill, flow: Right, spacing: 4
             clear := FilterButton {text: "×"}
             unreads := FilterButton {} mentions := FilterButton {}
