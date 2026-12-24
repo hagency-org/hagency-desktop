@@ -526,18 +526,24 @@ fn checked_profile_directory(
     };
     let marker = directory.join("profile-identity.json");
     if !marker.exists() {
-        if std::fs::read_dir(&directory)
-            .map_err(|_| Error::Unavailable)?
-            .next()
-            .is_some()
-        {
-            return Err(Error::Unauthorized);
+        // The configuration worker and the first ledger checkout can race
+        // here. A pending atomic write must not look like foreign data.
+        static INITIALIZING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = INITIALIZING.lock().map_err(|_| Error::Unavailable)?;
+        if !marker.exists() {
+            if std::fs::read_dir(&directory)
+                .map_err(|_| Error::Unavailable)?
+                .next()
+                .is_some()
+            {
+                return Err(Error::Unauthorized);
+            }
+            hagency_store::private::replace(
+                &marker,
+                &serde_json::to_vec(&expected).map_err(|_| Error::Unavailable)?,
+            )
+            .map_err(|_| Error::Unavailable)?;
         }
-        hagency_store::private::replace(
-            &marker,
-            &serde_json::to_vec(&expected).map_err(|_| Error::Unavailable)?,
-        )
-        .map_err(|_| Error::Unavailable)?;
     }
     let stored: LocalProfileIdentity =
         serde_json::from_slice(&read_identity_marker(&marker)?).map_err(|_| Error::Unavailable)?;

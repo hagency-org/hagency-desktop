@@ -9,6 +9,28 @@ fn directory(root: &Path, subject: &str) -> PathBuf {
 }
 
 #[test]
+fn journal_and_ledger_can_initialize_the_same_profile_concurrently() {
+    let temp = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("state");
+    hagency_store::private::directory(&root).unwrap();
+    for attempt in 0..16 {
+        let subject = format!("subject-{attempt}");
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let journal = scope.spawn(|| {
+                start.wait();
+                directory(&root, &subject)
+            });
+            start.wait();
+            let ledger = ledger_path(&root, ORIGIN, ISSUER, &subject, OWNER).unwrap();
+            let path = journal.join().unwrap();
+            assert_eq!(ledger, path.join("agent-local.sqlite"));
+            assert_eq!(directory(&root, &subject), path);
+        });
+    }
+}
+
+#[test]
 fn journal_namespace_has_same_path_without_creating_any_database() {
     let temp = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
     let root = temp.path().join("state");
