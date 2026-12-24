@@ -1,4 +1,9 @@
 {
+  "Error": "Error",
+  "Warning": "Warning",
+  "Information": "Information",
+  "Success": "Success",
+  "Notification": "Notification",
   "Room administrator required": "Room administrator required",
   "Ask a room administrator to invite the Hagency service and allow it to invite Agents.": "Ask a room administrator to invite the Hagency service and allow it to invite Agents.",
   "Enter a wallet name, an existing local .sqlite file path and a password.": "Enter a wallet name, an existing local .sqlite file path and a password.",

@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::VecDeque};
 use crate::theme::Snapshot as ThemeSnapshot;
 use crossbeam_queue::SegQueue;
 use makepad_widgets::*;
@@ -18,21 +18,29 @@ pub fn enqueue_popup_notification(
     kind: PopupKind,
     auto_dismissal_duration: Option<f64>,
 ) {
-    let mut popup_item = PopupItem {
+    let popup_item = PopupItem {
         message: message.into(),
         kind,
         auto_dismissal_duration,
     };
-    // Limit auto dismiss duration to 180 seconds
-    popup_item.auto_dismissal_duration = popup_item
-        .auto_dismissal_duration
-        .map(|duration| duration.min(3. * 60.));
     PENDING_POPUP_NOTIFICATIONS.push((None, popup_item));
     SignalToUI::set_ui_signal();
 }
 
-pub(crate) fn enqueue_scoped_popup_notification(epoch: u64, message: String, kind: PopupKind, duration: Option<f64>) {
-    PENDING_POPUP_NOTIFICATIONS.push((Some(epoch), PopupItem {message: message.into(), kind, auto_dismissal_duration: duration}));
+pub(crate) fn enqueue_scoped_popup_notification(
+    epoch: u64,
+    message: String,
+    kind: PopupKind,
+    duration: Option<f64>,
+) {
+    PENDING_POPUP_NOTIFICATIONS.push((
+        Some(epoch),
+        PopupItem {
+            message: message.into(),
+            kind,
+            auto_dismissal_duration: duration,
+        },
+    ));
     SignalToUI::set_ui_signal();
 }
 
@@ -64,13 +72,9 @@ pub enum PopupKind {
     /// Shows no icon at all.
     #[default]
     Blank,
-    /// Shows a red background and a error icon.
     Error,
-    /// Shows a white background and a blue info icon.
     Info,
-    /// Shows a green background and a checkmark icon.
     Success,
-    /// Shows a yellow background and a warning icon.
     Warning,
 }
 
@@ -87,281 +91,151 @@ pub struct PopupItem {
     pub kind: PopupKind,
 }
 
+const TOAST_MAX_CHARS: usize = 48;
+
+fn needs_card(message: &str) -> bool {
+    message.contains(['\n', '\r']) || message.chars().nth(TOAST_MAX_CHARS).is_some()
+}
+
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
-    mod.widgets.ProgressBar = View {
-        width: Fill,
-        height: 10,
-        // Each popup has an independent progress uniform.
-        new_batch: true,
-        show_bg: true,
-        margin: Inset{ bottom: 0 },
-        padding: 0,
-        draw_bg +: {
-            direction: uniform(0.0), // Direction of the progress bar: 0.0 is right to left, 1.0 is top to bottom.
-            border_radius:uniform(4.),
-            border_size:uniform(1.0),
-            progress_bar_color: uniform(#00000080), //Black with 50% opacity.
-            // Display progress bar when there is auto_dismissal_duration.
-            display_progress_bar: instance(1.0)
-            anim_time: uniform(0.0),
-            pixel: fn() {
-                let sdf = Sdf2d.viewport(self.pos * self.rect_size);
-                let rect_size = self.rect_size;
-                // The host updates progress only while a timed popup is open.
-                let time = self.anim_time;
-                if self.display_progress_bar > 0.5 {
-                    if self.direction > 0.5 {
-                        // Top to bottom
-                        sdf.box(
-                            self.border_size * 2.0,
-                            self.border_size * 2.0,
-                            rect_size.x - self.border_size * 2.0,
-                            rect_size.y * min(1.0, time) - self.border_size * 2.0,
-                            max(1.0, self.border_radius)
-                        )
-                    } else {
-                        // Right to left
-                        sdf.box(
-                            self.border_size * 2.0,
-                            self.border_size * 2.0,
-                            rect_size.x * max(0.0, 1.0 - time) - self.border_size * 2.0,
-                            rect_size.y - self.border_size * 2.0,
-                            max(1.0, self.border_radius)
-                        )
-                    }
-                    sdf.fill(self.progress_bar_color);
-                }
-                return sdf.result
-            }
-        }
-        animator: Animator{
-            progress: {
-                default: @off
-                off: AnimatorState{
-                    redraw: true
-                    from: {all: Snap}
-                    apply: {
-                        draw_bg: {anim_time: 0.0}
-                    }
-                }
-                on: AnimatorState{
-                    redraw: true
-                    from: {all: Forward {duration: 1.0}}
-                    apply: {
-                        draw_bg: {anim_time: 1.0}
-                    }
-                }
-            }
-        }
-    }
-    mod.widgets.MainContent = View {
-        width: Fill,
-        height: Fit,
-        align: Align{ x: 0.0, y: 0.5 }
-        padding: Inset{left: 0, top: 0, bottom: 10, right: 5}
-        popup_label := Label {
-            width: Fill,
-            height: Fit,
-            draw_text +: {
-                color: mod.widgets.RINX_INK
-                text_style: mod.widgets.MESSAGE_TEXT_STYLE { font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE) },
-            }
-        }
-    }
-    mod.widgets.LeftSideView = View {
-        width: Fit,
-        height: Fit,
-        visible: false,
-        popup_icon := Icon {
-            width: 28,
-            height: 28,
-            draw_icon +: {
-                svg: (ICON_CHECKMARK),
-                color: (COLOR_PRIMARY),
-            }
-            icon_walk: Walk{ width: 22, height: 22 }
-        }
-    }
-
     mod.widgets.PopupCloseButton = ButtonFlat {
-        // No key focus on a click: its face has no focus color of its own.
         grab_key_focus: false
-        width: 32,
-        height: 32,
-        text: "",
-        spacing: 0,
-        margin: 0,
-        padding: 0,
-        align: Align{ x: 0.5, y: 0.5 }
-        label_walk: Walk{ width: 0, height: 0 }
-        icon_walk: Walk{ width: 14, height: 14, margin: 0 }
+        width: 28 height: 28
+        margin: 0 padding: 0 spacing: 0
+        text: ""
+        a11y_name: #(crate::i18n::tr("Close")) i18n_a11y_name: "Close"
+        align: Align{x: 0.5 y: 0.5}
+        label_walk: Walk{width: 0 height: 0}
+        icon_walk: Walk{width: 13 height: 13 margin: 0}
         draw_bg +: {
-            border_radius: 4.0
-            border_size: 1.0
-            color: #00000014
-            color_hover: #00000022
-            color_down: #x0000002E
-            border_color: #00000020
-            border_color_hover: #0000002C
-            border_color_down: #00000038
+            border_radius: 7.0 border_size: 0.0
+            color: (COLOR_TRANSPARENT)
+            color_hover: mod.widgets.RINX_HOVER
+            color_down: mod.widgets.RINX_PRESSED
         }
-        draw_icon +: {
-            svg: (ICON_CLOSE),
-            color: #000000D0,
+        draw_icon +: {svg: (ICON_CLOSE) color: mod.widgets.RINX_MUTED}
+    }
+
+    mod.widgets.PopupBadge = RoundedView {
+        width: 28 height: 28 align: Align{x: 0.5 y: 0.5}
+        draw_bg +: {border_radius: 14.0 color: mod.widgets.RINX_INFO_BG}
+        popup_icon := Icon {
+            width: Fit height: Fit
+            icon_walk: Walk{width: 16 height: 16}
+            draw_icon +: {svg: (ICON_INFO) color: mod.widgets.RINX_INFO_FG}
         }
     }
 
-    mod.widgets.CloseButtonView = View {
-        width: Fill,
-        height: Fit,
-        flow: Down,
-        padding: Inset{ top: 5, right: 5 }
-        align: Align{ x: 1.0 }
-
-        close_button := mod.widgets.PopupCloseButton {a11y_name: #(crate::i18n::tr("Close")) i18n_a11y_name: "Close"}
+    mod.widgets.PopupText = Label {
+        width: Fill height: Fit padding: 0
+        flow: Flow.Right{wrap: true}
+        draw_text +: {
+            color: mod.widgets.RINX_INK
+            text_style: mod.widgets.MESSAGE_TEXT_STYLE {font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)}
+        }
     }
 
-    // Other possible color themes that is not too glaring.
-    // COLOR_POPUP_GREEN = #43bb9e;
-    // COLOR_POPUP_RED = #e74c3c;
-    mod.widgets.PopupDialogRightToLeftProgress = RoundedView {
-        width: 275
-        height: Fit
-        padding: 0,
-        flow: Overlay
-        show_bg: true,
+    // Each timed item updates only its own retained draw call.
+    mod.widgets.PopupCountdown = View {
+        width: Fill height: 2 new_batch: true show_bg: true
+        margin: Inset{left: 21 right: 21 bottom: 3}
         draw_bg +: {
-            border_radius: uniform(4.0)
-            border_color: instance(mod.widgets.RINX_INK)
-            border_size: uniform(2.0)
-            color: instance(mod.widgets.RINX_SURFACE)
+            color: instance(mod.widgets.RINX_ACCENT)
+            anim_time: uniform(0.0)
             pixel: fn() {
-                let sdf = Sdf2d.viewport(self.pos * self.rect_size);
-                sdf.box(
-                    1.,
-                    1.,
-                    self.rect_size.x - 2.0,
-                    self.rect_size.y - 2.0,
-                    self.border_radius
-                )
-                sdf.fill_keep(self.color)
-
-                // Only draw black border for white background (blank popups)
-                if length(self.color.rgb - vec3(1.0, 1.0, 1.0)) < 0.1 {
-                    sdf.stroke(
-                        self.border_color,
-                        self.border_size
-                    )
-                }
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(0.0, 0.0, self.rect_size.x * (1.0 - self.anim_time), self.rect_size.y, 1.0)
+                sdf.fill(self.color)
                 return sdf.result
             }
         }
+    }
 
-        popup_content := View {
-            width: Fill, height: Fit,
-            flow: Down
-            //Right side view with close button
-            close_button_view := mod.widgets.CloseButtonView {}
-            padding: Inset{ right: 2, top: 2}
-            inner := View {
-                width: Fill, height: Fit,
-                padding: Inset{ top: 0, right: 5, bottom: 0, left: 10 }
-                flow: Right,
-                align: Align{
-                    y: 0,
-                }
-                // Left side with icon for popup kind.
-                left_side_view := mod.widgets.LeftSideView {}
-                // Main content area
-                main_content := mod.widgets.MainContent {}
-            }
-            progress_bar := mod.widgets.ProgressBar {}
-            // Add a small gap between the progress bar and the end of the popup 
-            // to ensure the progress bar is within the popup.
-            View {
-                height: 0.2
-            }
+    mod.widgets.PopupSurface = RoundedShadowView {
+        width: Fit height: Fit flow: Down
+        draw_bg +: {
+            color: mod.widgets.RINX_SURFACE
+            border_color: mod.widgets.RINX_BORDER
+            border_size: 1.0 border_radius: 8.0
+            shadow_color: theme.color_elevation_4
+            shadow_radius: 10.0 shadow_offset: vec2(0.0, 4.0)
         }
     }
-    mod.widgets.PopupDialogTopToBottomProgress = mod.widgets.PopupDialogRightToLeftProgress {
-        popup_content := View {
-            width: Fill,
-            height: Fit,
-            flow: Right,
-            spacing: 0,
-            align: Align{ x: 0.0, y: 0.5 }
-            // Left side with for popup kind.
-            left_side_view := mod.widgets.LeftSideView {
-                height: Fit,
-                margin: Inset{left: 10 }
-                spacing: 0,
-            }
+    mod.widgets.PopupRow = View {
+        width: Fill height: Fit clip_x: false clip_y: false
+        align: Align{x: 0.5}
+        popup_content := mod.widgets.PopupSurface {
             inner := View {
-                width: 230,
-                height: Fit,
-                padding: 0,
-                flow: Down,
-                close_button_view := mod.widgets.CloseButtonView {}
-                // Main content area
-                main_content := mod.widgets.MainContent {
-                    padding: Inset{left: 0}
-                }
+                width: Fit height: Fit flow: Right spacing: 10
+                align: Align{y: 0.5}
+                padding: Inset{top: 10 bottom: 10 left: 14 right: 10}
+                badge := mod.widgets.PopupBadge {}
+                popup_label := mod.widgets.PopupText {width: Fit{max: FitBound.Abs(360.0)}}
+                close_button := mod.widgets.PopupCloseButton {}
             }
-            progress_bar := mod.widgets.ProgressBar {
-                width: 10,
-                height: Fill,
-                draw_bg +: {
-                    direction: 1.0,
-                    border_radius: 2.0,
+            progress_bar := mod.widgets.PopupCountdown {}
+        }
+    }
+    mod.widgets.PopupCardRow = View {
+        width: Fill height: Fit clip_x: false clip_y: false
+        align: Align{x: 1.0}
+        popup_content := mod.widgets.PopupSurface {
+            width: Fill{max: 364}
+            inner := View {
+                width: Fill height: Fit spacing: 10 flow: Right
+                padding: Inset{top: 14 bottom: 14 left: 14 right: 10}
+                badge := mod.widgets.PopupBadge {
+                    width: 34 height: 34 draw_bg.border_radius: 17.0
+                    popup_icon +: {icon_walk: Walk{width: 19 height: 19}}
                 }
+                copy := View {
+                    width: Fill height: Fit flow: Down spacing: 5
+                    padding: Inset{top: 3}
+                    popup_title := Label {
+                        width: Fill height: Fit padding: 0
+                        draw_text +: {
+                            color: mod.widgets.RINX_INK
+                            text_style: theme.font_bold{font_size: (11.5 * mod.widgets.RINX_TEXT_SCALE)}
+                        }
+                    }
+                    details := ScrollYView {
+                        width: Fill height: Fit{max: FitBound.Abs(160.0)}
+                        popup_label := mod.widgets.PopupText {}
+                    }
+                }
+                close_button := mod.widgets.PopupCloseButton {}
             }
+            progress_bar := mod.widgets.PopupCountdown {}
         }
     }
 
     mod.widgets.RobrixPopupNotificationRightToLeftProgress = set_type_default() do #(RobrixPopupNotification::register_widget(vm)) {
         ..mod.widgets.SolidView
-
-        width: 275
-        height: Fit
-        flow: Down
-        draw_bg +: {
-            color: (COLOR_TRANSPARENT)
-        }
-        content: mod.widgets.PopupDialogRightToLeftProgress {}
+        width: Fill height: Fit flow: Down spacing: 10
+        padding: Inset{left: 14 right: 14 top: 24 bottom: 18}
+        draw_bg +: {color: (COLOR_TRANSPARENT)}
+        content: mod.widgets.PopupCardRow {}
+        toast: mod.widgets.PopupRow {}
     }
-
-    mod.widgets.RobrixPopupNotificationTopToBottomProgress = mod.widgets.RobrixPopupNotificationRightToLeftProgress {
-        content: mod.widgets.PopupDialogTopToBottomProgress {}
-    }
-
-    // A widget that displays a vertical list of popups at the top right corner of the screen.
-    // The progress bar slides from right to left.
-    // The margins are to ensure that popups don't get rendered in the device safe inset area.
+    mod.widgets.RobrixPopupNotificationTopToBottomProgress = mod.widgets.RobrixPopupNotificationRightToLeftProgress {}
     mod.widgets.PopupList = View {
-        width: Fill,
-        height: Fill,
-        margin: Inset{
-            top: 10,
-            left: (mod.widgets.SAFE_INSET_PAD_LEFT),
-            right: (mod.widgets.SAFE_INSET_PAD_RIGHT),
-        }
-        align: Align{x: 0.99, }
+        width: Fill height: Fill
+        margin: Inset{left: (mod.widgets.SAFE_INSET_PAD_LEFT) right: (mod.widgets.SAFE_INSET_PAD_RIGHT)}
         popup_notification := mod.widgets.RobrixPopupNotificationRightToLeftProgress {}
     }
-
-    // A widget that displays a vertical list of popups at the top right corner of the screen.
-    // The progress bar slides from top to bottom.
     mod.widgets.PopupListTopToBottomProgress = mod.widgets.PopupList {
         popup_notification := mod.widgets.RobrixPopupNotificationTopToBottomProgress {}
     }
 }
 
-/// A widget that displays a vertical list of popups.
+/// One visible notification, with its own dismissal and countdown.
 struct PopupEntry {
     kind: PopupKind,
+    card: bool,
+    epoch: Option<u64>,
     view: View,
     close_timer: Timer,
     progress: Option<PopupProgress>,
@@ -386,6 +260,10 @@ pub struct RobrixPopupNotification {
     source: ScriptObjectRef,
     #[live]
     pub content: Option<LivePtr>,
+    #[live]
+    toast: Option<LivePtr>,
+    #[rust]
+    pending: VecDeque<(Option<u64>, PopupItem)>,
 
     #[rust]
     draw_list: Option<DrawList2d>,
@@ -397,8 +275,10 @@ pub struct RobrixPopupNotification {
     #[walk]
     walk: Walk,
     // Individual popup widgets and their timers, in display order.
-    #[rust] popups: Vec<PopupEntry>,
-    #[rust] progress_timer: Timer,
+    #[rust]
+    popups: Vec<PopupEntry>,
+    #[rust]
+    progress_timer: Timer,
 }
 
 impl ScriptHook for RobrixPopupNotification {
@@ -415,9 +295,11 @@ impl ScriptHook for RobrixPopupNotification {
     ) {
         self.appearance = crate::theme::snapshot_for_vm(vm);
         if apply.is_script_reapply() {
-            if let Some(template) = self.content {
-                for popup in &mut self.popups {
-                    let text = popup.view.label(vm.cx_mut(), ids!(popup_label)).text();
+            for popup in &mut self.popups {
+                let template = if popup.card { self.content } else { self.toast };
+                if let Some(template) = template.filter(|_| popup.manages_progress) {
+                    let label = popup.view.label(vm.cx_mut(), ids!(popup_label));
+                    let text = label.text();
                     popup.view.script_apply(vm, apply, scope, template);
                     popup
                         .view
@@ -437,22 +319,31 @@ impl ScriptHook for RobrixPopupNotification {
 
 impl Widget for RobrixPopupNotification {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        let current = crate::account_session::epoch();
+        let count = self.popups.len();
+        self.popups.retain(|popup| {
+            if popup.epoch.is_some_and(|epoch| epoch != current) {
+                cx.stop_timer(popup.close_timer);
+                return false;
+            }
+            true
+        });
+        if self.popups.len() != count {
+            self.refill(cx);
+        }
         if std::mem::take(&mut self.restyle) {
             for popup in &mut self.popups {
-                style_popup(cx, &mut popup.view, popup.kind, &self.appearance);
                 if popup.manages_progress {
-                    // A theme reapply restores the template's default; keep a
-                    // persistent notification's progress bar hidden.
-                    let display = if popup.progress.is_some() { 1.0 } else { 0.0 };
-                    let mut bar = popup.view.view(cx, ids!(popup_content.progress_bar));
-                    script_apply_eval!(cx, bar, {draw_bg +: {display_progress_bar: #(display)}});
+                    style_popup(cx, popup, &self.appearance);
                 }
             }
         }
         if matches!(event, Event::Signal) {
-            while let Some((epoch, popup_item)) = PENDING_POPUP_NOTIFICATIONS.pop() {
-                if epoch.is_some_and(|epoch| epoch != crate::account_session::epoch()) { continue; }
-                self.push(cx, popup_item);
+            while let Some(item) = PENDING_POPUP_NOTIFICATIONS.pop() {
+                self.pending.push_back(item);
+            }
+            if !self.pending.is_empty() {
+                self.refill(cx);
             }
         }
         if !self.progress_timer.is_empty() && self.progress_timer.is_event(event).is_some() {
@@ -469,13 +360,15 @@ impl Widget for RobrixPopupNotification {
                     if let Some(mut bar) = bar.borrow_mut() {
                         // Keep the overlay's layout and text; repaint only the
                         // retained draw call with the new progress value.
-                        bar.draw_bg.draw_vars.set_uniform_on_area(cx, id!(anim_time), &[fraction]);
+                        bar.draw_bg
+                            .draw_vars
+                            .set_uniform_on_area(cx, id!(anim_time), &[fraction]);
                     }
                 }
             }
             self.sync_progress_timer(cx);
         }
-        if self.popups.is_empty() {
+        if self.popups.is_empty() && !matches!(event, Event::Actions(_)) {
             return;
         }
 
@@ -491,8 +384,7 @@ impl Widget for RobrixPopupNotification {
 
         if let Some(index) = remove_index {
             self.popups.remove(index);
-            self.sync_progress_timer(cx);
-            self.redraw_overlay(cx);
+            self.refill(cx);
         }
 
         self.widget_match_event(cx, event, scope);
@@ -502,13 +394,20 @@ impl Widget for RobrixPopupNotification {
         let draw_list = self.draw_list.as_mut().unwrap();
         draw_list.begin_overlay_reuse(cx);
         if !self.popups.is_empty() {
+            let width = cx.turtle().width();
             self.draw_bg.begin(cx, walk, self.layout);
-            cx.begin_turtle(walk, self.layout);
-            for popup in self.popups.iter_mut() {
-                let walk = walk.with_margin_bottom(5.0);
-                let _ = popup.view.draw_walk(cx, scope, walk);
+            for popup in &mut self.popups {
+                if popup.manages_progress && !popup.card {
+                    // Badge, close button, gaps, surface padding and outer insets.
+                    if let Some(mut label) = popup.view.label(cx, ids!(popup_label)).borrow_mut() {
+                        label.walk.width = Size::Fit {
+                            min: None,
+                            max: Some(FitBound::Abs((width - 128.).clamp(40., 360.))),
+                        };
+                    }
+                }
+                popup.view.draw_all(cx, scope);
             }
-            cx.end_turtle();
             self.draw_bg.end(cx);
         }
         draw_list.end(cx);
@@ -535,43 +434,64 @@ impl RobrixPopupNotification {
         self.draw_bg.redraw(cx);
     }
 
-    /// Adds a new popup with a close button to the right side of the screen.
+    /// Centers short toasts and right-aligns detailed notifications.
     ///
     /// The popup's content is a string given by the `PopupItem` parameter.
     /// New popup will be displayed below the previous ones.
     pub fn push(&mut self, cx: &mut Cx, popup_item: PopupItem) {
-        let mut view = view_from_live_ptr(cx, self.content);
-        view.label(cx, ids!(popup_label))
-            .set_text(cx, &popup_item.message);
-        style_popup(cx, &mut view, popup_item.kind, &self.appearance);
+        self.pending.push_back((None, popup_item));
+        self.refill(cx);
+    }
 
-        let (close_timer, progress) = if let Some(duration) = popup_item.auto_dismissal_duration {
-            let mut progress_bar = view.view(cx, ids!(popup_content.progress_bar));
-            script_apply_eval!(cx, progress_bar, {
-                draw_bg +: { display_progress_bar: 1.0 }
-            });
-            progress_bar.animator_cut(cx, ids!(progress.off));
-            (cx.start_timeout(duration), Some(PopupProgress { started_at: Cx::monotonic_now(), duration }))
+    // Keep every notification accessible. Only start its lifetime when it
+    // reaches the screen, and check its original account again at that point.
+    fn refill(&mut self, cx: &mut Cx) {
+        let height = cx.display_context.screen_size.y;
+        let capacity = if height > 0. && height < 540. {
+            1
+        } else if height < 840. {
+            2
         } else {
-            let mut progress_bar = view.view(cx, ids!(popup_content.progress_bar));
-            script_apply_eval!(cx, progress_bar, {
-                draw_bg +: { display_progress_bar: 0.0 }
-            });
-            progress_bar.animator_cut(cx, ids!(progress.off));
-            (Timer::empty(), None)
+            3
         };
-        self.popups.push(PopupEntry {
-            kind: popup_item.kind,
-            view,
-            close_timer,
-            progress,
-            manages_progress: true,
-        });
+        while self.popups.len() < capacity {
+            let Some((epoch, item)) = self.pending.pop_front() else {
+                break;
+            };
+            if epoch.is_some_and(|value| value != crate::account_session::epoch()) {
+                continue;
+            }
+            let card = needs_card(&item.message);
+            let view = view_from_live_ptr(cx, if card { self.content } else { self.toast });
+            view.label(cx, ids!(popup_label))
+                .set_text(cx, &item.message);
+            let progress = item
+                .auto_dismissal_duration
+                .filter(|secs| secs.is_finite())
+                .map(|secs| PopupProgress {
+                    started_at: Cx::monotonic_now(),
+                    duration: secs.clamp(0.001, 180.),
+                });
+            let close_timer = progress
+                .as_ref()
+                .map_or_else(Timer::empty, |p| cx.start_timeout(p.duration));
+            let mut entry = PopupEntry {
+                kind: item.kind,
+                card,
+                epoch,
+                view,
+                close_timer,
+                progress,
+                manages_progress: true,
+            };
+            style_popup(cx, &mut entry, &self.appearance);
+            self.popups.push(entry);
+        }
         self.sync_progress_timer(cx);
         self.redraw_overlay(cx);
     }
 
-    /// Adds a new popup with a custom view to the right side of the screen.
+    /// Adds a new popup with a custom view.
     ///
     /// This allows arbitrary content to be displayed via RobrixPopupNotification's content live dsl.
     ///
@@ -583,18 +503,11 @@ impl RobrixPopupNotification {
     ///
     /// The `auto_dismissal_duration` field of the `PopupItem` parameter will be used to automatically dismiss the popup after the given duration.
     /// If `auto_dismissal_duration` is `None`, the popup will not be automatically dismissed and the user will have to manually close it.
-    /// The maximum auto dismissal duration is 3 minutes.
-    pub fn push_with_custom_view(
-        &mut self,
-        mut popup_item: PopupItem,
-        view: View,
-        close_timer: Timer,
-    ) {
-        popup_item.auto_dismissal_duration = popup_item
-            .auto_dismissal_duration
-            .map(|duration| duration.min(3. * 60.));
+    pub fn push_with_custom_view(&mut self, popup_item: PopupItem, view: View, close_timer: Timer) {
         self.popups.push(PopupEntry {
             kind: popup_item.kind,
+            epoch: None,
+            card: true,
             view,
             close_timer,
             progress: None,
@@ -612,9 +525,17 @@ impl RobrixPopupNotification {
 
 impl WidgetMatchEvent for RobrixPopupNotification {
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions, _scope: &mut Scope) {
-        if actions.iter().any(|a| matches!(a.downcast_ref(), Some(crate::logout::logout_confirm_modal::LogoutAction::ClearAppState { .. }))) {
+        if actions.iter().any(|a| {
+            matches!(
+                a.downcast_ref(),
+                Some(crate::logout::logout_confirm_modal::LogoutAction::ClearAppState { .. })
+            )
+        }) {
+            self.pending.clear();
             while PENDING_POPUP_NOTIFICATIONS.pop().is_some() {}
-            for popup in self.popups.drain(..) { cx.stop_timer(popup.close_timer); }
+            for popup in self.popups.drain(..) {
+                cx.stop_timer(popup.close_timer);
+            }
             self.sync_progress_timer(cx);
             self.redraw_overlay(cx);
             return;
@@ -623,8 +544,7 @@ impl WidgetMatchEvent for RobrixPopupNotification {
             if popup.view.button(cx, ids!(close_button)).clicked(actions) {
                 cx.stop_timer(popup.close_timer);
                 self.popups.remove(i);
-                self.sync_progress_timer(cx);
-                self.redraw_overlay(cx);
+                self.refill(cx);
                 break;
             }
         }
@@ -660,7 +580,19 @@ impl RobrixPopupNotificationRef {
 }
 
 /// Recolors an existing popup without restarting its dismissal timer.
-fn style_popup(cx: &mut Cx, view: &mut View, kind: PopupKind, theme: &ThemeSnapshot) {
+fn style_popup(cx: &mut Cx, popup: &mut PopupEntry, theme: &ThemeSnapshot) {
+    let kind = popup.kind;
+    let view = &mut popup.view;
+    if popup.card {
+        let title = match kind {
+            PopupKind::Error => crate::i18n::tr("Error"),
+            PopupKind::Warning => crate::i18n::tr("Warning"),
+            PopupKind::Info => crate::i18n::tr("Information"),
+            PopupKind::Success => crate::i18n::tr("Success"),
+            PopupKind::Blank => crate::i18n::tr("Notification"),
+        };
+        view.label(cx, ids!(popup_title)).set_text(cx, title);
+    }
     let (fg, bg) = match kind {
         PopupKind::Error => (
             theme.role("color.status.danger.foreground"),
@@ -680,9 +612,10 @@ fn style_popup(cx: &mut Cx, view: &mut View, kind: PopupKind, theme: &ThemeSnaps
         ),
         PopupKind::Blank => (theme.ink, theme.surface),
     };
-    view.view(cx, ids!(popup_content.inner.left_side_view))
-        .set_visible(cx, kind != PopupKind::Blank);
-    let mut icon = view.widget(cx, ids!(popup_content.inner.left_side_view.popup_icon));
+    let mut badge = view.view(cx, ids!(badge));
+    badge.set_visible(cx, kind != PopupKind::Blank);
+    script_apply_eval!(cx, badge, {draw_bg.color: #(bg)});
+    let mut icon = view.widget(cx, ids!(popup_icon));
     match kind {
         PopupKind::Error => {
             script_apply_eval!(cx,icon,{draw_icon.svg:mod.widgets.ICON_FORBIDDEN});
@@ -699,8 +632,10 @@ fn style_popup(cx: &mut Cx, view: &mut View, kind: PopupKind, theme: &ThemeSnaps
         PopupKind::Blank => {}
     }
     script_apply_eval!(cx,icon,{draw_icon.color:#(fg)});
-    view.label(cx, ids!(popup_label)).set_text_color(cx, fg);
-    let mut close = view.button(cx, ids!(close_button));
-    script_apply_eval!(cx,close,{draw_bg +: {color: #(bg) color_hover: #(bg) color_down: #(bg) border_color: #(fg) border_color_hover: #(fg) border_color_down: #(fg)} draw_icon.color: #(fg)});
-    script_apply_eval!(cx,view,{draw_bg.color:#(bg)});
+    let mut bar = view.view(cx, ids!(popup_content.progress_bar));
+    bar.set_visible(cx, popup.progress.is_some());
+    script_apply_eval!(cx, bar, {draw_bg.color: #(fg)});
 }
+
+#[cfg(test)]
+mod tests;
