@@ -460,6 +460,8 @@ pub mod phrase {
             ("daemon_other_owner_enrolled" | "matrix_account_mismatch", true) => "托管登记与当前账号身份不匹配。请核对服务器地址和完整 Matrix ID。",
             ("daemon_logout_pending", false) => "The previous sign-out is still finishing. Keep Hagency connected until it completes, then retry.",
             ("daemon_logout_pending", true) => "上次退出尚未完成。请保持 Hagency 连接直到完成，然后重试。",
+            ("daemon_enrollment_draining", false) => "The previous sign-in is still finishing. Wait a moment and retry setup.",
+            ("daemon_enrollment_draining", true) => "上次登录仍在收尾，请稍后重试设置。",
             ("setup_timed_out", false) => "Setup timed out. Check the server connection, then retry.",
             ("setup_timed_out", true) => "设置超时。请检查服务器连接后重试。",
             ("daemon_sign_in_cancelled" | "daemon_enrollment_cancelled" | "daemon_enrollment_detached", false) => "Sign-in was cancelled or expired. Retry when you are ready to finish it in your browser.",

@@ -284,9 +284,14 @@ mod helper {
     pub struct Cancellation {
         stopped: AtomicBool,
         stdin: Mutex<Option<ChildStdin>>,
+        // A late enrollment must be reaped only after releasing the job slot.
+        draining: Mutex<Option<std::process::Child>>,
     }
 
     impl Cancellation {
+        pub fn take_draining(&self) -> Option<std::process::Child> {
+            self.draining.lock().unwrap_or_else(|e| e.into_inner()).take()
+        }
         pub fn cancel(&self) {
             self.stopped.store(true, Ordering::Release);
             self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -298,7 +303,7 @@ mod helper {
 
     #[derive(Debug, PartialEq, Eq)]
     pub enum Failure {
-        /// The owner cancelled; the helper finished its cancellation.
+        /// The owner cancelled; native cleanup may still be draining.
         Cancelled,
         TimedOut,
         /// A recognized static code, or `setup_failed`.
@@ -363,10 +368,9 @@ mod helper {
         receive
     }
 
-    /// Run one helper to completion and return its standard output. The
-    /// enrollment helper owns accepted native custody: after cancellation or
-    /// its timeout it receives EOF and is waited for, never killed. Other
-    /// helpers are killed at their timeout or three seconds after cancellation.
+    /// Give helpers three seconds to drain after cancellation or timeout.
+    /// An enrollment may own an accepted native write. Hand its wait back
+    /// to the worker instead of killing it or blocking the global job slot.
     pub fn run(command: Command, timeout: Duration, cancel: &Cancellation, enrollment: bool, on_stop: impl Fn()) -> Result<String, Failure> {
         run_observed(command, timeout, cancel, enrollment, on_stop, || {})
     }
@@ -401,17 +405,18 @@ mod helper {
                 } else {
                     Err(Failure::Code(failure_code(&stderr.recv_timeout(Duration::from_millis(500)).unwrap_or_default())))
                 },
-                Err(_) => {
-                    if !enrollment { let _ = child.kill(); }
-                    let _ = child.wait();
-                    break Err(Failure::Unavailable);
+                Ok(None) if stopping.is_none_or(|at| at.elapsed() < Duration::from_secs(3)) => {
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                Ok(None) if !enrollment && stopping.is_some_and(|at| at.elapsed() >= Duration::from_secs(3)) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(stopped());
+                status => {
+                    if enrollment {
+                        *cancel.draining.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+                    } else {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    break Err(if status.is_err() { Failure::Unavailable } else { stopped() });
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
             }
         };
         cancel.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -790,7 +795,37 @@ struct Shared {
     #[cfg(unix)]
     running: bool,
     #[cfg(unix)]
+    draining: std::collections::HashSet<Account>,
+    #[cfg(unix)]
     cancel: Option<std::sync::Arc<helper::Cancellation>>,
+}
+
+#[cfg(unix)]
+impl Shared {
+    fn finish_job(
+        &mut self, account: &Account, kind: JobKind, outcome: Progress,
+        cancel: &std::sync::Arc<helper::Cancellation>,
+    ) -> Option<std::process::Child> {
+        let draining = cancel.take_draining();
+        if draining.is_some() {
+            self.draining.insert(account.clone());
+        }
+        if self.account.as_ref() == Some(account) {
+            self.view.job = Some((kind, outcome));
+            self.view.generation += 1;
+            self.read_at = None;
+        }
+        self.running = false;
+        if self.cancel.as_ref().is_some_and(|c| std::sync::Arc::ptr_eq(c, cancel)) {
+            self.cancel = None;
+        }
+        draining
+    }
+
+    fn can_start(&self, kind: JobKind, account: &Account) -> bool {
+        !self.running && self.account.as_ref() == Some(account)
+            && !(kind == JobKind::Setup && self.draining.contains(account))
+    }
 }
 
 static SHARED: std::sync::LazyLock<std::sync::Mutex<Shared>> = std::sync::LazyLock::new(Default::default);
@@ -895,7 +930,11 @@ pub fn start(kind: JobKind, account: &Account) -> bool {
     #[cfg(unix)]
     {
         let mut state = shared();
-        if state.running || state.account.as_ref() != Some(account) {
+        if !state.can_start(kind, account) {
+            if !state.running && state.account.as_ref() == Some(account) {
+                state.view.job = Some((kind, Progress::Failed("daemon_enrollment_draining")));
+                state.view.generation += 1;
+            }
             return false;
         }
         let cancel = std::sync::Arc::new(helper::Cancellation::default());
@@ -924,14 +963,17 @@ pub fn start(kind: JobKind, account: &Account) -> bool {
                 makepad_widgets::SignalToUI::set_ui_signal();
             };
             let outcome = run_job(kind, &account, &data_dir, &cancel, &publish);
-            {
+            let draining = shared().finish_job(&account, kind, outcome, &cancel);
+            makepad_widgets::SignalToUI::set_ui_signal();
+            if let Some(mut child) = draining {
+                // The original worker owns this wait. Never overwrite a newer job.
+                let _ = child.wait();
                 let mut state = shared();
-                state.running = false;
-                if state.cancel.as_ref().is_some_and(|c| std::sync::Arc::ptr_eq(c, &cancel)) {
-                    state.cancel = None;
+                state.draining.remove(&account);
+                if state.account.as_ref() == Some(&account) {
+                    state.read_at = None;
                 }
             }
-            publish(outcome);
         });
         if spawned.is_err() {
             let mut state = shared();
@@ -1983,6 +2025,37 @@ while not Path(os.environ['HAGENCY_PROGRESS_ACK']).exists():
         }).unwrap();
         assert!(output.contains("secret=private"));
         assert_eq!(count.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn enrollment_returns_a_live_helper_for_reaping_after_the_grace_period() {
+        use helper::{Cancellation, Failure, run_observed};
+        use std::time::Duration;
+        for timed_out in [true, false] {
+            let cancel = std::sync::Arc::new(Cancellation::default());
+            let account = Account { origin: "https://example.org/".into(), owner: "@a:example.org".into() };
+            let mut state = Shared {
+                running: true, account: Some(account.clone()), cancel: Some(cancel.clone()),
+                ..Default::default()
+            };
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", "echo HAGENCY_ENROLLMENT_NATIVE_REGISTRATION_V1; cat >/dev/null; exec sleep 6"]);
+            let result = run_observed(command, if timed_out { Duration::from_millis(100) } else { Duration::from_secs(15) },
+                &cancel, true, || {}, || { if !timed_out { cancel.cancel(); } });
+            assert_eq!(result, Err(if timed_out { Failure::TimedOut } else { Failure::Cancelled }));
+            let outcome = if timed_out { Progress::Failed("setup_timed_out") } else { Progress::Cancelled };
+            let mut child = state.finish_job(&account, JobKind::Setup, outcome, &cancel)
+                .expect("queue released before helper exited");
+            assert!(state.cancel.is_none());
+            assert!(state.can_start(JobKind::StartService, &account));
+            assert!(!state.can_start(JobKind::Setup, &account));
+            let other = Account { owner: "@b:example.org".into(), ..account.clone() };
+            state.account = Some(other.clone());
+            assert!(state.can_start(JobKind::Setup, &other));
+            assert!(child.try_wait().unwrap().is_none());
+            assert!(child.wait().unwrap().success());
+            assert!(cancel.take_draining().is_none());
+        }
     }
 
     #[test]

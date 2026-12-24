@@ -75,10 +75,10 @@ fn reserve_timeline_slot() -> bool {
             });
             main.chain(threads)
         })
-        .filter(|(kind, details)| {
-            details.timeline_singleton_endpoints.is_none() && reclaimable(kind, details)
-        })
-        .min_by_key(|(_, details)| details.last_used)
+        .filter(|(kind, details)| reclaimable(kind, details))
+        // Prefer previously claimed, hidden windows. An abandoned creation
+        // without interest can also yield its slot under pressure.
+        .min_by_key(|(_, details)| (details.timeline_singleton_endpoints.is_some(), details.last_used))
         .map(|(kind, _)| kind);
     let Some(kind) = candidate else {
         enqueue_popup_notification(
@@ -284,6 +284,24 @@ mod retention_tests {
             note_timeline_interest(&abandoned_kind, owner, false);
             ensure_requested_main_timeline(&abandoned).await;
             assert!(ALL_JOINED_ROOMS.lock().unwrap().get(&abandoned).unwrap().main_timeline.is_none(), "an abandoned open must not create a controller");
+            // Leave all 16 endpoints unclaimed. A pending interested window
+            // must survive, but the other 15 should not block the next open.
+            for i in 0..16 {
+                let id: OwnedRoomId = format!("!bounded{i}:example.org").try_into().unwrap();
+                ensure_main_timeline(&id).await.unwrap();
+            }
+            let first = TimelineKind::MainRoom { room_id: "!bounded0:example.org".try_into().unwrap() };
+            note_timeline_interest(&first, owner, true);
+            let extra: OwnedRoomId = "!bounded16:example.org".try_into().unwrap();
+            ensure_main_timeline(&extra).await.expect("unclaimed slots are reclaimable");
+            assert_eq!(has_main_timeline(first.room_id()), Some(true));
+            let second: OwnedRoomId = "!bounded1:example.org".try_into().unwrap();
+            assert_eq!(has_main_timeline(&second), Some(false));
+            note_timeline_interest(&first, owner, false);
+            for i in 0..=16 {
+                let room_id = format!("!bounded{i}:example.org").try_into().unwrap();
+                retire_hidden_timeline(&TimelineKind::MainRoom { room_id });
+            }
             let mut endpoints = Vec::new();
             for i in 0..16 {
                 let id: OwnedRoomId = format!("!bounded{i}:example.org").try_into().unwrap();
