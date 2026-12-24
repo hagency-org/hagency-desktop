@@ -71,6 +71,7 @@ print(f"{len(imports)} strong imports resolved, {len(api)} OHOS/N-API functions 
 # embedded by the derive expansion as well as the exported entry point above.
 with binary.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
     for name in ("rinxInitOhosEnv", "rinxTakeOpenUrl", "rinxDeliverOpenUrl",
+                 "rinxTakePicker", "rinxFinishPicker",
                  "rinxTakeExport", "rinxAuthorizeExport", "rinxWriteExport", "rinxFinishExport"):
         require(data.find(name.encode() + b"\x00") >= 0, f"Missing N-API name: {name}")
-print("Found the seven ArkTS bridge names")
+print("Found the nine ArkTS bridge names")
