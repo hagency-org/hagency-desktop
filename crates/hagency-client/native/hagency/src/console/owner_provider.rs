@@ -155,6 +155,7 @@ pub(crate) fn search_binary_candidates(binary_name: &str, extra_paths: &[PathBuf
             for rel in [
                 ".local\\bin",
                 ".cargo\\bin",
+                ".octos\\bin",
                 ".volta\\bin",
                 ".bun\\bin",
                 ".npm-global",
@@ -189,6 +190,7 @@ pub(crate) fn search_binary_candidates(binary_name: &str, extra_paths: &[PathBuf
             for rel in [
                 ".local/bin",
                 ".cargo/bin",
+                ".octos/bin",
                 ".npm-global/bin",
                 ".volta/bin",
                 ".bun/bin",
@@ -2218,6 +2220,8 @@ for line in sys.stdin:
         if let Some(real_home) = user_home_dir() {
             assert!(candidates.contains(&real_home.join(".local/bin/codex")));
             assert!(candidates.contains(&real_home.join(".cargo/bin/codex")));
+            let octos_candidates = search_binary_candidates("octos", &[]);
+            assert!(octos_candidates.contains(&real_home.join(".octos/bin/octos")));
         }
     }
 }

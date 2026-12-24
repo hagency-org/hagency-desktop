@@ -28,7 +28,7 @@ fn server(owner_direct: Result<Value, &'static str>) -> Server {
     Server { log: Mutex::new(vec![]), owner_direct }
 }
 fn spec() -> SimpleAgentSpec {
-    SimpleAgentSpec { name: "dan-agent".into(), runtime: Runtime::Codex, model: None, workspace_root: None, reservation: 0, daily_budget: DAILY_TOKEN_BUDGET, high_risk: HIGH_RISK_DENY, reasoning_effort: None }
+    SimpleAgentSpec { name: "dan-agent".into(), runtime: Runtime::Codex, model: None, credential_ref: None, workspace_root: None, reservation: 0, daily_budget: DAILY_TOKEN_BUDGET, high_risk: HIGH_RISK_DENY, reasoning_effort: None }
 }
 fn created(server: &Server) -> bool {
     server.log.lock().unwrap().iter().any(|c| matches!(c, Command::CreateAgent { .. }))

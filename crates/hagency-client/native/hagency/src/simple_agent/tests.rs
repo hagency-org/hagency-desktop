@@ -23,7 +23,7 @@ impl CommandExecutor for Script {
 #[tokio::test]
 async fn creates_agent_with_existing_project_and_allow_policy() {
     let script = Script(Mutex::new(vec![]));
-    let spec = SimpleAgentSpec { name: "bobbot".into(), runtime: Runtime::Codex, model: None, workspace_root: None, reservation: 0, daily_budget: DAILY_TOKEN_BUDGET, high_risk: HIGH_RISK_ASK_OWNER, reasoning_effort: None };
+    let spec = SimpleAgentSpec { name: "bobbot".into(), runtime: Runtime::Codex, model: None, credential_ref: None, workspace_root: None, reservation: 0, daily_budget: DAILY_TOKEN_BUDGET, high_risk: HIGH_RISK_ASK_OWNER, reasoning_effort: None };
     let report = create_simple_agent(&script, &spec).await.unwrap();
     assert_eq!(report.agent_id, "a1");
     assert_eq!(report.project_id, "p1");
@@ -39,7 +39,9 @@ async fn creates_agent_with_existing_project_and_allow_policy() {
 fn runtime_parses_aliases() {
     assert_eq!("Claude-Code".parse::<Runtime>().unwrap(), Runtime::Claude);
     assert_eq!("codex".parse::<Runtime>().unwrap(), Runtime::Codex);
-    assert!("octos".parse::<Runtime>().is_err());
+    assert_eq!("octos".parse::<Runtime>().unwrap(), Runtime::Octos);
+    assert_eq!("agy".parse::<Runtime>().unwrap(), Runtime::Antigravity);
+    assert!("unknown-harness".parse::<Runtime>().is_err());
 }
 
 /// An owner engine that creates a project Space, done at the `done_after`-th question.
