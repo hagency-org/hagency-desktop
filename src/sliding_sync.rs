@@ -257,10 +257,10 @@ pub fn build_sqlite_store_config(
     build_sqlite_store_config_with_cache(db_path, None, passphrase)
 }
 
-fn build_sqlite_store_config_with_cache(
+fn build_sqlite_store_config_from_migration(
     db_path: &Path,
-    cache_path: Option<&Path>,
     passphrase: &str,
+    migrated_to_hkdf: bool,
 ) -> matrix_sdk::SqliteStoreConfig {
     #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
     let config = matrix_sdk::SqliteStoreConfig::with_low_memory_config(db_path);
@@ -269,12 +269,44 @@ fn build_sqlite_store_config_with_cache(
         .cache_size(8 * 1024 * 1024)
         .journal_size_limit(16 * 1024 * 1024);
 
-    if migrate_store_ciphers_to_hkdf(db_path, cache_path, passphrase) {
+    if migrated_to_hkdf {
         let key = derive_store_key(passphrase);
         config.key(Some(&*key))
     } else {
         config.passphrase(Some(passphrase))
     }
+}
+
+fn build_sqlite_store_config_with_cache(
+    db_path: &Path,
+    cache_path: Option<&Path>,
+    passphrase: &str,
+) -> matrix_sdk::SqliteStoreConfig {
+    let migrated = migrate_store_ciphers_to_hkdf(db_path, cache_path, passphrase);
+    build_sqlite_store_config_from_migration(db_path, passphrase, migrated)
+}
+
+fn assemble_client_builder(
+    store_config: matrix_sdk::SqliteStoreConfig,
+    cache_path: Option<PathBuf>,
+) -> matrix_sdk::ClientBuilder {
+    let builder = Client::builder()
+        .sqlite_store_with_config_and_cache_path(store_config, cache_path)
+        .with_event_cache(true)
+        .with_threading_support(matrix_sdk::ThreadingSupport::Enabled {
+            with_subscriptions: true,
+        })
+        .with_decryption_settings(DecryptionSettings {
+            sender_device_trust_requirement: TrustRequirement::Untrusted,
+        })
+        .with_encryption_settings(default_encryption_settings())
+        .with_enable_share_history_on_invite(true)
+        .handle_refresh_tokens()
+        // Use a 60 second timeout for all requests to the homeserver.
+        // Yes, this is a long timeout, but the standard matrix homeserver is often very slow.
+        .request_config(RequestConfig::new().timeout(std::time::Duration::from_secs(60)));
+
+    use_android_tls_roots(builder)
 }
 
 /// Desktop timelines and embedded Matrix tools require the event cache, which
@@ -320,24 +352,27 @@ pub(crate) fn base_client_builder(db_path: &Path, passphrase: &str) -> matrix_sd
     let cache_path = db_path.file_name().map(|name| cache_dir().join(name));
     let store_config =
         build_sqlite_store_config_with_cache(db_path, cache_path.as_deref(), passphrase);
+    assemble_client_builder(store_config, cache_path)
+}
 
-    let builder = Client::builder()
-        .sqlite_store_with_config_and_cache_path(store_config, cache_path)
-        .with_event_cache(true)
-        .with_threading_support(matrix_sdk::ThreadingSupport::Enabled {
-            with_subscriptions: true,
-        })
-        .with_decryption_settings(DecryptionSettings {
-            sender_device_trust_requirement: TrustRequirement::Untrusted,
-        })
-        .with_encryption_settings(default_encryption_settings())
-        .with_enable_share_history_on_invite(true)
-        .handle_refresh_tokens()
-        // Use a 60 second timeout for all requests to the homeserver.
-        // Yes, this is a long timeout, but the standard matrix homeserver is often very slow.
-        .request_config(RequestConfig::new().timeout(std::time::Duration::from_secs(60)));
-
-    use_android_tls_roots(builder)
+/// Async variant of [`base_client_builder`] that offloads synchronous SQLite
+/// PBKDF2→HKDF cipher migration onto Tokio's blocking pool so the 4-thread
+/// async runtime is never blocked during login or store reopening.
+pub(crate) async fn base_client_builder_async(
+    db_path: &Path,
+    passphrase: &str,
+) -> matrix_sdk::ClientBuilder {
+    let cache_path = db_path.file_name().map(|name| cache_dir().join(name));
+    let db_owned = db_path.to_path_buf();
+    let cache_owned = cache_path.clone();
+    let pass_owned = zeroize::Zeroizing::new(passphrase.to_owned());
+    let migrated = tokio::task::spawn_blocking(move || {
+        migrate_store_ciphers_to_hkdf(&db_owned, cache_owned.as_deref(), &pass_owned)
+    })
+    .await
+    .unwrap_or(false);
+    let store_config = build_sqlite_store_config_from_migration(db_path, passphrase, migrated);
+    assemble_client_builder(store_config, cache_path)
 }
 
 /// Build a new client.
@@ -367,7 +402,8 @@ async fn build_client(
 
     let homeserver_url = crate::login::homeserver::login_server(&cli.user_id, cli.homeserver.as_deref())?;
 
-    let mut builder = base_client_builder(&db_path, &passphrase)
+    let mut builder = base_client_builder_async(&db_path, &passphrase)
+        .await
         .server_name_or_homeserver_url(homeserver_url)
         // The sliding sync proxy has now been deprecated in favor of native sliding sync.
         .sliding_sync_version_builder(VersionBuilder::DiscoverNative);
@@ -460,7 +496,8 @@ async fn login(
             let (client, client_session) = if let Some(stored) = existing.as_ref() {
                 let session = stored.client_session.clone();
                 let db_path = persistence::existing_device_store(session.db_path.clone()).await?;
-                let client = base_client_builder(&db_path, &session.passphrase)
+                let client = base_client_builder_async(&db_path, &session.passphrase)
+                    .await
                     .homeserver_url(&session.homeserver)
                     .sliding_sync_version_builder(VersionBuilder::DiscoverNative)
                     .build().await?;
@@ -1316,6 +1353,206 @@ pub enum MatrixRequest {
         request_id: u64,
         owner: WidgetUid,
     },
+    /// MSC3030: Resolve the event closest to `ts` in `room_id` in direction `dir`
+    /// via `GET /_matrix/client/v1/rooms/{roomId}/timestamp_to_event`, falling back
+    /// to binary search over locally cached room events if the server does not
+    /// implement MSC3030 (HTTP 404 / `M_UNRECOGNIZED`).
+    ///
+    /// Delivers [`JumpToTimestampResult`] via `Cx::post_action`.
+    JumpToTimestamp {
+        room_id: OwnedRoomId,
+        ts: MilliSecondsSinceUnixEpoch,
+        dir: matrix_sdk::ruma::api::Direction,
+    },
+    /// Matrix Presence: update the signed-in user's presence state and optional
+    /// status message via `PUT /_matrix/client/v3/presence/{userId}/status`.
+    ///
+    /// Delivers [`PresenceAction`] via `Cx::post_action`.
+    SetPresence {
+        presence: matrix_sdk::ruma::presence::PresenceState,
+        status_msg: Option<String>,
+    },
+    /// Matrix Presence: query a user's presence state via
+    /// `GET /_matrix/client/v3/presence/{userId}/status`.
+    ///
+    /// Delivers [`PresenceAction`] via `Cx::post_action`.
+    GetPresence {
+        user_id: OwnedUserId,
+    },
+}
+
+/// Action posted to the UI in response to [`MatrixRequest::JumpToTimestamp`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JumpToTimestampResult {
+    pub room_id: OwnedRoomId,
+    pub requested_ts: MilliSecondsSinceUnixEpoch,
+    pub dir: matrix_sdk::ruma::api::Direction,
+    pub result: Result<(OwnedEventId, MilliSecondsSinceUnixEpoch), String>,
+}
+
+/// Action posted to the UI in response to [`MatrixRequest::SetPresence`] or [`MatrixRequest::GetPresence`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresenceAction {
+    Updated {
+        presence: matrix_sdk::ruma::presence::PresenceState,
+        status_msg: Option<String>,
+    },
+    UpdateFailed(String),
+    Fetched {
+        user_id: OwnedUserId,
+        presence: matrix_sdk::ruma::presence::PresenceState,
+        status_msg: Option<String>,
+        currently_active: Option<bool>,
+        last_active_ago: Option<Duration>,
+    },
+    FetchFailed {
+        user_id: OwnedUserId,
+        error: String,
+    },
+}
+
+fn is_msc3030_unsupported(err: &matrix_sdk::HttpError) -> bool {
+    use matrix_sdk::ruma::api::error::ErrorKind;
+    if matches!(
+        err.client_api_error_kind(),
+        Some(ErrorKind::Unrecognized | ErrorKind::NotFound)
+    ) {
+        return true;
+    }
+    err.as_client_api_error()
+        .is_some_and(|api| api.status_code.as_u16() == 404)
+}
+
+/// Binary-searches sorted `(event_id, origin_server_ts_ms)` pairs to find the
+/// event closest to `ts` in `dir` direction.
+fn closest_event_for_timestamp(
+    mut events: Vec<(OwnedEventId, u64)>,
+    ts: u64,
+    dir: matrix_sdk::ruma::api::Direction,
+) -> Option<(OwnedEventId, MilliSecondsSinceUnixEpoch)> {
+    if events.is_empty() {
+        return None;
+    }
+    events.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let idx = match dir {
+        matrix_sdk::ruma::api::Direction::Backward => {
+            let count_le = events.partition_point(|(_, t)| *t <= ts);
+            if count_le > 0 { count_le - 1 } else { 0 }
+        }
+        matrix_sdk::ruma::api::Direction::Forward => {
+            let first_ge = events.partition_point(|(_, t)| *t < ts);
+            if first_ge < events.len() { first_ge } else { events.len() - 1 }
+        }
+    };
+    let (event_id, event_ts) = events.swap_remove(idx);
+    Some((
+        event_id,
+        MilliSecondsSinceUnixEpoch(matrix_sdk::ruma::UInt::new_saturating(event_ts)),
+    ))
+}
+
+async fn local_cached_room_timestamps(
+    client: &Client,
+    room_id: &RoomId,
+) -> Vec<(OwnedEventId, u64)> {
+    let mut by_id: HashMap<OwnedEventId, u64> = HashMap::new();
+    let main_timeline = ALL_JOINED_ROOMS
+        .lock()
+        .unwrap()
+        .get(room_id)
+        .and_then(|jrd| jrd.main_timeline.as_ref().map(|tl| tl.timeline.clone()));
+    if let Some(timeline) = main_timeline {
+        let items = timeline.items().await;
+        for item in items.iter() {
+            if let Some(ev) = item.as_event()
+                && let Some(event_id) = ev.event_id()
+            {
+                by_id.insert(event_id.to_owned(), u64::from(ev.timestamp().get()));
+            }
+        }
+    }
+    if let Some(ec) = client.event_cache()
+        && let Ok((cache, _drop_handles)) = ec.room(room_id).await
+        && let Ok(cached_events) = cache.events().await
+    {
+        #[derive(Deserialize)]
+        struct RawTsEnvelope<'a> {
+            event_id: Option<std::borrow::Cow<'a, str>>,
+            origin_server_ts: Option<u64>,
+        }
+        for ev in cached_events {
+            if let Ok(parsed) = serde_json::from_str::<RawTsEnvelope<'_>>(ev.raw().json().get())
+                && let (Some(id_str), Some(ts_ms)) = (parsed.event_id, parsed.origin_server_ts)
+                && let Ok(event_id) = OwnedEventId::try_from(id_str.as_ref())
+            {
+                by_id.entry(event_id).or_insert(ts_ms);
+            }
+        }
+    }
+    by_id.into_iter().collect()
+}
+
+async fn resolve_event_by_timestamp(
+    client: &Client,
+    room_id: &OwnedRoomId,
+    ts: MilliSecondsSinceUnixEpoch,
+    dir: matrix_sdk::ruma::api::Direction,
+) -> Result<(OwnedEventId, MilliSecondsSinceUnixEpoch), String> {
+    let req = matrix_sdk::ruma::api::client::room::get_event_by_timestamp::v1::Request::new(
+        room_id.clone(),
+        ts,
+        dir,
+    );
+    match client.send(req).await {
+        Ok(resp) => Ok((resp.event_id, resp.origin_server_ts)),
+        Err(err) if is_msc3030_unsupported(&err) => {
+            let local_events = local_cached_room_timestamps(client, room_id).await;
+            closest_event_for_timestamp(local_events, u64::from(ts.get()), dir).ok_or_else(|| {
+                format!(
+                    "Homeserver does not support MSC3030 timestamp lookup and no local events are cached for {room_id}: {err}"
+                )
+            })
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+async fn send_set_presence(
+    client: &Client,
+    presence: matrix_sdk::ruma::presence::PresenceState,
+    status_msg: Option<String>,
+) -> PresenceAction {
+    let Some(user_id) = client.user_id().map(ToOwned::to_owned) else {
+        return PresenceAction::UpdateFailed("No active Matrix user session".to_owned());
+    };
+    let mut req = matrix_sdk::ruma::api::client::presence::set_presence::v3::Request::new(
+        user_id,
+        presence.clone(),
+    );
+    req.status_msg = status_msg.clone();
+    match client.send(req).await {
+        Ok(_) => PresenceAction::Updated { presence, status_msg },
+        Err(err) => PresenceAction::UpdateFailed(err.to_string()),
+    }
+}
+
+async fn send_get_presence(client: &Client, user_id: OwnedUserId) -> PresenceAction {
+    let req = matrix_sdk::ruma::api::client::presence::get_presence::v3::Request::new(
+        user_id.clone(),
+    );
+    match client.send(req).await {
+        Ok(resp) => PresenceAction::Fetched {
+            user_id,
+            presence: resp.presence,
+            status_msg: resp.status_msg,
+            currently_active: resp.currently_active,
+            last_active_ago: resp.last_active_ago,
+        },
+        Err(err) => PresenceAction::FetchFailed {
+            user_id,
+            error: err.to_string(),
+        },
+    }
 }
 
 async fn next_typing<T: Clone>(receiver: &mut broadcast::Receiver<T>) -> Option<T> {
@@ -2170,6 +2407,38 @@ async fn matrix_worker_task(
                 let _match_task = crate::account_session::spawn(async move {
                     let items = rank_matching_rooms(&client, &query).await;
                     Cx::post_action(MentionMatches::new(request_id, owner, items));
+                });
+            }
+
+            MatrixRequest::JumpToTimestamp { room_id, ts, dir } => {
+                let Some(client) = get_client() else { continue };
+                let _jump_ts_task = crate::account_session::spawn(async move {
+                    let result = resolve_event_by_timestamp(&client, &room_id, ts, dir).await;
+                    Cx::post_action(JumpToTimestampResult {
+                        room_id,
+                        requested_ts: ts,
+                        dir,
+                        result,
+                    });
+                    SignalToUI::set_ui_signal();
+                });
+            }
+
+            MatrixRequest::SetPresence { presence, status_msg } => {
+                let Some(client) = get_client() else { continue };
+                let _set_presence_task = crate::account_session::spawn(async move {
+                    let action = send_set_presence(&client, presence, status_msg).await;
+                    Cx::post_action(action);
+                    SignalToUI::set_ui_signal();
+                });
+            }
+
+            MatrixRequest::GetPresence { user_id } => {
+                let Some(client) = get_client() else { continue };
+                let _get_presence_task = crate::account_session::spawn(async move {
+                    let action = send_get_presence(&client, user_id).await;
+                    Cx::post_action(action);
+                    SignalToUI::set_ui_signal();
                 });
             }
 
@@ -4465,9 +4734,271 @@ pub(crate) fn test_read_copies(room_id: &str, thread: Option<&str>) {
 /// does not have.
 type SeenEvent<'a> = (bool, Option<&'a ruma::serde::Raw<AnySyncTimelineEvent>>);
 
+/// Iterates only `range` of `items` via O(log_64 N) RRB-tree indexing,
+/// avoiding O(N) prefix walks on large `imbl::Vector` timelines.
+fn timeline_range_iter(
+    items: &Vector<Arc<TimelineItem>>,
+    range: std::ops::Range<usize>,
+) -> impl Iterator<Item = &Arc<TimelineItem>> {
+    let start = range.start.min(items.len());
+    let end = range.end.min(items.len()).max(start);
+    (start..end).filter_map(move |idx| items.get(idx))
+}
+
+/// The events of `items` within `range`.
+fn seen_events_range(
+    items: &Vector<Arc<TimelineItem>>,
+    range: std::ops::Range<usize>,
+) -> impl Iterator<Item = SeenEvent<'_>> {
+    timeline_range_iter(items, range)
+        .filter_map(|item| item.as_event())
+        .map(|event| (event.is_own(), event.original_json()))
+}
+
 /// The events of `items` from index `first` on.
 fn seen_events(items: &Vector<Arc<TimelineItem>>, first: usize) -> impl Iterator<Item = SeenEvent<'_>> {
-    items.iter().skip(first).filter_map(|item| item.as_event()).map(|event| (event.is_own(), event.original_json()))
+    seen_events_range(items, first..items.len())
+}
+
+/// Incremental ref-counted tracker of event IDs currently present in a
+/// `timeline_items` vector. Maintained in O(Δ) per `VectorDiff` batch so
+/// back-pagination and single-item edits never rebuild a full `HashSet<String>`
+/// across all N timeline items.
+#[derive(Default)]
+struct TimelineEventIdTracker {
+    counts: HashMap<String, usize>,
+}
+
+impl TimelineEventIdTracker {
+    fn from_items(items: &Vector<Arc<TimelineItem>>) -> Self {
+        let mut tracker = Self::default();
+        tracker.rebuild(items);
+        tracker
+    }
+
+    fn clear(&mut self) {
+        self.counts.clear();
+    }
+
+    fn rebuild(&mut self, items: &Vector<Arc<TimelineItem>>) {
+        self.counts.clear();
+        for item in items.iter() {
+            self.add_item(item);
+        }
+    }
+
+    fn add_id(&mut self, id: &str) {
+        if let Some(count) = self.counts.get_mut(id) {
+            *count += 1;
+        } else {
+            self.counts.insert(id.to_owned(), 1);
+        }
+    }
+
+    fn remove_id(&mut self, id: &str, removed_out: &mut Vec<String>) {
+        if let Some(count) = self.counts.get_mut(id) {
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                self.counts.remove(id);
+                removed_out.push(id.to_owned());
+            }
+        }
+    }
+
+    fn add_item(&mut self, item: &Arc<TimelineItem>) {
+        if let Some(id) = item.as_event().and_then(|e| e.event_id()) {
+            self.add_id(id.as_str());
+        }
+    }
+
+    fn remove_item(&mut self, item: &Arc<TimelineItem>, removed_out: &mut Vec<String>) {
+        if let Some(id) = item.as_event().and_then(|e| e.event_id()) {
+            self.remove_id(id.as_str(), removed_out);
+        }
+    }
+
+    fn count(&self, id: &str) -> usize {
+        self.counts.get(id).copied().unwrap_or(0)
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.counts.contains_key(id)
+    }
+}
+
+/// Tracks the exact `[start, end)` range of newly added or modified items across
+/// a `VectorDiff` batch so backend subscribers scan strictly O(Δ) items instead
+/// of rescanning the entire timeline on `PushFront` or low-index `Set` diffs.
+#[derive(Debug, Clone)]
+struct DeltaRangeTracker {
+    start: usize,
+    end: usize,
+    full_rescan: bool,
+}
+
+impl Default for DeltaRangeTracker {
+    fn default() -> Self {
+        Self {
+            start: usize::MAX,
+            end: 0,
+            full_rescan: false,
+        }
+    }
+}
+
+impl DeltaRangeTracker {
+    fn note_append(&mut self, old_len: usize, new_len: usize) {
+        if self.full_rescan || new_len <= old_len {
+            return;
+        }
+        self.start = min(self.start, old_len);
+        self.end = max(self.end, new_len);
+    }
+
+    fn note_push_front(&mut self) {
+        if self.full_rescan {
+            return;
+        }
+        if self.start != usize::MAX {
+            self.start = self.start.saturating_add(1);
+            self.end = self.end.saturating_add(1);
+        }
+        self.start = 0;
+        self.end = max(self.end, 1);
+    }
+
+    fn note_insert(&mut self, index: usize) {
+        if self.full_rescan {
+            return;
+        }
+        if self.start != usize::MAX {
+            if index <= self.start {
+                self.start = self.start.saturating_add(1);
+            }
+            if index < self.end {
+                self.end = self.end.saturating_add(1);
+            }
+        }
+        self.start = min(self.start, index);
+        self.end = max(self.end, index.saturating_add(1));
+    }
+
+    fn note_set(&mut self, index: usize) {
+        if self.full_rescan {
+            return;
+        }
+        self.start = min(self.start, index);
+        self.end = max(self.end, index.saturating_add(1));
+    }
+
+    fn note_pop_front(&mut self) {
+        if self.full_rescan || self.start == usize::MAX {
+            return;
+        }
+        self.start = self.start.saturating_sub(1);
+        self.end = self.end.saturating_sub(1);
+        if self.start >= self.end {
+            self.start = usize::MAX;
+            self.end = 0;
+        }
+    }
+
+    fn note_remove(&mut self, index: usize) {
+        if self.full_rescan || self.start == usize::MAX {
+            return;
+        }
+        if index < self.start {
+            self.start -= 1;
+        }
+        if index < self.end {
+            self.end -= 1;
+        }
+        if self.start >= self.end {
+            self.start = usize::MAX;
+            self.end = 0;
+        }
+    }
+
+    fn note_truncate(&mut self, new_len: usize) {
+        if self.full_rescan || self.start == usize::MAX {
+            return;
+        }
+        self.end = min(self.end, new_len);
+        if self.start >= self.end {
+            self.start = usize::MAX;
+            self.end = 0;
+        }
+    }
+
+    fn note_full_rescan(&mut self) {
+        self.full_rescan = true;
+    }
+
+    fn scan_range(&self, len: usize) -> std::ops::Range<usize> {
+        if len == 0 {
+            return 0..0;
+        }
+        if self.full_rescan {
+            return 0..len;
+        }
+        if self.start == usize::MAX {
+            return 0..0;
+        }
+        let start = self.start.min(len);
+        let end = self.end.min(len);
+        if start >= end { start..start } else { start..end }
+    }
+}
+
+/// O(Δ) incremental addressing update using `DeltaRangeTracker` and
+/// `TimelineEventIdTracker`, avoiding O(N²) `HashSet<String>` rebuilds across
+/// back-pagination pages while preserving exact `addressing::note` semantics.
+fn note_addressing_delta(
+    reader: &CopyReader,
+    room_id: &RoomId,
+    items: &Vector<Arc<TimelineItem>>,
+    delta: &DeltaRangeTracker,
+    tracker: &TimelineEventIdTracker,
+    removed_ids: &[String],
+) -> bool {
+    use crate::hagency::{addressing, resend_offers};
+    let read_slice = |range: std::ops::Range<usize>| -> Vec<(String, Option<addressing::Message>)> {
+        timeline_range_iter(items, range)
+            .filter_map(|item| item.as_event())
+            .filter_map(|event| Some((event.event_id()?.to_string(), addressing::read(event))))
+            .collect()
+    };
+
+    if delta.full_rescan {
+        let changed = addressing::note(reader.0, room_id.as_str(), read_slice(0..items.len()), true);
+        return changed
+            .iter()
+            .any(|event| resend_offers::awaits_addressing(room_id.as_str(), event));
+    }
+
+    let range = delta.scan_range(items.len());
+    let mut updates = read_slice(range);
+    // If any changed event shares its event_id with another item in the timeline,
+    // fall back to a full whole-timeline pass so duplicate resolution stays exact.
+    if updates.iter().any(|(id, _)| tracker.count(id) > 1) {
+        let changed = addressing::note(reader.0, room_id.as_str(), read_slice(0..items.len()), true);
+        return changed
+            .iter()
+            .any(|event| resend_offers::awaits_addressing(room_id.as_str(), event));
+    }
+    for id in removed_ids {
+        if !tracker.contains(id) {
+            updates.push((id.clone(), None));
+        }
+    }
+    if updates.is_empty() {
+        return false;
+    }
+    let changed = addressing::note(reader.0, room_id.as_str(), updates, false);
+    changed
+        .iter()
+        .any(|event| resend_offers::awaits_addressing(room_id.as_str(), event))
 }
 
 /// Whom the messages of `items` from index `first` on are for, as this
@@ -8022,6 +8553,7 @@ async fn timeline_subscriber_handler(
     let mut late_decryption_refresh_at: Option<Instant> = None;
     let mut late_decrypted = std::collections::BTreeSet::<OwnedEventId>::new();
     let mut wake = ContentWake::default();
+    let mut event_id_tracker = TimelineEventIdTracker::from_items(&timeline_items);
 
     loop { tokio::select! {
         // we should check for new requests before handling new timeline updates,
@@ -8199,8 +8731,8 @@ async fn timeline_subscriber_handler(
             // the (index, percent) of the last upload progress tick in this batch
             let mut latest_progress_updates = None;
             let mut num_progress_updates = 0;
-            // How many items were pushed at the front (back pagination).
-            let mut num_pushed_front = 0;
+            let mut delta_range = DeltaRangeTracker::default();
+            let mut removed_event_ids: Vec<String> = Vec::new();
 
             let mut urgent = target_event_id.is_some();
             let local = |item: &Arc<TimelineItem>| item.as_event().is_some_and(|event| event.is_local_echo());
@@ -8216,9 +8748,14 @@ async fn timeline_subscriber_handler(
                 match diff {
                     VectorDiff::Append { values } => {
                         let _values_len = values.len();
-                        index_of_first_change = min(index_of_first_change, timeline_items.len());
+                        let old_len = timeline_items.len();
+                        for value in values.iter() {
+                            event_id_tracker.add_item(value);
+                        }
+                        index_of_first_change = min(index_of_first_change, old_len);
                         timeline_items.extend(values);
                         index_of_last_change = max(index_of_last_change, timeline_items.len());
+                        delta_range.note_append(old_len, timeline_items.len());
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff Append {_values_len}. Changes: {index_of_first_change}..{index_of_last_change}"); }
                         is_append = true;
                     }
@@ -8226,6 +8763,8 @@ async fn timeline_subscriber_handler(
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff Clear"); }
                         clear_cache = true;
                         timeline_items.clear();
+                        event_id_tracker.clear();
+                        delta_range.note_full_rescan();
                     }
                     VectorDiff::PushFront { value } => {
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff PushFront"); }
@@ -8236,27 +8775,37 @@ async fn timeline_subscriber_handler(
                         }
 
                         clear_cache = true;
-                        num_pushed_front += 1;
+                        event_id_tracker.add_item(&value);
                         timeline_items.push_front(value);
+                        delta_range.note_push_front();
                     }
                     VectorDiff::PushBack { value } => {
-                        index_of_first_change = min(index_of_first_change, timeline_items.len());
+                        let old_len = timeline_items.len();
+                        index_of_first_change = min(index_of_first_change, old_len);
+                        event_id_tracker.add_item(&value);
                         timeline_items.push_back(value);
                         index_of_last_change = max(index_of_last_change, timeline_items.len());
+                        delta_range.note_append(old_len, timeline_items.len());
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff PushBack. Changes: {index_of_first_change}..{index_of_last_change}"); }
                         is_append = true;
                     }
                     VectorDiff::PopFront => {
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff PopFront"); }
                         clear_cache = true;
-                        timeline_items.pop_front();
+                        if let Some(old) = timeline_items.pop_front() {
+                            event_id_tracker.remove_item(&old, &mut removed_event_ids);
+                        }
+                        delta_range.note_pop_front();
                         if let Some((i, _ev)) = found_target_event_id.as_mut() {
                             *i = i.saturating_sub(1); // account for the first item being removed.
                         }
                         // This doesn't affect whether we should reobtain the latest event.
                     }
                     VectorDiff::PopBack => {
-                        timeline_items.pop_back();
+                        if let Some(old) = timeline_items.pop_back() {
+                            event_id_tracker.remove_item(&old, &mut removed_event_ids);
+                        }
+                        delta_range.note_truncate(timeline_items.len());
                         index_of_first_change = min(index_of_first_change, timeline_items.len());
                         index_of_last_change = usize::MAX;
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff PopBack. Changes: {index_of_first_change}..{index_of_last_change}"); }
@@ -8282,7 +8831,9 @@ async fn timeline_subscriber_handler(
                                 .map(|(i, ev)| (i + index, ev));
                         }
 
+                        event_id_tracker.add_item(&value);
                         timeline_items.insert(index, value);
+                        delta_range.note_insert(index);
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff Insert at {index}. Changes: {index_of_first_change}..{index_of_last_change}"); }
                     }
                     VectorDiff::Set { index, value } => {
@@ -8299,9 +8850,14 @@ async fn timeline_subscriber_handler(
                             num_progress_updates += 1;
                         }
 
+                        if let Some(old) = timeline_items.get(index) {
+                            event_id_tracker.remove_item(old, &mut removed_event_ids);
+                        }
+                        event_id_tracker.add_item(&value);
                         index_of_first_change = min(index_of_first_change, index);
                         index_of_last_change  = max(index_of_last_change, index.saturating_add(1));
                         timeline_items.set(index, value);
+                        delta_range.note_set(index);
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff Set at {index}. Changes: {index_of_first_change}..{index_of_last_change}"); }
                     }
                     VectorDiff::Remove { index } => {
@@ -8317,7 +8873,9 @@ async fn timeline_subscriber_handler(
                                 *i = i.saturating_sub(1);
                             }
                         }
-                        timeline_items.remove(index);
+                        let old = timeline_items.remove(index);
+                        event_id_tracker.remove_item(&old, &mut removed_event_ids);
+                        delta_range.note_remove(index);
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff Remove at {index}. Changes: {index_of_first_change}..{index_of_last_change}"); }
                     }
                     VectorDiff::Truncate { length } => {
@@ -8327,7 +8885,13 @@ async fn timeline_subscriber_handler(
                             index_of_first_change = min(index_of_first_change, length.saturating_sub(1));
                             index_of_last_change = usize::MAX;
                         }
+                        for idx in length..timeline_items.len() {
+                            if let Some(old) = timeline_items.get(idx) {
+                                event_id_tracker.remove_item(old, &mut removed_event_ids);
+                            }
+                        }
                         timeline_items.truncate(length);
+                        delta_range.note_truncate(length);
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff Truncate to length {length}. Changes: {index_of_first_change}..{index_of_last_change}"); }
                     }
                     VectorDiff::Reset { values } => {
@@ -8339,25 +8903,37 @@ async fn timeline_subscriber_handler(
                         found_target_event_id = find_target_event(&mut target_event_id, values.iter());
                         clear_cache = true; // we must assume all items have changed.
                         timeline_items = values;
+                        event_id_tracker.rebuild(&timeline_items);
+                        delta_range.note_full_rescan();
                     }
                 }
             }
             let is_progress_only = num_progress_updates == num_updates;
 
             if num_updates > 0 {
-                // The messages that arrived or changed, and every one when the
-                // whole timeline may have changed.
+                // Scan strictly the O(Δ) range of added/modified items instead
+                // of rescanning the entire timeline on PushFront or low-index Set.
                 if !is_progress_only {
-                    let first = if clear_cache { 0 } else { index_of_first_change };
+                    let scan_range = delta_range.scan_range(timeline_items.len());
                     #[cfg(feature = "agent_chat")]
-                    crate::agent_chat::approval_runtime::ingest_batch(&timeline.room().client(), &room_id, timeline_items.iter().skip(first).filter_map(|item| item.as_event()));
+                    crate::agent_chat::approval_runtime::ingest_batch(
+                        &timeline.room().client(),
+                        &room_id,
+                        timeline_range_iter(&timeline_items, scan_range.clone())
+                            .filter_map(|item| item.as_event()),
+                    );
                     // The card on that message and the notice drop the offer,
                     // and show what they say of a message that this timeline
                     // has now read whom it is for.
-                    let sent_again = note_sent_again_by(&room_id, seen_events(&timeline_items, first));
-                    // A batch of back pagination alone reads only the items it added.
-                    let front = if num_pushed_front == num_updates { num_pushed_front } else { 0 };
-                    if note_addressing(&copies, &room_id, &timeline_items, first, front) || sent_again {
+                    let sent_again = note_sent_again_by(&room_id, seen_events_range(&timeline_items, scan_range));
+                    if note_addressing_delta(
+                        &copies,
+                        &room_id,
+                        &timeline_items,
+                        &delta_range,
+                        &event_id_tracker,
+                        &removed_event_ids,
+                    ) || sent_again {
                         Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged(crate::hagency::CardChange::room(room_id.as_str())));
                     }
                 }
@@ -9175,3 +9751,300 @@ mod send_again_tests;
 
 #[cfg(test)]
 mod cross_signing_bootstrap_tests;
+
+#[cfg(test)]
+mod wave3_sync_tests {
+    use super::*;
+    use matrix_sdk::ruma::{
+        MilliSecondsSinceUnixEpoch, UInt, api::Direction, owned_event_id, owned_room_id,
+        owned_user_id, presence::PresenceState,
+    };
+    use serde_json::json;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{body_json, method, path_regex, query_param},
+    };
+
+    #[test]
+    fn delta_range_tracker_bounds_push_front_set_insert_remove_and_reset() {
+        // Pure back-pagination: 50 PushFronts on a 2000-item timeline scans only 0..50.
+        let mut d = DeltaRangeTracker::default();
+        for _ in 0..50 {
+            d.note_push_front();
+        }
+        assert_eq!(d.scan_range(2050), 0..50);
+
+        // Single Set near top of a 2000-item timeline scans strictly 3..4 (1 item).
+        let mut d = DeltaRangeTracker::default();
+        d.note_set(3);
+        assert_eq!(d.scan_range(2000), 3..4);
+
+        // Set at 3 followed by PushFront shifts the modified item to 4 and covers 0..5.
+        d.note_push_front();
+        assert_eq!(d.scan_range(2001), 0..5);
+
+        // Append 4 items at tail of 2000-item timeline scans 2000..2004.
+        let mut d = DeltaRangeTracker::default();
+        d.note_append(2000, 2004);
+        assert_eq!(d.scan_range(2004), 2000..2004);
+
+        // Insert at 7 scans only 7..8; subsequent Remove at 2 shifts it to 6..7.
+        let mut d = DeltaRangeTracker::default();
+        d.note_insert(7);
+        assert_eq!(d.scan_range(2000), 7..8);
+        d.note_remove(2);
+        assert_eq!(d.scan_range(1999), 6..7);
+
+        // Pure Remove leaves scan range empty (removals handled via removed_event_ids).
+        let mut d = DeltaRangeTracker::default();
+        d.note_remove(10);
+        assert_eq!(d.scan_range(1999), 0..0);
+
+        // Full rescan on Reset / Clear covers 0..len.
+        let mut d = DeltaRangeTracker::default();
+        d.note_set(5);
+        d.note_full_rescan();
+        assert_eq!(d.scan_range(150), 0..150);
+    }
+
+    #[test]
+    fn timeline_event_id_tracker_tracks_additions_duplicates_and_removals() {
+        let mut tracker = TimelineEventIdTracker::default();
+        let mut removed = Vec::new();
+        tracker.add_id("$a");
+        tracker.add_id("$b");
+        tracker.add_id("$a");
+        assert_eq!(tracker.count("$a"), 2);
+        assert_eq!(tracker.count("$b"), 1);
+
+        // Removing one duplicate keeps `$a` present and does not mark it removed.
+        tracker.remove_id("$a", &mut removed);
+        assert_eq!(tracker.count("$a"), 1);
+        assert!(removed.is_empty());
+
+        // Removing last copy marks it removed.
+        tracker.remove_id("$a", &mut removed);
+        assert!(!tracker.contains("$a"));
+        assert_eq!(removed, vec!["$a".to_owned()]);
+
+        // Re-adding in the same batch restores presence so caller filters it out.
+        tracker.add_id("$a");
+        assert!(tracker.contains("$a"));
+        assert_eq!(tracker.count("$a"), 1);
+    }
+
+    #[test]
+    fn closest_event_for_timestamp_binary_searches_backward_and_forward() {
+        let events = vec![
+            (owned_event_id!("$e300"), 300),
+            (owned_event_id!("$e100"), 100),
+            (owned_event_id!("$e200"), 200),
+        ];
+        // Backward: latest <= ts.
+        let (id, ts) = closest_event_for_timestamp(events.clone(), 250, Direction::Backward).unwrap();
+        assert_eq!(id.as_str(), "$e200");
+        assert_eq!(u64::from(ts.get()), 200);
+        // Exact match.
+        let (id, _) = closest_event_for_timestamp(events.clone(), 200, Direction::Backward).unwrap();
+        assert_eq!(id.as_str(), "$e200");
+        // Before earliest -> clamps to earliest.
+        let (id, _) = closest_event_for_timestamp(events.clone(), 50, Direction::Backward).unwrap();
+        assert_eq!(id.as_str(), "$e100");
+        // Forward: earliest >= ts.
+        let (id, ts) = closest_event_for_timestamp(events.clone(), 150, Direction::Forward).unwrap();
+        assert_eq!(id.as_str(), "$e200");
+        assert_eq!(u64::from(ts.get()), 200);
+        // After latest -> clamps to latest.
+        let (id, _) = closest_event_for_timestamp(events, 999, Direction::Forward).unwrap();
+        assert_eq!(id.as_str(), "$e300");
+        assert!(closest_event_for_timestamp(Vec::new(), 100, Direction::Backward).is_none());
+    }
+
+    #[tokio::test]
+    async fn msc3030_jump_to_timestamp_uses_server_endpoint_and_falls_back_locally() {
+        let server = MockServer::start().await;
+        let room_ok = owned_room_id!("!msc3030_ok:example.org");
+        let room_fb = owned_room_id!("!msc3030_fb:example.org");
+
+        // 1. Server implements MSC3030 `/timestamp_to_event`.
+        Mock::given(method("GET"))
+            .and(path_regex(".*/rooms/.*msc3030_ok.*timestamp_to_event$"))
+            .and(query_param("ts", "1700000500000"))
+            .and(query_param("dir", "b"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "event_id": "$server_hit",
+                "origin_server_ts": 1700000499000u64
+            })))
+            .mount(&server)
+            .await;
+
+        // 2. Server returns 404 M_UNRECOGNIZED on room_fb -> fallback to local EventCache.
+        Mock::given(method("GET"))
+            .and(path_regex(".*/rooms/.*msc3030_fb.*timestamp_to_event$"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "errcode": "M_UNRECOGNIZED",
+                "error": "Unrecognized request"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path_regex(".*/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "next_batch": "s1",
+                "rooms": {
+                    "join": {
+                        "!msc3030_fb:example.org": {
+                            "state": {
+                                "events": [
+                                    {"type":"m.room.create","state_key":"","event_id":"$c1","sender":"@alice:example.org","origin_server_ts":1,"content":{"creator":"@alice:example.org","room_version":"10"}},
+                                    {"type":"m.room.member","state_key":"@alice:example.org","event_id":"$j1","sender":"@alice:example.org","origin_server_ts":2,"content":{"membership":"join"}}
+                                ]
+                            },
+                            "timeline": {
+                                "limited": false,
+                                "prev_batch": "p1",
+                                "events": [
+                                    {"type":"m.room.message","event_id":"$early","sender":"@alice:example.org","origin_server_ts":1000,"content":{"msgtype":"m.text","body":"early"}},
+                                    {"type":"m.room.message","event_id":"$mid","sender":"@alice:example.org","origin_server_ts":2000,"content":{"msgtype":"m.text","body":"mid"}},
+                                    {"type":"m.room.message","event_id":"$late","sender":"@alice:example.org","origin_server_ts":3000,"content":{"msgtype":"m.text","body":"late"}}
+                                ]
+                            }
+                        }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = Client::builder()
+            .homeserver_url(server.uri())
+            .with_event_cache(true)
+            .server_versions([matrix_sdk::ruma::api::MatrixVersion::V1_11])
+            .build()
+            .await
+            .unwrap();
+        client
+            .matrix_auth()
+            .restore_session(
+                serde_json::from_value(json!({
+                    "access_token": "tok",
+                    "user_id": "@alice:example.org",
+                    "device_id": "DEV1"
+                }))
+                .unwrap(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        client
+            .sync_once(matrix_sdk::config::SyncSettings::default().timeout(Duration::ZERO))
+            .await
+            .unwrap();
+
+        let (hit_id, hit_ts) = resolve_event_by_timestamp(
+            &client,
+            &room_ok,
+            MilliSecondsSinceUnixEpoch(UInt::new_saturating(1700000500000)),
+            Direction::Backward,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hit_id.as_str(), "$server_hit");
+        assert_eq!(u64::from(hit_ts.get()), 1700000499000);
+
+        let (fb_back_id, fb_back_ts) = resolve_event_by_timestamp(
+            &client,
+            &room_fb,
+            MilliSecondsSinceUnixEpoch(UInt::new_saturating(2500)),
+            Direction::Backward,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fb_back_id.as_str(), "$mid");
+        assert_eq!(u64::from(fb_back_ts.get()), 2000);
+
+        let (fb_fwd_id, fb_fwd_ts) = resolve_event_by_timestamp(
+            &client,
+            &room_fb,
+            MilliSecondsSinceUnixEpoch(UInt::new_saturating(2500)),
+            Direction::Forward,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fb_fwd_id.as_str(), "$late");
+        assert_eq!(u64::from(fb_fwd_ts.get()), 3000);
+    }
+
+    #[tokio::test]
+    async fn matrix_presence_set_and_get_hit_standard_v3_endpoints() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path_regex(".*/presence/.*alice.*/status$"))
+            .and(body_json(json!({
+                "presence": "unavailable",
+                "status_msg": "In deep focus"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path_regex(".*/presence/.*bob.*/status$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "presence": "online",
+                "currently_active": true,
+                "last_active_ago": 1500,
+                "status_msg": "Available"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = Client::builder()
+            .homeserver_url(server.uri())
+            .server_versions([matrix_sdk::ruma::api::MatrixVersion::V1_11])
+            .build()
+            .await
+            .unwrap();
+        client
+            .matrix_auth()
+            .restore_session(
+                serde_json::from_value(json!({
+                    "access_token": "tok",
+                    "user_id": "@alice:example.org",
+                    "device_id": "DEV2"
+                }))
+                .unwrap(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+
+        let set_action = send_set_presence(
+            &client,
+            PresenceState::Unavailable,
+            Some("In deep focus".to_owned()),
+        )
+        .await;
+        assert_eq!(
+            set_action,
+            PresenceAction::Updated {
+                presence: PresenceState::Unavailable,
+                status_msg: Some("In deep focus".to_owned()),
+            }
+        );
+
+        let bob = owned_user_id!("@bob:example.org");
+        let get_action = send_get_presence(&client, bob.clone()).await;
+        assert_eq!(
+            get_action,
+            PresenceAction::Fetched {
+                user_id: bob,
+                presence: PresenceState::Online,
+                status_msg: Some("Available".to_owned()),
+                currently_active: Some(true),
+                last_active_ago: Some(Duration::from_millis(1500)),
+            }
+        );
+    }
+}

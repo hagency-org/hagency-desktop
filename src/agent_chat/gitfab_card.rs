@@ -104,17 +104,21 @@ fn line_from(
     line_in(language, &meta?)
 }
 
-/// The GitFab metadata of an event's original content.
-fn meta_of(event: &matrix_sdk_ui::timeline::EventTimelineItem) -> Option<Value> {
-    let raw = event.original_json()?;
-    if !raw.json().get().contains(META_KEY) {
-        return None;
-    }
+/// The GitFab metadata of an event's original JSON, after checking the `META_KEY` marker.
+fn meta_of_raw(
+    raw: &matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncTimelineEvent>,
+) -> Option<Value> {
     let content = raw
         .get_field::<Value>("content")
         .ok()
         .flatten()?;
     content.get(META_KEY).cloned()
+}
+
+/// Fast lock-free prefilter: only `_hagency_service` events carrying `META_KEY`
+/// can ever produce a GitFab stage card.
+fn may_have_gitfab_card(sender: &matrix_sdk::ruma::UserId, raw_json: &str) -> bool {
+    sender.localpart() == "_hagency_service" && raw_json.contains(META_KEY)
 }
 
 #[derive(Script, ScriptHook, Widget)]
@@ -135,11 +139,18 @@ impl Widget for GitfabStageCard {
     }
 }
 /// Computes the rendered GitFab stage line for `event`, returning `None` for
-/// ordinary messages without constructing or mutating a `GitfabStageCard`.
+/// ordinary messages without locking `CLIENT` or constructing a `GitfabStageCard`.
 pub(crate) fn line_for_event(event: &matrix_sdk_ui::timeline::EventTimelineItem) -> Option<String> {
+    if event.sender().localpart() != "_hagency_service" {
+        return None;
+    }
+    let raw = event.original_json()?;
+    if !may_have_gitfab_card(event.sender(), raw.json().get()) {
+        return None;
+    }
     let viewer = crate::sliding_sync::current_user_id()?;
     crate::home::mobile_chat_info::is_hagency_service(event.sender(), &viewer)
-        .then(|| line_from(crate::i18n::language(), event.sender(), Some(&viewer), meta_of(event)))
+        .then(|| line_from(crate::i18n::language(), event.sender(), Some(&viewer), meta_of_raw(raw)))
         .flatten()
 }
 
@@ -204,6 +215,17 @@ mod tests {
             assert_eq!(line_from(English, sender, Some(viewer), meta()), None, "{sender}");
         }
         assert_eq!(line_from(English, user_id!("@_hagency_service:river.example"), None, meta()), None, "no viewer, no card");
+    }
+
+    #[test]
+    fn prefilter_short_circuits_non_service_and_non_gitfab_events() {
+        use matrix_sdk::ruma::user_id;
+        let with_meta = r#"{"content":{"org.hagency.gitfab_stage":{"version":1}}}"#;
+        let plain = r#"{"content":{"msgtype":"m.text","body":"hi"}}"#;
+        assert!(may_have_gitfab_card(user_id!("@_hagency_service:river.example"), with_meta));
+        assert!(!may_have_gitfab_card(user_id!("@alice:river.example"), with_meta));
+        assert!(!may_have_gitfab_card(user_id!("@_hagency_agt_01:river.example"), with_meta));
+        assert!(!may_have_gitfab_card(user_id!("@_hagency_service:river.example"), plain));
     }
 
     #[test]

@@ -96,7 +96,22 @@ pub fn ingest_batch<'a>(client: &Client, room: &RoomId, events: impl Iterator<It
     }
 }
 
+/// Zero-allocation prefilter on raw event JSON before DOM parsing or locking.
+/// Every accepted approval event has a `msgtype` under `Namespace::ALL`
+/// (`<base>.approval.*`), unless JSON unicode escapes (`\u`) obscure the literal bytes.
+fn may_be_approval_event(raw_json: &str) -> bool {
+    (Namespace::ALL.iter().any(|ns| raw_json.contains(ns.base()))
+        && raw_json.contains(".approval."))
+        || raw_json.contains("\\u")
+}
+
 fn ingest(client: &Client, room: &RoomId, event: &EventTimelineItem) -> bool {
+    let Some(raw) = event.original_json() else {
+        return false;
+    };
+    if !may_be_approval_event(raw.json().get()) {
+        return false;
+    }
     if !crate::matrix_context::is_current(client) {
         return false;
     }
@@ -106,11 +121,7 @@ fn ingest(client: &Client, room: &RoomId, event: &EventTimelineItem) -> bool {
     let Some(event_id) = event.event_id() else {
         return false;
     };
-    let Some(content) = event
-        .original_json()
-        .and_then(|raw| raw.get_field::<Value>("content").ok())
-        .flatten()
-    else {
+    let Some(content) = raw.get_field::<Value>("content").ok().flatten() else {
         return false;
     };
     let mut state = STATE.lock().unwrap();
@@ -880,6 +891,31 @@ mod tests {
             1000,
         );
         assert_eq!(read(&state), ApprovalDecisionState::Expired);
+    }
+
+    #[test]
+    fn raw_prefilter_skips_ordinary_messages_and_passes_all_approval_events() {
+        assert!(!may_be_approval_event(
+            r#"{"type":"m.room.message","content":{"msgtype":"m.text","body":"hello world"}}"#
+        ));
+        assert!(!may_be_approval_event(
+            r#"{"type":"m.room.message","content":{"msgtype":"m.image","body":"photo.png"}}"#
+        ));
+        assert!(!may_be_approval_event(
+            r#"{"type":"m.reaction","content":{"m.relates_to":{"key":"👍"}}}"#
+        ));
+        for ns in Namespace::ALL {
+            for msgtype in [ns.request_msgtype(), ns.status_msgtype(), ns.verdict_msgtype()] {
+                let raw = format!(
+                    r#"{{"type":"m.room.message","content":{{"msgtype":"{msgtype}","body":"x"}}}}"#
+                );
+                assert!(may_be_approval_event(&raw), "must pass {msgtype}");
+            }
+        }
+        // Unicode-escaped msgtype must fall through to full JSON parsing.
+        assert!(may_be_approval_event(
+            r#"{"type":"m.room.message","content":{"msgtype":"com.agentchat.\u0061pproval.request.v1","body":"x"}}"#
+        ));
     }
 
     #[test]

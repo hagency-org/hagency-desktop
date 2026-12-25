@@ -91,19 +91,9 @@ pub fn layout(
             };
             let styled = source;
             let shaped = styled.layout(cx, 0.0, 0.0, None, false, Align::default(), chunk);
-            let pieces: Vec<(usize, &str)> = if width.is_some_and(|w| shaped.size_in_lpxs.width > w)
-            {
-                chunk
-                    .grapheme_indices(true)
-                    .map(|(i, g)| (start + i, g))
-                    .collect()
-            } else {
-                vec![(start, chunk)]
-            };
-            for (offset, piece) in pieces {
-                let shaped = styled.layout(cx, 0.0, 0.0, None, false, Align::default(), piece);
-                let Some(fragment) = shaped.rows.first() else {
-                    continue;
+            let mut append_shaped = |offset: usize, laidout: &LaidoutText| {
+                let Some(fragment) = laidout.rows.first() else {
+                    return;
                 };
                 if width.is_some_and(|w| {
                     row.width_in_lpxs > 0.0 && row.width_in_lpxs + fragment.width_in_lpxs > w
@@ -120,6 +110,15 @@ pub fn layout(
                 row.ascender_in_lpxs = row.ascender_in_lpxs.max(fragment.ascender_in_lpxs);
                 row.descender_in_lpxs = row.descender_in_lpxs.min(fragment.descender_in_lpxs);
                 row.line_gap_in_lpxs = row.line_gap_in_lpxs.max(fragment.line_gap_in_lpxs);
+            };
+            if width.is_some_and(|w| shaped.size_in_lpxs.width > w) {
+                for (i, grapheme) in chunk.grapheme_indices(true) {
+                    let piece =
+                        styled.layout(cx, 0.0, 0.0, None, false, Align::default(), grapheme);
+                    append_shaped(start + i, &piece);
+                }
+            } else {
+                append_shaped(start, &shaped);
             }
         }
     }

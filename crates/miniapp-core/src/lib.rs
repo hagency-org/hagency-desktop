@@ -167,6 +167,39 @@ pub fn parse_arguments(json: &str) -> Result<Value, String> {
     Ok(value)
 }
 
+struct LimitCounter {
+    len: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl LimitCounter {
+    fn new(limit: usize) -> Self {
+        Self {
+            len: 0,
+            limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl std::io::Write for LimitCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.len = self.len.saturating_add(buf.len());
+        if self.len > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Serialized payload exceeds size limit",
+            ));
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Validates an already-parsed argument `Value` (must be a JSON object whose
 /// serialized size fits within `MAX_REQUEST_BYTES`) without allocating a `String`
 /// or re-parsing JSON.
@@ -174,37 +207,18 @@ pub fn validate_arguments(value: &Value) -> Result<(), String> {
     if !value.is_object() {
         return Err("Service arguments must be an object".into());
     }
-    struct LimitCounter {
-        len: usize,
-        limit: usize,
-    }
-    impl std::io::Write for LimitCounter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.len = self.len.saturating_add(buf.len());
-            if self.len > self.limit {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Mini-app request is too large",
-                ));
-            }
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = LimitCounter {
-        len: 0,
-        limit: MAX_REQUEST_BYTES,
-    };
-    serde_json::to_writer(&mut counter, value).map_err(|_| "Mini-app request is too large".to_owned())
+    let mut counter = LimitCounter::new(MAX_REQUEST_BYTES);
+    serde_json::to_writer(&mut counter, value)
+        .map_err(|_| "Mini-app request is too large".to_owned())
 }
 
 pub fn bounded_reply(value: Value) -> Result<Value, String> {
-    if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > MAX_REPLY_BYTES {
-        return Err("Mini-app response is too large".into());
+    let mut counter = LimitCounter::new(MAX_REPLY_BYTES);
+    match serde_json::to_writer(&mut counter, &value) {
+        Ok(()) => Ok(value),
+        Err(_) if counter.exceeded => Err("Mini-app response is too large".into()),
+        Err(e) => Err(e.to_string()),
     }
-    Ok(value)
 }
 
 /// One asynchronous response or stream item. A provider must finish a request
@@ -296,5 +310,20 @@ mod tests {
         )
         .unwrap();
         assert!(lease.check("@bob:example.org").is_err());
+    }
+    #[test]
+    fn bounded_reply_enforces_limit_without_allocating_json_buffer() {
+        let small = serde_json::json!({"ok": true});
+        assert_eq!(bounded_reply(small.clone()).unwrap(), small);
+
+        // JSON string encoding adds two surrounding quotes (`"..."`).
+        let exact = Value::String("a".repeat(MAX_REPLY_BYTES - 2));
+        assert!(bounded_reply(exact).is_ok());
+
+        let oversized = Value::String("a".repeat(MAX_REPLY_BYTES - 1));
+        assert_eq!(
+            bounded_reply(oversized).unwrap_err(),
+            "Mini-app response is too large"
+        );
     }
 }

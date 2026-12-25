@@ -23,19 +23,20 @@ use crate::app::SelectedRoom;
 #[derive(Clone, Debug)]
 pub struct FocusRoomSearch;
 
-fn history_action(desktop: bool, selected: Option<&SelectedRoom>) -> Option<RoomHistoryAction> {
-    let room = match selected? {
-        SelectedRoom::JoinedRoom { room_name_id } | SelectedRoom::Thread { room_name_id, .. } => {
-            room_name_id.clone()
-        }
-        _ => return None,
-    };
+fn history_action(desktop: bool, selected: Option<&SelectedRoom>) -> RoomHistoryAction {
     let filter = HistoryFilter::Messages;
-    Some(if opens_in_room(desktop, selected, &room) {
-        RoomHistoryAction::OpenInRoom { room, filter }
-    } else {
-        RoomHistoryAction::Open { room, filter }
-    })
+    match selected {
+        Some(SelectedRoom::JoinedRoom { room_name_id })
+        | Some(SelectedRoom::Thread { room_name_id, .. }) => {
+            let room = room_name_id.clone();
+            if opens_in_room(desktop, selected, &room) {
+                RoomHistoryAction::OpenInRoom { room, filter }
+            } else {
+                RoomHistoryAction::Open { room, filter }
+            }
+        }
+        _ => RoomHistoryAction::OpenGlobal { filter },
+    }
 }
 
 #[derive(Script, ScriptHook, Widget)]
@@ -56,13 +57,11 @@ impl Widget for SearchMessagesButton {
                     .data
                     .get::<crate::app::AppState>()
                     .and_then(|app| app.selected_room.as_ref());
-                if let Some(action) =
-                    history_action(super::home_screen::effective_is_desktop(cx), selected)
-                {
-                    cx.action(action);
-                } else {
-                    cx.action(FocusRoomSearch);
-                }
+                let action = history_action(
+                    super::home_screen::effective_is_desktop(cx),
+                    selected,
+                );
+                cx.action(action);
             }
         }
     }
@@ -76,7 +75,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_messages_button_requests_sidebar_focus_without_a_room() {
+    fn search_messages_button_opens_global_search_without_a_room() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut button = cx.with_vm(|vm| {
             makepad_widgets::script_mod(vm);
@@ -88,9 +87,21 @@ mod tests {
             button
         });
         assert!(button.button.enabled());
-        let actions = cx.capture_actions(|cx| cx.widget_action(button.button.widget_uid(), ButtonAction::Clicked(Default::default())));
-        let output = cx.capture_actions(|cx| button.handle_event(cx, &Event::Actions(actions), &mut Scope::empty()));
-        assert!(output.iter().any(|a| a.downcast_ref::<FocusRoomSearch>().is_some()));
+        let actions = cx.capture_actions(|cx| {
+            cx.widget_action(
+                button.button.widget_uid(),
+                ButtonAction::Clicked(Default::default()),
+            )
+        });
+        let output = cx.capture_actions(|cx| {
+            button.handle_event(cx, &Event::Actions(actions), &mut Scope::empty())
+        });
+        assert!(output.iter().any(|a| matches!(
+            a.downcast_ref::<RoomHistoryAction>(),
+            Some(RoomHistoryAction::OpenGlobal {
+                filter: HistoryFilter::Messages
+            })
+        )));
     }
 
     #[test]
@@ -106,20 +117,31 @@ mod tests {
         };
         assert!(matches!(
             history_action(true, Some(&joined)),
-            Some(RoomHistoryAction::OpenInRoom {
+            RoomHistoryAction::OpenInRoom {
                 filter: HistoryFilter::Messages,
                 ..
-            })
+            }
         ));
         for (desktop, room) in [(false, &joined), (true, &thread)] {
             assert!(matches!(
                 history_action(desktop, Some(room)),
-                Some(RoomHistoryAction::Open {
+                RoomHistoryAction::Open {
                     filter: HistoryFilter::Messages,
                     ..
-                })
+                }
             ));
         }
-        assert!(history_action(false, None).is_none());
+        assert!(matches!(
+            history_action(false, None),
+            RoomHistoryAction::OpenGlobal {
+                filter: HistoryFilter::Messages
+            }
+        ));
+        assert!(matches!(
+            history_action(true, None),
+            RoomHistoryAction::OpenGlobal {
+                filter: HistoryFilter::Messages
+            }
+        ));
     }
 }

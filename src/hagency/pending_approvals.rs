@@ -30,8 +30,9 @@ use makepad_widgets::*;
 use matrix_sdk::ruma::RoomId;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 /// Seconds between management polls. Requests expire after at most 120 s, so
 /// this leaves the owner well over a minute even when nothing else refreshes.
@@ -166,7 +167,37 @@ impl State {
         announce
     }
 }
-static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
+/// Active row/decision counts synced on every `STATE` unlock for 1ns lock-free empty checks.
+static ROW_COUNT: AtomicUsize = AtomicUsize::new(0);
+static DECISION_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+struct TrackedState(Mutex<State>);
+struct StateGuard<'a>(MutexGuard<'a, State>);
+impl Deref for StateGuard<'_> {
+    type Target = State;
+    fn deref(&self) -> &State { &self.0 }
+}
+impl DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut State { &mut self.0 }
+}
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        let prev_rows = ROW_COUNT.swap(self.0.rows.len(), Ordering::Release);
+        DECISION_COUNT.store(self.0.decisions.len(), Ordering::Release);
+        if (prev_rows == 0) != self.0.rows.is_empty() {
+            invalidate_counts();
+        }
+    }
+}
+impl TrackedState {
+    fn lock(&self) -> Result<StateGuard<'_>, PoisonError<StateGuard<'_>>> {
+        match self.0.lock() {
+            Ok(guard) => Ok(StateGuard(guard)),
+            Err(poisoned) => Err(PoisonError::new(StateGuard(poisoned.into_inner()))),
+        }
+    }
+}
+static STATE: LazyLock<TrackedState> = LazyLock::new(|| TrackedState(Mutex::new(State::default())));
 
 /// Says each request once: a pop-up, and a system notification where the
 /// platform has them.
@@ -603,6 +634,9 @@ pub fn decide(row: &Value, decision: &str) -> bool {
 /// A request read from the management server waits in this room or thread.
 /// The owner's local Agents' requests do not count: they do not depend on it.
 pub(crate) fn has_pending_in_scope(identity: &str, room: &str, thread: &str) -> bool {
+    if ROW_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     let now = now_ms();
     STATE.lock().is_ok_and(|state| {
         state.identity == identity
@@ -618,6 +652,9 @@ pub(crate) fn has_pending_in_scope(identity: &str, room: &str, thread: &str) -> 
 
 /// What this client did with the request `id`.
 pub fn local_decision(id: &str) -> LocalDecision {
+    if DECISION_COUNT.load(Ordering::Acquire) == 0 {
+        return LocalDecision::None;
+    }
     STATE.lock().map_or(LocalDecision::None, |s| s.local(id))
 }
 
@@ -648,6 +685,9 @@ pub fn sent_status(decision: &str) -> &'static str {
 
 /// Actionable requests in `room`, for list badges.
 pub fn count_for_room(room: &RoomId) -> u64 {
+    if ROW_COUNT.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
     ROOM_COUNTS.with_borrow_mut(|snapshot| {
         let epoch = COUNTS_EPOCH.load(Ordering::Acquire);
         let now = now_ms();
@@ -656,6 +696,42 @@ pub fn count_for_room(room: &RoomId) -> u64 {
             snapshot.refresh(&state.rows, now, epoch);
         }
         snapshot.rooms.get(room.as_str()).copied().unwrap_or(0)
+    })
+}
+
+/// Immutable per-sort snapshot of actionable pending approval counts per room.
+/// Empty when no pending approvals exist (1ns, zero allocations, zero locks),
+/// and guarantees a consistent strict weak ordering across an entire sort pass.
+#[derive(Clone, Debug, Default)]
+pub struct RoomCountsSnapshot(Option<HashMap<String, u64>>);
+
+impl RoomCountsSnapshot {
+    pub fn count(&self, room: &RoomId) -> u64 {
+        self.0
+            .as_ref()
+            .and_then(|rooms| rooms.get(room.as_str()).copied())
+            .unwrap_or(0)
+    }
+}
+
+pub fn room_counts_snapshot() -> RoomCountsSnapshot {
+    if ROW_COUNT.load(Ordering::Acquire) == 0 {
+        return RoomCountsSnapshot(None);
+    }
+    ROOM_COUNTS.with_borrow_mut(|snapshot| {
+        let epoch = COUNTS_EPOCH.load(Ordering::Acquire);
+        let now = now_ms();
+        if snapshot.epoch != epoch || now >= snapshot.until {
+            let Ok(state) = STATE.lock() else {
+                return RoomCountsSnapshot(None);
+            };
+            snapshot.refresh(&state.rows, now, epoch);
+        }
+        if snapshot.rooms.is_empty() {
+            RoomCountsSnapshot(None)
+        } else {
+            RoomCountsSnapshot(Some(snapshot.rooms.clone()))
+        }
     })
 }
 
@@ -695,6 +771,9 @@ impl RoomCounts {
 }
 /// Actionable requests anywhere, for the Agent tab.
 pub fn total() -> u64 {
+    if ROW_COUNT.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
     let now = now_ms();
     STATE.lock().map_or(0, |s| s.rows.iter().filter(|p| p.actionable(now)).count() as u64)
 }
@@ -702,6 +781,9 @@ pub fn total() -> u64 {
 /// room timeline a thread's root message also carries its thread's requests,
 /// because the triggering reply is not shown there.
 pub fn for_event(room: &RoomId, event_id: &str, include_thread_root: bool) -> Option<PendingApproval> {
+    if ROW_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     let state = STATE.lock().ok()?;
     state
         .rows
@@ -712,6 +794,9 @@ pub fn for_event(room: &RoomId, event_id: &str, include_thread_root: bool) -> Op
 }
 /// Every pending request in `room`, newest first.
 pub fn for_room(room: &RoomId) -> Vec<PendingApproval> {
+    if ROW_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     STATE.lock().map_or(Vec::new(), |s| s.rows.iter().filter(|p| p.room_id() == room.as_str()).cloned().collect())
 }
 pub fn forget_identity() {

@@ -7,22 +7,110 @@
 //! and drops the permalink line from the body. The agent's *role* is encoded
 //! in its account name (`@ac_<team>_<role>`), so it needs no parsing at all.
 
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    collections::VecDeque,
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 use matrix_sdk::ruma::{events::room::message::FormattedBody, RoomId, UserId};
 
 use super::agents::{is_agent_localpart, AgentRole};
 
-pub(crate) fn markdown_body(body: &str) -> Option<FormattedBody> {
-    let source = rinx_answer_export::cjk_markdown::CjkMarkdown::new(body);
+fn markdown_body_with(source: &rinx_answer_export::cjk_markdown::CjkMarkdown<'_>) -> Option<FormattedBody> {
     FormattedBody::markdown(source.source()).map(|mut formatted| {
-        formatted.body = source.clean(&formatted.body);
+        if source.changed() {
+            formatted.body = source.clean(&formatted.body);
+        }
         formatted.sanitize_html(
             matrix_sdk::ruma::html::HtmlSanitizerMode::Strict,
             matrix_sdk::ruma::html::RemoveReplyFallback::No,
         );
         formatted
     })
+}
+
+pub(crate) fn markdown_body(body: &str) -> Option<FormattedBody> {
+    let source = rinx_answer_export::cjk_markdown::CjkMarkdown::new(body);
+    markdown_body_with(&source)
+}
+
+const CJK_REPAIR_CACHE_CAP: usize = 32;
+struct CjkRepairCacheEntry {
+    key_hash: u64,
+    body_len: usize,
+    html_len: usize,
+    body: String,
+    html: String,
+    repaired: Option<FormattedBody>,
+}
+
+thread_local! {
+    /// Small UI-thread cache for CJK repair decisions on `(body, existing_html)`
+    /// so timeline scrolling and repopulates do not re-run `pulldown-cmark` + `html5ever`.
+    static CJK_REPAIR_CACHE: RefCell<VecDeque<CjkRepairCacheEntry>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn cjk_repair_hash(body: &str, html: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    body.hash(&mut hasher);
+    html.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn repair_cjk_html_if_matching(body: &str, existing_html: &str) -> Option<FormattedBody> {
+    // `CjkMarkdown::changed()` is only true when CommonMark left at least one
+    // literal `**` adjacent to CJK punctuation inside non-code text; therefore
+    // unmodified CommonMark HTML always contains `"**"`. If either `body` or
+    // `existing_html` lacks `"**"`, no repair can match (skips all parsing for
+    // already-repaired CJK HTML, custom HTML, and non-bold replies).
+    if !body.contains("**") || !existing_html.contains("**") {
+        return None;
+    }
+    let key_hash = cjk_repair_hash(body, existing_html);
+    if let Some(hit) = CJK_REPAIR_CACHE.with_borrow(|cache| {
+        cache
+            .iter()
+            .find(|e| {
+                e.key_hash == key_hash
+                    && e.body_len == body.len()
+                    && e.html_len == existing_html.len()
+                    && e.body == body
+                    && e.html == existing_html
+            })
+            .map(|e| e.repaired.clone())
+    }) {
+        return hit;
+    }
+    let cjk = rinx_answer_export::cjk_markdown::CjkMarkdown::new(body);
+    let repaired = if cjk.changed()
+        && FormattedBody::markdown(body).is_some_and(|mut expected| {
+            expected.sanitize_html(
+                matrix_sdk::ruma::html::HtmlSanitizerMode::Strict,
+                matrix_sdk::ruma::html::RemoveReplyFallback::No,
+            );
+            expected.body == existing_html
+        })
+    {
+        markdown_body_with(&cjk)
+    } else {
+        None
+    };
+    CJK_REPAIR_CACHE.with_borrow_mut(|cache| {
+        if cache.len() >= CJK_REPAIR_CACHE_CAP {
+            cache.pop_front();
+        }
+        cache.push_back(CjkRepairCacheEntry {
+            key_hash,
+            body_len: body.len(),
+            html_len: existing_html.len(),
+            body: body.to_owned(),
+            html: existing_html.to_owned(),
+            repaired: repaired.clone(),
+        });
+    });
+    repaired
 }
 
 /// How the bridge tagged a relayed message.
@@ -204,21 +292,16 @@ impl AgentMessagePresentation {
         // Older/current senders use CommonMark's punctuation flanking rules.
         // Repair only HTML generated from this exact Markdown source. An
         // intentionally different formatted body is still authoritative.
-        let formatted = if rinx_answer_export::cjk_markdown::CjkMarkdown::new(&body).changed()
-            && formatted.as_ref().is_none_or(|f| {
-                FormattedBody::markdown(&body).is_some_and(|mut expected| {
-                    expected.sanitize_html(matrix_sdk::ruma::html::HtmlSanitizerMode::Strict,
-                        matrix_sdk::ruma::html::RemoveReplyFallback::No);
-                    expected.body == f.body
-                })
-            })
-        { markdown_body(&body).map(Cow::Owned) } else { formatted };
-        let formatted = formatted.or_else(|| {
+        let formatted = match formatted {
+            Some(existing) => match repair_cjk_html_if_matching(&body, &existing.body) {
+                Some(repaired) => Some(Cow::Owned(repaired)),
+                None => Some(existing),
+            },
             // Older Agent senders omitted Matrix's rich-text fields. Render their
             // original Markdown locally; ordinary human /plain messages never
             // enter this Agent-only presentation path. No event is edited/sent.
-            markdown_body(&body).map(Cow::Owned)
-        });
+            None => markdown_body(&body).map(Cow::Owned),
+        };
         (body, formatted)
     }
 }

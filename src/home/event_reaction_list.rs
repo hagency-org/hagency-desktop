@@ -249,13 +249,19 @@ impl ReactionListRef {
         _id: usize,
     ) {
         let Some(mut inner) = self.borrow_mut() else { return };
-        let Some(curr_user_id) = current_user_id() else { return };
-        let Some(event_tl_item_reactions) = event_tl_item_reactions else {
-            inner.children.clear();
-            inner.custom_emoji_images.clear();
-            inner.last_reaction_fingerprint = None;
+        // Fast path: 90%+ of messages have no reactions; clear any recycled state
+        // and return without locking the global `CLIENT` via `current_user_id()`.
+        let Some(event_tl_item_reactions) = event_tl_item_reactions.filter(|r| !r.is_empty()) else {
+            if !inner.children.is_empty() || inner.last_reaction_fingerprint.is_some() {
+                inner.children.clear();
+                inner.custom_emoji_images.clear();
+                inner.last_reaction_fingerprint = None;
+                inner.timeline_kind = None;
+                inner.timeline_event_id = None;
+            }
             return;
         };
+        let Some(curr_user_id) = current_user_id() else { return };
 
         let fingerprint = reaction_fingerprint(event_tl_item_reactions, &curr_user_id);
         if inner.last_reaction_fingerprint == Some(fingerprint)
@@ -341,6 +347,44 @@ impl ReactionListRef {
 mod theme_tests {
     use super::*;
     use crate::theme::{self, Accent, Appearance, Selection};
+
+    #[test]
+    fn empty_reactions_clear_recycled_state_without_active_client() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut list = cx.with_vm(|vm| {
+            theme::tests::install(vm, Selection::default());
+            crate::shared::styles::script_mod(vm);
+            crate::shared::inline_image::script_mod(vm);
+            self::super::script_mod(vm);
+            let value = script_eval!(vm, {mod.widgets.ReactionList {}});
+            WidgetRef::script_from_value(vm, value).as_reaction_list()
+        });
+        {
+            let mut inner = list.borrow_mut().unwrap();
+            let button = widget_ref_from_live_ptr(&mut cx, inner.item).as_view();
+            inner.children.push((button, ReactionData {
+                reaction: "👍".into(),
+                includes_user: false,
+                reaction_senders: IndexMap::new(),
+                room_id: matrix_sdk::ruma::room_id!("!empty:example.org").to_owned(),
+            }));
+            inner.last_reaction_fingerprint = Some(123);
+        }
+        let kind = TimelineKind::MainRoom {
+            room_id: matrix_sdk::ruma::room_id!("!empty:example.org").to_owned(),
+        };
+        let event_id = TimelineEventItemId::EventId(matrix_sdk::ruma::event_id!("$ev").to_owned());
+        let empty = ReactionsByKeyBySender::default();
+        // Empty map short-circuits and clears recycled state even with no logged-in client.
+        list.set_list(&mut cx, Some(&empty), &kind, &event_id, 0);
+        {
+            let inner = list.borrow().unwrap();
+            assert!(inner.children.is_empty());
+            assert!(inner.last_reaction_fingerprint.is_none());
+        }
+        list.set_list(&mut cx, None, &kind, &event_id, 0);
+        assert!(list.borrow().unwrap().children.is_empty());
+    }
 
     #[test]
     fn retained_reaction_reapplies_without_reentering_the_vm() {

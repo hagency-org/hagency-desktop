@@ -6,7 +6,11 @@ use crossbeam_queue::SegQueue;
 use makepad_widgets::{warning, Cx, SignalToUI};
 use matrix_sdk::{room::RoomMember, ruma::{OwnedRoomId, OwnedUserId, UserId}};
 use rustc_hash::FxHashMap;
-use std::{cell::RefCell, collections::{btree_map::Entry as BTreeEntry, hash_map::Entry, BTreeMap}};
+use std::{
+    cell::RefCell,
+    collections::{btree_map::Entry as BTreeEntry, hash_map::Entry, BTreeMap},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use crate::{shared::avatar::AvatarState, sliding_sync::{submit_async_request, MatrixRequest}};
 
@@ -101,11 +105,16 @@ pub fn clear_all_pending_requests() {
 
 /// The queue of user profile updates waiting to be processed by the UI thread's event handler.
 static PENDING_USER_PROFILE_UPDATES: SegQueue<UserProfileUpdate> = SegQueue::new();
+/// Edge-triggered coalescing flag: avoids redundant `SignalToUI::set_ui_signal()`
+/// calls during background profile bursts without losing wakeups.
+static USER_PROFILE_UPDATES_SIGNALED: AtomicBool = AtomicBool::new(false);
 
-/// Enqueues a new user profile update and signals the UI that an update is available.
+/// Enqueues a new user profile update and signals the UI on the empty -> non-empty edge.
 pub fn enqueue_user_profile_update(update: UserProfileUpdate) {
     PENDING_USER_PROFILE_UPDATES.push(update);
-    SignalToUI::set_ui_signal();
+    if !USER_PROFILE_UPDATES_SIGNALED.swap(true, Ordering::SeqCst) {
+        SignalToUI::set_ui_signal();
+    }
 }
 
 /// A user profile update, which can include changes to a user's full profile
@@ -280,10 +289,19 @@ impl UserProfileUpdate {
 /// Invalidates consumers only when data arrived. A generic UI signal also
 /// accompanies GPU work and must not itself cause another frame.
 pub fn process_user_profile_updates(cx: &mut Cx) {
+    if !USER_PROFILE_UPDATES_SIGNALED.load(Ordering::Acquire) && PENDING_USER_PROFILE_UPDATES.is_empty() {
+        return;
+    }
     let mut changed = false;
     USER_PROFILE_CACHE.with_borrow_mut(|cache| {
-        while let Some(update) = PENDING_USER_PROFILE_UPDATES.pop() {
-            changed |= update.apply_to_cache(cache);
+        loop {
+            USER_PROFILE_UPDATES_SIGNALED.swap(false, Ordering::SeqCst);
+            while let Some(update) = PENDING_USER_PROFILE_UPDATES.pop() {
+                changed |= update.apply_to_cache(cache);
+            }
+            if PENDING_USER_PROFILE_UPDATES.is_empty() {
+                break;
+            }
         }
         trim_cache(cache);
     });
@@ -418,6 +436,7 @@ impl From<CachedName> for Option<String> {
 /// which acts as a guarantee that these thread-local caches are cleared on the main UI thread, 
 pub fn clear_user_profile_cache(_cx: &mut Cx) {
     crate::profile::invalidate_display_cache();
+    USER_PROFILE_UPDATES_SIGNALED.swap(false, Ordering::SeqCst);
     while PENDING_USER_PROFILE_UPDATES.pop().is_some() {}
     // Clear user profile cache
     USER_PROFILE_CACHE.with_borrow_mut(|cache| {

@@ -29,10 +29,19 @@ pub(crate) fn schedule_cache_redraw(cx: &mut Cx) {
 }
 
 pub(crate) fn flush_cache_redraw(cx: &mut Cx, event: &Event) {
-    let timer = cx.global::<CacheRedraw>().timer;
-    if timer.0 != 0 && (timer.is_event(event).is_some() || matches!(event, Event::Foreground)) {
-        cx.global::<CacheRedraw>().timer = Timer::empty();
-        if matches!(event, Event::Foreground) { cx.stop_timer(timer); }
+    if !cx.has_global::<CacheRedraw>() {
+        return;
+    }
+    let timer = cx.get_global::<CacheRedraw>().timer;
+    if timer.0 == 0 {
+        return;
+    }
+    let is_foreground = matches!(event, Event::Foreground);
+    if timer.is_event(event).is_some() || is_foreground {
+        cx.get_global::<CacheRedraw>().timer = Timer::empty();
+        if is_foreground {
+            cx.stop_timer(timer);
+        }
         cx.redraw_all();
     }
 }

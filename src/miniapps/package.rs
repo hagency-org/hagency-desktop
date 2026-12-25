@@ -4,8 +4,9 @@ use octosense_app_contract::{AppManifest, AppPolicy};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
 };
 
 #[derive(Clone, Deserialize)]
@@ -77,10 +78,22 @@ impl Drop for Snapshot {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+// Built-in `PackedApp` records live in static read-only memory for the lifetime
+// of the process; once a static bundle's BLAKE3 digest passes admission, skip
+// re-hashing megabytes of immutable script bytes on subsequent opens.
+static VERIFIED_EMBEDDED_APPS: LazyLock<Mutex<HashSet<usize>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+#[cfg(test)]
+static EMBEDDED_HASH_COMPUTATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 // Match the contract's digest_dir framing for the fixed, flat set of
 // embedded script files. The build owns the manifest and excludes it from
 // the digest. No path supplied by an imported package reaches this code.
 fn verify_embedded(app: &crate::system_apps::PackedApp) -> Result<(), String> {
+    #[cfg(test)]
+    EMBEDDED_HASH_COMPUTATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut files: Vec<_> = app.files.iter().filter(|file| file.path != "manifest.json").collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let mut hash = blake3::Hasher::new();
@@ -93,6 +106,21 @@ fn verify_embedded(app: &crate::system_apps::PackedApp) -> Result<(), String> {
     octosense_app_contract::admit_digest(
         &app.manifest, &hash.finalize().to_hex(), &octosense_app_contract::RefuseAllSignatures,
     )
+}
+
+fn verify_embedded_static(app: &'static crate::system_apps::PackedApp) -> Result<(), String> {
+    let key = (app as *const crate::system_apps::PackedApp) as usize;
+    if VERIFIED_EMBEDDED_APPS
+        .lock()
+        .is_ok_and(|verified| verified.contains(&key))
+    {
+        return Ok(());
+    }
+    verify_embedded(app)?;
+    if let Ok(mut verified) = VERIFIED_EMBEDDED_APPS.lock() {
+        verified.insert(key);
+    }
+    Ok(())
 }
 
 impl Package {
@@ -112,7 +140,7 @@ impl Package {
         let script = app.files.iter().any(|f| f.path == octosense_app_contract::SCRIPT_ENTRY);
         let root = snapshots.join(format!("rinx-miniapp-{}", uuid::Uuid::new_v4()));
         let snapshot = if !app.has_bundle_assets() {
-            verify_embedded(app)?;
+            verify_embedded_static(app)?;
             None
         } else {
             std::fs::create_dir_all(snapshots).map_err(|e| e.to_string())?;
@@ -592,6 +620,30 @@ mod tests {
             assert!(verify_embedded(&changed).is_err());
         }
         assert!(crate::system_apps::get(crate::system_apps::ARTICLE_ID).unwrap().has_bundle_assets());
+    }
+
+    #[test]
+    fn embedded_builtin_digest_verification_is_cached_across_opens() {
+        let root = std::env::temp_dir().join(format!("rinx-embed-cache-{}", uuid::Uuid::new_v4()));
+        let id = crate::system_apps::SPACE_PULSE_ID;
+        let app = crate::system_apps::get(id).unwrap();
+        let key = (app as *const crate::system_apps::PackedApp) as usize;
+        VERIFIED_EMBEDDED_APPS.lock().unwrap().remove(&key);
+
+        let before = EMBEDDED_HASH_COMPUTATIONS.load(std::sync::atomic::Ordering::Relaxed);
+        let first = Package::load_builtin(id, &root).unwrap();
+        let after_first = EMBEDDED_HASH_COMPUTATIONS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(after_first, before + 1, "first open must hash the static embedded bundle once");
+
+        let second = Package::load_builtin(id, &root).unwrap();
+        let after_second = EMBEDDED_HASH_COMPUTATIONS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(after_second, after_first, "subsequent opens must hit the static verification cache");
+        assert_eq!(first.source.as_ptr(), second.source.as_ptr());
+
+        // Non-static mutated copies still run full verification and fail admission.
+        let mut tampered = app.clone();
+        tampered.files.retain(|file| file.path != "main.splash");
+        assert!(verify_embedded(&tampered).is_err());
     }
 
     #[test]

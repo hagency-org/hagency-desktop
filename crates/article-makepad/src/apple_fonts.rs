@@ -9,6 +9,7 @@ use std::{
     path::PathBuf,
     ptr,
     rc::Rc,
+    sync::OnceLock,
 };
 use makepad_widgets::{
     *,
@@ -20,11 +21,26 @@ use makepad_widgets::{
 const REGULAR: &str = "PingFangSC-Regular";
 const SEMIBOLD: &str = "PingFangSC-Semibold";
 
+fn already_installed_primary(vm: &ScriptVm, family: ScriptObject, resource: ScriptValue) -> bool {
+    if vm.bx.heap.vec_len(family) == 0 {
+        return false;
+    }
+    let first = vm.bx.heap.vec_key_value(family, 0, NoTrap);
+    if first.key != id_lut!(apple_system).into() {
+        return false;
+    }
+    let Some(member) = first.value.as_object() else {
+        return false;
+    };
+    vm.bx.heap.value(member, id!(res).into(), NoTrap) == resource
+}
+
 pub fn install(vm: &mut ScriptVm) {
     // Resolve only weights used by a proportional role. Stage all changes
     // so a missing system asset leaves the original fallback families intact.
     let mut replacements = Vec::new();
     let mut weights = [None, None];
+    let mut shared_source: Option<(PathBuf, SharedBytes)> = None;
     // widgets_mod selects the light/dark base before registering widgets.
     // Declare both bases so the chosen appearance inherits the same fonts.
     // A stylesheet's later explicit font choice (e.g. mono) still wins.
@@ -68,7 +84,11 @@ pub fn install(vm: &mut ScriptVm) {
                 continue;
             };
             if weights[weight].is_none() {
-                match system_face_resource(vm, [REGULAR, SEMIBOLD][weight]) {
+                match system_face_resource_with_source(
+                    vm,
+                    [REGULAR, SEMIBOLD][weight],
+                    &mut shared_source,
+                ) {
                     Ok(resource) => weights[weight] = Some(resource),
                     Err(error) => {
                         log!("PingFang unavailable; keeping bundled fonts: {error}");
@@ -76,8 +96,17 @@ pub fn install(vm: &mut ScriptVm) {
                     }
                 }
             }
+            let resource = weights[weight].expect("resolved system font");
+            // Idempotent fast path: if this theme role already points to the same
+            // `apple_system` primary resource, avoid rebuilding script objects.
+            if already_installed_primary(vm, previous_family, resource) {
+                continue;
+            }
             replacements.push((theme, role, previous, previous_family, weight));
         }
+    }
+    if replacements.is_empty() {
+        return;
     }
     for (theme, role, previous, previous_family, weight) in replacements {
             let resource = weights[weight].expect("resolved system font");
@@ -111,28 +140,124 @@ pub fn install(vm: &mut ScriptVm) {
     );
 }
 
+#[derive(Clone)]
+struct ResolvedFace {
+    path: PathBuf,
+    index: u32,
+}
+
+/// Process-wide cache of resolved `(TTC file path, collection face index)` pairs so
+/// CoreText lookup and 78 MB TTC directory scanning happen at most once per process.
+static RESOLVED_FACES: OnceLock<Result<[ResolvedFace; 2], String>> = OnceLock::new();
+
+fn resolved_faces() -> Result<&'static [ResolvedFace; 2], String> {
+    RESOLVED_FACES
+        .get_or_init(|| {
+            let reg_path = system_font_path(REGULAR)?;
+            let bold_path = system_font_path(SEMIBOLD)?;
+            if reg_path == bold_path {
+                let data = SharedBytes::from_file_mmap_or_read(&reg_path)
+                    .map_err(|error| format!("{REGULAR}: {error}"))?;
+                let [reg_idx, bold_idx] = find_collection_indices(&data, [REGULAR, SEMIBOLD])?;
+                Ok([
+                    ResolvedFace {
+                        path: reg_path.clone(),
+                        index: reg_idx,
+                    },
+                    ResolvedFace {
+                        path: bold_path,
+                        index: bold_idx,
+                    },
+                ])
+            } else {
+                let reg_def = load_system_face_uncached(REGULAR)?;
+                let bold_def = load_system_face_uncached(SEMIBOLD)?;
+                Ok([
+                    ResolvedFace {
+                        path: reg_path,
+                        index: reg_def.index,
+                    },
+                    ResolvedFace {
+                        path: bold_path,
+                        index: bold_def.index,
+                    },
+                ])
+            }
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn find_collection_indices(data: &SharedBytes, names: [&str; 2]) -> Result<[u32; 2], String> {
+    let count = if data.as_slice().starts_with(b"ttcf") {
+        let count = data
+            .as_slice()
+            .get(8..12)
+            .ok_or("truncated font collection")?;
+        u32::from_be_bytes(count.try_into().unwrap())
+    } else {
+        1
+    };
+    let mut found = [None, None];
+    for index in 0..count {
+        let Some(face) = FontFace::from_data_and_index(data.clone(), index) else {
+            continue;
+        };
+        face.with_ttf_parser_face(|face| {
+            for record in face.names() {
+                if record.name_id != 6 {
+                    continue;
+                }
+                let Some(ps_name) = record.to_string() else {
+                    continue;
+                };
+                for (slot, target) in found.iter_mut().zip(names.iter()) {
+                    if slot.is_none() && ps_name == *target {
+                        *slot = Some(index);
+                    }
+                }
+            }
+        });
+        if found[0].is_some() && found[1].is_some() {
+            break;
+        }
+    }
+    match found {
+        [Some(a), Some(b)] => Ok([a, b]),
+        [None, _] => Err(format!("{}: matching collection face not found", names[0])),
+        [_, None] => Err(format!("{}: matching collection face not found", names[1])),
+    }
+}
+
 /// Whether both PingFang SC faces resolve to installed files on this machine.
 /// Hosts without Apple's downloadable PingFang asset, such as GitHub's macOS 15
 /// runners, keep the bundled fonts; tests that assert PingFang selection
 /// skip there and say so instead of failing on the environment.
 pub fn installed() -> bool {
-    [REGULAR, SEMIBOLD]
-        .iter()
-        .all(|name| load_system_face(name).is_ok())
+    resolved_faces().is_ok()
 }
 
 /// The installed PingFang SC Regular and Semibold faces as script font
 /// resources, for VMs that build their own theme, such as Splash isolates.
 pub fn pingfang(vm: &mut ScriptVm) -> Result<(ScriptValue, ScriptValue), String> {
+    let mut shared_source = None;
     Ok((
-        system_face_resource(vm, REGULAR)?,
-        system_face_resource(vm, SEMIBOLD)?,
+        system_face_resource_with_source(vm, REGULAR, &mut shared_source)?,
+        system_face_resource_with_source(vm, SEMIBOLD, &mut shared_source)?,
     ))
 }
 
 // Script resources require Rc<Vec<u8>>. Share the packed allocation across
 // heaps and contexts on this UI thread without keeping unused faces resident.
+#[cfg(test)]
 fn packed_weight(name: &str) -> Result<Rc<Vec<u8>>, String> {
+    packed_weight_with_source(name, &mut None)
+}
+
+fn packed_weight_with_source(
+    name: &str,
+    shared_source: &mut Option<(PathBuf, SharedBytes)>,
+) -> Result<Rc<Vec<u8>>, String> {
     thread_local! {
         static WEIGHTS: [std::cell::RefCell<std::rc::Weak<Vec<u8>>>; 2] = Default::default();
     }
@@ -143,14 +268,38 @@ fn packed_weight(name: &str) -> Result<Rc<Vec<u8>>, String> {
     };
     WEIGHTS.with(|weights| {
         let slot = &weights[index];
-        if let Some(bytes) = slot.borrow().upgrade() { return Ok(bytes); }
-        let bytes = Rc::new(face_at_index_zero(&load_system_face(name)?)?);
+        if let Some(bytes) = slot.borrow().upgrade() {
+            return Ok(bytes);
+        }
+        let resolved = &resolved_faces()?[index];
+        let data = match shared_source {
+            Some((cached_path, cached_data)) if cached_path == &resolved.path => cached_data.clone(),
+            _ => {
+                let loaded = SharedBytes::from_file_mmap_or_read(&resolved.path)
+                    .map_err(|error| format!("{name}: {error}"))?;
+                *shared_source = Some((resolved.path.clone(), loaded.clone()));
+                loaded
+            }
+        };
+        let def = FontDefinition {
+            data,
+            index: resolved.index,
+            ascender_fudge_in_ems: 0.0,
+            descender_fudge_in_ems: 0.0,
+            weight: None,
+            variations: Vec::new(),
+        };
+        let bytes = Rc::new(face_at_index_zero(&def)?);
         slot.replace(Rc::downgrade(&bytes));
         Ok(bytes)
     })
 }
 
-fn system_face_resource(vm: &mut ScriptVm, name: &str) -> Result<ScriptValue, String> {
+fn system_face_resource_with_source(
+    vm: &mut ScriptVm,
+    name: &str,
+    shared_source: &mut Option<(PathBuf, SharedBytes)>,
+) -> Result<ScriptValue, String> {
     let path = format!("apple-system-font://{name}");
     let heap_key = vm.bx.heap.heap_key();
     if let Some(handle) = vm
@@ -172,7 +321,7 @@ fn system_face_resource(vm: &mut ScriptVm, name: &str) -> Result<ScriptValue, St
     {
         None
     } else {
-        Some(packed_weight(name)?)
+        Some(packed_weight_with_source(name, shared_source)?)
     };
     let resource_type = vm.handle_type(id_lut!(res));
     let resources = &vm.cx().script_data.resources;
@@ -279,7 +428,31 @@ fn standalone_face(collection: &[u8], directory: usize) -> Result<Vec<u8>, Strin
     Ok(out)
 }
 
+#[cfg(test)]
 fn load_system_face(name: &str) -> Result<FontDefinition, String> {
+    if let Ok(faces) = resolved_faces() {
+        let slot = match name {
+            REGULAR => Some(&faces[0]),
+            SEMIBOLD => Some(&faces[1]),
+            _ => None,
+        };
+        if let Some(resolved) = slot {
+            let data = SharedBytes::from_file_mmap_or_read(&resolved.path)
+                .map_err(|error| format!("{name}: {error}"))?;
+            return Ok(FontDefinition {
+                data,
+                index: resolved.index,
+                ascender_fudge_in_ems: 0.0,
+                descender_fudge_in_ems: 0.0,
+                weight: None,
+                variations: Vec::new(),
+            });
+        }
+    }
+    load_system_face_uncached(name)
+}
+
+fn load_system_face_uncached(name: &str) -> Result<FontDefinition, String> {
     let path = system_font_path(name)?;
     let data =
         SharedBytes::from_file_mmap_or_read(&path).map_err(|error| format!("{name}: {error}"))?;
@@ -536,6 +709,31 @@ mod tests {
                 })
             });
         }
+    }
+
+    #[test]
+    fn repeated_install_on_same_vm_is_idempotent_without_rebuilding_families() {
+        if !installed() {
+            return;
+        }
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            makepad_widgets::theme_mod(vm);
+            script_eval!(vm, { mod.theme = mod.themes.light });
+            install(vm);
+            let reg_before = script_eval!(vm, { mod.theme.font_regular.font_family });
+            let bold_before = script_eval!(vm, { mod.theme.font_bold.font_family });
+            let res_count_before = vm.cx().script_data.resources.resources.borrow().len();
+
+            install(vm);
+            let reg_after = script_eval!(vm, { mod.theme.font_regular.font_family });
+            let bold_after = script_eval!(vm, { mod.theme.font_bold.font_family });
+            let res_count_after = vm.cx().script_data.resources.resources.borrow().len();
+
+            assert_eq!(reg_before, reg_after, "second install must keep the same font_regular family object");
+            assert_eq!(bold_before, bold_after, "second install must keep the same font_bold family object");
+            assert_eq!(res_count_before, res_count_after, "second install must not register duplicate font resources");
+        });
     }
 
     #[test]

@@ -5,6 +5,7 @@
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::{Condvar, Mutex, OnceLock},
 };
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use matrix_sdk::{Client, RoomState};
@@ -81,11 +82,132 @@ fn prune_left_spaces(
     }
 }
 
+struct PendingSave {
+    path: PathBuf,
+    user_id: OwnedUserId,
+    graph: SavedSpaceGraph,
+}
+
+#[derive(Default)]
+struct WriterState {
+    /// Latest pending snapshot per destination path (coalesces rapid bursts).
+    pending: Vec<PendingSave>,
+    writing_path: Option<PathBuf>,
+    submitted: u64,
+    completed: u64,
+}
+
+struct SpaceGraphWriter {
+    state: Mutex<WriterState>,
+    wake: Condvar,
+    idle: Condvar,
+}
+
+static WRITER: OnceLock<&'static SpaceGraphWriter> = OnceLock::new();
+
+impl SpaceGraphWriter {
+    fn start() -> &'static Self {
+        let writer: &'static Self = Box::leak(Box::new(Self {
+            state: Mutex::new(WriterState::default()),
+            wake: Condvar::new(),
+            idle: Condvar::new(),
+        }));
+        std::thread::Builder::new()
+            .name("space-graph-writer".into())
+            .spawn(move || loop {
+                let job = {
+                    let mut state = writer.state.lock().unwrap();
+                    while state.pending.is_empty() {
+                        state = writer.wake.wait(state).unwrap();
+                    }
+                    let job = state.pending.remove(0);
+                    state.writing_path = Some(job.path.clone());
+                    job
+                };
+                let write_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    save_at(&job.path, &job.graph, &job.user_id)
+                }));
+                match write_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => makepad_widgets::error!("Failed to save space graph: {e}"),
+                    Err(_) => makepad_widgets::error!("Space graph background writer panicked"),
+                }
+                let mut state = writer.state.lock().unwrap();
+                state.writing_path = None;
+                if state.pending.is_empty() {
+                    state.completed = state.submitted;
+                }
+                writer.idle.notify_all();
+            })
+            .expect("space graph writer thread");
+        writer
+    }
+
+    fn enqueue(&self, path: PathBuf, user_id: OwnedUserId, graph: SavedSpaceGraph) {
+        let mut state = self.state.lock().unwrap();
+        state.submitted += 1;
+        if let Some(existing) = state.pending.iter_mut().find(|item| item.path == path) {
+            existing.user_id = user_id;
+            existing.graph = graph;
+        } else {
+            state.pending.push(PendingSave {
+                path,
+                user_id,
+                graph,
+            });
+        }
+        self.wake.notify_one();
+    }
+
+    fn flush(&self) {
+        let mut state = self.state.lock().unwrap();
+        let target = state.submitted;
+        while state.completed < target {
+            state = self.idle.wait(state).unwrap();
+        }
+    }
+
+    fn cancel_and_wait(&self, path: &Path) {
+        let mut state = self.state.lock().unwrap();
+        state.pending.retain(|item| item.path != path);
+        if state.pending.is_empty() && state.writing_path.is_none() {
+            state.completed = state.submitted;
+            self.idle.notify_all();
+        }
+        while state.writing_path.as_deref() == Some(path) {
+            state = self.idle.wait(state).unwrap();
+        }
+    }
+
+    fn wait_for_path(&self, path: &Path) {
+        let mut state = self.state.lock().unwrap();
+        while state.writing_path.as_deref() == Some(path)
+            || state.pending.iter().any(|item| item.path == path)
+        {
+            state = self.idle.wait(state).unwrap();
+        }
+    }
+}
+
+fn writer() -> &'static SpaceGraphWriter {
+    *WRITER.get_or_init(SpaceGraphWriter::start)
+}
+
+/// Blocks until all previously enqueued background space-graph saves have finished writing.
+pub fn flush_space_graph_writes() {
+    if let Some(writer) = WRITER.get() {
+        writer.flush();
+    }
+}
+
 pub async fn load_space_graph(client: &Client, user_id: &UserId) -> SavedSpaceGraph {
     let path = cache_path(user_id);
     let client = client.clone();
     let user_id = user_id.to_owned();
     tokio::task::spawn_blocking(move || -> anyhow::Result<SavedSpaceGraph> {
+        if let Some(writer) = WRITER.get() {
+            writer.wait_for_path(&path);
+        }
         let file = match std::fs::File::open(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SavedSpaceGraph::default()),
@@ -141,13 +263,21 @@ fn save_at(path: &Path, graph: &SavedSpaceGraph, user_id: &UserId) -> anyhow::Re
     result
 }
 
+/// Enqueues the latest space-graph snapshot onto the background coalescing writer so the
+/// UI thread never blocks on JSON serialization or synchronous `fsync`.
 pub fn save_space_graph(graph: &SavedSpaceGraph, user_id: &UserId) -> anyhow::Result<()> {
-    save_at(&cache_path(user_id), graph, user_id)
+    writer().enqueue(cache_path(user_id), user_id.to_owned(), graph.clone());
+    Ok(())
 }
 
 /// A fresh login creates a new store, which cannot tell us what was left while logged out.
 pub async fn delete_space_graph(user_id: &UserId) {
-    if let Err(e) = tokio::fs::remove_file(cache_path(user_id)).await
+    let path = cache_path(user_id);
+    if let Some(writer) = WRITER.get() {
+        let cancel_path = path.clone();
+        let _ = tokio::task::spawn_blocking(move || writer.cancel_and_wait(&cancel_path)).await;
+    }
+    if let Err(e) = tokio::fs::remove_file(&path).await
         && e.kind() != std::io::ErrorKind::NotFound
     {
         makepad_widgets::error!("Failed to remove space graph cache: {e}");
@@ -249,6 +379,34 @@ mod tests {
             crate::accounts::account_dir(&dir, user),
             crate::accounts::account_dir(&dir, user_id!("@alice:other.org"))
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn background_writer_coalesces_bursts_and_flushes_latest_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "hagency-space-async-{:016x}",
+            rand::random::<u64>()
+        ));
+        let path = dir.join("graph.json");
+        let user = user_id!("@alice:example.org");
+        let mut latest = SavedSpaceGraph::default();
+        for n in 0..50 {
+            let mut graph = SavedSpaceGraph::default();
+            graph.insert(
+                ruma::OwnedRoomId::try_from(format!("!space{n}:example.org")).unwrap(),
+                SavedSpace {
+                    rooms: [ruma::OwnedRoomId::try_from(format!("!room{n}:example.org")).unwrap()]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+            );
+            writer().enqueue(path.clone(), user.to_owned(), graph.clone());
+            latest = graph;
+        }
+        flush_space_graph_writes();
+        assert_eq!(decode(&std::fs::read(&path).unwrap(), user).unwrap(), latest);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

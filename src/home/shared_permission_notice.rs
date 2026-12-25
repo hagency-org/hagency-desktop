@@ -456,6 +456,7 @@ script_mod! {
     use mod.widgets.*
     mod.widgets.SharedPermissionNotice = #(SharedPermissionNotice::register_widget(vm)) {
         ..mod.widgets.View
+        new_batch: true
         width: Fill height: Fit flow: Down spacing: 8 padding: 12
         visible: false show_bg: true draw_bg.color: mod.widgets.RINX_HOVER
         status := View {width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
@@ -469,7 +470,7 @@ script_mod! {
             details := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: mod.widgets.RINX_INK}
         }
         hint := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: mod.widgets.RINX_MUTED}
-        actions := View {width: Fill height: Fit flow: Down spacing: 4
+        actions := View {visible: false width: Fill height: Fit flow: Down spacing: 4
             once := Button {width: Fill text: #(crate::i18n::tr("Approve once")) i18n_text: "Approve once"}
             session := Button {width: Fill text: #(crate::i18n::tr("Always approve for this session")) i18n_text: "Always approve for this session"}
             deny := Button {width: Fill text: #(crate::i18n::tr("Deny")) i18n_text: "Deny"}
@@ -506,6 +507,34 @@ struct Display {
     session:bool,
     deny:bool,
     next:bool,
+}
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+struct RenderState {
+    visible:bool,
+    spinner_visible:bool,
+    shows_error:bool,
+    refresh_enabled:bool,
+    recover_visible:bool,
+    recover_enabled:bool,
+    recover_text:String,
+    recovery_hint:String,
+    last_checked:Option<String>,
+    dismiss_visible:bool,
+    review_visible:bool,
+    review_enabled:bool,
+    resend_visible:bool,
+    resend_enabled:bool,
+    room_allowances_text:String,
+    allowance_page_visible:bool,
+    title:String,
+    context:String,
+    details:String,
+    hint:String,
+    once:bool,
+    session:bool,
+    deny:bool,
+    allowance_visible:bool,
+    next_visible:bool,
 }
 #[derive(Script,ScriptHook,Widget)]
 pub struct SharedPermissionNotice {
@@ -554,6 +583,8 @@ pub struct SharedPermissionNotice {
     #[rust] seen:Vec<String>,
     /// The last request this client decided here, and how.
     #[rust] last_decision:Option<(String,String)>,
+    /// Snapshot of the last rendered UI state so unchanged/idle polls never redraw.
+    #[rust] last_render:Option<RenderState>,
 }
 impl SharedPermissionNotice {
     /// Send the newest message again to the Agents that did not process it.
@@ -595,7 +626,14 @@ impl SharedPermissionNotice {
     /// The spinner updates its retained draw call without re-running the draw
     /// of the timeline that contains it.
     fn sync_animation(&mut self,cx:&mut Cx) {
-        self.view.widget(cx,ids!(activity_spinner)).set_visible(cx,self.active && self.waiting);
+        let want=self.active && self.waiting;
+        let spinner=self.view.widget(cx,ids!(activity_spinner));
+        if spinner.visible()!=want {
+            spinner.set_visible(cx,want);
+            if let Some(state)=&mut self.last_render {
+                state.spinner_visible=want;
+            }
+        }
     }
     /// This room or thread has something that depends on the status.
     fn concerned(&self)->bool {
@@ -700,31 +738,34 @@ impl SharedPermissionNotice {
     }
     /// The way out of a failed read: when the next automatic read is due, a
     /// manual refresh, and where to go when waiting cannot fix it.
-    fn render_recovery(&mut self,cx:&mut Cx) {
-        use crate::i18n::{format,tr};
-        let recovery=self.failure.as_ref().map(PermissionFailure::recovery);
-        self.view.widget(cx,ids!(recovery)).set_visible(cx,self.shows_error());
-        self.view.button(cx,ids!(refresh)).set_enabled(cx,self.active && !self.loading);
-        let destination=matches!(recovery,Some(Recovery::SignIn|Recovery::Access|Recovery::Service|Recovery::Unsupported|Recovery::Manual));
-        self.view.widget(cx,ids!(recover)).set_visible(cx,destination);
-        self.view.button(cx,ids!(recover)).set_enabled(cx,self.active && !self.loading);
-        self.view.button(cx,ids!(recover)).set_text(cx,tr(if recovery==Some(Recovery::SignIn){"Sign in again"}else{"My Agents"}));
-        let hint=if self.loading {tr("Checking…").to_owned()}
-            else if let Some(at)=self.retry.next {
-                let seconds=at.saturating_duration_since(Instant::now()).as_secs_f64().ceil().max(1.0);
-                format("Automatic status retry after {seconds} seconds.",&[("seconds",seconds.to_string())])
+    fn apply_recovery(&mut self,cx:&mut Cx,state:&RenderState) {
+        self.view.widget(cx,ids!(recovery)).set_visible(cx,state.shows_error);
+        if !state.shows_error {
+            return;
+        }
+        self.view.button(cx,ids!(refresh)).set_enabled(cx,state.refresh_enabled);
+        self.view.widget(cx,ids!(recover)).set_visible(cx,state.recover_visible);
+        self.view.button(cx,ids!(recover)).set_enabled(cx,state.recover_enabled);
+        let recover=self.view.button(cx,ids!(recover));
+        if recover.text()!=state.recover_text {
+            recover.set_text(cx,&state.recover_text);
+        }
+        let hint_label=self.view.label(cx,ids!(recovery_hint));
+        if hint_label.text()!=state.recovery_hint {
+            hint_label.set_text(cx,&state.recovery_hint);
+        }
+        self.view.widget(cx,ids!(last_checked)).set_visible(cx,state.last_checked.is_some());
+        if let Some(checked)=&state.last_checked {
+            let checked_label=self.view.label(cx,ids!(last_checked));
+            if checked_label.text()!=*checked {
+                checked_label.set_text(cx,checked);
             }
-            else {tr("Automatic retries are paused. Refresh status after addressing the problem.").to_owned()};
-        self.view.label(cx,ids!(recovery_hint)).set_text(cx,&hint);
-        let checked=self.retry.last_success.map(|at|chrono::DateTime::<chrono::Utc>::from(at).format("%Y-%m-%d %H:%M:%S").to_string());
-        self.view.widget(cx,ids!(last_checked)).set_visible(cx,checked.is_some());
-        if let Some(checked)=checked {
-            self.view.label(cx,ids!(last_checked)).set_text(cx,&std::format!("{}: {}",tr("Last checked (UTC)"),checked));
         }
     }
     /// Look up the room names of the Agents the lines are about. A name not
     /// yet known is asked for, and the next render has it.
     fn name_agents(&mut self,cx:&mut Cx) {
+        if self.execution_lines.is_empty() && self.room_allowances.rows.is_empty() {return;}
         use crate::profile::user_profile_cache::get_user_display_name_for_room;
         let Ok(room)=matrix_sdk::ruma::OwnedRoomId::try_from(self.room.as_str()) else {return};
         for line in &mut self.execution_lines {
@@ -739,45 +780,126 @@ impl SharedPermissionNotice {
         });
     }
     fn render(&mut self,cx:&mut Cx) {
+        use crate::i18n::{format,tr};
         self.name_agents(cx);
         let shown=self.display();
         self.waiting=shown.waiting;
-        self.sync_animation(cx);
-        self.render_recovery(cx);
-        let dismiss=self.rows.is_empty() && !self.shows_error() && self.execution_source.as_ref().and_then(Self::unknown_key).is_some();
-        self.view.widget(cx,ids!(dismiss_unknown)).set_visible(cx,dismiss);
-        let review=self.review()==Some(Review::Offered);
-        self.view.widget(cx,ids!(review_actions)).set_visible(cx,review || dismiss);
-        self.view.widget(cx,ids!(execution_review)).set_visible(cx,review);
-        self.view.button(cx,ids!(execution_review)).set_enabled(cx,self.active && !self.loading);
+        let prev_visible=self.view.visible();
+        let has_page=self.room_allowances.next.is_some() || !self.room_allowances.cursor.is_empty();
+        let next_visible=shown.visible || !self.room_allowances.text.is_empty() || has_page;
+        let spinner_visible=self.active && self.waiting;
+
+        if !prev_visible && !next_visible {
+            // Hidden before and hidden after: never mutate child labels or call
+            // `self.view.redraw(cx)`, which would punch through to redraw the
+            // parent RoomScreen on every idle poll.
+            if self.view.widget(cx,ids!(activity_spinner)).visible()!=spinner_visible {
+                self.view.widget(cx,ids!(activity_spinner)).set_visible(cx,spinner_visible);
+            }
+            self.last_render=Some(RenderState {visible:false,spinner_visible,..RenderState::default()});
+            return;
+        }
+
+        let shows_error=self.shows_error();
+        let (refresh_enabled,recover_visible,recover_enabled,recover_text,recovery_hint,last_checked)=if shows_error {
+            let recovery=self.failure.as_ref().map(PermissionFailure::recovery);
+            let destination=matches!(recovery,Some(Recovery::SignIn|Recovery::Access|Recovery::Service|Recovery::Unsupported|Recovery::Manual));
+            let recover_text=tr(if recovery==Some(Recovery::SignIn){"Sign in again"}else{"My Agents"}).to_owned();
+            let hint=if self.loading {tr("Checking…").to_owned()}
+                else if let Some(at)=self.retry.next {
+                    let seconds=at.saturating_duration_since(Instant::now()).as_secs_f64().ceil().max(1.0);
+                    format("Automatic status retry after {seconds} seconds.",&[("seconds",seconds.to_string())])
+                }
+                else {tr("Automatic retries are paused. Refresh status after addressing the problem.").to_owned()};
+            let checked=self.retry.last_success.map(|at| {
+                let ts=chrono::DateTime::<chrono::Utc>::from(at).format("%Y-%m-%d %H:%M:%S").to_string();
+                std::format!("{}: {}",tr("Last checked (UTC)"),ts)
+            });
+            (self.active && !self.loading,destination,self.active && !self.loading,recover_text,hint,checked)
+        } else {
+            (false,false,false,String::new(),String::new(),None)
+        };
+
+        let dismiss_visible=self.rows.is_empty() && !shows_error && self.execution_source.as_ref().and_then(Self::unknown_key).is_some();
+        let review_visible=self.review()==Some(Review::Offered);
+        let review_enabled=self.active && !self.loading;
         // Offered with the run's state only: a waiting request or a failed
         // read has the notice, and the state it would act on is not shown.
-        let resend=self.resend_offered().is_some() && self.rows.is_empty() && !self.shows_error();
-        self.view.widget(cx,ids!(execution_resend)).set_visible(cx,resend);
-        self.view.button(cx,ids!(execution_resend)).set_enabled(cx,self.active);
-        let notices=&self.room_allowances;
-        let has_page=notices.next.is_some() || !notices.cursor.is_empty();
-        self.view.set_visible(cx,shown.visible || !notices.text.is_empty() || has_page);
-        self.view.label(cx,ids!(room_allowances)).set_text(cx,&notices.text);
-        self.view.widget(cx,ids!(room_allowances)).set_visible(cx,!notices.text.is_empty());
-        self.view.widget(cx,ids!(allowance_page)).set_visible(cx,has_page);
-        self.view.label(cx,ids!(title)).set_text(cx,&shown.title);
-        for (id,text) in [(ids!(context),&shown.context),(ids!(details),&shown.details),(ids!(hint),&shown.hint)] {
-            self.view.label(cx,id).set_text(cx,text);
+        let resend_visible=self.resend_offered().is_some() && self.rows.is_empty() && !shows_error;
+        let resend_enabled=self.active;
+        let allowance_visible=self.original_request.is_some() && self.rows.is_empty() && self.error.is_empty();
+
+        let next_state=RenderState {
+            visible:next_visible,
+            spinner_visible,
+            shows_error,
+            refresh_enabled,
+            recover_visible,
+            recover_enabled,
+            recover_text,
+            recovery_hint,
+            last_checked,
+            dismiss_visible,
+            review_visible,
+            review_enabled,
+            resend_visible,
+            resend_enabled,
+            room_allowances_text:self.room_allowances.text.clone(),
+            allowance_page_visible:has_page,
+            title:shown.title,
+            context:shown.context,
+            details:shown.details,
+            hint:shown.hint,
+            once:shown.once,
+            session:shown.session,
+            deny:shown.deny,
+            allowance_visible,
+            next_visible:shown.next,
+        };
+
+        if prev_visible==next_state.visible && self.last_render.as_ref()==Some(&next_state) {
+            return;
+        }
+
+        self.sync_animation(cx);
+        self.apply_recovery(cx,&next_state);
+        self.view.widget(cx,ids!(dismiss_unknown)).set_visible(cx,next_state.dismiss_visible);
+        self.view.widget(cx,ids!(review_actions)).set_visible(cx,next_state.review_visible || next_state.dismiss_visible);
+        self.view.widget(cx,ids!(execution_review)).set_visible(cx,next_state.review_visible);
+        self.view.button(cx,ids!(execution_review)).set_enabled(cx,next_state.review_enabled);
+        self.view.widget(cx,ids!(execution_resend)).set_visible(cx,next_state.resend_visible);
+        self.view.button(cx,ids!(execution_resend)).set_enabled(cx,next_state.resend_enabled);
+        self.view.set_visible(cx,next_state.visible);
+        let allowances_label=self.view.label(cx,ids!(room_allowances));
+        if allowances_label.text()!=next_state.room_allowances_text {
+            allowances_label.set_text(cx,&next_state.room_allowances_text);
+        }
+        self.view.widget(cx,ids!(room_allowances)).set_visible(cx,!next_state.room_allowances_text.is_empty());
+        self.view.widget(cx,ids!(allowance_page)).set_visible(cx,next_state.allowance_page_visible);
+        let title_label=self.view.label(cx,ids!(title));
+        if title_label.text()!=next_state.title {
+            title_label.set_text(cx,&next_state.title);
+        }
+        for (id,text) in [(ids!(context),&next_state.context),(ids!(details),&next_state.details),(ids!(hint),&next_state.hint)] {
+            let label=self.view.label(cx,id);
+            if label.text()!=*text {
+                label.set_text(cx,text);
+            }
             self.view.widget(cx,id).set_visible(cx,!text.is_empty());
         }
-        self.view.widget(cx,ids!(request_details)).set_visible(cx,!shown.details.is_empty());
+        self.view.widget(cx,ids!(request_details)).set_visible(cx,!next_state.details.is_empty());
         // Buttons that cannot be used are hidden, not merely disabled: the two
         // look alike here.
-        for (id,offered) in [(ids!(once),shown.once),(ids!(session),shown.session),(ids!(deny),shown.deny)] {
+        for (id,offered) in [(ids!(once),next_state.once),(ids!(session),next_state.session),(ids!(deny),next_state.deny)] {
             let button=self.view.button(cx,id);
             if offered && !self.view.widget(cx,id).visible() {button.reset_hover(cx);}
             button.set_visible(cx,offered);
             button.set_enabled(cx,offered);
         }
-        self.view.widget(cx,ids!(actions)).set_visible(cx,shown.once || shown.session || shown.deny);
-        self.view.widget(cx,ids!(allowance)).set_visible(cx,self.original_request.is_some() && self.rows.is_empty() && self.error.is_empty());
-        self.view.widget(cx,ids!(next)).set_visible(cx,shown.next);
+        self.view.widget(cx,ids!(actions)).set_visible(cx,next_state.once || next_state.session || next_state.deny);
+        self.view.widget(cx,ids!(allowance)).set_visible(cx,next_state.allowance_visible);
+        self.view.widget(cx,ids!(next)).set_visible(cx,next_state.next_visible);
+        self.last_render=Some(next_state);
         self.view.redraw(cx);
     }
     /// Take in one read of the room's requests and the run's state. `stopped`
@@ -877,7 +999,7 @@ impl SharedPermissionNotice {
             Err(code)=>{
                 // Nothing here depends on the service yet: wait for it without
                 // a warning and read once it is there.
-                if !manual && !self.concerned(){self.timer=cx.start_timeout(2.0);return;}
+                if !manual && !self.concerned(){self.retry.wait_for_service(Instant::now());self.arm_timer(cx);return;}
                 let error=if crate::sliding_sync::token_expired(){PermissionFailure::from("matrix_authorization_required")}else{code.into()};
                 self.failed(cx,error);
                 return;
@@ -912,16 +1034,26 @@ impl SharedPermissionNotice {
         match &done.value {
             // A missing or malformed list is not a fresh empty one.
             Ok(value) if value["approvals"].is_array()=>{
-                self.retry.success(Instant::now());
-                if std::mem::take(&mut self.refresh_after_read) {
-                    self.retry.sooner(Instant::now()+Duration::from_millis(200));
-                }
                 // The cards on the messages offer each message that can be
                 // sent again, and the notice says what the newest read that
                 // lists its message says: this read is kept first.
                 let changed=resend_offers::merge_read(&self.identity,&self.room,&self.thread,value);
                 let room=self.room.clone();
                 self.read_status(value,|event|crate::hagency::run_controls::stopped(&room,event));
+                let now=Instant::now();
+                let active_work=!self.rows.is_empty()
+                    || self.execution_busy
+                    || !self.execution_lines.is_empty()
+                    || !self.room_allowances.text.is_empty()
+                    || self.resend.is_some();
+                if active_work {
+                    self.retry.success(now);
+                } else {
+                    self.retry.success_idle(now);
+                }
+                if std::mem::take(&mut self.refresh_after_read) {
+                    self.retry.sooner(now+Duration::from_millis(200));
+                }
                 if changed {cx.action(resend_offers::ResendOffersChanged(crate::hagency::CardChange::room(&self.room)));}
                 if self.thread.is_empty() {resend_offers::read_own_scopes(&self.room);}
                 // The cards on the messages read the same requests.
@@ -975,7 +1107,7 @@ impl Drop for SharedPermissionNotice {
 impl Widget for SharedPermissionNotice {
     fn handle_event(&mut self,cx:&mut Cx,event:&Event,scope:&mut Scope) {
         use crate::hagency::pending_approvals::{PendingApprovalDecided,PendingApprovalsChanged};
-        if !self.account_scope.is_current(){self.interrupt(cx);self.execution_busy=false;self.waiting=false;self.sync_animation(cx);self.room_allowances=RoomAllowances::default();self.view.set_visible(cx,false);self.rows.clear();return;}
+        if !self.account_scope.is_current(){self.interrupt(cx);self.execution_busy=false;self.waiting=false;self.sync_animation(cx);self.room_allowances=RoomAllowances::default();if self.view.visible(){self.view.set_visible(cx,false);}self.last_render=None;self.rows.clear();return;}
         if self.timer.is_event(event).is_some(){self.timer=Timer::default();self.poll(cx,false);}
         if let Event::Actions(actions)=event {
             for action in actions {
@@ -1076,7 +1208,7 @@ impl SharedPermissionNoticeRef {
         let Some(mut this)=self.borrow_mut()else{return};
         let account=PermissionScope::capture();
         if this.account_scope!=account || this.room!=room || this.thread!=thread {
-            this.interrupt(cx);this.execution_busy=false;this.waiting=false;this.sync_animation(cx);this.room_allowances=RoomAllowances::default();this.original_request=None;this.execution_source=None;this.execution_thread_filter=false;this.tracked=false;this.identity.clear();this.account_scope=account;this.room=room.into();this.thread=thread.into();this.error.clear();this.failure=None;this.retry=PermissionRetry::default();this.dismissed_unknown.clear();this.execution_lines.clear();this.listed.clear();this.message.clear();this.resend=None;this.rows.clear();this.selected=0;this.seen.clear();this.last_decision=None;this.view.set_visible(cx,false);this.poll(cx,false);
+            this.interrupt(cx);this.execution_busy=false;this.waiting=false;this.sync_animation(cx);this.room_allowances=RoomAllowances::default();this.original_request=None;this.execution_source=None;this.execution_thread_filter=false;this.tracked=false;this.identity.clear();this.account_scope=account;this.room=room.into();this.thread=thread.into();this.error.clear();this.failure=None;this.retry=PermissionRetry::default();this.dismissed_unknown.clear();this.execution_lines.clear();this.listed.clear();this.message.clear();this.resend=None;this.rows.clear();this.selected=0;this.seen.clear();this.last_decision=None;this.last_render=None;if this.view.visible(){this.view.set_visible(cx,false);}this.poll(cx,false);
         }
     }
 }
@@ -2130,6 +2262,57 @@ mod tests {
         assert!(n.display().context.ends_with("Requested by @other:x"));
         drop(n);
         forget_identity();
+    }
+
+    #[test]
+    fn unchanged_idle_and_visible_permission_polls_skip_redundant_redraws() {
+        let mut cx=Cx::new(Box::new(|_,_|{}));
+        let widget=notice(&mut cx);
+        let mut n=widget.borrow_mut().unwrap();
+        n.active=true;
+        n.account_scope=PermissionScope::capture();
+        n.identity="owner".into();
+        n.room="!idle:x".into();
+
+        // Hidden -> hidden idle poll must not request any redraw.
+        let _ = std::mem::take(&mut cx.new_draw_event);
+        assert!(!cx.new_draw_event.will_redraw());
+        n.read_status(&json!({"approvals":[],"executions":[]}),|_|false);
+        n.render(&mut cx);
+        assert!(!n.view.visible());
+        assert!(!cx.new_draw_event.will_redraw(),"hidden -> hidden render must not redraw parent RoomScreen");
+
+        // Second identical idle poll also triggers zero redraws.
+        n.read_status(&json!({"approvals":[],"executions":[]}),|_|false);
+        n.render(&mut cx);
+        assert!(!cx.new_draw_event.will_redraw());
+
+        // Hidden -> visible transition triggers a redraw.
+        n.read_status(&json!({"approvals":[],"executions":[{"roomId":"!idle:x","state":"started"}]}),|_|false);
+        n.render(&mut cx);
+        assert!(n.view.visible());
+        assert!(cx.new_draw_event.will_redraw());
+
+        // Repeated identical visible poll skips redundant redraw.
+        let _ = std::mem::take(&mut cx.new_draw_event);
+        assert!(!cx.new_draw_event.will_redraw());
+        n.read_status(&json!({"approvals":[],"executions":[{"roomId":"!idle:x","state":"started"}]}),|_|false);
+        n.render(&mut cx);
+        assert!(n.view.visible());
+        assert!(!cx.new_draw_event.will_redraw(),"unchanged visible render must not redraw parent RoomScreen");
+
+        // Visible -> hidden transition triggers a redraw to collapse the card,
+        // and subsequent hidden polls stay completely silent.
+        n.read_status(&json!({"approvals":[],"executions":[]}),|_|false);
+        n.render(&mut cx);
+        assert!(!n.view.visible());
+        assert!(cx.new_draw_event.will_redraw());
+
+        let _ = std::mem::take(&mut cx.new_draw_event);
+        assert!(!cx.new_draw_event.will_redraw());
+        n.read_status(&json!({"approvals":[],"executions":[]}),|_|false);
+        n.render(&mut cx);
+        assert!(!cx.new_draw_event.will_redraw());
     }
 }
 
