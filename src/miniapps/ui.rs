@@ -114,7 +114,7 @@ script_mod! {
     // affected, one disclosure, and two full-width buttons at the bottom.
     let SheetGroup = RoundedView {width: Fill height: Fit flow: Down show_bg: true
         draw_bg +: {color: RINX_SURFACE border_radius: 12.0 border_size: 0.0}}
-    let SheetLine = SolidView {width: Fill height: 1 margin: Inset{left: 16} draw_bg.color: RINX_BORDER}
+    let SheetLine = SolidView {width: Fill height: 1 margin: Inset{left: 16} draw_bg +: {color: instance(RINX_BORDER)}}
     // Label and hint padding renders about twice as wide, so 8 lines text up with 16 pt rows.
     let SheetCaption = RinxHint {width: Fill flow: Flow.Right{wrap: true} padding: Inset{left: 8 right: 8}}
     // A text button with no box: 44 pt tall, in the accent unless restyled.
@@ -388,10 +388,11 @@ script_mod! {
         }
     }
     mod.widgets.MiniAppsPanel = #(MiniAppsPanel::register_widget(vm)) {
+        modal_host: false
         width: Fill height: Fill flow: Down padding: 20 spacing: 16
         show_bg: true
         draw_bg +: {color: instance(mod.widgets.RINX_PAGE) pixel: fn() {return self.color}}
-        header := View {width: Fill height: Fit flow: Right spacing: 12
+        header := View {width: Fill height: Fit flow: Right spacing: 12 align: Align{y: 0.5}
             close := RinxButton {width: 44 text: "" icon_walk: Walk{width: 20 height: 20} draw_icon.svg: ICON_ARROW_BACK}
             title := RinxPageTitle {text: #(crate::i18n::tr("Mini apps")) i18n_text: "Mini apps"}
         }
@@ -647,10 +648,79 @@ struct ProviderConfirmation {
     consent: resource_enrollment_ui::ProviderReview,
     reply: (usize, u64),
 }
+#[derive(Default)]
+struct EdgeBackTouch {
+    uid: Option<u64>,
+    start: Vec2d,
+    max_dy: f64,
+    rejected: bool,
+}
+
+impl EdgeBackTouch {
+    const EDGE_WIDTH: f64 = 28.0;
+    const MIN_SWIPE_X: f64 = 72.0;
+
+    fn update(&mut self, event: &Event, rect: Rect) -> bool {
+        let Event::TouchUpdate(e) = event else {
+            return false;
+        };
+        if e.touches.len() > 1 {
+            *self = Self::default();
+            return false;
+        }
+        let Some(touch) = e.touches.first() else {
+            return false;
+        };
+        match touch.state {
+            makepad_widgets::event::TouchState::Start => {
+                let rel_x = touch.abs.x - rect.pos.x;
+                let in_y = rect.size.y <= 0.0
+                    || (touch.abs.y >= rect.pos.y && touch.abs.y <= rect.pos.y + rect.size.y);
+                if in_y && (0.0..=Self::EDGE_WIDTH).contains(&rel_x) {
+                    *self = Self {
+                        uid: Some(touch.uid),
+                        start: touch.abs,
+                        max_dy: 0.0,
+                        rejected: false,
+                    };
+                } else {
+                    *self = Self::default();
+                }
+                false
+            }
+            makepad_widgets::event::TouchState::Move if self.uid == Some(touch.uid) => {
+                let dx = touch.abs.x - self.start.x;
+                let dy = (touch.abs.y - self.start.y).abs();
+                self.max_dy = self.max_dy.max(dy);
+                if dx < -10.0 || (self.max_dy > 24.0 && self.max_dy > dx.abs()) {
+                    self.rejected = true;
+                }
+                false
+            }
+            makepad_widgets::event::TouchState::Stop if self.uid == Some(touch.uid) => {
+                let dx = touch.abs.x - self.start.x;
+                let dy = (touch.abs.y - self.start.y).abs().max(self.max_dy);
+                let triggered = !self.rejected && dx >= Self::MIN_SWIPE_X && dx > dy * 2.0;
+                *self = Self::default();
+                triggered
+            }
+            makepad_widgets::event::TouchState::Cancel if self.uid == Some(touch.uid) => {
+                *self = Self::default();
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Script, Widget)]
 pub struct MiniAppsPanel {
     #[deref]
     view: View,
+    /// True when hosted directly inside a full-screen Modal (e.g. mobile
+    /// `octoscript_apps_modal`) without outer `MiniAppsSurface` tab chrome.
+    #[live]
+    modal_host: bool,
     #[rust]
     open: bool,
     #[rust]
@@ -744,7 +814,11 @@ pub struct MiniAppsPanel {
     #[rust]
     people_search_timer: Timer,
     #[rust]
-    header_cache: Option<(bool, Language)>,
+    header_cache: Option<(bool, bool, Language)>,
+    #[rust]
+    back_swipe: crate::home::back_swipe::BackSwipe,
+    #[rust]
+    edge_back_touch: EdgeBackTouch,
 }
 // Only the sealed Hagency panel has a single, self-rescheduling 15s refresh
 // after connection. Never suspend a busy panel or replay transient timers.
@@ -827,11 +901,13 @@ impl ScriptHook for MiniAppsPanel {
         self.restyle_card |= self.theme_revision != revision && self.lease.is_some()
             && self.package.as_ref().is_some_and(|p| !p.script);
         self.theme_revision = revision;
+        self.header_cache = None;
         if self.open {
             let cx = vm.cx_mut();
+            let show_header = self.shows_header();
             self.view.widget(cx, ids!(library)).set_visible(cx, self.showing_hub);
             self.view.view(cx, ids!(catalog)).set_visible(cx, self.showing_catalog);
-            self.view.view(cx, ids!(header)).set_visible(cx, !self.showing_hub && self.board.is_none());
+            self.view.view(cx, ids!(header)).set_visible(cx, show_header);
             let app = !self.showing_hub && !self.showing_catalog;
             self.view.view(cx, ids!(app_content)).set_visible(cx, app && self.project_room_reply.is_none());
             self.view.view(cx, ids!(project_room_picker)).set_visible(cx, self.project_room_reply.is_some());
@@ -874,8 +950,17 @@ impl Drop for MiniAppsPanel {
     }
 }
 impl MiniAppsPanel {
+    /// Docked desktop surfaces (`MiniAppsSurface`) supply their own top bar for
+    /// `direct_agent` and embedded room boards. A full-screen modal host has no
+    /// outer chrome, so it keeps `header` (its Back button) visible except while
+    /// `MiniAppLibrary` (`showing_hub`) renders its own Back header.
+    fn shows_header(&self) -> bool {
+        !self.showing_hub && (self.modal_host || (!self.direct_agent && self.board.is_none()))
+    }
+
     fn show_catalog(&mut self, cx: &mut Cx) {
         self.direct_agent = false;
+        self.header_cache = None;
         self.stop(cx);
         self.package = None;
         self.palpo_action = None;
@@ -897,6 +982,7 @@ impl MiniAppsPanel {
     }
     fn show_hub(&mut self, cx: &mut Cx) {
         self.direct_agent = false;
+        self.header_cache = None;
         self.stop(cx);
         self.package = None;
         self.palpo_action = None;
@@ -947,9 +1033,11 @@ impl MiniAppsPanel {
     }
     fn show_import(&mut self, cx: &mut Cx) {
         self.showing_hub = false;
+        self.header_cache = None;
+        let show_header = self.shows_header();
         self.view.mini_app_library(cx, ids!(library)).deactivate(cx);
         self.view.widget(cx, ids!(library)).set_visible(cx, false);
-        self.view.view(cx, ids!(header)).set_visible(cx, true);
+        self.view.view(cx, ids!(header)).set_visible(cx, show_header);
         self.showing_catalog = false;
         self.view.view(cx, ids!(catalog)).set_visible(cx, false);
         self.view.view(cx, ids!(import_form)).set_visible(cx, true);
@@ -1763,9 +1851,11 @@ impl MiniAppsPanel {
         }
         self.showing_hub = false;
         self.showing_catalog = false;
+        self.header_cache = None;
+        let show_header = self.shows_header();
         self.view.mini_app_library(cx, ids!(library)).deactivate(cx);
         self.view.widget(cx, ids!(library)).set_visible(cx, false);
-        self.view.view(cx, ids!(header)).set_visible(cx, true);
+        self.view.view(cx, ids!(header)).set_visible(cx, show_header);
         self.view.view(cx, ids!(app_content)).set_visible(cx, true);
         self.view.view(cx, ids!(import_form)).set_visible(cx, false);
         self.view.view(cx, ids!(hagency_review)).set_visible(cx, false);
@@ -1780,7 +1870,7 @@ impl MiniAppsPanel {
             },
         );
         if self.board.is_some() {
-            self.view.view(cx, ids!(header)).set_visible(cx, false);
+            self.view.view(cx, ids!(header)).set_visible(cx, show_header);
             self.notice(cx, "");
         }
         Ok(())
@@ -2509,6 +2599,15 @@ impl Widget for MiniAppsPanel {
             }
         }
         if has_modal && (self.execution_key(cx,event) || self.reauthentication_key(cx,event) || self.adoption_key(cx,event) || self.grant_key(cx,event) || self.ceiling_key(cx,event) || self.provider_key(cx,event)) {return;}
+        if self.modal_host
+            && (self.edge_back_touch.update(event, self.view.area().rect(cx))
+                || matches!(event, Event::Scroll(e) if self.back_swipe.update(e)))
+        {
+            if self.navigate_back(cx) {
+                cx.action(MiniAppsAction::Close);
+            }
+            return;
+        }
         self.view.handle_event(cx, event, scope);
         if self.confirmation_redraw.is_event(event).is_some() {
             self.confirmation_redraw = NextFrame::default();
@@ -2776,14 +2875,14 @@ impl Widget for MiniAppsPanel {
         }
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        // The direct Agent surface already supplies its navigation. The generic
-        // mini-app Back row is only needed when entering through the catalog.
+        // Docked Agent surfaces supply their own outer navigation; full-screen
+        // modal hosts (`modal_host: true`, e.g. iOS/Android) must always keep
+        // the Back header visible so the user can exit the modal.
         let lang = crate::i18n::language();
-        if self.header_cache != Some((self.direct_agent, lang)) {
-            self.header_cache = Some((self.direct_agent, lang));
-            if self.direct_agent {
-                self.view.view(cx, ids!(header)).set_visible(cx, false);
-            }
+        let show_header = self.shows_header();
+        if self.header_cache != Some((self.direct_agent, show_header, lang)) {
+            self.header_cache = Some((self.direct_agent, show_header, lang));
+            self.view.view(cx, ids!(header)).set_visible(cx, show_header);
             self.view.label(cx, ids!(header.title)).set_text(
                 cx,
                 crate::i18n::tr(if self.direct_agent {"Agent"} else {"Mini apps"}),
@@ -3341,6 +3440,117 @@ mod tests {
         assert_eq!(
             panel.view.drop_down(&cx, ids!(import_form.room_picker)).selected_label(),
             "Custom room ID: !obs:example.org"
+        );
+    }
+
+    #[test]
+    fn modal_host_keeps_back_header_visible_for_direct_agent_and_supports_left_edge_swipe_exit() {
+        use makepad_widgets::event::{TouchPoint, TouchState, TouchUpdateEvent};
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut docked, mut modal_panel) = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::i18n::install(vm);
+            makepad_code_editor::script_mod(vm);
+            crate::shared::script_mod(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            crate::miniapps::script_mod(vm);
+            let docked_val = vm.eval(script! {use mod.prelude.widgets.* use mod.widgets.* MiniAppsPanel{}});
+            let modal_val = vm.eval(script! {use mod.prelude.widgets.* use mod.widgets.* MiniAppsPanel{ modal_host: true }});
+            let docked = MiniAppsPanel::script_from_value(vm, docked_val);
+            let modal_panel = MiniAppsPanel::script_from_value(vm, modal_val);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "Mini-app panel script errors: {errors:?}");
+            (docked, modal_panel)
+        });
+
+        let draw_panel = |cx: &mut Cx, panel: &mut MiniAppsPanel| {
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, dvec2(390.0, 844.0));
+            let mut list = DrawList2d::new(cx);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(dvec2(390.0, 844.0), Layout::flow_overlay());
+            panel.draw_all(&mut cx2d, &mut Scope::empty());
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        };
+
+        // Docked desktop surface hides `header` when `direct_agent` is set.
+        docked.open = true;
+        docked.direct_agent = true;
+        draw_panel(&mut cx, &mut docked);
+        assert!(!docked.view.view(&cx, ids!(header)).visible());
+
+        // Mobile / full-screen modal host keeps `header` visible and interactive even for `direct_agent`.
+        modal_panel.open = true;
+        modal_panel.direct_agent = true;
+        draw_panel(&mut cx, &mut modal_panel);
+        assert!(modal_panel.view.view(&cx, ids!(header)).visible());
+        let close_btn = modal_panel.view.button(&cx, ids!(close));
+        let close_rect = close_btn.area().rect(&cx);
+        assert!(
+            close_rect.size.x > 0.0 && close_rect.size.y > 0.0,
+            "Mobile modal back button must be drawn and hittable: {close_rect:?}"
+        );
+
+        // Clicking the header Back button emits `MiniAppsAction::Close`.
+        let click_actions = cx.capture_actions(|cx| {
+            cx.widget_action(close_btn.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()));
+        });
+        let emitted = cx.capture_actions(|cx| {
+            modal_panel.handle_event(cx, &Event::Actions(click_actions), &mut Scope::empty());
+        });
+        assert!(
+            emitted.iter().any(|a| matches!(a.downcast_ref::<MiniAppsAction>(), Some(MiniAppsAction::Close))),
+            "Header Back button must close direct_agent modal"
+        );
+
+        // Non-edge touch swipe (starting at x = 96pt) or vertical swipe must not exit.
+        let touch_event = |state: TouchState, x: f64, y: f64| {
+            Event::TouchUpdate(TouchUpdateEvent {
+                time: 0.0,
+                window_id: WindowId(0, 0),
+                modifiers: KeyModifiers::default(),
+                touches: vec![TouchPoint {
+                    state,
+                    time: 0.0,
+                    uid: 1,
+                    rotation_angle: 0.0,
+                    force: 1.0,
+                    radius: dvec2(1.0, 1.0),
+                    abs: dvec2(x, y),
+                    handled: std::cell::Cell::new(Area::Empty),
+                    sweep_lock: std::cell::Cell::new(Area::Empty),
+                }],
+            })
+        };
+        for (sx, sy, ex, ey) in [(96.0, 300.0, 220.0, 302.0), (10.0, 300.0, 50.0, 410.0)] {
+            let emitted = cx.capture_actions(|cx| {
+                modal_panel.handle_event(cx, &touch_event(TouchState::Start, sx, sy), &mut Scope::empty());
+                modal_panel.handle_event(cx, &touch_event(TouchState::Move, ex, ey), &mut Scope::empty());
+                modal_panel.handle_event(cx, &touch_event(TouchState::Stop, ex, ey), &mut Scope::empty());
+            });
+            assert!(
+                !emitted.iter().any(|a| matches!(a.downcast_ref::<MiniAppsAction>(), Some(MiniAppsAction::Close))),
+                "Swipe ({sx},{sy})->({ex},{ey}) should not close modal"
+            );
+        }
+
+        // Left-edge horizontal touch swipe (`x = 12pt -> 130pt`) exits cleanly on iOS/Android.
+        let emitted = cx.capture_actions(|cx| {
+            modal_panel.handle_event(cx, &touch_event(TouchState::Start, 12.0, 320.0), &mut Scope::empty());
+            modal_panel.handle_event(cx, &touch_event(TouchState::Move, 80.0, 324.0), &mut Scope::empty());
+            modal_panel.handle_event(cx, &touch_event(TouchState::Stop, 130.0, 326.0), &mut Scope::empty());
+        });
+        assert!(
+            emitted.iter().any(|a| matches!(a.downcast_ref::<MiniAppsAction>(), Some(MiniAppsAction::Close))),
+            "Left-edge touch right-swipe must close direct_agent modal"
         );
     }
 }

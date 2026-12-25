@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 
 pub use ::hagency::daemon::assignment::SetupReason;
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) mod handoff;
 
 /// The argument that selects this binary's daemon command line.
@@ -23,60 +23,59 @@ pub const SUBCOMMAND: &str = ::hagency::daemon::cli::SUBCOMMAND;
 /// Where this computer keeps the owner-root registry and the daemon home.
 #[derive(Clone, Debug)]
 pub struct Locations {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     roots: ::hagency::owner_roots::OwnerRoots,
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     daemon_home: PathBuf,
 }
 
 impl Locations {
     pub(super) fn registry_held(&self) -> bool {
-        #[cfg(unix)]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         return ::hagency::native_owner::registry_held_in_this_process(self.roots.base());
-        #[cfg(not(unix))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         false
     }
 
     /// The OS user's registry (`~/.hagency-owner-resources`, or a test-support
     /// build's isolated installation) and the one daemon home of every host.
     pub fn system() -> Result<Self, String> {
-        #[cfg(unix)]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         return Ok(Self {
             roots: ::hagency::owner_roots::OwnerRoots::system().map_err(|e| e.code().to_owned())?,
             daemon_home: ::hagency::service::default_daemon_dir().map_err(|_| "daemon_home_unavailable".to_owned())?,
         });
-        #[cfg(not(unix))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         Ok(Self {})
     }
 
     /// A registry and a daemon home inside one private test directory.
     #[cfg(test)]
     pub(crate) fn at(base: &Path) -> Self {
-        #[cfg(unix)]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         return Self {
             roots: ::hagency::owner_roots::OwnerRoots::at(base.join("resources")).unwrap(),
             daemon_home: base.join("daemon"),
         };
-        #[cfg(not(unix))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = base;
             Self {}
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn daemon_home(&self) -> &Path {
         &self.daemon_home
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn root_code(error: ::hagency::owner_roots::RootError) -> String {
     error.code().to_owned()
 }
 
-/// Platforms without the per-user registry use one stable profile-local root.
-#[cfg(any(not(unix), test))]
+/// Platforms without the per-user registry (or CLI-free mobile builds) use one stable profile-local root.
 fn profile_owner_root(data_dir: &Path, origin: &str, owner: &str) -> Result<PathBuf, String> {
     let identity = serde_json::to_vec(&(origin, owner)).map_err(|_| "invalid_account_identity")?;
     Ok(data_dir.join("native-owner").join(blake3::hash(&identity).to_hex().as_str()))
@@ -84,12 +83,16 @@ fn profile_owner_root(data_dir: &Path, origin: &str, owner: &str) -> Result<Path
 
 /// Resolve the one registered owner root; new owners use the canonical path.
 pub fn select_root(locations: &Locations, data_dir: &Path, origin: &str, owner: &str) -> Result<PathBuf, String> {
-    #[cfg(unix)]
+    if !crate::hagency::ui::SUPPORTS_LOCAL_HOSTING {
+        let _ = locations;
+        return profile_owner_root(data_dir, origin, owner);
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let _ = data_dir;
         locations.roots.resolve(origin, owner, None).map_err(root_code)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = locations;
         profile_owner_root(data_dir, origin, owner)
@@ -99,10 +102,14 @@ pub fn select_root(locations: &Locations, data_dir: &Path, origin: &str, owner: 
 /// Signing in does not claim an execution root on a daemon-hosted platform.
 /// Setup registers the canonical root; existing registered identities stay pinned.
 pub fn sign_in_root(locations: &Locations, data_dir: &Path, origin: &str, owner: &str) -> Result<PathBuf, String> {
+    if !crate::hagency::ui::SUPPORTS_LOCAL_HOSTING {
+        let _ = locations;
+        return profile_owner_root(data_dir, origin, owner);
+    }
     sign_in_root_with(locations, data_dir, origin, owner, cfg!(target_os = "macos"))
 }
 fn sign_in_root_with(locations: &Locations, data_dir: &Path, origin: &str, owner: &str, delegated: bool) -> Result<PathBuf, String> {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if delegated {
         return locations.roots.management_root(origin, owner).map_err(root_code);
     }
@@ -123,7 +130,11 @@ pub enum Execution {
 }
 
 pub fn execution(locations: &Locations, origin: &str, owner: &str) -> Result<Execution, String> {
-    #[cfg(unix)]
+    if !crate::hagency::ui::SUPPORTS_LOCAL_HOSTING {
+        let _ = (locations, origin, owner);
+        return Ok(Execution::InProcess);
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use ::hagency::daemon::assignment::{Assignment, resolve_with};
         Ok(match resolve_with(&locations.roots, &locations.daemon_home, origin, owner).map_err(str::to_owned)? {
@@ -133,7 +144,7 @@ pub fn execution(locations: &Locations, origin: &str, owner: &str) -> Result<Exe
         })
     }
     // No daemon and no registry ship here yet.
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (locations, origin, owner);
         Ok(Execution::InProcess)
@@ -204,7 +215,9 @@ fn service_at_home(plist: &Path, exe: &Path, home: Option<&Path>) -> Service {
         Ok(text) => match plist_program(&text) {
             None => Service::Unknown,
             Some(program) => {
-                #[cfg(unix)]
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                let _ = home;
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 if let Some(home) = home {
                     let args = plist_arguments(&text).unwrap_or_default();
                     let mut paths = args.iter().enumerate().filter_map(|(i, arg)| {
@@ -234,7 +247,10 @@ fn service_at_home(plist: &Path, exe: &Path, home: Option<&Path>) -> Service {
 /// `service` as the owner should see it: this app's service whose daemon in
 /// `home` still runs an earlier build of `exe` (the app was replaced at the
 /// same path) is another program until it is restarted from this app.
-#[cfg(all(unix, any(target_os = "macos", test)))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    any(target_os = "macos", test),
+))]
 fn running_build(service: Service, home: &Path, exe: &Path) -> Service {
     if service == Service::ThisApp && ::hagency::service::runs_earlier_build(home, exe) {
         Service::OtherProgram
@@ -267,7 +283,7 @@ pub fn installed_service() -> Service {
 
 // ----- helper processes -----------------------------------------------------
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod helper {
     use std::{
         ffi::OsStr,
@@ -481,7 +497,7 @@ impl Progress {
 }
 
 /// Codes from this module's own steps are static; anything else is generic.
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn static_code(code: &str) -> &'static str {
     const KNOWN: &[&str] = &[
         "owner_root_not_registered", "owner_root_invalid", "owner_root_record_invalid",
@@ -495,7 +511,7 @@ fn static_code(code: &str) -> &'static str {
 /// Which setup steps run, decided on the registered root: `(sign out the
 /// stale enrollment, enroll)`. Registration alone can hand an enrolled root
 /// that holds the account's executor to the daemon; then neither runs.
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn setup_steps(before: &Execution, after: &Execution) -> Result<(bool, bool), &'static str> {
     match (before, after) {
         (_, Execution::Setup(SetupReason::OtherOwner)) => Err("daemon_other_owner_enrolled"),
@@ -506,7 +522,7 @@ fn setup_steps(before: &Execution, after: &Execution) -> Result<(bool, bool), &'
 }
 
 /// Wait until no daemon serves `home` and its lock is free.
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn released(home: &Path, timeout: std::time::Duration) -> bool {
     let start = std::time::Instant::now();
     while start.elapsed() < timeout {
@@ -521,7 +537,7 @@ fn released(home: &Path, timeout: std::time::Duration) -> bool {
 }
 
 /// Wait until the service reports this owner in a settled hosting state.
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn confirm(
     locations: &Locations,
     account: &Account,
@@ -542,7 +558,7 @@ fn confirm(
     Progress::Unconfirmed
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run_job(kind: JobKind, account: &Account, data_dir: &Path, cancel: &helper::Cancellation, report: &dyn Fn(Progress)) -> Progress {
     use helper::{Failure, command, run};
     use std::{ffi::OsStr, time::Duration};
@@ -662,7 +678,7 @@ fn run_job(kind: JobKind, account: &Account, data_dir: &Path, cancel: &helper::C
 
 // ----- the daemon socket: pause at quit, resume at start --------------------
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod daemon {
     #[cfg(target_os = "macos")]
     use owner_dashboard::dto::HostingState;
@@ -792,15 +808,15 @@ struct Shared {
     /// read, decides.
     containers_running: bool,
     /// One job at a time, whichever account started it.
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     running: bool,
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     draining: std::collections::HashSet<Account>,
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     cancel: Option<std::sync::Arc<helper::Cancellation>>,
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Shared {
     fn finish_job(
         &mut self, account: &Account, kind: JobKind, outcome: Progress,
@@ -861,7 +877,7 @@ pub fn view(account: &Account) -> View {
     let mut state = shared();
     if state.account.as_ref() != Some(account) {
         // Another account: its setup can never complete for this one.
-        #[cfg(unix)]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(cancel) = state.cancel.take() {
             cancel.cancel();
         }
@@ -887,11 +903,11 @@ pub fn view(account: &Account) -> View {
                 .map_err(Clone::clone)
                 .and_then(|l| execution(l, &account.origin, &account.owner));
             let service = installed_service();
-            #[cfg(not(unix))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let _ = inspect_external;
-            #[cfg(not(unix))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let holder = owner_dashboard::HandoffHolder::Unknown;
-            #[cfg(unix)]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             let holder = if let (Ok(locations), Ok(Execution::Daemon { .. })) = (&locations, &execution) {
                 let holder = handoff::holder_with_external(locations, &account, service, inspect_external);
                 if holder == owner_dashboard::HandoffHolder::ThisWindow {
@@ -927,7 +943,7 @@ pub fn view(account: &Account) -> View {
 
 /// Start a job for `account`. Refused while another job runs.
 pub fn start(kind: JobKind, account: &Account) -> bool {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let mut state = shared();
         if !state.can_start(kind, account) {
@@ -984,7 +1000,7 @@ pub fn start(kind: JobKind, account: &Account) -> bool {
         }
         true
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (kind, account);
         false
@@ -1053,7 +1069,7 @@ pub fn follow_renamed_executable() {
 /// the pool's Agents' next run. Refused while a change runs.
 pub fn set_containers(pool: String, on: bool) -> bool {
     use owner_dashboard::{ContainerProblem, PoolContainers};
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let mut guard = shared();
         let state = &mut *guard;
@@ -1077,14 +1093,14 @@ pub fn set_containers(pool: String, on: bool) -> bool {
         }
         true
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (pool, on, ContainerProblem::Other, PoolContainers::Off);
         false
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn finish_containers(account: &Account, pool: String, result: owner_dashboard::PoolContainers) {
     let mut guard = shared();
     let state = &mut *guard;
@@ -1096,7 +1112,7 @@ fn finish_containers(account: &Account, pool: String, result: owner_dashboard::P
     makepad_widgets::SignalToUI::set_ui_signal();
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn change_containers(account: &Account, pool: &str, on: bool) -> owner_dashboard::PoolContainers {
     use ::hagency::pool_containers::{self, Error, ProbeError};
     use owner_dashboard::{ContainerProblem, PoolContainers};
@@ -1130,7 +1146,7 @@ fn change_containers(account: &Account, pool: &str, on: bool) -> owner_dashboard
 /// Where a turn-on that failed leaves `pool`. A pool that is already chosen
 /// (when it was created, or turned on earlier) stays chosen: its Agents wait,
 /// they do not fall back to the sandbox. Any other pool keeps the sandbox.
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn left_by_failure(daemon_home: &Path, pool: &str, problem: owner_dashboard::ContainerProblem) -> owner_dashboard::PoolContainers {
     use owner_dashboard::PoolContainers;
     match ::hagency::pool_containers::load(daemon_home) {
@@ -1143,11 +1159,11 @@ fn left_by_failure(daemon_home: &Path, pool: &str, problem: owner_dashboard::Con
 /// computer that can run them, once the account's hosting has a home here.
 /// The Hosting page offers each pool's switch on the same computers.
 pub fn containers_offered(account: &Account) -> bool {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         container_home(account).is_some_and(|home| home.is_dir())
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = account;
         false
@@ -1159,11 +1175,11 @@ pub fn containers_offered(account: &Account) -> bool {
 /// result arrives. False when it cannot be kept: the pool is then not
 /// created, since it would run in the sandbox.
 pub fn expect_containers(account: &Account, command: &str) -> bool {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         container_home(account).is_some_and(|home| ::hagency::pool_containers::expect(&home, command).is_ok())
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (account, command);
         false
@@ -1173,13 +1189,13 @@ pub fn expect_containers(account: &Account, command: &str) -> bool {
 /// Whether `pool` is listed as its owner's choice of containers: its Agents
 /// then run in one or do not start.
 pub fn containers_chosen(account: &Account, pool: &str) -> bool {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         container_home(account).is_some_and(|home| {
             matches!(::hagency::pool_containers::load(&home), Ok(Some(setting)) if setting.pools.contains(pool))
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (account, pool);
         false
@@ -1204,7 +1220,7 @@ pub enum CreatedContainers {
 /// is chosen at once, before anything is prepared, and turning on starts in
 /// the background; until that succeeds its Agents do not start.
 pub fn pool_created(account: &Account, command: &str, pool: &str) -> CreatedContainers {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let Some(daemon_home) = container_home(account) else { return CreatedContainers::Unsaved };
         let home = std::env::var_os("HOME").filter(|home| !home.is_empty()).map(PathBuf::from);
@@ -1216,7 +1232,7 @@ pub fn pool_created(account: &Account, command: &str, pool: &str) -> CreatedCont
         }
         created
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         // Named here so that a build without the daemon has a use for them.
         let _ = (account, command, pool, CreatedContainers::Preparing, CreatedContainers::NoRuntime, CreatedContainers::Unsaved);
@@ -1226,7 +1242,7 @@ pub fn pool_created(account: &Account, command: &str, pool: &str) -> CreatedCont
 
 /// Lists the pool `command` created, where the command asked for containers.
 /// `home` is where a Docker-compatible client is looked for.
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn list_created(daemon_home: &Path, home: Option<&Path>, command: &str, pool: &str) -> CreatedContainers {
     match ::hagency::pool_containers::created(daemon_home, command, pool) {
         Ok(false) => CreatedContainers::NotAsked,
@@ -1240,13 +1256,13 @@ fn list_created(daemon_home: &Path, home: Option<&Path>, command: &str, pool: &s
 }
 
 /// How long a new pool's turning on waits for a change that is running.
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const CREATED_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// Turns a newly created, already chosen pool on in the background, after
 /// any change that is running. Whatever comes of it the pool stays chosen;
 /// the Hosting page shows where it stopped and offers to try again.
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn prepare_created(account: Account, pool: String) {
     use owner_dashboard::PoolContainers;
     let _ = std::thread::Builder::new().name("owner-hosting-containers".into()).spawn(move || {
@@ -1274,7 +1290,7 @@ fn prepare_created(account: Account, pool: String) {
     });
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn container_home(account: &Account) -> Option<PathBuf> {
     let base = ::hagency::service::default_daemon_dir().ok()?;
     ::hagency::daemon::accounts::home(&base, &account.origin, &account.owner).ok()
@@ -1284,7 +1300,7 @@ fn container_home(account: &Account) -> Option<PathBuf> {
 /// cannot run containers.
 fn read_containers(account: &Account) -> Option<owner_dashboard::ContainerChoices> {
     use owner_dashboard::{ContainerChoices, PoolContainers};
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let daemon_home = container_home(account)?;
         Some(match ::hagency::pool_containers::load(&daemon_home) {
@@ -1296,7 +1312,7 @@ fn read_containers(account: &Account) -> Option<owner_dashboard::ContainerChoice
             Err(_) => ContainerChoices { unreadable: true, ..Default::default() },
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (account, ContainerChoices::default(), PoolContainers::Off);
         None
@@ -1331,13 +1347,13 @@ fn merged_containers(
 
 /// Cancel the running setup's browser sign-in.
 pub fn cancel() {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some(cancel) = shared().cancel.clone() {
         cancel.cancel();
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
     use ::hagency::daemon::enrollment::Enrollment;
@@ -1915,7 +1931,7 @@ sys.stdin.read()
         assert_eq!(service_at(&plist, &exe), Service::Unknown);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn this_apps_service_still_running_an_earlier_build_is_another_program() {
         let temp = Temp::new();

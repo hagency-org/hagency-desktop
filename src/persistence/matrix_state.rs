@@ -534,12 +534,6 @@ pub async fn restore_session(
 ) -> anyhow::Result<(Client, Option<String>)> {
     restore_session_inner(user_id, true).await
 }
-#[cfg(any(target_os = "ios", target_os = "android"))]
-pub(crate) async fn restore_session_for_login(
-    user_id: OwnedUserId,
-) -> anyhow::Result<(Client, Option<String>)> {
-    restore_session_inner(Some(user_id), false).await
-}
 async fn restore_session_inner(
     user_id: Option<OwnedUserId>,
     callbacks: bool,
@@ -627,7 +621,6 @@ async fn restore_session_inner(
     super::credential_state::claim_restoration(&client, &session_file_path(&user_id)).await?;
     // Restore the Matrix user session.
     client.restore_session(user_session.into_sdk()).await?;
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     super::credential_state::capture_restored_target(&client).await?;
     save_latest_user_id(&user_id).await?;
     if callbacks {

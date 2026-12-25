@@ -14,7 +14,8 @@
 //! 3. otherwise `~/.hagency-owner-resources/owners/<key>`, registered.
 //!
 //! Desktop and the owner daemon resolve roots only through this registry.
-//! Unix only: other platforms keep the caller's in-process root unchanged.
+//! Desktop Unix (macOS / Linux) only: mobile sandboxes and other platforms keep
+//! the caller's in-process root unchanged.
 use std::path::{Path, PathBuf};
 
 /// Directory of root records inside the registry base.
@@ -159,7 +160,10 @@ impl OwnerRoots {
         return Err(RootError::Unavailable);
         #[cfg(not(test))]
         {
-            let home = hagency_platform::owner_home().map_err(|_| RootError::Unavailable)?;
+            let home = hagency_platform::owner_home().map_err(|err| match err.kind() {
+                std::io::ErrorKind::Unsupported => RootError::Unsupported,
+                _ => RootError::Unavailable,
+            })?;
             Ok(Self {
                 base: home.join(".hagency-owner-resources"),
             })
@@ -180,7 +184,7 @@ impl OwnerRoots {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod unix {
     use super::*;
     use serde::{Deserialize, Serialize};
@@ -242,12 +246,7 @@ mod unix {
 
     /// Place `from` at `to` only if `to` does not exist, atomically.
     fn place_new(from: &Path, to: &Path) -> std::io::Result<()> {
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "linux",
-            target_os = "android"
-        ))]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             use rustix::{
                 fs::{CWD, RenameFlags, renameat_with},
@@ -391,7 +390,7 @@ mod unix {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 impl OwnerRoots {
     /// No registry on this platform yet.
     pub fn lookup(&self, origin: &str, owner: &str) -> Result<Option<PathBuf>, RootError> {
@@ -413,7 +412,7 @@ impl OwnerRoots {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
 

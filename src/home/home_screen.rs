@@ -4,6 +4,7 @@ use super::back_swipe::BackSwipe;
 
 use crate::{
     app::{AppState, AppStateAction, SelectedRoom},
+    hagency::ui::{HagencyAction, HagencyPanelWidgetRefExt},
     home::{
         main_desktop_ui::MainDesktopUIWidgetExt,
         mobile_chat_info::MobileChatInfoWidgetRefExt,
@@ -39,7 +40,7 @@ script_mod! {
     // and places its own screen widget inside the body.
     mod.widgets.RobrixStackNavigationView = StackNavigationView {
         width: Fill, height: Fill
-        draw_bg.color: (COLOR_PRIMARY)
+        draw_bg +: {color: instance((COLOR_PRIMARY))}
         header +: {
             height: (mod.widgets.STACK_VIEW_HEADER_HEIGHT),
             padding: 0
@@ -47,7 +48,7 @@ script_mod! {
 
             show_bg: true
             draw_bg +: {
-                color: mod.widgets.RINX_PAGE
+                color: instance(mod.widgets.RINX_PAGE)
                 pixel: fn() {return self.color}
             }
 
@@ -185,6 +186,20 @@ script_mod! {
                         desktop_ui := mod.widgets.MainDesktopUI {}
                     }
 
+                    agents_page := RoundedView {
+                        width: Fill, height: Fill
+                        margin: Inset{top: 3, left: 1, right: 0, bottom: 0}
+                        show_bg: true,
+                        draw_bg +: {
+                            color: (COLOR_PRIMARY)
+                            border_radius: 4.0
+                        }
+
+                        AccountCachedWidget {
+                            mobile_hagency_panel := mod.widgets.HagencyPanel {standalone_tabs: true}
+                        }
+                    }
+
                     contacts_page := MobileHub {kind: 0}
                     discover_page := MobileHub {kind: 1}
                     me_page := MobileHub {kind: 2}
@@ -234,7 +249,7 @@ script_mod! {
                 flow: Overlay
 
                 show_bg: true
-                draw_bg.color: (COLOR_PRIMARY)
+                draw_bg +: {color: instance((COLOR_PRIMARY))}
 
                 view_stack := StackNavigation {
                     root_view +: {
@@ -260,6 +275,14 @@ script_mod! {
                                 flow: Down
 
                                 mod.widgets.RoomsSideBar {}
+                            }
+
+                            agents_page := View {
+                                width: Fill, height: Fill
+
+                                AccountCachedWidget {
+                                    mobile_hagency_panel := mod.widgets.HagencyPanel {standalone_tabs: true}
+                                }
                             }
 
                             contacts_page := MobileHub {kind: 0}
@@ -310,7 +333,7 @@ script_mod! {
                             body +: {
                                 room_screen := mod.widgets.RoomScreen {
                                     room_screen_wrapper +: {
-                                        draw_bg.color: mod.widgets.RINX_PAGE
+                                        draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
                                         room_columns +: {
                                             chat_center +: {
                                                 timeline_and_input_bar +: {
@@ -640,6 +663,34 @@ impl Widget for HomeScreen {
                         }
                     }
                 }
+                if let Some(hagency_action) = action.downcast_ref::<HagencyAction>()
+                    && !effective_is_desktop(cx)
+                    && !matches!(hagency_action, HagencyAction::NewProject)
+                {
+                    if matches!(hagency_action, HagencyAction::Close) {
+                        if app_state.selected_tab == SelectedTab::Agents {
+                            let target = if self.previous_selection == SelectedTab::Agents {
+                                SelectedTab::Home
+                            } else {
+                                self.previous_selection.clone()
+                            };
+                            self.switch_to_tab(cx, app_state, target);
+                        }
+                    } else {
+                        if self.mobile_chat_info.is_some() || app_state.selected_room.is_some() {
+                            if let Some(room) = app_state.selected_room.take() {
+                                room.close_thread_timeline(cx);
+                            }
+                            self.clear_mobile_navigation_state(cx);
+                        }
+                        self.view.mini_apps_side_region(cx, ids!(mini_apps_side)).reveal_chat(cx);
+                        self.switch_to_tab(cx, app_state, SelectedTab::Agents);
+                        if let Some(page) = self.update_active_page_from_selection(cx, app_state) {
+                            page.hagency_panel(cx, ids!(mobile_hagency_panel)).action(cx, hagency_action);
+                        }
+                        self.view.redraw(cx);
+                    }
+                }
                 if matches!(action.downcast_ref(), Some(NavigationBarAction::GoToTab(_) | NavigationBarAction::GoToHome | NavigationBarAction::GoToAddRoom | NavigationBarAction::GoToSpace { .. } | NavigationBarAction::OpenSettings | NavigationBarAction::OpenOwnProfile)) || matches!(action.downcast_ref(), Some(crate::logout::logout_confirm_modal::LogoutAction::ClearAppState { .. })) {
                     self.pending_new_chat = false;
                 }
@@ -854,7 +905,7 @@ impl Widget for HomeScreen {
         // the PageFlip widget will have been reset to its default,
         // so we must re-set it to the correct page based on `app_state.selected_tab`.
         self.update_active_page_from_selection(cx, app_state);
-        let show_tabs = matches!(app_state.selected_tab, SelectedTab::Home | SelectedTab::Contacts | SelectedTab::Discover | SelectedTab::Me | SelectedTab::Space {..})
+        let show_tabs = matches!(app_state.selected_tab, SelectedTab::Home | SelectedTab::Agents | SelectedTab::Contacts | SelectedTab::Discover | SelectedTab::Me | SelectedTab::Space {..})
             && !(app_state.selected_tab == SelectedTab::Contacts && self.mobile_detail_open);
         self.view.view(cx, ids!(mobile_navigation)).set_visible(cx, show_tabs);
         let desktop_nav_rail = self.view.widget(cx, ids!(Desktop.desktop_nav_rail));
@@ -926,6 +977,10 @@ impl HomeScreen {
                 .unwrap_or(ROOMS_DEFAULT)
         };
         let covers = side.prepare(cx, size.x - rail - inset, rooms, desktop, saved_width);
+        let allow_pop_out = desktop && crate::hagency::ui::SUPPORTS_LOCAL_HOSTING;
+        self.view
+            .widget(cx, ids!(mini_apps_side.frame.header.pop_out))
+            .set_visible(cx, allow_pop_out);
         // Only the desktop page beside the left bar gives way to an overlay;
         // an unswitched Mobile variant this frame is never touched.
         let mut page = self.view.widget(cx, ids!(Desktop.home_screen_page_flip));
@@ -1068,20 +1123,29 @@ impl HomeScreen {
         cx: &mut Cx,
         app_state: &mut AppState,
     ) -> Option<WidgetRef> {
-        self.view
+        let page = self.view
             .page_flip(cx, ids!(home_screen_page_flip))
             .set_active_page(
                 cx,
                 match app_state.selected_tab {
                     SelectedTab::Space { .. }
                     | SelectedTab::Home => id!(home_page),
+                    SelectedTab::Agents => id!(agents_page),
                     SelectedTab::Contacts => id!(contacts_page),
                     SelectedTab::Discover => id!(discover_page),
                     SelectedTab::Me => id!(me_page),
                     SelectedTab::Settings => id!(settings_page),
                     SelectedTab::AddRoom => id!(add_room_page),
                 },
-            )
+            );
+        if app_state.selected_tab == SelectedTab::Agents
+            && let Some(agents_page) = page.as_ref()
+        {
+            agents_page
+                .hagency_panel(cx, ids!(mobile_hagency_panel))
+                .ensure_open_default(cx);
+        }
+        page
     }
 
     /// Populates a `StackNavigationView` with the given room/screen's info.
@@ -1645,6 +1709,40 @@ pub(crate) mod responsive_layout_tests {
         let dock_state = home.view.dock(&cx, ids!(dock)).clone_state().unwrap();
         assert!(dock_state.contains_key(&id!(rooms_sidebar_tabs)));
     }
+
+    #[test]
+    fn mobile_agents_tab_and_hagency_actions_open_full_screen_in_narrow_pane() {
+        use crate::shared::navigation_bar_button::NavigationBarButtonAction;
+        let width = 390.0;
+        let (mut cx, mut home, mut state) = home();
+        cx.display_context.screen_size = dvec2(width, 844.0);
+        draw_pane(&mut cx, &mut home, &mut state, width);
+        assert_layout(&mut cx, &home, false);
+
+        // Tap the new mobile bottom Agents tab.
+        let agents_uid = home.view.widget(&mut cx, ids!(agents_tab)).widget_uid();
+        let clicked = cx.capture_actions(|cx| cx.widget_action(agents_uid, NavigationBarButtonAction::Clicked));
+        let follow = cx.capture_actions(|cx| home.handle_event(cx, &Event::Actions(clicked), &mut Scope::with_data(&mut state)));
+        if !follow.is_empty() {
+            home.handle_event(&mut cx, &Event::Actions(follow), &mut Scope::with_data(&mut state));
+        }
+        draw_pane(&mut cx, &mut home, &mut state, width);
+        assert_eq!(state.selected_tab, SelectedTab::Agents);
+        assert!(home.view.view(&mut cx, ids!(mobile_navigation)).visible());
+        let panel_rect = home.view.widget(&mut cx, ids!(mobile_hagency_panel)).area().rect(&cx);
+        assert!(panel_rect.size.x > 0.0 && panel_rect.pos.x + panel_rect.size.x <= width + 0.5, "mobile HagencyPanel fits 390pt screen: {panel_rect:?}");
+
+        // Emitting HagencyAction from another mobile tab switches cleanly to SelectedTab::Agents.
+        state.selected_tab = SelectedTab::Home;
+        draw_pane(&mut cx, &mut home, &mut state, width);
+        let actions = cx.capture_actions(|cx| cx.action(HagencyAction::OpenProjects));
+        let follow = cx.capture_actions(|cx| home.handle_event(cx, &Event::Actions(actions), &mut Scope::with_data(&mut state)));
+        if !follow.is_empty() {
+            home.handle_event(&mut cx, &Event::Actions(follow), &mut Scope::with_data(&mut state));
+        }
+        draw_pane(&mut cx, &mut home, &mut state, width);
+        assert_eq!(state.selected_tab, SelectedTab::Agents);
+    }
 }
 
 /// The docked mini-apps region beside the chat, in the desktop UI drawn offscreen.
@@ -1969,6 +2067,10 @@ mod mini_apps_side_tests {
         assert!(rail.size.x > 0.0);
         assert!((over.pos.x - (rail.pos.x + rail.size.x)).abs() < 1.0 && (over.pos.x + over.size.x - width).abs() < 1.0, "{over:?}");
         assert!(home.view.widget(&mut cx, ids!(mini_apps_side.frame.header.back)).visible());
+        assert_eq!(
+            home.view.widget(&mut cx, ids!(mini_apps_side.frame.header.pop_out)).visible(),
+            crate::hagency::ui::SUPPORTS_LOCAL_HOSTING
+        );
         assert!(!home.view.widget(&mut cx, ids!(mini_apps_side.handle)).visible());
 
         // Back returns to the chat; the tab keeps running and comes back on reopening.
@@ -2009,6 +2111,7 @@ mod mini_apps_side_tests {
         let over = rect(&mut cx, &home, ids!(mini_apps_side));
         assert!(over.pos.x.abs() < 1.0 && (over.size.x - width).abs() < 1.0 && (over.size.y - HEIGHT).abs() < 1.0, "{over:?}");
         assert!(home.view.widget(&mut cx, ids!(mini_apps_side.frame.header.back)).visible());
+        assert!(!home.view.widget(&mut cx, ids!(mini_apps_side.frame.header.pop_out)).visible(), "mobile layout hides Pop out");
         let back = home.view.widget(&mut cx, ids!(mini_apps_side.frame.header.back)).widget_uid();
         click(&mut cx, &mut home, &mut state, back);
         frame(&mut cx, &mut home, &mut state, width);

@@ -3,7 +3,7 @@ use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-#[cfg(all(unix, feature = "resource-adoption"))]
+#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "resource-adoption"))]
 #[path = "daemon_handoff_tests.rs"]
 mod daemon_handoff_tests;
 

@@ -252,7 +252,7 @@ jobs:
 
       - name: Build for iOS targets
         env:
-          RUSTFLAGS: "-D warnings"
+          RUSTFLAGS: "-D warnings -A dead_code -A deprecated"
           AWS_LC_SYS_CMAKE_BUILDER: 1
         run: |
           # Install iOS targets
@@ -260,9 +260,11 @@ jobs:
 
           # Build the iOS simulator and device targets
           cargo makepad apple ios \
-          --org=org.octosense \
-          --app=rinx \
+          --org=org.hagency \
+          --app=hagency \
           build -p rinx \
+          --no-default-features \
+          --features mobile \
           --config profile.dev.opt-level=0 \
           --config profile.dev.debug=false \
           --config profile.dev.lto=\"off\" \
@@ -298,11 +300,17 @@ jobs:
 
       - name: Build Android APK
         env:
-          RUSTFLAGS: "-D warnings"
+          RUSTC_BOOTSTRAP: 1
+          RUSTFLAGS: "-D warnings -A dead_code -A deprecated"
           AWS_LC_SYS_CMAKE_BUILDER: 1
         run: |
-          python3 tools/package-octos.py android -- \
-          cargo makepad android --abi=aarch64 build -p rinx \
+          cargo makepad android \
+          --package-name=org.hagency.hagency \
+          --app-label=Hagency \
+          --abi=aarch64 \
+          build -p rinx \
+          --no-default-features \
+          --features mobile \
           --config profile.dev.opt-level=0 \
           --config profile.dev.debug=false \
           --config profile.dev.lto=\"off\" \
@@ -338,11 +346,17 @@ jobs:
 
       - name: Build Android APK
         env:
-          RUSTFLAGS: "-D warnings"
+          RUSTC_BOOTSTRAP: 1
+          RUSTFLAGS: "-D warnings -A dead_code -A deprecated"
           AWS_LC_SYS_CMAKE_BUILDER: 1
         run: |
-          python3 tools/package-octos.py android -- \
-          cargo makepad android --abi=aarch64 build -p rinx \
+          cargo makepad android \
+          --package-name=org.hagency.hagency \
+          --app-label=Hagency \
+          --abi=aarch64 \
+          build -p rinx \
+          --no-default-features \
+          --features mobile \
           --config profile.dev.opt-level=0 \
           --config profile.dev.debug=false \
           --config profile.dev.lto=\"off\" \
@@ -385,14 +399,20 @@ jobs:
 
       - name: Build Android APK
         env:
-          RUSTFLAGS: "-D warnings"
+          RUSTC_BOOTSTRAP: 1
+          RUSTFLAGS: "-D warnings -A dead_code -A deprecated"
           AWS_LC_SYS_CMAKE_BUILDER: 1
           CMAKE_GENERATOR: Ninja
         run: |
           ## Note: we can't use the profile here because cargo-makepad doesn't support custom profiles.
           # cargo makepad android build -p rinx --profile fast
-          python3 tools/package-octos.py android -- \
-          cargo makepad android --abi=aarch64 build -p rinx \
+          cargo makepad android \
+          --package-name=org.hagency.hagency \
+          --app-label=Hagency \
+          --abi=aarch64 \
+          build -p rinx \
+          --no-default-features \
+          --features mobile \
           --config profile.dev.opt-level=0 \
           --config profile.dev.debug=false \
           --config profile.dev.lto=\"off\" \

@@ -194,8 +194,8 @@ mod account_overlay {
                 new_room_modal := Modal {can_dismiss: false content := NewRoomDialog {}}
                 hagency_management_modal := Modal {can_dismiss: false content := SolidView {
                     width: Fill height: Fill flow: Down
-                    padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(MODAL_CAPTION_PADDING) left: 0 right: 0 bottom: 0}
-                    draw_bg.color: mod.widgets.RINX_PAGE
+                    padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(MODAL_CAPTION_PADDING) left: mod.widgets.SAFE_INSET_PAD_LEFT right: mod.widgets.SAFE_INSET_PAD_RIGHT bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM}
+                    draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
                     close := RinxBackButton {margin: Inset{left: 16 top: 8}}
                     management := HagencyPanel {}
                 }}
@@ -228,7 +228,13 @@ mod account_overlay {
 
                 article_app_modal := Modal {can_dismiss: false content := ArticlePanel {}}
                 octoscript_apps_modal := Modal {can_dismiss: false content := MiniAppsPanel {
-                    padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(MODAL_CAPTION_PADDING) + 12 right: 20 bottom: 20 left: 20}
+                    modal_host: true
+                    padding: Inset{
+                        top: mod.widgets.SAFE_INSET_PAD_TOP + #(MODAL_CAPTION_PADDING) + 12
+                        right: mod.widgets.SAFE_INSET_PAD_RIGHT + 20
+                        bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 20
+                        left: mod.widgets.SAFE_INSET_PAD_LEFT + 20
+                    }
                 }}
                 // The assistant's read and send requests: answered only here.
                 assistant_sheet_modal := Modal {can_dismiss: false content := AssistantSheet {}}
@@ -270,9 +276,9 @@ script_mod! {
                 window.inner_size: vec2(1280, 800)
                 window.title: "Hagency"
                 window.caption_bar_height_override: 36.0
-                pass.clear_color: #FFFFFF00
+                pass +: {clear_color: mod.widgets.RINX_PAGE}
                 caption_bar +: {
-                    draw_bg.color: mod.widgets.RINX_PAGE
+                    draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
                     caption_label +: {
                         flow: Overlay
                         align: Align{x: 0.0, y: 0.5}
@@ -306,6 +312,8 @@ script_mod! {
                 }
 
                 body +: {
+                    show_bg: true
+                    draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
                     // Only the top part of safe area inset padding is applied here,
                     // since we don't have any bar or anything on the top.
                     // The other sides are handled by widgets that might draw in those areas,
@@ -325,7 +333,13 @@ script_mod! {
     }
 }
 
-#[cfg(feature = "standalone")]
+// iOS 18+ / 27 ships `PingFangUI.ttc` with proprietary `hvgl` outlines that
+// `ttf-parser` cannot extract on iOS (`makepad_font_core`'s CoreText outline
+// extractor is macOS-only), so bundle `FontSet::International` on iOS to ensure
+// Chinese (`LXGWWenKai`) and Emoji (`NotoColorEmoji`) render cleanly.
+#[cfg(all(feature = "standalone", target_os = "ios"))]
+app_main!(App, font_set: International);
+#[cfg(all(feature = "standalone", not(target_os = "ios")))]
 app_main!(App);
 
 #[derive(Script)]
@@ -445,10 +459,12 @@ impl MatchEvent for App {
         // Run-status lines this desktop's hosted Agents post follow the UI language.
         ::hagency::agent_run_controls::set_status_text(crate::home::agent_run_card::status_label);
         init_tracing();
-        // An update may have left the hosting service at this app's former executable.
-        let _ = std::thread::Builder::new()
-            .name("owner-hosting-service".into())
-            .spawn(crate::hagency::hosting::follow_renamed_executable);
+        if crate::hagency::ui::SUPPORTS_LOCAL_HOSTING {
+            // An update may have left the hosting service at this app's former executable.
+            let _ = std::thread::Builder::new()
+                .name("owner-hosting-service".into())
+                .spawn(crate::hagency::hosting::follow_renamed_executable);
+        }
 
         // On iOS (and potentially other devices), there is a very low limit
         // (albeit a soft limit) on max file descriptors, as little as 256.
@@ -859,6 +875,11 @@ impl MatchEvent for App {
             }
 
             if let Some(action) = action.downcast_ref::<crate::hagency::create_agent::CreateAgentAction>() {
+                if !crate::hagency::ui::SUPPORTS_LOCAL_HOSTING
+                    && matches!(action, crate::hagency::create_agent::CreateAgentAction::Open)
+                {
+                    continue;
+                }
                 use crate::hagency::create_agent::CreateAgentDialogWidgetRefExt;
                 let modal = self.ui.modal(cx, ids!(create_agent_modal));
                 self.ui.create_agent_dialog(cx, ids!(create_agent_modal.content)).action(cx, modal, action);
@@ -973,6 +994,12 @@ impl MatchEvent for App {
             if let Some(action) = action.downcast_ref::<crate::hagency::ui::HagencyAction>() {
                 if matches!(action,HagencyAction::NewProject) {
                     cx.action(SpaceManagementAction::Open{parent:None});continue;
+                }
+                // In mobile layout while signed in, HomeScreen switches directly to the full-screen Agents tab.
+                if !crate::home::home_screen::effective_is_desktop(cx) && self.app_state.logged_in {
+                    self.ui.hagency_panel(cx, ids!(hagency_management_modal.content.management)).action(cx, &HagencyAction::Close);
+                    self.ui.modal(cx, ids!(hagency_management_modal)).close(cx);
+                    continue;
                 }
                 // Management opens beside chat; it never replaces the chat dock.
                 if self.docks_mini_apps() {
@@ -1556,6 +1583,12 @@ impl App {
 
     /// Moves every tab, still running, into the workspace window.
     fn pop_out_mini_app(&mut self, cx: &mut Cx) {
+        if !self.docks_mini_apps()
+            || !crate::hagency::ui::SUPPORTS_LOCAL_HOSTING
+            || !crate::home::home_screen::effective_is_desktop(cx)
+        {
+            return;
+        }
         let side = self.ui.mini_apps_side_region(cx, ids!(mini_apps_side));
         let Some(workspace) = side.take_workspace(cx) else { return };
         self.ui.mini_apps_window_host(cx, ids!(mini_apps_window_host)).adopt_workspace(cx, workspace);
@@ -1837,6 +1870,8 @@ impl AppMain for App {
         makepad_widgets::widgets_mod(vm);
         makepad_widgets::desktop_style::apply_widgets(vm);
         register_widgets(vm);
+        #[cfg(target_os = "android")]
+        crate::theme::sync_android_system_bars(vm);
         self::script_mod(vm)
     }
 
@@ -2089,15 +2124,9 @@ impl AppMain for App {
             self.sync_caption_controls(cx);
         }
         self.handle_lifecycle_event(cx, event);
-        // Back that nothing in Rinx took is at the root of its navigation. A
-        // host decides what that means; standalone on Android, Makepad's view
-        // has swallowed the key, so Rinx's Android extension backgrounds the
-        // app as Android does for a root activity.
-        #[cfg(target_os = "android")]
-        if !self.embedded && matches!(event, Event::BackPressed { handled } if !handled.get()) {
-            cx.android_integration("rinx.back", "");
-        }
-
+        // Note: on Android, JIT-line Makepad HAL automatically forwards any
+        // unhandled `Event::BackPressed` (`!handled.get()`) to
+        // `MakepadActivity.onBackUnhandled()`, backgrounding the root activity.
     }
 }
 
@@ -2129,6 +2158,11 @@ impl App {
     /// full-screen modal, which the host keeps within Rinx's pane.
     #[allow(unused_variables)]
     fn hosted_window(&mut self, cx: &mut Cx, window: HostedWindow) -> Option<WidgetRef> {
+        if !crate::home::home_screen::effective_is_desktop(cx)
+            || !crate::hagency::ui::SUPPORTS_LOCAL_HOSTING
+        {
+            return None;
+        }
         #[cfg(feature = "octosense-module")]
         {
             // The host knows whether it has windows (a desktop shell) or shows
@@ -3942,6 +3976,7 @@ mod back_navigation_tests {
         let cases: &[(&[LiveId], &[LiveId], Vec2d, &str)] = &[
             (ids!(octoscript_apps_modal), ids!(octoscript_apps_modal.content.header.close), dvec2(900.0, 720.0), "MiniAppsPanel back"),
             (ids!(hagency_management_modal), ids!(hagency_management_modal.content.close), dvec2(900.0, 720.0), "HagencyPanel modal back"),
+            (ids!(hagency_management_modal), ids!(hagency_management_modal.content.close), dvec2(390.0, 760.0), "HagencyPanel modal back (mobile narrow)"),
             (ids!(theme_studio_modal), ids!(theme_studio_modal.content.header.studio_close), dvec2(880.0, 720.0), "ThemeStudio close"),
             (ids!(work_review_modal), ids!(work_review_modal.content.close), dvec2(680.0, 680.0), "WorkReview close"),
             (ids!(space_management_modal), ids!(space_management_modal.content.navigation.close), dvec2(1000.0, 720.0), "SpaceManagement cancel"),
@@ -3974,6 +4009,33 @@ mod back_navigation_tests {
             );
             modal.close(&mut cx);
         }
+    }
+
+    #[test]
+    fn mobile_mode_routes_hagency_in_page_and_blocks_pop_out_window() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut app = embedded_app(&mut cx);
+        app.embedded = false;
+        app.app_state.logged_in = true;
+        crate::home::home_screen::set_effective_is_desktop_for_test(&mut cx, Some(false));
+
+        // Signed-in mobile HagencyAction is delegated to HomeScreen's Agents tab rather than opening a covering modal.
+        let management = app.ui.modal(&mut cx, ids!(hagency_management_modal));
+        management.open(&mut cx);
+        let actions: ActionsBuf = vec![Box::new(HagencyAction::OpenAgents)];
+        app.handle_actions(&mut cx, &actions);
+        assert!(!management.is_open(), "mobile HagencyAction must not leave desktop management modal covering the bottom bar");
+
+        // Mobile mode refuses to pop out docked tabs into a separate window.
+        let side = app.ui.mini_apps_side_region(&mut cx, ids!(mini_apps_side));
+        side.open(&mut cx, &MiniAppsAction::Open);
+        assert_eq!(side.tabs().len(), 1);
+        let pop_actions: ActionsBuf = vec![Box::new(crate::miniapps::side::MiniAppsSideAction::PopOut)];
+        app.handle_actions(&mut cx, &pop_actions);
+        assert_eq!(side.tabs().len(), 1, "mobile mode must keep mini-app tabs inside the main window");
+        assert!(!app.ui.mini_apps_window_host(&mut cx, ids!(mini_apps_window_host)).is_open());
+
+        crate::home::home_screen::set_effective_is_desktop_for_test(&mut cx, None);
     }
 }
 

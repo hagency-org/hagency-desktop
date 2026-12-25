@@ -20,6 +20,7 @@ script_mod! {
 
         width: Fill,
         height: (mod.widgets.ROOM_FILTER_HEIGHT),
+        flow: Flow.Right{wrap: false, row_align: RowAlign.Top},
 
         show_bg: true,
         draw_bg +: {
@@ -33,7 +34,7 @@ script_mod! {
 
         padding: Inset{top: 3, bottom: 3, left: 10, right: 4.5}
         margin: 0
-        spacing: 4,
+        spacing: 6,
         align: Align{x: 0.0, y: 0.5},
 
         Icon {
@@ -47,8 +48,9 @@ script_mod! {
         input := RobrixTextInput {
             width: Fill,
             height: Fit,
+            min_height: 0,
             flow: Flow.Right { wrap: false },
-            padding: 5
+            padding: Inset{top: 4, bottom: 4, left: 4, right: 4}
             
             empty_text: #(crate::i18n::tr("Filter rooms & spaces...")) i18n_empty_text: "Filter rooms & spaces..."
             autocapitalize: None,

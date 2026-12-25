@@ -303,6 +303,7 @@ script_mod! {
     // A text input widget styled for Rinx.
     mod.widgets.RobrixTextInput = TextInput {
         width: Fill, height: Fit
+        min_height: 0
         flow: Flow.Right{wrap: true},
         align: Align{y: 0.5}
         margin: 0,

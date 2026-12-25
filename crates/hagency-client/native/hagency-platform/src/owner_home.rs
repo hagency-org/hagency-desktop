@@ -2,7 +2,7 @@
 #[cfg(not(windows))]
 use std::{io, path::PathBuf};
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn owner_home() -> io::Result<PathBuf> {
     use std::{
         ffi::CStr,
@@ -53,12 +53,26 @@ pub fn owner_home() -> io::Result<PathBuf> {
     }
 }
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub fn owner_home() -> io::Result<PathBuf> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "mobile sandboxes have no OS account home; use app_data_dir",
+    ))
+}
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub use windows::{current_user_profile_dir, owner_home};
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "ios",
+    target_os = "android",
+    windows,
+)))]
 pub fn owner_home() -> io::Result<PathBuf> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -66,7 +80,7 @@ pub fn owner_home() -> io::Result<PathBuf> {
     ))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     #[test]
     fn owner_home_override_child() {

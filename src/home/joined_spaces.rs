@@ -72,7 +72,7 @@ script_mod! {
                     }
                     unread := UnreadBadge {}
                 }
-                SolidView {width: Fill height: 0.5 margin: Inset{left: 48} draw_bg.color: mod.widgets.RINX_BORDER}
+                SolidView {width: Fill height: 0.5 margin: Inset{left: 48} draw_bg +: {color: instance(mod.widgets.RINX_BORDER)}}
             }
             Browse := View {
                 width: Fill height: 42 flow: Down

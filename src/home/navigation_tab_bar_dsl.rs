@@ -130,7 +130,7 @@ script_mod! {
 
     mod.widgets.Separator = LineH {
         margin: Inset{top: (SPACE_SM), bottom: (SPACE_SM), left: (SPACE_MD), right: (SPACE_MD)}
-        draw_bg.color: (RBX_NAV_DIVIDER)
+        draw_bg +: {color: instance((RBX_NAV_DIVIDER))}
     }
 
     mod.widgets.MobileTabButton = NavigationBarButton {
@@ -163,7 +163,7 @@ script_mod! {
             height: Fill
 
             show_bg: true
-            draw_bg.color: (RBX_NAV_BG)
+            draw_bg +: {color: instance((RBX_NAV_BG))}
 
             // Two primary items, Chats and Agents (the Buzz-style rail, UX item A1).
             AccountCachedWidget {
@@ -230,11 +230,19 @@ script_mod! {
         Mobile := SolidView {
             new_batch: true flow: Right align: Align{y: 0.5}
             width: Fill height: (56 + mod.widgets.SAFE_INSET_PAD_BOTTOM)
-            padding: Inset{bottom: (mod.widgets.SAFE_INSET_PAD_BOTTOM)}
-            draw_bg.color: mod.widgets.RINX_PAGE
+            padding: Inset{
+                left: (mod.widgets.SAFE_INSET_PAD_LEFT),
+                right: (mod.widgets.SAFE_INSET_PAD_RIGHT),
+                bottom: (mod.widgets.SAFE_INSET_PAD_BOTTOM),
+            }
+            draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
             chats_tab := mod.widgets.MobileTabButton {
                 icon.draw_icon.svg: crate_resource("self://resources/icons/double_chat.svg")
                 label.text: #(crate::i18n::tr("Chats")) label.i18n_text: "Chats"
+            }
+            agents_tab := mod.widgets.MobileTabButton {
+                icon.draw_icon.svg: ICON_ROBOT
+                label.text: #(crate::i18n::tr("Agents")) label.i18n_text: "Agents"
             }
             contacts_tab := mod.widgets.MobileTabButton {icon.draw_icon.svg: ICON_PEOPLE label.text: #(crate::i18n::tr("Contacts")) label.i18n_text: "Contacts"}
             discover_tab := mod.widgets.MobileTabButton {icon.draw_icon.svg: ICON_GLOBE label.text: #(crate::i18n::tr("Discover")) label.i18n_text: "Discover"}

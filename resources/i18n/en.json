@@ -3937,5 +3937,10 @@
   "Check that Claude Code, Codex, Octos or Antigravity is installed and can run on this Mac.": "Check that Claude Code, Codex, Octos or Antigravity is installed and can run on this Mac.",
   "No Claude Code, Codex, Octos or Antigravity login found": "No Claude Code, Codex, Octos or Antigravity login found",
   "Sign in on this Mac first: run `claude login`, `codex login`, `octos init` or `agy login` in a terminal, then reopen this dialog.": "Sign in on this Mac first: run `claude login`, `codex login`, `octos init` or `agy login` in a terminal, then reopen this dialog.",
-  "Sign in to Claude Code, Codex, Octos or Antigravity on this Mac, then try again.": "Sign in to Claude Code, Codex, Octos or Antigravity on this Mac, then try again."
+  "Sign in to Claude Code, Codex, Octos or Antigravity on this Mac, then try again.": "Sign in to Claude Code, Codex, Octos or Antigravity on this Mac, then try again.",
+  "Resource pools": "Resource pools",
+  "{count} pending approvals": "{count} pending approvals",
+  "No remote Agents yet. Mention a shared Agent in a project Room, or manage Agents running on your desktop devices here.": "No remote Agents yet. Mention a shared Agent in a project Room, or manage Agents running on your desktop devices here.",
+  "Runs on an execution device under your account. Open details to manage rooms and limits.": "Runs on an execution device under your account. Open details to manage rooms and limits.",
+  "Not assigned to an execution device yet.": "Not assigned to an execution device yet."
 }

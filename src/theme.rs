@@ -450,6 +450,8 @@ pub fn script_mod(vm: &mut ScriptVm) {
     let accent_hover = mix(s.accent, away, 0.08);
     let accent_down = mix(s.accent, away, 0.16);
     let dark = luminance(s.page) < 0.5;
+    #[cfg(target_os = "ios")]
+    crate::ios_scene::sync_user_interface_style(dark);
     // An anchoring navigation surface derived from the active theme, so
     // custom palettes and host-owned themes retain authority over its colors.
     let nav_bg = if dark { s.page } else { mix(s.ink, s.accent, 0.12) };
@@ -535,6 +537,29 @@ pub(crate) fn reapply_controls(vm: &mut ScriptVm) {
     controls::script_mod(vm);
 }
 
+// The pinned Android HAL only forwards APP_BACKGROUND, not STATUS_BAR_DARK_ICONS.
+// Use the Activity's UI-thread setter on standalone startup and theme reapply.
+// Embedded widgets and mini app VMs must not change the host window's bars.
+#[cfg(target_os = "android")]
+pub(crate) fn sync_android_system_bars(vm: &mut ScriptVm) {
+    let dark_icons = luminance(snapshot_for_vm(vm).page) >= 0.5;
+    let result = robius_android_env::with_activity(|env, activity| {
+        let call = env.call_method(
+            activity,
+            "setSystemBarAppearance",
+            "(Z)V",
+            &[jni::objects::JValue::Bool(dark_icons.into())],
+        );
+        if call.is_err() && env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        call.map(|_| ())
+    });
+    if !matches!(result, Ok(Ok(()))) {
+        makepad_widgets::warning!("Could not set Android system bar appearance: {result:?}");
+    }
+}
+
 fn luminance(c: Vec4f) -> f32 {
     let linear = |v: f32| {
         if v <= 0.04045 {
@@ -566,6 +591,7 @@ mod controls {
         // Keep these on the canonical prototypes here rather than re-wrapping in
         // another module so spreads like `RinxKeyButton` still copy `draw_bg`.
         mod.widgets.RinxFocusButton = Button {
+            min_height: 0
             flow: Flow.Right{wrap: false, row_align: RowAlign.Top}
             align: Align{x: 0.5, y: 0.5}
             draw_bg +: {

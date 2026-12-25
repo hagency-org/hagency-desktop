@@ -41,6 +41,8 @@ pub mod app;
 mod sdk_log_noise;
 #[cfg(target_os = "macos")]
 pub mod macos_dev_output;
+#[cfg(target_os = "ios")]
+pub mod ios_scene;
 mod window_title;
 pub mod dock_serde;
 pub mod jit_compat;

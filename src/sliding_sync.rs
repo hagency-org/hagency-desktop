@@ -353,10 +353,7 @@ async fn build_client(
     let db_path = data_dir.join(&db_subfolder_name);
     log!("Building new client with db at: {}", db_path.display());
 
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let fresh = persistence::credential_state::create_fresh_database(db_path.clone()).await?;
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    tokio::fs::create_dir(&db_path).await?;
 
     // Generate a random passphrase.
     let passphrase: String = {
@@ -386,14 +383,10 @@ async fn build_client(
         db_path: PathBuf::from(db_subfolder_name),
         passphrase,
     };
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     persistence::credential_state::register_fresh_client(&client, metadata.clone(), fresh).await?;
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    persistence::credential_state::register_client(&client, metadata.clone()).await?;
     Ok((client, metadata))
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
 async fn prepare_oauth_candidate(homeserver: &str) -> Result<(Client, ClientSessionPersisted)> {
     use rand::Rng;
     let metadata = ClientSessionPersisted {
@@ -541,7 +534,6 @@ async fn login(
 }
 
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn missing_local_credential(error: &anyhow::Error) -> bool {
     use hagency_store::credential_vault::Error;
     error.downcast_ref::<Error>() == Some(&Error::Missing)
@@ -553,7 +545,6 @@ pub(crate) async fn finish_oauth_login(
     mut client_session: ClientSessionPersisted,
     epoch: u64,
 ) -> Result<(Client, Option<String>)> {
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let mut history_unavailable = false;
     #[cfg(windows)]
     let mut permissions_archived = false;
@@ -597,7 +588,6 @@ pub(crate) async fn finish_oauth_login(
                             .await?;
                     }
                 }
-                #[cfg(not(any(target_os = "ios", target_os = "android")))]
                 Err(error) if missing_local_credential(&error) => {
                     persistence::credential_state::archive_missing_session(
                         user.to_owned(),
@@ -614,7 +604,6 @@ pub(crate) async fn finish_oauth_login(
         if epoch != crate::account_session::epoch() {
             bail!("Matrix account changed during sign-in");
         }
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
             let (retained, unavailable) =
                 persistence::credential_state::retained_session(&client).await?;
@@ -629,7 +618,6 @@ pub(crate) async fn finish_oauth_login(
     }
     .await;
     if let Err(error) = saved {
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         if persistence::credential_state::has_owner(&client) {
             let _ = persistence::credential_state::retire_candidate(&client).await;
         } else {
@@ -639,15 +627,8 @@ pub(crate) async fn finish_oauth_login(
             )
             .await;
         }
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        let _ = tokio::time::timeout(
-            Duration::from_secs(8),
-            crate::login::homeserver::logout_sdk(&client),
-        )
-        .await;
         return Err(error);
     }
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let client = if persistence::credential_state::needs_handoff(&client)? {
         persistence::credential_state::handoff_client(&client)
             .await
@@ -657,7 +638,6 @@ pub(crate) async fn finish_oauth_login(
     };
     crate::hagency::backend::Service::record_explicit_oauth_signin(&client, epoch);
     OAUTH_REAUTH.lock().unwrap().take();
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     if history_unavailable {
         let message = crate::i18n::tr("Signed in. Older chats on this device have been preserved, but their local key is missing. You can continue using Hagency.");
         #[cfg(windows)]
@@ -2862,27 +2842,28 @@ async fn matrix_worker_task(
                             let request = if client.oauth().full_session().is_some() { LoginRequest::LoginByOAuthSuccess(client, session, epoch) } else { LoginRequest::LoginBySSOSuccess(client, session) };
                             if let Err(failure)=sender.send(request).await {
                                 if let LoginRequest::LoginByOAuthSuccess(client,..)=failure.0 {
-                                    #[cfg(not(any(target_os = "ios", target_os = "android")))]
                                     if persistence::credential_state::has_owner(&client) {
                                         let _ = persistence::credential_state::retire_candidate(&client).await;
                                     } else {
                                         let _=tokio::time::timeout(Duration::from_secs(8),crate::login::homeserver::logout_sdk(&client)).await;
                                     }
-                                    #[cfg(any(target_os = "ios", target_os = "android"))]
-                                    let _=tokio::time::timeout(Duration::from_secs(8),crate::login::homeserver::logout_sdk(&client)).await;
                                 }
                                 Cx::post_action(LoginAction::LoginFailure("Could not finish sign-in. Restart Rinx and try again.".into()));
                             }
                         }
                         Err(error) => {
                             Cx::post_action(LoginAction::SsoPending(false));
-                            let message = if let Some(message) = crate::login::browser_credential_error_message(&error, false) {
-                                warning!("Local credential check failed before browser sign-in: {error}");
-                                message.to_owned()
+                            if crate::login::homeserver::is_oauth_cancelled(&error) {
+                                Cx::post_action(LoginAction::Cancelled);
                             } else {
-                                format!("Browser sign-in failed: {error}")
-                            };
-                            Cx::post_action(LoginAction::LoginFailure(message));
+                                let message = if let Some(message) = crate::login::browser_credential_error_message(&error, false) {
+                                    warning!("Local credential check failed before browser sign-in: {error}");
+                                    message.to_owned()
+                                } else {
+                                    format!("Browser sign-in failed: {error}")
+                                };
+                                Cx::post_action(LoginAction::LoginFailure(message));
+                            }
                         }
                     }
                 }));
@@ -2905,12 +2886,20 @@ async fn matrix_worker_task(
                 }));
             }
             MatrixRequest::CancelSsoLogin => {
-                if let Some(task) = sso_task.take() {
-                    task.abort();
-                    let _ = task.await;
-                }
+                let had_mobile_oauth = crate::login::homeserver::cancel_pending_mobile_oauth();
                 #[cfg(target_os = "ios")]
                 cancel_active_sso_auth_session();
+                if let Some(task) = sso_task.take() {
+                    if had_mobile_oauth {
+                        let handle = task.abort_handle();
+                        if tokio::time::timeout(Duration::from_millis(250), task).await.is_err() {
+                            handle.abort();
+                        }
+                    } else {
+                        task.abort();
+                        let _ = task.await;
+                    }
+                }
                 Cx::post_action(LoginAction::SsoPending(false));
                 Cx::post_action(LoginAction::Cancelled);
             }
@@ -3687,23 +3676,95 @@ pub(crate) fn backend_runtime() -> &'static tokio::runtime::Runtime {
 /// Currently there is only one, but it can be cloned if we need more concurrent senders.
 static REQUEST_SENDER: Mutex<Option<UnboundedSender<(u64, MatrixRequest)>>> = Mutex::new(None);
 
-/// Handle to the in-flight `ASWebAuthenticationSession`. Set when the auth
-/// sheet is presented, cleared by the completion callback or by
-/// [`cancel_active_sso_auth_session`].
+/// Handle to the in-flight `ASWebAuthenticationSession` paired with an optional
+/// mobile OAuth session ID. Set when the auth sheet is presented, cleared by
+/// the completion callback or by [`cancel_active_sso_auth_session`].
 #[cfg(target_os = "ios")]
-static ACTIVE_SSO_AUTH_SESSION: Mutex<Option<robius_web_auth_session::AuthSessionHandle>> =
-    Mutex::new(None);
+static ACTIVE_SSO_AUTH_SESSION: Mutex<
+    Option<(Option<u64>, robius_web_auth_session::AuthSessionHandle)>,
+> = Mutex::new(None);
 
 /// Dismiss the iOS auth sheet. The completion callback fires with
-/// `UserCancelled`, which surfaces as a `LoginFailure` and resets all
-/// SSO state so the next attempt works. No-op if nothing's running.
+/// `UserCancelled`, which surfaces as cancellation and resets all
+/// auth state so the next attempt works. No-op if nothing's running.
 #[cfg(target_os = "ios")]
 pub fn cancel_active_sso_auth_session() {
+    let handle = ACTIVE_SSO_AUTH_SESSION
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take().map(|(_, handle)| handle));
+    if let Some(handle) = handle {
+        handle.cancel();
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn clear_active_sso_auth_session_for(session_id: Option<u64>) {
     if let Ok(mut slot) = ACTIVE_SSO_AUTH_SESSION.lock() {
-        if let Some(handle) = slot.take() {
-            handle.cancel();
+        if slot.as_ref().is_some_and(|(active_id, _)| *active_id == session_id) {
+            *slot = None;
         }
     }
+}
+
+#[cfg(target_os = "ios")]
+fn cancel_active_sso_auth_session_for(session_id: u64) {
+    let handle = ACTIVE_SSO_AUTH_SESSION.lock().ok().and_then(|mut slot| {
+        if slot
+            .as_ref()
+            .is_some_and(|(active_id, _)| *active_id == Some(session_id))
+        {
+            slot.take().map(|(_, handle)| handle)
+        } else {
+            None
+        }
+    });
+    if let Some(handle) = handle {
+        handle.cancel();
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn start_ios_oauth_auth_session(auth_url: &str, session_id: u64) -> Result<()> {
+    cancel_active_sso_auth_session();
+    let handle = robius_web_auth_session::AuthSession::new(
+        auth_url,
+        crate::login::homeserver::MOBILE_OAUTH_CALLBACK_SCHEME,
+    )
+    .start(move |result| {
+        clear_active_sso_auth_session_for(Some(session_id));
+        match result {
+            Ok(callback_url_str) => {
+                crate::login::homeserver::complete_mobile_oauth_session(
+                    session_id,
+                    Ok(callback_url_str),
+                );
+            }
+            Err(robius_web_auth_session::Error::UserCancelled) => {
+                crate::login::homeserver::complete_mobile_oauth_session(
+                    session_id,
+                    Err(crate::login::homeserver::MobileOAuthError::cancelled()),
+                );
+            }
+            Err(error) => {
+                crate::login::homeserver::complete_mobile_oauth_session(
+                    session_id,
+                    Err(crate::login::homeserver::MobileOAuthError::failed(format!(
+                        "ASWebAuthenticationSession failed: {error}"
+                    ))),
+                );
+            }
+        }
+    })
+    .map_err(|error| anyhow!("Failed to start ASWebAuthenticationSession: {error}"))?;
+    if crate::login::homeserver::is_mobile_oauth_session_pending(session_id) {
+        if let Ok(mut slot) = ACTIVE_SSO_AUTH_SESSION.lock() {
+            *slot = Some((Some(session_id), handle));
+        }
+    } else {
+        handle.cancel();
+    }
+    Ok(())
 }
 
 /// Blocks the current thread until the given future completes.
@@ -8485,6 +8546,86 @@ pub(crate) async fn restore_previous_login(
     restored
 }
 
+async fn run_platform_oauth_login<Fut>(
+    client: &Client,
+    register: bool,
+    expected: Option<(OwnedUserId, matrix_sdk::ruma::OwnedDeviceId)>,
+    oauth_metadata: matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata::v1::AuthorizationServerMetadata,
+    with_status: bool,
+    open_browser: impl FnOnce(String) -> Fut,
+) -> Result<()>
+where
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        crate::login::homeserver::oauth_browser_login_with_metadata(
+            client,
+            register,
+            expected,
+            Some(oauth_metadata),
+            |url| async move {
+                if with_status {
+                    Cx::post_action(LoginAction::Status {
+                        title: crate::i18n::tr("Continue in your browser").into(),
+                        status: crate::i18n::tr("Finish signing in with Pasion in your browser, then return to Hagency.").into(),
+                    });
+                }
+                open_browser(url).await
+            },
+        )
+        .await
+    }
+    #[cfg(target_os = "android")]
+    {
+        crate::login::homeserver::oauth_mobile_login_with_metadata(
+            client,
+            register,
+            expected,
+            Some(oauth_metadata),
+            |launch| async move {
+                let _ = launch.session_id;
+                if with_status {
+                    Cx::post_action(LoginAction::Status {
+                        title: crate::i18n::tr("Continue in your browser").into(),
+                        status: crate::i18n::tr("Finish signing in with Pasion in your browser, then return to Hagency.").into(),
+                    });
+                }
+                open_browser(launch.url).await
+            },
+        )
+        .await
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = open_browser;
+        let session_id_cell = Arc::new( std::sync::atomic::AtomicU64::new(0) );
+        let captured_id = session_id_cell.clone();
+        let result = crate::login::homeserver::oauth_mobile_login_with_metadata(
+            client,
+            register,
+            expected,
+            Some(oauth_metadata),
+            move |launch| async move {
+                if with_status {
+                    Cx::post_action(LoginAction::Status {
+                        title: crate::i18n::tr("Continue in your browser").into(),
+                        status: crate::i18n::tr("Finish signing in with Pasion in your browser, then return to Hagency.").into(),
+                    });
+                }
+                captured_id.store(launch.session_id, Ordering::Release);
+                start_ios_oauth_auth_session(&launch.url, launch.session_id)
+            },
+        )
+        .await;
+        let sid = session_id_cell.load(Ordering::Acquire);
+        if sid != 0 {
+            cancel_active_sso_auth_session_for(sid);
+        }
+        result
+    }
+}
+
 /// Use only provider IDs advertised by the selected homeserver.
 pub(crate) async fn run_sso_login<Fut>(
     homeserver_url: String,
@@ -8496,7 +8637,6 @@ where
     Fut: std::future::Future<Output = Result<()>>,
 {
     let reauth = OAUTH_REAUTH.lock().unwrap().clone().filter(|(origin,_)| !register && origin.trim_end_matches('/')==homeserver_url.trim_end_matches('/'));
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     if let Some((_, owner)) = reauth.as_ref() {
         let saved = match persistence::credential_state::existing_database(persistence::session_file_path(owner)).await {
             Ok(saved) => Some(saved),
@@ -8531,24 +8671,16 @@ where
             preauth?;
             let (_, oauth_metadata) = methods_res?;
             client.oauth().restore_registered_client(matrix_sdk::authentication::oauth::ClientId::new(id.clone()));
-            crate::login::homeserver::oauth_browser_login_with_metadata(
+            run_platform_oauth_login(
                 &client,
                 false,
                 Some((owner.clone(), saved.identity.device.into())),
-                Some(oauth_metadata),
+                oauth_metadata,
+                false,
                 open_browser,
-            ).await?;
+            )
+            .await?;
             return Ok((client, saved.client_session));
-        }
-    }
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    if let Some((_, owner)) = reauth {
-        let stored = persistence::credential_state::load(persistence::session_file_path(&owner)).await?;
-        if matches!(stored.user_session, persistence::PersistedUserSession::OAuth { .. }) {
-            let (client,_) = persistence::restore_session_for_login(owner.clone()).await?;
-            crate::login::homeserver::oauth_browser_login(&client, false, open_browser).await?;
-            if client.user_id()!=Some(&owner) { bail!("Pasion returned another Matrix account"); }
-            return Ok((client,stored.client_session));
         }
     }
 
@@ -8556,7 +8688,6 @@ where
         title: "Connecting to your server".into(),
         status: "Checking browser sign-in support…".into(),
     });
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let (client, session, methods, oauth_metadata) = {
         let (client, session) = prepare_oauth_candidate(&homeserver_url).await?;
         let (preauth, methods_res) = tokio::join!(
@@ -8567,29 +8698,16 @@ where
         let (methods, oauth_metadata) = methods_res?;
         (client, session, methods, oauth_metadata)
     };
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    let (client, session, methods, oauth_metadata) = {
-        let (client, session) = build_client(&Cli {
-            homeserver: Some(homeserver_url), ..Default::default()
-        }, app_data_dir()).await?;
-        let (methods, oauth_metadata) = crate::login::homeserver::login_methods_with_metadata(&client).await?;
-        (client, session, methods, oauth_metadata)
-    };
     if methods.oauth {
-        crate::login::homeserver::oauth_browser_login_with_metadata(
+        run_platform_oauth_login(
             &client,
             register,
             None,
-            Some(oauth_metadata),
-            |url| async move {
-                Cx::post_action(LoginAction::Status {
-                    title: crate::i18n::tr("Continue in your browser").into(),
-                    status: crate::i18n::tr("Finish signing in with Pasion in your browser, then return to Hagency.").into(),
-                });
-                open_browser(url).await
-            },
-        ).await?;
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            oauth_metadata,
+            true,
+            open_browser,
+        )
+        .await?;
         if let Some((_, owner)) = reauth.as_ref() && client.user_id() != Some(owner.as_ref()) {
             let _ = persistence::credential_state::retire_candidate(&client).await;
             bail!("Pasion returned another Matrix account");
@@ -8636,9 +8754,9 @@ async fn warmup_homeserver_connection(client: &Client) -> matrix_sdk::HttpResult
     }
 }
 
-/// Drives iOS SSO via `ASWebAuthenticationSession`. Gets the SSO URL with a
-/// `rinx://` redirect, opens it in the auth sheet, and feeds the callback
-/// URL through `login_with_sso_callback` to finish.
+/// Drives iOS SSO via `ASWebAuthenticationSession`. Gets the SSO URL with an
+/// `org.hagency.hagency://` redirect, opens it in the auth sheet, and feeds
+/// the callback URL through `login_with_sso_callback` to finish.
 #[cfg(target_os = "ios")]
 async fn run_ios_sso_flow(
     client: &Client,
@@ -8650,10 +8768,10 @@ async fn run_ios_sso_flow(
 > {
     use tokio::sync::oneshot;
 
-    // Session-scoped scheme, so no Info.plist registration needed. Synapse
-    // doesn't validate redirectUrl, so the URL shape is up to us.
-    const REDIRECT_URL: &str = "rinx://login";
-    const CALLBACK_SCHEME: &str = "rinx";
+    const REDIRECT_URL: &str = "org.hagency.hagency://login";
+    const CALLBACK_SCHEME: &str = crate::login::homeserver::MOBILE_OAUTH_CALLBACK_SCHEME;
+
+    cancel_active_sso_auth_session();
 
     let auth = client.matrix_auth();
     let sso_url = auth
@@ -8673,9 +8791,7 @@ async fn run_ios_sso_flow(
 
     let handle = robius_web_auth_session::AuthSession::new(&sso_url, CALLBACK_SCHEME)
         .start(move |result| {
-            if let Ok(mut slot) = ACTIVE_SSO_AUTH_SESSION.lock() {
-                *slot = None;
-            }
+            clear_active_sso_auth_session_for(None);
             if let Some(tx) = tx.lock().unwrap().take() {
                 let _ = tx.send(result);
             }
@@ -8689,7 +8805,7 @@ async fn run_ios_sso_flow(
     // Publish the cancel handle so the modal's Cancel button can reach it.
     // Cleared by the completion callback above.
     if let Ok(mut slot) = ACTIVE_SSO_AUTH_SESSION.lock() {
-        *slot = Some(handle);
+        *slot = Some((None, handle));
     }
 
     let callback_url_str = rx
@@ -8976,6 +9092,7 @@ fn request_account_change_inner(target: Option<OwnedUserId>, reauthenticate: boo
     }
     if REQUEST_SENDER.lock().unwrap().is_none() { return false; }
     if ACCOUNT_CHANGING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() { return false; }
+    crate::login::homeserver::cancel_pending_mobile_oauth();
     #[cfg(target_os = "ios")]
     cancel_active_sso_auth_session();
     if reauthenticate {

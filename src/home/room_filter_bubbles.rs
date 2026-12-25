@@ -181,19 +181,40 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
     let FilterButton = RobrixNeutralIconButton {
-        width: Fit, height: 28, margin: 0, padding: Inset{left: 10, right: 10}, spacing: 0
+        width: Fit, height: 26, min_height: 0
+        margin: 0, padding: Inset{left: 10, right: 10, top: 0, bottom: 0}, spacing: 0
+        icon_walk: Walk{width: 0, height: 0}
         enable_long_press: true
-        draw_bg +: {border_radius: 14}
-        draw_text +: {text_style: REGULAR_TEXT {font_size: 10}}
+        draw_bg +: {
+            color: mod.widgets.RINX_FIELD
+            color_hover: mod.widgets.RINX_HOVER
+            color_down: mod.widgets.RINX_PRESSED
+            border_radius: 3.0
+            border_size: 1.0
+            border_color: mod.widgets.RINX_BORDER
+            border_color_hover: mod.widgets.RINX_BORDER
+            border_color_down: mod.widgets.RINX_ACCENT
+        }
+        draw_text +: {
+            color: mod.widgets.RINX_INK
+            color_hover: mod.widgets.RINX_INK
+            color_down: mod.widgets.RINX_INK
+            text_style: REGULAR_TEXT {font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)}
+        }
     }
     mod.widgets.RoomFilterBubbles = #(RoomFilterBubbles::register_widget(vm)) {
-        // Reserve the scrollbar's 10px hit area below the 28px buttons.
+        ..mod.widgets.SolidView
+        show_bg: false
+        // Reserve the scrollbar's 10px hit area below the filter buttons.
         width: Fill, height: 38
         bubbles := ScrollXView {
             scroll_bars +: {
-                scroll_bar_x: mod.widgets.ChatScrollBar {drag_scrolling: true}
+                scroll_bar_x: mod.widgets.ChatScrollBar {
+                    drag_scrolling: true
+                    use_vertical_finger_scroll: true
+                }
             }
-            width: Fill, height: Fill, flow: Right, spacing: 4
+            width: Fill, height: Fill, flow: Right, spacing: 6
             clear := FilterButton {text: "×"}
             unreads := FilterButton {} mentions := FilterButton {}
             people := FilterButton {} rooms := FilterButton {} mod_admin := FilterButton {}
@@ -208,6 +229,8 @@ pub struct RoomFilterBubbles {
     source: ScriptObjectRef,
     #[deref]
     view: View,
+    #[rust]
+    styled_state: Option<(BubbleSelection, u64)>,
 }
 
 impl Widget for RoomFilterBubbles {
@@ -262,6 +285,9 @@ impl Widget for RoomFilterBubbles {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         let selection = cx.global::<FilterGlobal>().selection;
+        let theme_rev = crate::theme::revision(cx);
+        let style_changed = self.styled_state != Some((selection, theme_rev));
+        let theme_snap = style_changed.then(|| crate::theme::snapshot(cx));
         let count_invites = cx
             .global::<crate::settings::app_preferences::AppPreferencesGlobal>()
             .0
@@ -269,7 +295,7 @@ impl Widget for RoomFilterBubbles {
         self.button(cx, ids!(clear))
             .set_visible(cx, !selection.is_empty());
         for (id, filter, label) in BUBBLES {
-            let button = self.view.button(cx, &[id]);
+            let mut button = self.view.button(cx, &[id]);
             button.set_visible(
                 cx,
                 selection.active().contains(filter)
@@ -284,6 +310,36 @@ impl Widget for RoomFilterBubbles {
                 label.to_owned()
             };
             button.set_text(cx, &text);
+            if let Some(ref s) = theme_snap {
+                let (bg, bg_hover, border, fg) = if selection.excluded.contains(filter) {
+                    let dfg = s.role("color.status.danger.foreground");
+                    let dbg = s.role("color.status.danger.background");
+                    (dbg, dbg, dfg, dfg)
+                } else if selection.included.contains(filter) {
+                    (s.selected, s.selected, s.accent, s.accent)
+                } else {
+                    (s.field, s.hover, s.border, s.ink)
+                };
+                let pressed = s.pressed;
+                script_apply_eval!(cx, button, {
+                    draw_bg +: {
+                        color: #(bg)
+                        color_hover: #(bg_hover)
+                        color_down: #(pressed)
+                        border_color: #(border)
+                        border_color_hover: #(border)
+                        border_color_down: #(border)
+                    }
+                    draw_text +: {
+                        color: #(fg)
+                        color_hover: #(fg)
+                        color_down: #(fg)
+                    }
+                });
+            }
+        }
+        if style_changed {
+            self.styled_state = Some((selection, theme_rev));
         }
         self.view.draw_walk(cx, scope, walk)
     }
@@ -401,5 +457,76 @@ mod tests {
         assert!(admin.matches(&room, true));
         room.direct = true;
         assert!(!admin.matches(&room, true));
+    }
+
+    #[test]
+    fn horizontal_touch_drag_over_filter_tags_scrolls_bubbles() {
+        use makepad_widgets::event::{TouchPoint, TouchState, TouchUpdateEvent};
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        use std::cell::Cell;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let root = cx.with_vm(|vm| {
+            crate::theme::tests::install(vm, crate::theme::Selection::default());
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, {mod.widgets.RoomFilterBubbles {}});
+            let widget = WidgetRef::script_from_value(vm, value);
+            widget.register_as_ui_root(vm);
+            widget
+        });
+
+        let draw = |cx: &mut Cx, root: &WidgetRef| {
+            cx.redraw_all();
+            let pass = DrawPass::new(cx);
+            let win = dvec2(260.0, 100.0);
+            pass.set_size(cx, win);
+            let mut list = DrawList2d::new(cx);
+            let event = std::mem::take(&mut cx.new_draw_event);
+            let mut cx_draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut cx_draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(win, Layout::flow_down());
+            root.draw_walk_all(&mut cx2d, &mut Scope::empty(), Walk::fixed(260.0, 32.0));
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        };
+
+        draw(&mut cx, &root);
+        let unreads = root.button(&mut cx, ids!(bubbles.unreads)).area().rect(&cx);
+        let start = unreads.pos + unreads.size * 0.5;
+        let window_id = WindowId(0, 0);
+
+        let touch = |state: TouchState, abs: Vec2d, time: f64| {
+            Event::TouchUpdate(TouchUpdateEvent {
+                time,
+                window_id,
+                modifiers: KeyModifiers::default(),
+                touches: vec![TouchPoint {
+                    state,
+                    abs,
+                    time,
+                    uid: 1,
+                    rotation_angle: 0.0,
+                    force: 1.0,
+                    radius: dvec2(1.0, 1.0),
+                    handled: Cell::new(Area::Empty),
+                    sweep_lock: Cell::new(Area::Empty),
+                }],
+            })
+        };
+
+        root.handle_event(&mut cx, &touch(TouchState::Start, start, 0.0), &mut Scope::empty());
+        root.handle_event(&mut cx, &touch(TouchState::Move, dvec2(start.x - 80.0, start.y), 0.02), &mut Scope::empty());
+        root.handle_event(&mut cx, &touch(TouchState::Stop, dvec2(start.x - 80.0, start.y), 0.04), &mut Scope::empty());
+
+        let bubbles = root.view(&mut cx, ids!(bubbles));
+        let extent = bubbles.borrow().unwrap().scroll_extent().expect("bubbles has scroll_bars");
+        assert!(
+            extent.max().x > 50.0 && extent.pos.x > 40.0,
+            "horizontal touch drag over filter buttons scrolls the strip: {extent:?}"
+        );
     }
 }

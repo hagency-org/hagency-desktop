@@ -3,11 +3,32 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleDisplayName</key>
-    <string>Rinx</string>
+    <string>Hagency</string>
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key>
+        <false/>
+        <key>UISceneConfigurations</key>
+        <dict>
+            <key>UIWindowSceneSessionRoleApplication</key>
+            <array>
+                <dict>
+                    <key>UISceneConfigurationName</key>
+                    <string>Default Configuration</string>
+                    <key>UISceneDelegateClassName</key>
+                    <string>HagencySceneDelegate</string>
+                </dict>
+            </array>
+        </dict>
+    </dict>
     <key>CFBundleURLTypes</key>
     <array><dict>
-        <key>CFBundleURLName</key><string>org.octosense.rinx</string>
-        <key>CFBundleURLSchemes</key><array><string>rinx</string></array>
+        <key>CFBundleURLName</key><string>org.hagency.hagency</string>
+        <key>CFBundleURLSchemes</key>
+        <array>
+            <string>org.hagency.hagency</string>
+            <string>rinx</string>
+        </array>
     </dict></array>
     <key>NSAppTransportSecurity</key>
     <dict>
@@ -15,8 +36,8 @@
         <true/>
     </dict>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Rinx uses your microphone for speech-to-text dictation.</string>
+    <string>Hagency uses your microphone for speech-to-text dictation.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
-    <string>Rinx uses speech recognition to let you dictate messages that you can review before sending.</string>
+    <string>Hagency uses speech recognition to let you dictate messages that you can review before sending.</string>
 </dict>
 </plist>

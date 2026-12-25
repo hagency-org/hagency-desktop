@@ -68,3 +68,12 @@ secret-service = { version = "4", default-features = false, features = ["rt-asyn
 version = "=3.6.3"
 default-features = false
 features = ["windows-native"]
+
+[target.'cfg(target_os = "ios")'.dependencies]
+core-foundation = "0.10"
+security-framework = "3"
+security-framework-sys = { version = "2.17", default-features = false }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21.1", default-features = false }
+robius-android-env = "0.2.0"

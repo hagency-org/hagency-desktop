@@ -17,6 +17,7 @@ script_mod! {
     mod.widgets.RobrixIconButton = RinxFocusButton {
         width: Fit,
         height: Fit,
+        min_height: 0,
         flow: Flow.Right{wrap: false, row_align: RowAlign.Top}
         spacing: 10,
         padding: Inset{left: 10, right: 10, top: 6, bottom: 6},
