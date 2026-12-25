@@ -212,8 +212,11 @@ tracing-appender = "0.2.5"
 robius-web-auth-session = { git = "https://github.com/project-robius/robius" }
 
 ## On Android, the matrix-sdk no longer sets up TLS roots for rustls by default,
-## so we have to do it manually.
+## so we have to do it manually. We also bridge MakepadActivity's OAuth callback
+## and system bar contrast via JNI.
 [target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21.1", default-features = false }
+robius-android-env = { version = "0.2.0", features = ["makepad"] }
 webpki-root-certs = "1"
 
 # AWS-LC has no pregenerated ABI bindings for OpenHarmony.

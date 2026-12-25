@@ -537,6 +537,29 @@ pub(crate) fn reapply_controls(vm: &mut ScriptVm) {
     controls::script_mod(vm);
 }
 
+// The pinned Android HAL only forwards APP_BACKGROUND, not STATUS_BAR_DARK_ICONS.
+// Use the Activity's UI-thread setter on standalone startup and theme reapply.
+// Embedded widgets and mini app VMs must not change the host window's bars.
+#[cfg(target_os = "android")]
+pub(crate) fn sync_android_system_bars(vm: &mut ScriptVm) {
+    let dark_icons = luminance(snapshot_for_vm(vm).page) >= 0.5;
+    let result = robius_android_env::with_activity(|env, activity| {
+        let call = env.call_method(
+            activity,
+            "setSystemBarAppearance",
+            "(Z)V",
+            &[jni::objects::JValue::Bool(dark_icons.into())],
+        );
+        if call.is_err() && env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        call.map(|_| ())
+    });
+    if !matches!(result, Ok(Ok(()))) {
+        makepad_widgets::warning!("Could not set Android system bar appearance: {result:?}");
+    }
+}
+
 fn luminance(c: Vec4f) -> f32 {
     let linear = |v: f32| {
         if v <= 0.04045 {

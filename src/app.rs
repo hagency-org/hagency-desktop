@@ -1865,6 +1865,8 @@ impl AppMain for App {
         makepad_widgets::widgets_mod(vm);
         makepad_widgets::desktop_style::apply_widgets(vm);
         register_widgets(vm);
+        #[cfg(target_os = "android")]
+        crate::theme::sync_android_system_bars(vm);
         self::script_mod(vm)
     }
 

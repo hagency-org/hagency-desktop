@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The 40-unit Hagency mark from resources/hagency-mark.svg centered inside
+     the adaptive icon safe zone. The launcher supplies the outer mask. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="68" android:viewportHeight="68">
+    <group android:translateX="14" android:translateY="14">
+        <path android:strokeColor="#65D5BD" android:strokeWidth="1.2"
+            android:pathData="M9,9V31 M31,9V31 M9,20H31 M9,9L31,31 M31,9L9,31" />
+        <path android:fillColor="#65D5BD"
+            android:pathData="M6,9a3,3 0,1 0,6 0a3,3 0,1 0,-6 0Z
+                              M28,9a3,3 0,1 0,6 0a3,3 0,1 0,-6 0Z
+                              M6,31a3,3 0,1 0,6 0a3,3 0,1 0,-6 0Z
+                              M28,31a3,3 0,1 0,6 0a3,3 0,1 0,-6 0Z" />
+        <path android:fillColor="@color/ic_launcher_background"
+            android:strokeColor="#FFBD65" android:strokeWidth="1.5"
+            android:pathData="M16,20a4,4 0,1 0,8 0a4,4 0,1 0,-8 0Z" />
+    </group>
+</vector>

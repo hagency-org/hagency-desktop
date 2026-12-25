@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Robrix's AndroidManifest, used by `cargo makepad android build-aab` (and
+  Hagency's AndroidManifest, used by `cargo makepad android build-aab` (and
   `build`). cargo-makepad substitutes the {token} placeholders below at build
   time. See `cargo makepad android help` for the supported tokens.
 -->
@@ -45,6 +45,7 @@
     <application
         android:label="{label}"
         android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/MakepadAppTheme"
         android:allowBackup="true"
         android:supportsRtl="true"
