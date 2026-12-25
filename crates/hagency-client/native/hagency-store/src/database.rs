@@ -249,10 +249,11 @@ pub(crate) fn open(directory: &Path, definition: Schema) -> Result<Database, Err
     // the PASSIVE checkpoint at close and leaves both the -wal and the -shm in
     // place instead of unlinking them; committed frames stay in the WAL and
     // are replayed by the next open, which already admits leftover -wal, -shm
-    // and -journal files above. Every commit is synced under synchronous=FULL,
-    // so no committed data depends on the close-time checkpoint.
+    // and -journal files above. Under WAL mode, synchronous=NORMAL preserves
+    // database integrity and process-crash durability while avoiding per-commit
+    // F_FULLFSYNC stalls on macOS.
     db.pragma_update(None, "journal_mode", "WAL")?;
-    db.pragma_update(None, "synchronous", "FULL")?;
+    db.pragma_update(None, "synchronous", "NORMAL")?;
     db.pragma_update(None, "foreign_keys", "ON")?;
     Ok(Database {
         connection: db,

@@ -1,9 +1,13 @@
 //! Narrow macOS ABI: suspended spawn, bounded census, lifetime-checked signals.
 use crate::{Launch, stdio::ChildPipes};
 use std::{
+    collections::BTreeSet,
     ffi::CString,
     io,
-    os::{fd::AsRawFd, unix::ffi::OsStrExt},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::ffi::OsStrExt,
+    },
     time::{Duration, Instant},
 };
 
@@ -186,7 +190,7 @@ pub(super) fn observe(pid: i32) -> io::Result<Option<Snapshot>> {
 /// attempt is a complete identity bracket, so a returned row is as consistent as
 /// before, and a row that still cannot be read ends the census exactly as it did.
 const ROW_ATTEMPTS: usize = 4;
-fn observe_settled(pid: i32) -> io::Result<Option<Snapshot>> {
+pub(super) fn observe_settled(pid: i32) -> io::Result<Option<Snapshot>> {
     let mut attempt = 1;
     loop {
         match observe(pid) {
@@ -469,6 +473,364 @@ pub(super) fn spawn(launch: &Launch, pipes: Option<ChildPipes>) -> io::Result<Ro
         })
     }
 }
+pub(super) struct ProcEvents {
+    pub control_ready: bool,
+    pub children: Vec<i32>,
+    pub forks: Vec<i32>,
+    pub execs: Vec<i32>,
+    pub exits: Vec<i32>,
+    pub needs_full_census: bool,
+    pub leader_exited: bool,
+    pub timed_out: bool,
+}
+
+pub(super) fn list_child_pids(ppid: i32) -> io::Result<Vec<i32>> {
+    if ppid <= 0 {
+        return Err(invalid());
+    }
+    let mut pids = vec![0i32; 1024];
+    // SAFETY: `pids` is an initialized aligned buffer of exact passed byte size.
+    // On macOS `libproc`, `proc_listchildpids` returns the number of PIDs written
+    // (0 when the process has no direct children, or < 0 on error).
+    let n = unsafe {
+        libc::proc_listchildpids(
+            ppid,
+            pids.as_mut_ptr().cast(),
+            size_of_val(pids.as_slice()) as i32,
+        )
+    };
+    if n < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(Vec::new());
+        }
+        return Err(err);
+    }
+    if n as usize >= pids.len() {
+        return Err(invalid());
+    }
+    Ok(pids[..n as usize]
+        .iter()
+        .copied()
+        .filter(|&pid| pid > 0)
+        .collect())
+}
+
+/// Kernel event watcher combining `EVFILT_PROC` (`NOTE_FORK | NOTE_EXEC | NOTE_EXIT`,
+/// plus `NOTE_TRACK` when the kernel permits it) for the supervised process tree
+/// and `EVFILT_READ` for the guardian control socket.
+pub(super) struct ProcWatcher {
+    kq: OwnedFd,
+    root_pid: i32,
+    watched_pids: BTreeSet<i32>,
+    control_fd: Option<RawFd>,
+    supports_note_track: bool,
+}
+
+const PROC_FFLAGS_BASE: u32 = libc::NOTE_FORK | libc::NOTE_EXEC | libc::NOTE_EXIT;
+const PROC_FFLAGS_TRACK: u32 = PROC_FFLAGS_BASE | libc::NOTE_TRACK;
+
+impl ProcWatcher {
+    pub(super) fn new(root_pid: i32) -> io::Result<Self> {
+        // SAFETY: `kqueue()` takes no arguments and returns a new file descriptor
+        // or -1 on error. Immediately marking it `FD_CLOEXEC` ensures no spawned
+        // descendant can ever inherit the kqueue descriptor.
+        let fd = unsafe { libc::kqueue() };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a valid freshly opened kqueue descriptor owned solely here.
+        let kq = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: `fcntl(F_SETFD, FD_CLOEXEC)` on our owned fd cannot affect other fds.
+        if unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut watcher = Self {
+            kq,
+            root_pid,
+            watched_pids: BTreeSet::new(),
+            control_fd: None,
+            supports_note_track: true,
+        };
+        if !watcher.watch_pid(root_pid)? {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
+        Ok(watcher)
+    }
+
+    pub(super) fn supports_note_track(&self) -> bool {
+        self.supports_note_track
+    }
+
+    /// Registers `EVFILT_PROC` on `pid`.
+    /// Tries `NOTE_FORK | NOTE_EXEC | NOTE_EXIT | NOTE_TRACK` first and falls back
+    /// automatically to `NOTE_FORK | NOTE_EXEC | NOTE_EXIT` when modern macOS XNU
+    /// returns `ENOTSUP` for unprivileged `NOTE_TRACK`.
+    /// Returns `Ok(true)` if armed (or already armed), `Ok(false)` if `pid` already exited
+    /// (`ESRCH`), or `Err` on unexpected kernel refusal.
+    pub(super) fn watch_pid(&mut self, pid: i32) -> io::Result<bool> {
+        if pid <= 0 {
+            return Ok(false);
+        }
+        if self.watched_pids.contains(&pid) {
+            return Ok(true);
+        }
+        let fflags = if self.supports_note_track {
+            PROC_FFLAGS_TRACK
+        } else {
+            PROC_FFLAGS_BASE
+        };
+        let mut change = libc::kevent {
+            ident: pid as usize,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
+            fflags,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: `self.kq` is a valid kqueue fd; `change` is an initialized `kevent`,
+        // `nevents = 0` registers the change without blocking or reading events.
+        let mut rc = unsafe {
+            libc::kevent(
+                self.kq.as_raw_fd(),
+                &change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOTSUP) && self.supports_note_track {
+                self.supports_note_track = false;
+                change.fflags = PROC_FFLAGS_BASE;
+                // SAFETY: Same valid kq and initialized `kevent` with base flags.
+                rc = unsafe {
+                    libc::kevent(
+                        self.kq.as_raw_fd(),
+                        &change,
+                        1,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+                if rc < 0 {
+                    let retry_err = io::Error::last_os_error();
+                    if retry_err.raw_os_error() == Some(libc::ESRCH) {
+                        return Ok(false);
+                    }
+                    return Err(retry_err);
+                }
+            } else if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(false);
+            } else {
+                return Err(err);
+            }
+        }
+        self.watched_pids.insert(pid);
+        Ok(true)
+    }
+
+    fn ensure_control_fd(&mut self, control_fd: Option<RawFd>) -> io::Result<()> {
+        if self.control_fd == control_fd {
+            return Ok(());
+        }
+        if let Some(old) = self.control_fd.take() {
+            let remove = libc::kevent {
+                ident: old as usize,
+                filter: libc::EVFILT_READ,
+                flags: libc::EV_DELETE,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            // SAFETY: Deleting an existing EVFILT_READ registration on our owned kq.
+            let _ = unsafe {
+                libc::kevent(
+                    self.kq.as_raw_fd(),
+                    &remove,
+                    1,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+        }
+        if let Some(fd) = control_fd {
+            // Level-triggered (no EV_CLEAR) so unread bytes buffered across
+            // consecutive frames re-trigger immediately on the next wait.
+            let add = libc::kevent {
+                ident: fd as usize,
+                filter: libc::EVFILT_READ,
+                flags: libc::EV_ADD | libc::EV_ENABLE,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            // SAFETY: `self.kq` and `fd` are valid descriptors; `nevents = 0` does not block.
+            let rc = unsafe {
+                libc::kevent(
+                    self.kq.as_raw_fd(),
+                    &add,
+                    1,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.control_fd = Some(fd);
+        }
+        Ok(())
+    }
+
+    pub(super) fn wait(
+        &mut self,
+        control_fd: Option<RawFd>,
+        timeout: Duration,
+    ) -> io::Result<ProcEvents> {
+        self.ensure_control_fd(control_fd)?;
+        let mut out = ProcEvents {
+            control_ready: false,
+            children: Vec::new(),
+            forks: Vec::new(),
+            execs: Vec::new(),
+            exits: Vec::new(),
+            needs_full_census: false,
+            leader_exited: false,
+            timed_out: false,
+        };
+        let deadline = Instant::now() + timeout;
+        let mut raw = [libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        }; 64];
+
+        let count = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let ts = libc::timespec {
+                tv_sec: remaining.as_secs() as libc::time_t,
+                tv_nsec: remaining.subsec_nanos() as libc::c_long,
+            };
+            // SAFETY: `self.kq` is a valid kqueue fd; `raw` is a properly aligned
+            // initialized buffer of `raw.len()` kevents; `ts` is a valid timespec.
+            let n = unsafe {
+                libc::kevent(
+                    self.kq.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    raw.as_mut_ptr(),
+                    raw.len() as i32,
+                    &ts,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    if Instant::now() >= deadline {
+                        break 0;
+                    }
+                    continue;
+                }
+                return Err(err);
+            }
+            break n as usize;
+        };
+
+        if count == 0 {
+            out.timed_out = true;
+            return Ok(out);
+        }
+
+        self.record_events(&raw[..count], control_fd, &mut out);
+
+        // Coalesce any additional events already queued in the kernel (for example
+        // `NOTE_CHILD` posted right behind `NOTE_FORK`, or a full 64-event burst).
+        if count == raw.len() || (!out.forks.is_empty() && out.children.is_empty()) {
+            let zero = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            for _ in 0..8 {
+                // SAFETY: Non-blocking drain into `raw` on valid `self.kq`.
+                let n = unsafe {
+                    libc::kevent(
+                        self.kq.as_raw_fd(),
+                        std::ptr::null(),
+                        0,
+                        raw.as_mut_ptr(),
+                        raw.len() as i32,
+                        &zero,
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+                self.record_events(&raw[..n as usize], control_fd, &mut out);
+                if (n as usize) < raw.len() {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn record_events(
+        &mut self,
+        events: &[libc::kevent],
+        control_fd: Option<RawFd>,
+        out: &mut ProcEvents,
+    ) {
+        for ev in events {
+            if ev.flags & libc::EV_ERROR != 0 {
+                if ev.data as i32 != libc::ESRCH {
+                    out.needs_full_census = true;
+                }
+                continue;
+            }
+            if ev.filter == libc::EVFILT_READ && control_fd == Some(ev.ident as RawFd) {
+                out.control_ready = true;
+                continue;
+            }
+            if ev.filter == libc::EVFILT_PROC {
+                let pid = ev.ident as i32;
+                let fflags = ev.fflags;
+                if fflags & libc::NOTE_TRACKERR != 0 {
+                    out.needs_full_census = true;
+                }
+                if fflags & libc::NOTE_CHILD != 0 {
+                    if fflags & libc::NOTE_EXIT == 0 {
+                        // XNU already installed the child's EVFILT_PROC knote via NOTE_TRACK.
+                        self.watched_pids.insert(pid);
+                    }
+                    out.children.push(pid);
+                }
+                if fflags & libc::NOTE_FORK != 0 {
+                    out.forks.push(pid);
+                }
+                if fflags & libc::NOTE_EXEC != 0 {
+                    out.execs.push(pid);
+                }
+                if fflags & libc::NOTE_EXIT != 0 {
+                    self.watched_pids.remove(&pid);
+                    out.exits.push(pid);
+                    if pid == self.root_pid {
+                        out.leader_exited = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The executable's file name for a stop-evidence row, or empty when the
 /// kernel refused or the process is already gone. Bounded and rendered here so
 /// no path and no control character ever reaches a frame. Diagnostic only: a

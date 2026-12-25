@@ -722,12 +722,80 @@ pub fn run_guardian() -> io::Result<()> {
     // one stderr line written below it is the same fact for whoever kept the
     // guardian's stderr, and /dev/null when nobody did.
     let mut detail: Option<StopDetail> = None;
-    let cause = loop {
-        #[cfg(target_os = "macos")]
-        if let Err(error) = process.observe() {
-            detail = Some(scope::observation_detail(&error));
-            break StopCause::ObservationFailure;
+    #[cfg(target_os = "macos")]
+    let cause = {
+        use std::os::fd::AsRawFd;
+        let control_fd = pipe.stream.as_raw_fd();
+        let mut partial_control = false;
+        loop {
+            let wait_timeout = if partial_control {
+                Duration::from_millis(25)
+            } else {
+                scope::IDLE_WAIT_TIMEOUT
+            };
+            let outcome = match process.wait_and_observe(control_fd, wait_timeout) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    detail = Some(scope::observation_detail(&error));
+                    break StopCause::ObservationFailure;
+                }
+            };
+            if outcome.control_ready || partial_control {
+                match pipe.receive::<Request>(Instant::now() + Duration::from_millis(25), 1024) {
+                    Ok(Some(Request::Stop)) => break StopCause::Requested,
+                    Ok(Some(Request::Observe { nonce }))
+                        if observation_nonce.checked_add(1) == Some(nonce) =>
+                    {
+                        partial_control = false;
+                        observation_nonce = nonce;
+                        match process.is_leader_running() {
+                            Ok(true) => {
+                                if pipe
+                                    .send(
+                                        &Reply::Observed { nonce },
+                                        Instant::now() + Duration::from_secs(1),
+                                    )
+                                    .is_err()
+                                {
+                                    break StopCause::OwnerLost;
+                                }
+                            }
+                            Ok(false) => break StopCause::LeaderExited,
+                            Err(_) => {
+                                detail = Some(StopDetail::LeaderUnreadable);
+                                break StopCause::ObservationFailure;
+                            }
+                        }
+                    }
+                    Ok(Some(_)) => break StopCause::ProtocolFailure,
+                    Ok(None) => {
+                        partial_control = true;
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        break StopCause::OwnerLost;
+                    }
+                    Err(_) => break StopCause::ProtocolFailure,
+                }
+            }
+            if outcome.leader_exited {
+                match process.is_leader_running() {
+                    Ok(true) => {}
+                    Ok(false) => break StopCause::LeaderExited,
+                    Err(_) => {
+                        detail = Some(StopDetail::LeaderUnreadable);
+                        break StopCause::ObservationFailure;
+                    }
+                }
+            }
         }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let cause = loop {
         match pipe.receive::<Request>(Instant::now() + Duration::from_millis(25), 1024) {
             Ok(Some(Request::Stop)) => break StopCause::Requested,
             Ok(Some(Request::Observe { nonce }))

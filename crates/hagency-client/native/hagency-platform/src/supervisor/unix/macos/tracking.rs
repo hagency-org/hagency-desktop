@@ -66,6 +66,65 @@ impl Tracking {
     pub fn owned(&self) -> Vec<Snapshot> {
         self.owned.values().copied().collect()
     }
+    /// Incrementally adopt or refresh a single process discovered via kernel
+    /// `EVFILT_PROC` (`NOTE_CHILD` / `NOTE_FORK`).
+    ///
+    /// Preserves the exact ancestry proof invariants of [`Tracking::update`]:
+    /// only adopts a new birth when its `parent_birth` is already proven owned,
+    /// and never weakens PID/birth consistency checks. Returns `Ok(false)` when
+    /// ancestry cannot be established from this single row alone so the caller
+    /// can fall back to a full census.
+    pub fn observe_descendant(&mut self, row: Snapshot) -> io::Result<bool> {
+        if row.birth == 0 || row.pid <= 0 || self.known.len() >= 65536 {
+            self.failed = true;
+            return Err(gap());
+        }
+        match self.known.get(&row.birth).copied() {
+            Some(true) => {
+                if self
+                    .owned
+                    .get(&row.birth)
+                    .is_none_or(|old| old.pid != row.pid)
+                {
+                    self.failed = true;
+                    return Err(gap());
+                }
+                self.owned.insert(row.birth, row);
+                Ok(true)
+            }
+            Some(false) => Ok(false),
+            None => {
+                if self.known.get(&row.parent_birth) == Some(&true) {
+                    self.known.insert(row.birth, true);
+                    self.owned.insert(row.birth, row);
+                    self.previous.insert(row.birth);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
+    /// Refresh an already-owned process snapshot (for example after `NOTE_EXEC`
+    /// updates its audit version or during an idle owned-PID heartbeat).
+    pub fn refresh_owned_snapshot(&mut self, row: Snapshot) -> io::Result<()> {
+        if row.birth == 0 || row.pid <= 0 {
+            self.failed = true;
+            return Err(gap());
+        }
+        if self.known.get(&row.birth) == Some(&true) {
+            if self
+                .owned
+                .get(&row.birth)
+                .is_none_or(|old| old.pid != row.pid)
+            {
+                self.failed = true;
+                return Err(gap());
+            }
+            self.owned.insert(row.birth, row);
+        }
+        Ok(())
+    }
     pub fn update(&mut self, rows: &[Snapshot]) -> io::Result<Vec<Snapshot>> {
         let result = self.update_inner(rows);
         if result.is_err() {
@@ -561,5 +620,41 @@ mod tests {
         let orphan = row(4243, birth + 3, parent.birth);
         assert!(t.update(&[init, root, orphan]).unwrap().len() == 1);
         assert!(!t.failed());
+    }
+    #[test]
+    fn native_macos_incremental_descendant_adoption_preserves_invariants() {
+        let root = row(10, 100, 1);
+        let foreign = row(20, 200, 1);
+        let child = row(30, 300, 100);
+        let grandchild = row(40, 400, 300);
+        let mut t = Tracking::new(&[root, foreign], root);
+
+        // Direct child of owned root is adopted without full census.
+        assert!(t.observe_descendant(child).unwrap());
+        assert_eq!(t.owned().len(), 2);
+        // Grandchild of newly adopted child is also adopted incrementally.
+        assert!(t.observe_descendant(grandchild).unwrap());
+        assert_eq!(t.owned().len(), 3);
+
+        // Exec update refreshes version for an owned birth.
+        let mut execd = child;
+        execd.version += 1;
+        t.refresh_owned_snapshot(execd).unwrap();
+        assert_eq!(
+            t.owned().iter().find(|s| s.birth == child.birth).unwrap().version,
+            execd.version
+        );
+
+        // Foreign and unplaced processes are NEVER adopted incrementally.
+        assert!(!t.observe_descendant(foreign).unwrap());
+        assert!(!t.observe_descendant(row(50, 500, 999)).unwrap());
+        assert_eq!(t.owned().len(), 3);
+        assert!(!t.failed());
+
+        // Contradictory PID for an owned birth fails closed with Refusal::Gap.
+        let mut bogus = child;
+        bogus.pid = 9999;
+        assert!(t.observe_descendant(bogus).is_err());
+        assert!(t.failed());
     }
 }

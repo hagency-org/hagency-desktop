@@ -101,12 +101,43 @@ pub fn service() -> Result<Arc<dyn OctosAppService>, String> {
     }
 }
 
-/// What to show about the assistant.
+/// What to show about the assistant without eagerly launching an idle local runtime.
 pub fn status() -> String {
-    let service = service();
-    let service = match service {
-        Ok(service) => service,
-        Err(reason) => return reason,
+    let (hosted, current, mode) = {
+        let st = state();
+        (st.hosted, st.service.clone(), st.mode.clone())
+    };
+    let Some(service) = current else {
+        if hosted {
+            return "OctoSense has not given Rinx assistant access. \
+                    Check Settings → Accounts → AI providers."
+                .into();
+        }
+        let mode = mode.unwrap_or_else(load_mode);
+        return match mode {
+            StandaloneMode::Off => "The assistant is off. Choose this device or a server \
+                                    in the assistant settings."
+                .into(),
+            StandaloneMode::Local => {
+                #[cfg(feature = "octos-local")]
+                {
+                    if local::packaged_kernel().is_none() && !cfg!(target_os = "android") {
+                        "This Rinx build has no packaged assistant runtime \
+                         (octos beside the executable)"
+                            .into()
+                    } else {
+                        "Assistant (this device): starts on first use".into()
+                    }
+                }
+                #[cfg(not(feature = "octos-local"))]
+                {
+                    "This build has no local assistant runtime".into()
+                }
+            }
+            StandaloneMode::Remote { .. } => {
+                "Enter the server's access token again to reconnect".into()
+            }
+        };
     };
     let owner = match service.deployment() {
         Deployment::Hosted => "OctoSense",
@@ -336,7 +367,7 @@ mod local {
     /// explicitly, else `octos` beside the Rinx executable (inside the app
     /// bundle on macOS). Never looked up on PATH. Android uses the APK's
     /// bundled `liboctos.so` (octosense-octos-core resolves it).
-    fn packaged_kernel() -> Option<PathBuf> {
+    pub(super) fn packaged_kernel() -> Option<PathBuf> {
         if let Some(explicit) = std::env::var_os("RINX_OCTOS_BIN") {
             return Some(PathBuf::from(explicit));
         }
@@ -515,5 +546,70 @@ mod tests {
     #[test]
     fn the_standalone_root_is_rinx_own_session() {
         assert_eq!(standalone_root("_main"), "_main:api:rinx#root");
+    }
+
+    #[test]
+    fn status_does_not_launch_local_kernel_before_first_request() {
+        struct Reset {
+            prev_bin: Option<std::ffi::OsString>,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                *state() = State::default();
+                match &self.prev_bin {
+                    Some(v) => unsafe { std::env::set_var("RINX_OCTOS_BIN", v) },
+                    None => unsafe { std::env::remove_var("RINX_OCTOS_BIN") },
+                }
+            }
+        }
+        let _reset = Reset {
+            prev_bin: std::env::var_os("RINX_OCTOS_BIN"),
+        };
+
+        // Hosted without an injected service reports missing host access.
+        *state() = State {
+            hosted: true,
+            service: None,
+            mode: None,
+        };
+        assert!(status().contains("OctoSense has not given Rinx assistant access"));
+        assert!(state().service.is_none());
+
+        // Standalone Off and Remote report their status without instantiating a service.
+        *state() = State {
+            hosted: false,
+            service: None,
+            mode: Some(StandaloneMode::Off),
+        };
+        assert!(status().contains("The assistant is off"));
+        assert!(state().service.is_none());
+
+        *state() = State {
+            hosted: false,
+            service: None,
+            mode: Some(StandaloneMode::Remote {
+                url: "https://octos.example".into(),
+                profile: "me".into(),
+            }),
+        };
+        assert!(status().contains("access token"));
+        assert!(state().service.is_none());
+
+        // Standalone Local must NOT spawn `octos` or populate `state().service` on `status()`.
+        unsafe { std::env::set_var("RINX_OCTOS_BIN", "/nonexistent/octos-must-not-run") };
+        *state() = State {
+            hosted: false,
+            service: None,
+            mode: Some(StandaloneMode::Local),
+        };
+        let local_status = status();
+        assert!(
+            state().service.is_none(),
+            "status() must keep StandaloneMode::Local lazy until the first AI request"
+        );
+        #[cfg(feature = "octos-local")]
+        assert_eq!(local_status, "Assistant (this device): starts on first use");
+        #[cfg(not(feature = "octos-local"))]
+        assert_eq!(local_status, "This build has no local assistant runtime");
     }
 }

@@ -485,8 +485,8 @@ icons = [
     "./resources/icon.ico",
 ]
 out_dir = "./dist"
-# One pinned local assistant runtime; installed beside Rinx by the packager.
-external-binaries = ["./dist/runtime/octos"]
+# Pinned local assistant runtime and minimal process guardian; installed beside Hagency by the packager.
+external-binaries = ["./dist/runtime/octos", "./dist/runtime/hagency-guardian"]
 
 ## Here, we define the list of resource directories for both Makepad and Rinx.
 ## The `src` directory is based on `./dist/` as the `out_dir` (above), which is where the
@@ -517,7 +517,8 @@ robius-packaging-commands before-each-package \
     --binary-name hagency \
     --path-to-binary ./target/release/hagency \
     --add-deb-dep geoclue-2.0 && \
-python3 tools/package-octos.py desktop"""
+python3 tools/package-octos.py desktop && \
+python3 tools/package-guardian.py desktop"""
 
 ## This is not yet implemented, so remove it.
 # deep_link_protocols = [

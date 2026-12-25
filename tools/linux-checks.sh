@@ -96,6 +96,7 @@ app)
     step system-apps "" cargo test --locked --manifest-path crates/system-apps/Cargo.toml
     step package-system-apps "" bash tools/package-system-apps/check.sh
     step package-octos "" python3 tools/test_package_octos.py
+    step package-guardian "" python3 tools/test_package_guardian.py
     step release-icons "" python3 tools/check-release-icons.py
     step app-lib-tests "" cargo test --locked --features agent_chat,octosense-module --lib --no-fail-fast
     step app-build "" cargo build --locked --features agent_chat

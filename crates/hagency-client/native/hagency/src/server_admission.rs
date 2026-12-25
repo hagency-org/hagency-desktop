@@ -1,7 +1,12 @@
 //! Public, credential-free Hagency server admission shared by native clients.
 use reqwest::Url;
 use serde_json::Value;
-use std::{fmt, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
 
 pub(crate) const SHARED_AGENT_E2EE: &str = "shared-agent-e2ee-v1";
 
@@ -189,18 +194,67 @@ const DISCOVERY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DISCOVERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCOVERY_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 const DISCOVERY_MAX_ATTEMPTS: usize = 2;
+const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(30);
+const DISCOVERY_CACHE_MAX_ENTRIES: usize = 64;
+
+#[derive(Default)]
+struct DiscoveryCache {
+    entries: HashMap<String, (ServerMetadata, Instant)>,
+}
+
+impl DiscoveryCache {
+    fn get(&mut self, origin: &str, now: Instant, ttl: Duration) -> Option<ServerMetadata> {
+        let (metadata, fetched_at) = self.entries.get(origin)?;
+        if now.saturating_duration_since(*fetched_at) < ttl {
+            return Some(metadata.clone());
+        }
+        self.entries.remove(origin);
+        None
+    }
+
+    fn insert(&mut self, origin: String, metadata: ServerMetadata, now: Instant, ttl: Duration, max: usize) {
+        self.entries
+            .retain(|_, (_, fetched_at)| now.saturating_duration_since(*fetched_at) < ttl);
+        if !self.entries.contains_key(&origin) && self.entries.len() >= max {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, fetched_at))| *fetched_at)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(origin, (metadata, now));
+    }
+}
+
+static DISCOVERY_CACHE: LazyLock<Mutex<DiscoveryCache>> = LazyLock::new(Default::default);
 
 pub async fn discover(origin: &str) -> Result<ServerMetadata, AdmissionError> {
     let server = normalize_origin(origin)?;
+    // Cache successful HTTPS discovery responses for a short TTL to avoid
+    // repeated remote TLS/HTTP roundtrips across login, daemon auth and room
+    // admission. Loopback plaintext HTTP origins stay uncached so local test
+    // fixtures and dev mocks always observe live responses.
+    let cacheable = server.scheme() == "https";
+    if cacheable
+        && let Ok(mut cache) = DISCOVERY_CACHE.lock()
+        && let Some(cached) = cache.get(server.as_str(), Instant::now(), DISCOVERY_CACHE_TTL)
+    {
+        return Ok(cached);
+    }
     let url = server
         .join("/hagency/api/v1/discovery")
         .map_err(|_| AdmissionError::InvalidServer)?;
-    static DISCOVERY_HTTP: std::sync::LazyLock<reqwest::Result<reqwest::Client>> = std::sync::LazyLock::new(|| {
+    static DISCOVERY_HTTP: LazyLock<reqwest::Result<reqwest::Client>> = LazyLock::new(|| {
         reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(DISCOVERY_CONNECT_TIMEOUT)
             .timeout(DISCOVERY_REQUEST_TIMEOUT)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(4)
             .build()
     });
     let client = DISCOVERY_HTTP.as_ref().map_err(|e| transport_failure("build", e))?;
@@ -250,7 +304,19 @@ pub async fn discover(origin: &str) -> Result<ServerMetadata, AdmissionError> {
         raw.extend_from_slice(&chunk);
     }
     let value = serde_json::from_slice(&raw).map_err(|_| AdmissionError::UnsupportedServer)?;
-    validate_metadata(server.as_str(), &value)
+    let validated = validate_metadata(server.as_str(), &value)?;
+    if cacheable
+        && let Ok(mut cache) = DISCOVERY_CACHE.lock()
+    {
+        cache.insert(
+            server.to_string(),
+            validated.clone(),
+            Instant::now(),
+            DISCOVERY_CACHE_TTL,
+            DISCOVERY_CACHE_MAX_ENTRIES,
+        );
+    }
+    Ok(validated)
 }
 /// Stable storage namespace for the same embedded identity provider. This is
 /// never used as an OAuth endpoint or accepted as an advertised issuer.
@@ -523,5 +589,59 @@ mod tests {
             .expect("discovery should succeed on retry");
         assert_eq!(metadata.product, "hagency-server");
         task.await.unwrap();
+    }
+
+    #[test]
+    fn discovery_cache_respects_ttl_bounds_and_origin_isolation() {
+        let mut cache = DiscoveryCache::default();
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(30);
+        let meta_a = validate_metadata("https://hagency.test/", &metadata()).unwrap();
+        let mut b_val = metadata();
+        b_val["homeserver"] = json!("https://other.test/");
+        b_val["issuer"] = json!("https://other.test/auth/");
+        let meta_b = validate_metadata("https://other.test/", &b_val).unwrap();
+
+        cache.insert("https://hagency.test/".into(), meta_a.clone(), t0, ttl, 2);
+        cache.insert(
+            "https://other.test/".into(),
+            meta_b.clone(),
+            t0 + Duration::from_secs(5),
+            ttl,
+            2,
+        );
+        assert_eq!(
+            cache.get("https://hagency.test/", t0 + Duration::from_secs(10), ttl),
+            Some(meta_a.clone())
+        );
+        assert_eq!(
+            cache.get("https://other.test/", t0 + Duration::from_secs(10), ttl),
+            Some(meta_b.clone())
+        );
+        // Bounded capacity evicts the oldest entry (meta_a at t0).
+        let mut c_val = metadata();
+        c_val["homeserver"] = json!("https://third.test/");
+        c_val["issuer"] = json!("https://third.test/auth/");
+        let meta_c = validate_metadata("https://third.test/", &c_val).unwrap();
+        cache.insert(
+            "https://third.test/".into(),
+            meta_c.clone(),
+            t0 + Duration::from_secs(10),
+            ttl,
+            2,
+        );
+        assert_eq!(
+            cache.get("https://hagency.test/", t0 + Duration::from_secs(11), ttl),
+            None
+        );
+        assert_eq!(
+            cache.get("https://other.test/", t0 + Duration::from_secs(11), ttl),
+            Some(meta_b)
+        );
+        // Expired entries are evicted on read.
+        assert_eq!(
+            cache.get("https://third.test/", t0 + Duration::from_secs(41), ttl),
+            None
+        );
     }
 }

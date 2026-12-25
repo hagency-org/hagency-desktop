@@ -75,7 +75,7 @@ impl PreparedLaunch {
         .map_err(|_| failure(409, "managed_runtime_provider_profile_unavailable"))?;
         Self::from_paths(
             paths,
-            hagency_platform::helper_executable()
+            hagency_platform::guardian_executable()
                 .map_err(|_| failure(409, "managed_runtime_launch_unavailable"))?,
         )
         .await
@@ -94,7 +94,7 @@ impl PreparedLaunch {
             device.owner_mxid(),
         )
         .map_err(|_| failure(409, "managed_runtime_provider_profile_unavailable"))?;
-        let guardian = hagency_platform::helper_executable()
+        let guardian = hagency_platform::guardian_executable()
             .map_err(|_| failure(409, "managed_runtime_launch_unavailable"))?;
         Self::from_paths_policy(
             paths,
