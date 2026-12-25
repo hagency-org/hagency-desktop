@@ -46,9 +46,9 @@ script_mod! {
     // Primary text (titles, body).
     mod.widgets.RBX_FG_PRIMARY    = mod.widgets.RINX_INK
     // Secondary text (subtitles, meta, helper).
-    mod.widgets.RBX_FG_SECONDARY  = mod.widgets.RINX_MUTED
+    mod.widgets.RBX_FG_SECONDARY  = mod.widgets.RINX_INK_SECONDARY
     // Tertiary text (timestamps, faint captions).
-    mod.widgets.RBX_FG_TERTIARY   = mod.widgets.RINX_MUTED
+    mod.widgets.RBX_FG_TERTIARY   = mod.widgets.RINX_INK_TERTIARY
     // Text/icon on top of an accent or dark fill.
     mod.widgets.RBX_FG_ON_ACCENT  = mod.widgets.RINX_ON_ACCENT
     // Disabled text.
@@ -90,13 +90,11 @@ script_mod! {
     // Default card / control border (low contrast).
     mod.widgets.RBX_STROKE_SOFT   = mod.widgets.RINX_BORDER
     // Stronger border (focused / emphasized control).
-    mod.widgets.RBX_STROKE_STRONG = mod.widgets.RINX_BORDER
-    // Floating-overlay border (toast / notification card). Distinctly darker than
-    // STRONG so a white card reads clearly against the light canvas WITHOUT a
-    // shadow. Tune this one value to make overlay edges softer / harder.
-    mod.widgets.RBX_STROKE_OVERLAY = mod.widgets.RINX_BORDER
-    // Hairline divider between rows (alpha black).
-    mod.widgets.RBX_DIVIDER       = mod.widgets.RINX_BORDER
+    mod.widgets.RBX_STROKE_STRONG = mod.widgets.RINX_BORDER_STRONG
+    // Floating-overlay border (toast / notification card).
+    mod.widgets.RBX_STROKE_OVERLAY = mod.widgets.RINX_BORDER_OVERLAY
+    // Hairline divider between rows.
+    mod.widgets.RBX_DIVIDER       = mod.widgets.RINX_BORDER_SUBTLE
 
     // =========================================================================
     // 6. SEMANTIC STATES — fg/bg pairs. One meaning = one color, always.
@@ -120,12 +118,12 @@ script_mod! {
 
     // Agent framework badge colors (fg = label text, bg = pill fill). One pair
     // per supported framework, used by the Agent Registry tag pills.
-    mod.widgets.RBX_FW_OCTOS_FG    = mod.widgets.RINX_MUTED
-    mod.widgets.RBX_FW_OCTOS_BG    = mod.widgets.RINX_FIELD
-    mod.widgets.RBX_FW_HERMES_FG   = mod.widgets.RINX_MUTED
-    mod.widgets.RBX_FW_HERMES_BG   = mod.widgets.RINX_FIELD
-    mod.widgets.RBX_FW_OPENCLAW_FG = mod.widgets.RINX_MUTED
-    mod.widgets.RBX_FW_OPENCLAW_BG = mod.widgets.RINX_FIELD
+    mod.widgets.RBX_FW_OCTOS_FG    = mod.widgets.RINX_ACCENT
+    mod.widgets.RBX_FW_OCTOS_BG    = mod.widgets.RINX_SELECTED
+    mod.widgets.RBX_FW_HERMES_FG   = mod.widgets.RINX_INFO_FG
+    mod.widgets.RBX_FW_HERMES_BG   = mod.widgets.RINX_INFO_BG
+    mod.widgets.RBX_FW_OPENCLAW_FG = mod.widgets.RINX_SUCCESS_FG
+    mod.widgets.RBX_FW_OPENCLAW_BG = mod.widgets.RINX_SUCCESS_BG
 
     // =========================================================================
     // 7. DARK SURFACES — desktop nav rail + mobile login (the only dark zones
@@ -153,9 +151,9 @@ script_mod! {
     // =========================================================================
     mod.widgets.RBX_CODE_BG      = mod.widgets.RINX_CODE_BG
     mod.widgets.RBX_CODE_FG      = mod.widgets.RINX_CODE_FG
-    mod.widgets.RBX_CODE_KEYWORD = mod.widgets.RINX_ACCENT
-    mod.widgets.RBX_CODE_STRING  = mod.widgets.RINX_INK
-    mod.widgets.RBX_CODE_COMMENT = mod.widgets.RINX_MUTED
+    mod.widgets.RBX_CODE_KEYWORD = mod.widgets.RINX_SYNTAX_KEYWORD
+    mod.widgets.RBX_CODE_STRING  = mod.widgets.RINX_SYNTAX_STRING
+    mod.widgets.RBX_CODE_COMMENT = mod.widgets.RINX_SYNTAX_COMMENT
 
     // =========================================================================
     // 8b. SYNTAX PALETTE (light) — the twin of the dark RBX_CODE_* panel above,
@@ -164,12 +162,12 @@ script_mod! {
     //     the same color everywhere code appears.
     // =========================================================================
     mod.widgets.RBX_SYNTAX_TEXT     = mod.widgets.RINX_CODE_FG
-    mod.widgets.RBX_SYNTAX_MUTED    = mod.widgets.RINX_MUTED
-    mod.widgets.RBX_SYNTAX_LITERAL  = mod.widgets.RINX_ACCENT
-    mod.widgets.RBX_SYNTAX_KEYWORD  = mod.widgets.RINX_ACCENT
-    mod.widgets.RBX_SYNTAX_STRING   = mod.widgets.RINX_INK
-    mod.widgets.RBX_SYNTAX_FUNCTION = mod.widgets.RINX_ACCENT
-    mod.widgets.RBX_SYNTAX_TYPE     = mod.widgets.RINX_ACCENT
+    mod.widgets.RBX_SYNTAX_MUTED    = mod.widgets.RINX_SYNTAX_COMMENT
+    mod.widgets.RBX_SYNTAX_LITERAL  = mod.widgets.RINX_SYNTAX_NUMBER
+    mod.widgets.RBX_SYNTAX_KEYWORD  = mod.widgets.RINX_SYNTAX_KEYWORD
+    mod.widgets.RBX_SYNTAX_STRING   = mod.widgets.RINX_SYNTAX_STRING
+    mod.widgets.RBX_SYNTAX_FUNCTION = mod.widgets.RINX_SYNTAX_FUNCTION
+    mod.widgets.RBX_SYNTAX_TYPE     = mod.widgets.RINX_SYNTAX_TYPE
     mod.widgets.RBX_SYNTAX_ERROR    = mod.widgets.RINX_DANGER_FG
     mod.widgets.RBX_SYNTAX_WARNING  = mod.widgets.RINX_WARNING_FG
 
@@ -254,23 +252,21 @@ script_mod! {
     // Tightened scale (squarer look, per design direction): every surface gets
     // smaller corners than the original 6/8/8/16/20.
     // Extra-extra-small: tightest radius, used by Agent Registry cards/sheets.
-    mod.widgets.RBX_RADIUS_XXS  = theme.corner_radius * 0.67
-    mod.widgets.RBX_RADIUS_XS   = theme.corner_radius * 0.67
-    mod.widgets.RBX_RADIUS_SM   = theme.corner_radius * 1
-    // Card / sheet default. Shares SM's value on purpose: small surfaces and
-    // cards use one calm, tight radius.
-    mod.widgets.RBX_RADIUS_MD   = theme.corner_radius * 1
-    mod.widgets.RBX_RADIUS_LG   = theme.corner_radius * 2
-    mod.widgets.RBX_RADIUS_XL   = theme.corner_radius * 2.67
+    mod.widgets.RBX_RADIUS_XXS  = mod.widgets.RINX_RADIUS_XS
+    mod.widgets.RBX_RADIUS_XS   = mod.widgets.RINX_RADIUS_XS
+    mod.widgets.RBX_RADIUS_SM   = mod.widgets.RINX_RADIUS_SM
+    mod.widgets.RBX_RADIUS_MD   = mod.widgets.RINX_RADIUS_MD
+    mod.widgets.RBX_RADIUS_LG   = mod.widgets.RINX_RADIUS_LG
+    mod.widgets.RBX_RADIUS_XL   = (theme.corner_radius * 2.67)
     // Fully-rounded (pill) — use on badges / chips.
-    mod.widgets.RBX_RADIUS_PILL = 100.0
+    mod.widgets.RBX_RADIUS_PILL = mod.widgets.RINX_RADIUS_PILL
 
     // =========================================================================
     // 12. SPACING — the 4px grid SPACE_XS..SPACE_XXL (4..24) from styles.rs still
     //     applies. These add the two larger section-level steps the new layouts use.
     // =========================================================================
-    mod.widgets.RBX_SPACE_2XL = 32 * mod.widgets.RINX_SPACING
-    mod.widgets.RBX_SPACE_3XL = 40 * mod.widgets.RINX_SPACING
+    mod.widgets.RBX_SPACE_2XL = mod.widgets.RINX_SPACE_8
+    mod.widgets.RBX_SPACE_3XL = (40 * mod.widgets.RINX_SPACING)
 
     // =========================================================================
     // 13. SIZING — control heights, list-row heights, icon & avatar sizes, the
@@ -278,25 +274,25 @@ script_mod! {
     //     rhythm. Use these instead of hardcoding 32/36/40/48/52 per screen.
     // =========================================================================
     // Control heights (buttons, inputs, segmented tabs).
-    mod.widgets.RBX_CONTROL_H_SM = 32.0   // compact button / chip
-    mod.widgets.RBX_CONTROL_H_MD = 36.0   // standard button / segmented tab (== SETTINGS_BUTTON_HEIGHT)
-    mod.widgets.RBX_CONTROL_H_LG = mod.widgets.RINX_CONTROL_HEIGHT   // large button / text input
+    mod.widgets.RBX_CONTROL_H_SM = mod.widgets.RINX_CTRL_SM
+    mod.widgets.RBX_CONTROL_H_MD = mod.widgets.RINX_CTRL_MD
+    mod.widgets.RBX_CONTROL_H_LG = mod.widgets.RINX_CTRL_LG
     // List / setting row min heights (touch-first on mobile).
-    mod.widgets.RBX_ROW_H_DESKTOP = 48.0
+    mod.widgets.RBX_ROW_H_DESKTOP = mod.widgets.RINX_ROW_H
     mod.widgets.RBX_ROW_H_MOBILE  = 52.0
     // Minimum touch target.
     mod.widgets.RBX_TAP_MIN       = 44.0
     // Mobile bottom tab bar height.
     mod.widgets.RBX_BOTTOM_TAB_H  = 56.0
     // Icon sizes.
-    mod.widgets.RBX_ICON_XS = 12.0
-    mod.widgets.RBX_ICON_SM = 16.0
-    mod.widgets.RBX_ICON_MD = 20.0
-    mod.widgets.RBX_ICON_LG = 24.0
+    mod.widgets.RBX_ICON_XS = mod.widgets.RINX_ICON_XS
+    mod.widgets.RBX_ICON_SM = mod.widgets.RINX_ICON_SM
+    mod.widgets.RBX_ICON_MD = mod.widgets.RINX_ICON_MD
+    mod.widgets.RBX_ICON_LG = mod.widgets.RINX_ICON_LG
     // Avatar sizes.
-    mod.widgets.RBX_AVATAR_SM = 28.0   // inline / row
-    mod.widgets.RBX_AVATAR_MD = 40.0   // message / list
-    mod.widgets.RBX_AVATAR_LG = 48.0   // hero / room identity
+    mod.widgets.RBX_AVATAR_SM = mod.widgets.RINX_AVATAR_SM
+    mod.widgets.RBX_AVATAR_MD = mod.widgets.RINX_AVATAR_MD
+    mod.widgets.RBX_AVATAR_LG = mod.widgets.RINX_AVATAR_LG
 
     // =========================================================================
     // 14. TYPE SCALE — semantic TextStyle presets. Built on the app's real font
@@ -312,19 +308,19 @@ script_mod! {
     mod.widgets.RBX_FONT_REGULAR = theme.font_regular {}
     mod.widgets.RBX_FONT_BOLD = theme.font_bold {}
 
-    mod.widgets.RBX_TEXT_PAGE_TITLE    = mod.widgets.RBX_FONT_BOLD    { font_size: mod.widgets.RINX_TITLE_SIZE, line_spacing: 1.25 }
+    mod.widgets.RBX_TEXT_PAGE_TITLE    = mod.widgets.RBX_FONT_BOLD    { font_size: mod.widgets.RINX_FONT_XL, line_spacing: 1.25 }
     // Section / group title inside a page.
-    mod.widgets.RBX_TEXT_SECTION_TITLE = mod.widgets.RBX_FONT_BOLD    { font_size: 13.0 * mod.widgets.RINX_TEXT_SCALE, line_spacing: 1.25 }
+    mod.widgets.RBX_TEXT_SECTION_TITLE = mod.widgets.RBX_FONT_BOLD    { font_size: mod.widgets.RINX_FONT_LG, line_spacing: 1.25 }
     // Card title.
-    mod.widgets.RBX_TEXT_CARD_TITLE    = mod.widgets.RBX_FONT_BOLD    { font_size: 12.0 * mod.widgets.RINX_TEXT_SCALE, line_spacing: 1.3 }
+    mod.widgets.RBX_TEXT_CARD_TITLE    = mod.widgets.RBX_FONT_BOLD    { font_size: mod.widgets.RINX_FONT_LG, line_spacing: 1.3 }
     // Default body / list-row title.
-    mod.widgets.RBX_TEXT_BODY          = mod.widgets.RBX_FONT_REGULAR { font_size: mod.widgets.RINX_BODY_SIZE, line_spacing: 1.35 }
+    mod.widgets.RBX_TEXT_BODY          = mod.widgets.RBX_FONT_REGULAR { font_size: mod.widgets.RINX_FONT_MD, line_spacing: 1.35 }
     // Emphasized body (selected value, key figure).
-    mod.widgets.RBX_TEXT_BODY_STRONG   = mod.widgets.RBX_FONT_BOLD    { font_size: mod.widgets.RINX_BODY_SIZE, line_spacing: 1.35 }
+    mod.widgets.RBX_TEXT_BODY_STRONG   = mod.widgets.RBX_FONT_BOLD    { font_size: mod.widgets.RINX_FONT_MD, line_spacing: 1.35 }
     // Meta / caption / helper text.
-    mod.widgets.RBX_TEXT_META          = mod.widgets.RBX_FONT_REGULAR { font_size: mod.widgets.RINX_META_SIZE,  line_spacing: 1.3 }
+    mod.widgets.RBX_TEXT_META          = mod.widgets.RBX_FONT_REGULAR { font_size: mod.widgets.RINX_FONT_XS, line_spacing: 1.3 }
     // Badge / chip label (single line).
-    mod.widgets.RBX_TEXT_BADGE         = mod.widgets.RBX_FONT_BOLD    { font_size: 9.0 * mod.widgets.RINX_TEXT_SCALE }
+    mod.widgets.RBX_TEXT_BADGE         = mod.widgets.RBX_FONT_BOLD    { font_size: mod.widgets.RINX_FONT_2XS }
 }
 
 // Brand identity is content. Interface colors use per-instance theme snapshots.
@@ -450,5 +446,75 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "selected row too faint:\n  {}", failures.join("\n  "));
+    }
+
+    #[test]
+    fn ink_border_and_syntax_gradients_remain_distinct_and_wcag_compliant() {
+        use makepad_widgets::*;
+        use crate::theme::{Accent, Appearance, Selection};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut first = true;
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            for accent in [Accent::Teal, Accent::Violet] {
+                cx.with_vm(|vm| {
+                    if first {
+                        crate::theme::tests::install(vm, Selection { appearance, accent });
+                        first = false;
+                    } else {
+                        vm.with_reload(|vm| crate::theme::tests::install(vm, Selection { appearance, accent }));
+                    }
+                    super::script_mod(vm);
+                    let label = format!("{appearance:?}/{accent:?}");
+
+                    // 4-step ink hierarchy stays distinct and >= 4.5:1 on page/surface/elevated/field
+                    let ink1 = token_hex(vm, "RINX_INK");
+                    let ink2 = token_hex(vm, "RINX_INK_SECONDARY");
+                    let ink3 = token_hex(vm, "RINX_INK_TERTIARY");
+                    let ink4 = token_hex(vm, "RINX_DISABLED");
+                    assert_ne!(ink1, ink2, "{label}: primary and secondary ink collapsed");
+                    assert_ne!(ink2, ink3, "{label}: secondary and tertiary ink collapsed");
+                    assert_ne!(ink3, ink4, "{label}: tertiary and disabled ink collapsed");
+                    for bg_name in ["RINX_PAGE", "RINX_SURFACE", "RINX_ELEVATED", "RINX_FIELD"] {
+                        let bg = token_hex(vm, bg_name);
+                        for fg_name in ["RINX_INK", "RINX_INK_SECONDARY", "RINX_INK_TERTIARY"] {
+                            let ratio = self::contrast(token_hex(vm, fg_name), bg);
+                            assert!(ratio >= 4.5, "{label}: {fg_name} on {bg_name} = {ratio:.2}:1 (< 4.5:1)");
+                        }
+                    }
+
+                    // 4-step border hierarchy stays distinct and strong border meets 3.0:1 non-text AA
+                    let b_sub = token_hex(vm, "RINX_BORDER_SUBTLE");
+                    let b_def = token_hex(vm, "RINX_BORDER");
+                    let b_ovr = token_hex(vm, "RINX_BORDER_OVERLAY");
+                    let b_str = token_hex(vm, "RINX_BORDER_STRONG");
+                    assert_ne!(b_sub, b_def, "{label}: subtle and default border collapsed");
+                    assert_ne!(b_def, b_ovr, "{label}: default and overlay border collapsed");
+                    assert_ne!(b_ovr, b_str, "{label}: overlay and strong border collapsed");
+                    for bg_name in ["RINX_PAGE", "RINX_SURFACE"] {
+                        let ratio = self::contrast(b_str, token_hex(vm, bg_name));
+                        assert!(ratio >= 3.0, "{label}: RINX_BORDER_STRONG on {bg_name} = {ratio:.2}:1 (< 3.0:1)");
+                    }
+
+                    // 6-color syntax palette stays non-monochrome and >= 4.5:1 against code & card bg
+                    let code_bg = token_hex(vm, "RINX_CODE_BG");
+                    let syn_roles = [
+                        "RINX_SYNTAX_KEYWORD",
+                        "RINX_SYNTAX_STRING",
+                        "RINX_SYNTAX_FUNCTION",
+                        "RINX_SYNTAX_NUMBER",
+                        "RINX_SYNTAX_TYPE",
+                        "RINX_SYNTAX_COMMENT",
+                    ];
+                    let mut unique_hues = std::collections::HashSet::new();
+                    for role in syn_roles {
+                        let c = token_hex(vm, role);
+                        unique_hues.insert(c);
+                        let ratio = self::contrast(c, code_bg);
+                        assert!(ratio >= 4.5, "{label}: {role} on RINX_CODE_BG = {ratio:.2}:1 (< 4.5:1)");
+                    }
+                    assert_eq!(unique_hues.len(), 6, "{label}: syntax palette collapsed ({unique_hues:?})");
+                });
+            }
+        }
     }
 }

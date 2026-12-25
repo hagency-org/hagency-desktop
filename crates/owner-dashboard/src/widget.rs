@@ -134,8 +134,9 @@ script_mod! {
         width: 56 height: OD_CONTROL text: "" padding: 0 margin: 0
         label_walk: Walk{width: 0 height: 0 margin: Inset{}}
         draw_bg +: {
-            color: OD_TRACK color_active: OD_POS_FG
-            knob_color: uniform(#fff)
+            color: OD_MUTED color_active: OD_ACCENT_FILL
+            knob_color: uniform(OD_SURFACE)
+            knob_active_color: uniform(OD_ON_ACCENT)
             ring_color: uniform(OD_ACCENT)
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
@@ -144,7 +145,7 @@ script_mod! {
                 sdf.fill_keep(self.color.mix(self.color_active, self.active))
                 sdf.stroke(self.ring_color, 2.0 * self.focus)
                 sdf.circle(p.x + 14.0 + 18.0 * self.active, p.y + 14.0, 11.5)
-                sdf.fill(self.knob_color)
+                sdf.fill(self.knob_color.mix(self.knob_active_color, self.active))
                 return sdf.result * (1.0 - 0.5 * self.disabled)
             }
         }

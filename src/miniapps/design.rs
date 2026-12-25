@@ -786,7 +786,7 @@ mod.widgets.RinxToggle = mod.widgets.RinxKeyButton{height:max(44,mod.widgets.RIN
 }
 // The track is iOS's 51 x 31; the tap target is the full 44 pt tall around it.
 mod.widgets.RinxSwitch = mod.widgets.RinxKeyButton{width:51 height:44 text:"" padding:0
-    draw_bg +: {selected:instance(0.0) on_color:uniform(#x1f9d55) off_color:uniform(#x7f8b9c) knob:uniform(#fff)
+    draw_bg +: {selected:instance(0.0) on_color:uniform(mod.widgets.RINX_ACCENT) off_color:uniform(mod.widgets.RINX_BORDER_STRONG) knob:uniform(mod.widgets.RINX_SURFACE) knob_on:uniform(mod.widgets.RINX_ON_ACCENT)
         pixel:fn(){
             let sdf=Sdf2d.viewport(self.pos * self.rect_size)
             let h=min(31.0,self.rect_size.y)
@@ -795,7 +795,7 @@ mod.widgets.RinxSwitch = mod.widgets.RinxKeyButton{width:51 height:44 text:"" pa
             sdf.fill(self.off_color.mix(self.on_color,self.selected))
             let r=h*0.5-2.5
             sdf.circle(2.5+r+(self.rect_size.x-5.0-2.0*r)*self.selected,y0+h*0.5,r)
-            sdf.fill(self.knob)
+            sdf.fill(self.knob.mix(self.knob_on,self.selected))
             // Disabled switches fade as a whole, in either position.
             return self.draw_focus_ring(sdf.result*(1.0-0.5*self.disabled), #0000)
         }
@@ -857,8 +857,8 @@ mod.widgets.RinxProgress = mod.widgets.RinxAmountSlider{height:8 enabled:false
             match_anchor_width: true
             panel_padding: Inset{left: -10 right: 0 top: 6 bottom: 6}
             draw_panel +: {
-                color: if mod.widgets.RINX_DARK {mod.widgets.RINX_FIELD} else {mod.widgets.RINX_SURFACE}
-                border_color: mod.widgets.RINX_BORDER
+                color: mod.widgets.RINX_ELEVATED
+                border_color: mod.widgets.RINX_BORDER_OVERLAY
                 border_size: if mod.widgets.RINX_DARK {1.0} else {0.0}
                 border_radius: 12.0
                 shadow_color: if mod.widgets.RINX_DARK {#x00000099} else {#x0000002e}
