@@ -312,16 +312,24 @@ ABILITY_BACKUP=""
 cleanup() {
     if [[ -n "$PROFILE_BACKUP" && -f "$PROFILE_BACKUP" ]]; then
         mv -f "$PROFILE_BACKUP" "$PROFILE_PATH"
+        PROFILE_BACKUP=""
     fi
     if [[ -n "$DEVECO_SIGN_BACKUP" && -f "$DEVECO_SIGN_BACKUP" ]]; then
         mkdir -p "$(dirname "$DEVECO_SIGN_CONFIG_PATH")"
+        chmod 700 "$(dirname "$DEVECO_SIGN_CONFIG_PATH")"
         mv -f "$DEVECO_SIGN_BACKUP" "$DEVECO_SIGN_CONFIG_PATH"
+        chmod 600 "$DEVECO_SIGN_CONFIG_PATH"
+        DEVECO_SIGN_BACKUP=""
     fi
     if [[ -n "$ABILITY_BACKUP" && -f "$ABILITY_BACKUP" ]]; then
         mv -f "$ABILITY_BACKUP" "$ABILITY_PATH"
+        ABILITY_BACKUP=""
     fi
 }
 trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
 
 # If DevEco Studio wrote automatic debug signingConfigs into `.sign/sign-config.json5` (DevEco 26+)
 # or `build-profile.json5`, mirror them into ~/.hagency-signing/harmony-signing-configs.json (mode 600)
@@ -331,16 +339,28 @@ import json
 import os
 import re
 import sys
+import tempfile
 
 profile_path, deveco_sign_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
 
 def save_external(configs):
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    out_dir = os.path.dirname(out_path)
+    os.makedirs(out_dir, mode=0o700, exist_ok=True)
+    os.chmod(out_dir, 0o700)
     serialized = json.dumps(configs, indent=2, ensure_ascii=False) + "\n"
-    fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(serialized)
-    os.chmod(out_path, 0o600)
+    fd, tmp_path = tempfile.mkstemp(prefix=".harmony-signing.", dir=out_dir)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(serialized)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, out_path)
+        os.chmod(out_path, 0o600)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
 
 if os.path.isfile(deveco_sign_path):
     try:
@@ -384,24 +404,32 @@ if [[ -n "$SIGNING_CONFIG" ]]; then
         echo "Error: signing config not found: $SIGNING_CONFIG" >&2
         exit 1
     fi
-    # Refuse signing files located inside the repository checkout.
-    ABS_SIGNING="$(cd "$(dirname "$SIGNING_CONFIG")" && pwd)/$(basename "$SIGNING_CONFIG")"
-    case "$ABS_SIGNING" in
-        "$REPO_ROOT"/*)
-            echo "Error: keep signing config outside the repository checkout." >&2
-            exit 1
-            ;;
-    esac
+    # Refuse signing files (or symlinks resolving) inside the repository checkout.
+    ABS_SIGNING="$(python3 - "$REPO_ROOT" "$SIGNING_CONFIG" <<'PY'
+import os, sys
+repo = os.path.realpath(sys.argv[1])
+signing = os.path.realpath(sys.argv[2])
+if signing == repo or signing.startswith(repo + os.sep):
+    sys.exit("Error: keep signing config outside the repository checkout.")
+print(signing)
+PY
+)"
     PROFILE_BACKUP="$(mktemp "${TMPDIR:-/tmp}/hagency-ohos-profile.XXXXXX")"
-    cp -f "$PROFILE_PATH" "$PROFILE_BACKUP"
+    cp -pf "$PROFILE_PATH" "$PROFILE_BACKUP"
     chmod 600 "$PROFILE_PATH"
     python3 - "$PROFILE_PATH" "$ABS_SIGNING" <<'PY'
+import json
 import sys
 profile_path, signing_path = sys.argv[1], sys.argv[2]
 profile = open(profile_path, 'r', encoding='utf-8').read()
-configs = open(signing_path, 'r', encoding='utf-8').read().strip()
-if not (configs.startswith('[') and configs.endswith(']')):
+raw_configs = open(signing_path, 'r', encoding='utf-8').read().strip()
+try:
+    parsed = json.loads(raw_configs)
+except json.JSONDecodeError as exc:
+    sys.exit(f"Error: signing config is not valid JSON: {exc}")
+if not isinstance(parsed, list):
     sys.exit("Error: signing config must be a JSON array of signingConfigs")
+configs = json.dumps(parsed, indent=2, ensure_ascii=False)
 needle = '"signingConfigs": []'
 if profile.count(needle) != 1:
     sys.exit("Error: build-profile.json5 must contain empty signingConfigs: [] to inject --signing-config")
@@ -411,7 +439,7 @@ fi
 
 if [[ "$FORWARD_LAUNCH_PARAMS" -eq 1 ]]; then
     ABILITY_BACKUP="$(mktemp "${TMPDIR:-/tmp}/hagency-ohos-ability.XXXXXX")"
-    cp -f "$ABILITY_PATH" "$ABILITY_BACKUP"
+    cp -pf "$ABILITY_PATH" "$ABILITY_BACKUP"
     python3 - "$ABILITY_PATH" <<'PY'
 import sys
 path = sys.argv[1]

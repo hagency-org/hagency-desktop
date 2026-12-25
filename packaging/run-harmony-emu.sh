@@ -135,17 +135,24 @@ echo "==> Target HarmonyOS device: $TARGET ($( [[ "$IS_PHYSICAL_DEVICE" -eq 1 ]]
 # If --skip-build was passed after signing in DevEco Studio, harvest & sign automatically via --hvigor-only.
 OUT_DIR="$OHOS_PROJECT/entry/build/default/outputs/default"
 DEFAULT_SIGNING_CONFIG="${HAGENCY_OHOS_SIGNING_CONFIG:-$HOME/.hagency-signing/harmony-signing-configs.json}"
-if [[ "$SKIP_BUILD" -eq 1 && -z "$HAP_PATH" && ! -f "$OUT_DIR/entry-default-signed.hap" ]]; then
+REQUESTED_UNSIGNED=0
+for arg in ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}; do
+    if [[ "$arg" == "--unsigned" ]]; then
+        REQUESTED_UNSIGNED=1
+        break
+    fi
+done
+if [[ "$SKIP_BUILD" -eq 1 && "$REQUESTED_UNSIGNED" -eq 0 && -z "$HAP_PATH" && ! -f "$OUT_DIR/entry-default-signed.hap" ]]; then
     if [[ -f "$OHOS_PROJECT/.sign/sign-config.json5" || -f "$DEFAULT_SIGNING_CONFIG" ]] \
         || ! grep -q '"signingConfigs": \[\]' "$OHOS_PROJECT/build-profile.json5" 2>/dev/null; then
         echo "==> Detected HarmonyOS signing config; assembling signed HAP (--hvigor-only)"
-        "$SCRIPT_DIR/build-harmony-hap.sh" --hvigor-only
+        "$SCRIPT_DIR/build-harmony-hap.sh" --hvigor-only ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
     fi
 fi
 
 # ---- 2. Build HAP unless skipped ----
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-    "$SCRIPT_DIR/build-harmony-hap.sh" "${BUILD_ARGS[@]}"
+    "$SCRIPT_DIR/build-harmony-hap.sh" ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
 fi
 
 # ---- 3. Locate HAP artifact ----

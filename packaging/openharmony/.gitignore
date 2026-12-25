@@ -17,3 +17,12 @@
 /.clang-format
 /.clang-tidy
 /.cxx
+*.p12
+*.p7b
+*.cer
+*.csr
+*.jks
+*.keystore
+*.hap
+*.hsp
+*.app
