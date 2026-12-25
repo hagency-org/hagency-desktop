@@ -185,9 +185,11 @@ class PackagingTests(unittest.TestCase):
             )
             self.assertEqual(posix_env["AR_aarch64_linux_android"], str(bin_dir / "llvm-ar"))
 
-    def test_builds_workflow_uses_repo_root_packager(self):
+    def test_builds_workflow_keeps_mobile_apks_cli_free_and_retains_root_packager(self):
         workflow = (package.ROOT / ".github/workflows/builds.yml").read_text()
-        self.assertIn("python3 tools/package-octos.py android --", workflow)
+        self.assertNotIn("package-octos.py", workflow)
+        self.assertIn("--package-name=org.hagency.hagency", workflow)
+        self.assertIn("--features mobile", workflow)
         self.assertNotIn("crates/hagency-app/tools/package-octos.py", workflow)
         self.assertTrue((package.ROOT / "tools/package-octos.py").is_file())
 
