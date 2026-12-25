@@ -809,7 +809,7 @@ script_mod! {
             }
             mobile_approvals_banner := Section {visible: false width: Fill height: Fit padding: 12 spacing: 8
                 draw_bg +: {border_color: mod.widgets.RINX_DANGER_FG}
-                mobile_approvals_text := Text {draw_text +: {color: mod.widgets.RINX_DANGER_FG text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
+                mobile_approvals_text := Text {draw_text +: {color: mod.widgets.RINX_DANGER_FG text_style: theme.font_bold{font_size: mod.widgets.RINX_FONT_MD}}}
                 View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8
                     mobile_review_approvals := Primary {text: #(crate::i18n::tr("View pending approvals")) i18n_text: "View pending approvals"}
                     mobile_open_approval_rooms := Action {text: #(crate::i18n::tr("Approval rooms")) i18n_text: "Approval rooms"}

@@ -69,7 +69,7 @@ script_mod! {
 
         main_content := SolidView {
             show_bg: true
-            draw_bg.color: mod.widgets.RINX_PAGE
+            draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
             padding: Inset{top: mod.widgets.RINX_SPACE_2, left: mod.widgets.RINX_SPACE_4, right: mod.widgets.RINX_SPACE_4 },
             flow: Down
 

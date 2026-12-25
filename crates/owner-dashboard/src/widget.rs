@@ -65,7 +65,7 @@ script_mod! {
         padding: Inset{left: 16 right: 16 top: 14 bottom: 14}
         draw_bg +: {color: OD_SURFACE border_color: OD_SEPARATOR border_size: 0.0 border_radius: OD_RADIUS}
     }
-    mod.widgets.OdSeparator = SolidView {width: Fill height: 1 draw_bg.color: OD_SEPARATOR}
+    mod.widgets.OdSeparator = SolidView {width: Fill height: 1 draw_bg +: {color: instance(OD_SEPARATOR)}}
 
     mod.widgets.OdButton = Button {
         width: Fit height: OD_CONTROL margin: 0

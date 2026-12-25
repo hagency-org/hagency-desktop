@@ -586,9 +586,9 @@ pub fn script_mod(vm: &mut ScriptVm) {
             .heap
             .set_value(widgets, LiveId::from_str(name).into(), value, NoTrap);
     }
-    let ctrl_lg = s.control_height.max(24. * s.text_scale + 20.).max(38. * s.text_scale);
-    let ctrl_md = (36. * s.text_scale).max(36.);
-    let ctrl_sm = (28. * s.text_scale).max(28.);
+    let ctrl_lg = s.control_height.max(24. * s.text_scale + 20.);
+    let ctrl_md = (36. * s.text_scale).max(36.).min(ctrl_lg);
+    let ctrl_sm = (28. * s.text_scale).max(28.).min(ctrl_md);
     let row_h = (40. * s.text_scale).max(40.);
     script_eval!(vm, {
         mod.widgets.RINX_TEXT_SCALE = #(s.text_scale)
@@ -919,6 +919,40 @@ pub(crate) mod tests {
                 assert_ne!(s.surface, s.field);
                 let is_dark = luminance(s.page) < 0.5;
                 assert_eq!(is_dark, appearance == Appearance::Dark);
+            });
+        }
+    }
+
+    #[test]
+    fn control_height_ladder_preserves_canonical_large_target_and_monotonic_order() {
+        for text_scale in [1.0_f64, 1.35, 1.5, 2.0] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.with_vm(|vm| {
+                install(vm, Selection::default());
+                let theme = vm.module(id!(theme));
+                vm.bx.heap.set_value(
+                    theme,
+                    LiveId::from_str("octo_typography_scale").into(),
+                    text_scale.into(),
+                    NoTrap,
+                );
+                vm.with_reload(script_mod);
+                let widgets = vm.module(id!(widgets));
+                let read = |name: &str| {
+                    vm.bx
+                        .heap
+                        .value(widgets, LiveId::from_str(name).into(), NoTrap)
+                        .as_number()
+                        .unwrap_or_else(|| panic!("missing numeric token {name}"))
+                };
+                let sm = read("RINX_CTRL_SM");
+                let md = read("RINX_CTRL_MD");
+                let lg = read("RINX_CTRL_LG");
+                let legacy = read("RINX_CONTROL_HEIGHT");
+                let expected_lg = 44.0_f64.max(24.0 * text_scale + 20.0);
+                assert!((lg - expected_lg).abs() < 1e-6, "scale={text_scale}: lg={lg} != {expected_lg}");
+                assert!((legacy - lg).abs() < 1e-6, "scale={text_scale}: legacy={legacy} != lg={lg}");
+                assert!(sm <= md && md <= lg, "scale={text_scale}: expected {sm} <= {md} <= {lg}");
             });
         }
     }

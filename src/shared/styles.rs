@@ -453,7 +453,7 @@ script_mod! {
         }
         SolidView {
             width: 1 height: 16
-            draw_bg.color: mod.widgets.RINX_BORDER
+            draw_bg +: {color: instance(mod.widgets.RINX_BORDER)}
         }
         close := mod.widgets.MiniAppCapsuleButton {
             icon_walk: Walk{width: 17 height: 17 margin: 0}
@@ -603,6 +603,9 @@ mod button_alignment_tests {
         vm.bx.captured_errors = Some(Vec::new());
         crate::app::register_widgets(vm);
         if (text_scale - 1.0).abs() > 1e-3 {
+            let ctrl_lg = 44.0_f32.max(24.0 * text_scale + 20.0);
+            let ctrl_md = 36.0_f32.max(36.0 * text_scale).min(ctrl_lg);
+            let ctrl_sm = 28.0_f32.max(28.0 * text_scale).min(ctrl_md);
             script_eval!(vm, {
                 mod.widgets.RINX_TEXT_SCALE = #(text_scale)
                 mod.widgets.RINX_FONT_2XS = #(8.5 * text_scale)
@@ -614,10 +617,10 @@ mod button_alignment_tests {
                 mod.widgets.RINX_FONT_2XL = #(22.0 * text_scale)
                 mod.widgets.RINX_BODY_SIZE = #(14.0 * text_scale)
                 mod.widgets.RINX_META_SIZE = #(12.0 * text_scale)
-                mod.widgets.RINX_CTRL_SM = #(28.0_f32.max(28.0 * text_scale))
-                mod.widgets.RINX_CTRL_MD = #(36.0_f32.max(36.0 * text_scale))
-                mod.widgets.RINX_CTRL_LG = #(44.0_f32.max(24.0 * text_scale + 20.0).max(38.0 * text_scale))
-                mod.widgets.RINX_CONTROL_HEIGHT = #(44.0_f32.max(24.0 * text_scale + 20.0).max(38.0 * text_scale))
+                mod.widgets.RINX_CTRL_SM = #(ctrl_sm)
+                mod.widgets.RINX_CTRL_MD = #(ctrl_md)
+                mod.widgets.RINX_CTRL_LG = #(ctrl_lg)
+                mod.widgets.RINX_CONTROL_HEIGHT = #(ctrl_lg)
             });
             crate::theme::reapply_controls(vm);
             crate::shared::styles::script_mod(vm);

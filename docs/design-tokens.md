@@ -159,9 +159,9 @@ Desktop UI uses the **Desktop Compact (`36pt`)** ladder by default, reserving
 `44pt` (`RINX_CTRL_LG` / `RINX_CONTROL_HEIGHT`) for primary hero CTAs, mobile
 touch layouts, and explicit accessibility text-scale growth:
 
-- `RINX_CTRL_SM` = `max(28.0, 28.0 * RINX_TEXT_SCALE)` — Segmented tabs, filter chips, compact card actions
-- `RINX_CTRL_MD` = `max(36.0, 36.0 * RINX_TEXT_SCALE)` — **Desktop default** buttons, text inputs, settings dropdowns, modal actions
-- `RINX_CTRL_LG` *(alias `RINX_CONTROL_HEIGHT`)* = `max(44.0, 24.0 * RINX_TEXT_SCALE + 20.0, 38.0 * RINX_TEXT_SCALE)` — Hero CTAs, touch-target forms
+- `RINX_CTRL_SM` = `min(RINX_CTRL_MD, max(28.0, 28.0 * RINX_TEXT_SCALE))` — Segmented tabs, filter chips, compact card actions
+- `RINX_CTRL_MD` = `min(RINX_CTRL_LG, max(36.0, 36.0 * RINX_TEXT_SCALE))` — **Desktop default** buttons, text inputs, settings dropdowns, modal actions
+- `RINX_CTRL_LG` *(alias `RINX_CONTROL_HEIGHT`)* = `max(44.0, 24.0 * RINX_TEXT_SCALE + 20.0)` — Hero CTAs, touch-target forms
 - `RINX_ROW_H` = `max(40.0, 40.0 * RINX_TEXT_SCALE)` — Standard desktop list/settings row height
 - `RINX_ICON_{XS,SM,MD,LG}` = `12.0 / 16.0 / 20.0 / 24.0`
 - `RINX_AVATAR_{SM,MD,LG,XL}` = `28.0 / 38.0 / 48.0 / 72.0`

@@ -33,7 +33,7 @@ script_mod! {
         margin: 0.0,
         padding: 0.0, spacing: 0.0
         show_bg: true
-        draw_bg.color: mod.widgets.RINX_BORDER_SUBTLE
+        draw_bg +: {color: instance(mod.widgets.RINX_BORDER_SUBTLE)}
     }
 
     mod.widgets.Filler = View { width: Fill, height: Fill }
