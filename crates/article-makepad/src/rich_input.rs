@@ -216,6 +216,7 @@ script_mod! {
         is_read_only: false
         is_numeric_only: false
         empty_text: "Your text here"
+        link_color: theme.color_focus
         scroll_bar: mod.widgets.ScrollBar {
             bar_size: 8.0
             bar_side_margin: 2.0
@@ -716,6 +717,8 @@ pub struct ArticleRichInput {
     base_font: Option<FontFamily>,
     #[live]
     draw_link: DrawColor,
+    #[live]
+    link_color: Vec4f,
     #[live]
     draw_bold: DrawText,
     #[live]
@@ -2180,7 +2183,7 @@ impl ArticleRichInput {
         let Some(layout) = &self.laidout_text else {
             return;
         };
-        self.draw_link.color = vec4(0.34, 0.42, 0.58, 1.0);
+        self.draw_link.color = self.link_color;
         for mark in &self.marks {
             if mark.link.is_none() {
                 continue;
