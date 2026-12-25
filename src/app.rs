@@ -234,17 +234,60 @@ mod account_overlay {
         }
     }
 
-    #[derive(Script, ScriptHook, Widget)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OverlayChildKind {
+        HomeScreen,
+        LazySlot,
+        Modal,
+        Other,
+    }
+
+    #[derive(Script, Widget)]
     pub struct AccountOverlay {
         #[deref] view: View,
+        #[rust] child_kinds: Vec<OverlayChildKind>,
         #[cfg(test)]
         #[rust] pruned_modal_dispatches: usize,
+    }
+
+    impl ScriptHook for AccountOverlay {
+        fn on_after_apply(
+            &mut self,
+            _vm: &mut ScriptVm,
+            _apply: &Apply,
+            _scope: &mut Scope,
+            _value: ScriptValue,
+        ) {
+            self.child_kinds.clear();
+        }
     }
 
     #[cfg(test)]
     impl AccountOverlay {
         pub(super) fn pruned_modal_dispatches(&self) -> usize {
             self.pruned_modal_dispatches
+        }
+    }
+
+    impl AccountOverlay {
+        fn ensure_child_kinds(&mut self) {
+            if self.child_kinds.len() == self.view.children.len() {
+                return;
+            }
+            self.child_kinds.clear();
+            self.child_kinds.reserve(self.view.children.len());
+            for (id, child) in &self.view.children {
+                let kind = if *id == id!(home_screen_view) {
+                    OverlayChildKind::HomeScreen
+                } else if child.borrow::<LazyModalSlot>().is_some() {
+                    OverlayChildKind::LazySlot
+                } else if child.borrow::<Modal>().is_some() {
+                    OverlayChildKind::Modal
+                } else {
+                    OverlayChildKind::Other
+                };
+                self.child_kinds.push(kind);
+            }
         }
     }
 
@@ -260,57 +303,39 @@ mod account_overlay {
             if !(self.view.visible() || clearing) {
                 return;
             }
-            let live_edit = matches!(event, Event::LiveEdit);
-            let hot_frame_or_pointer = matches!(
-                event,
-                Event::MouseMove(_) | Event::Scroll(_) | Event::NextFrame(_) | Event::Timer(_)
-            );
-            // Prune closed modals and uninstantiated lazy slots from Signal / Timer /
-            // NextFrame / Actions / pointer event storms instead of traversing all
-            // overlay children every event.
+            // Only prune closed modals and uninstantiated lazy slots on background
+            // Signal / Timer wakeups. All pointer, scroll, keyboard, NextFrame,
+            // BackPressed, LiveEdit, and Actions events must run `View::handle_event`
+            // so `EventOrder::Up` dispatches in reverse Z-order (topmost overlay
+            // menus/modals before `home_screen_view` underneath) and closing modals
+            // finish `tick_fade` and `release_orphaned_scroll_blocks`.
+            if !matches!(event, Event::Signal | Event::Timer(_)) {
+                self.view.handle_event(cx, event, scope);
+                return;
+            }
+            self.ensure_child_kinds();
             let children_len = self.view.children.len();
-            for idx in 0..children_len {
-                let (id, child) = {
-                    let (id, child) = &self.view.children[idx];
-                    (*id, child.clone())
+            for idx in (0..children_len).rev() {
+                let should_dispatch = match self.child_kinds[idx] {
+                    OverlayChildKind::HomeScreen => true,
+                    OverlayChildKind::LazySlot => self.view.children[idx]
+                        .1
+                        .borrow::<LazyModalSlot>()
+                        .is_some_and(|slot| slot.is_open()),
+                    OverlayChildKind::Modal => self.view.children[idx]
+                        .1
+                        .borrow::<Modal>()
+                        .is_some_and(|modal| modal.is_open()),
+                    OverlayChildKind::Other => self.view.children[idx].1.visible(),
                 };
-                if id == id!(home_screen_view) {
-                    child.handle_event(cx, event, scope);
-                    continue;
-                }
-                if let Some(slot) = child.borrow::<LazyModalSlot>() {
-                    let should_dispatch = slot.is_open() || (slot.is_instantiated() && (clearing || live_edit));
-                    drop(slot);
-                    if !should_dispatch {
-                        #[cfg(test)]
-                        {
-                            self.pruned_modal_dispatches += 1;
-                        }
-                        continue;
-                    }
-                    child.handle_event(cx, event, scope);
-                    continue;
-                }
-                if let Some(modal) = child.borrow::<Modal>() {
-                    let should_dispatch = modal.is_open() || clearing || live_edit;
-                    drop(modal);
-                    if !should_dispatch {
-                        #[cfg(test)]
-                        {
-                            self.pruned_modal_dispatches += 1;
-                        }
-                        continue;
-                    }
-                    child.handle_event(cx, event, scope);
-                    continue;
-                }
-                if hot_frame_or_pointer && !child.visible() {
+                if !should_dispatch {
                     #[cfg(test)]
                     {
                         self.pruned_modal_dispatches += 1;
                     }
                     continue;
                 }
+                let child = self.view.children[idx].1.clone();
                 child.handle_event(cx, event, scope);
             }
         }
@@ -4921,4 +4946,162 @@ mod caption_controls_tests {
         assert_eq!(app.caption_tabs_snapshot.active_tab, Some(r1.tab_id()));
         assert_eq!(app.caption_tabs_snapshot.recently_closed, vec![r2]);
     }
+
+    #[test]
+    fn overlay_menus_capture_pointer_hits_above_home_screen() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        use std::cell::Cell;
+
+        let size = dvec2(1280.0, 800.0);
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.display_context.screen_size = size;
+        crate::home::home_screen::set_effective_is_desktop_for_test(&mut cx, Some(true));
+        let mut app = standalone_app(&mut cx);
+        app.app_state.logged_in = true;
+        app.update_login_visibility(&mut cx);
+
+        let frame_pass = DrawPass::new(&mut cx);
+        frame_pass.set_size(&mut cx, size);
+        let mut frame_list = DrawList2d::new(&mut cx);
+        let mut draw_frame = |cx: &mut Cx, app: &mut App| {
+            cx.redraw_all();
+            let event = std::mem::take(&mut cx.new_draw_event);
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&frame_pass, None);
+            frame_list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_overlay());
+            app.ui
+                .widget(cx2d.cx, ids!(overlay_container))
+                .draw_walk_all(
+                    &mut cx2d,
+                    &mut Scope::with_data(&mut app.app_state),
+                    Walk::fixed(size.x, size.y),
+                );
+            cx2d.end_pass_sized_turtle();
+            frame_list.end(&mut cx2d);
+            cx2d.end_pass(&frame_pass);
+        };
+
+        draw_frame(&mut cx, &mut app);
+        let window_id = WindowId(0, 0);
+
+        // 1. Open CaptionMenu directly over RoomsSidebar (`home_screen_view` underneath)
+        //    and verify `settings_item` wins MouseMove + click over RoomsSidebar.
+        let menu_uid = app.ui.widget(&cx, ids!(caption_menu_button)).widget_uid();
+        let open_caption_menu = cx.capture_actions(|cx| {
+            cx.widget_action(menu_uid, NavigationBarButtonAction::Clicked);
+        });
+        app.handle_actions(&mut cx, &open_caption_menu);
+        draw_frame(&mut cx, &mut app);
+        assert!(app.ui.caption_menu(&cx, ids!(caption_menu)).is_currently_shown());
+        assert!(app.ui.widget(&cx, ids!(home_screen_view)).visible());
+
+        let settings_item = app.ui.widget(&cx, ids!(caption_menu.main_content.settings_item));
+        let raw_rect = settings_item.area().rect(&cx);
+        let pt = raw_rect.pos + raw_rect.size * 0.5;
+        assert!(pt.x > 0.0 && pt.y > 0.0);
+
+        let overlay_container = app.ui.widget(&cx, ids!(overlay_container));
+        let move_ev = Event::MouseMove(MouseMoveEvent {
+            abs: pt,
+            lock_delta: DVec2::default(),
+            window_id,
+            modifiers: KeyModifiers::default(),
+            time: 1.0,
+            handled: Cell::new(Area::Empty),
+        });
+        overlay_container.handle_event(
+            &mut cx,
+            &move_ev,
+            &mut Scope::with_data(&mut app.app_state),
+        );
+        assert_eq!(
+            move_ev.pointer_claimed_area(),
+            settings_item.area(),
+            "CaptionMenu settings_item must capture hover above home_screen_view"
+        );
+
+        let down_ev = Event::MouseDown(MouseDownEvent {
+            abs: pt,
+            button: MouseButton::PRIMARY,
+            window_id,
+            modifiers: KeyModifiers::default(),
+            time: 1.1,
+            handled: Cell::new(Area::Empty),
+        });
+        let up_ev = Event::MouseUp(MouseUpEvent {
+            abs: pt,
+            button: MouseButton::PRIMARY,
+            window_id,
+            modifiers: KeyModifiers::default(),
+            time: 1.2,
+        });
+        let mut emitted = ActionsBuf::new();
+        for ev in [&down_ev, &up_ev] {
+            let widget_actions = cx.capture_actions(|cx| {
+                overlay_container.handle_event(
+                    cx,
+                    ev,
+                    &mut Scope::with_data(&mut app.app_state),
+                );
+            });
+            if !widget_actions.is_empty() {
+                let follow_up = cx.capture_actions(|cx| {
+                    overlay_container.handle_event(
+                        cx,
+                        &Event::Actions(widget_actions),
+                        &mut Scope::with_data(&mut app.app_state),
+                    );
+                });
+                emitted.extend(follow_up);
+            }
+        }
+        if !emitted.is_empty() {
+            app.handle_actions(&mut cx, &emitted);
+            overlay_container.handle_event(
+                &mut cx,
+                &Event::Actions(emitted),
+                &mut Scope::with_data(&mut app.app_state),
+            );
+        }
+        assert!(!app.ui.caption_menu(&cx, ids!(caption_menu)).is_currently_shown());
+        assert_eq!(app.app_state.selected_tab, SelectedTab::Settings);
+
+        // 2. Return to Chats and open AccountMenu over RoomsSidebar; verify AccountMenu
+        //    settings_item wins MouseMove + click over RoomsSidebar underneath.
+        let back_to_chats = cx.capture_actions(|cx| {
+            cx.action(NavigationBarAction::GoToHome);
+        });
+        app.handle_actions(&mut cx, &back_to_chats);
+        let open_account_menu = cx.capture_actions(|cx| {
+            cx.action(AccountMenuAction::OpenDown { pos: dvec2(72.0, 480.0) });
+        });
+        app.handle_actions(&mut cx, &open_account_menu);
+        draw_frame(&mut cx, &mut app);
+        assert!(app.ui.account_menu(&cx, ids!(account_menu)).is_currently_shown());
+
+        let acct_settings = app.ui.widget(&cx, ids!(account_menu.main_content.settings_item));
+        let acct_pt =
+            acct_settings.area().rect(&cx).pos + acct_settings.area().rect(&cx).size * 0.5;
+        let acct_move_ev = Event::MouseMove(MouseMoveEvent {
+            abs: acct_pt,
+            lock_delta: DVec2::default(),
+            window_id,
+            modifiers: KeyModifiers::default(),
+            time: 2.0,
+            handled: Cell::new(Area::Empty),
+        });
+        overlay_container.handle_event(
+            &mut cx,
+            &acct_move_ev,
+            &mut Scope::with_data(&mut app.app_state),
+        );
+        assert_eq!(
+            acct_move_ev.pointer_claimed_area(),
+            acct_settings.area(),
+            "AccountMenu settings_item must capture hover above home_screen_view"
+        );
+    }
+
 }
