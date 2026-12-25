@@ -238,6 +238,7 @@ mod avatar_reuse_tests {
         for width in [260.0, 360.0] {
             draw_entry(&mut cx, &mut entry, &tagged_room, width);
             let row_rect = entry.view.area().rect(&cx);
+            let room_name = entry.view.label(&cx, ids!(FullPreview.top.room_name));
             let tag = entry.view.view(&cx, ids!(FullPreview.space_tag));
             let tag_label = entry.view.label(&cx, ids!(FullPreview.space_tag.space_tag_label));
             let timestamp = entry.view.label(&cx, ids!(FullPreview.top.timestamp));
@@ -248,6 +249,7 @@ mod avatar_reuse_tests {
                 tag_label.text(),
                 "Hagency Community · Very Long Platform Workspace +1"
             );
+            let name_rect = room_name.area().rect(&cx);
             let tag_rect = tag.area().rect(&cx);
             let ts_rect = timestamp.area().rect(&cx);
             let preview_rect = preview.area().rect(&cx);
@@ -255,6 +257,10 @@ mod avatar_reuse_tests {
             assert!(
                 ts_rect.pos.x + ts_rect.size.x <= width + 0.5,
                 "timestamp must not be pushed outside width={width}: {ts_rect:?}"
+            );
+            assert!(
+                tag_rect.pos.y >= name_rect.pos.y + name_rect.size.y + 4.0,
+                "space tag must leave clear vertical gap below room name at width={width}: name={name_rect:?} tag={tag_rect:?}"
             );
             assert!(
                 tag_rect.size.x > 0.0 && tag_rect.pos.x + tag_rect.size.x <= width + 0.5,
@@ -302,9 +308,14 @@ mod avatar_reuse_tests {
             list.end(&mut cx2d);
             cx2d.end_pass(&pass);
         }
+        let mobile_name_rect = mobile.view.label(&cx, ids!(room_name)).area().rect(&cx);
         let mobile_tag = mobile.view.view(&cx, ids!(space_tag));
         assert!(mobile_tag.visible());
         let mobile_tag_rect = mobile_tag.area().rect(&cx);
+        assert!(
+            mobile_tag_rect.pos.y >= mobile_name_rect.pos.y + mobile_name_rect.size.y + 4.0,
+            "mobile space tag must leave clear vertical gap below room name: name={mobile_name_rect:?} tag={mobile_tag_rect:?}"
+        );
         assert!(mobile_tag_rect.size.x > 0.0 && mobile_tag_rect.pos.x + mobile_tag_rect.size.x <= 375.0);
         mobile.draw_joined_room(&mut cx, &standalone_room);
         assert!(!mobile.view.view(&cx, ids!(space_tag)).visible());
@@ -362,8 +373,8 @@ script_mod! {
         flow: Right
         spacing: 4
         align: Align{x: 0.0, y: 0.5}
-        padding: Inset{left: 6, right: 6, top: 1.5, bottom: 1.5}
-        margin: Inset{top: 2, bottom: 1}
+        padding: Inset{left: 6, right: 6, top: 2, bottom: 2}
+        margin: Inset{top: 5, bottom: 2}
         show_bg: true
         draw_bg +: {
             color: mod.widgets.RINX_SELECTED
@@ -620,7 +631,7 @@ script_mod! {
                 room_name := mod.widgets.RoomName {draw_text.text_style: theme.font_regular {font_size: (12.5 * mod.widgets.RINX_TEXT_SCALE)}}
                 timestamp := mod.widgets.RoomsListEntryTimestamp {draw_text.text_style.font_size: (8.5 * mod.widgets.RINX_TEXT_SCALE)}
             }
-            space_tag := mod.widgets.RoomSpaceTag {margin: Inset{top: 0, bottom: 0}}
+            space_tag := mod.widgets.RoomSpaceTag {margin: Inset{top: 2, bottom: 1}}
             View {
                 width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
                 mod.widgets.MessagePreview {
@@ -682,6 +693,7 @@ script_mod! {
                     clip_x: false, clip_y: false
                     top := View {
                         width: Fill, height: Fit,
+                        padding: Inset{bottom: 1}
                         spacing: 3,
                         flow: Right,
                         room_name := mod.widgets.RoomName {}

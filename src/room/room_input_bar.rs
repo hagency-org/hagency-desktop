@@ -285,14 +285,22 @@ script_mod! {
                     }
                 }
 
-                emoji_picker_popup := View {
+                emoji_picker_popup := ScrollXView {
                     visible: false
-                    width: Fit
+                    width: Fill
                     height: Fit
-                    flow: Right{wrap: true}
+                    flow: Right
                     align: Align{x: 0.0, y: 0.5}
-                    margin: Inset{left: 5, top: 1, bottom: 1}
+                    padding: Inset{left: 4, right: 4, top: 1, bottom: 1}
+                    margin: Inset{left: 2, right: 2, top: 1, bottom: 1}
                     spacing: 6
+                    scroll_bars +: {
+                        scroll_bar_x: mod.widgets.ChatScrollBar {
+                            show_handle: false
+                            drag_scrolling: true
+                            use_vertical_finger_scroll: true
+                        }
+                    }
 
                     emoji_smile_button := mod.widgets.ComposerEmojiButton { text: "😀" }
                     emoji_joy_button := mod.widgets.ComposerEmojiButton { text: "😂" }
@@ -302,6 +310,12 @@ script_mod! {
                     emoji_party_button := mod.widgets.ComposerEmojiButton { text: "🎉" }
                     emoji_think_button := mod.widgets.ComposerEmojiButton { text: "🤔" }
                     emoji_clap_button := mod.widgets.ComposerEmojiButton { text: "👏" }
+                    emoji_blush_button := mod.widgets.ComposerEmojiButton { text: "😊" }
+                    emoji_pray_button := mod.widgets.ComposerEmojiButton { text: "🙏" }
+                    emoji_sunglasses_button := mod.widgets.ComposerEmojiButton { text: "😎" }
+                    emoji_rocket_button := mod.widgets.ComposerEmojiButton { text: "🚀" }
+                    emoji_hundred_button := mod.widgets.ComposerEmojiButton { text: "💯" }
+                    emoji_eyes_button := mod.widgets.ComposerEmojiButton { text: "👀", margin: Inset{right: 4} }
                 }
 
                 draft_attachment_strip := View {
@@ -557,6 +571,10 @@ script_mod! {
                 padding: 0 spacing: 0
                 draw_bg +: {color: mod.widgets.RINX_PAGE border_size: 0 border_radius: 0}
                 button_row.visible: false
+                emoji_picker_popup +: {
+                    margin: Inset{left: 0, right: 0, top: 0, bottom: 6}
+                    padding: Inset{left: 2, right: 2, top: 2, bottom: 2}
+                }
                 message_row +: {
                     align: Align{y: 0.5} spacing: 5
                     mentionable_text_input +: {
@@ -1461,9 +1479,16 @@ impl RoomInputBar {
                 (ids!(emoji_party_button), "🎉"),
                 (ids!(emoji_think_button), "🤔"),
                 (ids!(emoji_clap_button), "👏"),
+                (ids!(emoji_blush_button), "😊"),
+                (ids!(emoji_pray_button), "🙏"),
+                (ids!(emoji_sunglasses_button), "😎"),
+                (ids!(emoji_rocket_button), "🚀"),
+                (ids!(emoji_hundred_button), "💯"),
+                (ids!(emoji_eyes_button), "👀"),
             ] {
                 if self.button(cx, button_id).clicked(actions) {
                     mentionable_text_input.insert_at_cursor(cx, emoji);
+                    self.refresh_send_button_enabled(cx);
                 }
             }
         }
@@ -3879,5 +3904,152 @@ mod composer_send_tests {
             assert!(composer.voice_recorder.is_idle());
             assert!(!composer.view.view(&mut cx, ids!(voice_recorder_bar)).visible());
         }
+    }
+
+    #[test]
+    fn narrow_emoji_picker_scrolls_horizontally_on_touch_drag_and_inserts_tapped_emoji() {
+        use makepad_widgets::event::{TouchPoint, TouchState, TouchUpdateEvent};
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        use std::cell::Cell;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let root = cx.with_vm(|vm| {
+            crate::theme::tests::install(vm, crate::theme::Selection::default());
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, { mod.widgets.MobileRoomInputBar {} });
+            let widget = WidgetRef::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "MobileRoomInputBar script errors: {errors:?}");
+            widget.register_as_ui_root(vm);
+            widget
+        });
+
+        let bar = root.as_room_input_bar();
+        let room = TimelineKind::MainRoom {
+            room_id: ruma::room_id!("!emoji-scroll-test:example.org").to_owned(),
+        };
+        bar.set_room_context(&mut cx, WidgetUid(1001), room.clone(), None);
+        bar.update_room_state(&mut cx, room.room_id(), None, UserPowerLevels::all());
+
+        let draw = |cx: &mut Cx, root: &WidgetRef| {
+            cx.redraw_all();
+            let pass = DrawPass::new(cx);
+            let win = dvec2(360.0, 240.0);
+            pass.set_size(cx, win);
+            let mut list = DrawList2d::new(cx);
+            let event = std::mem::take(&mut cx.new_draw_event);
+            let mut cx_draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut cx_draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(win, Layout::flow_down());
+            root.draw_walk_all(
+                &mut cx2d,
+                &mut Scope::empty(),
+                Walk::new(Size::Fixed(360.0), Size::fit()),
+            );
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        };
+
+        let window_id = WindowId(0, 0);
+        let touch = |uid: u64, state: TouchState, abs: Vec2d, time: f64| {
+            Event::TouchUpdate(TouchUpdateEvent {
+                time,
+                window_id,
+                modifiers: KeyModifiers::default(),
+                touches: vec![TouchPoint {
+                    state,
+                    abs,
+                    time,
+                    uid,
+                    rotation_angle: 0.0,
+                    force: 1.0,
+                    radius: dvec2(1.0, 1.0),
+                    handled: Cell::new(Area::Empty),
+                    sweep_lock: Cell::new(Area::Empty),
+                }],
+            })
+        };
+        let dispatch = |cx: &mut Cx, root: &WidgetRef, event: &Event| {
+            let actions = cx.capture_actions(|cx| {
+                root.handle_event(cx, event, &mut Scope::empty());
+            });
+            if !actions.is_empty() {
+                root.handle_event(cx, &Event::Actions(actions), &mut Scope::empty());
+            }
+        };
+
+        // Initial draw and toggle open via the mobile emoji button.
+        draw(&mut cx, &root);
+        let toggle_uid = root.button(&mut cx, ids!(mobile_emoji_button)).widget_uid();
+        let toggle_actions = cx.capture_actions(|cx| {
+            cx.widget_action(toggle_uid, ButtonAction::Clicked(KeyModifiers::default()));
+        });
+        root.handle_event(&mut cx, &Event::Actions(toggle_actions), &mut Scope::empty());
+
+        draw(&mut cx, &root);
+        let popup = root.view(&mut cx, ids!(emoji_picker_popup));
+        assert!(popup.visible(), "emoji picker popup should open after clicking toggle");
+        let before = popup
+            .borrow()
+            .unwrap()
+            .scroll_extent()
+            .expect("emoji_picker_popup must have horizontal scroll_bars");
+        assert!(
+            before.max().x > 50.0,
+            "narrow emoji strip must have horizontal scroll extent: {before:?}"
+        );
+
+        // Tap the first emoji button before dragging -> inserts into composer.
+        let smile_rect = root.button(&mut cx, ids!(emoji_smile_button)).area().rect(&cx);
+        let smile_center = smile_rect.pos + smile_rect.size * 0.5;
+        dispatch(&mut cx, &root, &touch(1, TouchState::Start, smile_center, 0.0));
+        dispatch(&mut cx, &root, &touch(1, TouchState::Stop, smile_center, 0.02));
+        let input = root.mentionable_text_input(&mut cx, ids!(mentionable_text_input));
+        assert_eq!(input.text(), "😀");
+
+        // Horizontal touch drag starting over an emoji button scrolls the strip
+        // without accidentally inserting that emoji.
+        let fire_rect = root.button(&mut cx, ids!(emoji_fire_button)).area().rect(&cx);
+        let drag_start = fire_rect.pos + fire_rect.size * 0.5;
+        let drag_end = dvec2(drag_start.x - 100.0, drag_start.y);
+        dispatch(&mut cx, &root, &touch(2, TouchState::Start, drag_start, 0.20));
+        dispatch(&mut cx, &root, &touch(2, TouchState::Move, drag_end, 0.22));
+        // Hold briefly before releasing so velocity settles to 0 (no momentum fling).
+        dispatch(&mut cx, &root, &touch(2, TouchState::Move, drag_end, 0.50));
+        dispatch(&mut cx, &root, &touch(2, TouchState::Stop, drag_end, 0.52));
+
+        let after = popup
+            .borrow()
+            .unwrap()
+            .scroll_extent()
+            .expect("emoji_picker_popup keeps scroll_bars after drag");
+        assert!(
+            after.pos.x > 40.0,
+            "horizontal touch drag over emoji buttons must scroll the strip: {after:?}"
+        );
+        assert_eq!(
+            input.text(),
+            "😀",
+            "horizontal drag over an emoji button must not trigger a tap insertion"
+        );
+
+        // Redraw at scrolled offset and tap an emoji that was previously clipped on the right.
+        draw(&mut cx, &root);
+        let popup_rect = popup.area().rect(&cx);
+        let clap_rect = root.button(&mut cx, ids!(emoji_clap_button)).area().rect(&cx);
+        assert!(
+            clap_rect.pos.x >= popup_rect.pos.x - 0.5
+                && clap_rect.pos.x + clap_rect.size.x <= popup_rect.pos.x + popup_rect.size.x + 0.5,
+            "scrolled emoji should sit cleanly inside popup bounds: clap={clap_rect:?} popup={popup_rect:?}"
+        );
+        let clap_center = clap_rect.pos + clap_rect.size * 0.5;
+        dispatch(&mut cx, &root, &touch(3, TouchState::Start, clap_center, 1.00));
+        dispatch(&mut cx, &root, &touch(3, TouchState::Stop, clap_center, 1.02));
+        assert_eq!(input.text(), "😀👏");
     }
 }
