@@ -262,9 +262,9 @@ fn build_sqlite_store_config_with_cache(
     cache_path: Option<&Path>,
     passphrase: &str,
 ) -> matrix_sdk::SqliteStoreConfig {
-    #[cfg(any(target_os = "ios", target_os = "android"))]
+    #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
     let config = matrix_sdk::SqliteStoreConfig::with_low_memory_config(db_path);
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
     let config = matrix_sdk::SqliteStoreConfig::new(db_path)
         .cache_size(8 * 1024 * 1024)
         .journal_size_limit(16 * 1024 * 1024);
@@ -3658,9 +3658,9 @@ pub(crate) fn backend_runtime() -> &'static tokio::runtime::Runtime {
         // Native management dispatch reserves over 2 MiB of stack temporaries
         // in debug builds, before polling its nested SDK futures. Tokio's 2 MiB
         // default aborts when opening Hagency; allow headroom for that call tree.
-        #[cfg(any(target_os = "ios", target_os = "android"))]
+        #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
         const MAX_BLOCKING_THREADS: usize = 8;
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
         const MAX_BLOCKING_THREADS: usize = 24;
         tokio::runtime::Builder::new_multi_thread()
             .thread_stack_size(8 * 1024 * 1024)

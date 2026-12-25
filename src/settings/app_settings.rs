@@ -798,9 +798,9 @@ impl AppSettings {
         Self::update_auto_download_images_description(cx, view, prefs.auto_download_images);
 
         // The send shortcut only applies to a physical keyboard, so the
-        // soft-keyboard caveat is only relevant on iOS/Android.
+        // soft-keyboard caveat is only relevant on iOS/Android/HarmonyOS.
         view.widget(cx, ids!(send_shortcut_soft_keyboard_warning))
-            .set_visible(cx, cfg!(any(target_os = "ios", target_os = "android")));
+            .set_visible(cx, cfg!(any(target_os = "ios", target_os = "android", target_env = "ohos")));
 
         let custom_active = matches!(prefs.thumbnail_max_height, ThumbnailMaxHeight::Custom(_));
         Self::set_thumb_custom_input_read_only(cx, view, custom_active);

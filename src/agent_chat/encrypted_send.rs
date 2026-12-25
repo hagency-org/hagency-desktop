@@ -33,68 +33,81 @@ pub(crate) async fn ensure_ready(
     const KEYS_UNAVAILABLE: &str = "This Agent's device keys are not available; it may not have started on its computer yet. Your message was not sent. Check that its service is running, then try again.";
     // Give a newly starting Agent ~5s (10 `/keys/query` polls) to publish device keys
     // without freezing composer feedback for 30s when its host computer is offline.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        if !crate::room_encryption::confirmed_state(room)
-            .await
-            .map_err(|_| KEYS_UNAVAILABLE)?
-            .is_encrypted()
-        {
-            return Ok(());
-        }
-        let mentions = message
-            .mentions
-            .as_ref()
-            .map(|m| m.user_ids.clone())
-            .unwrap_or_default();
-        let has_agent_mention = mentions
+    // Share one deadline across room-state, member-list, and device-key checks so the
+    // per-user timeout branch actually fires and logs which recipient timed out.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    if !tokio::time::timeout_at(deadline, crate::room_encryption::confirmed_state(room))
+        .await
+        .map_err(|_| {
+            makepad_widgets::warning!(
+                "Encrypted Agent send blocked in {}: timed out confirming room encryption state",
+                room.room_id(),
+            );
+            KEYS_UNAVAILABLE
+        })?
+        .map_err(|_| KEYS_UNAVAILABLE)?
+        .is_encrypted()
+    {
+        return Ok(());
+    }
+    let mentions = message
+        .mentions
+        .as_ref()
+        .map(|m| m.user_ids.clone())
+        .unwrap_or_default();
+    let has_agent_mention = mentions
+        .iter()
+        .any(|u| u.localpart().starts_with("_hagency_agt_"));
+    let targets = room.direct_targets();
+    // Fast-path ordinary encrypted group chats (> 3 joined members, not a 1-target DM,
+    // no agent mention): `recipients` and `unjoined_agent_dm` are guaranteed empty/false.
+    if !has_agent_mention && room.joined_members_count() > 3 && targets.len() != 1 {
+        return Ok(());
+    }
+    let members = tokio::time::timeout_at(deadline, room.members(RoomMemberships::JOIN))
+        .await
+        .map_err(|_| {
+            makepad_widgets::warning!(
+                "Encrypted Agent send blocked in {}: timed out loading room members",
+                room.room_id(),
+            );
+            KEYS_UNAVAILABLE
+        })?
+        .map_err(|_| KEYS_UNAVAILABLE)?;
+    let joined: Vec<_> = members.into_iter().map(|m| m.user_id().to_owned()).collect();
+    if targets.len() == 1 {
+        let target = targets
             .iter()
-            .any(|u| u.localpart().starts_with("_hagency_agt_"));
-        let targets = room.direct_targets();
-        // Fast-path ordinary encrypted group chats (> 3 joined members, not a 1-target DM,
-        // no agent mention): `recipients` and `unjoined_agent_dm` are guaranteed empty/false.
-        if !has_agent_mention && room.joined_members_count() > 3 && targets.len() != 1 {
-            return Ok(());
+            .next()
+            .and_then(|id| matrix_sdk::ruma::UserId::parse(id.as_str()).ok());
+        if unjoined_agent_dm(target.as_deref(), &joined) {
+            return Err(crate::agent_access::AGENT_CHAT_GUIDANCE);
         }
-        let members = room.members(RoomMemberships::JOIN).await.map_err(|_| KEYS_UNAVAILABLE)?;
-        let joined: Vec<_> = members.into_iter().map(|m| m.user_id().to_owned()).collect();
-        if targets.len() == 1 {
-            let target = targets.iter().next().and_then(|id| matrix_sdk::ruma::UserId::parse(id.as_str()).ok());
-            if unjoined_agent_dm(target.as_deref(), &joined) {
-                return Err(crate::agent_access::AGENT_CHAT_GUIDANCE);
+    }
+    let users = recipients(joined, &mentions);
+    let client = room.client();
+    for user in users {
+        match tokio::time::timeout_at(deadline, wait_for_sendable_device(&client, &user)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                makepad_widgets::warning!(
+                    "Encrypted Agent send blocked in {}: failed to query E2EE device keys for {} ({err:?})",
+                    room.room_id(),
+                    user,
+                );
+                return Err(KEYS_UNAVAILABLE);
+            }
+            Err(_) => {
+                makepad_widgets::warning!(
+                    "Encrypted Agent send blocked in {}: timed out waiting for E2EE device keys of {}",
+                    room.room_id(),
+                    user,
+                );
+                return Err(KEYS_UNAVAILABLE);
             }
         }
-        let users = recipients(joined, &mentions);
-        let client = room.client();
-        for user in users {
-            match tokio::time::timeout(
-                Duration::from_secs(5),
-                wait_for_sendable_device(&client, &user),
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    makepad_widgets::warning!(
-                        "Encrypted Agent send blocked in {}: failed to query E2EE device keys for {} ({err:?})",
-                        room.room_id(),
-                        user,
-                    );
-                    return Err(KEYS_UNAVAILABLE);
-                }
-                Err(_) => {
-                    makepad_widgets::warning!(
-                        "Encrypted Agent send blocked in {}: timed out waiting for E2EE device keys of {}",
-                        room.room_id(),
-                        user,
-                    );
-                    return Err(KEYS_UNAVAILABLE);
-                }
-            }
-        }
-        Ok(())
-    })
-    .await
-    .unwrap_or(Err(KEYS_UNAVAILABLE))
+    }
+    Ok(())
 }
 
 #[cfg(test)]

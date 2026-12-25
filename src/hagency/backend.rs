@@ -749,6 +749,7 @@ impl Service {
         match result {
             Ok(_) => Ok(()),
             Err(error) => {
+                *self.0.matrix_checked.lock().await = None;
                 if matrix_proof_ends_session(&error) {
                     self.suspend().await?;
                 } else if error.code == "matrix_account_mismatch" {

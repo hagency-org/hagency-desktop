@@ -526,7 +526,7 @@ impl MiniAppCardRef {
     }
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct MiniAppPanel {
     #[source]
     source: ScriptObjectRef,
@@ -556,6 +556,22 @@ pub struct MiniAppPanel {
     last_send: Option<(WebMiniApp, TimelineKind)>,
 }
 
+impl ScriptHook for MiniAppPanel {
+    fn on_after_apply(
+        &mut self,
+        vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if apply.is_script_reapply() && self.more_open {
+            // Reapply resets `mini_more_sheet` to hidden; clear `more_open` so
+            // event routing cannot stay trapped in an invisible overlay.
+            vm.with_cx_mut(|cx| self.set_more_open(cx, false));
+        }
+    }
+}
+
 impl MiniAppPanel {
     fn status(&self, cx: &mut Cx, text: &str) {
         self.label(cx, ids!(mini_status)).set_text(cx, text);
@@ -574,6 +590,7 @@ impl MiniAppPanel {
         if open {
             let viewing = self.current.is_some() && self.view(cx, ids!(viewer)).visible();
             self.view(cx, ids!(mini_more_grid)).set_visible(cx, viewing);
+            cx.hide_text_ime();
         }
         self.redraw(cx);
     }

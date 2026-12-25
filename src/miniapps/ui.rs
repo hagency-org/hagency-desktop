@@ -1063,7 +1063,7 @@ impl ScriptHook for MiniAppsPanel {
             self.view.widget(cx, ids!(library)).set_visible(cx, self.showing_hub);
             self.view.view(cx, ids!(catalog)).set_visible(cx, self.showing_catalog);
             self.view.view(cx, ids!(header)).set_visible(cx, show_header);
-            self.view.view(cx, ids!(more_sheet)).set_visible(cx, self.more_open);
+            self.sync_more_sheet(cx);
             let app = !self.showing_hub && !self.showing_catalog;
             self.view.view(cx, ids!(app_content)).set_visible(cx, app && self.project_room_reply.is_none());
             self.view.view(cx, ids!(project_room_picker)).set_visible(cx, self.project_room_reply.is_some());
@@ -1144,42 +1144,51 @@ impl MiniAppsPanel {
         }
     }
 
+    fn sync_more_sheet(&self, cx: &mut Cx) {
+        self.view.view(cx, ids!(more_sheet)).set_visible(cx, self.more_open);
+        if !self.more_open {
+            return;
+        }
+        let on_import = !self.showing_catalog
+            && !self.showing_hub
+            && self.package.is_none()
+            && !self.direct_agent;
+        let title = self.current_header_title(cx);
+        let subtitle = if let Some(package) = &self.package {
+            format!("v{}", package.manifest.version)
+        } else if self.direct_agent {
+            "Hagency".to_owned()
+        } else if self.showing_hub || on_import {
+            crate::i18n::tr("Mini apps").to_owned()
+        } else {
+            crate::i18n::tr("Built-in apps").to_owned()
+        };
+        let builtin_id = self.package.as_ref().and_then(Package::builtin_id);
+        let is_agent = self.direct_agent || builtin_id == Some(super::palpo::APP_ID);
+        let is_pulse = builtin_id == Some(crate::system_apps::SPACE_PULSE_ID);
+        let is_hub = !is_agent && !is_pulse && self.showing_hub;
+        self.view.widget(cx, ids!(more_icon_agent)).set_visible(cx, is_agent);
+        self.view.widget(cx, ids!(more_icon_pulse)).set_visible(cx, is_pulse);
+        self.view.widget(cx, ids!(more_icon_hub)).set_visible(cx, is_hub);
+        self.view.widget(cx, ids!(more_icon_default)).set_visible(cx, !is_agent && !is_pulse && !is_hub);
+        self.view.label(cx, ids!(more_app_name)).set_text(cx, &title);
+        self.view.label(cx, ids!(more_app_subtitle)).set_text(cx, &subtitle);
+        let reload_label = if self.package.is_some() {
+            crate::i18n::tr("Reload mini app")
+        } else {
+            crate::i18n::tr("Refresh list")
+        };
+        self.view.label(cx, ids!(more_reload_label)).set_text(cx, reload_label);
+        self.view.view(cx, ids!(more_all_apps_tile)).set_visible(cx, !self.showing_catalog);
+        self.view.view(cx, ids!(more_hub_tile)).set_visible(cx, !self.showing_hub);
+        self.view.view(cx, ids!(more_developer_tile)).set_visible(cx, !on_import);
+    }
+
     fn set_more_open(&mut self, cx: &mut Cx, open: bool) {
         self.more_open = open;
-        self.view.view(cx, ids!(more_sheet)).set_visible(cx, open);
+        self.sync_more_sheet(cx);
         if open {
-            let title = self.current_header_title(cx);
-            let subtitle = if let Some(package) = &self.package {
-                format!("v{}", package.manifest.version)
-            } else if self.direct_agent {
-                "Hagency".to_owned()
-            } else if self.showing_hub {
-                crate::i18n::tr("Mini apps").to_owned()
-            } else {
-                crate::i18n::tr("Built-in apps").to_owned()
-            };
-            let builtin_id = self.package.as_ref().and_then(Package::builtin_id);
-            let is_agent = self.direct_agent || builtin_id == Some(super::palpo::APP_ID);
-            let is_pulse = builtin_id == Some(crate::system_apps::SPACE_PULSE_ID);
-            let is_hub = !is_agent && !is_pulse && self.showing_hub;
-            self.view.widget(cx, ids!(more_icon_agent)).set_visible(cx, is_agent);
-            self.view.widget(cx, ids!(more_icon_pulse)).set_visible(cx, is_pulse);
-            self.view.widget(cx, ids!(more_icon_hub)).set_visible(cx, is_hub);
-            self.view.widget(cx, ids!(more_icon_default)).set_visible(cx, !is_agent && !is_pulse && !is_hub);
-            self.view.label(cx, ids!(more_app_name)).set_text(cx, &title);
-            self.view.label(cx, ids!(more_app_subtitle)).set_text(cx, &subtitle);
-            let reload_label = if self.package.is_some() {
-                crate::i18n::tr("Reload mini app")
-            } else {
-                crate::i18n::tr("Refresh list")
-            };
-            self.view.label(cx, ids!(more_reload_label)).set_text(cx, reload_label);
-            self.view.view(cx, ids!(more_all_apps_tile)).set_visible(cx, !self.showing_catalog);
-            self.view.view(cx, ids!(more_hub_tile)).set_visible(cx, !self.showing_hub);
-            self.view.view(cx, ids!(more_developer_tile)).set_visible(
-                cx,
-                self.showing_catalog || self.showing_hub || (self.package.is_none() && !self.direct_agent),
-            );
+            cx.hide_text_ime();
         }
         self.view.redraw(cx);
     }
@@ -1209,6 +1218,10 @@ impl MiniAppsPanel {
                 self.notice(cx, &error);
                 self.present_review_controls(cx);
             }
+        } else {
+            self.refresh_import_rooms(cx);
+            self.show_assistant_status(cx);
+            self.view.redraw(cx);
         }
     }
 
@@ -1261,6 +1274,10 @@ impl MiniAppsPanel {
     }
     // Back closes an outer entry; a native confirmation above it cancels first.
     fn navigate_back(&mut self, cx: &mut Cx) -> bool {
+        if self.more_open {
+            self.set_more_open(cx, false);
+            return false;
+        }
         if self.reauthentication.is_some(){self.finish_reauthentication(cx,false);return false;}
         if self.execution_confirmation.is_some() {self.close_execution_confirmation(cx);return false;}
         if self.adoption_confirmation.is_some() {self.close_adoption_confirmation(cx);return false;}
@@ -2920,7 +2937,7 @@ impl Widget for MiniAppsPanel {
                 self.set_more_open(cx, open);
                 return;
             }
-            if self.view.button(cx, ids!(close)).clicked(actions) {
+            if self.view.button(cx, ids!(capsule.close)).clicked(actions) {
                 self.set_more_open(cx, false);
                 cx.action(MiniAppsAction::Close);
                 return;
@@ -2947,6 +2964,16 @@ impl Widget for MiniAppsPanel {
                 } else if self.view.button(cx, ids!(more_developer)).clicked(actions) {
                     let from_hub = self.showing_hub;
                     self.set_more_open(cx, false);
+                    if self.package.is_some() || self.direct_agent {
+                        self.direct_agent = false;
+                        self.stop(cx);
+                        self.package = None;
+                        self.palpo_action = None;
+                        self.review_notice.clear();
+                        self.reviewed_room.clear();
+                        self.import_rooms.clear();
+                        self.publish_to_assistant();
+                    }
                     self.return_to_hub = from_hub;
                     self.show_import(cx);
                     self.notice(cx, "Import an OctoSense bundle to review its services.");
@@ -3391,6 +3418,7 @@ impl MiniAppsPanelRef {
                     // A panel that is not running (its recovery page shows)
                     // is started again by coming back to it.
                     let already_open = inner.hagency_panel_running();
+                    inner.set_more_open(cx, false);
                     inner.open = true;
                     inner.direct_agent = true;
                     if !already_open {
@@ -3415,6 +3443,7 @@ impl MiniAppsPanelRef {
                     // again drops its script, host, read caches and page, and its bundle
                     // has no Palpo host that would read the link's action.
                     let running = inner.hagency_panel_running();
+                    inner.set_more_open(cx, false);
                     inner.open = true;
                     if !running {
                         inner.palpo_action = Some(id.clone());
