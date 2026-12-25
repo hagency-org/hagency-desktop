@@ -959,18 +959,34 @@ script_mod! {
         width: Fill,
         height: Fit,
         flow: Down,
-        margin: Inset{ top: 4.0, bottom: 4.0}
-        padding: Inset{ top: 1.0, bottom: 1.0, right: 10.0 }
+        margin: Inset{ top: 4.0, bottom: 4.0 }
+        padding: Inset{ top: 1.0, bottom: 1.0 }
         spacing: 0.0
         cursor: MouseCursor.Default
 
-        system_updates := RinxButton {visible: false width: Fill height: 36 margin: Inset{left: 12 right: 12}}
+        system_updates := RinxButton {
+            visible: false
+            width: Fill
+            height: Fit{min: FitBound.Abs(36.0)}
+            margin: Inset{ left: 12.0, right: 12.0 }
+            padding: Inset{ left: 14.0, right: 14.0, top: 8.0, bottom: 8.0 }
+            spacing: 0.0
+            flow: Flow.Right{wrap: true, row_align: RowAlign.Top}
+            align: Align{x: 0.5, y: 0.5}
+            icon_walk: Walk{width: 0.0, height: 0.0}
+            icon_end_walk: Walk{width: 0.0, height: 0.0}
+            label_walk: Walk{width: Fill, height: Fit}
+            label_align: Align{x: 0.5, y: 0.5}
+            draw_text +: {
+                text_style +: { line_spacing: 1.25 }
+            }
+        }
 
         body := View {
             width: Fill,
             height: Fit
             flow: Right,
-            padding: Inset{ left: 7.0, top: 2.0, bottom: 2.0 }
+            padding: Inset{ left: 7.0, right: 10.0, top: 2.0, bottom: 2.0 }
             spacing: 5.0
 
             left_container := View {
@@ -1025,21 +1041,35 @@ script_mod! {
                 text: ""
             }
 
-            avatar_row := mod.widgets.AvatarRow {}
+            avatar_row := mod.widgets.AvatarRow {
+                margin: Inset{ top: 2.0, right: 0.0 }
+            }
         }
     }
 
 
     mod.widgets.MobileStateEvent = mod.widgets.SmallStateEvent {
-        padding: Inset{left: 28 right: 28 top: 3 bottom: 3}
+        padding: Inset{ top: 3.0, bottom: 3.0 }
+        system_updates +: {
+            margin: Inset{ left: 16.0, right: 16.0 }
+        }
         body +: {
-            padding: 0
+            flow: Down
+            align: Align{x: 0.5, y: 0.0}
+            padding: Inset{ left: 24.0, right: 24.0, top: 0.0, bottom: 0.0 }
+            spacing: 4.0
             left_container.visible: false
             avatar.visible: false
+            invite_user_button +: {
+                margin: Inset{ top: 4.0, bottom: 2.0 }
+            }
             content +: {
-                align: Align{x: 0.5 y: 0.5}
+                align: Align{x: 0.5, y: 0.5}
                 margin: 0
                 draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (9 * mod.widgets.RINX_TEXT_SCALE)}}
+            }
+            avatar_row +: {
+                margin: Inset{ top: 2.0, right: 0.0 }
             }
         }
     }
@@ -1061,7 +1091,7 @@ script_mod! {
             padding: Inset{left: 7.0, right: 7.0}
             draw_text +: {
                 text_style: TEXT_SUB {},
-                color: (COLOR_DIVIDER_DARK)
+                color: mod.widgets.RINX_MUTED
             }
             text: #(crate::i18n::tr("<date>"))
         }
@@ -1088,10 +1118,15 @@ script_mod! {
 
     mod.widgets.MobileDateDivider = mod.widgets.DateDivider {
         left_line.visible: false right_line.visible: false
-        padding: 6
+        padding: Inset{ left: 16.0, right: 16.0, top: 6.0, bottom: 6.0 }
         date +: {draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (9 * mod.widgets.RINX_TEXT_SCALE)}}}
     }
-    mod.widgets.MobileReadMarker = mod.widgets.MobileDateDivider {date.text: #(crate::i18n::tr("New Messages")) date.i18n_text: "New Messages"}
+    mod.widgets.MobileReadMarker = mod.widgets.MobileDateDivider {
+        date +: {
+            text: #(crate::i18n::tr("New Messages")) i18n_text: "New Messages"
+            draw_text +: {color: mod.widgets.COLOR_READ_MARKER}
+        }
+    }
 
 
     // The top space is used to display a loading message while the room is being paginated.
@@ -1236,7 +1271,7 @@ script_mod! {
                 }
                 desktop_chat_info_button := RinxRoomInfoToggleButton {}
             }
-            LineH { draw_bg.color: #x00000014 }
+            LineH { height: 1.0 draw_bg.color: mod.widgets.RINX_BORDER }
         }
 
         // Persistent widgets drawn as the final timeline row, not header children.
@@ -2745,6 +2780,7 @@ impl Widget for RoomScreen {
                                             utd,
                                             item_drawn_status,
                                             group_header,
+                                            group_summary_label.as_deref(),
                                             tl_state.user_power.can_invite(),
                                         ),
                                         MsgLikeKind::LiveLocation(live_loc) => populate_small_state_event(
@@ -2756,6 +2792,7 @@ impl Widget for RoomScreen {
                                             live_loc,
                                             item_drawn_status,
                                             group_header,
+                                            group_summary_label.as_deref(),
                                             tl_state.user_power.can_invite(),
                                         ),
                                         MsgLikeKind::Other(other) => populate_small_state_event(
@@ -2767,6 +2804,7 @@ impl Widget for RoomScreen {
                                             other,
                                             item_drawn_status,
                                             group_header,
+                                            group_summary_label.as_deref(),
                                             tl_state.user_power.can_invite(),
                                         ),
                                     }
@@ -2794,6 +2832,7 @@ impl Widget for RoomScreen {
                                         membership_change,
                                         item_drawn_status,
                                         group_header,
+                                        group_summary_label.as_deref(),
                                         tl_state.user_power.can_invite(),
                                     )
                                 }
@@ -2807,6 +2846,7 @@ impl Widget for RoomScreen {
                                 profile_change,
                                 item_drawn_status,
                                 group_header,
+                                group_summary_label.as_deref(),
                                 tl_state.user_power.can_invite(),
                             ),
                             TimelineItemContent::OtherState(other) => {
@@ -2834,12 +2874,14 @@ impl Widget for RoomScreen {
                                         other,
                                         item_drawn_status,
                                         group_header,
+                                        group_summary_label.as_deref(),
                                         tl_state.user_power.can_invite(),
                                     )
                                 }
                             }
                             _unhandled => {
-                                let item = list.item(cx, item_id, id!(SmallStateEvent));
+                                let template = if super::home_screen::effective_is_desktop(cx) { id!(SmallStateEvent) } else { id!(MobileStateEvent) };
+                                let item = list.item(cx, item_id, template);
                                 item.label(cx, ids!(content))
                                     .set_text(cx, &plaintext_body_of_timeline_item(event_tl_item));
                                 (item, ItemDrawnStatus::both_drawn())
@@ -9497,12 +9539,13 @@ fn populate_small_state_event(
     event_content: &impl SmallStateEventContent,
     item_drawn_status: ItemDrawnStatus,
     group_header: Option<(usize, bool)>,
+    group_summary_label: Option<&str>,
     can_invite: bool,
 ) -> (WidgetRef, ItemDrawnStatus) {
     let mut new_drawn_status = item_drawn_status;
     let template = if super::home_screen::effective_is_desktop(cx) { id!(SmallStateEvent) } else { id!(MobileStateEvent) };
     let (item, existed) = list.item_with_existed(cx, item_id, template);
-    present_system_update_group(cx, &item, group_header);
+    present_system_update_group_with_label(cx, &item, group_header, group_summary_label);
     // When this row is the collapsed header of a folded group, its `body` is hidden:
     // skip profile/avatar/content work until the user expands the group.
     if group_header.is_some_and(|(_, open)| !open) {
@@ -11636,7 +11679,10 @@ pub(crate) use restore::RoomMembershipChanged;
 // room_screen/chat_header.rs, next to call_link.rs.
 #[path = "room_screen/call_link.rs"]
 mod call_link;
-use system_updates::{SystemUpdateGroups, is_groupable_system_update, present_system_update_group};
+use system_updates::{
+    SystemUpdateGroups, is_groupable_system_update, present_system_update_group,
+    present_system_update_group_with_label,
+};
 
 /// Offline layout fixture using the production disclosure presentation.
 #[cfg(feature = "onboarding-test-support")]

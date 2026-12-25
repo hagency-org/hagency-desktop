@@ -22,12 +22,13 @@ script_mod! {
             flow: Overlay,
             inner_button := RobrixIconButton {
                 spacing: 0,
+                padding: 0,
                 width: 50, height: 50,
                 align: Align{x: 0.5, y: 0.5},
                 margin: Inset{bottom: 8},
                 draw_icon +: {
                     svg: (mod.widgets.ICO_JUMP_TO_BOTTOM),
-                    color: mod.widgets.RINX_MUTED,
+                    color: mod.widgets.RINX_INK,
                     // TODO: once Makepad button support draw_icon hover/down animated states, reenable this.
                     // color: #BBB,
                     // color_hover: #000,
@@ -36,16 +37,29 @@ script_mod! {
                     //     return mix(self.color, self.color_hover, self.hover)
                     // }
                 },
-                icon_walk: Walk{width: 20, height: 20}
-                // draw a circular background for the button
+                icon_walk: Walk{width: 18, height: 18}
+                // Draw an elevated circular pill with an explicit border and soft shadow
+                // so the floating control stays distinct from timeline messages in both
+                // light and dark themes.
                 draw_bg +: {
-                    background_color: mod.widgets.RINX_SURFACE,
-                    background_color_hover: mod.widgets.RINX_HOVER,
+                    circle_color: instance(mod.widgets.RINX_SURFACE)
+                    circle_color_hover: instance(mod.widgets.RINX_HOVER)
+                    circle_color_down: instance(mod.widgets.RINX_PRESSED)
+                    circle_border_color: instance(mod.widgets.RINX_BORDER)
+                    circle_border_size: uniform(1.0)
                     pixel: fn() {
-                        let sdf = Sdf2d.viewport(self.pos * self.rect_size);
-                        let c = self.rect_size * 0.5;
-                        sdf.circle(c.x, c.x, c.x);
-                        sdf.fill_keep(mix(self.background_color, self.background_color_hover, self.hover));
+                        let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                        let c = self.rect_size * 0.5
+                        let r = min(c.x, c.y) - 5.0
+                        let shadow_d = length(sdf.pos - vec2(c.x, c.y + 1.5)) - r
+                        let shadow_a = 0.14 * (1.0 - smoothstep(-0.5, 3.5, shadow_d))
+                        sdf.clear(vec4(0.0, 0.0, 0.0, shadow_a))
+                        let fill = self.circle_color
+                            .mix(self.circle_color_hover, self.hover)
+                            .mix(self.circle_color_down, self.down)
+                        sdf.circle(c.x, c.y, r)
+                        sdf.fill_keep(fill)
+                        sdf.stroke(self.circle_border_color, self.circle_border_size)
                         return sdf.result
                     }
                 }
