@@ -118,6 +118,43 @@ impl Drop for SinkGuard {
     }
 }
 
+static LOCAL_RECOVERY_TEST_LOCK: StdMutex<()> = StdMutex::new(());
+
+fn run_isolated(name: &str, body: impl FnOnce()) {
+    let exe = std::env::current_exe().expect("test binary path");
+    let is_jit_runner = exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s == "makepad" || s == "relax");
+    if !is_jit_runner
+        && std::env::var("HAGENCY_LOCAL_RECOVERY_VERIFY_TEST").as_deref() != Ok(name)
+    {
+        let profile = tempfile::tempdir().expect("create isolated test profile dir");
+        let output = std::process::Command::new(exe)
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env("HAGENCY_LOCAL_RECOVERY_VERIFY_TEST", name)
+            .env("HAGENCY_DESKTOP_DATA_DIR", profile.path())
+            .output()
+            .expect("spawn isolated local-recovery verification test");
+        assert!(
+            output.status.success(),
+            "isolated test `{name}` failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated test `{name}` did not report 1 passed:\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let _guard = LOCAL_RECOVERY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    body();
+}
+
 async fn run_single_session_case(default_recovery_key: Option<Value>) -> (VerificationRequestActionState, usize) {
     let server = MockServer::start().await;
     let home = SingleSessionHomeserver::default();
@@ -156,39 +193,53 @@ async fn run_single_session_case(default_recovery_key: Option<Value>) -> (Verifi
 
 #[test]
 fn single_session_self_verification_offers_local_recovery_when_configured() {
-    crate::account_session::open();
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
-        let (state, to_device_sent) = run_single_session_case(Some(json!({"key": "recovery-key-1"}))).await;
-        assert_eq!(to_device_sent, 0, "single session must not send an unreachable to-device verification request");
-        assert!(state.is_self_verification());
-        assert!(state.we_started());
-        assert!(state.response_sender.is_none());
-        assert_eq!(
-            state.local_recovery(),
-            Some(LocalRecoveryOptions {
-                recovery_configured: true,
-                single_session: true,
-                can_reset_identity: true,
-            })
-        );
-    });
+    run_isolated(
+        "verification::local_recovery_tests::single_session_self_verification_offers_local_recovery_when_configured",
+        || {
+            crate::account_session::open();
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let (state, to_device_sent) =
+                    run_single_session_case(Some(json!({"key": "recovery-key-1"}))).await;
+                assert_eq!(
+                    to_device_sent, 0,
+                    "single session must not send an unreachable to-device verification request"
+                );
+                assert!(state.is_self_verification());
+                assert!(state.we_started());
+                assert!(state.response_sender.is_none());
+                assert_eq!(
+                    state.local_recovery(),
+                    Some(LocalRecoveryOptions {
+                        recovery_configured: true,
+                        single_session: true,
+                        can_reset_identity: true,
+                    })
+                );
+            });
+        },
+    );
 }
 
 #[test]
 fn single_session_self_verification_without_recovery_offers_reset_path_only() {
-    crate::account_session::open();
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
-        let (state, to_device_sent) = run_single_session_case(None).await;
-        assert_eq!(to_device_sent, 0);
-        assert_eq!(
-            state.local_recovery(),
-            Some(LocalRecoveryOptions {
-                recovery_configured: false,
-                single_session: true,
-                can_reset_identity: true,
-            })
-        );
-    });
+    run_isolated(
+        "verification::local_recovery_tests::single_session_self_verification_without_recovery_offers_reset_path_only",
+        || {
+            crate::account_session::open();
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let (state, to_device_sent) = run_single_session_case(None).await;
+                assert_eq!(to_device_sent, 0);
+                assert_eq!(
+                    state.local_recovery(),
+                    Some(LocalRecoveryOptions {
+                        recovery_configured: false,
+                        single_session: true,
+                        can_reset_identity: true,
+                    })
+                );
+            });
+        },
+    );
 }
