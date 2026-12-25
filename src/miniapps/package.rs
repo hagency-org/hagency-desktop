@@ -85,15 +85,19 @@ static VERIFIED_EMBEDDED_APPS: LazyLock<Mutex<HashSet<usize>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
 #[cfg(test)]
-static EMBEDDED_HASH_COMPUTATIONS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static EMBEDDED_HASH_COUNTS_BY_PTR: LazyLock<Mutex<std::collections::HashMap<usize, usize>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 // Match the contract's digest_dir framing for the fixed, flat set of
 // embedded script files. The build owns the manifest and excludes it from
 // the digest. No path supplied by an imported package reaches this code.
 fn verify_embedded(app: &crate::system_apps::PackedApp) -> Result<(), String> {
     #[cfg(test)]
-    EMBEDDED_HASH_COMPUTATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut counts) = EMBEDDED_HASH_COUNTS_BY_PTR.lock() {
+        *counts
+            .entry((app as *const crate::system_apps::PackedApp) as usize)
+            .or_insert(0) += 1;
+    }
     let mut files: Vec<_> = app.files.iter().filter(|file| file.path != "manifest.json").collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let mut hash = blake3::Hasher::new();
@@ -624,24 +628,44 @@ mod tests {
 
     #[test]
     fn embedded_builtin_digest_verification_is_cached_across_opens() {
+        // Use a dedicated `'static` PackedApp instance so parallel unit tests
+        // loading `SPACE_PULSE_ID` cannot race on its cache entry or counter.
+        static ISOLATED_APP: LazyLock<crate::system_apps::PackedApp> = LazyLock::new(|| {
+            crate::system_apps::get(crate::system_apps::SPACE_PULSE_ID)
+                .unwrap()
+                .clone()
+        });
+        let isolated_ref: &'static crate::system_apps::PackedApp = &ISOLATED_APP;
+        let isolated_key = (isolated_ref as *const crate::system_apps::PackedApp) as usize;
+        VERIFIED_EMBEDDED_APPS.lock().unwrap().remove(&isolated_key);
+        EMBEDDED_HASH_COUNTS_BY_PTR.lock().unwrap().remove(&isolated_key);
+
+        verify_embedded_static(isolated_ref).unwrap();
+        let after_first = EMBEDDED_HASH_COUNTS_BY_PTR
+            .lock()
+            .unwrap()
+            .get(&isolated_key)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(after_first, 1, "first open must hash the static embedded bundle once");
+
+        verify_embedded_static(isolated_ref).unwrap();
+        let after_second = EMBEDDED_HASH_COUNTS_BY_PTR
+            .lock()
+            .unwrap()
+            .get(&isolated_key)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(after_second, 1, "subsequent opens must hit the static verification cache");
+
         let root = std::env::temp_dir().join(format!("rinx-embed-cache-{}", uuid::Uuid::new_v4()));
         let id = crate::system_apps::SPACE_PULSE_ID;
-        let app = crate::system_apps::get(id).unwrap();
-        let key = (app as *const crate::system_apps::PackedApp) as usize;
-        VERIFIED_EMBEDDED_APPS.lock().unwrap().remove(&key);
-
-        let before = EMBEDDED_HASH_COMPUTATIONS.load(std::sync::atomic::Ordering::Relaxed);
         let first = Package::load_builtin(id, &root).unwrap();
-        let after_first = EMBEDDED_HASH_COMPUTATIONS.load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(after_first, before + 1, "first open must hash the static embedded bundle once");
-
         let second = Package::load_builtin(id, &root).unwrap();
-        let after_second = EMBEDDED_HASH_COMPUTATIONS.load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(after_second, after_first, "subsequent opens must hit the static verification cache");
         assert_eq!(first.source.as_ptr(), second.source.as_ptr());
 
         // Non-static mutated copies still run full verification and fail admission.
-        let mut tampered = app.clone();
+        let mut tampered = isolated_ref.clone();
         tampered.files.retain(|file| file.path != "main.splash");
         assert!(verify_embedded(&tampered).is_err());
     }
