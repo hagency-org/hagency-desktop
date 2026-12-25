@@ -33,9 +33,10 @@ impl NavigationTabBar {
         home.set_selected(cx, matches!(self.selected_tab, SelectedTab::Home | SelectedTab::AddRoom));
         contacts.set_selected(cx, self.selected_tab == SelectedTab::Contacts);
         profile.set_selected(cx, self.avatar_menu_open || matches!(self.selected_tab, SelectedTab::Settings | SelectedTab::Me));
-        let chats_uid = self.view.navigation_bar_button(cx, ids!(chats_tab)).widget_uid();
-        let palette = (chats_uid, self.selected_tab.clone());
-        let update_palette = self.mobile_palette.as_ref() != Some(&palette);
+        let chats_tab = self.view.navigation_bar_button(cx, ids!(chats_tab));
+        let has_mobile_tabs = !chats_tab.is_empty();
+        let palette = (chats_tab.widget_uid(), self.selected_tab.clone());
+        let update_palette = has_mobile_tabs && self.mobile_palette.as_ref() != Some(&palette);
         for (id, selected) in [
             (ids!(chats_tab), matches!(self.selected_tab, SelectedTab::Home | SelectedTab::Space {..})),
             (ids!(agents_tab), self.selected_tab == SelectedTab::Agents),
@@ -62,8 +63,8 @@ impl NavigationTabBar {
         }
         if update_palette {
             self.mobile_approval_alert = None;
+            self.mobile_palette = Some(palette);
         }
-        self.mobile_palette = Some(palette);
     }
 }
 

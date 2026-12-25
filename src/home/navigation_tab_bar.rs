@@ -161,15 +161,20 @@ impl Widget for NavigationTabBar {
         if let Some(state) = scope.data.get::<crate::app::AppState>() {
             self.selected_tab = state.selected_tab.clone();
         }
-        let had_mobile_palette = self.mobile_palette.is_some();
+        let variant_before = self.view.active_variant();
         let tab_changed = self.applied_tab_after_draw.as_ref() != Some(&self.selected_tab);
         if tab_changed {
             self.apply_selected_tab(cx, None);
         }
         let step = self.view.draw_walk(cx, scope, walk);
-        // AdaptiveView creates its variant during draw. Apply again only when the
-        // selection changed or the adaptive mobile bar had not been styled yet.
-        if tab_changed || !had_mobile_palette {
+        let variant_after = self.view.active_variant();
+        let variant_changed = variant_after != variant_before;
+        let mobile_needs_palette =
+            variant_after == Some(id!(Mobile)) && self.mobile_palette.is_none();
+        // AdaptiveView creates or switches its variant during draw. Apply again
+        // only when the selection or active variant changed, or the mobile bar
+        // has not been styled yet.
+        if tab_changed || variant_changed || mobile_needs_palette {
             self.apply_selected_tab(cx, None);
             self.applied_tab_after_draw = Some(self.selected_tab.clone());
         }

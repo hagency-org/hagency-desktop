@@ -114,7 +114,7 @@ script_mod! {
     // affected, one disclosure, and two full-width buttons at the bottom.
     let SheetGroup = RoundedView {width: Fill height: Fit flow: Down show_bg: true
         draw_bg +: {color: RINX_SURFACE border_radius: 12.0 border_size: 0.0}}
-    let SheetLine = SolidView {width: Fill height: 1 margin: Inset{left: 16} draw_bg.color: RINX_BORDER}
+    let SheetLine = SolidView {width: Fill height: 1 margin: Inset{left: 16} draw_bg +: {color: instance(RINX_BORDER)}}
     // Label and hint padding renders about twice as wide, so 8 lines text up with 16 pt rows.
     let SheetCaption = RinxHint {width: Fill flow: Flow.Right{wrap: true} padding: Inset{left: 8 right: 8}}
     // A text button with no box: 44 pt tall, in the accent unless restyled.

@@ -195,7 +195,7 @@ mod account_overlay {
                 hagency_management_modal := Modal {can_dismiss: false content := SolidView {
                     width: Fill height: Fill flow: Down
                     padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(MODAL_CAPTION_PADDING) left: mod.widgets.SAFE_INSET_PAD_LEFT right: mod.widgets.SAFE_INSET_PAD_RIGHT bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM}
-                    draw_bg.color: mod.widgets.RINX_PAGE
+                    draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
                     close := RinxBackButton {margin: Inset{left: 16 top: 8}}
                     management := HagencyPanel {}
                 }}
@@ -229,7 +229,12 @@ mod account_overlay {
                 article_app_modal := Modal {can_dismiss: false content := ArticlePanel {}}
                 octoscript_apps_modal := Modal {can_dismiss: false content := MiniAppsPanel {
                     modal_host: true
-                    padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(MODAL_CAPTION_PADDING) + 12 right: 20 bottom: 20 left: 20}
+                    padding: Inset{
+                        top: mod.widgets.SAFE_INSET_PAD_TOP + #(MODAL_CAPTION_PADDING) + 12
+                        right: mod.widgets.SAFE_INSET_PAD_RIGHT + 20
+                        bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 20
+                        left: mod.widgets.SAFE_INSET_PAD_LEFT + 20
+                    }
                 }}
                 // The assistant's read and send requests: answered only here.
                 assistant_sheet_modal := Modal {can_dismiss: false content := AssistantSheet {}}
@@ -273,7 +278,7 @@ script_mod! {
                 window.caption_bar_height_override: 36.0
                 pass +: {clear_color: mod.widgets.RINX_PAGE}
                 caption_bar +: {
-                    draw_bg.color: mod.widgets.RINX_PAGE
+                    draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
                     caption_label +: {
                         flow: Overlay
                         align: Align{x: 0.0, y: 0.5}

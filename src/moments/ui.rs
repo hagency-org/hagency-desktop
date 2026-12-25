@@ -164,8 +164,8 @@ script_mod! {
     let Cell = View {width: Fill height: Fill}
     mod.widgets.MomentsPanel = #(MomentsPanel::register_widget(vm)) {
         ..mod.widgets.SolidView
-        width: Fill height: Fill flow: Down draw_bg.color: mod.widgets.RINX_PAGE
-        padding: Inset{top: SAFE_INSET_PAD_TOP + #(CAPTION) bottom: SAFE_INSET_PAD_BOTTOM}
+        width: Fill height: Fill flow: Down draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
+        padding: Inset{top: SAFE_INSET_PAD_TOP + #(CAPTION) left: SAFE_INSET_PAD_LEFT right: SAFE_INSET_PAD_RIGHT bottom: SAFE_INSET_PAD_BOTTOM}
         header := DetailHeader {title.text: #(crate::i18n::tr("Moments")) title.i18n_text: "Moments"}
         moments_status := Hint {margin: Inset{left: 16 right: 16 top: 6 bottom: 6}}
         feed_page := View {width: Fill height: Fill flow: Down
@@ -177,7 +177,7 @@ script_mod! {
             }
             moments_feed := PortalList {width: Fill height: Fill
                 Cover := SolidView {width: Fill height: 158 flow: Down padding: 22 align: Align{y: 1.0} spacing: 8
-                    draw_bg.color: mod.widgets.RINX_FIELD
+                    draw_bg +: {color: instance(mod.widgets.RINX_FIELD)}
                     cover_name := Label {width: Fill flow: Flow.Right{wrap: true} draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold{font_size: (19 * mod.widgets.RINX_TEXT_SCALE)}}}
                     Label {text: #(crate::i18n::tr("Small moments, shared with friends")) i18n_text: "Small moments, shared with friends" draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular{font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}}
                 }
@@ -201,10 +201,10 @@ script_mod! {
                     }
                     post_meta := Hint {}
                     post_interactions := Hint {draw_text.color: mod.widgets.RINX_ACCENT}
-                    SolidView {width: Fill height: 0.5 draw_bg.color: mod.widgets.RINX_BORDER}
+                    SolidView {width: Fill height: 0.5 draw_bg +: {color: instance(mod.widgets.RINX_BORDER)}}
                     }
                 }
-                Filler := SolidView {width: Fill height: 100 draw_bg.color: mod.widgets.RINX_SURFACE}
+                Filler := SolidView {width: Fill height: 100 draw_bg +: {color: instance(mod.widgets.RINX_SURFACE)}}
                 Empty := View {width: Fill height: Fit padding: 24
                     empty_text := Body {text: #(crate::i18n::tr("No posts yet. Post your first moment, or accept a friend's timeline invitation.")) i18n_text: "No posts yet. Post your first moment, or accept a friend's timeline invitation."}
                 }

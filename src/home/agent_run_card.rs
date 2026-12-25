@@ -350,7 +350,9 @@ impl AgentRunCardRef {
         inner.view.label(cx, ids!(unconfirmed_notice)).set_visible(cx, unconfirmed.is_some());
         inner.view.view(cx, ids!(unconfirmed)).set_visible(cx, unconfirmed.is_some());
         inner.view.html_or_plaintext(cx, ids!(unconfirmed.text)).show_plaintext(cx, unconfirmed.as_deref().unwrap_or_default());
-        inner.view.redraw(cx);
+        if changed {
+            inner.view.redraw(cx);
+        }
     }
 }
 

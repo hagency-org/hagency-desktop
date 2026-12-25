@@ -130,7 +130,7 @@ script_mod! {
 
     mod.widgets.Separator = LineH {
         margin: Inset{top: (SPACE_SM), bottom: (SPACE_SM), left: (SPACE_MD), right: (SPACE_MD)}
-        draw_bg.color: (RBX_NAV_DIVIDER)
+        draw_bg +: {color: instance((RBX_NAV_DIVIDER))}
     }
 
     mod.widgets.MobileTabButton = NavigationBarButton {
@@ -163,7 +163,7 @@ script_mod! {
             height: Fill
 
             show_bg: true
-            draw_bg.color: (RBX_NAV_BG)
+            draw_bg +: {color: instance((RBX_NAV_BG))}
 
             // Two primary items, Chats and Agents (the Buzz-style rail, UX item A1).
             AccountCachedWidget {
@@ -235,7 +235,7 @@ script_mod! {
                 right: (mod.widgets.SAFE_INSET_PAD_RIGHT),
                 bottom: (mod.widgets.SAFE_INSET_PAD_BOTTOM),
             }
-            draw_bg.color: mod.widgets.RINX_PAGE
+            draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
             chats_tab := mod.widgets.MobileTabButton {
                 icon.draw_icon.svg: crate_resource("self://resources/icons/double_chat.svg")
                 label.text: #(crate::i18n::tr("Chats")) label.i18n_text: "Chats"

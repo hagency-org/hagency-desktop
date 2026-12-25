@@ -793,7 +793,7 @@ script_mod! {
     }
     mod.widgets.HagencyPanel = #(HagencyPanel::register_widget(vm)) {
         ..mod.widgets.SolidView
-        width: Fill height: Fill flow: Down padding: Inset{top: 16 left: 20 right: 0 bottom: 0} spacing: 12 draw_bg.color: mod.widgets.RINX_PAGE
+        width: Fill height: Fill flow: Down padding: Inset{top: 16 left: 20 right: 0 bottom: 0} spacing: 12 draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
         header_bar := View {width: Fill height: 40 margin: Inset{right: 20} spacing: 10 align: Align{y: 0.5}
             back := RinxBackButton {visible: false}
             heading := Text {max_lines: 1 text_overflow: Ellipsis text: #(crate::i18n::tr("Agent spaces")) i18n_text: "Agent spaces" draw_text.text_style: theme.font_bold{font_size: (16 * mod.widgets.RINX_TEXT_SCALE)}}
@@ -1363,11 +1363,11 @@ pub struct HagencyPanel {
     #[rust] create_probe_results: Vec<Option<Result<Value, String>>>,
     /// Cached style states so `draw_walk` / `sync_navigation` only invoke
     /// `script_apply_eval!` when an icon or badge color actually transitions.
-    #[rust] applied_service_toggle_active: Option<bool>,
+    #[rust] applied_service_toggle_active: Option<(u64, bool)>,
     #[rust] applied_execution_badge: Option<(u64, AgentDeviceState)>,
-    #[rust] applied_service_room_icons: std::collections::HashMap<WidgetUid, bool>,
+    #[rust] applied_service_room_icons: std::collections::HashMap<WidgetUid, (u64, bool)>,
     #[rust] applied_agent_badges: std::collections::HashMap<WidgetUid, (u64, AgentDeviceState)>,
-    #[rust] applied_agent_controls: std::collections::HashMap<WidgetUid, bool>,
+    #[rust] applied_agent_controls: std::collections::HashMap<WidgetUid, (u64, bool)>,
 }
 impl HagencyPanel {
     fn approval_scope(&self,cx:&mut Cx)->Option<(String,String,String)> {
@@ -2093,8 +2093,10 @@ impl HagencyPanel {
         self.view.widget(cx, ids!(loading_status)).set_visible(cx, loading);
         let mut label=self.view.label(cx,ids!(status));
         let text=crate::i18n::tr(message).to_owned();
-        let source=message.to_owned();
-        script_apply_eval!(cx,label,{text:#(text) i18n_text:#(source)});
+        if label.text() != text {
+            let source=message.to_owned();
+            script_apply_eval!(cx,label,{text:#(text) i18n_text:#(source)});
+        }
         self.view.view(cx, ids!(status_holder)).set_visible(cx, !message.is_empty() && !loading);
         self.view
             .label(cx, ids!(status))
@@ -2561,8 +2563,9 @@ impl HagencyPanel {
         let runtime_known=self.agent_service_state.is_object();
         let mut service_toggle=self.view.button(cx,ids!(service_toggle));
         service_toggle.set_text(cx,crate::i18n::tr(if self.runtime_pending_action==Some(true) {"Starting…"} else if self.runtime_pending_action==Some(false) {"Stopping…"} else if !runtime_known {"Checking…"} else if self.runtime_room_active {"Stop responding"} else {"Start responding"}));
-        if self.applied_service_toggle_active != Some(self.runtime_room_active) {
-            self.applied_service_toggle_active = Some(self.runtime_room_active);
+        let theme_rev = crate::theme::revision(cx);
+        if self.applied_service_toggle_active != Some((theme_rev, self.runtime_room_active)) {
+            self.applied_service_toggle_active = Some((theme_rev, self.runtime_room_active));
             if self.runtime_room_active {script_apply_eval!(cx,service_toggle,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_STOP}});} else {script_apply_eval!(cx,service_toggle,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_PLAY}});}
         }
         self.view.label(cx,ids!(runtime_restart_note)).set_visible(cx,self.runtime_room_active);
@@ -2573,7 +2576,6 @@ impl HagencyPanel {
         let badge = self.view.widget(cx, ids!(execution_badge));
         let exec_state = agent_device_state(&self.execution_agent_record, &self.current_device_id, &self.execution_devices, self.devices_loaded);
         let exec_text = self.device_badge(&self.execution_agent_record);
-        let theme_rev = crate::theme::revision(cx);
         if self.applied_execution_badge != Some((theme_rev, exec_state)) {
             self.applied_execution_badge = Some((theme_rev, exec_state));
             render_device_badge(cx, &badge, exec_state, &exec_text);
@@ -2767,13 +2769,13 @@ impl HagencyPanel {
                     let mut button = self.view.button(cx, tab);
                     if self.page == page {
                         script_apply_eval!(cx, button, {
-                            draw_bg +: {color: mod.widgets.RINX_ACCENT color_hover: mod.widgets.RINX_ACCENT_HOVER color_down: mod.widgets.RINX_ACCENT_DOWN}
-                            draw_text +: {color: mod.widgets.RINX_ON_ACCENT color_hover: mod.widgets.RINX_ON_ACCENT color_down: mod.widgets.RINX_ON_ACCENT}
+                            draw_bg +: {color: mod.widgets.RINX_ACCENT color_hover: mod.widgets.RINX_ACCENT_HOVER color_down: mod.widgets.RINX_ACCENT_DOWN color_focus: mod.widgets.RINX_ACCENT}
+                            draw_text +: {color: mod.widgets.RINX_ON_ACCENT color_hover: mod.widgets.RINX_ON_ACCENT color_down: mod.widgets.RINX_ON_ACCENT color_focus: mod.widgets.RINX_ON_ACCENT}
                         });
                     } else {
                         script_apply_eval!(cx, button, {
-                            draw_bg +: {color: mod.widgets.RINX_SURFACE color_hover: mod.widgets.RINX_HOVER color_down: mod.widgets.RINX_PRESSED}
-                            draw_text +: {color: mod.widgets.RINX_INK color_hover: mod.widgets.RINX_INK color_down: mod.widgets.RINX_INK}
+                            draw_bg +: {color: mod.widgets.RINX_SURFACE color_hover: mod.widgets.RINX_HOVER color_down: mod.widgets.RINX_PRESSED color_focus: mod.widgets.RINX_SELECTED}
+                            draw_text +: {color: mod.widgets.RINX_INK color_hover: mod.widgets.RINX_INK color_down: mod.widgets.RINX_INK color_focus: mod.widgets.RINX_INK}
                         });
                     }
                 }
@@ -5759,11 +5761,12 @@ impl Widget for HagencyPanel {
                     row.button(cx,ids!(room_toggle)).set_enabled(cx,can_pause && !self.busy && (paused || binding["state"] == "active"));
                     let mut button=row.button(cx,ids!(room_toggle));
                     let btn_uid = button.widget_uid();
-                    if self.applied_service_room_icons.get(&btn_uid) != Some(&paused) {
+                    let icon_key = (crate::theme::revision(cx), paused);
+                    if self.applied_service_room_icons.get(&btn_uid) != Some(&icon_key) {
                         if self.applied_service_room_icons.len() > 256 {
                             self.applied_service_room_icons.clear();
                         }
-                        self.applied_service_room_icons.insert(btn_uid, paused);
+                        self.applied_service_room_icons.insert(btn_uid, icon_key);
                         if paused {script_apply_eval!(cx,button,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_PLAY}});} else {script_apply_eval!(cx,button,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_PAUSE}});}
                     }
                     row.draw_all(cx,scope);
@@ -5931,11 +5934,12 @@ impl Widget for HagencyPanel {
                 control.set_text(cx,crate::i18n::tr(if self.busy && self.list_service_pending_agent==string(value,"id") {"Working…"} else if enabled {"Stop"} else {"Start"}));
                 let mut control=control;
                 let control_uid = control.widget_uid();
-                if self.applied_agent_controls.get(&control_uid) != Some(&enabled) {
+                let control_key = (crate::theme::revision(cx), enabled);
+                if self.applied_agent_controls.get(&control_uid) != Some(&control_key) {
                     if self.applied_agent_controls.len() > 256 {
                         self.applied_agent_controls.clear();
                     }
-                    self.applied_agent_controls.insert(control_uid, enabled);
+                    self.applied_agent_controls.insert(control_uid, control_key);
                     if enabled {script_apply_eval!(cx,control,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_STOP}});} else {script_apply_eval!(cx,control,{draw_icon +: {svg: mod.widgets.ICON_SERVICE_PLAY}});}
                 }
                 row.label(cx, ids!(summary)).set_text(cx, &summary);
@@ -6124,9 +6128,9 @@ impl HagencyPanelRef {
     /// Ensures a standalone mobile panel has loaded the current account's Agents page
     /// when first switched to via the bottom navigation bar.
     pub fn ensure_open_default(&self, cx: &mut Cx) {
-        let needs_open = self.borrow().is_some_and(|panel| {
-            !panel.active
-                || Service::for_current().is_ok_and(|s| s.identity_str() != panel.identity)
+        let needs_open = self.borrow().is_some_and(|panel| match Service::for_current() {
+            Ok(service) => !panel.active || service.identity_str() != panel.identity,
+            Err(_) => !panel.active && !panel.display_blocked,
         });
         if needs_open {
             self.action(cx, &HagencyAction::OpenAgents);

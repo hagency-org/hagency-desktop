@@ -47,12 +47,12 @@ script_mod! {
             tile := RoundedView {visible: false width: 40 height: 40 margin: Inset{left: 4 top: 6}
                 flow: Overlay align: Align{x: 0.5 y: 0.5}
                 draw_bg +: {color: mod.widgets.RINX_SURFACE border_radius: 5.0 border_size: 1.0 border_color: mod.widgets.RINX_DISABLED}
-                SolidView {width: 16 height: 2 draw_bg.color: mod.widgets.RINX_MUTED}
-                upright := SolidView {width: 2 height: 16 draw_bg.color: mod.widgets.RINX_MUTED}
+                SolidView {width: 16 height: 2 draw_bg +: {color: instance(mod.widgets.RINX_MUTED)}}
+                upright := SolidView {width: 2 height: 16 draw_bg +: {color: instance(mod.widgets.RINX_MUTED)}}
             }
             badge := RoundedView {visible: false width: 16 height: 16 align: Align{x: 0.5 y: 0.5}
                 draw_bg +: {color: mod.widgets.RINX_DANGER_FG border_radius: 8.0}
-                SolidView {width: 8 height: 2 draw_bg.color: mod.widgets.RINX_ON_ACCENT}
+                SolidView {width: 8 height: 2 draw_bg +: {color: instance(mod.widgets.RINX_ON_ACCENT)}}
             }
         }
         name := Label {width: Fill height: Fit padding: 0 align: Align{x: 0.5} max_lines: 1 text_overflow: Ellipsis

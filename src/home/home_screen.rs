@@ -333,7 +333,7 @@ script_mod! {
                             body +: {
                                 room_screen := mod.widgets.RoomScreen {
                                     room_screen_wrapper +: {
-                                        draw_bg.color: mod.widgets.RINX_PAGE
+                                        draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
                                         room_columns +: {
                                             chat_center +: {
                                                 timeline_and_input_bar +: {
