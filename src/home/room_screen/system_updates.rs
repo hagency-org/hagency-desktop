@@ -70,6 +70,7 @@ pub(super) fn is_groupable_system_update(content: &TimelineItemContent) -> bool 
     }
 }
 
+#[cfg(any(test, feature = "onboarding-test-support"))]
 pub(super) fn present_system_update_group(cx: &mut Cx, item: &WidgetRef, group: Option<(usize, bool)>) {
     present_system_update_group_with_label(cx, item, group, None);
 }

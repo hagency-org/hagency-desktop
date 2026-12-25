@@ -11680,14 +11680,13 @@ pub(crate) use restore::RoomMembershipChanged;
 #[path = "room_screen/call_link.rs"]
 mod call_link;
 use system_updates::{
-    SystemUpdateGroups, is_groupable_system_update, present_system_update_group,
-    present_system_update_group_with_label,
+    SystemUpdateGroups, is_groupable_system_update, present_system_update_group_with_label,
 };
 
 /// Offline layout fixture using the production disclosure presentation.
 #[cfg(feature = "onboarding-test-support")]
 pub fn review_system_update_group(cx: &mut Cx, item: &WidgetRef, group: Option<(usize, bool)>) {
-    present_system_update_group(cx, item, group);
+    system_updates::present_system_update_group(cx, item, group);
 }
 
 pub(crate) fn trim_parked_media() { timeline_state_store::trim_parked_media(); }

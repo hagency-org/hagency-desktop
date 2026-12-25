@@ -3975,11 +3975,20 @@ mod composer_send_tests {
             })
         };
         let dispatch = |cx: &mut Cx, root: &WidgetRef, event: &Event| {
-            let actions = cx.capture_actions(|cx| {
-                root.handle_event(cx, event, &mut Scope::empty());
-            });
-            if !actions.is_empty() {
-                root.handle_event(cx, &Event::Actions(actions), &mut Scope::empty());
+            let run = |cx: &mut Cx, root: &WidgetRef, ev: &Event| {
+                let actions = cx.capture_actions(|cx| {
+                    root.handle_event(cx, ev, &mut Scope::empty());
+                });
+                if !actions.is_empty() {
+                    root.handle_event(cx, &Event::Actions(actions), &mut Scope::empty());
+                }
+            };
+            run(cx, root, event);
+            for cancel in cx.fingers.take_pending_cancels(0.0) {
+                run(cx, root, &Event::FingerCancel(cancel));
+            }
+            if let Event::TouchUpdate(e) = event {
+                cx.fingers.process_touch_update_end(&e.touches);
             }
         };
 
