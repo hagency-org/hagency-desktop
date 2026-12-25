@@ -149,7 +149,6 @@ fn decode_png_to_bgra(png: &[u8]) -> Result<(u32, u32, Vec<u32>), String> {
 
 /// Upload a pre-decoded [`RasterizedDiagram`] directly to a Makepad GPU texture
 /// with zero PNG decoding on the UI thread.
-#[allow(dead_code)]
 pub(super) fn upload_texture(cx: &mut Cx, diagram: &RasterizedDiagram) -> Texture {
     let texture = Texture::new_with_format(
         cx,
@@ -285,11 +284,32 @@ pub(super) fn lookup_or_enqueue(source: &str) -> PreviewState {
 
 /// Non-blocking lookup returning a cached [`PreviewImage`] immediately if ready,
 /// or enqueuing background rasterization and returning `None` without stalling `draw_walk`.
+#[cfg(test)]
 pub(super) fn preview(source: &str) -> Option<PreviewImage> {
     match lookup_or_enqueue(source) {
         PreviewState::Ready(raster) => Some(raster.preview.clone()),
         PreviewState::Pending | PreviewState::Invalid => None,
     }
+}
+
+/// Returns the cached pre-decoded [`RasterizedDiagram`] in O(1) when already
+/// rasterized by [`promote_once`]'s background worker, or renders and caches
+/// synchronously if `<chatdiagram>` is instantiated cold directly.
+pub(super) fn raster_cached_or_blocking(source: &str) -> Option<Arc<RasterizedDiagram>> {
+    if source.len() > MAX_SOURCE {
+        return None;
+    }
+    let worker = mermaid_worker();
+    if let Some(hit) = worker.cache.lock().unwrap().lookup_cached(source) {
+        return hit;
+    }
+    let rendered = render_mermaid_raster(source).map(Arc::new);
+    worker
+        .cache
+        .lock()
+        .unwrap()
+        .insert(source.to_owned(), rendered.clone());
+    rendered
 }
 
 /// Synchronous Mermaid render + BGRA pre-decode executed on the background worker
@@ -1926,7 +1946,7 @@ fn promote_inner(doc: &mut HtmlDoc, blocking: bool) -> (usize, bool) {
             preview_blocking(&source).is_some()
         } else {
             match lookup_or_enqueue(&source) {
-                PreviewState::Ready(_) => true,
+                PreviewState::Ready(raster) => !raster.bgra.is_empty(),
                 PreviewState::Pending => {
                     has_pending = true;
                     false
@@ -1977,17 +1997,7 @@ fn promote_inner(doc: &mut HtmlDoc, blocking: bool) -> (usize, bool) {
 
 /// Synchronous render-and-cache helper for synchronous callers / tests.
 fn preview_blocking(source: &str) -> Option<PreviewImage> {
-    if source.len() > MAX_SOURCE {
-        return None;
-    }
-    let worker = mermaid_worker();
-    if let Some(hit) = worker.cache.lock().unwrap().lookup_cached(source) {
-        return hit.map(|r| r.preview.clone());
-    }
-    let rendered = render_mermaid_raster(source).map(Arc::new);
-    let result = rendered.as_ref().map(|r| r.preview.clone());
-    worker.cache.lock().unwrap().insert(source.to_owned(), rendered);
-    result
+    raster_cached_or_blocking(source).map(|r| r.preview.clone())
 }
 
 #[cfg(test)]

@@ -314,83 +314,24 @@ async fn fetch_room_create(client: &Client, room: &Room) -> Result<serde_json::V
     fetch_room_create_by_id(client, room.room_id()).await
 }
 
-/// Targeted replacement for full-room `/state` dumps: fetches only `m.room.create`,
-/// `m.room.power_levels`, `m.room.encryption`, and the viewer/service membership keys.
-async fn state_events(client: &Client, room_id: &RoomId) -> Result<Vec<serde_json::Value>> {
+/// Authoritative single-request state snapshot used exclusively by one-time
+/// project-room creation/recovery adoption (`project_service::ensure_invited`),
+/// which requires `m.room.create` (`sender`), membership, encryption, and power
+/// levels from a single atomic `/state` snapshot before the newly created room
+/// is necessarily present in local Sliding Sync state. Hot UI/sync paths use
+/// [`targeted_state`] and [`space_children`] instead.
+async fn state_events(client: &Client, room: &RoomId) -> Result<Vec<serde_json::Value>> {
+    use matrix_sdk::ruma::api::client::state::get_state_events;
     matrix_context::ensure_current(client)?;
-    let room = client.get_room(room_id);
-    let viewer = client.user_id();
-    let service = viewer.and_then(super::agent_service::identity);
-
-    let create_fut = async {
-        if let Some(ref room) = room {
-            fetch_room_create(client, room).await
-        } else {
-            fetch_room_create_by_id(client, room_id).await
-        }
-    };
-    let power_fut = state_event_content(client, room_id, StateEventType::RoomPowerLevels, "");
-    let encryption_fut = state_event_content(client, room_id, StateEventType::RoomEncryption, "");
-    let viewer_fut = async {
-        if let Some(viewer) = viewer {
-            state_event_content(client, room_id, StateEventType::RoomMember, viewer.as_str()).await
-        } else {
-            Ok(None)
-        }
-    };
-    let service_fut = async {
-        if let Some(ref service_id) = service {
-            state_event_content(
-                client,
-                room_id,
-                StateEventType::RoomMember,
-                service_id.as_str(),
-            )
-            .await
-        } else {
-            Ok(None)
-        }
-    };
-
-    let (create, power, encryption, viewer_member, service_member) = tokio::try_join!(
-        create_fut,
-        power_fut,
-        encryption_fut,
-        viewer_fut,
-        service_fut,
-    )?;
-
-    let mut events = Vec::with_capacity(5);
-    events.push(create);
-    if let Some(content) = power {
-        events.push(serde_json::json!({
-            "type": "m.room.power_levels",
-            "state_key": "",
-            "content": content,
-        }));
-    }
-    if let Some(content) = encryption {
-        events.push(serde_json::json!({
-            "type": "m.room.encryption",
-            "state_key": "",
-            "content": content,
-        }));
-    }
-    if let (Some(viewer), Some(content)) = (viewer, viewer_member) {
-        events.push(serde_json::json!({
-            "type": "m.room.member",
-            "state_key": viewer.as_str(),
-            "content": content,
-        }));
-    }
-    if let (Some(service_id), Some(content)) = (service, service_member) {
-        events.push(serde_json::json!({
-            "type": "m.room.member",
-            "state_key": service_id.as_str(),
-            "content": content,
-        }));
-    }
-    Ok(events)
+    let response = client
+        .send(get_state_events::v3::Request::new(room.to_owned()))
+        .await?;
+    matrix_context::ensure_current(client)?;
+    Ok(response
+        .room_state
+        .iter()
+        .map(|raw| serde_json::from_str(raw.json().get()))
+        .collect::<serde_json::Result<_>>()?)
 }
 
 async fn targeted_state(

@@ -900,11 +900,16 @@ impl Widget for ChatDiagram {
         if article_makepad::content::unhex(language).as_deref() != Some("mermaid") { return; }
         let Some(source) = article_makepad::content::unhex(source) else { return };
         self.plain = source;
-        if let Some(image) = super::chat_mermaid::preview(&self.plain)
-            && self.image.load_png_from_data(cx, &image.png, 0).is_ok()
-        {
-            self.dimensions = Some((image.width as f64, image.height as f64));
+        if let Some(raster) = super::chat_mermaid::raster_cached_or_blocking(&self.plain) {
+            let texture = super::chat_mermaid::upload_texture(cx, &raster);
+            makepad_widgets::image_cache::ImageCacheImpl::set_texture(
+                &mut self.image,
+                Some(texture),
+                0,
+            );
+            self.dimensions = Some((raster.preview.width as f64, raster.preview.height as f64));
         } else {
+            makepad_widgets::image_cache::ImageCacheImpl::set_texture(&mut self.image, None, 0);
             self.fallback.set_text(cx, &self.plain);
         }
     }

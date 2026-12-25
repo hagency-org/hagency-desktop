@@ -1208,11 +1208,18 @@ struct HagencyNavSyncKey {
     page: Page,
     busy: bool,
     display_blocked: bool,
+    view_flags: u32,
+    dropdown_selections: [usize; 7],
     agents_len: usize,
     projects_len: usize,
     rooms_len: usize,
+    members_len: usize,
     bindings_len: usize,
     approvals_len: usize,
+    provider_models_len: usize,
+    runtime_efforts_len: usize,
+    execution_devices_len: usize,
+    direct_encrypted_len: usize,
     agents_loaded: bool,
     agents_loading: bool,
     devices_loaded: bool,
@@ -2307,7 +2314,7 @@ impl HagencyPanel {
         );
         self.view
             .view(cx, ids!(project_list_holder))
-            .set_visible(cx, true);
+            .set_visible(cx, self.page == Page::Projects);
         self.view
             .view(cx, ids!(project_detail))
             .set_visible(cx, false);
@@ -2316,7 +2323,7 @@ impl HagencyPanel {
             .set_visible(cx, false);
         self.view
             .view(cx, ids!(agent_list_holder))
-            .set_visible(cx, true);
+            .set_visible(cx, self.page == Page::Agents);
         self.view
             .view(cx, ids!(agent_detail))
             .set_visible(cx, false);
@@ -2598,6 +2605,47 @@ impl HagencyPanel {
                 Some(_) => 2,
             },
         };
+        let mut view_flags = 0u32;
+        for (bit, flag) in [
+            self.view.view(cx, ids!(project_detail)).visible(),
+            self.view.view(cx, ids!(project_form)).visible(),
+            self.view.view(cx, ids!(agent_detail)).visible(),
+            self.view.view(cx, ids!(agent_create)).visible(),
+            self.view.view(cx, ids!(project_list_holder)).visible(),
+            self.view.view(cx, ids!(agent_list_holder)).visible(),
+            self.view.view(cx, ids!(lists_pane)).visible(),
+            self.view.view(cx, ids!(details_scroll)).visible(),
+            self.view.view(cx, ids!(members_section)).visible(),
+            self.view.view(cx, ids!(setup_section)).visible(),
+            self.view.view(cx, ids!(model_section)).visible(),
+            self.view.view(cx, ids!(policy_section)).visible(),
+            self.view.view(cx, ids!(runtime_section)).visible(),
+            self.view.button(cx, ids!(bind_agent)).visible(),
+            self.view.check_box(cx, ids!(assignment_confirm)).active(cx),
+            self.view.check_box(cx, ids!(retire_confirm)).active(cx),
+            self.view.check_box(cx, ids!(leave_confirm)).active(cx),
+            self.agent_service_state.is_object(),
+            !self.execution_agent_record.is_null(),
+            self.direct_encrypting.is_some(),
+            self.direct_state["state"] == "active",
+            self.configuration_online(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if flag {
+                view_flags |= 1u32 << bit;
+            }
+        }
+        let dropdown_selections = [
+            self.view.drop_down(cx, ids!(agents)).selected_item(),
+            self.view.drop_down(cx, ids!(rooms)).selected_item(),
+            self.view.drop_down(cx, ids!(bindings)).selected_item(),
+            self.view.drop_down(cx, ids!(approvals)).selected_item(),
+            self.view.drop_down(cx, ids!(runtime_kind)).selected_item(),
+            self.view.drop_down(cx, ids!(policy_layer)).selected_item(),
+            self.view.drop_down(cx, ids!(model)).selected_item(),
+        ];
         HagencyNavSyncKey {
             narrow,
             standalone_tabs: self.standalone_tabs,
@@ -2607,11 +2655,18 @@ impl HagencyPanel {
             page: self.page,
             busy: self.busy,
             display_blocked: self.display_blocked,
+            view_flags,
+            dropdown_selections,
             agents_len: self.agents.len(),
             projects_len: self.projects.len(),
             rooms_len: self.rooms.len(),
+            members_len: self.members.len(),
             bindings_len: self.bindings.len(),
             approvals_len: self.approvals.len(),
+            provider_models_len: self.provider_models.len(),
+            runtime_efforts_len: self.runtime_efforts.len(),
+            execution_devices_len: self.execution_devices.len(),
+            direct_encrypted_len: self.direct_encrypted.len(),
             agents_loaded: self.agents_loaded,
             agents_loading: self.agents_loading,
             devices_loaded: self.devices_loaded,
