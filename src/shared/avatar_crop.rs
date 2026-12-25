@@ -583,6 +583,7 @@ pub fn prepare_avatar_upload(file_data: FileUploadMetadata, crop: AvatarCrop) ->
         &[("error", e.to_string())],
     ))?;
     Ok(FileUploadMetadata {
+        epoch: file_data.epoch,
         source,
         caption: None,
         mime_type: encoded.mime_type.to_string(),

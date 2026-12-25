@@ -418,6 +418,7 @@ fn a_crop_that_no_longer_fits_the_picture_is_refused() {
 
 fn picked_file(name: &str, mime_type: &str, bytes: &[u8]) -> FileUploadMetadata {
     FileUploadMetadata {
+        epoch: crate::account_session::epoch(),
         source: robius_file_picker::LocalFile::from_bytes(name, Some(mime_type), bytes).unwrap(),
         caption: None,
         mime_type: mime_type.to_string(),
@@ -429,10 +430,12 @@ fn picked_file(name: &str, mime_type: &str, bytes: &[u8]) -> FileUploadMetadata 
 #[test]
 fn the_cropped_avatar_is_a_temporary_file_of_its_own() {
     let photo = ::image::RgbImage::from_pixel(700, 900, ::image::Rgb([10, 120, 220]));
-    let picked = picked_file("holiday.jpeg", "image/jpeg", &encode_jpeg_with(&photo, None));
+    let mut picked = picked_file("holiday.jpeg", "image/jpeg", &encode_jpeg_with(&photo, None));
+    picked.epoch = picked.epoch.wrapping_add(1);
     let picked_path = picked.path().to_owned();
     let upload = prepare_avatar_upload(picked.clone(), AvatarCrop::Chosen(rect(0, 100, 700, 700, 900))).unwrap();
     assert_eq!(upload.file_name(), "holiday.jpg");
+    assert_eq!(upload.epoch, picked.epoch);
     assert_eq!(upload.mime_type, "image/jpeg");
     assert!(upload.caption.is_none());
     let bytes = std::fs::read(upload.path()).unwrap();

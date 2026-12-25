@@ -17,11 +17,14 @@
 //!     `InMemoryDexClassLoader`, which requires API 26. Newer features (the system
 //!     Photo Picker, `MediaStore.Downloads`) are used only when the device supports
 //!     them, so set `minSdk` to at least 26 in your app.
+//! * **OpenHarmony**: the ability presents its native picker and hands a
+//!   read-only descriptor to the `ohos` bridge. A worker streams it into the
+//!   app's temporary directory. Saving is unsupported.
 //! * **iOS**: file picking use [`UIDocumentPickerViewController`], while
 //!   media picking uses `PHPickerViewController`.
 //!
 //! On Android, picked files are returned as `content://` URIs (there's no other real option),
-//! and as regular filesystem paths on all other platforms (desktop and iOS).
+//! and as regular filesystem paths on all other platforms (desktop, iOS, OpenHarmony).
 //! The [`PickedFile::into_local_file`] function abstracts over that by returning either the
 //! existing real filesystem path or streaming the URI's content into a temp file
 //! in the app's cache dir and then returning that.
@@ -43,6 +46,9 @@
 
 mod error;
 mod sys;
+#[cfg(any(target_env = "ohos", all(unix, test)))]
+#[path = "sys/ohos.rs"]
+pub mod ohos;
 #[cfg(any(target_os = "android", test))]
 mod save_authorization;
 
@@ -413,7 +419,7 @@ fn file_name_component(file_name: &str) -> Option<&str> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PickedFile {
     location: FileLocation,
-    owned_temp: bool,
+    cleanup: Option<Arc<TempPathCleanup>>,
     display_name: Option<String>,
     mime_type: Option<String>,
     size: Option<u64>,
@@ -424,7 +430,7 @@ impl PickedFile {
     pub(crate) fn from_path(path: PathBuf) -> Self {
         Self {
             location: FileLocation::from_path(path),
-            owned_temp: false,
+            cleanup: None,
             display_name: None,
             mime_type: None,
             size: None,
@@ -435,8 +441,8 @@ impl PickedFile {
     #[allow(dead_code)]
     pub(crate) fn from_owned_temp_path(path: PathBuf) -> Self {
         Self {
+            cleanup: Some(TempPathCleanup::new(path.clone())),
             location: FileLocation::from_path(path),
-            owned_temp: true,
             display_name: None,
             mime_type: None,
             size: None,
@@ -447,7 +453,7 @@ impl PickedFile {
     pub(crate) fn from_uri(uri: String) -> Self {
         Self {
             location: FileLocation::from_uri(uri),
-            owned_temp: false,
+            cleanup: None,
             display_name: None,
             mime_type: None,
             size: None,
@@ -464,7 +470,7 @@ impl PickedFile {
     ) -> Self {
         Self {
             location: FileLocation::from_uri(uri),
-            owned_temp: false,
+            cleanup: None,
             display_name: display_name.filter(|s| !s.is_empty()),
             mime_type: mime_type.filter(|s| !s.is_empty()),
             size,
@@ -482,7 +488,12 @@ impl PickedFile {
     }
 
     /// Consumes this file and returns its filesystem path, if any.
+    /// For a temporary file this transfers cleanup responsibility to the caller,
+    /// including when other clones still exist. Prefer `into_local_file` for RAII.
     pub fn into_path(self) -> Option<PathBuf> {
+        if let Some(cleanup) = self.cleanup {
+            let _ = cleanup.keep.set(());
+        }
         self.location.into_path()
     }
 
@@ -491,17 +502,17 @@ impl PickedFile {
         self.location.into_uri()
     }
 
-    /// The platform-provided display name, if known (Android).
+    /// The platform-provided display name, if known.
     pub fn display_name(&self) -> Option<&str> {
         self.display_name.as_deref()
     }
 
-    /// The platform-provided MIME type, if known (Android).
+    /// The platform-provided MIME type, if known.
     pub fn mime_type(&self) -> Option<&str> {
         self.mime_type.as_deref()
     }
 
-    /// The platform-provided size in bytes, if known (Android).
+    /// The platform-provided size in bytes, if known.
     pub fn size(&self) -> Option<u64> {
         self.size
     }
@@ -538,7 +549,7 @@ impl PickedFile {
 
     /// Allows accessing this file via a real filesystem path.
     ///
-    /// A path-backed file (desktop, iOS) is returned as-is.
+    /// A path-backed file (desktop, iOS, OpenHarmony) is returned as-is.
     /// A URI-backed file (Android) is streamed to a temp file in the app's cache dir,
     /// which avoids buffering it in memory (nice!).
     ///
@@ -561,14 +572,14 @@ impl PickedFile {
 
         let PickedFile {
             location,
-            owned_temp,
+            cleanup,
             display_name,
             mime_type,
             size,
         } = self;
         match location {
             FileLocation::Path(path) => Ok(LocalFile {
-                cleanup: owned_temp.then(|| Arc::new(TempPathCleanup { path: path.clone() })),
+                cleanup,
                 path,
                 display_name,
                 mime_type,
@@ -592,7 +603,7 @@ impl PickedFile {
                 // Stream the URI's contents straight to disk on the backend.
                 sys::copy_uri_to_path(&uri, &path)?;
                 Ok(LocalFile {
-                    cleanup: Some(Arc::new(TempPathCleanup { path: path.clone() })),
+                    cleanup: Some(TempPathCleanup::new(path.clone())),
                     path,
                     display_name,
                     mime_type,
@@ -653,7 +664,7 @@ impl LocalFile {
         builder.create(&dir)?;
         let path = dir.join(name);
         // Take cleanup ownership before writing, so a failed write leaves nothing behind.
-        let cleanup = Arc::new(TempPathCleanup { path: path.clone() });
+        let cleanup = TempPathCleanup::new(path.clone());
         std::fs::write(&path, bytes)?;
         Ok(LocalFile {
             path,
@@ -669,17 +680,17 @@ impl LocalFile {
         &self.path
     }
 
-    /// The platform-provided display name, if known (Android).
+    /// The platform-provided display name, if known.
     pub fn display_name(&self) -> Option<&str> {
         self.display_name.as_deref()
     }
 
-    /// The platform-provided MIME type, if known (Android).
+    /// The platform-provided MIME type, if known.
     pub fn mime_type(&self) -> Option<&str> {
         self.mime_type.as_deref()
     }
 
-    /// The platform-provided size in bytes, if known (Android).
+    /// The platform-provided size in bytes, if known.
     pub fn size(&self) -> Option<u64> {
         self.size
     }
@@ -690,13 +701,23 @@ impl LocalFile {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct TempPathCleanup {
     path: PathBuf,
+    keep: std::sync::OnceLock<()>,
+}
+
+impl TempPathCleanup {
+    fn new(path: PathBuf) -> Arc<Self> {
+        Arc::new(Self { path, keep: std::sync::OnceLock::new() })
+    }
 }
 
 impl Drop for TempPathCleanup {
     fn drop(&mut self) {
+        if self.keep.get().is_some() {
+            return;
+        }
         let _ = std::fs::remove_file(&self.path);
         // Remove the enclosing directory too, if it's empty.
         if let Some(parent) = self.path.parent() {

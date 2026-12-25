@@ -2,6 +2,7 @@
 //!
 //! Provides:
 //! - Sandbox directory injection from `EntryAbility.onCreate` (`rinx_init_ohos_env` -> JS `rinxInitOhosEnv`)
+//! - Native document and media picker requests and descriptor handoff
 //! - Outbound external browser URL queue (`rinx_request_open_url` / `rinx_take_open_url` -> JS `rinxTakeOpenUrl`)
 //! - Inbound `Want` deep-link URI callback queue + UI signal wakeup (`rinx_deliver_open_url` -> JS `rinxDeliverOpenUrl`)
 
@@ -115,6 +116,8 @@ pub fn rinx_init_ohos_env(files_dir: String, cache_dir: String, temp_dir: String
             std::env::set_var("HAGENCY_DESKTOP_DATA_DIR", &dirs.files_dir);
         }
     }
+    #[cfg(target_env = "ohos")]
+    robius_file_picker::ohos::set_temp_dir(dirs.temp_dir.clone());
     *slot = Some(dirs);
     true
 }
@@ -140,6 +143,25 @@ pub fn ohos_cache_dir() -> Option<PathBuf> {
 /// Returns the injected HarmonyOS temp directory, if set.
 pub fn ohos_temp_dir() -> Option<PathBuf> {
     ohos_env_dirs().map(|dirs| dirs.temp_dir)
+}
+
+/// The ability polls once per request. Only the request ID and picker kind cross
+/// this boundary; the selected bytes remain on the native side.
+#[cfg(target_env = "ohos")]
+#[napi]
+pub fn rinx_take_picker() -> String {
+    let Some(request) = robius_file_picker::ohos::take_picker() else {
+        return String::new();
+    };
+    serde_json::json!({ "id": request.id, "kind": request.kind }).to_string()
+}
+
+/// The ability retains ownership of `fd` and closes it on return, even when
+/// this response is stale. A matching success duplicates the descriptor here.
+#[cfg(target_env = "ohos")]
+#[napi]
+pub fn rinx_finish_picker(id: String, status: i32, fd: i32, name: String, mime: String) -> bool {
+    robius_file_picker::ohos::finish_picker(&id, status, fd, name, mime)
 }
 
 /// Validates an outbound external URL before handing it to HarmonyOS `openLink` / `startAbility`.

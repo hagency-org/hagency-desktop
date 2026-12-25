@@ -1652,6 +1652,7 @@ impl RoomInputBar {
                             let upload = AttachmentUpload {
                                 timeline_kind: timeline_kind.clone(),
                                 file_data: FileUploadMetadata {
+                                    epoch: crate::account_session::epoch(),
                                     source: att.source,
                                     caption: None,
                                     mime_type: att.mime_type,
@@ -1734,6 +1735,7 @@ impl RoomInputBar {
                                 let upload = AttachmentUpload {
                                     timeline_kind: timeline_kind.clone(),
                                     file_data: FileUploadMetadata {
+                                        epoch: crate::account_session::epoch(),
                                         source: att.source,
                                         caption: None,
                                         mime_type: att.mime_type,

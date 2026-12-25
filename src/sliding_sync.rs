@@ -1616,7 +1616,14 @@ fn typing_lag_keeps_the_listener_and_repeated_sets_reuse_names() {
 pub fn submit_async_request(req: MatrixRequest) {
     if account_changing() && !matches!(req, MatrixRequest::ChangeAccount(_) | MatrixRequest::Reauthenticate | MatrixRequest::ClearWorkerSession(_) | MatrixRequest::CancelSsoLogin) { return; }
     if let Some(sender) = REQUEST_SENDER.lock().unwrap().as_ref() {
-        if sender.send((crate::account_session::epoch(), req)).is_err() {
+        // A picker, avatar crop or upload retry may outlive the session that
+        // created it. Let the worker check the original epoch at dequeue time.
+        let epoch = match &req {
+            MatrixRequest::SendAttachment { upload, .. } => upload.file_data.epoch,
+            MatrixRequest::UploadAvatar { file_data } => file_data.epoch,
+            _ => crate::account_session::epoch(),
+        };
+        if sender.send((epoch, req)).is_err() {
             error!("Matrix worker is unavailable.");
             SignalToUI::set_ui_signal();
         }
@@ -2619,7 +2626,7 @@ async fn matrix_worker_task(
                     let content_type: Mime = file_data.mime_type.parse()
                         .unwrap_or(mime::APPLICATION_OCTET_STREAM);
 
-                    let result = match exceeds_upload_limit(file_data.size, "the new avatar").await {
+                    let result = match exceeds_upload_limit(&client, file_data.size, "the new avatar").await {
                         Some(max_size) => Err(format!(
                             "\"{name}\" is {size}, over your homeserver's {} upload limit. \
                              Please choose a smaller image.",
@@ -8031,7 +8038,7 @@ async fn send_single_attachment(
         });
         SignalToUI::set_ui_signal();
 
-        if let Some(max_size) = exceeds_upload_limit(upload.file_data.size, &timeline_kind).await {
+        if let Some(max_size) = exceeds_upload_limit(&timeline.room().client(), upload.file_data.size, &timeline_kind).await {
             let error = format!(
                 "file size of ({}) exceeds the homeserver's {} limit.",
                 utils::format_decimal_file_size(upload.file_data.size),
@@ -8204,7 +8211,11 @@ async fn send_single_attachment(
         let update = match queue_updates.recv().await {
             Ok(update) => update,
             Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => return false,
+            Err(broadcast::error::RecvError::Closed) => {
+                let _ = sender.send(TimelineUpdate::FileUploadComplete { upload_id });
+                SignalToUI::set_ui_signal();
+                return false;
+            }
         };
         match update {
             RoomSendQueueUpdate::MediaUpload {
@@ -8243,15 +8254,107 @@ async fn send_single_attachment(
     }
 }
 
+/// Exercise the real SDK queue without sending media to a server. Inspect
+/// each serialized local echo, then cancel it before the queue is enabled.
+#[cfg(test)]
+#[tokio::test]
+async fn picked_upload_queues_matrix_media_types_and_cancels_cleanly() {
+    use crate::shared::file_upload_modal::{load_file_metadata, next_file_upload_attempt_id};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{method, path_regex}};
+
+    let server = MockServer::start().await;
+    let (client, room) =
+        crate::room_encryption::tests::recorded_unencrypted(&server, "!picker:example.org").await;
+    Mock::given(method("GET")).and(path_regex(".*/state/m.room.encryption/?$"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "errcode": "M_NOT_FOUND", "error": "No encryption state"
+        }))).mount(&server).await;
+    Mock::given(method("GET")).and(path_regex(".*/config$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "m.upload.size": 1000000
+        }))).mount(&server).await;
+    client.send_queue().set_enabled(false).await;
+    let timeline = Arc::new(room.timeline_builder().build().await.unwrap());
+    let mut png = std::io::Cursor::new(Vec::new());
+    ::image::RgbaImage::new(3, 2).write_to(&mut png, ::image::ImageFormat::Png).unwrap();
+    for (name, bytes, mime, msgtype) in [
+        ("photo", png.get_ref().as_slice(), "image/png", "m.image"),
+        ("clip", &b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom"[..], "video/mp4", "m.video"),
+        ("资料.pdf", &b"%PDF-1.4"[..], "application/pdf", "m.file"),
+    ] {
+        let source = robius_file_picker::LocalFile::from_bytes(name, Some("application/octet-stream"), bytes).unwrap();
+        let path = source.path().to_owned();
+        let (mut file_data, _) = load_file_metadata(crate::account_session::epoch(), source).unwrap();
+        file_data.caption = Some("caption".into());
+        let upload = AttachmentUpload {
+            timeline_kind: TimelineKind::MainRoom { room_id: room.room_id().to_owned() },
+            file_data,
+            in_reply_to: None,
+            #[cfg(feature = "tsp")]
+            sign_with_tsp: false,
+        };
+        let (sender, receiver) = crate::timeline_updates::channel();
+        // Simulate a temporary read failure. The retry in the UI owns the
+        // last LocalFile reference and must keep its private directory alive.
+        let upload = if msgtype == "m.file" {
+            std::fs::remove_file(&path).unwrap();
+            let failed_id = next_file_upload_attempt_id();
+            assert!(!send_single_attachment(&timeline, &sender, failed_id, upload, false).await);
+            assert!(matches!(receiver.try_recv(), Ok(TimelineUpdate::FileUploadStarted {
+                upload_id, ..
+            }) if upload_id == failed_id));
+            let Ok(TimelineUpdate::FileUploadError {
+                upload_id, retryable_upload: Some(retry), ..
+            }) = receiver.try_recv() else {
+                panic!("read failure must retain the original upload for retry");
+            };
+            assert_eq!(upload_id, failed_id);
+            assert_eq!(retry.file_data.path(), path);
+            std::fs::write(&path, bytes).unwrap();
+            retry
+        } else {
+            upload
+        };
+        let upload_id = next_file_upload_attempt_id();
+        let (_, mut updates) = room.send_queue().subscribe().await.unwrap();
+        let cancel = async {
+            let RoomSendQueueUpdate::NewLocalEvent(echo) = updates.recv().await.unwrap() else {
+                panic!("expected a local media echo");
+            };
+            let LocalEchoContent::Event { serialized_event, send_handle, .. } = echo.content else {
+                panic!("expected a queued event");
+            };
+            let content: serde_json::Value = serde_json::from_str(serialized_event.raw().0.json().get()).unwrap();
+            assert_eq!(content["msgtype"], msgtype);
+            assert_eq!(content["filename"], name);
+            assert_eq!(content["body"], "caption");
+            assert_eq!(content["info"]["mimetype"], mime);
+            assert_eq!(content["info"]["size"], bytes.len());
+            assert!(send_handle.abort().await.unwrap());
+            echo.transaction_id
+        };
+        let send = send_single_attachment(&timeline, &sender, upload_id, upload, false);
+        let (sent, txn) = tokio::time::timeout(Duration::from_secs(30), futures_util::future::join(send, cancel))
+            .await.expect("queue cancellation must wake the upload watcher");
+        assert!(!sent);
+        assert!(matches!(receiver.try_recv(), Ok(TimelineUpdate::FileUploadStarted {
+            upload_id: id, file_name, ..
+        }) if id == upload_id && file_name == name));
+        assert!(matches!(receiver.try_recv(), Ok(TimelineUpdate::FileUploadQueuing {
+            upload_id: id, transaction_id
+        }) if id == upload_id && transaction_id == txn));
+        assert!(matches!(receiver.try_recv(), Ok(TimelineUpdate::FileUploadComplete {
+            upload_id: id
+        }) if id == upload_id));
+        assert!(!path.exists());
+    }
+}
+
 /// Returns the homeserver's max upload size if `size` exceeds it.
 ///
 /// Returns `None` if the file fits, or if we couldn't determine the limit,
 /// in which case we let the homeserver be the judge.
-async fn exceeds_upload_limit(size: u64, context: impl std::fmt::Display) -> Option<u64> {
-    let Some(client) = get_client() else {
-        warning!("Could not fetch homeserver max upload size for {context}: client unavailable; continuing without a local size-limit check.");
-        return None;
-    };
+async fn exceeds_upload_limit(client: &Client, size: u64, context: impl std::fmt::Display) -> Option<u64> {
     let max_upload_size = match client.load_or_fetch_max_upload_size().await {
         Ok(max_upload_size) => max_upload_size,
         Err(e) => {
