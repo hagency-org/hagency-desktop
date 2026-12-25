@@ -38,12 +38,14 @@ static WORKER: OnceLock<Arc<Worker>> = OnceLock::new();
 /// The SDK stores a row above that cap only for its send queue: a pending upload is kept
 /// outside the policy under `send-queue.localhost`, and once uploaded the row moves to the
 /// final mxc URI and falls under the policy without its size being checked. Only the next
-/// cache cleanup removes it. So the cap bounds every other row while none of this account's
-/// uploads is in flight and a cleanup ran after the last one ended (and once per session,
-/// for rows a previous run left).
+/// cache cleanup removes it.
+///
+/// Existing policy-managed rows remain readable even while uploads are in flight (each
+/// returned row is still checked against `max`), and a cleanup runs once all uploads
+/// finish (and once per session, for rows a previous run left).
 #[derive(Debug, Default)]
 struct OwnUploads {
-    /// The session whose send queue was counted; reads of any other session are unbounded.
+    /// The session whose send queue was counted.
     epoch: Option<u64>,
     in_flight: usize,
     /// Bumped whenever an upload may have left a row above the cap.
@@ -53,8 +55,11 @@ struct OwnUploads {
 }
 #[derive(Debug, PartialEq, Eq)]
 enum RowBound {
-    /// Only the whole database's size bounds a row.
+    /// Session send queue has not been counted yet.
     Unknown,
+    /// An upload is in flight; existing policy-managed rows remain readable with per-entry
+    /// length checks, and cleanup runs once in-flight uploads finish.
+    InFlight,
     /// The per-file cap bounds every row once a cleanup has run for this generation.
     AfterCleanup(u64),
     PerFile,
@@ -68,8 +73,10 @@ impl OwnUploads {
         self.in_flight = in_flight;
     }
     fn bound(&self, epoch: u64) -> RowBound {
-        if self.epoch != Some(epoch) || self.in_flight > 0 {
+        if self.epoch != Some(epoch) {
             RowBound::Unknown
+        } else if self.in_flight > 0 {
+            RowBound::InFlight
         } else if self.cleaned != Some((epoch, self.generation)) {
             RowBound::AfterCleanup(self.generation)
         } else {
@@ -254,29 +261,27 @@ async fn read_from(
                 if !current() {
                     return Err("Matrix session changed".into());
                 }
-                // The pinned official SDK has no row-bounded read. Never fetch an
-                // unbounded row and inspect its size afterwards. A row the retention
-                // policy's per-file cap bounds (see `OwnUploads`) is read when that cap
-                // fits `max`; any other row only when the whole SQLite database, an upper
-                // bound on a stored row under the media lock, fits it. That database
-                // only grows, so it cannot bound ordinary reads.
+                // For policy-managed non-echo rows, never compare the entire SQLite
+                // database size (`store.get_size()`, up to 512 MiB) against a single-file
+                // `max` (32 MiB): doing so invalidates 100% of cached media & avatars
+                // whenever an upload is in flight and the cache DB exceeds 32 MiB.
+                // Instead, run retention cleanup when due and always enforce `data.len() <= max`
+                // on the retrieved entry. Send-queue local echoes and stores without a
+                // per-file retention cap still verify the store's reported size first.
                 let cap = store.media_retention_policy().computed_max_file_size();
                 let epoch = crate::account_session::epoch();
-                let mut bounded = false;
-                if !is_send_queue_echo(&request) && cap.is_some_and(|cap| cap <= max as u64) {
+                let is_echo = is_send_queue_echo(&request);
+                let policy_managed = !is_echo && cap.is_some_and(|cap| cap <= MAX_READ_BYTES as u64);
+                if policy_managed {
                     let bound = OWN_UPLOADS.lock().unwrap().bound(epoch);
                     if let RowBound::AfterCleanup(generation) = bound {
                         store.clean().await.map_err(|error| error.to_string())?;
                         let mut uploads = OWN_UPLOADS.lock().unwrap();
                         if uploads.bound(epoch) == bound {
                             uploads.cleaned = Some((epoch, generation));
-                            bounded = true;
                         }
-                    } else {
-                        bounded = bound == RowBound::PerFile;
                     }
-                }
-                if !bounded {
+                } else {
                     let size = store.get_size().await.map_err(|error| error.to_string())?;
                     if size.is_none_or(|size| size > max) {
                         return Err("Pending upload preview exceeds the safe SDK cache-read budget; retry after upload completes".into());
@@ -284,7 +289,7 @@ async fn read_from(
                 }
                 let content = store.get_media_content(&request).await.map_err(|error| error.to_string())?;
                 if content.as_ref().is_some_and(|data| data.len() > max) {
-                    return Err("SDK cache violated its reported storage bound".into());
+                    return Err("Media cache entry exceeds the safe SDK cache-read budget".into());
                 }
                 Ok(content)
             })
@@ -385,7 +390,7 @@ mod tests {
         assert_eq!(uploads.bound(7), RowBound::PerFile);
         assert_eq!(uploads.bound(8), RowBound::Unknown, "another session's count says nothing");
         uploads.counted(7, 1, false);
-        assert_eq!(uploads.bound(7), RowBound::Unknown, "an upload in flight may move a large row");
+        assert_eq!(uploads.bound(7), RowBound::InFlight, "an upload in flight marks InFlight without blocking cached reads");
         uploads.counted(7, 0, true);
         assert!(matches!(uploads.bound(7), RowBound::AfterCleanup(g) if g != first), "an ended upload needs a cleanup");
     }
@@ -420,8 +425,30 @@ mod tests {
         assert_eq!(read_from(&owner, client.clone(), avatar.clone(), max, current.clone()).await.expect("an avatar is read from the cache").unwrap(), b"avatar");
         assert!(read_from(&owner, client.clone(), echo, max, current.clone()).await.is_err(), "a pending upload is still bounded by the database");
         note_own_uploads(1, false);
-        assert!(read_from(&owner, client.clone(), avatar.clone(), max, current.clone()).await.is_err(), "not while an upload may move a large row");
+        assert_eq!(
+            read_from(&owner, client.clone(), avatar.clone(), max, current.clone())
+                .await
+                .expect("cached avatar remains readable from SQLite while an upload is in flight")
+                .unwrap(),
+            b"avatar"
+        );
+        // An oversized non-echo row exceeding `max` is still rejected by its actual byte length.
+        let oversized = file("mxc://example.org/oversized-during-upload");
+        {
+            let store = client.media_store().lock().await.unwrap();
+            store.add_media_content(&oversized, vec![9; max + 1], IgnoreMediaRetentionPolicy::Yes).await.unwrap();
+            store.set_ignore_media_retention_policy(&oversized, IgnoreMediaRetentionPolicy::No).await.unwrap();
+        }
+        assert!(
+            read_from(&owner, client.clone(), oversized.clone(), max, current.clone()).await.is_err(),
+            "an oversized row is still rejected by its own byte length during upload"
+        );
         note_own_uploads(0, true);
+        assert_eq!(
+            read_from(&owner, client.clone(), oversized, max, current.clone()).await.unwrap(),
+            None,
+            "oversized row is cleaned once the upload ends"
+        );
         assert_eq!(read_from(&owner, client, avatar, max, current).await.expect("read again once the upload ended").unwrap(), b"avatar");
         assert!(owner.stop(Instant::now() + Duration::from_secs(5)));
     }

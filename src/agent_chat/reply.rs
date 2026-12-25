@@ -170,6 +170,166 @@ script_mod! {
     }
 }
 
+/// Incremental block-level HTML cache for streaming and folded Agent replies.
+/// Parses completed top-level Markdown blocks once at `\n\n` boundaries outside
+/// code fences and only re-parses the growing tail fragment on each reveal tick.
+#[derive(Default)]
+struct StreamHtmlCache {
+    committed_bytes: usize,
+    prefix_html: String,
+    folded: Option<(String, Option<FormattedBody>)>,
+}
+
+impl StreamHtmlCache {
+    fn clear(&mut self) {
+        self.committed_bytes = 0;
+        self.prefix_html.clear();
+        self.folded = None;
+    }
+
+    fn invalidate_prefix_if_rewritten(&mut self, visible_bytes: usize) {
+        if self.committed_bytes > visible_bytes {
+            self.committed_bytes = 0;
+            self.prefix_html.clear();
+        }
+    }
+
+    fn render_streaming_fragment(&mut self, visible: &str) -> Option<FormattedBody> {
+        if self.committed_bytes > visible.len() || !visible.is_char_boundary(self.committed_bytes) {
+            self.committed_bytes = 0;
+            self.prefix_html.clear();
+        }
+        let split = safe_markdown_split(visible);
+        if split > self.committed_bytes {
+            let chunk = &visible[self.committed_bytes..split];
+            if let Some(rendered) = super::presentation::markdown_body(chunk) {
+                self.prefix_html.push_str(&rendered.body);
+                self.committed_bytes = split;
+            } else if !self.prefix_html.is_empty() {
+                push_escaped_paragraph(&mut self.prefix_html, chunk);
+                self.committed_bytes = split;
+            }
+        }
+        let tail = &visible[self.committed_bytes..];
+        if self.prefix_html.is_empty() {
+            return super::presentation::markdown_body(tail);
+        }
+        let mut combined = String::with_capacity(self.prefix_html.len() + tail.len() + 32);
+        combined.push_str(&self.prefix_html);
+        if !tail.trim().is_empty() {
+            if let Some(rendered_tail) = super::presentation::markdown_body(tail) {
+                combined.push_str(&rendered_tail.body);
+            } else {
+                push_escaped_paragraph(&mut combined, tail);
+            }
+        }
+        Some(FormattedBody::html(combined))
+    }
+
+    fn render_folded(&mut self, preview: &str) -> Option<FormattedBody> {
+        if let Some((cached_preview, cached_html)) = &self.folded
+            && cached_preview == preview
+        {
+            return cached_html.clone();
+        }
+        let rendered = super::presentation::markdown_body(preview);
+        self.folded = Some((preview.to_owned(), rendered.clone()));
+        rendered
+    }
+}
+
+fn push_escaped_paragraph(out: &mut String, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    out.push_str("<p>");
+    for ch in trimmed.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\n' => out.push_str("<br />"),
+            other => out.push(other),
+        }
+    }
+    out.push_str("</p>\n");
+}
+
+/// Finds the largest byte index `<= text.len()` where a top-level Markdown block
+/// cleanly ends before a new top-level paragraph or ATX heading outside code fences.
+fn safe_markdown_split(text: &str) -> usize {
+    let mut fence: Option<(u8, usize)> = None;
+    let mut prev_blank = false;
+    let mut last_safe = 0usize;
+    let mut offset = 0usize;
+
+    for raw_line in text.split_inclusive('\n') {
+        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let trimmed_start = line.trim_start_matches(' ');
+        let leading_spaces = line.len() - trimmed_start.len();
+
+        if let Some((fence_ch, fence_len)) = fence {
+            if leading_spaces <= 3 {
+                let run = trimmed_start.bytes().take_while(|&b| b == fence_ch).count();
+                if run >= fence_len && trimmed_start[run..].trim().is_empty() {
+                    fence = None;
+                }
+            }
+            prev_blank = false;
+            offset += raw_line.len();
+            continue;
+        }
+
+        if line.trim().is_empty() {
+            prev_blank = true;
+            offset += raw_line.len();
+            continue;
+        }
+
+        if prev_blank && offset > 0 && starts_clean_top_level_block(line) {
+            last_safe = offset;
+        }
+
+        if leading_spaces <= 3 {
+            let first = trimmed_start.as_bytes().first().copied();
+            if matches!(first, Some(b'`' | b'~')) {
+                let ch = first.unwrap();
+                let run = trimmed_start.bytes().take_while(|&b| b == ch).count();
+                if run >= 3 && (ch == b'~' || !trimmed_start[run..].contains('`')) {
+                    fence = Some((ch, run));
+                }
+            }
+        }
+        prev_blank = false;
+        offset += raw_line.len();
+    }
+    last_safe
+}
+
+fn starts_clean_top_level_block(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    // Indented lines, blockquotes, tables, list items, setext underlines, and
+    // link reference definitions may depend on or continue a preceding block.
+    if matches!(first, b' ' | b'\t' | b'>' | b'|' | b'[' | b'-' | b'*' | b'+' | b'=') {
+        return false;
+    }
+    // Reject ordered list markers (`1. `, `2) `).
+    if first.is_ascii_digit() {
+        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if matches!(bytes.get(digits), Some(b'.' | b')'))
+            && bytes.get(digits + 1).is_none_or(|b| *b == b' ' || *b == b'\t')
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Script, ScriptHook, Widget)]
 pub struct AgentReply {
     #[deref]
@@ -186,6 +346,8 @@ pub struct AgentReply {
     phase: usize,
     #[rust]
     rendered: Option<(usize, bool, bool)>,
+    #[rust]
+    stream_cache: StreamHtmlCache,
     #[rust]
     applied_collapsed_gen: Option<u64>,
     #[rust]
@@ -226,14 +388,24 @@ impl AgentReply {
         if self.rendered.as_ref() != Some(&key) {
             let content = self.view.html_or_plaintext(cx, ids!(agent_reply_body));
             // Folded and incrementally revealed bodies are Markdown fragments,
-            // not raw text. Reparse the visible fragment (never slice HTML).
-            let fragment = (!rich && self.formatted.is_some())
-                .then(|| super::presentation::markdown_body(body)).flatten();
+            // not raw text. Reuse the authoritative HTML when caught up to the
+            // full target, cache folded previews, and parse streaming fragments
+            // incrementally at safe block boundaries (never slicing HTML).
+            let use_full_formatted = rich || (active && body.len() == self.reveal.target.len());
+            let fragment = if !use_full_formatted && self.formatted.is_some() {
+                if folded {
+                    self.stream_cache.render_folded(body)
+                } else {
+                    self.stream_cache.render_streaming_fragment(body)
+                }
+            } else {
+                None
+            };
             crate::home::room_screen::populate_text_message_content(
                 cx,
                 &content,
                 body,
-                if rich { self.formatted.as_ref() } else { fragment.as_ref() },
+                if use_full_formatted { self.formatted.as_ref() } else { fragment.as_ref() },
                 None,
                 None,
                 None,
@@ -357,6 +529,7 @@ impl AgentReplyRef {
             inner.identity = identity;
             inner.reveal = Reveal::default();
             inner.rendered = None;
+            inner.stream_cache.clear();
         }
         if inner.formatted.as_ref().map(|f| (&f.body, &f.format))
             != formatted.map(|f| (&f.body, &f.format))
@@ -370,6 +543,8 @@ impl AgentReplyRef {
         }
         let was_active = inner.reveal.active();
         if inner.reveal.update(body, live, fresh, Instant::now()) {
+            let visible_bytes = inner.reveal.visible_bytes;
+            inner.stream_cache.invalidate_prefix_if_rewritten(visible_bytes);
             // update retains only identical graphemes. A rewrite that cuts
             // into the rendered prefix must also invalidate equal-length edits.
             if !was_active || !inner.reveal.active()
@@ -403,6 +578,7 @@ impl AgentReplyRef {
             inner.identity.clear();
             inner.reveal = Reveal::default();
             inner.rendered = None;
+            inner.stream_cache.clear();
         }
     }
 }
@@ -568,5 +744,37 @@ mod tests {
             inner.view.html_or_plaintext(&mut cx, ids!(agent_reply_body)).clear_selection(&mut cx);
         }
         assert!(!cx.new_draw_event.will_redraw());
+    }
+
+    #[test]
+    fn incremental_stream_cache_splits_blocks_safely_and_sanitizes_html() {
+        let mut cache = StreamHtmlCache::default();
+        let part1 = "## 标题\n\n**时间点很重要：**截至\n\n```rust\nlet x = 1;\n\nlet y = 2;\n```\n\n第二段正文";
+        // Inside the fenced code block, `\n\n` must NOT be treated as a split boundary.
+        let inside_fence = "## 标题\n\n**时间点很重要：**截至\n\n```rust\nlet x = 1;\n\nlet y = 2;";
+        let split_in_fence = safe_markdown_split(inside_fence);
+        assert!(
+            !inside_fence[..split_in_fence].contains("```rust"),
+            "must not split inside an unclosed code fence"
+        );
+        let html1 = cache.render_streaming_fragment(part1).unwrap();
+        assert!(cache.committed_bytes > 0);
+        assert!(html1.body.contains("<h2>标题</h2>"));
+        assert!(html1.body.contains("<strong>时间点很重要：</strong>截至"));
+        assert!(html1.body.contains("<pre>"));
+        assert!(html1.body.contains("第二段正文"));
+
+        // Growing the tail reuses committed prefix without dropping content, and still sanitizes XSS.
+        let part2 = format!("{part1}\n\n**第三段**\n\n<script>evil()</script>");
+        let prev_committed = cache.committed_bytes;
+        let html2 = cache.render_streaming_fragment(&part2).unwrap();
+        assert!(cache.committed_bytes >= prev_committed);
+        assert!(!html2.body.contains("<script"));
+        assert!(html2.body.contains("<strong>第三段</strong>"));
+
+        // Rewrite invalidates committed prefix cleanly.
+        cache.invalidate_prefix_if_rewritten(4);
+        assert_eq!(cache.committed_bytes, 0);
+        assert!(cache.prefix_html.is_empty());
     }
 }

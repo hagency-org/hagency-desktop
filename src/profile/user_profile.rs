@@ -6,7 +6,7 @@ use std::ops::{Deref, DerefMut};
 use makepad_widgets::*;
 use matrix_sdk::{room::RoomMember, ruma::{OwnedRoomId, OwnedUserId}};
 use crate::{
-    block_user_modal::BlockUserModalAction, shared::avatar::{AvatarState, AvatarWidgetExt}, sliding_sync::{MatrixRequest, is_user_blocked, submit_async_request}, utils
+    block_user_modal::BlockUserModalAction, shared::avatar::{AvatarState, AvatarWidgetExt}, sliding_sync::{BlockedUsersUpdated, MatrixRequest, is_user_blocked, submit_async_request}, utils
 };
 use super::{profile_moderation::ProfileModeration, profile_view_fill, user_rooms::UserRoomsInCommonWidgetExt};
 use crate::shared::navigation_bar_button::NavigationBarButtonWidgetExt;
@@ -418,6 +418,9 @@ pub struct UserProfileSlidingPane {
     /// last applied from script.
     #[rust] placed: Option<(f64, f32)>,
     #[rust] moderation: ProfileModeration,
+    /// Cached block status for `self.info`'s user, refreshed on `set_info`, `show`,
+    /// and `BlockedUsersUpdated` so 120Hz animation frames (`draw_walk`) stay lock-free.
+    #[rust] is_blocked: bool,
 }
 
 impl ScriptHook for UserProfileSlidingPane {
@@ -434,6 +437,22 @@ impl ScriptHook for UserProfileSlidingPane {
 impl Widget for UserProfileSlidingPane {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
+
+        if let Event::Actions(actions) = event {
+            for action in actions {
+                if let Some(BlockedUsersUpdated(blocked_users)) = action.downcast_ref()
+                    && let Some(info) = self.info.as_ref()
+                {
+                    let now_blocked = blocked_users.iter().any(|uid| uid == &info.user_id);
+                    if self.is_blocked != now_blocked {
+                        self.is_blocked = now_blocked;
+                        if self.visible {
+                            self.redraw(cx);
+                        }
+                    }
+                }
+            }
+        }
 
         if !self.visible { return; }
 
@@ -627,7 +646,7 @@ impl Widget for UserProfileSlidingPane {
         }
 
         let profile_view = self.view.widget(cx, ids!(user_profile_view));
-        profile_view_fill::fill_profile_view(cx, &profile_view, info);
+        profile_view_fill::fill_profile_view_with_blocked(cx, &profile_view, info, self.is_blocked);
         let (membership, role) = profile_view_fill::standing(cx, info);
         self.label(cx, ids!(mp_card.name)).set_text(cx, info.displayable_name());
         self.label(cx, ids!(mp_card.user_id)).set_text(cx, &crate::i18n::format("Matrix ID: {0}", &[("0", (info.user_id).to_string())]));
@@ -651,7 +670,7 @@ impl Widget for UserProfileSlidingPane {
             let view = self.view.view(cx, panel);
             self.moderation.show(cx, &view);
         }
-        let is_blocked = is_user_blocked(&info.user_id);
+        let is_blocked = self.is_blocked;
         self.view.widget(cx, ids!(mp_message)).set_visible(cx, true);
         self.label(cx, ids!(mp_message.title)).set_text(cx, profile_view_fill::message_label(is_pane_showing_current_account));
         self.view.widget(cx, ids!(mp_block_section)).set_visible(cx, !is_pane_showing_current_account);
@@ -688,6 +707,7 @@ impl UserProfileSlidingPane {
         }
 
         self.view.user_rooms_in_common(cx, ids!(rooms_in_common)).load(cx, info.user_id.clone());
+        self.is_blocked = is_user_blocked(&info.user_id);
         self.info = Some(info);
         self.request_member_abilities();
     }
@@ -699,6 +719,7 @@ impl UserProfileSlidingPane {
     pub fn show(&mut self, cx: &mut Cx) {
         self.visible = true;
         self.is_animating_out = false;
+        self.is_blocked = self.info.as_ref().is_some_and(|info| is_user_blocked(&info.user_id));
         cx.set_key_focus(self.view.area());
         self.animator_play(cx, ids!(panel.show));
         self.view(cx, ids!(bg_view)).set_visible(cx, true);
@@ -748,10 +769,86 @@ impl UserProfileSlidingPaneRef {
         inner.animator_cut(cx, ids!(panel.hide));
         inner.is_animating_out = false;
         inner.info = None;
+        inner.is_blocked = false;
         inner.view(cx, ids!(bg_view)).set_visible(cx, false);
         if cx.has_key_focus(inner.view.area()) {
             cx.revert_key_focus();
         }
         inner.redraw(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use matrix_sdk::ruma::{owned_room_id, owned_user_id};
+
+    #[test]
+    fn sliding_pane_caches_and_updates_blocked_state_without_draw_locks() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut pane = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.UserProfileSlidingPane {} });
+            let pane = UserProfileSlidingPane::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            pane
+        });
+
+        let target = owned_user_id!("@bob:example.org");
+        let other = owned_user_id!("@carol:example.org");
+        let info = UserProfilePaneInfo {
+            profile_and_room_id: UserProfileAndRoomId {
+                user_profile: UserProfile {
+                    user_id: target.clone(),
+                    username: Some("Bob".into()),
+                    avatar_state: AvatarState::Known(None),
+                },
+                room_id: owned_room_id!("!room:example.org"),
+            },
+            room_name: "General".into(),
+            room_member: None,
+        };
+        pane.set_info(&mut cx, info);
+        assert!(!pane.is_blocked);
+
+        // Blocking another user leaves target unblocked.
+        let other_blocked = Event::Actions(vec![Box::new(BlockedUsersUpdated(vec![other]))]);
+        pane.handle_event(&mut cx, &other_blocked, &mut Scope::empty());
+        assert!(!pane.is_blocked);
+
+        // Blocking target updates cached `is_blocked` reactively (even while hidden or visible).
+        let target_blocked = Event::Actions(vec![Box::new(BlockedUsersUpdated(vec![target.clone()]))]);
+        pane.handle_event(&mut cx, &target_blocked, &mut Scope::empty());
+        assert!(pane.is_blocked);
+
+        // Verify `fill_profile_view_with_blocked` updates the desktop button directly from cached bool.
+        let profile_view = pane.view.widget(&cx, ids!(user_profile_view));
+        profile_view_fill::fill_profile_view_with_blocked(
+            &mut cx,
+            &profile_view,
+            pane.info.as_ref().unwrap(),
+            true,
+        );
+        assert_eq!(
+            profile_view.button(&cx, ids!(block_user_button)).text(),
+            crate::i18n::tr("Unblock User")
+        );
+        profile_view_fill::fill_profile_view_with_blocked(
+            &mut cx,
+            &profile_view,
+            pane.info.as_ref().unwrap(),
+            false,
+        );
+        assert_eq!(
+            profile_view.button(&cx, ids!(block_user_button)).text(),
+            crate::i18n::tr("Block User")
+        );
+
+        // Unblocking target clears cached `is_blocked`.
+        let unblocked = Event::Actions(vec![Box::new(BlockedUsersUpdated(Vec::new()))]);
+        pane.handle_event(&mut cx, &unblocked, &mut Scope::empty());
+        assert!(!pane.is_blocked);
     }
 }

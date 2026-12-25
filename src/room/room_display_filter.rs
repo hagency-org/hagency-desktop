@@ -74,6 +74,51 @@ impl FilterableRoom for JoinedRoomInfo {
     }
 }
 
+/// A `JoinedRoomInfo` paired with a pre-captured snapshot of pending approval counts,
+/// eliminating per-comparison mutex/TLS lookups and guaranteeing a consistent sort order.
+pub struct SnapshotJoinedRoom<'a> {
+    pub room: &'a JoinedRoomInfo,
+    pub pending_approvals: &'a crate::hagency::pending_approvals::RoomCountsSnapshot,
+}
+
+impl FilterableRoom for SnapshotJoinedRoom<'_> {
+    fn has_unreads(&self) -> bool {
+        self.room.is_marked_unread || self.unread_mentions() > 0 || self.room.num_unread_messages > 0
+    }
+    fn user_power_levels(&self) -> Option<crate::sliding_sync::UserPowerLevels> {
+        self.room.user_power_levels
+    }
+    fn room_id(&self) -> &RoomId {
+        self.room.room_id()
+    }
+    fn room_name(&self) -> Cow<'_, str> {
+        self.room.room_name()
+    }
+    fn unread_mentions(&self) -> u64 {
+        self.room
+            .num_unread_mentions
+            .saturating_add(self.pending_approvals.count(self.room.room_name_id.room_id()))
+    }
+    fn unread_messages(&self) -> u64 {
+        self.room.num_unread_messages
+    }
+    fn canonical_alias(&self) -> Option<Cow<'_, RoomAliasId>> {
+        self.room.canonical_alias()
+    }
+    fn alt_aliases(&self) -> Cow<'_, [OwnedRoomAliasId]> {
+        self.room.alt_aliases()
+    }
+    fn tags(&self) -> &Tags {
+        self.room.tags()
+    }
+    fn parent_space_names(&self) -> &[String] {
+        self.room.parent_space_names()
+    }
+    fn is_direct(&self) -> bool {
+        self.room.is_direct
+    }
+}
+
 impl FilterableRoom for InvitedRoomInfo {
     fn is_invite(&self) -> bool { true }
     fn room_id(&self) -> &RoomId {

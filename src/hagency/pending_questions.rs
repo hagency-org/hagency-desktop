@@ -30,9 +30,10 @@ use matrix_sdk::{
 use futures_util::{stream, StreamExt};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::sync::{
-    LazyLock, Mutex,
-    atomic::{AtomicU64, Ordering},
+    LazyLock, Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -40,10 +41,16 @@ static RETRY_WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::No
 static EXPIRY_WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 
 fn has_parked(generation: u64) -> bool {
+    if PARKED_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     with_state(generation, |state| !state.parked.is_empty()).unwrap_or(false)
 }
 
 fn next_pending_expiry_ms(generation: u64) -> Option<u64> {
+    if CARD_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     with_state(generation, |state| {
         state
             .cards
@@ -193,7 +200,34 @@ struct State {
     announced: HashSet<String>,
     parked: Vec<Parked>,
 }
-static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
+/// Active counts synced on every `STATE` unlock for 1ns lock-free empty fast paths.
+static CARD_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PARKED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+struct TrackedState(Mutex<State>);
+struct StateGuard<'a>(MutexGuard<'a, State>);
+impl Deref for StateGuard<'_> {
+    type Target = State;
+    fn deref(&self) -> &State { &self.0 }
+}
+impl DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut State { &mut self.0 }
+}
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        CARD_COUNT.store(self.0.cards.len(), Ordering::Release);
+        PARKED_COUNT.store(self.0.parked.len(), Ordering::Release);
+    }
+}
+impl TrackedState {
+    fn lock(&self) -> Result<StateGuard<'_>, PoisonError<StateGuard<'_>>> {
+        match self.0.lock() {
+            Ok(guard) => Ok(StateGuard(guard)),
+            Err(poisoned) => Err(PoisonError::new(StateGuard(poisoned.into_inner()))),
+        }
+    }
+}
+static STATE: LazyLock<TrackedState> = LazyLock::new(|| TrackedState(Mutex::new(State::default())));
 /// Bumped for every new client: an older client's retry loop ends.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -292,6 +326,9 @@ fn expiry_changed(generation: u64, now: u64) -> bool {
 }
 
 fn expired_changes(generation: u64, now: u64) -> BTreeMap<String, crate::hagency::CardChange> {
+    if CARD_COUNT.load(Ordering::Acquire) == 0 {
+        return BTreeMap::new();
+    }
     with_state(generation, |state| {
         let mut changed = BTreeMap::new();
         for card in &mut state.cards {
@@ -795,6 +832,9 @@ fn apply_edit(entry: &mut QuestionCard, card: Card) -> bool {
 /// thread's root also carries its thread's cards, since the triggering reply
 /// is not shown there.
 pub fn for_event(room: &RoomId, event_id: &str, include_thread_root: bool) -> Vec<QuestionCard> {
+    if CARD_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     let Ok(state) = STATE.lock() else {
         return Vec::new();
     };
@@ -818,6 +858,9 @@ pub fn for_event(room: &RoomId, event_id: &str, include_thread_root: bool) -> Ve
         .collect()
 }
 pub fn get(key: &str) -> Option<QuestionCard> {
+    if CARD_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     STATE
         .lock()
         .ok()?
@@ -828,6 +871,9 @@ pub fn get(key: &str) -> Option<QuestionCard> {
 }
 
 fn with_card<T>(key: &str, f: impl FnOnce(&mut QuestionCard) -> T) -> Option<T> {
+    if CARD_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     let mut state = STATE.lock().ok()?;
     state.cards.iter_mut().find(|c| c.card_event == key).map(f)
 }
@@ -971,6 +1017,9 @@ pub fn send(request: QuestionAnswerRequested) {
 
 /// New open cards to announce once each, with the Agent's name.
 pub fn take_announcements() -> Vec<(String, String)> {
+    if CARD_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     let Ok(mut state) = STATE.lock() else {
         return Vec::new();
     };

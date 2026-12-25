@@ -39,6 +39,7 @@ script_mod! {
     use mod.widgets.*
     mod.widgets.AgentRuntimeNotice = #(AgentRuntimeNotice::register_widget(vm)) {
         ..mod.widgets.View
+        new_batch: true
         width: Fill height: Fit flow: Right spacing: 12 align: Align{y: 0.5} padding: Inset{left: 16 right: 12 top: 8 bottom: 8}
         visible: false show_bg: true draw_bg.color: mod.widgets.RINX_HOVER
         status := Label {width: Fill height: Fit draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
@@ -53,6 +54,14 @@ script_mod! {
         }
     }
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RenderSignature {
+    visible: bool,
+    loading: bool,
+    status_text: String,
+    open_enabled: bool,
+    open_visible: bool,
+}
 #[derive(Script,ScriptHook,Widget)]
 pub struct AgentRuntimeNotice {
     #[deref] view:View,
@@ -64,16 +73,27 @@ pub struct AgentRuntimeNotice {
     #[rust] target:Option<(String,String)>,
     #[rust] active:bool,
     #[rust] checked_absent:bool,
+    #[rust] last_render:Option<RenderSignature>,
 }
 impl AgentRuntimeNotice {
     fn set_loading(&mut self,cx:&mut Cx,loading:bool) {
         self.loading=loading;
-        self.view.widget(cx,ids!(loading_status)).set_visible(cx,loading);
+        let show_spinner=loading && self.view.visible();
+        let spinner=self.view.widget(cx,ids!(loading_status));
+        if spinner.visible()!=show_spinner {
+            spinner.set_visible(cx,show_spinner);
+            if let Some(sig)=&mut self.last_render {
+                sig.loading=show_spinner;
+            }
+        }
     }
     fn refresh(&mut self,cx:&mut Cx) {
         if self.loading || !self.active || self.room.is_empty() {return;}
         let Ok(service)=Service::for_current() else {
-            self.view.set_visible(cx,false);
+            if self.view.visible() {
+                self.view.set_visible(cx,false);
+            }
+            self.last_render=None;
             self.timer=cx.start_timeout(10.0);
             return;
         };
@@ -81,7 +101,16 @@ impl AgentRuntimeNotice {
         // Keep the last status and reserve the spinner's width so polling never
         // changes line wrapping or moves the timeline below the notice.
         self.set_loading(cx,true);
-        if self.target.is_some() {self.view.button(cx,ids!(open)).set_enabled(cx,false);self.view.redraw(cx);}
+        if self.view.visible() && self.target.is_some() {
+            let open=self.view.button(cx,ids!(open));
+            if open.borrow().is_some_and(|b|b.enabled()) {
+                open.set_enabled(cx,false);
+                if let Some(sig)=&mut self.last_render {
+                    sig.open_enabled=false;
+                }
+                self.view.redraw(cx);
+            }
+        }
         self.request=self.request.wrapping_add(1);let request=self.request;
         let identity=self.identity.clone(); let room=self.room.clone();
         crate::sliding_sync::spawn_async_task(async move {
@@ -119,21 +148,59 @@ impl AgentRuntimeNotice {
         });
     }
     fn apply_notice_result(&mut self,cx:&mut Cx,done:&NoticeResult) {
-        self.set_loading(cx,false);
         if !done.failed {
             self.target=done.target.clone();
             self.checked_absent=self.target.is_none();
         } else {
             self.checked_absent=false;
         }
-        self.view.label(cx,ids!(status)).set_text(cx,crate::i18n::tr(&done.text));
-        self.view.set_visible(cx,self.target.is_some() && done.attention);
-        self.view.button(cx,ids!(open)).set_enabled(cx,self.target.is_some() && !done.failed);
-        // Open Service leads to a start button; it is offered only where the Agent can start.
-        self.view.button(cx,ids!(open)).set_visible(cx,!done.no_host);
+        let next_visible=self.target.is_some() && done.attention;
+        let status_text=crate::i18n::tr(&done.text).to_owned();
+        let open_enabled=self.target.is_some() && !done.failed;
+        let open_visible=!done.no_host;
+        let prev_visible=self.view.visible();
+
+        self.loading=false;
+        let spinner=self.view.widget(cx,ids!(loading_status));
+        let spinner_was_visible=spinner.visible();
+        if spinner_was_visible {
+            spinner.set_visible(cx,false);
+        }
+
         if self.target.is_some() || done.failed {
             self.timer=cx.start_timeout(10.0);
         }
+
+        let next_sig=RenderSignature {
+            visible:next_visible,
+            loading:false,
+            status_text,
+            open_enabled,
+            open_visible,
+        };
+        if !prev_visible && !next_visible {
+            // Hidden before and hidden after: skip child updates and never
+            // redraw the parent container on idle polling cycles.
+            self.last_render=Some(next_sig);
+            return;
+        }
+        if !spinner_was_visible && prev_visible==next_visible && self.last_render.as_ref()==Some(&next_sig) {
+            return;
+        }
+
+        let label=self.view.label(cx,ids!(status));
+        if label.text()!=next_sig.status_text {
+            label.set_text(cx,&next_sig.status_text);
+        }
+        if prev_visible!=next_sig.visible {
+            self.view.set_visible(cx,next_sig.visible);
+        }
+        let open=self.view.button(cx,ids!(open));
+        open.set_enabled(cx,next_sig.open_enabled);
+        if open.visible()!=next_sig.open_visible {
+            open.set_visible(cx,next_sig.open_visible);
+        }
+        self.last_render=Some(next_sig);
         self.view.redraw(cx);
     }
     fn needs_same_room_refresh(&self)->bool {
@@ -176,8 +243,8 @@ impl AgentRuntimeNoticeRef {
         let identity=Service::for_current().map(|s|s.identity()).unwrap_or_default();
         if identity!=this.identity || room!=this.room {
             cx.stop_timer(this.timer);this.timer=Timer::default();
-            this.identity=identity;this.room=room.into();this.request=this.request.wrapping_add(1);this.set_loading(cx,false);this.target=None;this.checked_absent=false;
-            this.view.set_visible(cx,false);
+            this.identity=identity;this.room=room.into();this.request=this.request.wrapping_add(1);this.set_loading(cx,false);this.target=None;this.checked_absent=false;this.last_render=None;
+            if this.view.visible() {this.view.set_visible(cx,false);}
             if !this.identity.is_empty() {this.refresh(cx);}
         } else if this.needs_same_room_refresh() {this.refresh(cx);}
     }
@@ -314,5 +381,56 @@ mod tests {
         assert!(!notice.timer.is_empty());
         notice.timer = Timer::default();
         assert!(notice.needs_same_room_refresh());
+    }
+
+    #[test]
+    fn unchanged_hidden_and_visible_notice_results_skip_redundant_redraws() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut notice = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, { mod.widgets.AgentRuntimeNotice {} });
+            let notice = AgentRuntimeNotice::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            notice
+        });
+        notice.identity = "owner-1".into();
+        notice.room = "!agent:example.org".into();
+        notice.active = true;
+
+        // Hidden -> hidden result must not request any redraw.
+        let _ = std::mem::take(&mut cx.new_draw_event);
+        assert!(!cx.new_draw_event.will_redraw());
+        let quiet = NoticeResult {
+            identity: "owner-1".into(),
+            room: "!agent:example.org".into(),
+            request: 0,
+            target: Some(("agent-1".into(), "binding-1".into())),
+            text: "Processing requests on this device.".into(),
+            attention: false,
+            failed: false,
+            no_host: false,
+        };
+        notice.apply_notice_result(&mut cx, &quiet);
+        assert!(!notice.view.visible());
+        assert!(!cx.new_draw_event.will_redraw(), "hidden -> hidden notice poll must not trigger redraw");
+
+        // Transition hidden -> visible updates widgets and redraws.
+        let loud = NoticeResult {
+            attention: true,
+            text: "Not running on this device.".into(),
+            ..quiet
+        };
+        notice.apply_notice_result(&mut cx, &loud);
+        assert!(notice.view.visible());
+        assert!(cx.new_draw_event.will_redraw());
+
+        // Identical visible -> visible poll skips redundant redraw.
+        let _ = std::mem::take(&mut cx.new_draw_event);
+        assert!(!cx.new_draw_event.will_redraw());
+        notice.apply_notice_result(&mut cx, &loud);
+        assert!(notice.view.visible());
+        assert!(!cx.new_draw_event.will_redraw(), "identical visible notice poll must not trigger redraw");
     }
 }

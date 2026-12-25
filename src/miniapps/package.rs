@@ -4,8 +4,9 @@ use octosense_app_contract::{AppManifest, AppPolicy};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
 };
 
 #[derive(Clone, Deserialize)]
@@ -77,10 +78,26 @@ impl Drop for Snapshot {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+// Built-in `PackedApp` records live in static read-only memory for the lifetime
+// of the process; once a static bundle's BLAKE3 digest passes admission, skip
+// re-hashing megabytes of immutable script bytes on subsequent opens.
+static VERIFIED_EMBEDDED_APPS: LazyLock<Mutex<HashSet<usize>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+#[cfg(test)]
+static EMBEDDED_HASH_COUNTS_BY_PTR: LazyLock<Mutex<std::collections::HashMap<usize, usize>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
 // Match the contract's digest_dir framing for the fixed, flat set of
 // embedded script files. The build owns the manifest and excludes it from
 // the digest. No path supplied by an imported package reaches this code.
 fn verify_embedded(app: &crate::system_apps::PackedApp) -> Result<(), String> {
+    #[cfg(test)]
+    if let Ok(mut counts) = EMBEDDED_HASH_COUNTS_BY_PTR.lock() {
+        *counts
+            .entry((app as *const crate::system_apps::PackedApp) as usize)
+            .or_insert(0) += 1;
+    }
     let mut files: Vec<_> = app.files.iter().filter(|file| file.path != "manifest.json").collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let mut hash = blake3::Hasher::new();
@@ -93,6 +110,21 @@ fn verify_embedded(app: &crate::system_apps::PackedApp) -> Result<(), String> {
     octosense_app_contract::admit_digest(
         &app.manifest, &hash.finalize().to_hex(), &octosense_app_contract::RefuseAllSignatures,
     )
+}
+
+fn verify_embedded_static(app: &'static crate::system_apps::PackedApp) -> Result<(), String> {
+    let key = (app as *const crate::system_apps::PackedApp) as usize;
+    if VERIFIED_EMBEDDED_APPS
+        .lock()
+        .is_ok_and(|verified| verified.contains(&key))
+    {
+        return Ok(());
+    }
+    verify_embedded(app)?;
+    if let Ok(mut verified) = VERIFIED_EMBEDDED_APPS.lock() {
+        verified.insert(key);
+    }
+    Ok(())
 }
 
 impl Package {
@@ -112,7 +144,7 @@ impl Package {
         let script = app.files.iter().any(|f| f.path == octosense_app_contract::SCRIPT_ENTRY);
         let root = snapshots.join(format!("rinx-miniapp-{}", uuid::Uuid::new_v4()));
         let snapshot = if !app.has_bundle_assets() {
-            verify_embedded(app)?;
+            verify_embedded_static(app)?;
             None
         } else {
             std::fs::create_dir_all(snapshots).map_err(|e| e.to_string())?;
@@ -592,6 +624,50 @@ mod tests {
             assert!(verify_embedded(&changed).is_err());
         }
         assert!(crate::system_apps::get(crate::system_apps::ARTICLE_ID).unwrap().has_bundle_assets());
+    }
+
+    #[test]
+    fn embedded_builtin_digest_verification_is_cached_across_opens() {
+        // Use a dedicated `'static` PackedApp instance so parallel unit tests
+        // loading `SPACE_PULSE_ID` cannot race on its cache entry or counter.
+        static ISOLATED_APP: LazyLock<crate::system_apps::PackedApp> = LazyLock::new(|| {
+            crate::system_apps::get(crate::system_apps::SPACE_PULSE_ID)
+                .unwrap()
+                .clone()
+        });
+        let isolated_ref: &'static crate::system_apps::PackedApp = &ISOLATED_APP;
+        let isolated_key = (isolated_ref as *const crate::system_apps::PackedApp) as usize;
+        VERIFIED_EMBEDDED_APPS.lock().unwrap().remove(&isolated_key);
+        EMBEDDED_HASH_COUNTS_BY_PTR.lock().unwrap().remove(&isolated_key);
+
+        verify_embedded_static(isolated_ref).unwrap();
+        let after_first = EMBEDDED_HASH_COUNTS_BY_PTR
+            .lock()
+            .unwrap()
+            .get(&isolated_key)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(after_first, 1, "first open must hash the static embedded bundle once");
+
+        verify_embedded_static(isolated_ref).unwrap();
+        let after_second = EMBEDDED_HASH_COUNTS_BY_PTR
+            .lock()
+            .unwrap()
+            .get(&isolated_key)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(after_second, 1, "subsequent opens must hit the static verification cache");
+
+        let root = std::env::temp_dir().join(format!("rinx-embed-cache-{}", uuid::Uuid::new_v4()));
+        let id = crate::system_apps::SPACE_PULSE_ID;
+        let first = Package::load_builtin(id, &root).unwrap();
+        let second = Package::load_builtin(id, &root).unwrap();
+        assert_eq!(first.source.as_ptr(), second.source.as_ptr());
+
+        // Non-static mutated copies still run full verification and fail admission.
+        let mut tampered = isolated_ref.clone();
+        tampered.files.retain(|file| file.path != "main.splash");
+        assert!(verify_embedded(&tampered).is_err());
     }
 
     #[test]

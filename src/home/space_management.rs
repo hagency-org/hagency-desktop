@@ -97,9 +97,324 @@ pub(super) struct FreshState {
     children: HashSet<OwnedRoomId>,
 }
 
-pub(super) async fn fresh_state(client: &Client, room: &Room) -> Result<FreshState> {
+#[derive(Clone, Copy)]
+struct TargetedState {
+    name_topic: bool,
+    viewer_member: bool,
+    service_member: bool,
+}
+
+impl TargetedState {
+    const PERMISSIONS: Self = Self {
+        name_topic: false,
+        viewer_member: false,
+        service_member: false,
+    };
+    const ENCRYPT: Self = Self {
+        name_topic: false,
+        viewer_member: true,
+        service_member: false,
+    };
+    const SERVICE_ACCESS: Self = Self {
+        name_topic: false,
+        viewer_member: true,
+        service_member: true,
+    };
+    const SPACE_SUMMARY: Self = Self {
+        name_topic: true,
+        viewer_member: false,
+        service_member: false,
+    };
+}
+
+async fn state_event_content(
+    client: &Client,
+    room: &RoomId,
+    event_type: StateEventType,
+    state_key: &str,
+) -> Result<Option<serde_json::Value>> {
+    use matrix_sdk::ruma::api::{client::state::get_state_event_for_key, error::ErrorKind};
+    matrix_context::ensure_current(client)?;
+    let request = get_state_event_for_key::v3::Request::new(
+        room.to_owned(),
+        event_type,
+        state_key.to_owned(),
+    );
+    match client.send(request).await {
+        Ok(response) => {
+            matrix_context::ensure_current(client)?;
+            Ok(Some(serde_json::from_str(response.event_or_content.get())?))
+        }
+        Err(error) if error.client_api_error_kind() == Some(&ErrorKind::NotFound) => {
+            matrix_context::ensure_current(client)?;
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn room_create_needs_sender(content: &serde_json::Value) -> bool {
+    serde_json::from_value::<matrix_sdk::ruma::events::room::create::RoomCreateEventContent>(
+        content.clone(),
+    )
+    .ok()
+    .and_then(|c| c.room_version.rules())
+    .is_some_and(|rules| rules.authorization.use_room_create_sender)
+}
+
+async fn fetch_room_create(client: &Client, room: &Room) -> Result<serde_json::Value> {
+    use matrix_sdk::{
+        deserialized_responses::SyncOrStrippedState,
+        ruma::{
+            api::{
+                client::state::get_state_event_for_key::{self, v3::StateEventFormat},
+                error::ErrorKind,
+            },
+            events::{SyncStateEvent, room::create::RoomCreateEventContent},
+        },
+    };
+    matrix_context::ensure_current(client)?;
+    let mut request = get_state_event_for_key::v3::Request::new(
+        room.room_id().to_owned(),
+        StateEventType::RoomCreate,
+        String::new(),
+    );
+    request.format = StateEventFormat::Event;
+    let response = match client.send(request).await {
+        Ok(response) => response,
+        Err(error)
+            if error
+                .as_client_api_error()
+                .is_some_and(|e| e.status_code.as_u16() == 400) =>
+        {
+            matrix_context::ensure_current(client)?;
+            let fallback = get_state_event_for_key::v3::Request::new(
+                room.room_id().to_owned(),
+                StateEventType::RoomCreate,
+                String::new(),
+            );
+            client.send(fallback).await.map_err(|err| {
+                if err.client_api_error_kind() == Some(&ErrorKind::NotFound) {
+                    anyhow!("The room creation event is unavailable.")
+                } else {
+                    err.into()
+                }
+            })?
+        }
+        Err(error) if error.client_api_error_kind() == Some(&ErrorKind::NotFound) => {
+            return Err(anyhow!("The room creation event is unavailable."));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    matrix_context::ensure_current(client)?;
+    let raw_value: serde_json::Value = serde_json::from_str(response.event_or_content.get())?;
+    // Matrix 1.16+ `?format=event` returns the full state event with `sender` and `content`.
+    if raw_value.get("type").and_then(serde_json::Value::as_str) == Some("m.room.create")
+        && raw_value.get("content").is_some_and(serde_json::Value::is_object)
+    {
+        return Ok(raw_value);
+    }
+    // Older homeservers ignore `format` and return only the `content` object.
+    // `m.room.create` is immutable, so recover `sender` from local SDK state when available.
+    let mut event = serde_json::json!({
+        "type": "m.room.create",
+        "state_key": "",
+        "content": raw_value,
+    });
+    if let Ok(Some(local)) = room
+        .get_state_event_static::<RoomCreateEventContent>()
+        .await
+        && let Ok(parsed) = local.deserialize()
+    {
+        let sender = match parsed {
+            SyncOrStrippedState::Sync(SyncStateEvent::Original(ev)) => Some(ev.sender),
+            SyncOrStrippedState::Sync(SyncStateEvent::Redacted(ev)) => Some(ev.sender),
+            SyncOrStrippedState::Stripped(ev) => Some(ev.sender),
+        };
+        if let Some(sender) = sender {
+            event["sender"] = serde_json::Value::String(sender.to_string());
+        }
+    }
+    Ok(event)
+}
+
+async fn targeted_state(
+    client: &Client,
+    room: &Room,
+    opts: TargetedState,
+) -> Result<FreshState> {
+    matrix_context::ensure_current(client)?;
+    let room_id = room.room_id();
+    let viewer = room.own_user_id();
+    let service = opts
+        .service_member
+        .then(|| super::agent_service::identity(viewer))
+        .flatten();
+
+    let create_fut = fetch_room_create(client, room);
+    let power_fut = state_event_content(client, room_id, StateEventType::RoomPowerLevels, "");
+    let name_fut = async {
+        if opts.name_topic {
+            state_event_content(client, room_id, StateEventType::RoomName, "").await
+        } else {
+            Ok(None)
+        }
+    };
+    let topic_fut = async {
+        if opts.name_topic {
+            state_event_content(client, room_id, StateEventType::RoomTopic, "").await
+        } else {
+            Ok(None)
+        }
+    };
+    let viewer_fut = async {
+        if opts.viewer_member {
+            state_event_content(client, room_id, StateEventType::RoomMember, viewer.as_str()).await
+        } else {
+            Ok(None)
+        }
+    };
+    let service_fut = async {
+        if let Some(ref service_id) = service {
+            state_event_content(
+                client,
+                room_id,
+                StateEventType::RoomMember,
+                service_id.as_str(),
+            )
+            .await
+        } else {
+            Ok(None)
+        }
+    };
+
+    let (create, power, name, topic, viewer_member, service_member) = tokio::try_join!(
+        create_fut,
+        power_fut,
+        name_fut,
+        topic_fut,
+        viewer_fut,
+        service_fut,
+    )?;
+
+    // Rare fallback: a v11/v12 room whose create event is not yet in the local SDK store
+    // on an older homeserver that ignored `?format=event`.
+    if create.get("sender").is_none() && room_create_needs_sender(&create["content"]) {
+        let events = state_events(client, room_id).await?;
+        return parse_state(room_id, &events, viewer);
+    }
+
+    let mut events = Vec::with_capacity(6);
+    events.push(create);
+    if let Some(content) = power {
+        events.push(serde_json::json!({
+            "type": "m.room.power_levels",
+            "state_key": "",
+            "content": content,
+        }));
+    }
+    if let Some(content) = name {
+        events.push(serde_json::json!({
+            "type": "m.room.name",
+            "state_key": "",
+            "content": content,
+        }));
+    }
+    if let Some(content) = topic {
+        events.push(serde_json::json!({
+            "type": "m.room.topic",
+            "state_key": "",
+            "content": content,
+        }));
+    }
+    if let Some(content) = viewer_member {
+        events.push(serde_json::json!({
+            "type": "m.room.member",
+            "state_key": viewer.as_str(),
+            "content": content,
+        }));
+    }
+    if let (Some(service_id), Some(content)) = (service, service_member) {
+        events.push(serde_json::json!({
+            "type": "m.room.member",
+            "state_key": service_id.as_str(),
+            "content": content,
+        }));
+    }
+    parse_state(room_id, &events, viewer)
+}
+
+async fn space_children(client: &Client, room: &Room) -> Result<HashSet<OwnedRoomId>> {
+    use matrix_sdk::{
+        deserialized_responses::SyncOrStrippedState,
+        ruma::{
+            api::client::space::get_hierarchy,
+            events::{SyncStateEvent, room::create::RoomCreateEventContent},
+            uint,
+        },
+    };
+    matrix_context::ensure_current(client)?;
+    let mut request = get_hierarchy::v1::Request::new(room.room_id().to_owned());
+    request.max_depth = Some(uint!(1));
+    request.limit = Some(uint!(1));
+    if let Ok(response) = client.send(request).await {
+        matrix_context::ensure_current(client)?;
+        if let Some(space_chunk) = response
+            .rooms
+            .iter()
+            .find(|chunk| chunk.summary.room_id == room.room_id())
+        {
+            let children = space_chunk
+                .children_state
+                .iter()
+                .filter_map(|raw| serde_json::from_str::<serde_json::Value>(raw.json().get()).ok())
+                .filter(|e| {
+                    e["type"] == "m.space.child"
+                        && e["content"]["via"]
+                            .as_array()
+                            .is_some_and(|v| !v.is_empty())
+                })
+                .filter_map(|e| {
+                    e["state_key"]
+                        .as_str()
+                        .and_then(|id| OwnedRoomId::try_from(id).ok())
+                })
+                .collect();
+            return Ok(children);
+        }
+    }
+    matrix_context::ensure_current(client)?;
+    // Fallback when `/hierarchy` is unavailable: use synced local `m.space.child`
+    // state if the room is already in the SDK store, otherwise fall back to `/state`.
+    if room
+        .get_state_event_static::<RoomCreateEventContent>()
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+        && let Ok(local_events) = room
+            .get_state_events_static::<SpaceChildEventContent>()
+            .await
+    {
+        let children = local_events
+            .into_iter()
+            .filter_map(|raw| match raw.deserialize().ok()? {
+                SyncOrStrippedState::Sync(SyncStateEvent::Original(ev))
+                    if !ev.content.via.is_empty() =>
+                {
+                    Some(ev.state_key)
+                }
+                _ => None,
+            })
+            .collect();
+        return Ok(children);
+    }
     let events = state_events(client, room.room_id()).await?;
-    parse_state(room.room_id(), &events, room.own_user_id())
+    Ok(parse_state(room.room_id(), &events, room.own_user_id())?.children)
+}
+
+pub(super) async fn fresh_state(client: &Client, room: &Room) -> Result<FreshState> {
+    targeted_state(client, room, TargetedState::SERVICE_ACCESS).await
 }
 
 async fn state_events(client: &Client, room: &RoomId) -> Result<Vec<serde_json::Value>> {
@@ -196,12 +511,20 @@ pub(super) fn parse_state(
 }
 
 pub(super) async fn may_encrypt(room: &Room) -> Result<bool> {
-    let state = fresh_state(&room.client(), room).await?;
-    Ok(!state.space && room.state() == RoomState::Joined
-        && state.levels.user_can_send_state(room.own_user_id(), StateEventType::RoomEncryption))
+    let state = targeted_state(&room.client(), room, TargetedState::ENCRYPT).await?;
+    Ok(!state.space
+        && state.viewer_joined
+        && room.state() == RoomState::Joined
+        && state
+            .levels
+            .user_can_send_state(room.own_user_id(), StateEventType::RoomEncryption))
 }
 
-pub(super) async fn editable_space(client: &Client, id: &RoomId, event: StateEventType) -> Result<Room> {
+async fn editable_space_for_events(
+    client: &Client,
+    id: &RoomId,
+    events: &[StateEventType],
+) -> Result<Room> {
     matrix_context::ensure_current(client)?;
     let room = client
         .get_room(id)
@@ -209,15 +532,21 @@ pub(super) async fn editable_space(client: &Client, id: &RoomId, event: StateEve
     ensure!(room.state() == RoomState::Joined, "Join the space first.");
     // Newly created rooms can have incomplete SDK state until sliding sync
     // catches up. Read authoritative state for management and permission checks.
-    let state = fresh_state(client, &room).await?;
+    let state = targeted_state(client, &room, TargetedState::PERMISSIONS).await?;
     ensure!(state.space, "This room is not a space.");
     let user = client.user_id().ok_or_else(|| anyhow!("Sign in first."))?;
-    ensure!(
-        state.levels.user_can_send_state(user, event),
-        "You do not have permission to change this space."
-    );
+    for event in events {
+        ensure!(
+            state.levels.user_can_send_state(user, event.clone()),
+            "You do not have permission to change this space."
+        );
+    }
     matrix_context::ensure_current(client)?;
     Ok(room)
+}
+
+pub(super) async fn editable_space(client: &Client, id: &RoomId, event: StateEventType) -> Result<Room> {
+    editable_space_for_events(client, id, &[event]).await
 }
 
 async fn route(room: &Room) -> Result<Vec<OwnedServerName>> {
@@ -233,8 +562,18 @@ async fn route(room: &Room) -> Result<Vec<OwnedServerName>> {
 /// caller that rolls back a link removes only one it created.
 // TODO(R4): this file is over budget; split the link helpers into `space_links.rs`.
 pub(crate) async fn has_child(client: &Client, parent: &RoomId, child: &RoomId) -> Result<bool> {
-    let space = client.get_room(parent).ok_or_else(|| anyhow!("The space is no longer available."))?;
-    Ok(fresh_state(client, &space).await?.children.contains(child))
+    matrix_context::ensure_current(client)?;
+    let _space = client
+        .get_room(parent)
+        .ok_or_else(|| anyhow!("The space is no longer available."))?;
+    let content = state_event_content(
+        client,
+        parent,
+        StateEventType::SpaceChild,
+        child.as_str(),
+    )
+    .await?;
+    Ok(content.is_some_and(|c| c["via"].as_array().is_some_and(|v| !v.is_empty())))
 }
 
 pub(crate) async fn link(client: &Client, parent: &RoomId, child: &RoomId, add: bool) -> Result<String> {
@@ -692,7 +1031,8 @@ pub(super) async fn snapshot(client: &Client, parent: Option<&OwnedRoomId>) -> R
         let mut name = RoomNameId::from_room(&room).await;
         let has_creation = room.get_state_event_static::<matrix_sdk::ruma::events::room::create::RoomCreateEventContent>().await?.is_some();
         if room.is_space() || !has_creation || parent.is_some_and(|id| id == room.room_id()) {
-            let state = fresh_state(client, &room).await?;
+            let need_children = parent.is_some_and(|id| id == room.room_id());
+            let state = targeted_state(client, &room, TargetedState::SPACE_SUMMARY).await?;
             name = state.name.clone();
             if state.space {
                 let project_id = projects
@@ -722,8 +1062,8 @@ pub(super) async fn snapshot(client: &Client, parent: Option<&OwnedRoomId>) -> R
                             .user_can_send_state(user, StateEventType::RoomTopic),
                     topic: state.topic,
                 });
-                if parent.is_some_and(|id| id == room.room_id()) {
-                    data.children = state.children;
+                if need_children {
+                    data.children = space_children(client, &room).await?;
                 }
             }
         }
@@ -1989,8 +2329,12 @@ impl Widget for SpaceManagementPanel {
                     ..Default::default()
                 }
                 .request()?;
-                let room = editable_space(&client, &parent, StateEventType::RoomName).await?;
-                editable_space(&client, &parent, StateEventType::RoomTopic).await?;
+                let room = editable_space_for_events(
+                    &client,
+                    &parent,
+                    &[StateEventType::RoomName, StateEventType::RoomTopic],
+                )
+                .await?;
                 room.set_name(name).await?;
                 matrix_context::ensure_current(&client)?;
                 match room.set_room_topic(&topic).await {
@@ -2905,6 +3249,196 @@ mod tests {
         assert!(
             refresh_rect.pos.x + refresh_rect.size.x <= 1000.0,
             "Refresh button must not clip past right edge: {refresh_rect:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn targeted_state_avoids_full_room_state_fetch_over_http() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path_regex},
+        };
+        struct ResetClient;
+        impl Drop for ResetClient {
+            fn drop(&mut self) {
+                crate::sliding_sync::test_set_current_client(None);
+            }
+        }
+        let _reset = ResetClient;
+        let server = MockServer::start().await;
+        let client = Client::builder()
+            .homeserver_url(server.uri())
+            .server_versions([matrix_sdk::ruma::api::MatrixVersion::V1_11])
+            .build()
+            .await
+            .unwrap();
+        let owner = "@alice:example.org";
+        let service = "@_hagency_service:example.org";
+        let room_id: OwnedRoomId = "!bigroom:example.org".try_into().unwrap();
+        let space_id: OwnedRoomId = "!bigspace:example.org".try_into().unwrap();
+        let child_id: OwnedRoomId = "!child:example.org".try_into().unwrap();
+        client
+            .matrix_auth()
+            .restore_session(
+                serde_json::from_value(serde_json::json!({
+                    "access_token": "fixture",
+                    "user_id": owner,
+                    "device_id": "STATE"
+                }))
+                .unwrap(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        // Seed joined rooms via a minimal sync response.
+        Mock::given(method("GET"))
+            .and(path_regex(".*/sync$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "next_batch": "b1",
+                "rooms": {
+                    "join": {
+                        "!bigroom:example.org": {
+                            "state": {"events": [
+                                {"type":"m.room.create","state_key":"","sender":owner,"event_id":"$c1","origin_server_ts":1,"content":{"room_version":"12"}}
+                            ]},
+                            "timeline": {"events": []}
+                        },
+                        "!bigspace:example.org": {
+                            "state": {"events": [
+                                {"type":"m.room.create","state_key":"","sender":owner,"event_id":"$c2","origin_server_ts":1,"content":{"room_version":"12","type":"m.space"}}
+                            ]},
+                            "timeline": {"events": []}
+                        }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+        client
+            .sync_once(matrix_sdk::config::SyncSettings::default())
+            .await
+            .unwrap();
+        crate::sliding_sync::test_set_current_client(Some(client.clone()));
+        server.reset().await;
+
+        // Fail hard if any full-room `/state` endpoint is ever requested.
+        Mock::given(method("GET"))
+            .and(path_regex(".*/rooms/.*/state$"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                "errcode": "M_UNKNOWN",
+                "error": "full-room /state must not be fetched"
+            })))
+            .mount(&server)
+            .await;
+        // Targeted state endpoints for bigroom (v12 with ?format=event).
+        Mock::given(method("GET"))
+            .and(path_regex(".*/rooms/.*bigroom.*/state/m[.]room[.]create/?$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "type": "m.room.create",
+                "state_key": "",
+                "sender": owner,
+                "content": {"room_version": "12"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(".*/rooms/.*bigroom.*/state/m[.]room[.]power_levels/?$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "state_default": 50,
+                "invite": 50,
+                "users": { (owner): 100, (service): 50 }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(".*/rooms/.*bigroom.*/state/m[.]room[.]member/.*alice.*$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "membership": "join"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(".*/rooms/.*bigroom.*/state/m[.]room[.]member/.*_hagency_service.*$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "membership": "invite"
+            })))
+            .mount(&server)
+            .await;
+        // Targeted state endpoints for bigspace (older server returning plain content without ?format=event wrapper).
+        Mock::given(method("GET"))
+            .and(path_regex(".*/rooms/.*bigspace.*/state/m[.]room[.]create/?$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "room_version": "12",
+                "type": "m.space"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(".*/rooms/.*bigspace.*/state/m[.]room[.]power_levels/?$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "state_default": 50,
+                "users": { (owner): 100 }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(".*/rooms/.*bigspace.*/state/m[.]space[.]child/.*child.*$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "via": ["example.org"]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(".*/rooms/.*bigspace.*/state/m[.]space[.]child/.*missing.*$"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "errcode": "M_NOT_FOUND",
+                "error": "not found"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(".*/rooms/.*bigspace.*/hierarchy$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "rooms": [{
+                    "room_id": "!bigspace:example.org",
+                    "num_joined_members": 5000,
+                    "world_readable": false,
+                    "guest_can_join": false,
+                    "children_state": [{
+                        "type": "m.space.child",
+                        "state_key": "!child:example.org",
+                        "sender": owner,
+                        "origin_server_ts": 1,
+                        "content": {"via": ["example.org"]}
+                    }]
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let room = client.get_room(&room_id).unwrap();
+        let space = client.get_room(&space_id).unwrap();
+
+        assert!(may_encrypt(&room).await.unwrap());
+        let fresh = fresh_state(&client, &room).await.unwrap();
+        assert!(!fresh.space && fresh.viewer_joined && fresh.service_membership == "invite");
+        assert!(editable_space(&client, &space_id, StateEventType::SpaceChild).await.is_ok());
+        assert!(has_child(&client, &space_id, &child_id).await.unwrap());
+        let missing_child: OwnedRoomId = "!missing:example.org".try_into().unwrap();
+        assert!(!has_child(&client, &space_id, &missing_child).await.unwrap());
+        let children = space_children(&client, &space).await.unwrap();
+        assert_eq!(children, HashSet::from([child_id]));
+
+        let paths: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.url.path().to_owned())
+            .collect();
+        assert!(
+            !paths.iter().any(|p| p.ends_with("/state")),
+            "must never call full-room /state: {paths:?}"
         );
     }
 }

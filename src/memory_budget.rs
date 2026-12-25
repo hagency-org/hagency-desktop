@@ -249,6 +249,19 @@ impl ImageBudget {
         }
         changed
     }
+
+    fn detach_except(&mut self, widget: &WidgetRef, keep_index: usize) -> bool {
+        let mut changed = false;
+        for (idx, image) in self.images.iter_mut().enumerate() {
+            if idx == keep_index {
+                continue;
+            }
+            let before = image.owners.len();
+            image.owners.retain(|owner| owner.widget != *widget);
+            changed |= before != image.owners.len();
+        }
+        changed
+    }
 }
 
 fn is_lease_pending(cx: &mut Cx, key: &Path) -> bool {
@@ -267,8 +280,13 @@ struct Sweep {
 }
 
 impl Sweep {
+    fn interval_due(&self, now: std::time::Instant) -> bool {
+        self.last
+            .is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_millis(250))
+    }
+
     fn due(&self, now: std::time::Instant) -> bool {
-        self.dirty || self.last.is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_millis(250))
+        self.dirty || self.interval_due(now)
     }
 }
 
@@ -557,7 +575,11 @@ where
     if !cx.has_global::<ImageBudget>() {
         cx.set_global(ImageBudget::default());
     }
-    collect_images(cx);
+    if cx.global::<Sweep>().interval_due(std::time::Instant::now())
+        || PRESSURE.load(Ordering::Acquire)
+    {
+        collect_images_if_due(cx);
+    }
     let scope = crate::media_cache::MediaFetchScope::capture();
     if !scope.is_current() { return Err(ImageError::UnsupportedFormat); }
     let scoped_key = scope.cache_key(key);
@@ -584,44 +606,62 @@ where
         }
         let drawing_id = cx.drawing_id();
         let budget = cx.get_global::<ImageBudget>();
-        budget.detach(img);
-        budget.images[index]
-            .owners
-            .push(ImageOwner { avatar, ..ImageOwner::new(img, drawing_id) });
-        cx.global::<Sweep>().dirty = true;
+        let widget: &WidgetRef = img;
+        let detached_other = budget.detach_except(widget, index);
+        let owners = &mut budget.images[index].owners;
+        if let Some(owner) = owners.iter_mut().find(|owner| owner.widget == *widget) {
+            owner.avatar |= avatar;
+            owner.queued_at_frame = drawing_id;
+        } else {
+            owners.push(ImageOwner { avatar, ..ImageOwner::new(img, drawing_id) });
+        }
+        if detached_other {
+            cx.global::<Sweep>().dirty = true;
+        }
         return bind_image(img, cx, key, data, avatar);
     }
     let bytes = cost_fn(&data, key)?;
     if !admit_encoded(&data) {
         return Err(ImageError::Worker("Image memory is busy".into()));
     }
-    cx.get_global::<ImageBudget>().detach(img);
-    collect_images(cx);
-    let held = image_budget_bytes(cx);
-    // Reserve decoder/composition output and upload/retirement headroom.
-    if held.saturating_add(bytes) > IMAGE_WORKING_BYTES
-        || !gpu_image_fits(cached_texture_bytes(cx), held, bytes)
-        || cx.get_global::<ImageBudget>().images.len() >= 256
-    {
-        cx.get_global::<ImageBudget>().refused += 1;
-        return Err(ImageError::Worker("Image memory is busy".into()));
+    if cx.get_global::<ImageBudget>().detach(img) {
+        cx.global::<Sweep>().dirty = true;
+    }
+    // Only force a full GC sweep when capacity is actually tight; otherwise the
+    // throttled periodic/dirty collector reclaims detached leases between frames.
+    let over_budget = |cx: &mut Cx| {
+        let held = image_budget_bytes(cx);
+        held.saturating_add(bytes) > IMAGE_WORKING_BYTES
+            || cx.get_global::<ImageBudget>().images.len() >= 256
+            || !gpu_image_fits(cached_texture_bytes(cx), held, bytes)
+    };
+    if over_budget(cx) {
+        collect_images(cx);
+        if over_budget(cx) {
+            cx.get_global::<ImageBudget>().refused += 1;
+            return Err(ImageError::Worker("Image memory is busy".into()));
+        }
     }
     let drawing_id = cx.drawing_id();
-    let budget = cx.get_global::<ImageBudget>();
-    budget.detach(img);
-    budget.images.push(ImageLease {
+    let permit = match ImagePermit::reserve(bytes) {
+        Ok(permit) => permit,
+        Err(_) => {
+            collect_images(cx);
+            ImagePermit::reserve(bytes)?
+        }
+    };
+    cx.get_global::<ImageBudget>().images.push(ImageLease {
         scope,
         key: key.into(),
-        _permit: ImagePermit::reserve(bytes)?,
+        _permit: permit,
         owners: vec![ImageOwner { avatar, ..ImageOwner::new(img, drawing_id) }],
         texture: None,
         let_go: Vec::new(),
     });
-    cx.global::<Sweep>().dirty = true;
     let result = bind_image(img, cx, key, data, avatar);
     if result.is_err() {
         release_image(cx, img);
-        collect_images(cx);
+        collect_images_if_due(cx);
     }
     result
 }
@@ -1478,6 +1518,39 @@ mod tests {
         release_image(&mut cx, &img_8k);
         cx.begin_draw_context();
         cx.begin_draw_context();
+        collect_images(&mut cx);
+    }
+
+    #[test]
+    fn repeated_image_binds_under_budget_skip_redundant_full_gc() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (img1, img2) = cx.with_vm(|vm| {
+            makepad_widgets::theme_mod(vm);
+            makepad_widgets::widgets_mod(vm);
+            let v1 = script_eval!(vm, { mod.widgets.Image { downscale_to_drawn_size: true } });
+            let v2 = script_eval!(vm, { mod.widgets.Image { downscale_to_drawn_size: true } });
+            (
+                WidgetRef::new_with_inner(Box::new(Image::script_from_value(vm, v1))).as_image(),
+                WidgetRef::new_with_inner(Box::new(Image::script_from_value(vm, v2))).as_image(),
+            )
+        });
+        let png_a: Arc<[u8]> = Arc::from(synthetic_png_header(128, 128));
+        let png_b: Arc<[u8]> = Arc::from(synthetic_png_header(128, 128));
+
+        load_thumbnail_image(&img1, &mut cx, Path::new("throttle-a.png"), Arc::clone(&png_a), TIMELINE_THUMBNAIL_MAX_SIDE)
+            .unwrap();
+        let sweep_after_first = cx.global::<Sweep>().last.expect("initial sweep timestamp recorded");
+
+        // Second bind and re-bind within the 250ms throttle window should not re-run `collect_images`.
+        load_thumbnail_image(&img2, &mut cx, Path::new("throttle-b.png"), Arc::clone(&png_b), TIMELINE_THUMBNAIL_MAX_SIDE)
+            .unwrap();
+        load_thumbnail_image(&img1, &mut cx, Path::new("throttle-a.png"), png_a, TIMELINE_THUMBNAIL_MAX_SIDE)
+            .unwrap();
+        assert_eq!(cx.global::<Sweep>().last, Some(sweep_after_first));
+        assert_eq!(cx.get_global::<ImageBudget>().images.len(), 2);
+
+        release_image(&mut cx, &img1);
+        release_image(&mut cx, &img2);
         collect_images(&mut cx);
     }
 }

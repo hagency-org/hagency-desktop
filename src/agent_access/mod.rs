@@ -7,26 +7,92 @@ pub(crate) mod room_roster;
 pub mod ui;
 pub use ui::{AgentAccessAction, AgentAccessPanelWidgetRefExt, script_mod};
 
-use std::sync::{LazyLock, RwLock};
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc, LazyLock, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
 use matrix_sdk::{
     Client, Room,
     ruma::{OwnedUserId, UserId},
 };
 use model::{AgentAccessSettings, AgentFramework};
 
-static SETTINGS: LazyLock<RwLock<(Option<OwnedUserId>, AgentAccessSettings)>> =
-    LazyLock::new(|| RwLock::new((None, AgentAccessSettings::default())));
+static SETTINGS: LazyLock<RwLock<(Option<OwnedUserId>, Arc<AgentAccessSettings>)>> =
+    LazyLock::new(|| RwLock::new((None, Arc::new(AgentAccessSettings::default()))));
+static HAS_REGISTERED_AGENTS: AtomicBool = AtomicBool::new(false);
+static HAS_ANY_IDENTIFIED: AtomicBool = AtomicBool::new(false);
+static SETTINGS_VERSION: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Cached `(epoch, client_revision, OwnedUserId)` to avoid locking `CLIENT`
+    /// on every message row during timeline rendering.
+    static VIEWER_CACHE: RefCell<Option<(u64, u64, OwnedUserId)>> = const { RefCell::new(None) };
+    /// Per-thread snapshot of `SETTINGS` keyed by `SETTINGS_VERSION`.
+    static SETTINGS_SNAPSHOT: RefCell<(u64, Option<OwnedUserId>, Arc<AgentAccessSettings>)> =
+        RefCell::new((u64::MAX, None, Arc::new(AgentAccessSettings::default())));
+}
+
+fn cached_viewer(epoch: u64) -> Option<OwnedUserId> {
+    if crate::sliding_sync::account_changing() {
+        return None;
+    }
+    let revision = crate::sliding_sync::client_revision();
+    if let Some(id) = VIEWER_CACHE.with_borrow(|slot| {
+        slot.as_ref()
+            .filter(|(e, r, _)| *e == epoch && *r == revision)
+            .map(|(_, _, id)| id.clone())
+    }) {
+        if epoch == crate::account_session::epoch() && !crate::sliding_sync::account_changing() {
+            return Some(id);
+        }
+        return None;
+    }
+    let id = crate::sliding_sync::current_user_id()?;
+    let revision_after = crate::sliding_sync::client_revision();
+    if epoch == crate::account_session::epoch()
+        && revision == revision_after
+        && !crate::sliding_sync::account_changing()
+    {
+        VIEWER_CACHE.with_borrow_mut(|slot| {
+            *slot = Some((epoch, revision, id.clone()));
+        });
+    }
+    Some(id)
+}
+
+fn with_settings_snapshot<R>(f: impl FnOnce(Option<&UserId>, &AgentAccessSettings) -> R) -> R {
+    let version = SETTINGS_VERSION.load(Ordering::Acquire);
+    SETTINGS_SNAPSHOT.with_borrow_mut(|(cached_ver, owner, settings)| {
+        if *cached_ver != version {
+            let state = SETTINGS.read().unwrap();
+            *owner = state.0.clone();
+            *settings = Arc::clone(&state.1);
+            *cached_ver = version;
+        }
+        f(owner.as_deref(), settings)
+    })
+}
 
 pub fn publish(owner: Option<OwnedUserId>, settings: &AgentAccessSettings) {
     {
         let state = SETTINGS.read().unwrap();
-        if state.0 == owner && &state.1 == settings {
+        if state.0 == owner && state.1.as_ref() == settings {
             return;
         }
     }
     let mut state = SETTINGS.write().unwrap();
-    if state.0 != owner || &state.1 != settings {
-        *state = (owner, settings.clone());
+    if state.0 != owner || state.1.as_ref() != settings {
+        let has_registered = owner.is_some() && !settings.agent_registry.is_empty();
+        let has_identified = has_registered
+            || (owner.is_some()
+                && (settings.bot_settings.enabled || !settings.bot_settings.room_bindings.is_empty()));
+        *state = (owner, Arc::new(settings.clone()));
+        HAS_REGISTERED_AGENTS.store(has_registered, Ordering::Release);
+        HAS_ANY_IDENTIFIED.store(has_identified, Ordering::Release);
+        SETTINGS_VERSION.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -37,7 +103,7 @@ pub fn current() -> AgentAccessSettings {
 fn settings_for(viewer: Option<&UserId>) -> AgentAccessSettings {
     let state = SETTINGS.read().unwrap();
     if state.0.is_some() && state.0.as_deref() == viewer {
-        state.1.clone()
+        (*state.1).clone()
     } else {
         AgentAccessSettings::default()
     }
@@ -46,33 +112,42 @@ fn settings_for(viewer: Option<&UserId>) -> AgentAccessSettings {
 /// Account-scoped explicit identity registration. A registration affects
 /// presentation only; it does not confer execution or room permissions.
 pub fn is_registered_agent(user: &UserId) -> bool {
+    if !HAS_REGISTERED_AGENTS.load(Ordering::Acquire) {
+        return false;
+    }
     let epoch = crate::account_session::epoch();
-    if crate::sliding_sync::account_changing() { return false; }
-    let current = crate::sliding_sync::current_user_id();
-    let state = SETTINGS.read().unwrap();
-    state.0.is_some() && state.0 == current
-        && epoch == crate::account_session::epoch() && !crate::sliding_sync::account_changing()
-        && state.1.agent_registry.contains(user)
+    let Some(current) = cached_viewer(epoch) else {
+        return false;
+    };
+    with_settings_snapshot(|owner, settings| {
+        owner == Some(current.as_ref())
+            && epoch == crate::account_session::epoch()
+            && !crate::sliding_sync::account_changing()
+            && settings.agent_registry.contains(user)
+    })
 }
 
 pub fn framework_label(user: &UserId) -> Option<&'static str> {
-    let viewer = crate::sliding_sync::current_user_id();
-    let state = SETTINGS.read().unwrap();
-    if state.0.is_none() || state.0.as_deref() != viewer.as_deref() {
+    if !HAS_ANY_IDENTIFIED.load(Ordering::Acquire) {
         return None;
     }
-    state
-        .1
-        .agent_registry
-        .get(user)
-        .map(|entry| entry.framework.label())
-        .or_else(|| {
-            state
-                .1
-                .bot_settings
-                .is_identified_bot(user, viewer.as_deref())
-                .then_some("AppService")
-        })
+    let epoch = crate::account_session::epoch();
+    let viewer = cached_viewer(epoch)?;
+    with_settings_snapshot(|owner, settings| {
+        if owner != Some(viewer.as_ref()) {
+            return None;
+        }
+        settings
+            .agent_registry
+            .get(user)
+            .map(|entry| entry.framework.label())
+            .or_else(|| {
+                settings
+                    .bot_settings
+                    .is_identified_bot(user, Some(viewer.as_ref()))
+                    .then_some("AppService")
+            })
+    })
 }
 
 /// Resolve a whole roster against one account snapshot.

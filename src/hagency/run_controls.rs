@@ -6,7 +6,11 @@ use makepad_widgets::Cx;
 use matrix_sdk::ruma::{OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId};
 use serde_json::Value;
 use std::{
-    sync::{LazyLock, Mutex},
+    ops::{Deref, DerefMut},
+    sync::{
+        LazyLock, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -84,7 +88,37 @@ struct Store {
     entries: Vec<Entry>,
     edits: Vec<(String, String, String, Card)>,
 }
-static STORE: LazyLock<Mutex<Store>> = LazyLock::new(Default::default);
+/// Active counts synced on every `STORE` unlock for 1ns lock-free empty fast paths.
+static ENTRY_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_ENTRY_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+struct TrackedStore(Mutex<Store>);
+struct StoreGuard<'a>(MutexGuard<'a, Store>);
+impl Deref for StoreGuard<'_> {
+    type Target = Store;
+    fn deref(&self) -> &Store { &self.0 }
+}
+impl DerefMut for StoreGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Store { &mut self.0 }
+}
+impl Drop for StoreGuard<'_> {
+    fn drop(&mut self) {
+        ENTRY_COUNT.store(self.0.entries.len(), Ordering::Release);
+        ACTIVE_ENTRY_COUNT.store(
+            self.0.entries.iter().filter(|e| e.card.state.active()).count(),
+            Ordering::Release,
+        );
+    }
+}
+impl TrackedStore {
+    fn lock(&self) -> Result<StoreGuard<'_>, PoisonError<StoreGuard<'_>>> {
+        match self.0.lock() {
+            Ok(guard) => Ok(StoreGuard(guard)),
+            Err(poisoned) => Err(PoisonError::new(StoreGuard(poisoned.into_inner()))),
+        }
+    }
+}
+static STORE: LazyLock<TrackedStore> = LazyLock::new(|| TrackedStore(Mutex::new(Store::default())));
 pub(super) fn reset(generation: u64, owner: &str) {
     *STORE.lock().unwrap_or_else(|e| e.into_inner()) = Store {
         generation,
@@ -166,6 +200,9 @@ fn restore_next_draft(entry: &mut Entry) -> bool {
     true
 }
 pub fn restore_draft(key: &str) -> bool {
+    if ENTRY_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     STORE.lock().unwrap_or_else(|e| e.into_inner()).entries.iter_mut()
         .find(|entry| entry.key == key).is_some_and(restore_next_draft)
 }
@@ -282,6 +319,9 @@ pub fn shown_for_event(
     include_thread: bool,
     rows_of: impl Fn(&str) -> Vec<Value>,
 ) -> Vec<Entry> {
+    if ENTRY_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     let shows = |e: &Entry| {
         e.card.room_id == room.as_str()
             && (e.card.event_id == event || (include_thread && e.card.thread_root == event))
@@ -324,6 +364,9 @@ pub fn read_merged(room: &str) {
 /// (`Entry::told`). The rows are read without the store's lock: the store's
 /// lock is never held while another is taken.
 fn tell(cards: impl Fn(&Entry) -> bool, rows_of: impl Fn(&str) -> Vec<Value>) {
+    if ACTIVE_ENTRY_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let events = {
         let store = STORE.lock().unwrap_or_else(|e| e.into_inner());
         store.entries.iter()
@@ -391,6 +434,9 @@ fn shown_state(entry: &Entry) -> RunState {
     }
 }
 pub(crate) fn typing(room: &str, thread: &str) -> Vec<crate::home::agent_typing::Run> {
+    if ENTRY_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     use crate::home::agent_typing::{Run, in_scope};
     STORE.lock().unwrap_or_else(|e| e.into_inner()).entries.iter()
         .filter(|e| e.card.room_id == room && in_scope(room, thread, &e.card.thread_root, &e.card.event_id))
@@ -406,6 +452,9 @@ pub(crate) fn typing(room: &str, thread: &str) -> Vec<crate::home::agent_typing:
 /// run is `failed`, which must not read as a failure to the person who sent
 /// it.
 pub fn stopped(room: &str, event: &str) -> bool {
+    if ENTRY_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     STORE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -465,6 +514,9 @@ impl Sent {
 }
 
 pub fn changed(key: &str) -> super::pending_questions::PendingQuestionsChanged {
+    if ENTRY_COUNT.load(Ordering::Acquire) == 0 {
+        return super::pending_questions::PendingQuestionsChanged(Default::default());
+    }
     let store = STORE.lock().unwrap_or_else(|e| e.into_inner());
     super::pending_questions::PendingQuestionsChanged(store.entries.iter().find(|e| e.key == key)
         .map(|e| crate::hagency::CardChange::message(&e.card.room_id, &e.card.event_id, &e.card.thread_root))

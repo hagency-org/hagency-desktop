@@ -1,24 +1,147 @@
 use std::{cell::RefCell, sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}}};
-use indexmap::IndexMap;
+use hashbrown::HashMap;
 use crossbeam_queue::ArrayQueue;
 use makepad_widgets::{Cx, SignalToUI};
 use matrix_sdk::ruma::OwnedMxcUri;
 
 use crate::sliding_sync::{submit_async_request, MatrixRequest};
 
+struct AvatarCacheSlot {
+    entry: AvatarCacheEntry,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct AvatarCache {
+    entries: HashMap<OwnedMxcUri, AvatarCacheSlot>,
+    generation: u64,
+    loaded_bytes: usize,
+}
+
+impl AvatarCache {
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 256;
+
+    fn next_gen(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn insert(&mut self, uri: OwnedMxcUri, entry: AvatarCacheEntry) {
+        let access_gen = self.next_gen();
+        if let AvatarCacheEntry::Loaded(ref data) = entry {
+            self.loaded_bytes = self.loaded_bytes.saturating_add(data.len());
+        }
+        if let Some(old) = self.entries.insert(uri, AvatarCacheSlot { entry, last_used: access_gen })
+            && let AvatarCacheEntry::Loaded(data) = old.entry
+        {
+            self.loaded_bytes = self.loaded_bytes.saturating_sub(data.len());
+        }
+    }
+
+    fn remove(&mut self, uri: &OwnedMxcUri) -> Option<AvatarCacheEntry> {
+        let slot = self.entries.remove(uri)?;
+        if let AvatarCacheEntry::Loaded(ref data) = slot.entry {
+            self.loaded_bytes = self.loaded_bytes.saturating_sub(data.len());
+        }
+        Some(slot.entry)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.loaded_bytes = 0;
+    }
+
+    fn trim(&mut self) {
+        if self.loaded_bytes <= Self::MAX_BYTES && self.entries.len() < Self::MAX_ENTRIES {
+            return;
+        }
+        // Common steady-state miss on a full cache: evict the single oldest non-pending entry
+        // without allocating or sorting a candidate Vec.
+        if self.loaded_bytes <= Self::MAX_BYTES && self.entries.len() == Self::MAX_ENTRIES {
+            if let Some(oldest_uri) = self
+                .entries
+                .iter()
+                .filter(|(_, slot)| !matches!(slot.entry, AvatarCacheEntry::Requested))
+                .min_by_key(|(_, slot)| slot.last_used)
+                .map(|(uri, _)| uri.clone())
+            {
+                self.remove(&oldest_uri);
+            }
+            return;
+        }
+        let mut candidates: Vec<(u64, OwnedMxcUri)> = self
+            .entries
+            .iter()
+            .filter(|(_, slot)| !matches!(slot.entry, AvatarCacheEntry::Requested))
+            .map(|(uri, slot)| (slot.last_used, uri.clone()))
+            .collect();
+        candidates.sort_unstable_by_key(|(last_used, _)| *last_used);
+        for (_, uri) in candidates {
+            if self.loaded_bytes <= Self::MAX_BYTES && self.entries.len() < Self::MAX_ENTRIES {
+                break;
+            }
+            self.remove(&uri);
+        }
+    }
+}
 
 thread_local! {
     /// A cache of Avatar images, indexed by Matrix URI.
     ///
     /// To be of any use, this cache must only be accessed by the main UI thread.
-    static AVATAR_NEW_CACHE: RefCell<IndexMap<OwnedMxcUri, AvatarCacheEntry>> = RefCell::new(IndexMap::new());
+    static AVATAR_NEW_CACHE: RefCell<AvatarCache> = RefCell::new(AvatarCache::default());
 }
 
 // Room lists and profile snapshots keep weak handles to a small wrapper.
 // A Weak<[u8]> alone would still pin the inline allocation after eviction.
-type Photos = IndexMap<usize, Arc<Arc<[u8]>>>;
+struct PhotoSlot {
+    photo: Arc<Arc<[u8]>>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct Photos {
+    entries: HashMap<usize, PhotoSlot>,
+    generation: u64,
+}
+
+impl Photos {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn next_gen(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn touch_key(&mut self, key: usize) {
+        if let Some(slot) = self.entries.get_mut(&key) {
+            self.generation = self.generation.wrapping_add(1);
+            slot.last_used = self.generation;
+        }
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        let Some(&oldest_key) = self
+            .entries
+            .iter()
+            .min_by_key(|(_, slot)| slot.last_used)
+            .map(|(k, _)| k)
+        else {
+            return false;
+        };
+        self.entries.remove(&oldest_key).is_some()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 static PHOTOS: std::sync::LazyLock<std::sync::Mutex<Photos>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(IndexMap::new()));
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Photos::new()));
 
 pub(crate) fn remember(data: Arc<[u8]>) -> std::sync::Weak<Arc<[u8]>> {
     if data.is_empty() || !crate::memory_budget::admit_encoded(&data) {
@@ -29,23 +152,29 @@ pub(crate) fn remember(data: Arc<[u8]>) -> std::sync::Weak<Arc<[u8]>> {
 
 fn retain_photo(photos: &mut Photos, data: Arc<[u8]>) -> std::sync::Weak<Arc<[u8]>> {
     let key = data.as_ptr() as usize;
-    let photo = photos.shift_remove(&key).unwrap_or_else(|| Arc::new(data));
+    let access_gen = photos.next_gen();
+    if let Some(slot) = photos.entries.get_mut(&key) {
+        slot.last_used = access_gen;
+        return Arc::downgrade(&slot.photo);
+    }
+    let photo = Arc::new(data);
     let handle = Arc::downgrade(&photo);
-    photos.insert(key, photo);
-    if photos.len() > 256 { photos.shift_remove_index(0); }
+    photos.entries.insert(key, PhotoSlot { photo, last_used: access_gen });
+    if photos.entries.len() > 256 {
+        photos.evict_oldest();
+    }
     handle
 }
 
 pub(crate) fn photo_bytes(handle: &std::sync::Weak<Arc<[u8]>>) -> Option<Arc<[u8]>> {
     let photo = handle.upgrade()?;
     let key = photo.as_ref().as_ptr() as usize;
-    let mut photos = PHOTOS.lock().unwrap();
-    if let Some(entry) = photos.shift_remove(&key) { photos.insert(key, entry); }
+    PHOTOS.lock().unwrap().touch_key(key);
     Some(Arc::clone(&photo))
 }
 
 pub(crate) fn release_oldest_photo() -> bool {
-    PHOTOS.lock().unwrap().shift_remove_index(0).is_some()
+    PHOTOS.lock().unwrap().evict_oldest()
 }
 
 /// An entry in the avatar cache.
@@ -108,23 +237,30 @@ pub fn process_avatar_updates(cx: &mut Cx) {
             processed += 1;
             if update.generation != generation() { continue; }
             // An old request may finish after account teardown; only accept a current reservation.
-            if !matches!(cache.get(&update.mxc_uri), Some(AvatarCacheEntry::Requested)) { continue }
-            cache.shift_remove(&update.mxc_uri);
+            if !matches!(cache.entries.get(&update.mxc_uri).map(|s| &s.entry), Some(AvatarCacheEntry::Requested)) {
+                continue;
+            }
             if update.avatar_data.as_ref().is_err_and(crate::media_transport::retryable) {
                 // A visible avatar can reserve again after transport backoff.
+                cache.remove(&update.mxc_uri);
                 should_redraw = true;
                 continue;
             }
-            cache.insert(
-                update.mxc_uri,
-                match update.avatar_data {
-                    Ok(data) => AvatarCacheEntry::Loaded(data),
-                    Err(_e) => AvatarCacheEntry::Failed,
-                },
-            );
+            let new_entry = match update.avatar_data {
+                Ok(data) => {
+                    cache.loaded_bytes = cache.loaded_bytes.saturating_add(data.len());
+                    AvatarCacheEntry::Loaded(data)
+                }
+                Err(_e) => AvatarCacheEntry::Failed,
+            };
+            let access_gen = cache.next_gen();
+            if let Some(slot) = cache.entries.get_mut(&update.mxc_uri) {
+                slot.entry = new_entry;
+                slot.last_used = access_gen;
+            }
             should_redraw = true;
         }
-        trim(cache);
+        cache.trim();
     });
     if !PENDING_AVATAR_UPDATES.is_empty() { SignalToUI::set_ui_signal(); }
     if should_redraw {
@@ -146,14 +282,16 @@ pub fn get_or_fetch_avatar(
     avatar_uri: &OwnedMxcUri,
 ) -> AvatarCacheEntry {
     AVATAR_NEW_CACHE.with_borrow_mut(|cache| {
-        if let Some(entry) = cache.shift_remove(avatar_uri) {
-            let result = entry.clone();
-            cache.insert(avatar_uri.clone(), entry);
-            return result;
+        if let Some(slot) = cache.entries.get_mut(avatar_uri) {
+            cache.generation = cache.generation.wrapping_add(1);
+            slot.last_used = cache.generation;
+            return slot.entry.clone();
         }
-        trim(cache);
+        cache.trim();
         // Bound new work without evicting a request that is already in flight.
-        if cache.len() >= 256 { return AvatarCacheEntry::Requested }
+        if cache.entries.len() >= AvatarCache::MAX_ENTRIES {
+            return AvatarCacheEntry::Requested;
+        }
         cache.insert(avatar_uri.clone(), AvatarCacheEntry::Requested);
         submit_async_request(MatrixRequest::FetchAvatar {
             mxc_uri: avatar_uri.clone(), on_fetched: enqueue_avatar_update,
@@ -171,7 +309,7 @@ pub fn get_or_fetch_avatar(
 pub fn clear_all_pending_and_failed_requests() {
     crate::profile::invalidate_display_cache();
     AVATAR_NEW_CACHE.with_borrow_mut(|cache| {
-        cache.retain(|_, entry| matches!(entry, AvatarCacheEntry::Loaded(_)));
+        cache.entries.retain(|_, slot| matches!(slot.entry, AvatarCacheEntry::Loaded(_)));
     });
 }
 
@@ -190,30 +328,26 @@ pub fn clear_avatar_cache(_cx: &mut Cx) {
 
 pub(crate) fn trim_inactive() {
     AVATAR_NEW_CACHE.with_borrow_mut(|cache| {
-        let mut quota = cache.len().div_ceil(4);
-        cache.retain(|_, entry| {
-            if quota > 0 && matches!(entry, AvatarCacheEntry::Loaded(data) if Arc::strong_count(data) == 1) {
-                quota -= 1;
-                return false;
-            }
-            true
-        });
-    });
-}
-
-fn trim(cache: &mut IndexMap<OwnedMxcUri, AvatarCacheEntry>) {
-    let mut bytes = cache.values().map(|entry| match entry {
-        AvatarCacheEntry::Loaded(data) => data.len(), _ => 0,
-    }).sum::<usize>();
-    let mut index = 0;
-    while index < cache.len() && (bytes > 16 * 1024 * 1024 || cache.len() >= 256) {
-        if matches!(cache.get_index(index).unwrap().1, AvatarCacheEntry::Requested) {
-            index += 1;
-        } else {
-            let (_, entry) = cache.shift_remove_index(index).unwrap();
-            if let AvatarCacheEntry::Loaded(data) = entry { bytes = bytes.saturating_sub(data.len()); }
+        let quota = cache.entries.len().div_ceil(4);
+        if quota == 0 {
+            return;
         }
-    }
+        let mut candidates: Vec<(u64, OwnedMxcUri)> = cache
+            .entries
+            .iter()
+            .filter(|(_, slot)| {
+                matches!(&slot.entry, AvatarCacheEntry::Loaded(data) if Arc::strong_count(data) == 1)
+            })
+            .map(|(uri, slot)| (slot.last_used, uri.clone()))
+            .collect();
+        if candidates.len() > quota {
+            candidates.select_nth_unstable_by(quota, |a, b| a.0.cmp(&b.0));
+            candidates.truncate(quota);
+        }
+        for (_, uri) in candidates {
+            cache.remove(&uri);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -231,7 +365,7 @@ mod tests {
         process_avatar_updates(&mut cx);
         process_avatar_updates(&mut cx);
         let tail: OwnedMxcUri = "mxc://example.org/burst64".into();
-        assert!(AVATAR_NEW_CACHE.with_borrow(|cache| matches!(cache.get(&tail), Some(AvatarCacheEntry::Loaded(_)))));
+        assert!(AVATAR_NEW_CACHE.with_borrow(|cache| matches!(cache.entries.get(&tail).map(|s| &s.entry), Some(AvatarCacheEntry::Loaded(_)))));
         assert!(!cx.new_draw_event.redraw_all);
         crate::profile::fire_cache_timer(&mut cx);
         assert!(cx.new_draw_event.redraw_all);
@@ -245,7 +379,7 @@ mod tests {
         let second = retain_photo(&mut photos, Arc::from([2u8]));
         let visible = photo_bytes(&first).unwrap();
         retain_photo(&mut photos, visible.clone());
-        photos.shift_remove_index(0);
+        assert!(photos.evict_oldest());
         assert!(second.upgrade().is_none());
         assert!(photo_bytes(&first).is_some());
         photos.clear();
@@ -255,16 +389,25 @@ mod tests {
 
     #[test]
     fn avatar_budget_retains_inflight_reservations_and_recent_data() {
-        let mut cache = IndexMap::new();
+        let mut cache = AvatarCache::default();
         for n in 0..260 {
             cache.insert(format!("mxc://example.org/{n}").into(), AvatarCacheEntry::Loaded(Arc::from([1u8])));
         }
+        // Touch entry 0 so entry 1 becomes the oldest evictable entry.
+        let zero: OwnedMxcUri = "mxc://example.org/0".into();
+        let access_gen = cache.next_gen();
+        cache.entries.get_mut(&zero).unwrap().last_used = access_gen;
         let pending: OwnedMxcUri = "mxc://example.org/pending".into();
         cache.insert(pending.clone(), AvatarCacheEntry::Requested);
-        trim(&mut cache);
-        assert!(cache.len() < 256);
-        assert!(matches!(cache.get(&pending), Some(AvatarCacheEntry::Requested)));
-        assert!(!cache.contains_key(&OwnedMxcUri::from("mxc://example.org/0")));
-        assert!(cache.contains_key(&OwnedMxcUri::from("mxc://example.org/259")));
+        cache.trim();
+        assert!(cache.entries.len() < 256);
+        assert!(matches!(cache.entries.get(&pending).map(|s| &s.entry), Some(AvatarCacheEntry::Requested)));
+        assert!(cache.entries.contains_key(&zero), "recently accessed entry 0 stays resident");
+        assert!(!cache.entries.contains_key(&OwnedMxcUri::from("mxc://example.org/1")));
+        assert!(cache.entries.contains_key(&OwnedMxcUri::from("mxc://example.org/259")));
+        assert_eq!(
+            cache.loaded_bytes,
+            cache.entries.values().filter(|s| matches!(s.entry, AvatarCacheEntry::Loaded(_))).count()
+        );
     }
 }

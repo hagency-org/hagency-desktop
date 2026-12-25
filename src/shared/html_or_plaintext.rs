@@ -185,7 +185,7 @@ script_mod! {
             }}}
         }
 
-        body: "[<i>HTML message placeholder</i>]",
+        body: "",
     }
 
     // A view container that displays either plaintext (a simple `Label`)

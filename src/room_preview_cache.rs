@@ -14,6 +14,7 @@ use matrix_sdk::OwnedServerName;
 use ruma::{OwnedRoomOrAliasId, RoomOrAliasId};
 use std::{
     cell::RefCell,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -100,11 +101,16 @@ pub struct RoomPreviewUpdate {
 
 /// The queue of room preview updates waiting to be processed by the UI thread's event handler.
 static PENDING_ROOM_PREVIEW_UPDATES: SegQueue<RoomPreviewUpdate> = SegQueue::new();
+/// Edge-triggered coalescing flag: avoids redundant `SignalToUI::set_ui_signal()`
+/// calls during background preview bursts without losing wakeups.
+static ROOM_PREVIEW_UPDATES_SIGNALED: AtomicBool = AtomicBool::new(false);
 
-/// Enqueues a new room preview update and signals the UI that an update is available.
+/// Enqueues a new room preview update and signals the UI on the empty -> non-empty edge.
 pub fn enqueue_room_preview_update(update: RoomPreviewUpdate) {
     PENDING_ROOM_PREVIEW_UPDATES.push(update);
-    SignalToUI::set_ui_signal();
+    if !ROOM_PREVIEW_UPDATES_SIGNALED.swap(true, Ordering::SeqCst) {
+        SignalToUI::set_ui_signal();
+    }
 }
 
 /// Processes all pending room preview updates in the queue.
@@ -112,21 +118,30 @@ pub fn enqueue_room_preview_update(update: RoomPreviewUpdate) {
 /// Redraws all consumers when a result arrives, including those whose signal
 /// handler runs after another widget has already drained this shared queue.
 pub fn process_room_preview_updates(cx: &mut Cx) {
+    if !ROOM_PREVIEW_UPDATES_SIGNALED.load(Ordering::Acquire) && PENDING_ROOM_PREVIEW_UPDATES.is_empty() {
+        return;
+    }
     let mut changed = false;
     ROOM_PREVIEW_CACHE.with_borrow_mut(|cache| {
-        while let Some(update) = PENDING_ROOM_PREVIEW_UPDATES.pop() {
-            let RoomPreviewUpdate { room_or_alias_id, fetched } = update;
-            cache.insert(
-                room_or_alias_id,
-                CacheEntry {
-                    state: CacheEntryState::Loaded {
-                        room_name_id: fetched.room_name_id,
-                        room_avatar: fetched_room_avatar_to_avatar_state(fetched.room_avatar),
+        loop {
+            ROOM_PREVIEW_UPDATES_SIGNALED.swap(false, Ordering::SeqCst);
+            while let Some(update) = PENDING_ROOM_PREVIEW_UPDATES.pop() {
+                let RoomPreviewUpdate { room_or_alias_id, fetched } = update;
+                cache.insert(
+                    room_or_alias_id,
+                    CacheEntry {
+                        state: CacheEntryState::Loaded {
+                            room_name_id: fetched.room_name_id,
+                            room_avatar: fetched_room_avatar_to_avatar_state(fetched.room_avatar),
+                        },
+                        loaded_at: Instant::now(),
                     },
-                    loaded_at: Instant::now(),
-                },
-            );
-            changed = true;
+                );
+                changed = true;
+            }
+            if PENDING_ROOM_PREVIEW_UPDATES.is_empty() {
+                break;
+            }
         }
         trim_cache(cache);
     });
@@ -231,6 +246,7 @@ pub fn clear_all_pending_requests() {
 /// which acts as a guarantee that this thread-local cache is cleared on the main UI thread.
 pub fn clear_room_preview_cache(_cx: &mut Cx) {
     crate::profile::invalidate_display_cache();
+    ROOM_PREVIEW_UPDATES_SIGNALED.swap(false, Ordering::SeqCst);
     while PENDING_ROOM_PREVIEW_UPDATES.pop().is_some() {}
     ROOM_PREVIEW_CACHE.with_borrow_mut(|cache| cache.clear());
 }

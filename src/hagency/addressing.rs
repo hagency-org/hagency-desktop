@@ -122,6 +122,72 @@ pub fn read(event: &EventTimelineItem) -> Option<Message> {
     Some(Message { own: event.is_own(), ..message })
 }
 
+/// Lightweight single-pass wire representation of an `m.room.message` event
+/// for `read_parts`. Borrows string slices where unescaped, validates `body`
+/// without allocating a `String`, skips `formatted_body` and unknown fields,
+/// and extracts `origin_server_ts` in the same pass.
+#[derive(serde::Deserialize)]
+struct WireEvent<'a> {
+    #[serde(rename = "type", borrow)]
+    event_type: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    event_id: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    sender: std::borrow::Cow<'a, str>,
+    origin_server_ts: matrix_sdk::ruma::MilliSecondsSinceUnixEpoch,
+    #[serde(default)]
+    unsigned: Option<WireUnsigned>,
+    #[serde(borrow)]
+    content: WireContent<'a>,
+}
+
+#[derive(serde::Deserialize)]
+struct WireUnsigned {
+    #[serde(default)]
+    redacted_because: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(serde::Deserialize)]
+struct WireContent<'a> {
+    #[serde(borrow)]
+    msgtype: std::borrow::Cow<'a, str>,
+    body: ValidBody,
+    #[serde(rename = "m.mentions", default)]
+    mentions: Option<matrix_sdk::ruma::events::Mentions>,
+    #[serde(rename = "m.relates_to", default, borrow)]
+    relates_to: Option<WireRelatesTo<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct WireRelatesTo<'a> {
+    #[serde(default, borrow)]
+    rel_type: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    event_id: Option<std::borrow::Cow<'a, str>>,
+}
+
+/// Validates that a JSON string is non-blank and within `MAX_BODY_BYTES`
+/// without retaining an owned `String` copy of the message body.
+struct ValidBody(bool);
+
+impl<'de> serde::Deserialize<'de> for ValidBody {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = ValidBody;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a message body string")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ValidBody(
+                    !v.trim().is_empty() && v.len() <= ::hagency::encrypted_requests::MAX_BODY_BYTES,
+                ))
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
 /// What a timeline reads of a message from what its item holds: the event
 /// as it was sent and decrypted, how it was decrypted (None: it was not),
 /// and its sender. It is a request by the rule of the Agent's computer
@@ -131,13 +197,52 @@ pub fn read(event: &EventTimelineItem) -> Option<Message> {
 /// keeps the newest), so the device is the edit's, of the same sender. Who
 /// the user of this client is the item knows (`read`); here it is no one.
 fn read_parts(event: &Raw<AnySyncTimelineEvent>, info: Option<&EncryptionInfo>, sender: &UserId) -> Option<Message> {
-    // A request is a text message: anything else is passed over before it is parsed.
-    if !may_be_request(event.json().get()) {
+    // Plaintext rooms and unauthenticated devices are never encrypted requests.
+    let info = info?;
+    if !::hagency::agent_questions::authentic(info, sender.as_str()) {
         return None;
     }
-    let request = ::hagency::encrypted_requests::request(event, info, sender.as_str())?;
-    let at = event.get_field::<u64>("origin_server_ts").ok().flatten().unwrap_or_default();
-    Some(Message { sender: sender.to_owned(), mentions: request.mentions, at, thread_root: request.thread_root, own: false })
+    // A request is a text message: anything else is passed over before it is parsed.
+    let json = event.json().get();
+    if !may_be_request(json) {
+        return None;
+    }
+    let parsed: WireEvent<'_> = serde_json::from_str(json).ok()?;
+    if parsed.event_type != "m.room.message"
+        || parsed.sender != sender.as_str()
+        || parsed.unsigned.is_some_and(|u| u.redacted_because.is_some())
+        || <&matrix_sdk::ruma::EventId>::try_from(parsed.event_id.as_ref()).is_err()
+    {
+        return None;
+    }
+    let content = parsed.content;
+    if content.msgtype != "m.text" || !content.body.0 {
+        return None;
+    }
+    let thread_root = match content.relates_to {
+        Some(rel) => match rel.rel_type.as_deref() {
+            Some("m.replace")
+                if rel
+                    .event_id
+                    .as_deref()
+                    .is_some_and(|id| <&matrix_sdk::ruma::EventId>::try_from(id).is_ok()) =>
+            {
+                return None;
+            }
+            Some("m.thread" | "io.element.thread") => rel
+                .event_id
+                .filter(|id| <&matrix_sdk::ruma::EventId>::try_from(id.as_ref()).is_ok())
+                .map(std::borrow::Cow::into_owned),
+            _ => None,
+        },
+        None => None,
+    };
+    let mentions = content
+        .mentions
+        .map(|m| m.user_ids.into_iter().map(|id| id.to_string()).collect())
+        .unwrap_or_default();
+    let at: u64 = parsed.origin_server_ts.get().into();
+    Some(Message { sender: sender.to_owned(), mentions, at, thread_root, own: false })
 }
 
 /// Whether event JSON `json` may hold a request: one names its type and its
@@ -731,6 +836,42 @@ mod tests {
         assert!(may_be_request(r#"{"type":"m.room.message","content":{"msgtype":"m.text","body":"hi"}}"#));
         assert!(!may_be_request(r#"{"type":"m.reaction","content":{"m.relates_to":{"key":"m.text"}}}"#));
         assert!(!may_be_request(r#"{"type":"m.room.message","content":{"msgtype":"m.image","body":"x"}}"#));
+    }
+
+    #[tokio::test]
+    async fn single_pass_reader_extracts_timestamp_rejects_redacted_and_skips_plaintext() {
+        use ::hagency::encrypted_requests::test_support::{decrypted, READER, SENDER};
+        let sender = OwnedUserId::try_from(SENDER).unwrap();
+        // Plaintext (no EncryptionInfo) short-circuits immediately.
+        let plain: Raw<AnySyncTimelineEvent> = Raw::from_json_string(
+            json!({"type":"m.room.message","event_id":"$p","sender":SENDER,"origin_server_ts":42,
+                "content":{"msgtype":"m.text","body":"hi"}}).to_string(),
+        ).unwrap();
+        assert!(read_parts(&plain, None, &sender).is_none());
+
+        // Decrypted message with formatted_body and unstable thread relation extracts timestamp & thread root.
+        let mut events = decrypted(&[
+            json!({"msgtype":"m.text","body":"hello\nworld","format":"org.matrix.custom.html","formatted_body":"<b>hello</b>",
+                "m.mentions":{"user_ids":[READER]},
+                "m.relates_to":{"rel_type":"io.element.thread","event_id":"$root"}}),
+            json!({"msgtype":"m.text","body":"   \t\n  "}),
+        ]).await;
+        let first = events.remove(0);
+        let msg = read_as_a_timeline(first.clone()).unwrap();
+        assert_eq!(msg.at, 1_764_400_000_000);
+        assert_eq!(msg.thread_root.as_deref(), Some("$root"));
+        assert!(msg.mentions.contains(READER));
+
+        // Blank body is rejected.
+        assert!(read_as_a_timeline(events.remove(0)).is_none());
+
+        // Redacted event (unsigned.redacted_because present) is rejected.
+        let redacted: Raw<AnySyncTimelineEvent> = Raw::from_json_string(
+            json!({"type":"m.room.message","event_id":"$r","sender":SENDER,"origin_server_ts":99,
+                "unsigned":{"redacted_because":{"event_id":"$red"}},
+                "content":{"msgtype":"m.text","body":"hi"}}).to_string(),
+        ).unwrap();
+        assert!(read_parts(&redacted, Some(&first.encryption_info), &sender).is_none());
     }
 
     #[test]

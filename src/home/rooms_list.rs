@@ -19,7 +19,15 @@
 use crate::persistence::space_graph::{SavedSpace, SavedSpaceGraph};
 use super::room_filter_bubbles::{BubbleSelection, BubbleFilters, RoomFilterBubblesAction};
 use crate::sliding_sync::UserPowerLevels;
-use std::{cell::RefCell, collections::{VecDeque, hash_map::Entry}, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{VecDeque, hash_map::Entry},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crossbeam_queue::SegQueue;
 use makepad_widgets::*;
@@ -35,7 +43,7 @@ use crate::{
     logout::logout_confirm_modal::LogoutAction,
     room::{
         FetchedRoomAvatar,
-        room_display_filter::{RoomDisplayFilter, RoomDisplayFilterBuilder, RoomFilterCriteria, SortFn},
+        room_display_filter::{RoomDisplayFilter, RoomDisplayFilterBuilder, RoomFilterCriteria, SnapshotJoinedRoom, SortFn},
     },
     sliding_sync::BlockedUsersUpdated,
     shared::{
@@ -83,6 +91,7 @@ pub fn get_invited_rooms(_cx: &mut Cx) -> Rc<RefCell<HashMap<OwnedRoomId, Invite
 /// which isn't used, but acts as a guarantee that this function
 /// must only be called by the main UI thread.
 pub fn clear_all_invited_rooms(_cx: &mut Cx) {
+    ROOM_UPDATES_SIGNALED.swap(false, Ordering::SeqCst);
     while PENDING_ROOM_UPDATES.pop().is_some() {}
     ALL_INVITED_ROOMS.with(|rooms| {
        rooms.borrow_mut().clear();
@@ -289,6 +298,9 @@ pub enum RoomsListUpdate {
 }
 
 static PENDING_ROOM_UPDATES: SegQueue<RoomsListUpdate> = SegQueue::new();
+/// Edge-triggered coalescing flag for `PENDING_ROOM_UPDATES`: collapses bursts
+/// of background pushes into a single `SignalToUI::set_ui_signal()` wakeup.
+static ROOM_UPDATES_SIGNALED: AtomicBool = AtomicBool::new(false);
 
 /// Room-list batches in progress hold this for reading; the UI drains the queue only
 /// when it can take it for writing. One SDK batch moves a room as a Remove and then
@@ -304,6 +316,9 @@ impl Drop for RoomsListBatch {
         // Released first: the UI woken here must be able to drain.
         drop(self.0.take());
         if !PENDING_ROOM_UPDATES.is_empty() {
+            // A signal fired while this batch held the lock may have returned early
+            // without clearing `ROOM_UPDATES_SIGNALED`; always raise a fresh signal.
+            ROOM_UPDATES_SIGNALED.store(true, Ordering::SeqCst);
             SignalToUI::set_ui_signal();
         }
     }
@@ -314,10 +329,12 @@ pub async fn hold_rooms_list_updates() -> RoomsListBatch {
 }
 
 /// Enqueue a new room update for the list of all rooms
-/// and signals the UI that a new update is available to be handled.
+/// and signals the UI on the empty -> non-empty edge.
 pub fn enqueue_rooms_list_update(update: RoomsListUpdate) {
     PENDING_ROOM_UPDATES.push(update);
-    SignalToUI::set_ui_signal();
+    if !ROOM_UPDATES_SIGNALED.swap(true, Ordering::SeqCst) {
+        SignalToUI::set_ui_signal();
+    }
 }
 
 /// What an accepted invite turned into, which decides which screen replaces
@@ -696,6 +713,7 @@ impl ScriptHook for RoomsList {
         self.invited_rooms = ALL_INVITED_ROOMS.with(Rc::clone);
         // Updates queued before this list existed missed their signal, so we raise another one.
         if !PENDING_ROOM_UPDATES.is_empty() {
+            ROOM_UPDATES_SIGNALED.store(true, Ordering::SeqCst);
             SignalToUI::set_ui_signal();
         }
     }
@@ -881,6 +899,10 @@ impl RoomsList {
     fn handle_rooms_list_updates(&mut self, cx: &mut Cx) {
         // A batch in progress signals again when it ends.
         let Ok(drain) = ROOM_LIST_BATCHES.try_write() else { return };
+        if !ROOM_UPDATES_SIGNALED.load(Ordering::Acquire) && PENDING_ROOM_UPDATES.is_empty() {
+            return;
+        }
+        ROOM_UPDATES_SIGNALED.swap(false, Ordering::SeqCst);
         let mut num_updates: usize = 0;
         if PENDING_ROOM_UPDATES.is_empty() { return; }
         let mut hidden = super::chat_actions::hidden_rooms();
@@ -1485,6 +1507,9 @@ impl RoomsList {
                 }
             }
         }
+        if !PENDING_ROOM_UPDATES.is_empty() && !ROOM_UPDATES_SIGNALED.swap(true, Ordering::SeqCst) {
+            SignalToUI::set_ui_signal();
+        }
         drop(drain);
         if (needs_sort && self.sort_fn.is_none())
             || (searchable_metadata_changed && self.display_filter.is_some())
@@ -1610,10 +1635,15 @@ impl RoomsList {
 
         // If a sort function was provided, use it.
         if let Some(sort_fn) = self.sort_fn.as_deref() {
+            let approval_counts = crate::hagency::pending_approvals::room_counts_snapshot();
             let mut filtered_joined_rooms = self.all_joined_rooms.iter()
                 .filter(|&(room_id, room)| should_display_room!(self, hidden, room_id, room, in_space(room_id)))
                 .collect::<Vec<_>>();
-            filtered_joined_rooms.sort_by(|(_, room_a), (_, room_b)| sort_fn(*room_a, *room_b));
+            filtered_joined_rooms.sort_by(|(_, room_a), (_, room_b)| {
+                let a = SnapshotJoinedRoom { room: *room_a, pending_approvals: &approval_counts };
+                let b = SnapshotJoinedRoom { room: *room_b, pending_approvals: &approval_counts };
+                sort_fn(&a, &b)
+            });
             for (room_id, jr) in filtered_joined_rooms.into_iter() {
                 push_joined_room(room_id, jr)
             }
@@ -1661,7 +1691,12 @@ impl RoomsList {
     fn mobile_room_order(&self) -> Vec<OwnedRoomId> {
         let mut rooms = flat_room_order(&self.displayed_invited_rooms, &self.all_known_rooms_order, &self.displayed_joined_room_ids);
         if let Some(sort) = self.sort_fn.as_ref() {
-            rooms[self.displayed_invited_rooms.len()..].sort_by(|a, b| sort(&self.all_joined_rooms[a], &self.all_joined_rooms[b]));
+            let approval_counts = crate::hagency::pending_approvals::room_counts_snapshot();
+            rooms[self.displayed_invited_rooms.len()..].sort_by(|a, b| {
+                let ra = SnapshotJoinedRoom { room: &self.all_joined_rooms[a], pending_approvals: &approval_counts };
+                let rb = SnapshotJoinedRoom { room: &self.all_joined_rooms[b], pending_approvals: &approval_counts };
+                sort(&ra, &rb)
+            });
         }
         rooms
     }
@@ -2494,7 +2529,12 @@ impl RoomsListRef {
         let mut ordered = inner.all_known_rooms_order.iter()
             .filter(|id| inner.all_joined_rooms.contains_key(*id)).collect::<Vec<_>>();
         if let Some(sort_fn) = inner.sort_fn.as_deref() {
-            ordered.sort_by(|a, b| sort_fn(&inner.all_joined_rooms[*a], &inner.all_joined_rooms[*b]));
+            let approval_counts = crate::hagency::pending_approvals::room_counts_snapshot();
+            ordered.sort_by(|a, b| {
+                let ra = SnapshotJoinedRoom { room: &inner.all_joined_rooms[*a], pending_approvals: &approval_counts };
+                let rb = SnapshotJoinedRoom { room: &inner.all_joined_rooms[*b], pending_approvals: &approval_counts };
+                sort_fn(&ra, &rb)
+            });
         }
         let hidden = super::chat_actions::hidden_rooms();
         let mut rooms:Vec<_> = ordered.into_iter().filter_map(|id| {

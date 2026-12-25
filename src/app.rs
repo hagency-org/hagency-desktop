@@ -93,10 +93,159 @@ mod embedded_content {
 
 mod account_overlay {
     use makepad_widgets::*;
+    use crate::{LivePtr, widget_ref_from_live_ptr};
+
     const MODAL_CAPTION_PADDING: f64 = if cfg!(target_os = "macos") { 32.0 } else { 0.0 };
+
+    /// Lazily instantiates a heavy overlay `Modal` only when first opened.
+    /// Until instantiated, it occupies zero layout space, allocates no panel
+    /// subtrees, and skips every event and draw pass in O(1).
+    #[derive(Script, WidgetRef, WidgetSet, WidgetRegister)]
+    pub struct LazyModalSlot {
+        #[uid] uid: WidgetUid,
+        #[live] template: Option<LivePtr>,
+        #[rust] modal_id: LiveId,
+        #[rust] modal: WidgetRef,
+    }
+
+    impl ScriptHook for LazyModalSlot {
+        fn on_after_apply(
+            &mut self,
+            vm: &mut ScriptVm,
+            apply: &Apply,
+            scope: &mut Scope,
+            _value: ScriptValue,
+        ) {
+            if apply.is_reload()
+                && !self.modal.is_empty()
+                && let Some(template) = self.template
+            {
+                self.modal.script_apply(vm, apply, scope, template);
+            }
+        }
+    }
+
+    impl LazyModalSlot {
+        pub fn is_instantiated(&self) -> bool {
+            !self.modal.is_empty()
+        }
+
+        pub fn is_open(&self) -> bool {
+            !self.modal.is_empty() && self.modal.as_modal().is_open()
+        }
+    }
+
+    impl WidgetNode for LazyModalSlot {
+        fn widget_uid(&self) -> WidgetUid { self.uid }
+        fn walk(&mut self, _cx: &mut Cx) -> Walk { Walk::empty() }
+        fn area(&self) -> Area {
+            if self.modal.is_empty() { Area::Empty } else { self.modal.area() }
+        }
+        fn redraw(&mut self, cx: &mut Cx) {
+            if !self.modal.is_empty() {
+                self.modal.redraw(cx);
+            }
+        }
+        fn visible(&self) -> bool {
+            !self.modal.is_empty() && self.modal.visible()
+        }
+        fn set_visible(&mut self, cx: &mut Cx, visible: bool) {
+            if !self.modal.is_empty() {
+                self.modal.set_visible(cx, visible);
+            }
+        }
+        fn children(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) {
+            if !self.modal.is_empty() {
+                visit(self.modal_id, self.modal.clone());
+            }
+        }
+        fn find_widgets_from_point(&self, cx: &Cx, point: DVec2, found: &mut dyn FnMut(&WidgetRef)) {
+            if !self.modal.is_empty() {
+                self.modal.find_widgets_from_point(cx, point, found);
+            }
+        }
+        fn selection_text_len(&self) -> usize {
+            if self.modal.is_empty() { 0 } else { self.modal.selection_text_len() }
+        }
+        fn selection_point_to_char_index(&self, cx: &Cx, abs: DVec2) -> Option<usize> {
+            if self.modal.is_empty() { None } else { self.modal.selection_point_to_char_index(cx, abs) }
+        }
+        fn selection_set(&mut self, anchor: usize, cursor: usize) {
+            if !self.modal.is_empty() { self.modal.selection_set(anchor, cursor); }
+        }
+        fn selection_clear(&mut self) {
+            if !self.modal.is_empty() { self.modal.selection_clear(); }
+        }
+        fn selection_select_all(&mut self) {
+            if !self.modal.is_empty() { self.modal.selection_select_all(); }
+        }
+        fn selection_get_text_for_range(&self, start: usize, end: usize) -> String {
+            if self.modal.is_empty() { String::new() } else { self.modal.selection_get_text_for_range(start, end) }
+        }
+        fn selection_get_full_text(&self) -> String {
+            if self.modal.is_empty() { String::new() } else { self.modal.selection_get_full_text() }
+        }
+    }
+
+    impl Widget for LazyModalSlot {
+        fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+            if !self.modal.is_empty() {
+                self.modal.handle_event(cx, event, scope);
+            }
+        }
+
+        fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+            if self.modal.is_empty() {
+                DrawStep::done()
+            } else {
+                self.modal.draw_walk(cx, scope, walk)
+            }
+        }
+
+        fn is_interactive(&self) -> bool { false }
+    }
+
+    impl LazyModalSlotRef {
+        pub fn is_instantiated(&self) -> bool {
+            self.borrow().is_some_and(|inner| inner.is_instantiated())
+        }
+
+        pub fn modal_if_instantiated(&self) -> Option<ModalRef> {
+            self.borrow().and_then(|inner| {
+                (!inner.modal.is_empty()).then(|| inner.modal.as_modal())
+            })
+        }
+
+        pub fn ensure(&self, cx: &mut Cx, modal_id: LiveId) -> ModalRef {
+            let Some(mut inner) = self.borrow_mut() else {
+                return ModalRef::default();
+            };
+            if inner.modal.is_empty() {
+                inner.modal_id = modal_id;
+                inner.modal = widget_ref_from_live_ptr(cx, inner.template);
+                let uid = inner.uid;
+                let modal = inner.modal.clone();
+                drop(inner);
+                cx.widget_tree_mark_dirty(uid);
+                cx.widget_tree_insert_child_deep(uid, modal_id, modal.clone());
+                return modal.as_modal();
+            }
+            inner.modal.as_modal()
+        }
+    }
+
     #[derive(Script, ScriptHook, Widget)]
     pub struct AccountOverlay {
         #[deref] view: View,
+        #[cfg(test)]
+        #[rust] pruned_modal_dispatches: usize,
+    }
+
+    #[cfg(test)]
+    impl AccountOverlay {
+        pub(super) fn pruned_modal_dispatches(&self) -> usize {
+            self.pruned_modal_dispatches
+        }
     }
 
     impl Widget for AccountOverlay {
@@ -108,8 +257,61 @@ mod account_overlay {
             // `clear_session_ui`, which replaces this whole subtree.
             let clearing = matches!(event, Event::Actions(actions) if actions.iter().any(|action|
                 matches!(action.downcast_ref(), Some(super::LogoutAction::ClearAppState { .. }))));
-            if self.view.visible() || clearing {
-                self.view.handle_event(cx, event, scope);
+            if !(self.view.visible() || clearing) {
+                return;
+            }
+            let live_edit = matches!(event, Event::LiveEdit);
+            let hot_frame_or_pointer = matches!(
+                event,
+                Event::MouseMove(_) | Event::Scroll(_) | Event::NextFrame(_) | Event::Timer(_)
+            );
+            // Prune closed modals and uninstantiated lazy slots from Signal / Timer /
+            // NextFrame / Actions / pointer event storms instead of traversing all
+            // overlay children every event.
+            let children_len = self.view.children.len();
+            for idx in 0..children_len {
+                let (id, child) = {
+                    let (id, child) = &self.view.children[idx];
+                    (*id, child.clone())
+                };
+                if id == id!(home_screen_view) {
+                    child.handle_event(cx, event, scope);
+                    continue;
+                }
+                if let Some(slot) = child.borrow::<LazyModalSlot>() {
+                    let should_dispatch = slot.is_open() || (slot.is_instantiated() && (clearing || live_edit));
+                    drop(slot);
+                    if !should_dispatch {
+                        #[cfg(test)]
+                        {
+                            self.pruned_modal_dispatches += 1;
+                        }
+                        continue;
+                    }
+                    child.handle_event(cx, event, scope);
+                    continue;
+                }
+                if let Some(modal) = child.borrow::<Modal>() {
+                    let should_dispatch = modal.is_open() || clearing || live_edit;
+                    drop(modal);
+                    if !should_dispatch {
+                        #[cfg(test)]
+                        {
+                            self.pruned_modal_dispatches += 1;
+                        }
+                        continue;
+                    }
+                    child.handle_event(cx, event, scope);
+                    continue;
+                }
+                if hot_frame_or_pointer && !child.visible() {
+                    #[cfg(test)]
+                    {
+                        self.pruned_modal_dispatches += 1;
+                    }
+                    continue;
+                }
+                child.handle_event(cx, event, scope);
             }
         }
 
@@ -121,6 +323,9 @@ mod account_overlay {
     script_mod! {
         use mod.prelude.widgets.*
         use mod.widgets.*
+
+        mod.widgets.LazyModalSlot = #(LazyModalSlot::register_widget(vm)) {}
+        let LazyModalSlot = mod.widgets.LazyModalSlot;
 
         mod.widgets.RinxOverlay = #(AccountOverlay::register_widget(vm)) {
                 ..mod.widgets.View
@@ -134,12 +339,18 @@ mod account_overlay {
                 join_leave_modal := Modal {
                     content := JoinLeaveRoomModal {}
                 }
-                work_review_modal := Modal {can_dismiss:false content := WorkReview {}}
+                work_review_slot := LazyModalSlot {
+                    template: Modal {can_dismiss:false content := WorkReview {}}
+                }
                 image_viewer_modal := Modal {
                     content := ImageViewer {}
                 }
-                theme_studio_modal := Modal {can_dismiss: false content := ThemeStudio {}}
-                web_browser_modal := Modal {can_dismiss: false content := WebBrowser {}}
+                theme_studio_slot := LazyModalSlot {
+                    template: Modal {can_dismiss: false content := ThemeStudio {}}
+                }
+                web_browser_slot := LazyModalSlot {
+                    template: Modal {can_dismiss: false content := WebBrowser {}}
+                }
                 
                 // The popup that lets the user select users to mention, rooms to link,
                 // or a slash command to run (via kbd triggers like '@', '#', '/').
@@ -189,16 +400,24 @@ mod account_overlay {
                 }
 
                 approval_inbox_modal := Modal {can_dismiss: false content := ApprovalInbox {}}
-                agent_access_modal := Modal {can_dismiss: false content := AgentAccessPanel {}}
-                space_management_modal := Modal {can_dismiss: false content := SpaceManagementPanel {}}
-                new_room_modal := Modal {can_dismiss: false content := NewRoomDialog {}}
-                hagency_management_modal := Modal {can_dismiss: false content := SolidView {
-                    width: Fill height: Fill flow: Down
-                    padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(MODAL_CAPTION_PADDING) left: mod.widgets.SAFE_INSET_PAD_LEFT right: mod.widgets.SAFE_INSET_PAD_RIGHT bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM}
-                    draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
-                    close := RinxBackButton {margin: Inset{left: 16 top: 8}}
-                    management := HagencyPanel {}
-                }}
+                agent_access_slot := LazyModalSlot {
+                    template: Modal {can_dismiss: false content := AgentAccessPanel {}}
+                }
+                space_management_slot := LazyModalSlot {
+                    template: Modal {can_dismiss: false content := SpaceManagementPanel {}}
+                }
+                new_room_slot := LazyModalSlot {
+                    template: Modal {can_dismiss: false content := NewRoomDialog {}}
+                }
+                hagency_management_slot := LazyModalSlot {
+                    template: Modal {can_dismiss: false content := SolidView {
+                        width: Fill height: Fill flow: Down
+                        padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(MODAL_CAPTION_PADDING) left: mod.widgets.SAFE_INSET_PAD_LEFT right: mod.widgets.SAFE_INSET_PAD_RIGHT bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM}
+                        draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
+                        close := RinxBackButton {margin: Inset{left: 16 top: 8}}
+                        management := HagencyPanel {}
+                    }}
+                }
 
                 // Creation completion can open an invitation without closing
                 // the wizard. Draw it after its parent so it owns pointer hits.
@@ -226,7 +445,9 @@ mod account_overlay {
                     content := FileUploadModal {}
                 }
 
-                article_app_modal := Modal {can_dismiss: false content := ArticlePanel {}}
+                article_app_slot := LazyModalSlot {
+                    template: Modal {can_dismiss: false content := ArticlePanel {}}
+                }
                 octoscript_apps_modal := Modal {can_dismiss: false content := MiniAppsPanel {
                     modal_host: true
                     panel_chrome +: {
@@ -240,26 +461,40 @@ mod account_overlay {
                 }}
                 // The assistant's read and send requests: answered only here.
                 assistant_sheet_modal := Modal {can_dismiss: false content := AssistantSheet {}}
-                mini_app_modal := Modal {
-                    can_dismiss: false
-                    content := MiniAppPanel {}
+                mini_app_slot := LazyModalSlot {
+                    template: Modal {
+                        can_dismiss: false
+                        content := MiniAppPanel {}
+                    }
                 }
-                forward_modal := Modal {
-                    can_dismiss: false
-                    content := ForwardPanel {}
+                forward_slot := LazyModalSlot {
+                    template: Modal {
+                        can_dismiss: false
+                        content := ForwardPanel {}
+                    }
                 }
-                agent_ops_modal := Modal {can_dismiss: false content := AgentOpsPanel {}}
-                moments_modal := Modal {can_dismiss: false content := MomentsPanel {}}
-                room_history_modal := Modal {
-                    can_dismiss: false
-                    content := RoomHistoryPanel {}
+                agent_ops_slot := LazyModalSlot {
+                    template: Modal {can_dismiss: false content := AgentOpsPanel {}}
+                }
+                moments_slot := LazyModalSlot {
+                    template: Modal {can_dismiss: false content := MomentsPanel {}}
+                }
+                room_history_slot := LazyModalSlot {
+                    template: Modal {
+                        can_dismiss: false
+                        content := RoomHistoryPanel {}
+                    }
                 }
 
                 // Last, so it opens above the mini-app panel whose buttons open it.
-                create_agent_modal := Modal {can_dismiss: false content := CreateAgentDialog {}}
+                create_agent_slot := LazyModalSlot {
+                    template: Modal {can_dismiss: false content := CreateAgentDialog {}}
+                }
         }
     }
 }
+
+use account_overlay::LazyModalSlotWidgetRefExt;
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -392,6 +627,11 @@ pub struct App {
     /// Last synced state of the caption bar controls `(visible, sidebar_collapsed, menu_open, new_tab_open, lang)`
     /// so we only patch icon/tooltip/visibility when state actually changes.
     #[rust] caption_controls_state: RefCell<Option<(bool, bool, bool, bool, crate::i18n::Language)>>,
+    /// Last published `(account_epoch, agent_access)` snapshot so `App::handle_event`
+    /// avoids locking global `CLIENT` and `SETTINGS` on unchanged events.
+    #[rust] published_agent_access: Option<(u64, crate::agent_access::model::AgentAccessSettings)>,
+    #[cfg(test)]
+    #[rust] agent_access_publish_count: usize,
 }
 
 impl ScriptHook for App {
@@ -527,8 +767,21 @@ impl MatchEvent for App {
         // TODO(R4): app.rs is over budget; session-chrome hooks (title, login visibility) belong in their own module.
         crate::shared::attachment_download::handle_share_actions(actions);
         for action in actions {if let Some(review)=action.downcast_ref::<WorkReviewAction>() {
-            let modal=self.ui.modal(cx,ids!(work_review_modal));let view=self.ui.work_review(cx,ids!(work_review_modal.content));
-            match review {WorkReviewAction::Open(context) if context.session.is_current()=>{view.open(cx,context.clone());modal.open(cx);},WorkReviewAction::Close=>{view.clear(cx);modal.close(cx);},_=>{}}
+            match review {
+                WorkReviewAction::Open(context) if context.session.is_current() => {
+                    let modal = self.ensure_overlay_modal(cx, id!(work_review_modal));
+                    let view = self.ui.work_review(cx, ids!(work_review_modal.content));
+                    view.open(cx, context.clone());
+                    modal.open(cx);
+                }
+                WorkReviewAction::Close => {
+                    if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(work_review_modal)) {
+                        self.ui.work_review(cx, ids!(work_review_modal.content)).clear(cx);
+                        modal.close(cx);
+                    }
+                }
+                _ => {}
+            }
         }}
         crate::memory_budget::process_completed_decodes(cx, actions);
         // TODO(R4): app.rs is over budget; Hagency action observers (bring_agent, plus_menu) belong in one hagency::observe hook.
@@ -538,7 +791,9 @@ impl MatchEvent for App {
                 crate::home::room_screen::release_cached_timeline_history(kind, *channel);
             }
         }
-        if self.ui.button(cx, ids!(hagency_management_modal.content.close)).clicked(actions) {
+        if self.is_overlay_modal_instantiated(cx, id!(hagency_management_modal))
+            && self.ui.button(cx, ids!(hagency_management_modal.content.close)).clicked(actions)
+        {
             cx.action(HagencyAction::Close);
         }
         if !self.embedded && self.ui.navigation_bar_button(cx, ids!(caption_sidebar_toggle)).clicked(actions) {
@@ -755,15 +1010,22 @@ impl MatchEvent for App {
                 continue;
             }
             if let Some(action) = action.downcast_ref::<ThemeStudioAction>() {
-                let modal = self.ui.modal(cx, ids!(theme_studio_modal));
-                self.ui
-                    .theme_studio(cx, ids!(theme_studio_modal.content))
-                    .action(cx, modal, action);
+                if matches!(action, ThemeStudioAction::Close) {
+                    if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(theme_studio_modal)) {
+                        self.ui
+                            .theme_studio(cx, ids!(theme_studio_modal.content))
+                            .action(cx, modal, action);
+                    }
+                } else {
+                    let modal = self.ensure_overlay_modal(cx, id!(theme_studio_modal));
+                    self.ui
+                        .theme_studio(cx, ids!(theme_studio_modal.content))
+                        .action(cx, modal, action);
+                }
                 continue;
             }
             if let Some(action) = action.downcast_ref::<WebBrowserAction>() {
                 if !action.allowed() { continue; }
-                let modal = self.ui.modal(cx, ids!(web_browser_modal));
                 if matches!(action, WebBrowserAction::Close) {
                     self.close_web_browser(cx);
                     self.close_hosted_window(cx, HostedWindow::WebBrowser, true);
@@ -777,6 +1039,7 @@ impl MatchEvent for App {
                 } else if let Some(panel) = self.hosted_window(cx, HostedWindow::WebBrowser) {
                     panel.as_web_browser().action(cx, ModalRef::default(), action);
                 } else {
+                    let modal = self.ensure_overlay_modal(cx, id!(web_browser_modal));
                     self.ui.web_browser(cx, ids!(web_browser_modal.content)).action(cx, modal, action);
                 }
                 continue;
@@ -865,8 +1128,9 @@ impl MatchEvent for App {
                 crate::article_app::invalidate_sessions();
                 crate::octoscript_apps::invalidate_sessions();
                 self.close_mini_apps(cx);
-                let modal = self.ui.modal(cx, ids!(article_app_modal));
-                self.ui.article_panel(cx, ids!(article_app_modal.content)).action(cx, modal, &ArticleAction::Close);
+                if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(article_app_modal)) {
+                    self.ui.article_panel(cx, ids!(article_app_modal.content)).action(cx, modal, &ArticleAction::Close);
+                }
                 self.article_window_host(cx).close(cx);
                 if self.app_state.logged_in {
                     log!("Received LoginAction::LoginFailure while logged in; showing login screen.");
@@ -879,14 +1143,20 @@ impl MatchEvent for App {
             }
 
             if let Some(action) = action.downcast_ref::<crate::hagency::create_agent::CreateAgentAction>() {
+                use crate::hagency::create_agent::{CreateAgentAction, CreateAgentDialogWidgetRefExt};
                 if !crate::hagency::ui::SUPPORTS_LOCAL_HOSTING
-                    && matches!(action, crate::hagency::create_agent::CreateAgentAction::Open)
+                    && matches!(action, CreateAgentAction::Open)
                 {
                     continue;
                 }
-                use crate::hagency::create_agent::CreateAgentDialogWidgetRefExt;
-                let modal = self.ui.modal(cx, ids!(create_agent_modal));
-                self.ui.create_agent_dialog(cx, ids!(create_agent_modal.content)).action(cx, modal, action);
+                if matches!(action, CreateAgentAction::Close | CreateAgentAction::Discard) {
+                    if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(create_agent_modal)) {
+                        self.ui.create_agent_dialog(cx, ids!(create_agent_modal.content)).action(cx, modal, action);
+                    }
+                } else {
+                    let modal = self.ensure_overlay_modal(cx, id!(create_agent_modal));
+                    self.ui.create_agent_dialog(cx, ids!(create_agent_modal.content)).action(cx, modal, action);
+                }
                 continue;
             }
             #[cfg(feature = "agent_chat")]
@@ -896,43 +1166,85 @@ impl MatchEvent for App {
                 if matches!(action, ApprovalInboxAction::Saved) {self.persist_runtime_state(cx, "approval discovery");}
             }
             if let Some(action) = action.downcast_ref::<AgentAccessAction>() {
-                let modal = self.ui.modal(cx, ids!(agent_access_modal));
-                self.ui.agent_access_panel(cx, ids!(agent_access_modal.content)).action(cx, modal, action, &self.app_state.agent_access);
-                if matches!(action, AgentAccessAction::Changed(_)) {self.persist_runtime_state(cx, "agent access");cx.redraw_all();}
+                if matches!(action, AgentAccessAction::Close) {
+                    if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(agent_access_modal)) {
+                        self.ui.agent_access_panel(cx, ids!(agent_access_modal.content)).action(cx, modal, action, &self.app_state.agent_access);
+                    }
+                } else {
+                    let modal = self.ensure_overlay_modal(cx, id!(agent_access_modal));
+                    self.ui.agent_access_panel(cx, ids!(agent_access_modal.content)).action(cx, modal, action, &self.app_state.agent_access);
+                }
+                if matches!(action, AgentAccessAction::Changed(_)) {
+                    self.published_agent_access = None;
+                    self.persist_runtime_state(cx, "agent access");
+                    cx.redraw_all();
+                }
             }
             if let Some(action) = action.downcast_ref::<crate::home::new_room_dialog::NewRoomAction>() {
-                use crate::home::new_room_dialog::NewRoomDialogWidgetRefExt;
-                let modal = self.ui.modal(cx, ids!(new_room_modal));
-                self.ui.new_room_dialog(cx, ids!(new_room_modal.content)).action(cx, modal, action);
+                use crate::home::new_room_dialog::{NewRoomAction, NewRoomDialogWidgetRefExt};
+                if matches!(action, NewRoomAction::Close) {
+                    if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(new_room_modal)) {
+                        self.ui.new_room_dialog(cx, ids!(new_room_modal.content)).action(cx, modal, action);
+                    }
+                } else {
+                    let modal = self.ensure_overlay_modal(cx, id!(new_room_modal));
+                    self.ui.new_room_dialog(cx, ids!(new_room_modal.content)).action(cx, modal, action);
+                }
             }
             if let Some(action) = action.downcast_ref::<SpaceManagementAction>() {
-                let modal = self.ui.modal(cx, ids!(space_management_modal));
-                self.ui.space_management_panel(cx, ids!(space_management_modal.content)).action(cx, modal, action);
+                if matches!(action, SpaceManagementAction::Close) {
+                    if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(space_management_modal)) {
+                        self.ui.space_management_panel(cx, ids!(space_management_modal.content)).action(cx, modal, action);
+                    }
+                } else {
+                    let modal = self.ensure_overlay_modal(cx, id!(space_management_modal));
+                    self.ui.space_management_panel(cx, ids!(space_management_modal.content)).action(cx, modal, action);
+                }
             }
             #[cfg(feature = "agent_chat")]
             if let Some(action) = action.downcast_ref::<AgentOpsAction>() {
-                let modal = self.ui.modal(cx, ids!(agent_ops_modal));
-                self.ui.agent_ops_panel(cx, ids!(agent_ops_modal.content)).action(cx, modal, action);
+                if matches!(action, AgentOpsAction::Close) {
+                    if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(agent_ops_modal)) {
+                        self.ui.agent_ops_panel(cx, ids!(agent_ops_modal.content)).action(cx, modal, action);
+                    }
+                } else {
+                    let modal = self.ensure_overlay_modal(cx, id!(agent_ops_modal));
+                    self.ui.agent_ops_panel(cx, ids!(agent_ops_modal.content)).action(cx, modal, action);
+                }
             }
             // Desktop Moments is routed by HomeScreen into the chat dock.
             // Mobile keeps its full-screen navigation surface.
             if let Some(action) = action.downcast_ref::<MomentsAction>() {
-                let modal = self.ui.modal(cx, ids!(moments_modal));
                 if matches!(action, MomentsAction::Close) {
-                    self.ui.moments_panel(cx, ids!(moments_modal.content)).action(cx, Some(&modal), action);
+                    if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(moments_modal)) {
+                        self.ui.moments_panel(cx, ids!(moments_modal.content)).action(cx, Some(&modal), action);
+                    }
                     self.moments_window_host(cx).close(cx);
                     self.close_hosted_window(cx, HostedWindow::Moments, true);
                 } else if !crate::home::home_screen::effective_is_desktop(cx) {
+                    let modal = self.ensure_overlay_modal(cx, id!(moments_modal));
                     self.ui.moments_panel(cx, ids!(moments_modal.content)).action(cx, Some(&modal), action);
                 }
             }
             if let Some(action) = action.downcast_ref::<RoomHistoryAction>() {
-                let modal = self.ui.modal(cx, ids!(room_history_modal));
-                self.ui.room_history_panel(cx, ids!(room_history_modal.content)).action(cx, modal, action);
+                if matches!(action, RoomHistoryAction::Close) {
+                    if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(room_history_modal)) {
+                        self.ui.room_history_panel(cx, ids!(room_history_modal.content)).action(cx, modal, action);
+                    }
+                } else {
+                    let modal = self.ensure_overlay_modal(cx, id!(room_history_modal));
+                    self.ui.room_history_panel(cx, ids!(room_history_modal.content)).action(cx, modal, action);
+                }
             }
             if let Some(action) = action.downcast_ref::<ForwardAction>() {
-                let modal = self.ui.modal(cx, ids!(forward_modal));
-                self.ui.forward_panel(cx, ids!(forward_modal.content)).action(cx, modal, action);
+                if matches!(action, ForwardAction::Close) {
+                    if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(forward_modal)) {
+                        self.ui.forward_panel(cx, ids!(forward_modal.content)).action(cx, modal, action);
+                    }
+                } else {
+                    let modal = self.ensure_overlay_modal(cx, id!(forward_modal));
+                    self.ui.forward_panel(cx, ids!(forward_modal.content)).action(cx, modal, action);
+                }
                 continue;
             }
             // Desktop articles and editing share the mini-app dock. Mobile uses a modal.
@@ -941,12 +1253,13 @@ impl MatchEvent for App {
                     cx.action(WebBrowserAction::ReadArticle { room: room.clone(), event: event.clone() });
                     continue;
                 }
-                let modal = self.ui.modal(cx, ids!(article_app_modal));
                 let window_host = self.article_window_host(cx);
                 if matches!(action, ArticleAction::Close) {
                     self.ui.mini_apps_side_region(cx, ids!(mini_apps_side)).article_action(cx, action);
                     self.ui.mini_apps_window_host(cx, ids!(mini_apps_window_host)).article_action(cx, action);
-                    self.ui.article_panel(cx, ids!(article_app_modal.content)).action(cx, modal, action);
+                    if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(article_app_modal)) {
+                        self.ui.article_panel(cx, ids!(article_app_modal.content)).action(cx, modal, action);
+                    }
                     window_host.close(cx);
                     self.close_hosted_window(cx, HostedWindow::Article, true);
                 } else if self.docks_mini_apps() {
@@ -959,6 +1272,7 @@ impl MatchEvent for App {
                 } else if let Some(panel) = self.hosted_window(cx, HostedWindow::Article) {
                     panel.as_article_panel().action(cx, ModalRef::default(), action);
                 } else {
+                    let modal = self.ensure_overlay_modal(cx, id!(article_app_modal));
                     self.ui.article_panel(cx, ids!(article_app_modal.content)).action(cx, modal, action);
                 }
                 continue;
@@ -1001,17 +1315,24 @@ impl MatchEvent for App {
                 }
                 // In mobile layout while signed in, HomeScreen switches directly to the full-screen Agents tab.
                 if !crate::home::home_screen::effective_is_desktop(cx) && self.app_state.logged_in {
-                    self.ui.hagency_panel(cx, ids!(hagency_management_modal.content.management)).action(cx, &HagencyAction::Close);
-                    self.ui.modal(cx, ids!(hagency_management_modal)).close(cx);
+                    if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(hagency_management_modal)) {
+                        self.ui.hagency_panel(cx, ids!(hagency_management_modal.content.management)).action(cx, &HagencyAction::Close);
+                        modal.close(cx);
+                    }
                     continue;
                 }
                 // Management opens beside chat; it never replaces the chat dock.
                 if self.docks_mini_apps() {
                     self.dock_hagency_action(cx, action);
+                } else if matches!(action, HagencyAction::Close) {
+                    if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(hagency_management_modal)) {
+                        self.ui.hagency_panel(cx, ids!(hagency_management_modal.content.management)).action(cx, action);
+                        modal.close(cx);
+                    }
                 } else {
-                    let modal = self.ui.modal(cx, ids!(hagency_management_modal));
+                    let modal = self.ensure_overlay_modal(cx, id!(hagency_management_modal));
                     self.ui.hagency_panel(cx, ids!(hagency_management_modal.content.management)).action(cx, action);
-                    if matches!(action, HagencyAction::Close) {modal.close(cx);} else {modal.open(cx);}
+                    modal.open(cx);
                 }
                 continue;
             }
@@ -1093,8 +1414,14 @@ impl MatchEvent for App {
                         }
                     }
                 }
-                let modal = self.ui.modal(cx, ids!(mini_app_modal));
-                self.ui.mini_app_panel(cx, ids!(mini_app_modal.content)).action(cx, modal, action);
+                if matches!(action, MiniAppAction::Close) {
+                    if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(mini_app_modal)) {
+                        self.ui.mini_app_panel(cx, ids!(mini_app_modal.content)).action(cx, modal, action);
+                    }
+                } else {
+                    let modal = self.ensure_overlay_modal(cx, id!(mini_app_modal));
+                    self.ui.mini_app_panel(cx, ids!(mini_app_modal.content)).action(cx, modal, action);
+                }
                 continue;
             }
 
@@ -1519,11 +1846,76 @@ impl MatchEvent for App {
 }
 
 impl App {
+    fn lazy_slot_for(modal_id: LiveId) -> Option<&'static [LiveId]> {
+        match modal_id {
+            id if id == id!(work_review_modal) => Some(ids!(work_review_slot)),
+            id if id == id!(theme_studio_modal) => Some(ids!(theme_studio_slot)),
+            id if id == id!(web_browser_modal) => Some(ids!(web_browser_slot)),
+            id if id == id!(agent_access_modal) => Some(ids!(agent_access_slot)),
+            id if id == id!(space_management_modal) => Some(ids!(space_management_slot)),
+            id if id == id!(new_room_modal) => Some(ids!(new_room_slot)),
+            id if id == id!(hagency_management_modal) => Some(ids!(hagency_management_slot)),
+            id if id == id!(article_app_modal) => Some(ids!(article_app_slot)),
+            id if id == id!(mini_app_modal) => Some(ids!(mini_app_slot)),
+            id if id == id!(forward_modal) => Some(ids!(forward_slot)),
+            id if id == id!(agent_ops_modal) => Some(ids!(agent_ops_slot)),
+            id if id == id!(moments_modal) => Some(ids!(moments_slot)),
+            id if id == id!(room_history_modal) => Some(ids!(room_history_slot)),
+            id if id == id!(create_agent_modal) => Some(ids!(create_agent_slot)),
+            _ => None,
+        }
+    }
+
+    fn ensure_overlay_modal(&self, cx: &mut Cx, modal_id: LiveId) -> ModalRef {
+        if let Some(slot) = Self::lazy_slot_for(modal_id) {
+            self.ui.lazy_modal_slot(cx, slot).ensure(cx, modal_id)
+        } else {
+            self.ui.modal(cx, &[modal_id])
+        }
+    }
+
+    fn is_overlay_modal_instantiated(&self, cx: &Cx, modal_id: LiveId) -> bool {
+        if let Some(slot) = Self::lazy_slot_for(modal_id) {
+            self.ui.lazy_modal_slot(cx, slot).is_instantiated()
+        } else {
+            true
+        }
+    }
+
+    fn overlay_modal_if_instantiated(&self, cx: &Cx, modal_id: LiveId) -> Option<ModalRef> {
+        if let Some(slot) = Self::lazy_slot_for(modal_id) {
+            self.ui.lazy_modal_slot(cx, slot).modal_if_instantiated()
+        } else {
+            Some(self.ui.modal(cx, &[modal_id]))
+        }
+    }
+
+    fn sync_agent_access(&mut self) {
+        let epoch = crate::account_session::epoch();
+        if self
+            .published_agent_access
+            .as_ref()
+            .is_some_and(|(last_epoch, last_settings)| {
+                *last_epoch == epoch && last_settings == &self.app_state.agent_access
+            })
+        {
+            return;
+        }
+        crate::agent_access::publish(current_user_id(), &self.app_state.agent_access);
+        self.published_agent_access = Some((epoch, self.app_state.agent_access.clone()));
+        #[cfg(test)]
+        {
+            self.agent_access_publish_count += 1;
+        }
+    }
+
     fn preserve_reader_session(&self, cx: &mut Cx) {
         self.ui.mini_apps_side_region(cx, ids!(mini_apps_side)).reader(cx).prepare_shutdown();
         self.ui.mini_apps_window_host(cx, ids!(mini_apps_window_host)).reader(cx).prepare_shutdown();
         self.ui.web_browser_window_host(cx, ids!(web_browser_window_host)).browser(cx).prepare_shutdown();
-        self.ui.web_browser(cx, ids!(web_browser_modal.content)).prepare_shutdown();
+        if self.is_overlay_modal_instantiated(cx, id!(web_browser_modal)) {
+            self.ui.web_browser(cx, ids!(web_browser_modal.content)).prepare_shutdown();
+        }
         if let Some((_, panel)) = self.hosted_windows.iter().find(|(kind, _)| *kind == HostedWindow::WebBrowser) {
             panel.as_web_browser().prepare_shutdown();
         }
@@ -1534,15 +1926,18 @@ impl App {
         let mini_window = self.ui.mini_apps_window_host(cx, ids!(mini_apps_window_host));
         mini_window.web_action(cx, &WebBrowserAction::Close);
         self.ui.web_browser_window_host(cx, ids!(web_browser_window_host)).close(cx);
-        let modal = self.ui.modal(cx, ids!(web_browser_modal));
-        self.ui.web_browser(cx, ids!(web_browser_modal.content)).action(cx, modal, &WebBrowserAction::Close);
+        if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(web_browser_modal)) {
+            self.ui.web_browser(cx, ids!(web_browser_modal.content)).action(cx, modal, &WebBrowserAction::Close);
+        }
     }
 
     /// Leaves full-screen panels for a chat. Both docked and floating workspace
     /// tabs retain their running apps and drafts; a desktop overlay steps aside.
     fn leave_mini_apps(&mut self, cx: &mut Cx) {
-        self.ui.hagency_panel(cx, ids!(hagency_management_modal.content.management)).action(cx, &HagencyAction::Close);
-        self.ui.modal(cx, ids!(hagency_management_modal)).close(cx);
+        if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(hagency_management_modal)) {
+            self.ui.hagency_panel(cx, ids!(hagency_management_modal.content.management)).action(cx, &HagencyAction::Close);
+            modal.close(cx);
+        }
         let modal = self.ui.modal(cx, ids!(octoscript_apps_modal));
         self.ui.mini_apps_panel(cx, ids!(octoscript_apps_modal.content)).action(cx, modal, &MiniAppsAction::Close);
         self.close_hosted_window(cx, HostedWindow::MiniApps, true);
@@ -1611,15 +2006,19 @@ impl App {
 
     fn sync_native_browser_overlays(&self, cx: &mut Cx) {
         let occluded = [
-            ids!(file_upload_modal), ids!(octoscript_apps_modal), ids!(hagency_management_modal),
-            ids!(reaction_picker_modal), ids!(moderation_modal),
-        ].into_iter().any(|id| self.ui.modal(cx, id).is_open());
+            id!(file_upload_modal), id!(octoscript_apps_modal), id!(hagency_management_modal),
+            id!(reaction_picker_modal), id!(moderation_modal),
+        ]
+        .into_iter()
+        .any(|id| self.overlay_modal_if_instantiated(cx, id).is_some_and(|m| m.is_open()));
         // Only browsers in this content host are covered. A popped-out reader
         // remains visible in its own window, and background dock tabs stay hidden.
         self.ui.mini_apps_side_region(cx, ids!(mini_apps_side)).reader(cx)
             .set_overlay_occluded(cx, occluded);
-        self.ui.web_browser(cx, ids!(web_browser_modal.content))
-            .set_overlay_occluded(cx, occluded);
+        if self.is_overlay_modal_instantiated(cx, id!(web_browser_modal)) {
+            self.ui.web_browser(cx, ids!(web_browser_modal.content))
+                .set_overlay_occluded(cx, occluded);
+        }
     }
 
     fn apply_matrix_link_effects(&mut self, cx: &mut Cx, effects: Vec<crate::matrix_links::Effect>) {
@@ -1644,8 +2043,10 @@ impl App {
     fn clear_session_ui(&mut self, cx: &mut Cx) {
         crate::hagency::pending_approvals::reset_cadence(cx);
         self.ui_session = None;
-        self.ui.work_review(cx,ids!(work_review_modal.content)).clear(cx);
-        self.ui.modal(cx,ids!(work_review_modal)).close(cx);
+        if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(work_review_modal)) {
+            self.ui.work_review(cx, ids!(work_review_modal.content)).clear(cx);
+            modal.close(cx);
+        }
         self.ui.device_sessions(cx, ids!(device_sessions)).clear(cx);
         crate::system_notifications::clear();
         self.matrix_link_navigation.cancel();
@@ -1657,8 +2058,11 @@ impl App {
         self.lifecycle.last_app_state_save = None;
         self.pending_signup_navigation = None;
         self.ui.image_viewer(cx, ids!(image_viewer_modal.content)).reset(cx);
-        for id in [ids!(moderation_modal), ids!(reaction_picker_modal), ids!(image_viewer_modal), ids!(file_upload_modal), ids!(invite_modal), ids!(invite_confirmation_modal), ids!(event_source_modal), ids!(positive_confirmation_modal), ids!(delete_confirmation_modal), ids!(block_user_modal), ids!(join_leave_modal), ids!(room_history_modal), ids!(tsp_verification_modal)] {
+        for id in [ids!(moderation_modal), ids!(reaction_picker_modal), ids!(image_viewer_modal), ids!(file_upload_modal), ids!(invite_modal), ids!(invite_confirmation_modal), ids!(event_source_modal), ids!(positive_confirmation_modal), ids!(delete_confirmation_modal), ids!(block_user_modal), ids!(join_leave_modal), ids!(tsp_verification_modal)] {
             self.ui.modal(cx, id).close(cx);
+        }
+        if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(room_history_modal)) {
+            modal.close(cx);
         }
         self.close_web_browser(cx);
         #[cfg(feature = "agent_chat")]
@@ -1666,41 +2070,49 @@ impl App {
             let modal = self.ui.modal(cx, ids!(approval_inbox_modal));
             self.ui.approval_inbox(cx, ids!(approval_inbox_modal.content)).action(cx, modal, &ApprovalInboxAction::Close, &self.app_state);
         }
-        {
+        if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(create_agent_modal)) {
             use crate::hagency::create_agent::{CreateAgentAction, CreateAgentDialogWidgetRefExt};
-            let modal = self.ui.modal(cx, ids!(create_agent_modal));
             self.ui.create_agent_dialog(cx, ids!(create_agent_modal.content)).action(cx, modal, &CreateAgentAction::Discard);
         }
-        let modal = self.ui.modal(cx, ids!(agent_access_modal));
-        self.ui.agent_access_panel(cx, ids!(agent_access_modal.content)).action(cx, modal, &AgentAccessAction::Close, &self.app_state.agent_access);
+        if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(agent_access_modal)) {
+            self.ui.agent_access_panel(cx, ids!(agent_access_modal.content)).action(cx, modal, &AgentAccessAction::Close, &self.app_state.agent_access);
+        }
         crate::agent_access::publish(None, &Default::default());
-        let modal = self.ui.modal(cx, ids!(space_management_modal));
-        self.ui.space_management_panel(cx, ids!(space_management_modal.content)).action(cx, modal, &SpaceManagementAction::Close);
+        self.published_agent_access = None;
+        if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(space_management_modal)) {
+            self.ui.space_management_panel(cx, ids!(space_management_modal.content)).action(cx, modal, &SpaceManagementAction::Close);
+        }
         // The New room form holds the old account's draft and request id.
-        let modal = self.ui.modal(cx, ids!(new_room_modal));
-        crate::home::new_room_dialog::NewRoomDialogWidgetRefExt::new_room_dialog(&self.ui, cx, ids!(new_room_modal.content)).action(cx, modal, &crate::home::new_room_dialog::NewRoomAction::Close);
+        if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(new_room_modal)) {
+            crate::home::new_room_dialog::NewRoomDialogWidgetRefExt::new_room_dialog(&self.ui, cx, ids!(new_room_modal.content)).action(cx, modal, &crate::home::new_room_dialog::NewRoomAction::Close);
+        }
         crate::assistant::set_current_room(None);
         for window in [HostedWindow::Moments, HostedWindow::Article, HostedWindow::WebBrowser, HostedWindow::MiniApps] {
             self.close_hosted_window(cx, window, true);
         }
-        let modal = self.ui.modal(cx, ids!(moments_modal));
-        self.ui.moments_panel(cx, ids!(moments_modal.content)).action(cx, Some(&modal), &MomentsAction::Close);
+        if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(moments_modal)) {
+            self.ui.moments_panel(cx, ids!(moments_modal.content)).action(cx, Some(&modal), &MomentsAction::Close);
+        }
         self.moments_window_host(cx).close(cx);
         #[cfg(feature = "agent_chat")]
         {
             crate::agent_chat::reply::clear_session(cx);
-            let modal = self.ui.modal(cx, ids!(agent_ops_modal));
-            self.ui.agent_ops_panel(cx, ids!(agent_ops_modal.content)).action(cx, modal, &AgentOpsAction::Close);
+            if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(agent_ops_modal)) {
+                self.ui.agent_ops_panel(cx, ids!(agent_ops_modal.content)).action(cx, modal, &AgentOpsAction::Close);
+            }
         }
         crate::shared::agent_usage::clear_session(cx);
         self.close_mini_apps(cx);
-        let modal = self.ui.modal(cx, ids!(article_app_modal));
-        self.ui.article_panel(cx, ids!(article_app_modal.content)).action(cx, modal, &ArticleAction::Close);
+        if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(article_app_modal)) {
+            self.ui.article_panel(cx, ids!(article_app_modal.content)).action(cx, modal, &ArticleAction::Close);
+        }
         self.article_window_host(cx).close(cx);
-        let modal = self.ui.modal(cx, ids!(mini_app_modal));
-        self.ui.mini_app_panel(cx, ids!(mini_app_modal.content)).action(cx, modal, &MiniAppAction::Close);
-        let modal = self.ui.modal(cx, ids!(forward_modal));
-        self.ui.forward_panel(cx, ids!(forward_modal.content)).action(cx, modal, &ForwardAction::Close);
+        if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(mini_app_modal)) {
+            self.ui.mini_app_panel(cx, ids!(mini_app_modal.content)).action(cx, modal, &MiniAppAction::Close);
+        }
+        if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(forward_modal)) {
+            self.ui.forward_panel(cx, ids!(forward_modal.content)).action(cx, modal, &ForwardAction::Close);
+        }
         self.ui.modal(cx, ids!(verification_modal)).close(cx);
         clear_all_app_state(cx);
         self.waiting_to_navigate_to_room = None;
@@ -1979,10 +2391,10 @@ impl AppMain for App {
             return;
         }
         if (back_unhandled || matches!(event, Event::KeyDown(k) if k.key_code == KeyCode::Escape))
-            && self.ui.modal(cx, ids!(theme_studio_modal)).is_open()
+            && let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(theme_studio_modal))
+            && modal.is_open()
         {
             event.back_pressed();
-            let modal = self.ui.modal(cx, ids!(theme_studio_modal));
             self.ui
                 .theme_studio(cx, ids!(theme_studio_modal.content))
                 .action(cx, modal, &ThemeStudioAction::Close);
@@ -2007,18 +2419,25 @@ impl AppMain for App {
             return;
         }
         if back_unhandled || matches!(event, Event::KeyDown(k) if k.key_code == KeyCode::Escape) {
-            if self.ui.modal(cx, ids!(create_agent_modal)).is_open() {
+            if self.overlay_modal_if_instantiated(cx, id!(create_agent_modal)).is_some_and(|m| m.is_open()) {
                 // Back and Escape close the Create agent dialog like Cancel (not while it is creating).
                 event.back_pressed();
                 cx.action(crate::hagency::create_agent::CreateAgentAction::Close);
                 return;
             }
-            let work=self.ui.modal(cx,ids!(work_review_modal));
-            if work.is_open() && !self.ui.modal(cx,ids!(delete_confirmation_modal)).is_open() && !self.ui.modal(cx,ids!(positive_confirmation_modal)).is_open() {
-                event.back_pressed();self.ui.work_review(cx,ids!(work_review_modal.content)).clear(cx);work.close(cx);return;
+            if let Some(work) = self.overlay_modal_if_instantiated(cx, id!(work_review_modal))
+                && work.is_open()
+                && !self.ui.modal(cx, ids!(delete_confirmation_modal)).is_open()
+                && !self.ui.modal(cx, ids!(positive_confirmation_modal)).is_open()
+            {
+                event.back_pressed();
+                self.ui.work_review(cx, ids!(work_review_modal.content)).clear(cx);
+                work.close(cx);
+                return;
             }
-            let management = self.ui.modal(cx, ids!(hagency_management_modal));
-            if management.is_open() {
+            if let Some(management) = self.overlay_modal_if_instantiated(cx, id!(hagency_management_modal))
+                && management.is_open()
+            {
                 event.back_pressed();
                 self.ui.hagency_panel(cx, ids!(hagency_management_modal.content.management)).action(cx, &HagencyAction::Close);
                 management.close(cx);
@@ -2032,11 +2451,21 @@ impl AppMain for App {
                     let modal = self.ui.modal(cx, ids!(approval_inbox_modal));
                     if modal.is_open() {event.back_pressed(); self.ui.approval_inbox(cx, ids!(approval_inbox_modal.content)).action(cx, modal, &ApprovalInboxAction::Close, &self.app_state); return;}
                 }
-                let modal = self.ui.modal(cx, ids!(agent_access_modal));
-                if modal.is_open() {event.back_pressed(); self.ui.agent_access_panel(cx, ids!(agent_access_modal.content)).action(cx, modal, &AgentAccessAction::Close, &self.app_state.agent_access);return;}
-                let modal = self.ui.modal(cx, ids!(space_management_modal));
-                if modal.is_open() {event.back_pressed(); self.ui.space_management_panel(cx, ids!(space_management_modal.content)).action(cx, modal, &SpaceManagementAction::Close);return;}
-                if self.ui.modal(cx, ids!(web_browser_modal)).is_open() {
+                if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(agent_access_modal))
+                    && modal.is_open()
+                {
+                    event.back_pressed();
+                    self.ui.agent_access_panel(cx, ids!(agent_access_modal.content)).action(cx, modal, &AgentAccessAction::Close, &self.app_state.agent_access);
+                    return;
+                }
+                if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(space_management_modal))
+                    && modal.is_open()
+                {
+                    event.back_pressed();
+                    self.ui.space_management_panel(cx, ids!(space_management_modal.content)).action(cx, modal, &SpaceManagementAction::Close);
+                    return;
+                }
+                if self.overlay_modal_if_instantiated(cx, id!(web_browser_modal)).is_some_and(|m| m.is_open()) {
                     event.back_pressed();
                     self.close_web_browser(cx);
                     return;
@@ -2102,7 +2531,7 @@ impl AppMain for App {
         );
         if !hot_pointer_or_frame {
             self.sync_native_browser_overlays(cx);
-            crate::agent_access::publish(current_user_id(), &self.app_state.agent_access);
+            self.sync_agent_access();
         }
         let scope = &mut Scope::with_data(&mut self.app_state);
         if let Some(id) = main_resize {
@@ -3684,7 +4113,7 @@ mod back_navigation_tests {
     #[test]
     fn back_closes_original_work_review_without_launching_or_replaying_a_task() {
         let mut cx=Cx::new(Box::new(|_,_|{}));let mut app=embedded_app(&mut cx);
-        let modal=app.ui.modal(&mut cx,ids!(work_review_modal));modal.open(&mut cx);
+        let modal=app.ensure_overlay_modal(&mut cx,id!(work_review_modal));modal.open(&mut cx);
         assert!(back(&mut cx,&mut app));assert!(!modal.is_open());
         modal.open(&mut cx);app.ui.label(&mut cx,ids!(work_review_modal.content.source)).set_text(&mut cx,"old-original-record");
         app.clear_session_ui(&mut cx);assert!(!modal.is_open());assert!(app.ui.label(&mut cx,ids!(work_review_modal.content.source)).text().is_empty());
@@ -3704,7 +4133,7 @@ mod back_navigation_tests {
     fn back_closes_an_open_rinx_modal() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut app = embedded_app(&mut cx);
-        let modal = app.ui.modal(&mut cx, ids!(space_management_modal));
+        let modal = app.ensure_overlay_modal(&mut cx, id!(space_management_modal));
         modal.open(&mut cx);
         assert!(back(&mut cx, &mut app), "Back must close the open modal");
         assert!(!modal.is_open());
@@ -3715,7 +4144,7 @@ mod back_navigation_tests {
     fn back_closes_invitation_before_its_creation_wizard() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut app = embedded_app(&mut cx);
-        let wizard = app.ui.modal(&mut cx, ids!(space_management_modal));
+        let wizard = app.ensure_overlay_modal(&mut cx, id!(space_management_modal));
         let invite = app.ui.modal(&mut cx, ids!(invite_modal));
         wizard.open(&mut cx);
         invite.open(&mut cx);
@@ -3731,7 +4160,7 @@ mod back_navigation_tests {
     fn escape_closes_invitation_without_dismissing_its_creation_wizard() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut app = embedded_app(&mut cx);
-        let wizard = app.ui.modal(&mut cx, ids!(space_management_modal));
+        let wizard = app.ensure_overlay_modal(&mut cx, id!(space_management_modal));
         let invite = app.ui.modal(&mut cx, ids!(invite_modal));
         wizard.open(&mut cx);
         invite.open(&mut cx);
@@ -3748,7 +4177,7 @@ mod back_navigation_tests {
     fn confirmation_above_invitation_keeps_navigation_priority() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut app = embedded_app(&mut cx);
-        let wizard = app.ui.modal(&mut cx, ids!(space_management_modal));
+        let wizard = app.ensure_overlay_modal(&mut cx, id!(space_management_modal));
         let invite = app.ui.modal(&mut cx, ids!(invite_modal));
         let confirmation = app.ui.modal(&mut cx, ids!(positive_confirmation_modal));
         wizard.open(&mut cx);
@@ -3846,7 +4275,7 @@ mod back_navigation_tests {
     fn back_closes_web_reader_before_navigating_the_chat() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut app = embedded_app(&mut cx);
-        let modal = app.ui.modal(&mut cx, ids!(web_browser_modal));
+        let modal = app.ensure_overlay_modal(&mut cx, id!(web_browser_modal));
         let browser = app.ui.web_browser(&mut cx, ids!(web_browser_modal.content));
         browser.action(&mut cx, modal.clone(), &WebBrowserAction::Open("https://example.org".parse().unwrap()));
         assert!(modal.is_open());
@@ -3862,7 +4291,7 @@ mod back_navigation_tests {
         for escape in [false, true] {
             let mut cx = Cx::new(Box::new(|_, _| {}));
             let mut app = embedded_app(&mut cx);
-            let reader_modal = app.ui.modal(&mut cx, ids!(web_browser_modal));
+            let reader_modal = app.ensure_overlay_modal(&mut cx, id!(web_browser_modal));
             let browser = app.ui.web_browser(&mut cx, ids!(web_browser_modal.content));
             browser.action(&mut cx, reader_modal.clone(), &WebBrowserAction::Open("https://example.org".parse().unwrap()));
             let browser_id = browser.browser_id();
@@ -3935,11 +4364,11 @@ mod back_navigation_tests {
     fn closing_one_mini_app_cover_keeps_the_reader_occluded_by_the_other() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut app = embedded_app(&mut cx);
-        let modal = app.ui.modal(&mut cx, ids!(web_browser_modal));
+        let modal = app.ensure_overlay_modal(&mut cx, id!(web_browser_modal));
         let browser = app.ui.web_browser(&mut cx, ids!(web_browser_modal.content));
         browser.action(&mut cx, modal, &WebBrowserAction::Open("https://example.org".parse().unwrap()));
         let browser_id = browser.browser_id();
-        let management = app.ui.modal(&mut cx, ids!(hagency_management_modal));
+        let management = app.ensure_overlay_modal(&mut cx, id!(hagency_management_modal));
         management.open(&mut cx);
         AppMain::handle_event(&mut app, &mut cx, &Event::Actions(vec![Box::new(MiniAppsAction::Open)]));
         assert!(browser.overlay_occluded());
@@ -3993,7 +4422,7 @@ mod back_navigation_tests {
             (ids!(mini_app_modal), ids!(mini_app_modal.content.header.mini_close), dvec2(900.0, 720.0), "MiniAppPanel close"),
         ];
         for (modal_id, control_id, size, label) in cases {
-            let modal = app.ui.modal(&mut cx, modal_id);
+            let modal = app.ensure_overlay_modal(&mut cx, modal_id[0]);
             modal.open(&mut cx);
             draw_at(&mut cx, &app.ui, *size);
             let rect = app.ui.widget(&mut cx, control_id).area().rect(&cx);
@@ -4017,6 +4446,102 @@ mod back_navigation_tests {
     }
 
     #[test]
+    fn heavy_overlay_modals_are_lazy_until_first_open_and_survive_reapply() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut app = embedded_app(&mut cx);
+
+        // None of the 14 heavy overlay modals are instantiated on frame 0.
+        for modal_id in [
+            id!(theme_studio_modal),
+            id!(web_browser_modal),
+            id!(work_review_modal),
+            id!(agent_access_modal),
+            id!(space_management_modal),
+            id!(new_room_modal),
+            id!(hagency_management_modal),
+            id!(article_app_modal),
+            id!(mini_app_modal),
+            id!(forward_modal),
+            id!(agent_ops_modal),
+            id!(moments_modal),
+            id!(room_history_modal),
+            id!(create_agent_modal),
+        ] {
+            assert!(
+                !app.is_overlay_modal_instantiated(&cx, modal_id),
+                "heavy modal {modal_id:?} must stay uninstantiated on startup"
+            );
+        }
+
+        // Closing actions on uninstantiated modals must NOT instantiate them.
+        AppMain::handle_event(
+            &mut app,
+            &mut cx,
+            &Event::Actions(vec![
+                Box::new(ThemeStudioAction::Close),
+                Box::new(SpaceManagementAction::Close),
+                Box::new(ForwardAction::Close),
+            ]),
+        );
+        assert!(!app.is_overlay_modal_instantiated(&cx, id!(theme_studio_modal)));
+        assert!(!app.is_overlay_modal_instantiated(&cx, id!(space_management_modal)));
+        assert!(!app.is_overlay_modal_instantiated(&cx, id!(forward_modal)));
+
+        // First open instantiates on demand and opens the modal cleanly.
+        AppMain::handle_event(
+            &mut app,
+            &mut cx,
+            &Event::Actions(vec![Box::new(WebBrowserAction::Open(
+                "https://example.org".parse().unwrap(),
+            ))]),
+        );
+        assert!(app.is_overlay_modal_instantiated(&cx, id!(web_browser_modal)));
+        assert!(app.ui.modal(&cx, ids!(web_browser_modal)).is_open());
+
+        // ScriptReapply / LiveEdit reload succeeds with a mix of instantiated & uninstantiated slots.
+        cx.with_vm(|vm| {
+            vm.with_reload(|vm| {
+                let value = script_eval!(vm, { mod.widgets.RinxContent {} });
+                app.ui
+                    .script_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), value);
+            });
+        });
+        assert!(app.is_overlay_modal_instantiated(&cx, id!(web_browser_modal)));
+        assert!(!app.is_overlay_modal_instantiated(&cx, id!(hagency_management_modal)));
+    }
+
+    #[test]
+    fn account_overlay_prunes_closed_modals_and_deduplicates_agent_access_publish() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut app = embedded_app(&mut cx);
+        app.app_state.logged_in = true;
+        app.ui.widget(&cx, ids!(overlay_container)).set_visible(&mut cx, true);
+
+        // Background Signal & Timer events prune all closed modals and lazy slots.
+        AppMain::handle_event(&mut app, &mut cx, &Event::Signal);
+        AppMain::handle_event(&mut app, &mut cx, &Event::Timer(TimerEvent { timer_id: 999, time: Some(1.0) }));
+        let overlay = app.ui.widget(&cx, ids!(overlay_container));
+        let pruned = overlay
+            .borrow::<account_overlay::AccountOverlay>()
+            .map(|o| o.pruned_modal_dispatches())
+            .unwrap_or(0);
+        assert!(
+            pruned >= 28,
+            "expected closed modals & uninstantiated slots to be pruned on Signal/Timer, got {pruned}"
+        );
+
+        // Repeated non-pointer events with unchanged epoch & agent_access publish only once.
+        let publishes_after_two = app.agent_access_publish_count;
+        assert_eq!(publishes_after_two, 1, "first event publishes once");
+        AppMain::handle_event(&mut app, &mut cx, &Event::Signal);
+        AppMain::handle_event(&mut app, &mut cx, &Event::Actions(Vec::new()));
+        assert_eq!(
+            app.agent_access_publish_count, publishes_after_two,
+            "unchanged epoch & settings must not re-lock CLIENT/SETTINGS"
+        );
+    }
+
+    #[test]
     fn mobile_mode_routes_hagency_in_page_and_blocks_pop_out_window() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut app = embedded_app(&mut cx);
@@ -4025,7 +4550,7 @@ mod back_navigation_tests {
         crate::home::home_screen::set_effective_is_desktop_for_test(&mut cx, Some(false));
 
         // Signed-in mobile HagencyAction is delegated to HomeScreen's Agents tab rather than opening a covering modal.
-        let management = app.ui.modal(&mut cx, ids!(hagency_management_modal));
+        let management = app.ensure_overlay_modal(&mut cx, id!(hagency_management_modal));
         management.open(&mut cx);
         let actions: ActionsBuf = vec![Box::new(HagencyAction::OpenAgents)];
         app.handle_actions(&mut cx, &actions);

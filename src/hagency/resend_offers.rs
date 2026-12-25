@@ -6,7 +6,11 @@
 
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::ops::{Deref, DerefMut};
+use std::sync::{
+    LazyLock, Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::{Duration, Instant};
 
 /// The line of a message that ended without a turn for `{agent}`.
@@ -165,7 +169,38 @@ struct State {
     agents: HashMap<String, HashMap<String, bool>>,
 }
 
-static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
+/// Active counts synced on every `STATE` unlock for 1ns lock-free empty fast paths.
+static READS_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ROOM_READS_COUNT: AtomicUsize = AtomicUsize::new(0);
+static REFUSED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+struct TrackedState(Mutex<State>);
+struct StateGuard<'a>(MutexGuard<'a, State>);
+impl Deref for StateGuard<'_> {
+    type Target = State;
+    fn deref(&self) -> &State { &self.0 }
+}
+impl DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut State { &mut self.0 }
+}
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        let total_listed: usize = self.0.reads.values().map(Vec::len).sum();
+        READS_COUNT.store(total_listed, Ordering::Release);
+        ROOM_READS_COUNT.store(self.0.room_reads.len(), Ordering::Release);
+        REFUSED_COUNT.store(self.0.refused.len(), Ordering::Release);
+    }
+}
+impl TrackedState {
+    fn lock(&self) -> Result<StateGuard<'_>, PoisonError<StateGuard<'_>>> {
+        match self.0.lock() {
+            Ok(guard) => Ok(StateGuard(guard)),
+            Err(poisoned) => Err(PoisonError::new(StateGuard(poisoned.into_inner()))),
+        }
+    }
+}
+
+static STATE: LazyLock<TrackedState> = LazyLock::new(|| TrackedState(Mutex::new(State::default())));
 
 /// How many messages take places in a read of a scope (ADR 0016, "Known
 /// bounds"). Besides them, a read lists at most as many messages whose rows
@@ -310,6 +345,9 @@ fn merge(identity: &str, room: &str, scope: String, rows: &[&Value]) -> bool {
 /// notice of its thread, open while the reply is loaded, reads. A server
 /// that cannot narrow a read is not asked.
 pub fn own_reads_due(room: &str) -> Vec<String> {
+    if ROOM_READS_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     use crate::hagency::addressing;
     let (listed, agents, known, own) = {
         let state = STATE.lock().unwrap();
@@ -427,6 +465,9 @@ fn read_own_scope(_room: String, _event: String) {}
 /// it, one for each Agent it was sent to: what this client says of the
 /// message, on its card and on the notice alike.
 pub fn newest_rows(room: &str, event: &str) -> Option<Vec<Value>> {
+    if READS_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     let state = STATE.lock().unwrap();
     state.reads.iter()
         .filter(|((r, _), _)| r == room)
@@ -509,7 +550,8 @@ pub fn sent_again(room: &str, event: &str, agent: &str) -> bool {
         (<&RoomId>::try_from(room), <&EventId>::try_from(event), <&UserId>::try_from(agent)),
         (Ok(room), Ok(event), Ok(agent)) if crate::sliding_sync::sent_again(room, event, agent)
     );
-    sent || STATE.lock().unwrap().refused.iter().any(|(r, e)| r == room && e == event)
+    sent || (REFUSED_COUNT.load(Ordering::Acquire) != 0
+        && STATE.lock().unwrap().refused.iter().any(|(r, e)| r == room && e == event))
 }
 
 /// Send `offer`, a message of `room`, again as a new message to the Agents it
