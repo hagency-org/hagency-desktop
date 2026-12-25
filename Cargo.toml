@@ -211,12 +211,14 @@ tracing-appender = "0.2.5"
 [target.'cfg(target_os = "ios")'.dependencies]
 robius-web-auth-session = { git = "https://github.com/project-robius/robius" }
 
-## On Android, the matrix-sdk no longer sets up TLS roots for rustls by default,
-## so we have to do it manually. We also bridge MakepadActivity's OAuth callback
-## and system bar contrast via JNI.
+## Bridge MakepadActivity's OAuth callback and system bar contrast via JNI on Android.
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { version = "0.21.1", default-features = false }
 robius-android-env = { version = "0.2.0", features = ["makepad"] }
+
+## On Android and OHOS, the matrix-sdk no longer sets up TLS roots for rustls by default,
+## so we have to do it manually.
+[target.'cfg(any(target_os = "android", target_env = "ohos"))'.dependencies]
 webpki-root-certs = "1"
 
 # AWS-LC has no pregenerated ABI bindings for OpenHarmony.
@@ -227,7 +229,8 @@ napi-ohos = "0.1.3"
 
 
 ## Article editor on desktop: pasting images and picking several images at once.
-[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
+dark-light = "2"
 arboard = { version = "3.4", default-features = false, features = ["image-data"] }
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 
@@ -243,11 +246,7 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = ["
 objc2-user-notifications = { version = "=0.3.2", default-features = false, features = ["std", "block2", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger", "UNNotificationSettings", "UNUserNotificationCenter"] }
 # The jit line: AppKit calls go through upstream's shared Apple bindings (the fork exposed them
 # as makepad_platform::os::apple::apple_sys and os::apple_util).
-makepad-apple-sys = { path = ".sources/makepad/libs/apple_sys" }
-
-[target.'cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
-dark-light = "2"
-
+makepad-apple-sys = { git = "https://github.com/kevinaboos/makepad", branch = "button-grab-key-focus" }
 
 [features]
 # Native-only original-source adoption; confirmation still belongs to the owner.
@@ -657,6 +656,7 @@ makepad-markdown = { path = ".sources/makepad/compat/makepad-markdown" }
 makepad-markdown-widgets = { path = ".sources/makepad/compat/makepad-markdown-widgets" }
 
 [patch."https://github.com/kevinaboos/makepad"]
+makepad-apple-sys = { path = ".sources/makepad/libs/apple_sys" }
 makepad-widgets = { path = ".sources/makepad/widgets" }
 makepad-code-editor = { path = ".sources/makepad/code_editor" }
 
@@ -728,5 +728,5 @@ required-features = ["onboarding-test-support"]
 name = "message_metadata_review"
 required-features = ["onboarding-test-support"]
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
 ashpd = { version = "=0.10.3", default-features = false, features = ["async-std"] }

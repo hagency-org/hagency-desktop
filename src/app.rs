@@ -229,11 +229,13 @@ mod account_overlay {
                 article_app_modal := Modal {can_dismiss: false content := ArticlePanel {}}
                 octoscript_apps_modal := Modal {can_dismiss: false content := MiniAppsPanel {
                     modal_host: true
-                    padding: Inset{
-                        top: mod.widgets.SAFE_INSET_PAD_TOP + #(MODAL_CAPTION_PADDING) + 12
-                        right: mod.widgets.SAFE_INSET_PAD_RIGHT + 20
-                        bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 20
-                        left: mod.widgets.SAFE_INSET_PAD_LEFT + 20
+                    panel_chrome +: {
+                        padding: Inset{
+                            top: mod.widgets.SAFE_INSET_PAD_TOP + #(MODAL_CAPTION_PADDING) + 6
+                            right: mod.widgets.SAFE_INSET_PAD_RIGHT + 20
+                            bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 12
+                            left: mod.widgets.SAFE_INSET_PAD_LEFT + 20
+                        }
                     }
                 }}
                 // The assistant's read and send requests: answered only here.
@@ -324,7 +326,8 @@ script_mod! {
                         left: 0,
                         right: 0,
                     }
-                    keyboard_min_shift: 12.0
+                    // Reflow the content above the IME so the stack header stays in place.
+                    keyboard_resize: true
 
                     content := RinxContent {}
                 } // end of body
@@ -335,11 +338,12 @@ script_mod! {
 
 // iOS 18+ / 27 ships `PingFangUI.ttc` with proprietary `hvgl` outlines that
 // `ttf-parser` cannot extract on iOS (`makepad_font_core`'s CoreText outline
-// extractor is macOS-only), so bundle `FontSet::International` on iOS to ensure
-// Chinese (`LXGWWenKai`) and Emoji (`NotoColorEmoji`) render cleanly.
-#[cfg(all(feature = "standalone", target_os = "ios"))]
+// extractor is macOS-only), and HarmonyOS NEXT runs without desktop fontconfig,
+// so bundle `FontSet::International` on both iOS and OpenHarmony to ensure
+// Latin (`IBMPlexSans`), Chinese (`LXGWWenKai`), and Emoji (`NotoColorEmoji`) render cleanly.
+#[cfg(all(feature = "standalone", any(target_os = "ios", target_env = "ohos")))]
 app_main!(App, font_set: International);
-#[cfg(all(feature = "standalone", not(target_os = "ios")))]
+#[cfg(all(feature = "standalone", not(any(target_os = "ios", target_env = "ohos"))))]
 app_main!(App);
 
 #[derive(Script)]
@@ -1903,6 +1907,7 @@ impl AppMain for App {
         if matches!(event, Event::Scroll(_)) { crate::shared::scroll_blocks::release_undrawn(cx); }
         if matches!(event, Event::Timer(_)) { crate::sliding_sync::collect_unclaimed_timelines(); }
         if matches!(event, Event::Signal) {
+            crate::login::ohos_bridge::process_incoming_open_urls();
             crate::avatar_cache::process_avatar_updates(cx);
             crate::profile::user_profile_cache::process_user_profile_updates(cx);
             crate::room_preview_cache::process_room_preview_updates(cx);

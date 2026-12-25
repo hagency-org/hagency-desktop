@@ -3942,5 +3942,11 @@
   "{count} pending approvals": "{count} pending approvals",
   "No remote Agents yet. Mention a shared Agent in a project Room, or manage Agents running on your desktop devices here.": "No remote Agents yet. Mention a shared Agent in a project Room, or manage Agents running on your desktop devices here.",
   "Runs on an execution device under your account. Open details to manage rooms and limits.": "Runs on an execution device under your account. Open details to manage rooms and limits.",
-  "Not assigned to an execution device yet.": "Not assigned to an execution device yet."
+  "Not assigned to an execution device yet.": "Not assigned to an execution device yet.",
+  "App Hub": "App Hub",
+  "Reload mini app": "Reload mini app",
+  "Refresh list": "Refresh list",
+  "All mini apps": "All mini apps",
+  "Open App Hub": "Open App Hub",
+  "Import mini app": "Import mini app"
 }

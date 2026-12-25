@@ -5,7 +5,7 @@ cfg_if::cfg_if! {
     } else if #[cfg(target_os = "ios")] {
         mod ios;
         pub(crate) use ios::*;
-    } else if #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))] {
+    } else if #[cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "macos", target_os = "windows"))] {
         mod desktop;
         pub(crate) use desktop::*;
     } else {

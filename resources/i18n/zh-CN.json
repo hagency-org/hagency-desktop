@@ -2846,7 +2846,7 @@
   "View original pool request": "查看原资源池申请",
   "The Agent's allowance has been used. Check its next renewal period with the resource owner.": "Agent 的额度已用完，请与资源 owner 确认下一周期续期。",
   "No allowance is currently available for this message. Check the Agent's allowance and unsettled calls.": "暂时无法为这条消息预留额度，请查看 Agent 额度和未结清调用。",
-  "This Agent's device keys are not available; it may not have started on its computer yet. Your message was not sent. Check that its service is running, then try again.": "收不到此 Agent 的设备密钥，它可能还没有在所属电脑上启动。消息未发送，已保留在输入框中；请确认它的服务已启动后重试。",
+  "This Agent's device keys are not available; it may not have started on its computer yet. Your message was not sent. Check that its service is running, then try again.": "收不到此 Agent 的设备密钥，它可能还没有在所属电脑上启动。消息未发送（可点输入框上方「恢复未发送的草稿」找回）；请确认它的服务已启动后重试。",
   "Open this account's native Matrix workspaces or local-agent settings": "打开此账号的 Matrix 工作区或本地 Agent 设置",
   "Read external Matrix connection configurations owned by this profile": "读取此配置下的外部 Matrix 连接设置",
   "Read the status of one external Matrix connection configuration": "读取一项外部 Matrix 连接的状态",
@@ -3942,5 +3942,11 @@
   "{count} pending approvals": "{count} 条待审批",
   "No remote Agents yet. Mention a shared Agent in a project Room, or manage Agents running on your desktop devices here.": "暂无远程 Agent。你可以在项目房间中提及共享 Agent，或在此管理运行于你桌面设备上的 Agent。",
   "Runs on an execution device under your account. Open details to manage rooms and limits.": "运行在你账号的执行设备上，可在详情页管理关联房间与权限额度。",
-  "Not assigned to an execution device yet.": "尚未分配执行设备。"
+  "Not assigned to an execution device yet.": "尚未分配执行设备。",
+  "App Hub": "小程序中心",
+  "Reload mini app": "重新进入",
+  "Refresh list": "刷新列表",
+  "All mini apps": "全部小程序",
+  "Open App Hub": "小程序中心",
+  "Import mini app": "导入小程序"
 }

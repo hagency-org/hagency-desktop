@@ -3,7 +3,7 @@ use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "resource-adoption"))]
+#[cfg(all(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))), feature = "resource-adoption"))]
 #[path = "daemon_handoff_tests.rs"]
 mod daemon_handoff_tests;
 
@@ -1112,6 +1112,33 @@ mod management_whoami {
             fixture.task.abort();
         }
         crate::sliding_sync::test_set_current_client(None);
+    }
+
+    #[tokio::test]
+    async fn phone_management_and_sdk_authorization_share_one_bearer_proof() {
+        const NAME: &str = "hagency::backend::retirement_tests::management_whoami::phone_management_and_sdk_authorization_share_one_bearer_proof";
+        if isolated_case(NAME, "HAGENCY_PHONE_WHOAMI_CHILD") { return; }
+        let (fixture, server, _client, tokens) = setup().await;
+        let service = &fixture.service;
+        let (connect, poll) = tokio::join!(service.verify_mobile_owner(), service.verify_mobile_owner());
+        connect.unwrap();
+        poll.unwrap();
+        assert_eq!(tokens.access_token().await.unwrap().access_token, "original");
+        service.verify_matrix(false).await.unwrap();
+        assert_eq!(bearers(&server).await, ["Bearer original"]);
+
+        // A fresh account-only timestamp must never authorize a new bearer.
+        service.invalidate_token_proof();
+        Mock::given(path(WHOAMI))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "user_id":"@owner:test","device_id":"WRONG"
+            }))).with_priority(1).up_to_n_times(1).mount(&server).await;
+        assert_eq!(service.verify_mobile_owner().await.unwrap_err(), "matrix_account_mismatch");
+        assert!(service.0.token_whoami.lock().unwrap().is_none());
+        assert!(!service.0.logout_requested.load(Ordering::Acquire));
+        service.verify_mobile_owner().await.unwrap();
+        assert_eq!(bearers(&server).await.len(), 4);
+        fixture.stop().await;
     }
 
     #[tokio::test]

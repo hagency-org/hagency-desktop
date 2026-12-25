@@ -83,13 +83,13 @@ static OWN_UPLOADS: Mutex<OwnUploads> = Mutex::new(OwnUploads { epoch: None, in_
 /// bounds total SQLite media cache disk size, and schedules periodic cleanup so the
 /// cache cannot grow without bound.
 pub(crate) fn retention_policy() -> MediaRetentionPolicy {
-    #[cfg(any(target_os = "ios", target_os = "android"))]
+    #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
     const MAX_CACHE_BYTES: u64 = 128 * 1024 * 1024;
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
     const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
-    #[cfg(any(target_os = "ios", target_os = "android"))]
+    #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
     const LAST_ACCESS_EXPIRY_SECS: u64 = 14 * 24 * 60 * 60;
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
     const LAST_ACCESS_EXPIRY_SECS: u64 = 30 * 24 * 60 * 60;
 
     MediaRetentionPolicy::empty()

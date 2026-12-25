@@ -533,7 +533,7 @@ struct LocalCustody {
     caches: Mutex<Vec<std::sync::Weak<dyn LocalCache>>>,
     owners: Mutex<Vec<::hagency::native_owner::WeakNativeOwner>>,
     drains: std::sync::atomic::AtomicUsize,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
     requesting: std::sync::atomic::AtomicBool,
 }
 struct Inner {
@@ -732,6 +732,34 @@ impl Service {
     }
     fn invalidate_token_proof(&self) {
         *self.0.token_whoami.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    /// A phone always uses the in-process SDK owner. Prove its exact bearer
+    /// once, so authorization and concurrent polls can reuse the same proof.
+    /// A desktop daemon can have a different token source.
+    async fn verify_owner_matrix(&self) -> Result<(), String> {
+        if super::PHONE {
+            self.verify_mobile_owner().await
+        } else {
+            self.verify_matrix(false).await
+        }
+    }
+    async fn verify_mobile_owner(&self) -> Result<(), String> {
+        let result = SdkTokens(Arc::downgrade(&self.0), Mutex::new(None)).access_token().await;
+        self.check()?;
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                *self.0.matrix_checked.lock().await = None;
+                if matrix_proof_ends_session(&error) {
+                    self.suspend().await?;
+                } else if error.code == "matrix_account_mismatch" {
+                    // A device mismatch also fails the stronger proof. Only
+                    // suspend access after confirming the account mismatch.
+                    self.verify_matrix(true).await?;
+                }
+                Err(error.code)
+            }
+        }
     }
     pub(crate) async fn verify_matrix(&self, fresh: bool) -> Result<(), String> {
         self.check()?;
@@ -951,7 +979,7 @@ impl Service {
         }
         // Logout may always stop this pinned owner even when Matrix is offline.
         if !matches!(command, Command::Logout) {
-            self.verify_matrix(false).await?;
+            self.verify_owner_matrix().await?;
         }
         let result = if let Some(remote) = self.remote_client().await? {
             if matches!(command, Command::Logout) { remote.sign_out().await.map(|_| Value::Null) }
@@ -1329,7 +1357,12 @@ impl Service {
     pub async fn management_until(&self,package: ::hagency::native_owner::ManagementPackage,until:std::time::Instant)->Result<Arc<::hagency::daemon::bridge::ManagementClient>,String>{self.management_scoped(package,Some(until)).await}
     async fn management_scoped(&self,mut package: ::hagency::native_owner::ManagementPackage,until:Option<std::time::Instant>)->Result<Arc<::hagency::daemon::bridge::ManagementClient>,String>{
         self.check()?;
-        self.verify_matrix(false).await?;
+        let started = (super::PHONE && until.is_some()).then(std::time::Instant::now);
+        let verified = self.verify_owner_matrix().await;
+        if let Some(started) = started {
+            makepad_widgets::log!("Hagency connect matrix_ms={} ok={}", started.elapsed().as_millis(), verified.is_ok());
+        }
+        verified?;
         package.account_epoch = self.0.epoch.checked_add(1).ok_or("matrix_account_changed")?;
         let management = if let Some(remote) = self.remote_client().await? {
             match until {Some(until)=>remote.management_until(package,until).await,None=>remote.management(package).await}.map_err(|e|e.code)?

@@ -53,7 +53,7 @@ impl<T: Default> PollRequest<'_, T> {
         service: &Service,
         package: impl FnOnce() -> ManagementPackage,
     ) -> Result<Arc<ManagementClient>, String> {
-        service.verify_matrix(false).await?;
+        service.verify_owner_matrix().await?;
         let remote = service.daemon_home()?.is_some();
         if let Some(client) = self.slot.reusable(remote) {
             return Ok(client);

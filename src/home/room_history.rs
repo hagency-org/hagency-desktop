@@ -825,6 +825,7 @@ impl Widget for RoomHistoryPanel {
                 }
             }
         }
+        let walk = crate::home::mobile::modal_walk(cx, walk, self.view.layout.padding.bottom);
         while let Some(step) = self.view.draw_walk(cx, scope, walk).step() {
             let Some(mut list) = step.borrow_mut::<PortalList>() else {
                 continue;

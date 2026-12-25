@@ -202,7 +202,7 @@ pub fn spawn_stage_clipboard_source(
 /// Spawns a Linux-only background worker that probes `wl-paste` (Wayland) or `arboard` (X11)
 /// for non-PNG clipboard image formats (`image/webp`, `image/jpeg`, `image/gif`, `image/bmp`, etc.).
 /// Returns `true` if the worker thread was spawned successfully.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub fn spawn_stage_linux_clipboard_fallback(
     epoch: u64,
     bar_uid: WidgetUid,
@@ -228,7 +228,7 @@ pub fn spawn_stage_linux_clipboard_fallback(
         .is_ok()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 fn run_wl_paste_with_timeout(
     args: &[&str],
     max_bytes: u64,
@@ -284,7 +284,7 @@ fn run_wl_paste_with_timeout(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 fn read_linux_clipboard_image() -> Result<Vec<StagedAttachment>, String> {
     use std::time::Duration;
 

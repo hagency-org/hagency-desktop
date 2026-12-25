@@ -318,22 +318,32 @@ pub(crate) fn open_login_url(url: &str) -> Result<()> {
         file.sync_all()?;
         return Ok(());
     }
-    robius_open::Uri::new(url).open().map_err(|_| anyhow::anyhow!("Unable to open your browser"))
+    #[cfg(target_env = "ohos")]
+    {
+        return super::ohos_bridge::request_open_oauth_url(url)
+            .map_err(|reason| anyhow::anyhow!("Unable to open your browser: {reason}"));
+    }
+    #[cfg(not(target_env = "ohos"))]
+    {
+        robius_open::Uri::new(url).open().map_err(|_| anyhow::anyhow!("Unable to open your browser"))
+    }
 }
 
 pub(crate) const MOBILE_OAUTH_CALLBACK_SCHEME: &str = "org.hagency.hagency";
 pub(crate) const MOBILE_OAUTH_REDIRECT_URI: &str = "org.hagency.hagency:/oauth/callback";
-#[cfg(any(test, target_os = "ios", target_os = "android"))]
+pub(crate) const MOBILE_OAUTH_REDIRECT_URI_DOUBLE_SLASH: &str =
+    "org.hagency.hagency://oauth/callback";
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
 const MAX_MOBILE_OAUTH_CALLBACK_BYTES: usize = 8192;
 
-#[cfg(any(test, target_os = "ios", target_os = "android"))]
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
 #[derive(Debug)]
 pub(crate) struct MobileOAuthError {
     cancelled: bool,
     message: String,
 }
 
-#[cfg(any(test, target_os = "ios", target_os = "android"))]
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
 impl MobileOAuthError {
     pub(crate) fn cancelled() -> Self {
         Self {
@@ -350,34 +360,34 @@ impl MobileOAuthError {
     }
 }
 
-#[cfg(any(test, target_os = "ios", target_os = "android"))]
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
 impl std::fmt::Display for MobileOAuthError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
     }
 }
 
-#[cfg(any(test, target_os = "ios", target_os = "android"))]
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
 impl std::error::Error for MobileOAuthError {}
 
-#[cfg(any(test, target_os = "ios", target_os = "android"))]
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
 #[derive(Clone, Debug)]
 pub(crate) struct MobileOAuthLaunch {
     pub(crate) url: String,
     pub(crate) session_id: u64,
 }
 
-#[cfg(any(test, target_os = "ios", target_os = "android"))]
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
 struct PendingMobileOAuth {
     id: u64,
     sender: tokio::sync::oneshot::Sender<std::result::Result<String, MobileOAuthError>>,
 }
 
-#[cfg(any(test, target_os = "ios", target_os = "android"))]
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
 static NEXT_MOBILE_OAUTH_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
-#[cfg(any(test, target_os = "ios", target_os = "android"))]
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
 static PENDING_MOBILE_OAUTH: LazyLock<Mutex<Option<PendingMobileOAuth>>> =
     LazyLock::new(|| Mutex::new(None));
 
@@ -385,24 +395,32 @@ static PENDING_MOBILE_OAUTH: LazyLock<Mutex<Option<PendingMobileOAuth>>> =
 pub(crate) static MOBILE_OAUTH_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-#[cfg(any(test, target_os = "ios", target_os = "android"))]
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
 struct MobileOAuthWaitGuard {
     id: u64,
 }
 
-#[cfg(any(test, target_os = "ios", target_os = "android"))]
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
 impl Drop for MobileOAuthWaitGuard {
     fn drop(&mut self) {
-        let mut slot = PENDING_MOBILE_OAUTH
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if slot.as_ref().is_some_and(|pending| pending.id == self.id) {
-            *slot = None;
+        let cleared = {
+            let mut slot = PENDING_MOBILE_OAUTH
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.as_ref().is_some_and(|pending| pending.id == self.id) {
+                *slot = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            super::ohos_bridge::clear_pending_oauth_bridge_state();
         }
     }
 }
 
-#[cfg(any(test, target_os = "ios", target_os = "android"))]
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
 fn register_mobile_oauth_waiter() -> (
     tokio::sync::oneshot::Receiver<std::result::Result<String, MobileOAuthError>>,
     MobileOAuthWaitGuard,
@@ -421,7 +439,7 @@ fn register_mobile_oauth_waiter() -> (
     (rx, MobileOAuthWaitGuard { id })
 }
 
-#[cfg(any(test, target_os = "ios", target_os = "android"))]
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
 fn deliver_mobile_oauth_callback(
     outcome: std::result::Result<String, MobileOAuthError>,
 ) -> bool {
@@ -478,28 +496,34 @@ pub(crate) fn has_pending_mobile_oauth() -> bool {
         .is_some()
 }
 
-pub(crate) fn is_mobile_oauth_callback_prefix(raw: &str) -> bool {
-    debug_assert!(MOBILE_OAUTH_REDIRECT_URI.starts_with(MOBILE_OAUTH_CALLBACK_SCHEME));
-    let Some(prefix) = raw.get(..MOBILE_OAUTH_REDIRECT_URI.len()) else {
+fn matches_mobile_oauth_callback_prefix(raw: &str, expected: &str) -> bool {
+    let Some(prefix) = raw.get(..expected.len()) else {
         return false;
     };
-    if !prefix.eq_ignore_ascii_case(MOBILE_OAUTH_REDIRECT_URI) {
+    if !prefix.eq_ignore_ascii_case(expected) {
         return false;
     }
     matches!(
-        raw.as_bytes().get(MOBILE_OAUTH_REDIRECT_URI.len()),
+        raw.as_bytes().get(expected.len()),
         None | Some(b'?' | b'#' | b'/')
     )
 }
 
-/// Intercept a mobile OAuth redirect URL delivered via `Event::AppOpen`.
+pub(crate) fn is_mobile_oauth_callback_prefix(raw: &str) -> bool {
+    debug_assert!(MOBILE_OAUTH_REDIRECT_URI.starts_with(MOBILE_OAUTH_CALLBACK_SCHEME));
+    debug_assert!(MOBILE_OAUTH_REDIRECT_URI_DOUBLE_SLASH.starts_with(MOBILE_OAUTH_CALLBACK_SCHEME));
+    matches_mobile_oauth_callback_prefix(raw, MOBILE_OAUTH_REDIRECT_URI)
+        || matches_mobile_oauth_callback_prefix(raw, MOBILE_OAUTH_REDIRECT_URI_DOUBLE_SLASH)
+}
+
+/// Intercept a mobile OAuth redirect URL delivered via `Event::AppOpen` or `ohos_bridge`.
 /// Returns `true` when `raw` targets the mobile OAuth callback endpoint so
 /// permalink handlers consume and ignore it rather than showing a link error.
 pub(crate) fn try_consume_mobile_oauth_callback(raw: &str) -> bool {
     if !is_mobile_oauth_callback_prefix(raw) {
         return false;
     }
-    #[cfg(any(test, target_os = "ios", target_os = "android"))]
+    #[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
     {
         let outcome = if raw.len() <= MAX_MOBILE_OAUTH_CALLBACK_BYTES {
             Ok(raw.to_owned())
@@ -514,31 +538,33 @@ pub(crate) fn try_consume_mobile_oauth_callback(raw: &str) -> bool {
 /// Cancel any in-flight mobile OAuth callback waiter so the login task can
 /// immediately run `oauth.abort_login` and report cancellation.
 pub(crate) fn cancel_pending_mobile_oauth() -> bool {
-    #[cfg(any(test, target_os = "ios", target_os = "android"))]
+    #[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
     {
-        return deliver_mobile_oauth_callback(Err(MobileOAuthError::cancelled()));
+        let cancelled = deliver_mobile_oauth_callback(Err(MobileOAuthError::cancelled()));
+        super::ohos_bridge::clear_pending_oauth_bridge_state();
+        return cancelled;
     }
-    #[cfg(not(any(test, target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(test, target_os = "ios", target_os = "android", target_env = "ohos")))]
     {
         false
     }
 }
 
 pub(crate) fn is_oauth_cancelled(error: &anyhow::Error) -> bool {
-    #[cfg(any(test, target_os = "ios", target_os = "android"))]
+    #[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
     {
         return error
             .downcast_ref::<MobileOAuthError>()
             .is_some_and(|err| err.cancelled);
     }
-    #[cfg(not(any(test, target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(test, target_os = "ios", target_os = "android", target_env = "ohos")))]
     {
         let _ = error;
         false
     }
 }
 
-#[cfg(any(test, target_os = "ios", target_os = "android"))]
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
 pub(crate) fn mobile_oauth_client_metadata() -> Result<
     matrix_sdk::authentication::oauth::registration::ClientMetadata,
 > {
@@ -560,7 +586,7 @@ pub(crate) fn mobile_oauth_client_metadata() -> Result<
     })
 }
 
-#[cfg(any(test, target_os = "ios", target_os = "android"))]
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
 pub(crate) fn validate_mobile_oauth_callback_url(
     raw: &str,
 ) -> Result<matrix_sdk::utils::UrlOrQuery> {
@@ -569,12 +595,17 @@ pub(crate) fn validate_mobile_oauth_callback_url(
         "OAuth callback URL is too long"
     );
     let url = Url::parse(raw).map_err(|_| anyhow::anyhow!("Invalid OAuth callback URL"))?;
-    if url.scheme() != MOBILE_OAUTH_CALLBACK_SCHEME
-        || url.host_str().is_some()
+    let is_single_slash = url.host_str().is_none() && url.path() == "/oauth/callback";
+    let is_double_slash = url
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("oauth"))
+        && url.path() == "/callback";
+    if !is_mobile_oauth_callback_prefix(raw)
+        || url.scheme() != MOBILE_OAUTH_CALLBACK_SCHEME
+        || (!is_single_slash && !is_double_slash)
         || url.port().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
-        || url.path() != "/oauth/callback"
     {
         bail!("Unexpected OAuth callback destination");
     }
@@ -585,7 +616,7 @@ pub(crate) fn validate_mobile_oauth_callback_url(
     Ok(matrix_sdk::utils::UrlOrQuery::Query(query.to_owned()))
 }
 
-#[cfg(any(test, target_os = "ios", target_os = "android"))]
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
 pub(crate) async fn oauth_mobile_login_with_metadata<F, Fut>(
     client: &Client,
     register: bool,
@@ -756,7 +787,7 @@ where
     oauth_browser_login_with_metadata(client, register, expected, None, open).await
 }
 
-#[cfg(any(test, not(any(target_os = "ios", target_os = "android"))))]
+#[cfg(any(test, not(any(target_os = "ios", target_os = "android", target_env = "ohos"))))]
 pub(crate) async fn oauth_browser_login_with_metadata<F, Fut>(
     client: &Client,
     register: bool,

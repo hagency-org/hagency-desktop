@@ -11,7 +11,7 @@ cfg_if::cfg_if! {
     } else if #[cfg(target_os = "windows")] {
         mod windows;
         pub(crate) use windows::*;
-    } else if #[cfg(target_os = "linux")] {
+    } else if #[cfg(all(target_os = "linux", not(target_env = "ohos")))] {
         mod linux;
         pub(crate) use linux::*;
     } else {

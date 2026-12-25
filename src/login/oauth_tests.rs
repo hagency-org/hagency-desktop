@@ -481,7 +481,7 @@ async fn sdk_oauth_registration_disabled_after_discovery_refuses_before_dcr_or_b
     assert!(client.session().is_none());
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
 #[tokio::test]
 async fn sdk_oauth_dcr_pkce_callback_whoami_refresh_and_session_roundtrip() {
     const NAME: &str = "login::homeserver::oauth_tests::sdk_oauth_dcr_pkce_callback_whoami_refresh_and_session_roundtrip";
@@ -814,7 +814,7 @@ async fn complete_authorization(
     Ok(())
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
 #[tokio::test]
 async fn oauth_signin_with_missing_history_keys_preserves_old_data_and_saves_new_session() {
     use crate::persistence::{self, credential_state as credentials};
@@ -920,7 +920,7 @@ async fn oauth_signin_with_missing_history_keys_preserves_old_data_and_saves_new
     );
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
 #[tokio::test]
 async fn oauth_signin_reports_local_save_failure_and_allows_retry() {
     use crate::persistence::{self, credential_state as credentials};
@@ -1115,7 +1115,7 @@ async fn sdk_refresh_transient_failure_recovers_and_terminal_errors_require_logi
     }
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn credential_migration_held_oauth_refresh_after_logout_is_revoke_only() {
     const NAME: &str = "login::homeserver::oauth_tests::credential_migration_held_oauth_refresh_after_logout_is_revoke_only";
@@ -1284,22 +1284,23 @@ async fn android_app_open_delivers_once_only_to_a_live_login() {
     let _serial = MOBILE_OAUTH_TEST_LOCK.lock().await;
     let stale = "org.hagency.hagency:/oauth/callback?code=stale&state=old";
     deliver(stale, false);
-    let (mut rx, _guard) = register_mobile_oauth_waiter();
-    deliver(stale, true);
-    deliver("https://example.org/", false);
-    deliver(
-        "org.hagency.hagency://oauth/callback?code=double-slash&state=test",
-        false,
-    );
-    assert!(matches!(
-        rx.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-    ));
-    let callback = format!("{MOBILE_OAUTH_REDIRECT_URI}?code=fixture&state=test");
-    deliver(&callback, false);
-    deliver(stale, false);
-    assert_eq!(rx.try_recv().unwrap().unwrap(), callback);
-    assert!(!has_pending_mobile_oauth());
+    for uri in [
+        MOBILE_OAUTH_REDIRECT_URI,
+        MOBILE_OAUTH_REDIRECT_URI_DOUBLE_SLASH,
+    ] {
+        let (mut rx, _guard) = register_mobile_oauth_waiter();
+        deliver(stale, true);
+        deliver("https://example.org/", false);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        let callback = format!("{uri}?code=fixture&state=test");
+        deliver(&callback, false);
+        deliver(stale, false);
+        assert_eq!(rx.try_recv().unwrap().unwrap(), callback);
+        assert!(!has_pending_mobile_oauth());
+    }
 }
 
 #[tokio::test]
@@ -1387,6 +1388,21 @@ async fn mobile_oauth_app_open_callback_completes_dcr_pkce_token_exchange_and_wh
 #[tokio::test]
 async fn mobile_oauth_rejects_invalid_callbacks_and_recovers_cleanly() {
     let _serial = MOBILE_OAUTH_TEST_LOCK.lock().await;
+    for valid in [
+        "org.hagency.hagency:/oauth/callback?code=fixture-code&state=s",
+        "ORG.HAGENCY.HAGENCY:/oauth/callback?code=fixture-code&state=s",
+        "org.hagency.hagency://oauth/callback?code=fixture-code&state=s",
+        "ORG.HAGENCY.HAGENCY://oauth/callback?code=fixture-code&state=s",
+    ] {
+        assert!(
+            is_mobile_oauth_callback_prefix(valid),
+            "expected valid callback prefix to match: {valid}"
+        );
+        assert!(
+            validate_mobile_oauth_callback_url(valid).is_ok(),
+            "expected valid callback URL to be accepted: {valid}"
+        );
+    }
     for bad in [
         "not a url",
         "http://127.0.0.1:8080/?code=fixture-code&state=s",
@@ -1396,8 +1412,10 @@ async fn mobile_oauth_rejects_invalid_callbacks_and_recovers_cleanly() {
         "org.hagency.hagency://login?loginToken=abc",
         "org.hagency.hagency://oauth:8443/callback?code=fixture-code&state=s",
         "org.hagency.hagency://user@oauth/callback?code=fixture-code&state=s",
-        "org.hagency.hagency://oauth/callback?code=fixture-code&state=s",
         "org.hagency.hagency://oauth/callback/extra?code=fixture-code&state=s",
+        "org.hagency.hagency://oauth/callback",
+        "org.hagency.hagency://oauth/callback?",
+        "org.hagency.hagency:///oauth/callback?code=fixture-code&state=s",
         "org.hagency.hagency:/oauth/other?code=fixture-code&state=s",
         "org.hagency.hagency:/oauth/callback/extra?code=fixture-code&state=s",
         "org.hagency.hagency:/oauth/callback",
@@ -1687,4 +1705,125 @@ async fn mobile_oauth_cancel_and_session_replacement_leave_no_zombie_waiters() {
     let signed_in = second_task.await.unwrap().unwrap();
     assert_eq!(signed_in.user_id().unwrap().as_str(), "@fixture:localhost");
     assert!(!has_pending_mobile_oauth());
+}
+
+#[tokio::test]
+async fn ohos_bridge_deliver_open_url_drives_pkce_login_for_single_and_double_slash_callbacks() {
+    use crate::login::ohos_bridge;
+    let _serial = MOBILE_OAUTH_TEST_LOCK.lock().await;
+    let _bridge_serial = ohos_bridge::OHOS_BRIDGE_TEST_LOCK.lock().await;
+    ohos_bridge::reset_for_tests();
+
+    // Verify both RFC 8252 single-slash and HarmonyOS double-slash callbacks complete
+    // DCR + PKCE via `rinx_request_open_url` / `rinx_take_open_url` + `rinx_deliver_open_url`.
+    for callback_base in [
+        MOBILE_OAUTH_REDIRECT_URI,
+        MOBILE_OAUTH_REDIRECT_URI_DOUBLE_SLASH,
+    ] {
+        let fixture = Fixture::with_registration(true);
+        let client = Client::builder()
+            .homeserver_url(&fixture.origin)
+            .handle_refresh_tokens()
+            .build()
+            .await
+            .unwrap();
+        let device = fixture.device.clone();
+
+        oauth_mobile_login_with_metadata(&client, true, None, None, move |launch| async move {
+            ohos_bridge::request_open_oauth_url(&launch.url)
+                .expect("OAuth authorize URL must pass OHOS outbound URL filter");
+            let polled = ohos_bridge::rinx_take_open_url();
+            assert_eq!(polled, launch.url);
+            assert_eq!(ohos_bridge::rinx_take_open_url(), "");
+
+            let url = Url::parse(&polled).unwrap();
+            let params: std::collections::HashMap<String, String> = url
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            assert_eq!(params["redirect_uri"], MOBILE_OAUTH_REDIRECT_URI);
+            assert_eq!(params["code_challenge_method"], "S256");
+            *device.lock().unwrap() = params["scope"]
+                .split_whitespace()
+                .find_map(|s| s.split_once("device:").map(|(_, d)| d.to_owned()));
+
+            let mut callback = Url::parse(callback_base).unwrap();
+            callback
+                .query_pairs_mut()
+                .append_pair("code", "fixture-code")
+                .append_pair("state", &params["state"]);
+
+            assert!(ohos_bridge::rinx_deliver_open_url(callback.to_string()));
+            assert_eq!(ohos_bridge::pending_incoming_open_url_count(), 1);
+            assert_eq!(ohos_bridge::process_incoming_open_urls(), 1);
+            assert_eq!(ohos_bridge::pending_incoming_open_url_count(), 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(client.user_id().unwrap().as_str(), "@fixture:localhost");
+        assert!(client.oauth().full_session().is_some());
+        assert!(!has_pending_mobile_oauth());
+    }
+
+    // Tampered PKCE state delivered via `rinx_deliver_open_url` must be rejected without token exchange.
+    let fixture = Fixture::new();
+    let client = Client::builder()
+        .homeserver_url(&fixture.origin)
+        .handle_refresh_tokens()
+        .build()
+        .await
+        .unwrap();
+    let err = oauth_mobile_login_with_metadata(&client, false, None, None, |launch| async move {
+        ohos_bridge::request_open_oauth_url(&launch.url).unwrap();
+        let _ = ohos_bridge::rinx_take_open_url();
+        assert!(ohos_bridge::rinx_deliver_open_url(
+            "org.hagency.hagency://oauth/callback?code=fixture-code&state=tampered-state".into()
+        ));
+        assert_eq!(ohos_bridge::process_incoming_open_urls(), 1);
+        Ok(())
+    })
+    .await
+    .unwrap_err();
+    assert!(!err.to_string().is_empty());
+    assert!(!has_pending_mobile_oauth());
+    assert!(client.session().is_none());
+    assert!(
+        !fixture
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(route, _)| route.contains("/auth/token ")),
+        "forged state delivered via OHOS bridge must never exchange tokens"
+    );
+
+    // CancelSsoLogin (`cancel_pending_mobile_oauth`) clears unconsumed OAuth launch URLs
+    // and wakes the waiter with a cancellation error.
+    let client_cancel = Client::builder()
+        .homeserver_url(&fixture.origin)
+        .build()
+        .await
+        .unwrap();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        oauth_mobile_login_with_metadata(&client_cancel, false, None, None, |launch| async move {
+            ohos_bridge::request_open_oauth_url(&launch.url).unwrap();
+            ready_tx.send(()).unwrap();
+            Ok(())
+        })
+        .await
+    });
+    ready_rx.await.unwrap();
+    assert!(ohos_bridge::rinx_request_open_url(
+        "https://hagency.org/privacy".into()
+    ));
+    assert!(cancel_pending_mobile_oauth());
+    let cancel_err = task.await.unwrap().unwrap_err();
+    assert!(is_oauth_cancelled(&cancel_err));
+    assert!(!has_pending_mobile_oauth());
+    // Unconsumed OAuth launch URL was purged, while the unrelated external URL remains in FIFO.
+    assert_eq!(ohos_bridge::rinx_take_open_url(), "https://hagency.org/privacy");
+    assert_eq!(ohos_bridge::rinx_take_open_url(), "");
 }

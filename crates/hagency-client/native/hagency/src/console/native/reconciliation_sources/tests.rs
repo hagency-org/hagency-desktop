@@ -291,9 +291,10 @@ impl Fixture {
         let missing=NativeOwner::open_current_profile_with_matrix_guarded(&state,&origin,"@owner:test",source.clone(),registry.clone(),"missing-current".into(),|_|Ok(())).await;
         assert!(missing.is_err());drop(missing);
         let owner=NativeOwner::open_current_profile_with_matrix_guarded(&state,&origin,"@owner:test",source,registry,initialization_id,|_|Ok(())).await.unwrap();
-        // The alert observer, plus the device configuration worker and its
-        // heartbeat: a current profile configures its local Agents too.
-        assert_eq!(owner.0.configuration_tasks.lock().unwrap().len(),3);
+        // Only execution hosts add the configuration worker and its
+        // heartbeat to the alert observer.
+        let phone = cfg!(any(target_os = "ios", target_os = "android", target_env = "ohos"));
+        assert_eq!(owner.0.configuration_tasks.lock().unwrap().len(), if phone { 1 } else { 3 });
         Self {_serial,temp,owner,origin,profile,live,calls,network,recipient_routes,recipient_requests,server}
     }
 }

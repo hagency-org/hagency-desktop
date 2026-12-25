@@ -293,6 +293,8 @@ pub struct MiniAppLibrary {
     snapshot_rev: u64,
     #[rust]
     visible_filter_key: Option<(u64, Tab, String, crate::i18n::Language)>,
+    #[rust]
+    hide_header: bool,
 }
 impl ScriptHook for MiniAppLibrary {
     fn on_after_apply(&mut self, vm: &mut ScriptVm, apply: &Apply, _scope: &mut Scope, _value: ScriptValue) {
@@ -729,6 +731,7 @@ impl Widget for MiniAppLibrary {
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         let details = self.selected.is_some();
+        self.view.view(cx, ids!(header)).set_visible(cx, !self.hide_header);
         self.view
             .view(cx, ids!(collection))
             .set_visible(cx, !details);
@@ -951,6 +954,20 @@ impl MiniAppLibraryRef {
             }
         }
         false
+    }
+    pub fn set_embedded_header(&self, cx: &mut Cx, visible: bool) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.hide_header = !visible;
+            inner.view.view(cx, ids!(header)).set_visible(cx, visible);
+        }
+    }
+    pub fn refresh(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.refresh(cx);
+        }
+    }
+    pub fn selected_title(&self) -> Option<String> {
+        self.borrow().and_then(|inner| inner.selected.as_ref().map(|a| a.name.clone()))
     }
 }
 

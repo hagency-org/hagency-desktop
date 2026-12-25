@@ -1,0 +1,110 @@
+# Fast incremental dev profile with optimized dependencies:
+# - All 400+ dependencies compile once at opt-level=2 (near-release runtime speed, ~4-5x smaller code).
+# - Workspace crates compile incrementally with opt-level=1 and 256 CGUs so 1-line edits rebuild in seconds.
+[profile.dev]
+opt-level = 1
+debug = 0
+debug-assertions = false
+overflow-checks = false
+incremental = true
+codegen-units = 256
+strip = "none"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+debug-assertions = false
+overflow-checks = false
+
+# High-performance release profile for HarmonyOS NEXT physical devices:
+# - Override root Cargo.toml's `strip = "symbols"` so Cargo on macOS does not invoke
+#   Apple's Mach-O `/usr/bin/strip` on the cross-compiled OHOS ELF cdylib
+#   (`packaging/build-harmony-hap.sh` strips with OHOS NDK `llvm-strip --strip-unneeded`).
+# - Disable cross-crate LTO (`lto = "off"`) and use 16 CGUs (`-Wl,--gc-sections` in `ld.lld`
+#   still strips dead sections) so `--release` builds in ~2m instead of ~6m45s.
+[profile.release]
+opt-level = 3
+debug = 0
+strip = "none"
+lto = "off"
+codegen-units = 16
+
+[target.aarch64-unknown-linux-ohos]
+linker = "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/llvm/bin/aarch64-unknown-linux-ohos-clang"
+rustflags = [
+    "-C", "link-arg=-fuse-ld=lld",
+    "-C", "link-arg=-Wl,--no-undefined",
+    "-C", "link-arg=-Wl,--gc-sections",
+]
+
+[env]
+CC_aarch64_unknown_linux_ohos = "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/llvm/bin/aarch64-unknown-linux-ohos-clang"
+CXX_aarch64_unknown_linux_ohos = "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/llvm/bin/aarch64-unknown-linux-ohos-clang++"
+AR_aarch64_unknown_linux_ohos = "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/llvm/bin/llvm-ar"
+BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_ohos = "--target=aarch64-linux-ohos --sysroot=/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/sysroot -D__MUSL__"
+
+[patch."https://github.com/project-robius/robius"]
+robius-location = { path = "../.sources/ohos-deps/robius/crates/location" }
+robius-open = { path = "../.sources/ohos-deps/robius/crates/open" }
+
+[patch.crates-io]
+cap-primitives = { path = "../.sources/ohos-deps/cap-primitives" }
+fontique = { path = "../.sources/ohos-deps/fontique" }
+makepad-android-state = { path = "../.sources/makepad-ohos/libs/android_state" }
+makepad-jni-sys = { path = "../.sources/makepad-ohos/libs/jni-sys" }
+bindgen = { path = "../.sources/ohos-deps/bindgen" }
+napi-derive-ohos = { path = "../.sources/ohos-deps/napi-derive-ohos" }
+
+# Keep the desktop resolver's source identities and versions unchanged.
+[resolver]
+lockfile-path = "../.sources/ohos-deps/Cargo.lock"
+
+[patch."https://www.github.com/OctoSense-org/makepad.git"]
+makepad-script = { path = "../.sources/makepad-ohos/platform/script" }
+makepad-script-compute = { path = "../.sources/makepad-ohos/platform/script/compute" }
+makepad-widgets = { path = "../.sources/makepad-ohos/widgets" }
+makepad-code-editor = { path = "../.sources/makepad-ohos/code_editor" }
+makepad-app-module = { path = "../.sources/makepad-ohos/libs/app_module" }
+makepad-studio-protocol = { path = "../.sources/makepad-ohos/platform/studio" }
+makepad-network = { path = "../.sources/makepad-ohos/platform/network" }
+makepad-wm-api = { path = "../.sources/makepad-ohos/libs/wm_api" }
+makepad-ai-services = { path = "../.sources/makepad-ohos/libs/ai/services" }
+makepad-strict-json = { path = "../.sources/makepad-ohos/libs/strict_json" }
+makepad-markdown = { path = "../.sources/makepad-ohos/compat/makepad-markdown" }
+makepad-markdown-widgets = { path = "../.sources/makepad-ohos/compat/makepad-markdown-widgets" }
+
+[patch."https://github.com/OctoSense-org/makepad.git"]
+makepad-script = { path = "../.sources/makepad-ohos/platform/script" }
+makepad-script-compute = { path = "../.sources/makepad-ohos/platform/script/compute" }
+makepad-widgets = { path = "../.sources/makepad-ohos/widgets" }
+makepad-code-editor = { path = "../.sources/makepad-ohos/code_editor" }
+makepad-app-module = { path = "../.sources/makepad-ohos/libs/app_module" }
+makepad-studio-protocol = { path = "../.sources/makepad-ohos/platform/studio" }
+makepad-network = { path = "../.sources/makepad-ohos/platform/network" }
+makepad-wm-api = { path = "../.sources/makepad-ohos/libs/wm_api" }
+makepad-ai-services = { path = "../.sources/makepad-ohos/libs/ai/services" }
+makepad-strict-json = { path = "../.sources/makepad-ohos/libs/strict_json" }
+makepad-markdown = { path = "../.sources/makepad-ohos/compat/makepad-markdown" }
+makepad-markdown-widgets = { path = "../.sources/makepad-ohos/compat/makepad-markdown-widgets" }
+
+[patch."https://github.com/OctoSense-org/makepad"]
+makepad-script = { path = "../.sources/makepad-ohos/platform/script" }
+makepad-script-compute = { path = "../.sources/makepad-ohos/platform/script/compute" }
+makepad-widgets = { path = "../.sources/makepad-ohos/widgets" }
+makepad-code-editor = { path = "../.sources/makepad-ohos/code_editor" }
+makepad-app-module = { path = "../.sources/makepad-ohos/libs/app_module" }
+makepad-studio-protocol = { path = "../.sources/makepad-ohos/platform/studio" }
+makepad-network = { path = "../.sources/makepad-ohos/platform/network" }
+makepad-wm-api = { path = "../.sources/makepad-ohos/libs/wm_api" }
+makepad-ai-services = { path = "../.sources/makepad-ohos/libs/ai/services" }
+makepad-strict-json = { path = "../.sources/makepad-ohos/libs/strict_json" }
+makepad-markdown = { path = "../.sources/makepad-ohos/compat/makepad-markdown" }
+makepad-markdown-widgets = { path = "../.sources/makepad-ohos/compat/makepad-markdown-widgets" }
+
+[patch."https://github.com/kevinaboos/makepad"]
+makepad-apple-sys = { path = "../.sources/makepad-ohos/libs/apple_sys" }
+makepad-widgets = { path = "../.sources/makepad-ohos/widgets" }
+makepad-code-editor = { path = "../.sources/makepad-ohos/code_editor" }
+
+[patch."https://github.com/ZhangHanDong/makepad.git"]
+makepad-widgets = { path = "../.sources/makepad-ohos/widgets" }

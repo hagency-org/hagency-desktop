@@ -54,7 +54,9 @@ script_mod! {
         owner_host := OwnerDashboardHost {visible: false}
         mini_apps_panel := MiniAppsPanel {
             // A window's caption bar sits above the panel.
-            padding: Inset{top: 12 right: 20 bottom: 20 left: 20}
+            panel_chrome +: {
+                padding: Inset{top: 12 right: 20 bottom: 20 left: 20}
+            }
         }
         management_panel := HagencyPanel {visible: false}
         native_content := View {visible: false width: Fill height: Fill}

@@ -266,7 +266,8 @@ script_mod! {
                 }
             }
             editor_hint := Hint {visible: false margin: Inset{left: 16 right: 16}}
-            View {width: Fill height: 54 flow: Right padding: 8 spacing: 8
+            // The panel's RINX_PAGE surface continues through the bottom inset.
+            comment_bar := View {width: Fill height: 54 flow: Right padding: 8 spacing: 8
                 moments_comment := TextInput {width: Fill height: Fill empty_text: #(crate::i18n::tr("Comment")) i18n_empty_text: "Comment"}
                 moments_comment_send := RobrixPositiveIconButton {text: #(crate::i18n::tr("Send")) i18n_text: "Send" width: Fit{min: FitBound.Abs(60.0)} height: Fill padding: Inset{left: 14 right: 14 top: 0 bottom: 0} spacing: 0 icon_walk: Walk{width: 0 height: 0}}
             }
@@ -292,12 +293,15 @@ script_mod! {
                     }
                 }
             }
-            Hint {text: #(crate::i18n::tr("DM contacts who use Rinx and share this way join your audience automatically, and you join theirs. On by default; your Matrix profile shows that you share this way.")) i18n_text: "DM contacts who use Rinx and share this way join your audience automatically, and you join theirs. On by default; your Matrix profile shows that you share this way."}
-            Hint {text: #(crate::i18n::tr("One audience for all your posts. Viewers see each other's comments, likes and membership. Removing a viewer prevents future access after sync; it cannot recall content already received.")) i18n_text: "One audience for all your posts. Viewers see each other's comments, likes and membership. Removing a viewer prevents future access after sync; it cannot recall content already received."}
-            audience_name := Body {draw_text.color: mod.widgets.RINX_ACCENT}
-            setup_recovery := View {visible: false width: Fill height: Fit flow: Down spacing: 6
-                Hint {text: #(crate::i18n::tr("If earlier setup never completed, retry after reconnecting. Any duplicate timelines stay separate; their audiences will never be merged.")) i18n_text: "If earlier setup never completed, retry after reconnecting. Any duplicate timelines stay separate; their audiences will never be merged."}
-                moments_retry_setup := ActionButton {text: #(crate::i18n::tr("Retry timeline setup")) i18n_text: "Retry timeline setup"}
+            // Keep long audience notices from pushing the invitation field below the keyboard.
+            ScrollYView {width: Fill height: Fit{max: FitBound.Rel{base: Base.Full, factor: 0.4}} flow: Down spacing: 12
+                Hint {text: #(crate::i18n::tr("DM contacts who use Rinx and share this way join your audience automatically, and you join theirs. On by default; your Matrix profile shows that you share this way.")) i18n_text: "DM contacts who use Rinx and share this way join your audience automatically, and you join theirs. On by default; your Matrix profile shows that you share this way."}
+                Hint {text: #(crate::i18n::tr("One audience for all your posts. Viewers see each other's comments, likes and membership. Removing a viewer prevents future access after sync; it cannot recall content already received.")) i18n_text: "One audience for all your posts. Viewers see each other's comments, likes and membership. Removing a viewer prevents future access after sync; it cannot recall content already received."}
+                audience_name := Body {draw_text.color: mod.widgets.RINX_ACCENT}
+                setup_recovery := View {visible: false width: Fill height: Fit flow: Down spacing: 6
+                    Hint {text: #(crate::i18n::tr("If earlier setup never completed, retry after reconnecting. Any duplicate timelines stay separate; their audiences will never be merged.")) i18n_text: "If earlier setup never completed, retry after reconnecting. Any duplicate timelines stay separate; their audiences will never be merged."}
+                    moments_retry_setup := ActionButton {text: #(crate::i18n::tr("Retry timeline setup")) i18n_text: "Retry timeline setup"}
+                }
             }
             audience_list := PortalList {width: Fill height: Fill
                 Member := View {width: Fill height: Fit flow: Down padding: Inset{top: 8 bottom: 8} spacing: 5
@@ -344,6 +348,8 @@ pub struct MomentsPanel {
     source: ScriptObjectRef,
     #[deref]
     view: View,
+    #[rust]
+    compose_focus: crate::home::mobile::FormFocus,
     #[rust]
     owner: Option<OwnedUserId>,
     #[rust]
@@ -1649,6 +1655,7 @@ impl Widget for MomentsPanel {
                 Self::show_media(cx, &preview, asset, cache, true);
             }
         }
+        let walk = crate::home::mobile::modal_walk(cx, walk, self.view.layout.padding.bottom);
         while let Some(step) = self.view.draw_walk(cx, scope, walk).step() {
             let Some(mut list) = step.borrow_mut::<PortalList>() else {
                 continue;
@@ -1827,6 +1834,8 @@ impl Widget for MomentsPanel {
                 self.view.area().redraw(cx);
             }
         }
+        let compose = self.view(cx, ids!(compose_page));
+        self.compose_focus.reveal(cx, compose, &[id!(moments_body)]);
         DrawStep::done()
     }
 }
@@ -1963,6 +1972,67 @@ mod navigation_tests {
             content: super::super::model::post_content("Published text", &[]),
             edited: false,
         }
+    }
+
+    #[test]
+    fn moments_keyboard_keeps_header_and_comment_bar_inside_the_visible_window() {
+        use makepad_widgets::{event::Ease, makepad_draw::cx_draw::CxDraw};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let root = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.*
+                mod.widgets.KeyboardView {
+                    keyboard_resize: true
+                    modal := mod.widgets.Modal {
+                        content := mod.widgets.MomentsPanel {padding: Inset{top: 44 bottom: 34}}
+                    }
+                }
+            });
+            let root = WidgetRef::script_from_value(vm, value);
+            root.register_as_ui_root(vm);
+            assert!(vm.take_errors().is_empty());
+            root
+        });
+        let panel = root.widget(&cx, ids!(modal.content));
+        panel.borrow_mut::<MomentsPanel>().unwrap().page = Page::Details;
+        root.modal(&cx, ids!(modal)).open(&mut cx);
+        let size = dvec2(390.0, 844.0);
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
+        for height in [0.0, 310.0, 368.0, 0.0] {
+            let vk = if height > 0.0 {
+                VirtualKeyboardEvent::WillShow {time: 0.0, height, duration: 0.0, ease: Ease::Linear}
+            } else {
+                VirtualKeyboardEvent::WillHide {time: 0.0, height, duration: 0.0, ease: Ease::Linear}
+            };
+            root.handle_event(&mut cx, &Event::VirtualKeyboard(vk), &mut Scope::empty());
+            {
+                let event = DrawEvent {redraw_all: true, ..DrawEvent::default()};
+                let mut draw = CxDraw::new(&mut cx, &event);
+                let mut cx = Cx2d::new(&mut draw);
+                cx.begin_pass(&pass, None);
+                list.begin_always(&mut cx);
+                overlay.begin(&mut cx);
+                cx.begin_root_turtle(size, Layout::flow_overlay());
+                root.draw_all(&mut cx, &mut Scope::empty());
+                cx.end_pass_sized_turtle();
+                overlay.end(&mut cx);
+                list.end(&mut cx);
+                cx.end_pass(&pass);
+            }
+            let header = panel.widget(&cx, ids!(header)).area().rect(&cx);
+            let bar = panel.widget(&cx, ids!(comment_bar)).area().rect(&cx);
+            let bottom = size.y - height.max(34.0);
+            assert!((header.pos.y - 44.0).abs() < 0.5, "{header:?}");
+            assert!((bar.pos.y + bar.size.y - bottom).abs() < 0.5, "{bar:?} expected {bottom}");
+            assert!(bar.size.y >= 54.0 && header.size.y > 0.0);
+        }
+        root.modal(&cx, ids!(modal)).close(&mut cx);
     }
 
     #[test]

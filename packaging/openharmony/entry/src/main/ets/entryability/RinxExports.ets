@@ -1,6 +1,5 @@
-import common from '@ohos.app.ability.common';
-import picker from '@ohos.file.picker';
-import fs from '@ohos.file.fs';
+import { common } from '@kit.AbilityKit';
+import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import native from 'libmakepad.so';
 
 interface ExportRequest {
@@ -14,39 +13,58 @@ export class RinxExports {
   private busy: boolean = false;
   private active: string = '';
   private context: common.UIAbilityContext;
-  constructor(context: common.UIAbilityContext) { this.context = context; }
+
+  constructor(context: common.UIAbilityContext) {
+    this.context = context;
+  }
 
   start(): void {
-    if (this.timer !== -1) { return; }
-    this.timer = setInterval(() => { this.poll(); }, 250);
+    if (this.timer !== -1) {
+      return;
+    }
+    this.timer = setInterval(() => {
+      this.poll();
+    }, 250);
   }
 
   stop(): void {
-    if (this.timer !== -1) { clearInterval(this.timer); this.timer = -1; }
-    if (this.active !== '') { native.rinxFinishExport(this.active, -1); this.active = ''; }
+    if (this.timer !== -1) {
+      clearInterval(this.timer);
+      this.timer = -1;
+    }
+    if (this.active !== '') {
+      native.rinxFinishExport?.(this.active, -1);
+      this.active = '';
+    }
   }
 
   private async poll(): Promise<void> {
-    if (this.busy) { return; }
-    const spec: string = native.rinxTakeExport();
-    if (spec === '') { return; }
+    if (this.busy) {
+      return;
+    }
+    const spec: string = native.rinxTakeExport?.() ?? '';
+    if (spec === '') {
+      return;
+    }
     this.busy = true;
-    const request = JSON.parse(spec) as ExportRequest;
-    this.active = request.id;
+    let requestId = '';
     let status = -1;
     try {
+      const request = JSON.parse(spec) as ExportRequest;
+      requestId = request.id;
+      this.active = requestId;
       const dialog = new picker.DocumentViewPicker(this.context);
       const options = new picker.DocumentSaveOptions();
       options.newFileNames = [request.name];
       const uris = await dialog.save(options);
-      if (uris.length === 0) {
+      if (!uris || uris.length === 0 || !uris[0]) {
         status = 0;
-      } else if (native.rinxAuthorizeExport(request.id)) {
+      } else if (native.rinxAuthorizeExport?.(requestId)) {
         // No truncate flag: an account change before the Rust write must not
         // destroy an existing file selected in the provider.
         const file = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE);
         try {
-          status = native.rinxWriteExport(request.id, file.fd) ? 1 : -1;
+          status = native.rinxWriteExport?.(requestId, file.fd) ? 1 : -1;
         } finally {
           fs.closeSync(file);
         }
@@ -54,7 +72,9 @@ export class RinxExports {
     } catch (_) {
       status = -1;
     } finally {
-      native.rinxFinishExport(request.id, status);
+      if (requestId !== '') {
+        native.rinxFinishExport?.(requestId, status);
+      }
       this.active = '';
       this.busy = false;
     }

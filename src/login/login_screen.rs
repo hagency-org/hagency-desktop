@@ -26,7 +26,7 @@ script_mod! {
             color: COLOR_SECONDARY
         }
 
-        ScrollYView {
+        login_form := ScrollYView {
             width: Fill, height: Fill,
             flow: Down, // Required for vertical scrolling to work.
             align: Align{x: 0.5, y: 0.5}
@@ -377,7 +377,7 @@ pub struct LoginScreen {
     #[rust] recent_servers_dirty: bool,
     #[rust] recent_server_selected: String,
     #[rust] recent_server_prompt: String,
-
+    #[rust] form_focus: crate::home::mobile::FormFocus,
 }
 
 
@@ -437,6 +437,7 @@ impl LoginScreen {
 
 impl Widget for LoginScreen {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        super::ohos_bridge::process_incoming_open_urls();
         self.view.handle_event(cx, event, scope);
         self.match_event(cx, event);
     }
@@ -470,6 +471,11 @@ impl Widget for LoginScreen {
             self.focus_server = false;
             self.view.text_input(cx, ids!(homeserver_input)).set_key_focus(cx);
         }
+        let form = self.view.view(cx, ids!(login_form));
+        self.form_focus.reveal(cx, form, &[
+            id!(homeserver_input), id!(user_id_input), id!(password_input),
+            id!(registration_username), id!(registration_password), id!(registration_token),
+        ]);
         DrawStep::done()
     }
 }
@@ -903,6 +909,55 @@ mod browser_login_tests {
     }
 
     #[test]
+    fn mobile_keyboard_reveals_login_input_without_locking_manual_scroll() {
+        use super::*;
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let root = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, {mod.widgets.LoginScreen {}});
+            let root = WidgetRef::script_from_value(vm, value);
+            root.register_as_ui_root(vm);
+            root
+        });
+        root.borrow_mut::<LoginScreen>().unwrap().edit_server(&mut cx);
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
+        let mut draw = |cx: &mut Cx, height| {
+            let size = dvec2(375.0, height);
+            pass.set_size(cx, size);
+            let event = DrawEvent {redraw_all: true, ..DrawEvent::default()};
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx = Cx2d::new(&mut draw);
+            cx.begin_pass(&pass, None);
+            list.begin_always(&mut cx);
+            overlay.begin(&mut cx);
+            cx.begin_root_turtle(size, Layout::flow_overlay());
+            root.draw_all(&mut cx, &mut Scope::empty());
+            cx.end_pass_sized_turtle();
+            overlay.end(&mut cx);
+            list.end(&mut cx);
+            cx.end_pass(&pass);
+        };
+        draw(&mut cx, 812.0);
+        let server = root.text_input(&cx, ids!(homeserver_input));
+        let form = root.view(&cx, ids!(login_form));
+        cx.set_key_focus(server.area());
+        cx.action(LoginAction::None);
+        cx.handle_actions();
+        draw(&mut cx, 200.0);
+        draw(&mut cx, 200.0);
+        let field = server.area().rect(&cx);
+        assert!(field.size.y > 0.0 && field.pos.y >= 0.0 && field.pos.y + field.size.y <= 200.0, "{field:?}");
+        assert!(form.scroll_extent().unwrap().pos.y > 0.0);
+        form.set_scroll_pos(&mut cx, dvec2(0.0, 0.0));
+        draw(&mut cx, 200.0);
+        assert_eq!(form.scroll_extent().unwrap().pos.y, 0.0);
+    }
+
+    #[test]
     fn oauth_registration_button_follows_server_capability() {
         use super::*;
         let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -1061,5 +1116,67 @@ mod browser_login_tests {
             screen.handle_actions(&mut cx, &select);
             assert!(screen.view.button(&mut cx, ids!(continue_server_button)).borrow().unwrap().enabled());
         }
+    }
+
+    #[test]
+    fn login_screen_drains_ohos_bridge_on_signal_and_resets_on_cancel_sso() {
+        use super::*;
+        use crate::login::{homeserver, ohos_bridge};
+        let _bridge_serial = ohos_bridge::OHOS_BRIDGE_TEST_LOCK.blocking_lock();
+        ohos_bridge::reset_for_tests();
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut screen = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, {mod.widgets.LoginScreen {}});
+            let screen = LoginScreen::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            screen
+        });
+
+        // 1) Signal event drains queued HarmonyOS Want deep-link callbacks.
+        assert!(ohos_bridge::rinx_deliver_open_url(
+            "org.hagency.hagency:/oauth/callback?code=abc&state=xyz".into()
+        ));
+        assert_eq!(ohos_bridge::pending_incoming_open_url_count(), 1);
+        screen.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
+        assert_eq!(ohos_bridge::pending_incoming_open_url_count(), 0);
+
+        // 2) CancelSsoLogin -> LoginAction::Cancelled resets sso_pending/login_pending,
+        //    closes the status modal, and re-enables sign-in buttons.
+        screen.show_methods(
+            &mut cx,
+            LoginMethods {
+                homeserver: "https://hagency.meldry.com/".to_owned(),
+                password: false,
+                sso: false,
+                oauth: true,
+                oauth_aware_preferred: true,
+                browser_registration: true,
+                providers: Vec::new(),
+            },
+        );
+        screen.login_pending = true;
+        screen.sso_pending = true;
+        screen.show_status(&mut cx, "Continue in your browser", "Waiting…", "Cancel", true);
+        screen.sync_button_states(&mut cx);
+        assert!(screen.sso_pending);
+        assert!(screen.login_pending);
+        assert!(screen.view.modal(&mut cx, ids!(login_status_modal)).is_open());
+        assert!(!screen.view.button(&mut cx, ids!(browser_login_button)).borrow().unwrap().enabled());
+
+        let cancel_actions = cx.capture_actions(|cx| {
+            cx.action(LoginAction::SsoPending(false));
+            cx.action(LoginAction::Cancelled);
+        });
+        screen.handle_actions(&mut cx, &cancel_actions);
+        assert!(!screen.sso_pending);
+        assert!(!screen.login_pending);
+        assert!(!screen.view.modal(&mut cx, ids!(login_status_modal)).is_open());
+        assert!(screen.view.button(&mut cx, ids!(browser_login_button)).borrow().unwrap().enabled());
+        assert!(screen.view.button(&mut cx, ids!(register_option_button)).borrow().unwrap().enabled());
+        assert!(!homeserver::has_pending_mobile_oauth());
     }
 }

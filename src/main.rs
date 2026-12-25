@@ -13,7 +13,7 @@
 )]
 
 fn main() {
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
     {
         if let Some(result) = hagency::native_owner::run_guardian_if_requested() {
             if result.is_err() {
@@ -29,7 +29,7 @@ fn main() {
             std::process::exit(status);
         }
     }
-    #[cfg(feature = "onboarding-test-support")]
+    #[cfg(all(feature = "onboarding-test-support", not(target_env = "ohos")))]
     {
         let args: Vec<_> = std::env::args_os().collect();
         let roots: Vec<_> = args

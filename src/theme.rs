@@ -146,8 +146,15 @@ impl Selection {
 }
 
 fn platform_family(vm: &mut ScriptVm) -> DesktopStyle {
+    #[cfg(target_env = "ohos")]
+    {
+        let _ = vm;
+        return DesktopStyle::Android;
+    }
+    #[cfg(not(target_env = "ohos"))]
     match vm.cx().os_type() {
-        // JIT PORT: upstream makepad dropped OpenHarmony.
+        // OpenHarmony is matched by `#[cfg(target_env = "ohos")]` above so both
+        // host and ohos targets compile against the pinned makepad checkout.
         OsType::Android(_) => DesktopStyle::Android,
         OsType::Ios(_) => DesktopStyle::Ios,
         OsType::Windows => DesktopStyle::Windows,
@@ -769,5 +776,36 @@ pub(crate) mod tests {
             .unwrap(),
             Selection::default()
         );
+    }
+
+    #[test]
+    fn mobile_android_family_used_on_ohos_resolves_light_and_dark_roles() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        for (index, appearance) in [Appearance::Light, Appearance::Dark].into_iter().enumerate() {
+            cx.with_vm(|vm| {
+                let selection = Selection {
+                    appearance,
+                    accent: Accent::Teal,
+                };
+                let apply_family = |vm: &mut ScriptVm| {
+                    desktop_style::install(vm, selection.stylesheet(DesktopStyle::Android));
+                    vm.bx.captured_errors = Some(Vec::new());
+                    makepad_widgets::script_mod(vm);
+                    script_mod(vm);
+                    let errors = vm.take_errors();
+                    assert!(errors.is_empty(), "Android/OHOS theme registration failed: {errors:?}");
+                };
+                if index == 0 {
+                    apply_family(vm);
+                } else {
+                    vm.with_reload(apply_family);
+                }
+                let s = snapshot_for_vm(vm);
+                assert_ne!(s.page, s.surface);
+                assert_ne!(s.surface, s.field);
+                let is_dark = luminance(s.page) < 0.5;
+                assert_eq!(is_dark, appearance == Appearance::Dark);
+            });
+        }
     }
 }

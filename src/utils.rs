@@ -177,6 +177,19 @@ pub fn open_url_external(url: &str) {
         return;
     }
     log!("Opening URL \"{}\"", url);
+    #[cfg(target_env = "ohos")]
+    {
+        if !crate::login::ohos_bridge::rinx_request_open_url(url.to_owned()) {
+            error!("Failed to queue URL {:?} for OpenHarmony external open.", url);
+            enqueue_popup_notification(
+                crate::i18n::format("Could not open URL: {url}", &[("url", (url).to_string())]),
+                PopupKind::Error,
+                Some(6.0),
+            );
+        }
+        return;
+    }
+    #[cfg(not(target_env = "ohos"))]
     if let Err(e) = robius_open::Uri::new(url).open() {
         error!("Failed to open URL {:?}. Error: {:?}", url, e);
         enqueue_popup_notification(
