@@ -485,6 +485,11 @@ mod account_overlay {
                         content := RoomHistoryPanel {}
                     }
                 }
+                create_poll_slot := LazyModalSlot {
+                    template: Modal {
+                        content := CreatePollModal {}
+                    }
+                }
 
                 // Last, so it opens above the mini-app panel whose buttons open it.
                 create_agent_slot := LazyModalSlot {
@@ -1236,6 +1241,24 @@ impl MatchEvent for App {
                     self.ui.room_history_panel(cx, ids!(room_history_modal.content)).action(cx, modal, action);
                 }
             }
+            if let Some(action) = action.downcast_ref::<crate::home::create_poll_modal::CreatePollModalAction>() {
+                use crate::home::create_poll_modal::{CreatePollModalAction, CreatePollModalWidgetRefExt};
+                match action {
+                    CreatePollModalAction::Open(room_id) => {
+                        let modal = self.ensure_overlay_modal(cx, id!(create_poll_modal));
+                        self.ui.create_poll_modal(cx, ids!(create_poll_modal.content)).open_for_room(cx, room_id.clone());
+                        modal.open(cx);
+                    }
+                    CreatePollModalAction::Close => {
+                        if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(create_poll_modal)) {
+                            self.ui.create_poll_modal(cx, ids!(create_poll_modal.content)).reset_form(cx);
+                            modal.close(cx);
+                        }
+                    }
+                    CreatePollModalAction::None => {}
+                }
+                continue;
+            }
             if let Some(action) = action.downcast_ref::<ForwardAction>() {
                 if matches!(action, ForwardAction::Close) {
                     if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(forward_modal)) {
@@ -1861,6 +1884,7 @@ impl App {
             id if id == id!(agent_ops_modal) => Some(ids!(agent_ops_slot)),
             id if id == id!(moments_modal) => Some(ids!(moments_slot)),
             id if id == id!(room_history_modal) => Some(ids!(room_history_slot)),
+            id if id == id!(create_poll_modal) => Some(ids!(create_poll_slot)),
             id if id == id!(create_agent_modal) => Some(ids!(create_agent_slot)),
             _ => None,
         }
@@ -2062,6 +2086,11 @@ impl App {
             self.ui.modal(cx, id).close(cx);
         }
         if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(room_history_modal)) {
+            modal.close(cx);
+        }
+        if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(create_poll_modal)) {
+            use crate::home::create_poll_modal::CreatePollModalWidgetRefExt;
+            self.ui.create_poll_modal(cx, ids!(create_poll_modal.content)).reset_form(cx);
             modal.close(cx);
         }
         self.close_web_browser(cx);
@@ -4450,7 +4479,7 @@ mod back_navigation_tests {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut app = embedded_app(&mut cx);
 
-        // None of the 14 heavy overlay modals are instantiated on frame 0.
+        // None of the 15 heavy overlay modals are instantiated on frame 0.
         for modal_id in [
             id!(theme_studio_modal),
             id!(web_browser_modal),
@@ -4465,6 +4494,7 @@ mod back_navigation_tests {
             id!(agent_ops_modal),
             id!(moments_modal),
             id!(room_history_modal),
+            id!(create_poll_modal),
             id!(create_agent_modal),
         ] {
             assert!(

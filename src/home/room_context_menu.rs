@@ -2,12 +2,21 @@
 //! or long-presses on a room in the room list.
 
 use makepad_widgets::*;
-use matrix_sdk::{ruma::OwnedRoomId, notification_settings::RoomNotificationMode};
+use matrix_sdk::{ruma::{OwnedRoomId, RoomVersionId}, notification_settings::RoomNotificationMode};
 use super::rooms_list::RoomNotificationModeUpdated;
-use crate::{home::invite_modal::InviteModalAction, settings::app_preferences::preferred_receipt_type, shared::context_menu::{ContextMenuClosed, expected_menu_size}, sliding_sync::{MatrixRequest, submit_async_request}, utils::RoomNameId};
+use crate::{
+    home::invite_modal::InviteModalAction,
+    settings::app_preferences::preferred_receipt_type,
+    shared::{
+        context_menu::{ContextMenuClosed, expected_menu_size},
+        slash_commands::{RoomSlashCommand, execute_room_slash_command},
+    },
+    sliding_sync::{MatrixRequest, submit_async_request},
+    utils::RoomNameId,
+};
 
 /// Nothing here is conditionally shown, so keep these matching the DSL below.
-const NUM_BUTTONS: usize = 13;
+const NUM_BUTTONS: usize = 15;
 const NUM_DIVIDERS: usize = 3;
 
 script_mod! {
@@ -71,6 +80,16 @@ script_mod! {
                 text: #(crate::i18n::tr("Invite")) i18n_text: "Invite"
             }
 
+            toggle_direct_button := mod.widgets.ContextMenuButton {
+                draw_icon +: { svg: (ICON_PEOPLE) }
+                text: #(crate::i18n::tr("Convert to Direct Message")) i18n_text: "Convert to Direct Message"
+            }
+
+            upgrade_room_button := mod.widgets.ContextMenuButton {
+                draw_icon +: { svg: (ICON_TOMBSTONE) }
+                text: #(crate::i18n::tr("Upgrade Room Version…")) i18n_text: "Upgrade Room Version…"
+            }
+
             divider2 := mod.widgets.ContextMenuDivider { }
 
             diagnostics_button := mod.widgets.ContextMenuButton {
@@ -90,6 +109,10 @@ script_mod! {
             notify_mute := mod.widgets.ContextMenuButton {visible: false text: #(crate::i18n::tr("Mute Notifications")) i18n_text: "Mute Notifications"}
             notify_default := mod.widgets.ContextMenuButton {visible: false text: #(crate::i18n::tr("Use Account Defaults")) i18n_text: "Use Account Defaults"}
             notify_back := mod.widgets.ContextMenuButton {visible: false text: #(crate::i18n::tr("Back")) i18n_text: "Back"}
+
+            upgrade_v11 := mod.widgets.ContextMenuDangerButton {visible: false draw_icon.svg: (ICON_TOMBSTONE) text: #(crate::i18n::tr("Upgrade to Version 11")) i18n_text: "Upgrade to Version 11"}
+            upgrade_v12 := mod.widgets.ContextMenuDangerButton {visible: false draw_icon.svg: (ICON_TOMBSTONE) text: #(crate::i18n::tr("Upgrade to Version 12")) i18n_text: "Upgrade to Version 12"}
+            upgrade_back := mod.widgets.ContextMenuButton {visible: false text: #(crate::i18n::tr("Back")) i18n_text: "Back"}
         }
     }
 }
@@ -124,6 +147,8 @@ pub struct RoomContextMenu {
     #[rust] details: Option<RoomContextMenuDetails>,
     #[rust] focus_after_draw: bool,
     #[rust] showing_notification_choices: bool,
+    #[rust] showing_upgrade_choices: bool,
+    #[rust] is_direct: bool,
 }
 
 impl Widget for RoomContextMenu {
@@ -209,6 +234,23 @@ impl WidgetMatchEvent for RoomContextMenu {
             self.show_notification_choices(cx, false);
             return;
         }
+        for (id, version) in [
+            (ids!(upgrade_v11), RoomVersionId::V11),
+            (ids!(upgrade_v12), RoomVersionId::V12),
+        ] {
+            if self.button(cx, id).clicked(actions) {
+                execute_room_slash_command(
+                    details.room_name_id.room_id().clone(),
+                    RoomSlashCommand::UpgradeRoom(version),
+                );
+                self.close(cx);
+                return;
+            }
+        }
+        if self.button(cx, ids!(upgrade_back)).clicked(actions) {
+            self.show_upgrade_choices(cx, false);
+            return;
+        }
         
         if self.button(cx, ids!(mark_unread_button)).clicked(actions) {
             if details.has_unreads {
@@ -292,6 +334,19 @@ impl WidgetMatchEvent for RoomContextMenu {
             cx.action(InviteModalAction::Open(details.room_name_id.clone()));
             close_menu = true;
         }
+        else if self.button(cx, ids!(toggle_direct_button)).clicked(actions) {
+            let cmd = if self.is_direct {
+                RoomSlashCommand::ConvertToRoom
+            } else {
+                RoomSlashCommand::ConvertToDm
+            };
+            execute_room_slash_command(details.room_name_id.room_id().clone(), cmd);
+            close_menu = true;
+        }
+        else if self.button(cx, ids!(upgrade_room_button)).clicked(actions) {
+            self.show_upgrade_choices(cx, true);
+            return;
+        }
         else if self.button(cx, ids!(diagnostics_button)).clicked(actions) {
             submit_async_request(MatrixRequest::GetRoomDiagnostics {
                 room_id: details.room_name_id.room_id().clone(),
@@ -321,25 +376,80 @@ impl RoomContextMenu {
     }
 
     pub fn show(&mut self, cx: &mut Cx, details: RoomContextMenuDetails) -> DVec2 {
+        self.is_direct = if cx.has_global::<super::rooms_list::RoomsListRef>() {
+            cx.get_global::<super::rooms_list::RoomsListRef>()
+                .is_direct_room(details.room_name_id.room_id())
+                .unwrap_or(false)
+        } else {
+            false
+        };
         self.update_buttons(cx, &details);
         submit_async_request(MatrixRequest::GetRoomPowerLevels {room_id: details.room_name_id.room_id().clone()});
         self.details = Some(details);
+        self.showing_upgrade_choices = false;
         self.show_notification_choices(cx, false);
         self.visible = true;
         self.focus_after_draw = true;
         expected_menu_size(NUM_BUTTONS, NUM_DIVIDERS)
     }
 
+    fn set_main_items_visible(&mut self, cx: &mut Cx, visible: bool) {
+        for id in [ids!(hide_chat_button), ids!(delete_chat_button)] {
+            self.button(cx, id).set_visible(cx, visible);
+        }
+        for id in [
+            ids!(mark_unread_button),
+            ids!(favorite_button),
+            ids!(priority_button),
+            ids!(copy_link_button),
+            ids!(room_settings_button),
+            ids!(search_history_button),
+            ids!(shared_attachments_button),
+            ids!(notifications_button),
+            ids!(invite_button),
+            ids!(toggle_direct_button),
+            ids!(upgrade_room_button),
+            ids!(diagnostics_button),
+            ids!(leave_button),
+            ids!(divider1),
+            ids!(divider2),
+            ids!(divider3),
+        ] {
+            self.view.widget(cx, id).set_visible(cx, visible);
+        }
+    }
+
     fn show_notification_choices(&mut self, cx: &mut Cx, shown: bool) {
         self.showing_notification_choices = shown;
-        self.focus_after_draw = true;
-        for id in [ids!(hide_chat_button), ids!(delete_chat_button)] { self.button(cx, id).set_visible(cx, !shown); }
-        for id in [ids!(mark_unread_button), ids!(favorite_button), ids!(priority_button), ids!(copy_link_button),
-            ids!(room_settings_button), ids!(search_history_button), ids!(shared_attachments_button), ids!(notifications_button), ids!(invite_button), ids!(diagnostics_button), ids!(leave_button),
-            ids!(divider1), ids!(divider2), ids!(divider3)] {
-            self.view.widget(cx, id).set_visible(cx, !shown);
+        if shown {
+            self.showing_upgrade_choices = false;
         }
+        self.focus_after_draw = true;
+        self.set_main_items_visible(cx, !shown && !self.showing_upgrade_choices);
         for id in [ids!(notify_all), ids!(notify_mentions), ids!(notify_mute), ids!(notify_default), ids!(notify_back)] {
+            self.view.button(cx, id).set_visible(cx, shown);
+            self.view.button(cx, id).reset_hover(cx);
+        }
+        for id in [ids!(upgrade_v11), ids!(upgrade_v12), ids!(upgrade_back)] {
+            self.view.button(cx, id).set_visible(cx, self.showing_upgrade_choices);
+            self.view.button(cx, id).reset_hover(cx);
+        }
+        self.update_invite_visibility(cx);
+        self.redraw(cx);
+    }
+
+    fn show_upgrade_choices(&mut self, cx: &mut Cx, shown: bool) {
+        self.showing_upgrade_choices = shown;
+        if shown {
+            self.showing_notification_choices = false;
+        }
+        self.focus_after_draw = true;
+        self.set_main_items_visible(cx, !shown && !self.showing_notification_choices);
+        for id in [ids!(notify_all), ids!(notify_mentions), ids!(notify_mute), ids!(notify_default), ids!(notify_back)] {
+            self.view.button(cx, id).set_visible(cx, self.showing_notification_choices);
+            self.view.button(cx, id).reset_hover(cx);
+        }
+        for id in [ids!(upgrade_v11), ids!(upgrade_v12), ids!(upgrade_back)] {
             self.view.button(cx, id).set_visible(cx, shown);
             self.view.button(cx, id).reset_hover(cx);
         }
@@ -349,7 +459,8 @@ impl RoomContextMenu {
 
     fn update_invite_visibility(&mut self, cx: &mut Cx) {
         let allowed = self.details.as_ref().is_some_and(|details| details.can_invite);
-        self.button(cx, ids!(invite_button)).set_visible(cx, allowed && !self.showing_notification_choices);
+        let in_submenu = self.showing_notification_choices || self.showing_upgrade_choices;
+        self.button(cx, ids!(invite_button)).set_visible(cx, allowed && !in_submenu);
         self.redraw(cx);
     }
 
@@ -384,10 +495,19 @@ impl RoomContextMenu {
             priority_button.set_text(cx, crate::i18n::tr("Set Low Priority"));
         }
         
+        let toggle_direct_button = self.button(cx, ids!(toggle_direct_button));
+        if self.is_direct {
+            toggle_direct_button.set_text(cx, crate::i18n::tr("Convert to Regular Room"));
+        } else {
+            toggle_direct_button.set_text(cx, crate::i18n::tr("Convert to Direct Message"));
+        }
+
         // Reset hover states
         mark_unread_button.reset_hover(cx);
         favorite_button.reset_hover(cx);
         priority_button.reset_hover(cx);
+        toggle_direct_button.reset_hover(cx);
+        self.button(cx, ids!(upgrade_room_button)).reset_hover(cx);
         self.button(cx, ids!(copy_link_button)).reset_hover(cx);
         self.button(cx, ids!(room_settings_button)).reset_hover(cx);
         self.button(cx, ids!(notifications_button)).reset_hover(cx);
@@ -402,6 +522,8 @@ impl RoomContextMenu {
         self.visible = false;
         self.details = None;
         self.focus_after_draw = false;
+        self.showing_notification_choices = false;
+        self.showing_upgrade_choices = false;
         cx.revert_key_focus();
         cx.unblock_scrolling();
         cx.action(ContextMenuClosed);
@@ -488,6 +610,66 @@ mod invite_permission_tests {
             )),
             "clicking Settings must emit RoomContextMenuAction::OpenRoomSettings with the target room"
         );
+    }
+
+    #[test]
+    fn direct_toggle_label_and_upgrade_submenu_preserve_permissions() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut menu = cx.with_vm(|vm| {
+            crate::theme::tests::install(vm, crate::theme::Selection::default());
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, { mod.widgets.RoomContextMenu {} });
+            let menu = RoomContextMenu::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            menu
+        });
+
+        let details = RoomContextMenuDetails {
+            room_name_id: RoomNameId::empty(ruma::room_id!("!manage:test").to_owned()),
+            can_invite: false,
+            notification_mode: None,
+            is_favorite: false,
+            is_low_priority: false,
+            has_unreads: false,
+        };
+        menu.show(&mut cx, details.clone());
+        assert_eq!(
+            menu.button(&cx, ids!(toggle_direct_button)).text(),
+            crate::i18n::tr("Convert to Direct Message")
+        );
+
+        // When marked as DM, button label flips to "Convert to Regular Room".
+        menu.is_direct = true;
+        menu.update_buttons(&mut cx, &details);
+        assert_eq!(
+            menu.button(&cx, ids!(toggle_direct_button)).text(),
+            crate::i18n::tr("Convert to Regular Room")
+        );
+
+        // Clicking Upgrade Room Version opens confirmation submenu and hides main items.
+        let upgrade_uid = menu.button(&cx, ids!(upgrade_room_button)).widget_uid();
+        let click_upgrade = cx.capture_actions(|cx| {
+            cx.widget_action(upgrade_uid, ButtonAction::Clicked(KeyModifiers::default()));
+        });
+        menu.handle_actions(&mut cx, &click_upgrade, &mut Scope::empty());
+        assert!(menu.is_currently_shown(&mut cx));
+        assert!(menu.button(&cx, ids!(upgrade_v11)).visible());
+        assert!(menu.button(&cx, ids!(upgrade_v12)).visible());
+        assert!(menu.button(&cx, ids!(upgrade_back)).visible());
+        assert!(!menu.button(&cx, ids!(toggle_direct_button)).visible());
+        assert!(!menu.button(&cx, ids!(invite_button)).visible());
+
+        // Clicking Back restores main menu and keeps invite_button hidden since can_invite == false.
+        let back_uid = menu.button(&cx, ids!(upgrade_back)).widget_uid();
+        let click_back = cx.capture_actions(|cx| {
+            cx.widget_action(back_uid, ButtonAction::Clicked(KeyModifiers::default()));
+        });
+        menu.handle_actions(&mut cx, &click_back, &mut Scope::empty());
+        assert!(!menu.button(&cx, ids!(upgrade_v11)).visible());
+        assert!(menu.button(&cx, ids!(toggle_direct_button)).visible());
+        assert!(menu.button(&cx, ids!(upgrade_room_button)).visible());
+        assert!(!menu.button(&cx, ids!(invite_button)).visible());
     }
 }
 

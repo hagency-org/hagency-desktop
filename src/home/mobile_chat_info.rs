@@ -3,10 +3,12 @@
 use makepad_widgets::*;
 use crate::home::room_memory::panel::RoomMemoryPanelWidgetExt;
 use crate::home::room_skills::panel::RoomSkillsPanelWidgetExt;
+use rustc_hash::FxHashMap;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 use matrix_sdk::{
     notification_settings::RoomNotificationMode,
-    ruma::{events::{room::power_levels::RoomPowerLevels, StateEventType}, OwnedRoomId, OwnedUserId, UserId},
+    ruma::{events::{room::power_levels::RoomPowerLevels, StateEventType}, OwnedMxcUri, OwnedRoomId, OwnedUserId, UserId},
     RoomMemberships,
 };
 
@@ -30,204 +32,350 @@ use crate::{
 // the agent_picker_modal) belongs in add_agent_picker, split along that seam.
 pub(super) mod add_agent_picker;
 mod encryption;
+pub mod room_admin;
+// Mounted here so parallel Wave 1 work stays conflict-free without touching `src/home/mod.rs`.
+// Top-level Wave 1 integration can relocate these `pub mod` items into `src/home/mod.rs`.
+#[path = "pinned_messages_bar.rs"]
+pub mod pinned_messages_bar;
+#[path = "room_threads_panel.rs"]
+pub mod room_threads_panel;
 
-script_mod! {
-    use mod.prelude.widgets.*
-    use mod.widgets.*
+use self::room_threads_panel::RoomThreadsPanelWidgetExt;
 
-    let InfoMemberCell = NavigationBarButton {
-        width: 64 height: 84 flow: Down spacing: 2
-        padding: Inset{top: 4 bottom: 4 left: 2 right: 2}
-        align: Align{x: 0.5 y: 0.0}
-        draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_HOVER border_radius: 6}
-        face := View {width: 48 height: 46 flow: Overlay
-            photo := View {width: 40 height: 40 margin: Inset{left: 4 top: 6}
-                avatar := mod.widgets.MobileAvatar {width: 40 height: 40}
-            }
-            tile := RoundedView {visible: false width: 40 height: 40 margin: Inset{left: 4 top: 6}
-                flow: Overlay align: Align{x: 0.5 y: 0.5}
-                draw_bg +: {color: mod.widgets.RINX_SURFACE border_radius: 5.0 border_size: 1.0 border_color: mod.widgets.RINX_DISABLED}
-                SolidView {width: 16 height: 2 draw_bg +: {color: instance(mod.widgets.RINX_MUTED)}}
-                upright := SolidView {width: 2 height: 16 draw_bg +: {color: instance(mod.widgets.RINX_MUTED)}}
-            }
-            badge := RoundedView {visible: false width: 16 height: 16 align: Align{x: 0.5 y: 0.5}
-                draw_bg +: {color: mod.widgets.RINX_DANGER_FG border_radius: 8.0}
-                SolidView {width: 8 height: 2 draw_bg +: {color: instance(mod.widgets.RINX_ON_ACCENT)}}
-            }
-        }
-        name := Label {width: Fill height: Fit padding: 0 align: Align{x: 0.5} max_lines: 1 text_overflow: Ellipsis
-            draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}}
-        note := Label {width: Fill height: Fit padding: 0 align: Align{x: 0.5} max_lines: 1 text_overflow: Ellipsis
-            draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (8 * mod.widgets.RINX_TEXT_SCALE)}}}
-    }
+pub fn script_mod(vm: &mut ScriptVm) {
+    pinned_messages_bar::script_mod(vm);
+    room_threads_panel::script_mod(vm);
+    dsl::script_mod(vm);
+}
 
-    mod.widgets.MobileChatInfo = #(MobileChatInfo::register_widget(vm)) {
-        ..mod.widgets.SolidView
-        width: Fill height: Fill flow: Down
-        draw_bg +: {color: instance(mod.widgets.MOBILE_BG)}
-        summary := View {width: Fill height: Fit flow: Down
-            summary_details := View {width: Fill height: Fit flow: Down spacing: 8 padding: Inset{left: 16 right: 16 top: 16 bottom: 4}
-                summary_name := Label {width: Fill height: Fit max_lines: 2 text_overflow: Ellipsis
-                    draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold{font_size: (15 * mod.widgets.RINX_TEXT_SCALE)}}}
-                View {width: Fill height: 32 flow: Right spacing: 8 align: Align{y: 0.5}
-                    summary_count := Label {width: Fill height: Fit draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
-                    history_search := NavigationBarButton {width: 32 height: 32 padding: 7 tooltip_text: #(crate::i18n::tr("Search Chat History"))
-                        Icon {icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: ICON_SEARCH color: mod.widgets.RINX_MUTED}}}
-                    history_media := NavigationBarButton {width: 32 height: 32 padding: 7 tooltip_text: #(crate::i18n::tr("Shared Attachments"))
-                        Icon {icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: ICON_ADD_ATTACHMENT color: mod.widgets.RINX_MUTED}}}
+mod dsl {
+    use super::MobileChatInfo;
+    use makepad_widgets::*;
+
+    script_mod! {
+        use mod.prelude.widgets.*
+        use mod.widgets.*
+
+        let InfoMemberCell = NavigationBarButton {
+            width: 64 height: 84 flow: Down spacing: 2
+            padding: Inset{top: 4 bottom: 4 left: 2 right: 2}
+            align: Align{x: 0.5 y: 0.0}
+            draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_HOVER border_radius: 6}
+            face := View {width: 48 height: 46 flow: Overlay
+                photo := View {width: 40 height: 40 margin: Inset{left: 4 top: 6}
+                    avatar := mod.widgets.MobileAvatar {width: 40 height: 40}
+                }
+                tile := RoundedView {visible: false width: 40 height: 40 margin: Inset{left: 4 top: 6}
+                    flow: Overlay align: Align{x: 0.5 y: 0.5}
+                    draw_bg +: {color: mod.widgets.RINX_SURFACE border_radius: 5.0 border_size: 1.0 border_color: mod.widgets.RINX_DISABLED}
+                    SolidView {width: 16 height: 2 draw_bg +: {color: instance(mod.widgets.RINX_MUTED)}}
+                    upright := SolidView {width: 2 height: 16 draw_bg +: {color: instance(mod.widgets.RINX_MUTED)}}
+                }
+                badge := RoundedView {visible: false width: 16 height: 16 align: Align{x: 0.5 y: 0.5}
+                    draw_bg +: {color: mod.widgets.RINX_DANGER_FG border_radius: 8.0}
+                    SolidView {width: 8 height: 2 draw_bg +: {color: instance(mod.widgets.RINX_ON_ACCENT)}}
                 }
             }
+            name := Label {width: Fill height: Fit padding: 0 align: Align{x: 0.5} max_lines: 1 text_overflow: Ellipsis
+                draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}}
+            note := Label {width: Fill height: Fit padding: 0 align: Align{x: 0.5} max_lines: 1 text_overflow: Ellipsis
+                draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (8 * mod.widgets.RINX_TEXT_SCALE)}}}
         }
-        status := Label {
-            width: Fill height: Fit margin: 16
-            flow: Flow.Right{wrap: true}
-            draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}
-        }
-        retry := RobrixNeutralIconButton {visible: false text: #(crate::i18n::tr("Retry")) i18n_text: "Retry" height: 44 margin: 12}
-        rename_panel := View {visible: false width: Fill height: Fit flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 12} spacing: 10
-            rename_back := RinxBackButton {}
-            Label {width: Fill height: Fit text: #(crate::i18n::tr("Room name")) i18n_text: "Room name"
-                draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
-            rename_input := RinxInput {width: Fill height: (44 * mod.widgets.RINX_TEXT_SCALE) padding: Inset{left: 12 right: 12 top: 10 bottom: 10}
-                draw_bg +: {border_size: 0 border_radius: 5} draw_text.text_style.font_size: (12 * mod.widgets.RINX_TEXT_SCALE)
-                empty_text: #(crate::i18n::tr("Room name")) i18n_empty_text: "Room name"}
-            rename_status := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: mod.widgets.RINX_MUTED}
-            rename_save := RobrixPositiveIconButton {text: #(crate::i18n::tr("Save")) i18n_text: "Save" width: Fill height: 40 padding: 10 icon_walk: Walk{width: 0 height: 0}}
-        }
-        nick_panel := View {visible: false width: Fill height: Fit flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 12} spacing: 10
-            nick_back := RinxBackButton {}
-            Label {width: Fill height: Fit text: #(crate::i18n::tr("My nickname in this room")) i18n_text: "My nickname in this room"
-                draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
-            Label {width: Fill height: Fit flow: Flow.Right{wrap: true}
-                text: #(crate::i18n::tr("Only this room shows this name. Leave it empty to use your account's name."))
-                i18n_text: "Only this room shows this name. Leave it empty to use your account's name."
-                draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular{font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}}
-            nick_input := RinxInput {width: Fill height: (44 * mod.widgets.RINX_TEXT_SCALE) padding: Inset{left: 12 right: 12 top: 10 bottom: 10}
-                draw_bg +: {border_size: 0 border_radius: 5} draw_text.text_style.font_size: (12 * mod.widgets.RINX_TEXT_SCALE)
-                empty_text: #(crate::i18n::tr("Nickname")) i18n_empty_text: "Nickname"}
-            nick_status := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: mod.widgets.RINX_MUTED}
-            nick_save := RobrixPositiveIconButton {text: #(crate::i18n::tr("Save")) i18n_text: "Save" width: Fill height: 40 padding: 10 icon_walk: Walk{width: 0 height: 0}}
-        }
-        services_panel := View {visible: false width: Fill height: Fit flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 12} spacing: 10
-            services_back := RinxBackButton {}
-            Label {width: Fill height: Fit text: #(crate::i18n::tr("Room Agent services")) i18n_text: "Room Agent services"
-                draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
-            Label {width: Fill height: Fit flow: Flow.Right{wrap: true}
-                text: #(crate::i18n::tr("Only your Agents connected to this Room are shown. Service settings apply to the selected Agent across its connected Rooms."))
-                i18n_text: "Only your Agents connected to this Room are shown. Service settings apply to the selected Agent across its connected Rooms."
-                draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular{font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}}
-            services_status := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: mod.widgets.RINX_MUTED}
-            room_services := RobrixSettingsDropDown {width: Fill height: 40 margin: 0 labels: ["Choose an Agent"]
-                popup_menu_position: PopupMenuPosition.BelowInput
-                popup_menu: RobrixSettingsPopupMenu {width: 256 menu_item: RobrixSettingsPopupMenuItem {height: 36}}}
-            View {width: Fill height: 36 flow: Right spacing: 8
-                configure_service := RobrixNeutralIconButton {text: #(crate::i18n::tr("Open Service")) i18n_text: "Open Service" height: 36 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} width: Fill icon_walk: Walk{width: 0 height: 0}}
-                refresh_services := RobrixNeutralIconButton {text: #(crate::i18n::tr("Refresh")) i18n_text: "Refresh" height: 36 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} icon_walk: Walk{width: 0 height: 0}}
+
+        mod.widgets.MobileChatInfo = #(MobileChatInfo::register_widget(vm)) {
+            ..mod.widgets.SolidView
+            width: Fill height: Fill flow: Down
+            draw_bg +: {color: instance(mod.widgets.MOBILE_BG)}
+            summary := View {width: Fill height: Fit flow: Down
+                summary_details := View {width: Fill height: Fit flow: Down spacing: 8 padding: Inset{left: 16 right: 16 top: 16 bottom: 4}
+                    summary_name := Label {width: Fill height: Fit max_lines: 2 text_overflow: Ellipsis
+                        draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold{font_size: (15 * mod.widgets.RINX_TEXT_SCALE)}}}
+                    View {width: Fill height: 32 flow: Right spacing: 8 align: Align{y: 0.5}
+                        summary_count := Label {width: Fill height: Fit draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
+                        history_search := NavigationBarButton {width: 32 height: 32 padding: 7 tooltip_text: #(crate::i18n::tr("Search Chat History"))
+                            Icon {icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: ICON_SEARCH color: mod.widgets.RINX_MUTED}}}
+                        history_media := NavigationBarButton {width: 32 height: 32 padding: 7 tooltip_text: #(crate::i18n::tr("Shared Attachments"))
+                            Icon {icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: ICON_ADD_ATTACHMENT color: mod.widgets.RINX_MUTED}}}
+                    }
+                }
             }
-        }
-        memory_view := View {visible: false width: Fill height: Fill flow: Down
-            View {width: Fill height: Fit padding: Inset{left: 16 right: 16 top: 12 bottom: 4}
-                memory_back := RinxBackButton {}
+            status := Label {
+                width: Fill height: Fit margin: 16
+                flow: Flow.Right{wrap: true}
+                draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}
             }
-            memory_panel := mod.widgets.RoomMemoryPanel {visible: true}
-        }
-        skills_view := View {visible: false width: Fill height: Fill flow: Down
-            View {width: Fill height: Fit padding: Inset{left: 16 right: 16 top: 12 bottom: 4}
-                skills_back := RinxBackButton {}
+            retry := RobrixNeutralIconButton {visible: false text: #(crate::i18n::tr("Retry")) i18n_text: "Retry" height: 44 margin: 12}
+            rename_panel := View {visible: false width: Fill height: Fit flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 12} spacing: 10
+                rename_back := RinxBackButton {}
+                Label {width: Fill height: Fit text: #(crate::i18n::tr("Room name")) i18n_text: "Room name"
+                    draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
+                rename_input := RinxInput {width: Fill height: (44 * mod.widgets.RINX_TEXT_SCALE) padding: Inset{left: 12 right: 12 top: 10 bottom: 10}
+                    draw_bg +: {border_size: 0 border_radius: 5} draw_text.text_style.font_size: (12 * mod.widgets.RINX_TEXT_SCALE)
+                    empty_text: #(crate::i18n::tr("Room name")) i18n_empty_text: "Room name"}
+                rename_status := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: mod.widgets.RINX_MUTED}
+                rename_save := RobrixPositiveIconButton {text: #(crate::i18n::tr("Save")) i18n_text: "Save" width: Fill height: 40 padding: 10 icon_walk: Walk{width: 0 height: 0}}
             }
-            skills_panel := mod.widgets.RoomSkillsPanel {visible: true}
-        }
-        information_list := View {width: Fill height: Fill
-            list := PortalList {
-                width: Fill height: Fill flow: Down
-                MemberRow := mod.widgets.MobileSection {
-                    flow: Right padding: Inset{left: 12 right: 12}
-                    c0 := InfoMemberCell {} c1 := InfoMemberCell {} c2 := InfoMemberCell {}
-                    c3 := InfoMemberCell {} c4 := InfoMemberCell {} c5 := InfoMemberCell {}
+            topic_panel := View {visible: false width: Fill height: Fit flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 12} spacing: 10
+                topic_back := RinxBackButton {}
+                topic_panel_title := Label {width: Fill height: Fit text: #(crate::i18n::tr("Topic")) i18n_text: "Topic"
+                    draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
+                topic_input := RinxInput {width: Fill height: (88 * mod.widgets.RINX_TEXT_SCALE) padding: Inset{left: 12 right: 12 top: 10 bottom: 10}
+                    is_multiline: true
+                    draw_bg +: {border_size: 0 border_radius: 5} draw_text.text_style.font_size: (12 * mod.widgets.RINX_TEXT_SCALE)
+                    empty_text: #(crate::i18n::tr("Topic")) i18n_empty_text: "Topic"}
+                topic_status := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: mod.widgets.RINX_MUTED}
+                topic_save := RobrixPositiveIconButton {text: #(crate::i18n::tr("Save")) i18n_text: "Save" width: Fill height: 40 padding: 10 icon_walk: Walk{width: 0 height: 0}}
+            }
+            avatar_panel := View {visible: false width: Fill height: Fit flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 12} spacing: 10
+                avatar_back := RinxBackButton {}
+                avatar_panel_title := Label {width: Fill height: Fit text: "Room photo"
+                    draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
+                View {width: Fill height: Fit align: Align{x: 0.5 y: 0.5} padding: Inset{top: 6 bottom: 6}
+                    room_avatar_preview := mod.widgets.MobileAvatar {width: 72 height: 72}
                 }
-                AddChoice := mod.widgets.MobileSection {
-                    flow: Right spacing: 6 padding: Inset{left: 12 right: 12 top: 4 bottom: 10}
-                    invite_people := RobrixNeutralIconButton {text: #(crate::i18n::tr("Invite people")) i18n_text: "Invite people" width: Fill height: 32 padding: 6 spacing: 5
-                        icon_walk: Walk{width: 14 height: 14} draw_icon.svg: ICON_ADD_USER}
-                    invite_my_agent := RobrixNeutralIconButton {text: #(crate::i18n::tr("Add agent")) i18n_text: "Add agent" width: Fill height: 32 padding: 6 spacing: 5
-                        icon_walk: Walk{width: 14 height: 14} draw_icon.svg: ICON_ROBOT}
-                }
-                Gap := View {width: Fill height: 8}
-                Encryption := mod.widgets.MobileSection {
-                    flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 12} spacing: 6
-                    explanation := Label {width: Fill height: Fit flow: Flow.Right{wrap: true}
-                        draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
-                    enable := RobrixNeutralIconButton {width: Fill height: 34}
-                    confirm := RobrixNeutralIconButton {width: Fill height: 34}
-                    cancel := RobrixNeutralIconButton {width: Fill height: 34}
-                    check := RobrixNeutralIconButton {width: Fill height: 34}
-                }
-                Topic := mod.widgets.MobileSection {
-                    padding: Inset{left: 20 right: 20 top: 12 bottom: 12} spacing: 6 margin: 0
-                    Label {width: Fill text: #(crate::i18n::tr("Topic")) i18n_text: "Topic"
-                        draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular{font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}}
-                    topic := Label {width: Fill height: Fit flow: Flow.Right{wrap: true}
-                        draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
-                }
-                Back := mod.widgets.MobileSection {
-                    padding: Inset{left: 16 right: 16 top: 8 bottom: 8}
-                    row := RinxBackButton {}
-                }
-                Action := mod.widgets.MobileSection {
-                    row := NavigationBarButton {
-                        width: Fill height: 56 flow: Right spacing: 10
-                        padding: Inset{left: 20 right: 20} align: Align{y: 0.5}
-                        draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_HOVER border_radius: 0}
-                        title := Label {
-                            width: Fill max_lines: 1 text_overflow: Ellipsis
-                            draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: (12.5 * mod.widgets.RINX_TEXT_SCALE)}}
-                        }
-                        value := Label {
-                            max_lines: 1
-                            draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}
-                        }
-                        chevron := View {width: Fit height: Fit
-                            Icon {
-                                icon_walk: Walk{width: 8 height: 13}
-                                draw_icon +: {color: mod.widgets.RINX_DISABLED svg: ICON_CHEVRON_RIGHT}
+                avatar_status := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: mod.widgets.RINX_MUTED}
+                avatar_upload := RobrixPositiveIconButton {text: "Upload photo" width: Fill height: 40 padding: 10 icon_walk: Walk{width: 14 height: 14} draw_icon.svg: ICON_UPLOAD}
+                avatar_remove := RobrixNegativeIconButton {visible: false text: "Remove photo" width: Fill height: 38 padding: 10 icon_walk: Walk{width: 0 height: 0}}
+            }
+            access_panel := View {visible: false width: Fill height: Fit flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 12} spacing: 10
+                access_back := RinxBackButton {}
+                access_panel_title := Label {width: Fill height: Fit text: "Access & History"
+                    draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
+                join_rule_title := Label {width: Fill height: Fit text: "Join rules"
+                    draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_bold{font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)}}}
+                join_rule_dropdown := RobrixSettingsDropDown {width: Fill height: 40 margin: 0 labels: ["Invite only", "Knock (request to join)", "Public"]
+                    popup_menu_position: PopupMenuPosition.BelowInput
+                    popup_menu: RobrixSettingsPopupMenu {width: 248 menu_item: RobrixSettingsPopupMenuItem {height: 36}}}
+                join_rule_save := RobrixPositiveIconButton {text: "Save join rule" width: Fill height: 36 padding: 8 icon_walk: Walk{width: 0 height: 0}}
+                history_title := Label {width: Fill height: Fit text: "History visibility"
+                    draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_bold{font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)}}}
+                history_visibility_dropdown := RobrixSettingsDropDown {width: Fill height: 40 margin: 0 labels: ["Shared (all members)", "Since invited", "Since joined", "World readable (public)"]
+                    popup_menu_position: PopupMenuPosition.BelowInput
+                    popup_menu: RobrixSettingsPopupMenu {width: 248 menu_item: RobrixSettingsPopupMenuItem {height: 36}}}
+                history_visibility_save := RobrixPositiveIconButton {text: "Save history visibility" width: Fill height: 36 padding: 8 icon_walk: Walk{width: 0 height: 0}}
+                access_status := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: mod.widgets.RINX_MUTED}
+            }
+            roles_panel := View {visible: false width: Fill height: Fill flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 12} spacing: 8
+                roles_back := RinxBackButton {}
+                roles_panel_title := Label {width: Fill height: Fit text: "Roles & Permissions"
+                    draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
+                roles_status := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: mod.widgets.RINX_MUTED}
+                roles_list := PortalList {
+                    width: Fill height: Fill flow: Down
+                    RoleItem := mod.widgets.MobileSection {
+                        row := NavigationBarButton {
+                            width: Fill height: 48 flow: Right spacing: 8
+                            padding: Inset{left: 12 right: 12} align: Align{y: 0.5}
+                            draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_HOVER border_radius: 0}
+                            member_name := Label {
+                                width: Fill max_lines: 1 text_overflow: Ellipsis
+                                draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular{font_size: (11.5 * mod.widgets.RINX_TEXT_SCALE)}}
+                            }
+                            role_badge := Label {
+                                width: Fit max_lines: 1
+                                draw_text +: {color: mod.widgets.RINX_ACCENT text_style: theme.font_bold{font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}
                             }
                         }
+                        mod.widgets.MobileDivider {margin: Inset{left: 12}}
                     }
-                    mod.widgets.MobileDivider {margin: Inset{left: 20}}
+                    Filler := View {width: Fill height: 24}
                 }
-                Filler := View {height: 100 width: Fill}
+                role_editor := RoundedView {visible: false width: Fill height: Fit flow: Down spacing: 8
+                    padding: Inset{left: 12 right: 12 top: 10 bottom: 10}
+                    draw_bg +: {color: mod.widgets.RINX_SURFACE border_radius: 6.0 border_size: 1.0 border_color: mod.widgets.RINX_BORDER}
+                    role_target_label := Label {width: Fill height: Fit max_lines: 1 text_overflow: Ellipsis
+                        draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
+                    View {width: Fill height: Fit flow: Right spacing: 6
+                        role_preset_admin := RobrixNeutralIconButton {width: Fill height: 30 padding: 4 icon_walk: Walk{width: 0 height: 0} text: "Admin (100)"}
+                        role_preset_mod := RobrixNeutralIconButton {width: Fill height: 30 padding: 4 icon_walk: Walk{width: 0 height: 0} text: "Mod (50)"}
+                        role_preset_default := RobrixNeutralIconButton {width: Fill height: 30 padding: 4 icon_walk: Walk{width: 0 height: 0} text: "Member (0)"}
+                    }
+                    View {width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
+                        role_custom_input := RinxInput {width: Fill height: 34 padding: Inset{left: 8 right: 8 top: 6 bottom: 6}
+                            draw_bg +: {border_size: 0 border_radius: 4} draw_text.text_style.font_size: (11 * mod.widgets.RINX_TEXT_SCALE)
+                            empty_text: "Custom level (0-100)"}
+                        role_custom_apply := RobrixPositiveIconButton {width: Fit height: 34 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} icon_walk: Walk{width: 0 height: 0} text: "Apply"}
+                    }
+                }
             }
-        }
-        agent_picker_modal := Modal {
-            content := SmallModal {
-                width: Fill { max: 480 }
-                title := ModalTitle {text: #(crate::i18n::tr("Add agent")) i18n_text: "Add agent"}
-                agent_room := ModalBody {margin: Inset{bottom: 12}}
-                my_agents := RobrixSettingsDropDown {width: Fill height: 40 margin: 0 labels: ["Choose my Agent"]
-                    draw_bg.border_radius: 4
+            knocks_panel := View {visible: false width: Fill height: Fill flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 12} spacing: 8
+                knocks_back := RinxBackButton {}
+                knocks_panel_title := Label {width: Fill height: Fit text: "Pending Join Requests"
+                    draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
+                knocks_status := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: mod.widgets.RINX_MUTED}
+                knocks_list := PortalList {
+                    width: Fill height: Fill flow: Down
+                    KnockItem := mod.widgets.MobileSection {
+                        flow: Down padding: Inset{left: 12 right: 12 top: 10 bottom: 10} spacing: 6
+                        knock_name := Label {width: Fill height: Fit max_lines: 1 text_overflow: Ellipsis
+                            draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold{font_size: (11.5 * mod.widgets.RINX_TEXT_SCALE)}}}
+                        knock_user_id := Label {width: Fill height: Fit max_lines: 1 text_overflow: Ellipsis
+                            draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular{font_size: (9.5 * mod.widgets.RINX_TEXT_SCALE)}}}
+                        knock_reason := Label {visible: false width: Fill height: Fit flow: Flow.Right{wrap: true}
+                            draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular{font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)}}}
+                        View {width: Fill height: Fit flow: Right spacing: 8
+                            knock_approve := RobrixPositiveIconButton {width: Fill height: 32 padding: 6 icon_walk: Walk{width: 12 height: 12} draw_icon.svg: ICON_CHECKMARK text: "Approve"}
+                            knock_reject := RobrixNegativeIconButton {width: Fill height: 32 padding: 6 icon_walk: Walk{width: 12 height: 12} draw_icon.svg: ICON_CLOSE text: "Reject"}
+                        }
+                        mod.widgets.MobileDivider {margin: Inset{left: 0 top: 4}}
+                    }
+                    Filler := View {width: Fill height: 24}
+                }
+            }
+            nick_panel := View {visible: false width: Fill height: Fit flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 12} spacing: 10
+                nick_back := RinxBackButton {}
+                Label {width: Fill height: Fit text: #(crate::i18n::tr("My nickname in this room")) i18n_text: "My nickname in this room"
+                    draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
+                Label {width: Fill height: Fit flow: Flow.Right{wrap: true}
+                    text: #(crate::i18n::tr("Only this room shows this name. Leave it empty to use your account's name."))
+                    i18n_text: "Only this room shows this name. Leave it empty to use your account's name."
+                    draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular{font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}}
+                nick_input := RinxInput {width: Fill height: (44 * mod.widgets.RINX_TEXT_SCALE) padding: Inset{left: 12 right: 12 top: 10 bottom: 10}
+                    draw_bg +: {border_size: 0 border_radius: 5} draw_text.text_style.font_size: (12 * mod.widgets.RINX_TEXT_SCALE)
+                    empty_text: #(crate::i18n::tr("Nickname")) i18n_empty_text: "Nickname"}
+                nick_status := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: mod.widgets.RINX_MUTED}
+                nick_save := RobrixPositiveIconButton {text: #(crate::i18n::tr("Save")) i18n_text: "Save" width: Fill height: 40 padding: 10 icon_walk: Walk{width: 0 height: 0}}
+            }
+            services_panel := View {visible: false width: Fill height: Fit flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 12} spacing: 10
+                services_back := RinxBackButton {}
+                Label {width: Fill height: Fit text: #(crate::i18n::tr("Room Agent services")) i18n_text: "Room Agent services"
+                    draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
+                Label {width: Fill height: Fit flow: Flow.Right{wrap: true}
+                    text: #(crate::i18n::tr("Only your Agents connected to this Room are shown. Service settings apply to the selected Agent across its connected Rooms."))
+                    i18n_text: "Only your Agents connected to this Room are shown. Service settings apply to the selected Agent across its connected Rooms."
+                    draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular{font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}}
+                services_status := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: mod.widgets.RINX_MUTED}
+                room_services := RobrixSettingsDropDown {width: Fill height: 40 margin: 0 labels: ["Choose an Agent"]
                     popup_menu_position: PopupMenuPosition.BelowInput
-                    draw_text.text_style: theme.font_regular{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}
-                    popup_max_height: 288.0
+                    popup_menu: RobrixSettingsPopupMenu {width: 256 menu_item: RobrixSettingsPopupMenuItem {height: 36}}}
+                View {width: Fill height: 36 flow: Right spacing: 8
+                    configure_service := RobrixNeutralIconButton {text: #(crate::i18n::tr("Open Service")) i18n_text: "Open Service" height: 36 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} width: Fill icon_walk: Walk{width: 0 height: 0}}
+                    refresh_services := RobrixNeutralIconButton {text: #(crate::i18n::tr("Refresh")) i18n_text: "Refresh" height: 36 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} icon_walk: Walk{width: 0 height: 0}}
                 }
-                ModalBody {margin: Inset{top: 12}
-                    text: #(crate::i18n::tr("Only available Agents are listed. If a pool Agent is missing, check its resource authorization in Agent → My Agents."))
-                    i18n_text: "Only available Agents are listed. If a pool Agent is missing, check its resource authorization in Agent → My Agents."
-                    draw_text.color: mod.widgets.RINX_MUTED
+            }
+            memory_view := View {visible: false width: Fill height: Fill flow: Down
+                View {width: Fill height: Fit padding: Inset{left: 16 right: 16 top: 12 bottom: 4}
+                    memory_back := RinxBackButton {}
                 }
-                buttons_view := ModalButtonsRow {
-                    close_agent_picker := RinxModalNeutralButton {
-                        width: Fit{min: FitBound.Abs(108.0)}
-                        text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"
-                        draw_icon.svg: ICON_FORBIDDEN
+                memory_panel := mod.widgets.RoomMemoryPanel {visible: true}
+            }
+            skills_view := View {visible: false width: Fill height: Fill flow: Down
+                View {width: Fill height: Fit padding: Inset{left: 16 right: 16 top: 12 bottom: 4}
+                    skills_back := RinxBackButton {}
+                }
+                skills_panel := mod.widgets.RoomSkillsPanel {visible: true}
+            }
+            threads_view := View {visible: false width: Fill height: Fill flow: Down
+                View {width: Fill height: Fit padding: Inset{left: 16 right: 16 top: 12 bottom: 4}
+                    threads_back := RinxBackButton {}
+                }
+                threads_panel := mod.widgets.RoomThreadsPanel {visible: true}
+            }
+            information_list := View {width: Fill height: Fill
+                list := PortalList {
+                    width: Fill height: Fill flow: Down
+                    MemberRow := mod.widgets.MobileSection {
+                        flow: Right padding: Inset{left: 12 right: 12}
+                        c0 := InfoMemberCell {} c1 := InfoMemberCell {} c2 := InfoMemberCell {}
+                        c3 := InfoMemberCell {} c4 := InfoMemberCell {} c5 := InfoMemberCell {}
                     }
-                    invite_selected_agent := RinxModalPositiveButton {
-                        width: Fit{min: FitBound.Abs(108.0)}
-                        text: #(crate::i18n::tr("Add agent")) i18n_text: "Add agent"
-                        draw_icon.svg: ICON_ROBOT
+                    AddChoice := mod.widgets.MobileSection {
+                        flow: Right spacing: 6 padding: Inset{left: 12 right: 12 top: 4 bottom: 10}
+                        invite_people := RobrixNeutralIconButton {text: #(crate::i18n::tr("Invite people")) i18n_text: "Invite people" width: Fill height: 32 padding: 6 spacing: 5
+                            icon_walk: Walk{width: 14 height: 14} draw_icon.svg: ICON_ADD_USER}
+                        invite_my_agent := RobrixNeutralIconButton {text: #(crate::i18n::tr("Add agent")) i18n_text: "Add agent" width: Fill height: 32 padding: 6 spacing: 5
+                            icon_walk: Walk{width: 14 height: 14} draw_icon.svg: ICON_ROBOT}
                     }
+                    Gap := View {width: Fill height: 8}
+                    Encryption := mod.widgets.MobileSection {
+                        flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 12} spacing: 6
+                        explanation := Label {width: Fill height: Fit flow: Flow.Right{wrap: true}
+                            draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
+                        enable := RobrixNeutralIconButton {width: Fill height: 34}
+                        confirm := RobrixNeutralIconButton {width: Fill height: 34}
+                        cancel := RobrixNeutralIconButton {width: Fill height: 34}
+                        check := RobrixNeutralIconButton {width: Fill height: 34}
+                    }
+                    Topic := mod.widgets.MobileSection {
+                        row := NavigationBarButton {
+                            width: Fill height: Fit flow: Down
+                            padding: Inset{left: 20 right: 20 top: 12 bottom: 12} spacing: 6 margin: 0
+                            draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_HOVER border_radius: 0}
+                            View {width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
+                                Label {width: Fill text: #(crate::i18n::tr("Topic")) i18n_text: "Topic"
+                                    draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular{font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}}
+                                topic_chevron := View {visible: false width: Fit height: Fit
+                                    Icon {
+                                        icon_walk: Walk{width: 8 height: 13}
+                                        draw_icon +: {color: mod.widgets.RINX_DISABLED svg: ICON_CHEVRON_RIGHT}
+                                    }
+                                }
+                            }
+                            topic := Label {width: Fill height: Fit flow: Flow.Right{wrap: true}
+                                draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
+                        }
+                        mod.widgets.MobileDivider {margin: Inset{left: 20}}
+                    }
+                    Back := mod.widgets.MobileSection {
+                        padding: Inset{left: 16 right: 16 top: 8 bottom: 8}
+                        row := RinxBackButton {}
+                    }
+                    Action := mod.widgets.MobileSection {
+                        row := NavigationBarButton {
+                            width: Fill height: 56 flow: Right spacing: 10
+                            padding: Inset{left: 20 right: 20} align: Align{y: 0.5}
+                            draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_HOVER border_radius: 0}
+                            title := Label {
+                                width: Fill max_lines: 1 text_overflow: Ellipsis
+                                draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: (12.5 * mod.widgets.RINX_TEXT_SCALE)}}
+                            }
+                            value := Label {
+                                max_lines: 1
+                                draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}
+                            }
+                            chevron := View {width: Fit height: Fit
+                                Icon {
+                                    icon_walk: Walk{width: 8 height: 13}
+                                    draw_icon +: {color: mod.widgets.RINX_DISABLED svg: ICON_CHEVRON_RIGHT}
+                                }
+                            }
+                        }
+                        mod.widgets.MobileDivider {margin: Inset{left: 20}}
+                    }
+                    Filler := View {height: 100 width: Fill}
                 }
-                agent_status := ModalBody {}
-                resume_agent_requests := RobrixNeutralIconButton {visible: false text: #(crate::i18n::tr("Resume original request in Agents")) i18n_text: "Resume original request in Agents" height: 40 margin: Inset{top: 12} icon_walk: Walk{width: 0 height: 0}}
+            }
+            agent_picker_modal := Modal {
+                content := SmallModal {
+                    width: Fill { max: 480 }
+                    title := ModalTitle {text: #(crate::i18n::tr("Add agent")) i18n_text: "Add agent"}
+                    agent_room := ModalBody {margin: Inset{bottom: 12}}
+                    my_agents := RobrixSettingsDropDown {width: Fill height: 40 margin: 0 labels: ["Choose my Agent"]
+                        draw_bg.border_radius: 4
+                        popup_menu_position: PopupMenuPosition.BelowInput
+                        draw_text.text_style: theme.font_regular{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}
+                        popup_max_height: 288.0
+                    }
+                    ModalBody {margin: Inset{top: 12}
+                        text: #(crate::i18n::tr("Only available Agents are listed. If a pool Agent is missing, check its resource authorization in Agent → My Agents."))
+                        i18n_text: "Only available Agents are listed. If a pool Agent is missing, check its resource authorization in Agent → My Agents."
+                        draw_text.color: mod.widgets.RINX_MUTED
+                    }
+                    buttons_view := ModalButtonsRow {
+                        close_agent_picker := RinxModalNeutralButton {
+                            width: Fit{min: FitBound.Abs(108.0)}
+                            text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"
+                            draw_icon.svg: ICON_FORBIDDEN
+                        }
+                        invite_selected_agent := RinxModalPositiveButton {
+                            width: Fit{min: FitBound.Abs(108.0)}
+                            text: #(crate::i18n::tr("Add agent")) i18n_text: "Add agent"
+                            draw_icon.svg: ICON_ROBOT
+                        }
+                    }
+                    agent_status := ModalBody {}
+                    resume_agent_requests := RobrixNeutralIconButton {visible: false text: #(crate::i18n::tr("Resume original request in Agents")) i18n_text: "Resume original request in Agents" height: 40 margin: Inset{top: 12} icon_walk: Walk{width: 0 height: 0}}
+                }
             }
         }
     }
@@ -267,13 +415,29 @@ enum CellTarget { Member(UserProfile), Add, Remove }
 enum InfoRow {
     /// A row of the member grid, by the position of its first cell.
     Members(usize),
-    AddChoice, Gap, Name, Topic, Notifications, Nickname, Memory, Skills, Mode(usize), Back, AgentServices, Encryption, Filler,
+    AddChoice,
+    Gap,
+    Name,
+    Topic,
+    Notifications,
+    Nickname,
+    Memory,
+    Skills,
+    Mode(usize),
+    Back,
+    AgentServices,
+    RoomAvatar,
+    RoomAccess,
+    MemberRoles,
+    KnockRequests,
+    Threads,
+    Encryption,
+    Filler,
 }
 
 /// The one page of room information, top to bottom: the member grid, which ends in the tile
 /// that adds and, for a viewer who may remove members, the tile that removes; then the
-/// room's name, its topic when it has one, and its settings: notifications, the viewer's
-/// nickname in the room and, for a viewer with an Agent of their own in the room, that Agent.
+/// room's name, its topic when it has one (or can be edited), and its settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InfoPage {
     members: usize,
@@ -282,12 +446,16 @@ struct InfoPage {
     columns: usize,
     /// Whether the choice between inviting a person and adding an Agent is open.
     adding: bool,
-    /// Whether the room has a topic to show.
+    /// Whether the room has a topic to show (or the viewer may add one).
     topic: bool,
     /// Whether the notification modes are listed in place of the settings.
     choosing: bool,
     /// Whether one of the members is an Agent of the viewer's own.
     agents: bool,
+    /// Whether room administration rows (avatar, access/history, roles, threads) are active.
+    room_admin: bool,
+    /// Whether pending knock join requests exist for this room.
+    knock_requests: bool,
 }
 impl InfoPage {
     fn cells(&self) -> usize {
@@ -302,9 +470,20 @@ impl InfoPage {
     fn grid_rows(&self) -> usize {
         self.cells().div_ceil(self.columns.max(1))
     }
+    fn admin_rows(&self) -> usize {
+        if self.room_admin {
+            4 + usize::from(self.knock_requests)
+        } else {
+            0
+        }
+    }
     fn rows(&self) -> usize {
         self.grid_rows() + usize::from(self.adding) + 2 + usize::from(self.topic)
-            + if self.choosing {5} else {5 + usize::from(self.agents)}
+            + if self.choosing {
+                5
+            } else {
+                5 + usize::from(self.agents) + self.admin_rows()
+            }
     }
     fn row(&self, index: usize) -> InfoRow {
         let grid = self.grid_rows();
@@ -323,18 +502,39 @@ impl InfoPage {
             if index == 0 {return InfoRow::Topic;}
             index -= 1;
         }
-        match (index, self.choosing) {
-            (0..=3, true) => InfoRow::Mode(index),
-            (4, true) => InfoRow::Back,
-            (0, false) => InfoRow::Notifications,
-            (1, false) => InfoRow::Nickname,
-            (2, false) => InfoRow::Memory,
-            (3, false) => InfoRow::Skills,
-            (4, false) if self.agents => InfoRow::AgentServices,
-            (4, false) => InfoRow::Encryption,
-            (5, false) if self.agents => InfoRow::Encryption,
-            _ => InfoRow::Filler,
+        if self.choosing {
+            return match index {
+                0..=3 => InfoRow::Mode(index),
+                4 => InfoRow::Back,
+                _ => InfoRow::Filler,
+            };
         }
+        match index {
+            0 => return InfoRow::Notifications,
+            1 => return InfoRow::Nickname,
+            2 => return InfoRow::Memory,
+            3 => return InfoRow::Skills,
+            _ => index -= 4,
+        }
+        if self.agents {
+            if index == 0 {return InfoRow::AgentServices;}
+            index -= 1;
+        }
+        if self.room_admin {
+            match index {
+                0 => return InfoRow::RoomAvatar,
+                1 => return InfoRow::RoomAccess,
+                2 => return InfoRow::MemberRoles,
+                _ => index -= 3,
+            }
+            if self.knock_requests {
+                if index == 0 {return InfoRow::KnockRequests;}
+                index -= 1;
+            }
+            if index == 0 {return InfoRow::Threads;}
+            index -= 1;
+        }
+        if index == 0 { InfoRow::Encryption } else { InfoRow::Filler }
     }
 }
 
@@ -423,9 +623,118 @@ fn member_count(data: &ChatInfoData) -> String {
         format!("{joined} · {}", crate::i18n::format("{0} invited", &[("0", invited.to_string())]))
     }
 }
+/// Maximum number of rooms retained in the optimistic Stale-While-Revalidate cache.
+const MAX_CACHED_ROOMS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AccountCachePin {
+    owner: OwnedUserId,
+    origin: String,
+    epoch: u64,
+}
+
+#[derive(Clone, Debug)]
+struct CachedChatInfo {
+    data: ChatInfoData,
+    admin: Option<room_admin::RoomAdminData>,
+}
+
+#[derive(Default)]
+struct SharedChatInfoCache {
+    pin: Option<AccountCachePin>,
+    rooms: FxHashMap<OwnedRoomId, CachedChatInfo>,
+}
+
+fn shared_chat_info_cache() -> &'static Mutex<SharedChatInfoCache> {
+    static CACHE: OnceLock<Mutex<SharedChatInfoCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(SharedChatInfoCache::default()))
+}
+
+fn clear_shared_chat_info_cache() {
+    if let Ok(mut guard) = shared_chat_info_cache().lock() {
+        guard.pin = None;
+        guard.rooms.clear();
+    }
+}
+
+fn lookup_shared_chat_info(pin: &AccountCachePin, room_id: &OwnedRoomId) -> Option<CachedChatInfo> {
+    let mut guard = shared_chat_info_cache().lock().ok()?;
+    if guard.pin.as_ref() != Some(pin) {
+        guard.pin = Some(pin.clone());
+        guard.rooms.clear();
+        return None;
+    }
+    guard.rooms.get(room_id).cloned()
+}
+
+fn store_shared_chat_info(pin: &AccountCachePin, room_id: OwnedRoomId, entry: CachedChatInfo) {
+    if let Ok(mut guard) = shared_chat_info_cache().lock() {
+        if guard.pin.as_ref() != Some(pin) {
+            guard.pin = Some(pin.clone());
+            guard.rooms.clear();
+        }
+        if guard.rooms.len() >= MAX_CACHED_ROOMS && !guard.rooms.contains_key(&room_id) {
+            if let Some(evict) = guard.rooms.keys().next().cloned() {
+                guard.rooms.remove(&evict);
+            }
+        }
+        guard.rooms.insert(room_id, entry);
+    }
+}
+
+fn avatar_state_uri(state: &AvatarState) -> Option<&matrix_sdk::ruma::MxcUri> {
+    match state {
+        AvatarState::Known(Some(uri)) => Some(uri.as_ref()),
+        AvatarState::Loaded(img) => Some(img.uri.as_ref()),
+        _ => None,
+    }
+}
+
+/// Structural equality check for diff-only UI refresh after background SWR revalidation.
+fn chat_info_data_eq(a: &ChatInfoData, b: &ChatInfoData) -> bool {
+    a.room.room_id() == b.room.room_id()
+        && a.room.display() == b.room.display()
+        && a.can_invite == b.can_invite
+        && a.can_add_agent == b.can_add_agent
+        && a.topic == b.topic
+        && a.can_rename == b.can_rename
+        && a.mode == b.mode
+        && a.banned_members == b.banned_members
+        && a.removable == b.removable
+        && a.invited == b.invited
+        && a.members.len() == b.members.len()
+        && a.members.iter().zip(b.members.iter()).all(|(x, y)| {
+            x.user_id == y.user_id
+                && x.username == y.username
+                && avatar_state_uri(&x.avatar_state) == avatar_state_uri(&y.avatar_state)
+        })
+}
+
+/// Precomputes lowercase sort keys once (Schwartzian transform) to avoid O(N log N) allocations.
+fn sort_members_fast(members: &mut Vec<UserProfile>, service_last: bool) {
+    let mut keyed: Vec<(bool, String, usize)> = members
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            (
+                service_last && p.user_id.localpart() == "_hagency_service",
+                p.displayable_name().to_lowercase(),
+                idx,
+            )
+        })
+        .collect();
+    keyed.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| members[a.2].user_id.as_str().cmp(members[b.2].user_id.as_str()))
+    });
+    let mut slots: Vec<Option<UserProfile>> = members.drain(..).map(Some).collect();
+    members.extend(keyed.into_iter().filter_map(|(_, _, idx)| slots[idx].take()));
+}
+
 fn group_members(members: &mut Vec<UserProfile>, owners: &HashMap<OwnedUserId, OwnedUserId>) -> HashSet<OwnedUserId> {
     // The Hagency service takes no part in the room's talk: it comes after everyone else.
-    members.sort_by_key(|p| (p.user_id.localpart() == "_hagency_service", p.displayable_name().to_lowercase(), p.user_id.clone()));
+    sort_members_fast(members, true);
     let present: HashSet<_> = members.iter().map(|p|p.user_id.clone()).collect();
     let grouped: HashSet<_> = members.iter().filter(|p|p.user_id.localpart() != "_hagency_service" && owners.get(&p.user_id).is_some_and(|owner| present.contains(owner) && !owners.contains_key(owner) && owner.localpart() != "_hagency_service" && *owner != p.user_id)).map(|p|p.user_id.clone()).collect();
     let mut ordered = Vec::with_capacity(members.len());
@@ -547,7 +856,78 @@ struct ChatInfoLoaded {
     epoch: u64,
     room_id: OwnedRoomId,
     request: u64,
+    is_local_snapshot: bool,
+    admin: Option<room_admin::RoomAdminData>,
     result: Result<ChatInfoData, String>,
+}
+
+#[derive(Debug)]
+struct TopicUpdated {
+    owner: OwnedUserId,
+    origin: String,
+    epoch: u64,
+    room_id: OwnedRoomId,
+    request: u64,
+    result: Result<String, String>,
+}
+
+#[derive(Debug)]
+struct RoomAvatarFilePicked {
+    owner: OwnedUserId,
+    origin: String,
+    epoch: u64,
+    room_id: OwnedRoomId,
+    request: u64,
+    result: Result<(String, String, Vec<u8>), String>,
+}
+
+#[derive(Debug)]
+struct RoomAvatarUpdated {
+    owner: OwnedUserId,
+    origin: String,
+    epoch: u64,
+    room_id: OwnedRoomId,
+    request: u64,
+    result: Result<Option<OwnedMxcUri>, String>,
+}
+
+#[derive(Debug)]
+enum AccessUpdateKind {
+    JoinRule(room_admin::RoomJoinRuleOption),
+    HistoryVisibility(room_admin::RoomHistoryVisibilityOption),
+}
+
+#[derive(Debug)]
+struct RoomAccessUpdated {
+    owner: OwnedUserId,
+    origin: String,
+    epoch: u64,
+    room_id: OwnedRoomId,
+    request: u64,
+    result: Result<AccessUpdateKind, String>,
+}
+
+#[derive(Debug)]
+struct MemberRoleUpdated {
+    owner: OwnedUserId,
+    origin: String,
+    epoch: u64,
+    room_id: OwnedRoomId,
+    request: u64,
+    target_user_id: OwnedUserId,
+    result: Result<i64, String>,
+}
+
+#[derive(Debug)]
+struct KnockDecisionCompleted {
+    owner: OwnedUserId,
+    origin: String,
+    epoch: u64,
+    room_id: OwnedRoomId,
+    request: u64,
+    user_id: OwnedUserId,
+    approved: bool,
+    result: Result<(), String>,
 }
 
 #[derive(Debug)]
@@ -632,6 +1012,16 @@ pub struct MobileChatInfo {
     #[rust] load_timer: Timer,
     #[rust]
     data: Option<ChatInfoData>,
+    #[rust]
+    admin_data: Option<room_admin::RoomAdminData>,
+    /// Optimistic Stale-While-Revalidate cache of recently opened rooms (cleared on account change).
+    #[rust]
+    info_cache: FxHashMap<OwnedRoomId, CachedChatInfo>,
+    #[rust]
+    cache_pin: Option<AccountCachePin>,
+    #[cfg(test)]
+    #[rust]
+    diff_skips: usize,
     #[rust] member_owners: HashMap<OwnedUserId, OwnedUserId>,
     #[rust]
     status: String,
@@ -647,6 +1037,30 @@ pub struct MobileChatInfo {
     #[rust] renaming: bool,
     #[rust] rename_busy: bool,
     #[rust] rename_request: u64,
+    /// Room topic editor sub-panel state.
+    #[rust] editing_topic: bool,
+    #[rust] topic_busy: bool,
+    #[rust] topic_request: u64,
+    /// Room avatar upload/removal sub-panel state.
+    #[rust] editing_avatar: bool,
+    #[rust] avatar_busy: bool,
+    #[rust] avatar_request: u64,
+    #[rust] room_avatar_state: AvatarState,
+    /// Room join rules & history visibility sub-panel state.
+    #[rust] editing_access: bool,
+    #[rust] access_busy: bool,
+    #[rust] access_request: u64,
+    /// Member roles & power levels sub-panel state.
+    #[rust] editing_roles: bool,
+    #[rust] roles_busy: bool,
+    #[rust] roles_request: u64,
+    #[rust] selected_role_user: Option<OwnedUserId>,
+    /// Knock requests approval queue sub-panel state.
+    #[rust] managing_knocks: bool,
+    #[rust] knocks_busy: bool,
+    #[rust] knocks_request: u64,
+    /// All room threads sub-panel state.
+    #[rust] threads_open: bool,
     /// Whether the page is replaced by the field that changes the viewer's nickname in the room.
     #[rust] nicknaming: bool,
     #[rust] nick_busy: bool,
@@ -978,27 +1392,881 @@ impl MobileChatInfo {
             }
         }
     }
+    fn close_subpanels(&mut self) {
+        self.renaming = false;
+        self.nicknaming = false;
+        self.editing_topic = false;
+        self.editing_avatar = false;
+        self.editing_access = false;
+        self.editing_roles = false;
+        self.managing_knocks = false;
+        self.services_open = false;
+        self.memory_open = false;
+        self.skills_open = false;
+        self.threads_open = false;
+        self.selected_role_user = None;
+    }
+
+    fn any_subpanel_open(&self) -> bool {
+        self.renaming
+            || self.nicknaming
+            || self.editing_topic
+            || self.editing_avatar
+            || self.editing_access
+            || self.editing_roles
+            || self.managing_knocks
+            || self.services_open
+            || self.memory_open
+            || self.skills_open
+            || self.threads_open
+    }
+
+    fn current_cache_pin(&self) -> Option<AccountCachePin> {
+        Some(AccountCachePin {
+            owner: self.owner.clone()?,
+            origin: self.origin.clone(),
+            epoch: self.epoch,
+        })
+    }
+
+    fn clear_account_cache(&mut self) {
+        self.info_cache.clear();
+        self.cache_pin = None;
+        clear_shared_chat_info_cache();
+    }
+
+    fn cache_current_snapshot(&mut self) {
+        let (Some(pin), Some(data)) = (self.current_cache_pin(), self.data.clone()) else {
+            return;
+        };
+        let room_id = data.room.room_id().clone();
+        if self.cache_pin.as_ref() != Some(&pin) {
+            self.info_cache.clear();
+            self.cache_pin = Some(pin.clone());
+        }
+        if self.info_cache.len() >= MAX_CACHED_ROOMS && !self.info_cache.contains_key(&room_id) {
+            if let Some(evict) = self.info_cache.keys().next().cloned() {
+                self.info_cache.remove(&evict);
+            }
+        }
+        let entry = CachedChatInfo {
+            data,
+            admin: self.admin_data.clone(),
+        };
+        self.info_cache.insert(room_id.clone(), entry.clone());
+        store_shared_chat_info(&pin, room_id, entry);
+    }
+
+    fn lookup_cached_room(
+        &mut self,
+        pin: &AccountCachePin,
+        room_id: &OwnedRoomId,
+    ) -> Option<CachedChatInfo> {
+        if self.cache_pin.as_ref() != Some(pin) {
+            self.info_cache.clear();
+            self.cache_pin = Some(pin.clone());
+        }
+        if let Some(hit) = self.info_cache.get(room_id).cloned() {
+            return Some(hit);
+        }
+        let shared = lookup_shared_chat_info(pin, room_id)?;
+        self.info_cache.insert(room_id.clone(), shared.clone());
+        Some(shared)
+    }
+
+    fn can_edit_topic(&self) -> bool {
+        self.admin_data
+            .as_ref()
+            .is_some_and(|a| a.permissions.can_edit_topic)
+    }
+
+    /// Opens the room topic editor (`m.room.topic`) when permitted, or informs read-only viewers.
+    fn tap_topic(&mut self, cx: &mut Cx) {
+        let Some(data) = self.data.as_ref() else { return };
+        if !self.can_edit_topic() {
+            enqueue_popup_notification(
+                room_admin::bilingual(
+                    "Only room administrators can edit the topic.",
+                    "只有房间管理员可以编辑房间简介。",
+                )
+                .to_owned(),
+                PopupKind::Info,
+                Some(4.0),
+            );
+            return;
+        }
+        let topic = data.topic.clone();
+        self.close_subpanels();
+        self.editing_topic = true;
+        self.topic_busy = false;
+        self.adding = false;
+        self.removing = false;
+        self.view.text_input(cx, ids!(topic_input)).set_text(cx, &topic);
+        self.focus_input = Some(live_id!(topic_input));
+        let mut status = self.view.label(cx, ids!(topic_status));
+        status.set_text(cx, "");
+        script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_MUTED}});
+    }
+
+    fn save_topic(&mut self, cx: &mut Cx) {
+        if self.topic_busy || !self.can_edit_topic() {
+            return;
+        }
+        let Some(data) = self.data.as_ref() else { return };
+        let topic = self.view.text_input(cx, ids!(topic_input)).text().trim().to_owned();
+        if topic == data.topic.trim() {
+            self.editing_topic = false;
+            self.view.redraw(cx);
+            return;
+        }
+        let room_id = data.room.room_id().clone();
+        if !self.pin_is_current() {
+            return;
+        }
+        let (Some(owner), Some(client)) = (self.owner.clone(), get_client()) else { return };
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let request = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.topic_request = request;
+        self.topic_busy = true;
+        self.view.label(cx, ids!(topic_status)).set_text(cx, crate::i18n::tr("Saving…"));
+        let origin = self.origin.clone();
+        let epoch = self.epoch;
+        spawn_async_task(async move {
+            let result = tokio::time::timeout(INFO_TIMEOUT, async {
+                let room = client
+                    .get_room(&room_id)
+                    .ok_or_else(|| crate::i18n::tr("This chat is no longer available.").to_owned())?;
+                room_admin::update_room_topic(&room, &topic).await
+            })
+            .await
+            .unwrap_or_else(|_| Err(crate::i18n::tr("The chat information request timed out.").into()));
+            Cx::post_action(TopicUpdated {
+                owner,
+                origin,
+                epoch,
+                room_id,
+                request,
+                result,
+            });
+        });
+        self.view.redraw(cx);
+    }
+
+    fn topic_response_matches(&self, updated: &TopicUpdated) -> bool {
+        self.owner.as_ref() == Some(&updated.owner)
+            && self.origin == updated.origin
+            && self.epoch == updated.epoch
+            && self.topic_request == updated.request
+            && self.room.as_ref().is_some_and(|r| r.room_id() == &updated.room_id)
+    }
+
+    fn finish_topic(&mut self, cx: &mut Cx, updated: &TopicUpdated) {
+        self.topic_busy = false;
+        match &updated.result {
+            Ok(topic) => {
+                if let Some(data) = self.data.as_mut() {
+                    data.topic = topic.clone();
+                }
+                self.cache_current_snapshot();
+                self.editing_topic = false;
+            }
+            Err(error) => {
+                let mut status = self.view.label(cx, ids!(topic_status));
+                status.set_text(
+                    cx,
+                    &format!(
+                        "{}: {error}",
+                        room_admin::bilingual("Could not update topic", "更新房间简介失败")
+                    ),
+                );
+                script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_DANGER_FG}});
+            }
+        }
+        self.view.redraw(cx);
+    }
+
+    fn open_avatar_panel(&mut self, cx: &mut Cx) {
+        let Some(admin) = self.admin_data.as_ref() else { return };
+        let avatar_url = admin.avatar_url.clone();
+        let can_edit = admin.permissions.can_edit_avatar;
+        self.close_subpanels();
+        self.editing_avatar = true;
+        self.avatar_busy = false;
+        self.adding = false;
+        self.removing = false;
+        self.room_avatar_state = AvatarState::Known(avatar_url);
+        let mut status = self.view.label(cx, ids!(avatar_status));
+        status.set_text(
+            cx,
+            if can_edit {
+                ""
+            } else {
+                room_admin::bilingual(
+                    "Only room administrators can change the room photo.",
+                    "只有房间管理员可以更换房间头像。",
+                )
+            },
+        );
+        script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_MUTED}});
+    }
+
+    fn pick_room_avatar(&mut self, cx: &mut Cx) {
+        if self.avatar_busy || !self.admin_data.as_ref().is_some_and(|a| a.permissions.can_edit_avatar) {
+            return;
+        }
+        if !self.pin_is_current() {
+            return;
+        }
+        let (Some(owner), Some(room)) = (self.owner.clone(), self.room.clone()) else { return };
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let request = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.avatar_request = request;
+        let origin = self.origin.clone();
+        let epoch = self.epoch;
+        let room_id = room.room_id().clone();
+        let launch = robius_file_picker::FileDialog::new()
+            .add_filter("Images", crate::utils::AVATAR_IMAGE_EXTENSIONS)
+            .set_media_representation(robius_file_picker::MediaRepresentation::Compatible)
+            .pick_image(move |picked| {
+                let result = match picked {
+                    Ok(Some(file)) => {
+                        let name = file.file_name().unwrap_or("avatar.png").to_owned();
+                        let mime = file
+                            .mime_type()
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| {
+                                mime_guess::from_path(&name)
+                                    .first_or_octet_stream()
+                                    .essence_str()
+                                    .to_owned()
+                            });
+                        file.read_bytes()
+                            .map(|bytes| (name, mime, bytes))
+                            .map_err(|e| e.to_string())
+                    }
+                    Ok(None) => return,
+                    Err(e) => Err(e.to_string()),
+                };
+                Cx::post_action(RoomAvatarFilePicked {
+                    owner,
+                    origin,
+                    epoch,
+                    room_id,
+                    request,
+                    result,
+                });
+            });
+        if let Err(err) = launch {
+            let mut status = self.view.label(cx, ids!(avatar_status));
+            status.set_text(cx, &err.to_string());
+            script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_DANGER_FG}});
+            self.view.redraw(cx);
+        }
+    }
+
+    fn upload_picked_avatar(&mut self, cx: &mut Cx, picked: &RoomAvatarFilePicked) {
+        if self.owner.as_ref() != Some(&picked.owner)
+            || self.origin != picked.origin
+            || self.epoch != picked.epoch
+            || self.avatar_request != picked.request
+            || !self.room.as_ref().is_some_and(|r| r.room_id() == &picked.room_id)
+        {
+            return;
+        }
+        let (name, mime_str, bytes) = match &picked.result {
+            Ok(v) => v.clone(),
+            Err(err) => {
+                let mut status = self.view.label(cx, ids!(avatar_status));
+                status.set_text(cx, err);
+                script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_DANGER_FG}});
+                self.view.redraw(cx);
+                return;
+            }
+        };
+        let mime = match room_admin::validate_room_avatar_bytes(&name, &mime_str, &bytes) {
+            Ok(m) => m,
+            Err(err) => {
+                let mut status = self.view.label(cx, ids!(avatar_status));
+                status.set_text(cx, &err);
+                script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_DANGER_FG}});
+                self.view.redraw(cx);
+                return;
+            }
+        };
+        let Some(client) = get_client() else { return };
+        self.avatar_busy = true;
+        let mut status = self.view.label(cx, ids!(avatar_status));
+        status.set_text(cx, room_admin::bilingual("Uploading photo…", "正在上传房间头像…"));
+        script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_MUTED}});
+        let owner = picked.owner.clone();
+        let origin = picked.origin.clone();
+        let epoch = picked.epoch;
+        let room_id = picked.room_id.clone();
+        let request = picked.request;
+        spawn_async_task(async move {
+            let result = tokio::time::timeout(INFO_TIMEOUT, async {
+                let room = client
+                    .get_room(&room_id)
+                    .ok_or_else(|| crate::i18n::tr("This chat is no longer available.").to_owned())?;
+                room_admin::upload_and_set_room_avatar(&room, &mime, bytes)
+                    .await
+                    .map(Some)
+            })
+            .await
+            .unwrap_or_else(|_| Err(crate::i18n::tr("The chat information request timed out.").into()));
+            Cx::post_action(RoomAvatarUpdated {
+                owner,
+                origin,
+                epoch,
+                room_id,
+                request,
+                result,
+            });
+        });
+        self.view.redraw(cx);
+    }
+
+    fn remove_room_avatar(&mut self, cx: &mut Cx) {
+        if self.avatar_busy
+            || !self.admin_data.as_ref().is_some_and(|a| a.permissions.can_edit_avatar)
+            || !self.pin_is_current()
+        {
+            return;
+        }
+        let (Some(owner), Some(room), Some(client)) =
+            (self.owner.clone(), self.room.clone(), get_client())
+        else {
+            return;
+        };
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let request = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.avatar_request = request;
+        self.avatar_busy = true;
+        self.view
+            .label(cx, ids!(avatar_status))
+            .set_text(cx, room_admin::bilingual("Removing photo…", "正在移除房间头像…"));
+        let origin = self.origin.clone();
+        let epoch = self.epoch;
+        let room_id = room.room_id().clone();
+        spawn_async_task(async move {
+            let result = tokio::time::timeout(INFO_TIMEOUT, async {
+                let room = client
+                    .get_room(&room_id)
+                    .ok_or_else(|| crate::i18n::tr("This chat is no longer available.").to_owned())?;
+                room_admin::remove_room_avatar(&room).await.map(|()| None)
+            })
+            .await
+            .unwrap_or_else(|_| Err(crate::i18n::tr("The chat information request timed out.").into()));
+            Cx::post_action(RoomAvatarUpdated {
+                owner,
+                origin,
+                epoch,
+                room_id,
+                request,
+                result,
+            });
+        });
+        self.view.redraw(cx);
+    }
+
+    fn finish_avatar(&mut self, cx: &mut Cx, updated: &RoomAvatarUpdated) {
+        if self.owner.as_ref() != Some(&updated.owner)
+            || self.origin != updated.origin
+            || self.epoch != updated.epoch
+            || self.avatar_request != updated.request
+            || !self.room.as_ref().is_some_and(|r| r.room_id() == &updated.room_id)
+        {
+            return;
+        }
+        self.avatar_busy = false;
+        match &updated.result {
+            Ok(url) => {
+                if let Some(admin) = self.admin_data.as_mut() {
+                    admin.avatar_url = url.clone();
+                }
+                self.room_avatar_state = AvatarState::Known(url.clone());
+                self.cache_current_snapshot();
+                let mut status = self.view.label(cx, ids!(avatar_status));
+                status.set_text(
+                    cx,
+                    room_admin::bilingual("Room photo updated.", "房间头像已更新。"),
+                );
+                script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_SUCCESS_FG}});
+            }
+            Err(err) => {
+                let mut status = self.view.label(cx, ids!(avatar_status));
+                status.set_text(
+                    cx,
+                    &format!(
+                        "{}: {err}",
+                        room_admin::bilingual("Could not update room photo", "更新房间头像失败")
+                    ),
+                );
+                script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_DANGER_FG}});
+            }
+        }
+        self.view.redraw(cx);
+    }
+
+    fn open_access_panel(&mut self, cx: &mut Cx) {
+        let Some(admin) = self.admin_data.as_ref() else { return };
+        let join_idx = admin.join_rule.dropdown_index();
+        let hist_idx = admin.history_visibility.dropdown_index();
+        let read_only = !admin.permissions.can_edit_access_or_history();
+        self.close_subpanels();
+        self.editing_access = true;
+        self.access_busy = false;
+        self.adding = false;
+        self.removing = false;
+        let jr = self.view.drop_down(cx, ids!(join_rule_dropdown));
+        jr.set_labels(cx, room_admin::RoomJoinRuleOption::dropdown_labels());
+        jr.set_selected_item(cx, join_idx);
+        let hv = self.view.drop_down(cx, ids!(history_visibility_dropdown));
+        hv.set_labels(cx, room_admin::RoomHistoryVisibilityOption::dropdown_labels());
+        hv.set_selected_item(cx, hist_idx);
+        let mut status = self.view.label(cx, ids!(access_status));
+        status.set_text(
+            cx,
+            if read_only {
+                room_admin::bilingual(
+                    "Read-only: only administrators can change join rules or history visibility.",
+                    "只读模式：只有房间管理员可以修改加入规则或历史可见性。",
+                )
+            } else {
+                ""
+            },
+        );
+        script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_MUTED}});
+    }
+
+    fn save_join_rule(&mut self, cx: &mut Cx) {
+        if self.access_busy
+            || !self.admin_data.as_ref().is_some_and(|a| a.permissions.can_edit_join_rules)
+            || !self.pin_is_current()
+        {
+            return;
+        }
+        let idx = self.view.drop_down(cx, ids!(join_rule_dropdown)).selected_item();
+        let Some(option) = room_admin::RoomJoinRuleOption::from_dropdown_index(idx) else {
+            return;
+        };
+        let (Some(owner), Some(room), Some(client)) =
+            (self.owner.clone(), self.room.clone(), get_client())
+        else {
+            return;
+        };
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let request = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.access_request = request;
+        self.access_busy = true;
+        self.view.label(cx, ids!(access_status)).set_text(cx, crate::i18n::tr("Saving…"));
+        let origin = self.origin.clone();
+        let epoch = self.epoch;
+        let room_id = room.room_id().clone();
+        spawn_async_task(async move {
+            let result = tokio::time::timeout(INFO_TIMEOUT, async {
+                let room = client
+                    .get_room(&room_id)
+                    .ok_or_else(|| crate::i18n::tr("This chat is no longer available.").to_owned())?;
+                room_admin::update_room_join_rule(&room, &option)
+                    .await
+                    .map(AccessUpdateKind::JoinRule)
+            })
+            .await
+            .unwrap_or_else(|_| Err(crate::i18n::tr("The chat information request timed out.").into()));
+            Cx::post_action(RoomAccessUpdated {
+                owner,
+                origin,
+                epoch,
+                room_id,
+                request,
+                result,
+            });
+        });
+        self.view.redraw(cx);
+    }
+
+    fn save_history_visibility(&mut self, cx: &mut Cx) {
+        if self.access_busy
+            || !self
+                .admin_data
+                .as_ref()
+                .is_some_and(|a| a.permissions.can_edit_history_visibility)
+            || !self.pin_is_current()
+        {
+            return;
+        }
+        let idx = self
+            .view
+            .drop_down(cx, ids!(history_visibility_dropdown))
+            .selected_item();
+        let Some(option) = room_admin::RoomHistoryVisibilityOption::from_dropdown_index(idx) else {
+            return;
+        };
+        let (Some(owner), Some(room), Some(client)) =
+            (self.owner.clone(), self.room.clone(), get_client())
+        else {
+            return;
+        };
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let request = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.access_request = request;
+        self.access_busy = true;
+        self.view.label(cx, ids!(access_status)).set_text(cx, crate::i18n::tr("Saving…"));
+        let origin = self.origin.clone();
+        let epoch = self.epoch;
+        let room_id = room.room_id().clone();
+        spawn_async_task(async move {
+            let result = tokio::time::timeout(INFO_TIMEOUT, async {
+                let room = client
+                    .get_room(&room_id)
+                    .ok_or_else(|| crate::i18n::tr("This chat is no longer available.").to_owned())?;
+                room_admin::update_room_history_visibility(&room, option)
+                    .await
+                    .map(AccessUpdateKind::HistoryVisibility)
+            })
+            .await
+            .unwrap_or_else(|_| Err(crate::i18n::tr("The chat information request timed out.").into()));
+            Cx::post_action(RoomAccessUpdated {
+                owner,
+                origin,
+                epoch,
+                room_id,
+                request,
+                result,
+            });
+        });
+        self.view.redraw(cx);
+    }
+
+    fn finish_access(&mut self, cx: &mut Cx, updated: &RoomAccessUpdated) {
+        if self.owner.as_ref() != Some(&updated.owner)
+            || self.origin != updated.origin
+            || self.epoch != updated.epoch
+            || self.access_request != updated.request
+            || !self.room.as_ref().is_some_and(|r| r.room_id() == &updated.room_id)
+        {
+            return;
+        }
+        self.access_busy = false;
+        match &updated.result {
+            Ok(AccessUpdateKind::JoinRule(rule)) => {
+                if let Some(admin) = self.admin_data.as_mut() {
+                    admin.join_rule = rule.clone();
+                }
+                self.cache_current_snapshot();
+                let mut status = self.view.label(cx, ids!(access_status));
+                status.set_text(
+                    cx,
+                    room_admin::bilingual("Join rule saved.", "加入规则已保存。"),
+                );
+                script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_SUCCESS_FG}});
+            }
+            Ok(AccessUpdateKind::HistoryVisibility(vis)) => {
+                if let Some(admin) = self.admin_data.as_mut() {
+                    admin.history_visibility = *vis;
+                }
+                self.cache_current_snapshot();
+                let mut status = self.view.label(cx, ids!(access_status));
+                status.set_text(
+                    cx,
+                    room_admin::bilingual("History visibility saved.", "历史可见性已保存。"),
+                );
+                script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_SUCCESS_FG}});
+            }
+            Err(err) => {
+                let mut status = self.view.label(cx, ids!(access_status));
+                status.set_text(
+                    cx,
+                    &format!(
+                        "{}: {err}",
+                        room_admin::bilingual("Could not save room setting", "保存房间设置失败")
+                    ),
+                );
+                script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_DANGER_FG}});
+            }
+        }
+        self.view.redraw(cx);
+    }
+
+    fn open_roles_panel(&mut self, cx: &mut Cx) {
+        let Some(admin) = self.admin_data.as_ref() else { return };
+        let can_edit = admin.permissions.can_edit_power_levels;
+        self.close_subpanels();
+        self.editing_roles = true;
+        self.roles_busy = false;
+        self.adding = false;
+        self.removing = false;
+        let mut status = self.view.label(cx, ids!(roles_status));
+        status.set_text(
+            cx,
+            if can_edit {
+                room_admin::bilingual(
+                    "Select a member below your power level to adjust their role.",
+                    "点击权限等级低于你的成员以调整其角色。",
+                )
+            } else {
+                room_admin::bilingual(
+                    "Read-only: only administrators can change member roles.",
+                    "只读模式：只有管理员可以修改成员角色等级。",
+                )
+            },
+        );
+        script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_MUTED}});
+    }
+
+    fn select_role_member(&mut self, cx: &mut Cx, entry: &room_admin::MemberRoleEntry) {
+        if !entry.can_edit {
+            let mut status = self.view.label(cx, ids!(roles_status));
+            status.set_text(
+                cx,
+                room_admin::bilingual(
+                    "You cannot modify this member's power level.",
+                    "无法修改该成员的权限等级。",
+                ),
+            );
+            script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_MUTED}});
+            self.view.redraw(cx);
+            return;
+        }
+        self.selected_role_user = Some(entry.user_id.clone());
+        let current_text = match entry.power_level {
+            room_admin::ViewerPowerLevel::Int(pl) => pl.to_string(),
+            room_admin::ViewerPowerLevel::Infinite => String::new(),
+        };
+        self.view
+            .text_input(cx, ids!(role_custom_input))
+            .set_text(cx, &current_text);
+        self.view.redraw(cx);
+    }
+
+    fn apply_role_level(&mut self, cx: &mut Cx, new_level: i64) {
+        if self.roles_busy {
+            return;
+        }
+        let Some(target_user_id) = self.selected_role_user.clone() else { return };
+        let Some(admin) = self.admin_data.as_ref() else { return };
+        if !admin.permissions.can_edit_power_levels {
+            return;
+        }
+        if !admin.permissions.viewer_power_level.allows_assigning(new_level) {
+            let mut status = self.view.label(cx, ids!(roles_status));
+            status.set_text(cx, room_admin::RoleChangeError::NewLevelExceedsViewer.message());
+            script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_DANGER_FG}});
+            self.view.redraw(cx);
+            return;
+        }
+        if !self.pin_is_current() {
+            return;
+        }
+        let (Some(owner), Some(room), Some(client)) =
+            (self.owner.clone(), self.room.clone(), get_client())
+        else {
+            return;
+        };
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let request = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.roles_request = request;
+        self.roles_busy = true;
+        self.view.label(cx, ids!(roles_status)).set_text(cx, crate::i18n::tr("Saving…"));
+        let origin = self.origin.clone();
+        let epoch = self.epoch;
+        let room_id = room.room_id().clone();
+        let target_clone = target_user_id.clone();
+        spawn_async_task(async move {
+            let result = tokio::time::timeout(INFO_TIMEOUT, async {
+                let room = client
+                    .get_room(&room_id)
+                    .ok_or_else(|| crate::i18n::tr("This chat is no longer available.").to_owned())?;
+                room_admin::update_member_power_level(&room, &owner, &target_clone, new_level).await
+            })
+            .await
+            .unwrap_or_else(|_| Err(crate::i18n::tr("The chat information request timed out.").into()));
+            Cx::post_action(MemberRoleUpdated {
+                owner,
+                origin,
+                epoch,
+                room_id,
+                request,
+                target_user_id,
+                result,
+            });
+        });
+        self.view.redraw(cx);
+    }
+
+    fn finish_role(&mut self, cx: &mut Cx, updated: &MemberRoleUpdated) {
+        if self.owner.as_ref() != Some(&updated.owner)
+            || self.origin != updated.origin
+            || self.epoch != updated.epoch
+            || self.roles_request != updated.request
+            || !self.room.as_ref().is_some_and(|r| r.room_id() == &updated.room_id)
+        {
+            return;
+        }
+        self.roles_busy = false;
+        match &updated.result {
+            Ok(level) => {
+                if let Some(admin) = self.admin_data.as_mut() {
+                    if let Some(entry) = admin
+                        .member_roles
+                        .iter_mut()
+                        .find(|r| r.user_id == updated.target_user_id)
+                    {
+                        entry.power_level = room_admin::ViewerPowerLevel::Int(*level);
+                    }
+                }
+                self.cache_current_snapshot();
+                let mut status = self.view.label(cx, ids!(roles_status));
+                status.set_text(
+                    cx,
+                    room_admin::bilingual("Member role updated.", "成员角色等级已更新。"),
+                );
+                script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_SUCCESS_FG}});
+            }
+            Err(err) => {
+                let mut status = self.view.label(cx, ids!(roles_status));
+                status.set_text(
+                    cx,
+                    &format!(
+                        "{}: {err}",
+                        room_admin::bilingual("Could not update role", "更新角色失败")
+                    ),
+                );
+                script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_DANGER_FG}});
+            }
+        }
+        self.view.redraw(cx);
+    }
+
+    fn open_knocks_panel(&mut self, cx: &mut Cx) {
+        self.close_subpanels();
+        self.managing_knocks = true;
+        self.knocks_busy = false;
+        self.adding = false;
+        self.removing = false;
+        let mut status = self.view.label(cx, ids!(knocks_status));
+        status.set_text(cx, "");
+        script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_MUTED}});
+    }
+
+    fn decide_knock(&mut self, cx: &mut Cx, user_id: OwnedUserId, approved: bool) {
+        if self.knocks_busy || !self.pin_is_current() {
+            return;
+        }
+        let (Some(owner), Some(room), Some(client)) =
+            (self.owner.clone(), self.room.clone(), get_client())
+        else {
+            return;
+        };
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let request = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.knocks_request = request;
+        self.knocks_busy = true;
+        self.view.label(cx, ids!(knocks_status)).set_text(
+            cx,
+            if approved {
+                room_admin::bilingual("Approving request…", "正在批准入群申请…")
+            } else {
+                room_admin::bilingual("Rejecting request…", "正在拒绝入群申请…")
+            },
+        );
+        let origin = self.origin.clone();
+        let epoch = self.epoch;
+        let room_id = room.room_id().clone();
+        let target = user_id.clone();
+        spawn_async_task(async move {
+            let result = tokio::time::timeout(INFO_TIMEOUT, async {
+                let room = client
+                    .get_room(&room_id)
+                    .ok_or_else(|| crate::i18n::tr("This chat is no longer available.").to_owned())?;
+                if approved {
+                    room_admin::approve_knock_request(&room, &target).await
+                } else {
+                    room_admin::reject_knock_request(&room, &target, None).await
+                }
+            })
+            .await
+            .unwrap_or_else(|_| Err(crate::i18n::tr("The chat information request timed out.").into()));
+            Cx::post_action(KnockDecisionCompleted {
+                owner,
+                origin,
+                epoch,
+                room_id,
+                request,
+                user_id,
+                approved,
+                result,
+            });
+        });
+        self.view.redraw(cx);
+    }
+
+    fn finish_knock(&mut self, cx: &mut Cx, done: &KnockDecisionCompleted) {
+        if self.owner.as_ref() != Some(&done.owner)
+            || self.origin != done.origin
+            || self.epoch != done.epoch
+            || self.knocks_request != done.request
+            || !self.room.as_ref().is_some_and(|r| r.room_id() == &done.room_id)
+        {
+            return;
+        }
+        self.knocks_busy = false;
+        match &done.result {
+            Ok(()) => {
+                if let Some(admin) = self.admin_data.as_mut() {
+                    admin.knock_requests.retain(|k| k.user_id != done.user_id);
+                }
+                self.cache_current_snapshot();
+                let mut status = self.view.label(cx, ids!(knocks_status));
+                status.set_text(
+                    cx,
+                    if done.approved {
+                        room_admin::bilingual("Invitation sent to requester.", "已批准并发送入群邀请。")
+                    } else {
+                        room_admin::bilingual("Join request rejected.", "已拒绝该入群申请。")
+                    },
+                );
+                script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_SUCCESS_FG}});
+            }
+            Err(err) => {
+                let mut status = self.view.label(cx, ids!(knocks_status));
+                status.set_text(
+                    cx,
+                    &format!(
+                        "{}: {err}",
+                        room_admin::bilingual("Could not process join request", "处理入群申请失败")
+                    ),
+                );
+                script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_DANGER_FG}});
+            }
+        }
+        self.view.redraw(cx);
+    }
+
     fn update_room(&mut self, cx: &mut Cx, room: RoomNameId, opening: bool) {
         if !self.pin_is_current()
             || self.room.as_ref().is_none_or(|current| current.room_id() != room.room_id())
         {
             self.load(cx, room);
         } else if opening {
-            // The hidden pane can miss membership events. Keep its invitation
-            // state, but fetch the roster before showing member actions again.
-            self.data = None;
-            self.invalidate_members();
+            // Telegram-style Stale-While-Revalidate: keep current cached data visible at 0ms
+            // while kicking off a silent background revalidation of the roster and permissions.
             self.adding = false;
             self.removing = false;
-            self.renaming = false;
+            self.close_subpanels();
             self.fetch_info(cx, room);
         }
     }
     fn load(&mut self, cx: &mut Cx, room: RoomNameId) {
+        if self.owner.is_some() && !self.pin_is_current() {
+            self.clear_account_cache();
+        }
         self.clear();
         self.fetch_info(cx, room);
     }
-    // Refresh metadata without clearing an in-flight Agent invitation or its original key.
+    // Refresh metadata with 0ms optimistic cache hit + two-phase local/remote SWR revalidation
+    // without clearing an in-flight Agent invitation or its original key.
     fn fetch_info(&mut self, cx: &mut Cx, room: RoomNameId) {
         self.room = Some(room.clone());
         let epoch = crate::account_session::epoch();
@@ -1009,14 +2277,26 @@ impl MobileChatInfo {
         if epoch != crate::account_session::epoch() || crate::sliding_sync::account_changing() {
             return;
         }
+        let origin = client.homeserver().to_string();
+        let pin = AccountCachePin {
+            owner: owner.clone(),
+            origin: origin.clone(),
+            epoch,
+        };
+        // Restore cached data immediately (0ms optimistic open) if available for this account pin.
+        if self.data.as_ref().is_none_or(|d| d.room.room_id() != room.room_id()) {
+            if let Some(cached) = self.lookup_cached_room(&pin, room.room_id()) {
+                self.data = Some(cached.data);
+                self.admin_data = cached.admin;
+                self.invalidate_members();
+            }
+        }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.request = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.owner = Some(owner.clone());
         let request = self.request;
-        self.origin = client.homeserver().to_string();
+        self.origin = origin.clone();
         self.epoch = epoch;
-        let origin = self.origin.clone();
-        let epoch = self.epoch;
         let room_id = room.room_id().clone();
         self.encryption.load(&client, &room_id);
         self.member_owners.clear();
@@ -1031,31 +2311,45 @@ impl MobileChatInfo {
         self.load_timer = cx.start_timeout(INFO_TIMEOUT.as_secs_f64());
         self.load_deadline = Some(std::time::Instant::now() + INFO_TIMEOUT);
         self.failed = false;
-        self.status = crate::i18n::tr("Loading chat information…").into();
-        self.view
-            .portal_list(cx, ids!(list))
-            .set_first_id_and_scroll(0, 0.0);
+        let had_cached_data = self.data.is_some();
+        if had_cached_data {
+            self.status.clear();
+        } else {
+            self.status = crate::i18n::tr("Loading chat information…").into();
+            self.view
+                .portal_list(cx, ids!(list))
+                .set_first_id_and_scroll(0, 0.0);
+        }
         self.view.redraw(cx);
         spawn_async_task(async move {
-            let result = tokio::time::timeout(INFO_TIMEOUT, async {
-                let room = client
-                    .get_room(room.room_id())
-                    .ok_or(crate::i18n::tr("This chat is no longer available."))?;
-                // The stored list can keep a person who has left: ask the homeserver
-                // each time, and show the stored list when it can't be asked.
-                crate::room_members::reload(&room).await;
-                let members = room
-                    .members_no_sync(RoomMemberships::JOIN | RoomMemberships::BAN | RoomMemberships::INVITE)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let banned_members: HashSet<OwnedUserId> = members.iter().filter(|m| *m.membership() == ruma::events::room::member::MembershipState::Ban)
-                    .map(|m| m.user_id().to_owned()).collect();
-                let invited = members
+            async fn collect_snapshot(
+                room: &matrix_sdk::Room,
+                owner: &OwnedUserId,
+            ) -> Result<(ChatInfoData, room_admin::RoomAdminData), String> {
+                let (members_res, knocks_res, levels_res, mode, room_name_id) = tokio::join!(
+                    room.members_no_sync(
+                        RoomMemberships::JOIN | RoomMemberships::BAN | RoomMemberships::INVITE
+                    ),
+                    room.members_no_sync(RoomMemberships::KNOCK),
+                    room.power_levels(),
+                    room.user_defined_notification_mode(),
+                    RoomNameId::from_room(room),
+                );
+                let raw_members = members_res.map_err(|e| e.to_string())?;
+                let knock_members = knocks_res.unwrap_or_default();
+                let banned_members: HashSet<OwnedUserId> = raw_members
                     .iter()
-                    .filter(|member| *member.membership() == ruma::events::room::member::MembershipState::Invite)
-                    .map(|member| member.user_id().to_owned())
+                    .filter(|m| *m.membership() == ruma::events::room::member::MembershipState::Ban)
+                    .map(|m| m.user_id().to_owned())
                     .collect();
-                let mut members: Vec<_> = members
+                let invited: HashSet<OwnedUserId> = raw_members
+                    .iter()
+                    .filter(|m| {
+                        *m.membership() == ruma::events::room::member::MembershipState::Invite
+                    })
+                    .map(|m| m.user_id().to_owned())
+                    .collect();
+                let mut members: Vec<UserProfile> = raw_members
                     .into_iter()
                     .map(|member| UserProfile {
                         user_id: member.user_id().to_owned(),
@@ -1065,35 +2359,101 @@ impl MobileChatInfo {
                         ),
                     })
                     .collect();
-                members.sort_by_key(|p| (p.displayable_name().to_lowercase(), p.user_id.clone()));
-                // Without the room's power levels nobody is offered for removal
-                // and the name can't be changed.
-                let levels = room.power_levels().await.ok();
-                let removable = levels.as_ref()
-                    .map(|levels| removable_members(levels, &owner, &members, &banned_members))
+                sort_members_fast(&mut members, false);
+
+                let levels = levels_res.ok();
+                let removable = levels
+                    .as_ref()
+                    .map(|l| removable_members(l, owner, &members, &banned_members))
                     .unwrap_or_default();
-                let can_rename = levels.as_ref().is_some_and(|levels| levels.user_can_send_state(&owner, StateEventType::RoomName));
-                Ok(ChatInfoData {
-                    room: RoomNameId::from_room(&room).await,
-                    can_invite: levels.as_ref().is_some_and(|l| l.user_can_invite(&owner)),
-                    can_add_agent: levels.as_ref().is_some_and(|l| super::agent_service::Access::for_levels(l, &owner).allowed(
-                        members.iter().any(|m| is_hagency_service(&m.user_id, &owner)),
-                        banned_members.iter().any(|m| is_hagency_service(m, &owner)), l.user_can_invite(&owner))),
+                let can_rename = levels
+                    .as_ref()
+                    .is_some_and(|l| l.user_can_send_state(owner, StateEventType::RoomName));
+                let admin = room_admin::RoomAdminData::build(
+                    room.avatar_url(),
+                    room.join_rule(),
+                    room.history_visibility_or_default(),
+                    levels.as_ref(),
+                    owner,
+                    &members,
+                    &banned_members,
+                    &invited,
+                    &knock_members,
+                );
+                let data = ChatInfoData {
+                    room: room_name_id,
+                    can_invite: levels.as_ref().is_some_and(|l| l.user_can_invite(owner)),
+                    can_add_agent: levels.as_ref().is_some_and(|l| {
+                        super::agent_service::Access::for_levels(l, owner).allowed(
+                            members.iter().any(|m| is_hagency_service(&m.user_id, owner)),
+                            banned_members.iter().any(|m| is_hagency_service(m, owner)),
+                            l.user_can_invite(owner),
+                        )
+                    }),
                     topic: room.topic().unwrap_or_default(),
                     members,
                     banned_members,
                     removable,
                     can_rename,
                     invited,
-                    mode: room.user_defined_notification_mode().await,
-                })
-            }).await.unwrap_or_else(|_| Err(crate::i18n::tr("The chat information request timed out.").into()));
+                    mode,
+                };
+                Ok((data, admin))
+            }
+
+            let Some(sdk_room) = client.get_room(room.room_id()) else {
+                Cx::post_action(ChatInfoLoaded {
+                    owner,
+                    origin,
+                    epoch,
+                    room_id,
+                    request,
+                    is_local_snapshot: false,
+                    admin: None,
+                    result: Err(crate::i18n::tr("This chat is no longer available.").to_owned()),
+                });
+                return;
+            };
+
+            // Phase 1: if the room was not already rendered from memory cache, immediately emit
+            // the local SDK store snapshot (0 network round-trips) for instant member grid render.
+            if !had_cached_data {
+                if let Ok((local_data, local_admin)) = collect_snapshot(&sdk_room, &owner).await {
+                    if !local_data.members.is_empty() || !local_data.topic.is_empty() {
+                        Cx::post_action(ChatInfoLoaded {
+                            owner: owner.clone(),
+                            origin: origin.clone(),
+                            epoch,
+                            room_id: room_id.clone(),
+                            request,
+                            is_local_snapshot: true,
+                            admin: Some(local_admin),
+                            result: Ok(local_data),
+                        });
+                    }
+                }
+            }
+
+            // Phase 2: revalidate roster & permissions against the homeserver concurrently.
+            let final_res = tokio::time::timeout(INFO_TIMEOUT, async {
+                crate::room_members::reload(&sdk_room).await;
+                collect_snapshot(&sdk_room, &owner).await
+            })
+            .await
+            .unwrap_or_else(|_| Err(crate::i18n::tr("The chat information request timed out.").into()));
+
+            let (result, admin) = match final_res {
+                Ok((data, admin)) => (Ok(data), Some(admin)),
+                Err(err) => (Err(err), None),
+            };
             Cx::post_action(ChatInfoLoaded {
                 owner,
                 origin,
                 epoch,
                 room_id,
                 request,
+                is_local_snapshot: false,
+                admin,
                 result,
             });
         });
@@ -1278,6 +2638,7 @@ impl MobileChatInfo {
         self.request = 0;
         self.load_deadline = None;
         self.data = None;
+        self.admin_data = None;
         self.invalidate_members();
         self.member_owners.clear();
         self.status.clear();
@@ -1288,6 +2649,24 @@ impl MobileChatInfo {
         self.renaming = false;
         self.rename_busy = false;
         self.rename_request = 0;
+        self.editing_topic = false;
+        self.topic_busy = false;
+        self.topic_request = 0;
+        self.editing_avatar = false;
+        self.avatar_busy = false;
+        self.avatar_request = 0;
+        self.room_avatar_state = AvatarState::Unknown;
+        self.editing_access = false;
+        self.access_busy = false;
+        self.access_request = 0;
+        self.editing_roles = false;
+        self.roles_busy = false;
+        self.roles_request = 0;
+        self.selected_role_user = None;
+        self.managing_knocks = false;
+        self.knocks_busy = false;
+        self.knocks_request = 0;
+        self.threads_open = false;
         self.nicknaming = false;
         self.nick_busy = false;
         self.nick_request = 0;
@@ -1328,6 +2707,7 @@ impl MobileChatInfo {
 impl Widget for MobileChatInfo {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         if self.owner.is_some() && !self.pin_is_current() {
+            self.clear_account_cache();
             self.clear();
         }
         if self.load_timer.is_event(event).is_some() && self.load_deadline.is_some() {
@@ -1413,6 +2793,7 @@ impl Widget for MobileChatInfo {
                     action.downcast_ref::<LogoutAction>(),
                     Some(LogoutAction::ClearAppState { .. })
                 ) {
+                    self.clear_account_cache();
                     self.clear();
                 }
                 if let Some(slow) = action.downcast_ref::<RoomAgentsSlow>() {
@@ -1436,28 +2817,81 @@ impl Widget for MobileChatInfo {
                 }
                 if let Some(loaded) = action.downcast_ref::<ChatInfoLoaded>() {
                     if self.accepts(loaded) {
-                        self.finish_load(cx);
+                        if !loaded.is_local_snapshot {
+                            self.finish_load(cx);
+                        }
                         match &loaded.result {
                             Ok(data) => {
-                                let mut data=data.clone();
-                                group_members(&mut data.members,&self.member_owners);
-                                // With nobody left to remove there is nothing to pick.
+                                let mut data = data.clone();
+                                group_members(&mut data.members, &self.member_owners);
+                                let unchanged = self
+                                    .data
+                                    .as_ref()
+                                    .is_some_and(|old| chat_info_data_eq(old, &data))
+                                    && self.admin_data == loaded.admin
+                                    && !self.failed
+                                    && self.status.is_empty();
                                 self.removing &= !data.removable.is_empty();
                                 self.adding &= data.can_invite;
                                 self.renaming &= data.can_rename;
-                                self.invalidate_members();
                                 self.data = Some(data);
+                                if loaded.admin.is_some() {
+                                    self.admin_data = loaded.admin.clone();
+                                }
+                                self.editing_topic &= self.can_edit_topic();
                                 self.failed = false;
                                 self.status.clear();
+                                self.cache_current_snapshot();
+                                if unchanged {
+                                    #[cfg(test)]
+                                    {
+                                        self.diff_skips += 1;
+                                    }
+                                } else {
+                                    self.invalidate_members();
+                                    self.view.redraw(cx);
+                                }
                             }
-                            Err(error) => self.fail_load(cx, error),
+                            Err(error) => {
+                                if !loaded.is_local_snapshot {
+                                    if self.data.is_some() {
+                                        enqueue_popup_notification(
+                                            crate::i18n::format(
+                                                "Could not load chat information: {error}",
+                                                &[("error", error.clone())],
+                                            ),
+                                            PopupKind::Error,
+                                            Some(5.0),
+                                        );
+                                    } else {
+                                        self.fail_load(cx, error);
+                                    }
+                                }
+                            }
                         }
-                        self.view.redraw(cx);
                     }
                 }
                 if let Some(renamed) = action.downcast_ref::<RoomRenamed>()
                     && self.pin_is_current() && self.rename_response_matches(renamed)
                 { self.finish_rename(cx, renamed); }
+                if let Some(updated) = action.downcast_ref::<TopicUpdated>()
+                    && self.pin_is_current() && self.topic_response_matches(updated)
+                { self.finish_topic(cx, updated); }
+                if let Some(picked) = action.downcast_ref::<RoomAvatarFilePicked>()
+                    && self.pin_is_current()
+                { self.upload_picked_avatar(cx, picked); }
+                if let Some(updated) = action.downcast_ref::<RoomAvatarUpdated>()
+                    && self.pin_is_current()
+                { self.finish_avatar(cx, updated); }
+                if let Some(updated) = action.downcast_ref::<RoomAccessUpdated>()
+                    && self.pin_is_current()
+                { self.finish_access(cx, updated); }
+                if let Some(updated) = action.downcast_ref::<MemberRoleUpdated>()
+                    && self.pin_is_current()
+                { self.finish_role(cx, updated); }
+                if let Some(done) = action.downcast_ref::<KnockDecisionCompleted>()
+                    && self.pin_is_current()
+                { self.finish_knock(cx, done); }
                 if let Some(set) = action.downcast_ref::<NicknameSet>()
                     && self.pin_is_current() && self.nick_response_matches(set)
                 { self.finish_nickname(cx, set); }
@@ -1465,6 +2899,7 @@ impl Widget for MobileChatInfo {
                     if let Some(data) = self.data.as_mut() {
                         if data.room.room_id() == &update.room_id {
                             data.mode = update.mode;
+                            self.cache_current_snapshot();
                             self.view.redraw(cx);
                         }
                     }
@@ -1473,9 +2908,69 @@ impl Widget for MobileChatInfo {
             if self.view.button(cx, ids!(services_back)).clicked(actions) {self.services_open=false;self.view.redraw(cx);return;}
             if self.view.button(cx, ids!(memory_back)).clicked(actions) {self.memory_open=false;self.view.redraw(cx);return;}
             if self.view.button(cx, ids!(skills_back)).clicked(actions) {self.skills_open=false;self.view.redraw(cx);return;}
+            if self.view.button(cx, ids!(threads_back)).clicked(actions) {self.threads_open=false;self.view.redraw(cx);return;}
             if self.view.button(cx, ids!(rename_back)).clicked(actions) {self.renaming=false;self.view.redraw(cx);return;}
             if self.renaming && (self.view.button(cx, ids!(rename_save)).clicked(actions)
                 || self.view.text_input(cx, ids!(rename_input)).returned(actions).is_some()) {self.save_name(cx);return;}
+            if self.view.button(cx, ids!(topic_back)).clicked(actions) {self.editing_topic=false;self.view.redraw(cx);return;}
+            if self.editing_topic && self.view.button(cx, ids!(topic_save)).clicked(actions) {self.save_topic(cx);return;}
+            if self.view.button(cx, ids!(avatar_back)).clicked(actions) {self.editing_avatar=false;self.view.redraw(cx);return;}
+            if self.editing_avatar && self.view.button(cx, ids!(avatar_upload)).clicked(actions) {self.pick_room_avatar(cx);return;}
+            if self.editing_avatar && self.view.button(cx, ids!(avatar_remove)).clicked(actions) {self.remove_room_avatar(cx);return;}
+            if self.view.button(cx, ids!(access_back)).clicked(actions) {self.editing_access=false;self.view.redraw(cx);return;}
+            if self.editing_access && self.view.button(cx, ids!(join_rule_save)).clicked(actions) {self.save_join_rule(cx);return;}
+            if self.editing_access && self.view.button(cx, ids!(history_visibility_save)).clicked(actions) {self.save_history_visibility(cx);return;}
+            if self.view.button(cx, ids!(roles_back)).clicked(actions) {self.editing_roles=false;self.selected_role_user=None;self.view.redraw(cx);return;}
+            if self.editing_roles {
+                if self.view.button(cx, ids!(role_preset_admin)).clicked(actions) {self.apply_role_level(cx, room_admin::ROLE_ADMIN_LEVEL);return;}
+                if self.view.button(cx, ids!(role_preset_mod)).clicked(actions) {self.apply_role_level(cx, room_admin::ROLE_MODERATOR_LEVEL);return;}
+                if self.view.button(cx, ids!(role_preset_default)).clicked(actions) {
+                    let default_pl = self.admin_data.as_ref().map_or(room_admin::ROLE_DEFAULT_LEVEL, |a| a.permissions.users_default);
+                    self.apply_role_level(cx, default_pl);
+                    return;
+                }
+                if self.view.button(cx, ids!(role_custom_apply)).clicked(actions)
+                    || self.view.text_input(cx, ids!(role_custom_input)).returned(actions).is_some()
+                {
+                    let raw = self.view.text_input(cx, ids!(role_custom_input)).text();
+                    match room_admin::parse_power_level_input(&raw) {
+                        Ok(level) => self.apply_role_level(cx, level),
+                        Err(err) => {
+                            let mut status = self.view.label(cx, ids!(roles_status));
+                            status.set_text(cx, err.message());
+                            script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_DANGER_FG}});
+                            self.view.redraw(cx);
+                        }
+                    }
+                    return;
+                }
+                let roles_list = self.view.portal_list(cx, ids!(roles_list));
+                for (index, widget) in roles_list.items_with_actions(actions) {
+                    if roles_list.was_scrolling() { continue; }
+                    if widget.navigation_bar_button(cx, ids!(row)).clicked(actions) {
+                        if let Some(entry) = self.admin_data.as_ref().and_then(|a| a.member_roles.get(index)).cloned() {
+                            self.select_role_member(cx, &entry);
+                        }
+                        return;
+                    }
+                }
+            }
+            if self.view.button(cx, ids!(knocks_back)).clicked(actions) {self.managing_knocks=false;self.view.redraw(cx);return;}
+            if self.managing_knocks {
+                let knocks_list = self.view.portal_list(cx, ids!(knocks_list));
+                for (index, widget) in knocks_list.items_with_actions(actions) {
+                    if knocks_list.was_scrolling() { continue; }
+                    let Some(req) = self.admin_data.as_ref().and_then(|a| a.knock_requests.get(index)).cloned() else { continue; };
+                    if req.can_approve && widget.button(cx, ids!(knock_approve)).clicked(actions) {
+                        self.decide_knock(cx, req.user_id, true);
+                        return;
+                    }
+                    if req.can_reject && widget.button(cx, ids!(knock_reject)).clicked(actions) {
+                        self.decide_knock(cx, req.user_id, false);
+                        return;
+                    }
+                }
+            }
             if self.view.button(cx, ids!(nick_back)).clicked(actions) {self.nicknaming=false;self.view.redraw(cx);return;}
             if self.nicknaming && (self.view.button(cx, ids!(nick_save)).clicked(actions)
                 || self.view.text_input(cx, ids!(nick_input)).returned(actions).is_some()) {self.save_nickname(cx);return;}
@@ -1558,25 +3053,41 @@ impl Widget for MobileChatInfo {
                         let Some(data) = self.data.as_ref() else {continue;};
                         match row {
                             InfoRow::Name => self.tap_name(cx),
+                            InfoRow::Topic => self.tap_topic(cx),
                             InfoRow::Nickname => self.tap_nickname(cx),
                             InfoRow::Memory => {
+                                let room_id = data.room.room_id().clone();
+                                self.close_subpanels();
                                 self.memory_open = true;
-                                self.skills_open = false;
-                                self.services_open = false;
-                                self.view.room_memory_panel(cx, ids!(memory_panel)).show(cx, data.room.room_id());
+                                self.view.room_memory_panel(cx, ids!(memory_panel)).show(cx, &room_id);
                             }
                             InfoRow::Skills => {
+                                let room_id = data.room.room_id().clone();
+                                self.close_subpanels();
                                 self.skills_open = true;
-                                self.memory_open = false;
-                                self.services_open = false;
-                                self.view.room_skills_panel(cx, ids!(skills_panel)).show(cx, data.room.room_id());
+                                self.view.room_skills_panel(cx, ids!(skills_panel)).show(cx, &room_id);
+                            }
+                            InfoRow::RoomAvatar => self.open_avatar_panel(cx),
+                            InfoRow::RoomAccess => self.open_access_panel(cx),
+                            InfoRow::MemberRoles => self.open_roles_panel(cx),
+                            InfoRow::KnockRequests => self.open_knocks_panel(cx),
+                            InfoRow::Threads => {
+                                let room = data.room.clone();
+                                self.close_subpanels();
+                                self.threads_open = true;
+                                self.view.room_threads_panel(cx, ids!(threads_panel)).show(cx, room);
                             }
                             InfoRow::Notifications => self.choosing_notifications = true,
                             InfoRow::Mode(mode) => {
                                 if let Some((mode, _))=modes().get(mode) {submit_async_request(MatrixRequest::SetRoomNotificationMode {room_id:data.room.room_id().clone(),mode:*mode});}
                             }
                             InfoRow::Back => self.choosing_notifications = false,
-                            InfoRow::AgentServices => {self.services_open = !self.services_open;if self.services_open {self.load_services(cx);}},
+                            InfoRow::AgentServices => {
+                                let opening = !self.services_open;
+                                self.close_subpanels();
+                                self.services_open = opening;
+                                if self.services_open {self.load_services(cx);}
+                            }
                             _ => continue,
                         }
                     }
@@ -1592,6 +3103,7 @@ impl Widget for MobileChatInfo {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         if self.owner.is_some() && !self.pin_is_current() {
+            self.clear_account_cache();
             self.clear();
         }
         // A covered tab can miss the one-shot result. When it next draws it
@@ -1601,11 +3113,83 @@ impl Widget for MobileChatInfo {
         self.view.button(cx, ids!(rename_save)).set_enabled(cx, !self.rename_busy);
         self.view.view(cx, ids!(nick_panel)).set_visible(cx, self.nicknaming);
         self.view.button(cx, ids!(nick_save)).set_enabled(cx, !self.nick_busy);
-        let editing = self.renaming || self.nicknaming;
+        self.view.view(cx, ids!(topic_panel)).set_visible(cx, self.editing_topic);
+        self.view.button(cx, ids!(topic_save)).set_enabled(cx, !self.topic_busy && self.can_edit_topic());
+        self.view.view(cx, ids!(avatar_panel)).set_visible(cx, self.editing_avatar);
+        if self.editing_avatar {
+            let can_edit_avatar = self.admin_data.as_ref().is_some_and(|a| a.permissions.can_edit_avatar);
+            let has_avatar = self.admin_data.as_ref().is_some_and(|a| a.avatar_url.is_some());
+            self.view.label(cx, ids!(avatar_panel_title)).set_text(cx, room_admin::bilingual("Room photo", "房间头像"));
+            let upload_btn = self.view.button(cx, ids!(avatar_upload));
+            upload_btn.set_text(cx, room_admin::bilingual("Upload photo", "上传新头像"));
+            upload_btn.set_enabled(cx, can_edit_avatar && !self.avatar_busy);
+            let remove_btn = self.view.button(cx, ids!(avatar_remove));
+            remove_btn.set_text(cx, room_admin::bilingual("Remove photo", "移除头像"));
+            remove_btn.set_visible(cx, can_edit_avatar && has_avatar);
+            remove_btn.set_enabled(cx, !self.avatar_busy);
+            let avatar = crate::shared::avatar::AvatarWidgetExt::avatar(&self.view, cx, ids!(room_avatar_preview));
+            self.room_avatar_state.update_from_cache(cx);
+            if let Some(image) = self.room_avatar_state.image() {
+                let _ = avatar.show_image(cx, None, |cx, img| crate::utils::load_avatar_image(&img, cx, image));
+            } else {
+                let fallback = self.data.as_ref().map(|d| d.room.display().into_owned()).unwrap_or_else(|| "R".into());
+                avatar.show_text(cx, None, None, &fallback);
+            }
+        }
+        self.view.view(cx, ids!(access_panel)).set_visible(cx, self.editing_access);
+        if self.editing_access {
+            let can_jr = self.admin_data.as_ref().is_some_and(|a| a.permissions.can_edit_join_rules);
+            let can_hv = self.admin_data.as_ref().is_some_and(|a| a.permissions.can_edit_history_visibility);
+            self.view.label(cx, ids!(access_panel_title)).set_text(cx, room_admin::bilingual("Access & History", "加入规则与历史可见性"));
+            self.view.label(cx, ids!(join_rule_title)).set_text(cx, room_admin::bilingual("Join rules", "加入规则"));
+            self.view.drop_down(cx, ids!(join_rule_dropdown)).set_disabled(cx, !can_jr || self.access_busy);
+            let jr_save = self.view.button(cx, ids!(join_rule_save));
+            jr_save.set_text(cx, room_admin::bilingual("Save join rule", "保存加入规则"));
+            jr_save.set_visible(cx, can_jr);
+            jr_save.set_enabled(cx, can_jr && !self.access_busy);
+            self.view.label(cx, ids!(history_title)).set_text(cx, room_admin::bilingual("History visibility", "历史消息可见性"));
+            self.view.drop_down(cx, ids!(history_visibility_dropdown)).set_disabled(cx, !can_hv || self.access_busy);
+            let hv_save = self.view.button(cx, ids!(history_visibility_save));
+            hv_save.set_text(cx, room_admin::bilingual("Save history visibility", "保存历史可见性"));
+            hv_save.set_visible(cx, can_hv);
+            hv_save.set_enabled(cx, can_hv && !self.access_busy);
+        }
+        self.view.view(cx, ids!(roles_panel)).set_visible(cx, self.editing_roles);
+        if self.editing_roles {
+            self.view.label(cx, ids!(roles_panel_title)).set_text(cx, room_admin::bilingual("Roles & Permissions", "成员角色与权限"));
+            let selected_entry = self.selected_role_user.as_ref().and_then(|uid| {
+                self.admin_data.as_ref()?.member_roles.iter().find(|r| &r.user_id == uid)
+            });
+            let show_editor = selected_entry.is_some_and(|e| e.can_edit);
+            self.view.view(cx, ids!(role_editor)).set_visible(cx, show_editor);
+            if let Some(entry) = selected_entry {
+                self.view.label(cx, ids!(role_target_label)).set_text(
+                    cx,
+                    &format!("{} ({})", entry.display_name, entry.user_id),
+                );
+            }
+            let viewer_pl = self.admin_data.as_ref().map_or(room_admin::ViewerPowerLevel::Int(0), |a| a.permissions.viewer_power_level);
+            self.view.button(cx, ids!(role_preset_admin)).set_enabled(cx, !self.roles_busy && viewer_pl.allows_assigning(room_admin::ROLE_ADMIN_LEVEL));
+            self.view.button(cx, ids!(role_preset_mod)).set_enabled(cx, !self.roles_busy && viewer_pl.allows_assigning(room_admin::ROLE_MODERATOR_LEVEL));
+            self.view.button(cx, ids!(role_preset_default)).set_enabled(cx, !self.roles_busy);
+            self.view.button(cx, ids!(role_custom_apply)).set_enabled(cx, !self.roles_busy);
+        }
+        self.view.view(cx, ids!(knocks_panel)).set_visible(cx, self.managing_knocks);
+        if self.managing_knocks {
+            self.view.label(cx, ids!(knocks_panel_title)).set_text(cx, room_admin::bilingual("Pending Join Requests", "待审批入群申请"));
+        }
+        let editing = self.renaming
+            || self.nicknaming
+            || self.editing_topic
+            || self.editing_avatar
+            || self.editing_access
+            || self.editing_roles
+            || self.managing_knocks;
         self.view.view(cx, ids!(services_panel)).set_visible(cx, self.services_open && !editing);
         self.view.view(cx, ids!(memory_view)).set_visible(cx, self.memory_open && !editing);
         self.view.view(cx, ids!(skills_view)).set_visible(cx, self.skills_open && !editing);
-        self.view.view(cx, ids!(information_list)).set_visible(cx, !self.services_open && !self.memory_open && !self.skills_open && !editing);
+        self.view.view(cx, ids!(threads_view)).set_visible(cx, self.threads_open && !editing);
+        self.view.view(cx, ids!(information_list)).set_visible(cx, !self.any_subpanel_open());
         let selected = self.view.drop_down(cx, ids!(room_services)).selected_item().checked_sub(1).and_then(|i| self.services.get(i));
         // The button is there to be pressed once an Agent is picked, and is gone for a picked
         // Agent that has no service to open.
@@ -1639,15 +3223,81 @@ impl Widget for MobileChatInfo {
             .button(cx, ids!(retry))
             .set_visible(cx, self.failed);
         let (columns, cell_width) = grid_columns(cx.peek_walk_turtle(walk).size.x);
+        let can_edit_topic = self.can_edit_topic();
+        let room_admin_active = self.admin_data.is_some();
+        let has_knocks = self.admin_data.as_ref().is_some_and(|a| !a.knock_requests.is_empty());
         let page = self.data.as_ref().map(|data| InfoPage {
             members: data.members.len(), can_remove: !data.removable.is_empty(), columns,
-            adding: self.adding, topic: !data.topic.is_empty(), choosing: self.choosing_notifications,
+            adding: self.adding, topic: !data.topic.is_empty() || can_edit_topic, choosing: self.choosing_notifications,
             agents: self.member_rows.as_ref().is_some_and(|rows| rows.agents),
+            room_admin: room_admin_active,
+            knock_requests: has_knocks,
         });
+        let info_list_uid = self.view.portal_list(cx, ids!(list)).widget_uid();
+        let roles_list_uid = self.view.portal_list(cx, ids!(roles_list)).widget_uid();
+        let knocks_list_uid = self.view.portal_list(cx, ids!(knocks_list)).widget_uid();
         self.rendered_rows.clear(); self.rendered_cells.clear();
         let mut previous = std::mem::take(&mut self.last_avatar);
         while let Some(item) = self.view.draw_walk(cx, scope, walk).step() {
-            if let Some(mut list) = item.borrow_mut::<PortalList>() {
+            let item_uid = item.widget_uid();
+            if item_uid == roles_list_uid {
+                if let Some(mut list) = item.borrow_mut::<PortalList>() {
+                    let roles = self.admin_data.as_ref().map(|a| (a.member_roles.as_slice(), a.permissions.users_default));
+                    let count = roles.map_or(0, |(r, _)| r.len());
+                    list.set_item_range(cx, 0, count);
+                    while let Some(index) = list.next_visible_item(cx) {
+                        if let Some((entries, default_pl)) = roles
+                            && let Some(entry) = entries.get(index)
+                        {
+                            let row = list.item(cx, index, id!(RoleItem));
+                            row.label(cx, ids!(member_name)).set_text(cx, &entry.display_name);
+                            row.label(cx, ids!(role_badge)).set_text(cx, &entry.role_badge(default_pl));
+                            row.draw_all(cx, scope);
+                        } else {
+                            list.item(cx, index, id!(Filler)).draw_all(cx, scope);
+                        }
+                    }
+                }
+                continue;
+            }
+            if item_uid == knocks_list_uid {
+                if let Some(mut list) = item.borrow_mut::<PortalList>() {
+                    let knocks = self.admin_data.as_ref().map(|a| a.knock_requests.as_slice());
+                    let count = knocks.map_or(0, |k| k.len());
+                    list.set_item_range(cx, 0, count);
+                    while let Some(index) = list.next_visible_item(cx) {
+                        if let Some(entries) = knocks
+                            && let Some(req) = entries.get(index)
+                        {
+                            let row = list.item(cx, index, id!(KnockItem));
+                            row.label(cx, ids!(knock_name)).set_text(cx, &req.display_name);
+                            row.label(cx, ids!(knock_user_id)).set_text(cx, req.user_id.as_str());
+                            let reason_lbl = row.label(cx, ids!(knock_reason));
+                            if let Some(reason) = req.reason.as_deref().filter(|s| !s.is_empty()) {
+                                reason_lbl.set_visible(cx, true);
+                                reason_lbl.set_text(cx, reason);
+                            } else {
+                                reason_lbl.set_visible(cx, false);
+                            }
+                            let approve = row.button(cx, ids!(knock_approve));
+                            approve.set_text(cx, room_admin::bilingual("Approve", "批准"));
+                            approve.set_visible(cx, req.can_approve);
+                            approve.set_enabled(cx, !self.knocks_busy);
+                            let reject = row.button(cx, ids!(knock_reject));
+                            reject.set_text(cx, room_admin::bilingual("Reject", "拒绝"));
+                            reject.set_visible(cx, req.can_reject);
+                            reject.set_enabled(cx, !self.knocks_busy);
+                            row.draw_all(cx, scope);
+                        } else {
+                            list.item(cx, index, id!(Filler)).draw_all(cx, scope);
+                        }
+                    }
+                }
+                continue;
+            }
+            if item_uid == info_list_uid
+                && let Some(mut list) = item.borrow_mut::<PortalList>()
+            {
                 let count = page.map_or(0, |page| page.rows());
                 list.set_item_range(cx, 0, count);
                 while let Some(index) = list.next_visible_item(cx) {
@@ -1714,7 +3364,13 @@ impl Widget for MobileChatInfo {
                         }
                         InfoRow::Topic => {
                             let widget = list.item(cx, index, id!(Topic));
-                            widget.label(cx, ids!(topic)).set_text(cx, &data.topic);
+                            let topic_display = if data.topic.is_empty() && can_edit_topic {
+                                room_admin::bilingual("Add a topic…", "添加房间简介…")
+                            } else {
+                                data.topic.as_str()
+                            };
+                            widget.label(cx, ids!(topic)).set_text(cx, topic_display);
+                            widget.view(cx, ids!(topic_chevron)).set_visible(cx, can_edit_topic);
                             widget
                         }
                         InfoRow::Back => list.item(cx, index, id!(Back)),
@@ -1723,9 +3379,17 @@ impl Widget for MobileChatInfo {
                             let widget = list.item(cx, index, id!(Action));
                             let name = shown_name(&data.room.display());
                             let nick = &self.member_rows.as_ref().unwrap().nickname;
+                            let access_summary = self.admin_data.as_ref().map(|a| a.access_summary()).unwrap_or_default();
+                            let knock_badge = self.admin_data.as_ref().map(|a| a.knock_count().to_string()).unwrap_or_default();
+                            let avatar_val = if self.admin_data.as_ref().is_some_and(|a| a.avatar_url.is_some()) {
+                                room_admin::bilingual("Set", "已设置")
+                            } else {
+                                room_admin::bilingual("None", "未设置")
+                            };
+                            let roles_val = self.admin_data.as_ref().map(|a| a.member_roles.len().to_string()).unwrap_or_default();
                             // The arrow promises that a tap leads somewhere.
                             widget.view(cx, ids!(chevron)).set_visible(cx, row != InfoRow::Name || data.can_rename);
-                            let (title, value) = match row {
+                            let (title, value): (&str, &str) = match row {
                                 InfoRow::Name => (crate::i18n::tr("Room name"), name.as_str()),
                                 InfoRow::Mode(mode) => modes().get(mode).map(|(mode, title)|(*title, if *mode == data.mode {"✓"} else {""})).unwrap_or(("", "")),
                                 InfoRow::Notifications => (crate::i18n::tr("Notifications"), match data.mode {
@@ -1738,6 +3402,11 @@ impl Widget for MobileChatInfo {
                                 InfoRow::Memory => (crate::i18n::tr("Memory"), ""),
                                 InfoRow::Skills => (crate::i18n::tr("Skills"), ""),
                                 InfoRow::AgentServices => (crate::i18n::tr("Room Agent services"), ""),
+                                InfoRow::RoomAvatar => (room_admin::bilingual("Room photo", "房间头像"), avatar_val),
+                                InfoRow::RoomAccess => (room_admin::bilingual("Access & History", "加入规则与历史"), access_summary.as_str()),
+                                InfoRow::MemberRoles => (room_admin::bilingual("Roles & Permissions", "成员角色与权限"), roles_val.as_str()),
+                                InfoRow::KnockRequests => (room_admin::bilingual("Pending join requests", "待审批入群申请"), knock_badge.as_str()),
+                                InfoRow::Threads => (room_admin::bilingual("Threads", "全部话题线程"), ""),
                                 _ => ("", ""),
                             };
                             widget.label(cx, ids!(title)).set_text(cx, title);
@@ -2029,7 +3698,7 @@ mod information_target_tests {
         for members in [0, 1, 3, 4, 5, 200] {
             for variant in 0..96 {
                 let (can_remove, adding, choosing, topic, columns, agents) = (variant & 1 == 1, variant & 2 == 2, variant & 4 == 4, variant & 8 == 8, 4 + variant % 48 / 16, variant >= 48);
-                let page = InfoPage {members, can_remove, columns, adding, topic, choosing, agents};
+                let page = InfoPage {members, can_remove, columns, adding, topic, choosing, agents, room_admin: false, knock_requests: false};
                 // Members in their order, then the tile that adds, then the tile that removes.
                 for index in 0..members {assert_eq!(page.cell(index), Some(InfoCell::Member(index)));}
                 assert_eq!(page.cell(members), Some(InfoCell::Add));
@@ -2167,7 +3836,7 @@ mod information_target_tests {
                 assert_eq!(info.request, previous);
                 assert!(info.data.as_ref().unwrap().members.iter().any(|m| m.user_id.as_str() == "@stale:example.org"));
                 info.update_room(&mut cx, selected.clone(), true);
-                assert!(info.data.is_none() && info.load_deadline.is_some());
+                assert!(info.data.is_some() && info.load_deadline.is_some());
                 assert_ne!(info.request, previous);
                 assert_eq!(info.agent_command, Some(command));
                 let refresh = info.request;
@@ -2216,7 +3885,7 @@ mod information_target_tests {
         assert!(page.pos.y>=summary.pos.y+summary.size.y-1.0,"the page follows the fixed summary");
         assert!(page.size.y>200.0,"the summary must leave space for the page");
         // Members, room details and settings are on the one page: no tab hides any of them.
-        let rows:Vec<_>=(0..5).map(|index|InfoPage {members:0,can_remove:false,columns:4,adding:false,topic:true,choosing:false,agents:false}.row(index)).collect();
+        let rows:Vec<_>=(0..5).map(|index|InfoPage {members:0,can_remove:false,columns:4,adding:false,topic:true,choosing:false,agents:false,room_admin:false,knock_requests:false}.row(index)).collect();
         assert_eq!(rows,[InfoRow::Members(0),InfoRow::Gap,InfoRow::Name,InfoRow::Topic,InfoRow::Notifications]);
         let mut drawn:Vec<_>=info.rendered_rows.values().copied().collect();
         drawn.sort_by_key(|row|format!("{row:?}"));
@@ -2582,6 +4251,8 @@ mod information_target_tests {
             epoch: 11,
             room_id: room_a.clone(),
             request: 10,
+            is_local_snapshot: false,
+            admin: None,
             result: Ok(ChatInfoData {
                 can_add_agent: true, can_invite: true,
                 room: RoomNameId::empty(room_a),
@@ -2611,5 +4282,283 @@ mod information_target_tests {
         info.origin = "https://a.test/".into();
         info.clear();
         assert!(!info.matches_response(&result));
+    }
+
+    #[test]
+    fn optimistic_swr_cache_and_diff_skip_and_account_switch_isolation() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut info = new_panel(&mut cx);
+        let owner_a = user("@alice:server");
+        let owner_b = user("@bob:server");
+        let room_id = matrix_sdk::ruma::room_id!("!cache:server").to_owned();
+        let room = RoomNameId::new(matrix_sdk::RoomDisplayName::Named("Cached Room".into()), room_id.clone());
+
+        info.owner = Some(owner_a.clone());
+        info.origin = "https://cache-test.invalid/".into();
+        info.epoch = 77;
+        info.room = Some(room.clone());
+        let data = ChatInfoData {
+            can_add_agent: true,
+            can_invite: true,
+            room: room.clone(),
+            topic: "Sprint notes".into(),
+            members: vec![member("@alice:server", "Alice"), member("@zed:server", "Zed")],
+            banned_members: HashSet::new(),
+            removable: HashSet::new(),
+            can_rename: true,
+            invited: HashSet::new(),
+            mode: Some(RoomNotificationMode::AllMessages),
+        };
+        let mut data_copy = data.clone();
+        assert!(chat_info_data_eq(&data, &data_copy));
+        data_copy.topic = "Updated".into();
+        assert!(!chat_info_data_eq(&data, &data_copy));
+
+        info.data = Some(data.clone());
+        info.cache_current_snapshot();
+
+        let pin_a = AccountCachePin {
+            owner: owner_a.clone(),
+            origin: "https://cache-test.invalid/".into(),
+            epoch: 77,
+        };
+        let hit = info.lookup_cached_room(&pin_a, &room_id);
+        assert!(hit.is_some(), "same account pin must get 0ms cache hit");
+        assert_eq!(hit.unwrap().data.topic, "Sprint notes");
+
+        // Switching account pin clears cache and never leaks Account A's room to Account B.
+        let pin_b = AccountCachePin {
+            owner: owner_b,
+            origin: "https://cache-test.invalid/".into(),
+            epoch: 78,
+        };
+        assert!(info.lookup_cached_room(&pin_b, &room_id).is_none());
+        assert!(info.info_cache.is_empty());
+
+        // Logout clears account cache.
+        info.owner = Some(owner_a);
+        info.data = Some(data);
+        info.cache_current_snapshot();
+        assert!(!info.info_cache.is_empty());
+        info.clear_account_cache();
+        assert!(info.info_cache.is_empty());
+    }
+
+    #[test]
+    fn schwartzian_member_sort_orders_deterministically_with_service_last() {
+        let mut members = vec![
+            member("@_hagency_service:s", "AAA Service"),
+            member("@z:s", "beta"),
+            member("@a:s", "Beta"),
+            member("@m:s", "alpha"),
+        ];
+        sort_members_fast(&mut members, true);
+        let ids: Vec<_> = members.iter().map(|m| m.user_id.as_str()).collect();
+        assert_eq!(ids, vec!["@m:s", "@a:s", "@z:s", "@_hagency_service:s"]);
+    }
+
+    #[test]
+    fn room_admin_subpanels_and_info_page_rows_work_with_permission_gating() {
+        use matrix_sdk::ruma::{
+            events::room::{
+                history_visibility::HistoryVisibility,
+                join_rules::JoinRule,
+                power_levels::RoomPowerLevelsEventContent,
+            },
+            int, mxc_uri, user_id,
+        };
+        use ruma::room_version_rules::AuthorizationRules;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut info = new_panel(&mut cx);
+        let room_id = matrix_sdk::ruma::room_id!("!admin:server").to_owned();
+        let room = RoomNameId::new(matrix_sdk::RoomDisplayName::Named("Admin Room".into()), room_id.clone());
+        let owner = user("@admin:server");
+        let members = vec![
+            member("@admin:server", "Admin"),
+            member("@bob:server", "Bob"),
+        ];
+
+        let mut pl = RoomPowerLevelsEventContent::new(&AuthorizationRules::V10);
+        pl.users.insert(user_id!("@admin:server").to_owned(), int!(100));
+        pl.users.insert(user_id!("@bob:server").to_owned(), int!(0));
+        let levels = RoomPowerLevels::new(pl.into(), &AuthorizationRules::V10, []);
+
+        let mut admin_data = room_admin::RoomAdminData::build(
+            None,
+            Some(JoinRule::Knock),
+            HistoryVisibility::Shared,
+            Some(&levels),
+            user_id!("@admin:server"),
+            &members,
+            &HashSet::new(),
+            &HashSet::new(),
+            &[],
+        );
+        admin_data.knock_requests.push(room_admin::KnockRequest {
+            user_id: user("@knocker:server"),
+            display_name: "Knocker".into(),
+            reason: Some("Please let me in".into()),
+            avatar_url: None,
+            can_approve: true,
+            can_reject: true,
+        });
+
+        info.owner = Some(owner.clone());
+        info.origin = "https://server/".into();
+        info.epoch = 5;
+        info.room = Some(room.clone());
+        info.data = Some(ChatInfoData {
+            can_add_agent: true,
+            can_invite: true,
+            room,
+            topic: String::new(),
+            members,
+            banned_members: HashSet::new(),
+            removable: HashSet::from([user("@bob:server")]),
+            can_rename: true,
+            invited: HashSet::new(),
+            mode: None,
+        });
+        info.admin_data = Some(admin_data);
+
+        // InfoPage exposes Topic (even when empty because admin can edit), RoomAvatar,
+        // RoomAccess, MemberRoles, KnockRequests, Threads, and Encryption.
+        let page = InfoPage {
+            members: 2,
+            can_remove: true,
+            columns: 4,
+            adding: false,
+            topic: true,
+            choosing: false,
+            agents: false,
+            room_admin: true,
+            knock_requests: true,
+        };
+        let rows: Vec<_> = (0..page.rows()).map(|i| page.row(i)).collect();
+        assert!(rows.contains(&InfoRow::Topic));
+        assert!(rows.contains(&InfoRow::RoomAvatar));
+        assert!(rows.contains(&InfoRow::RoomAccess));
+        assert!(rows.contains(&InfoRow::MemberRoles));
+        assert!(rows.contains(&InfoRow::KnockRequests));
+        assert!(rows.contains(&InfoRow::Threads));
+        assert_eq!(rows.last(), Some(&InfoRow::Encryption));
+
+        // Topic edit & completion
+        info.tap_topic(&mut cx);
+        assert!(info.editing_topic);
+        info.topic_request = 1;
+        info.topic_busy = true;
+        info.finish_topic(
+            &mut cx,
+            &TopicUpdated {
+                owner: owner.clone(),
+                origin: "https://server/".into(),
+                epoch: 5,
+                room_id: room_id.clone(),
+                request: 1,
+                result: Ok("New room topic".into()),
+            },
+        );
+        assert!(!info.editing_topic);
+        assert_eq!(info.data.as_ref().unwrap().topic, "New room topic");
+
+        // Avatar update completion
+        info.open_avatar_panel(&mut cx);
+        assert!(info.editing_avatar);
+        info.avatar_request = 2;
+        info.avatar_busy = true;
+        let mxc = mxc_uri!("mxc://server/room-photo").to_owned();
+        info.finish_avatar(
+            &mut cx,
+            &RoomAvatarUpdated {
+                owner: owner.clone(),
+                origin: "https://server/".into(),
+                epoch: 5,
+                room_id: room_id.clone(),
+                request: 2,
+                result: Ok(Some(mxc.clone())),
+            },
+        );
+        assert_eq!(info.admin_data.as_ref().unwrap().avatar_url, Some(mxc));
+
+        // Access & history completion
+        info.open_access_panel(&mut cx);
+        assert!(info.editing_access);
+        info.access_request = 3;
+        info.access_busy = true;
+        info.finish_access(
+            &mut cx,
+            &RoomAccessUpdated {
+                owner: owner.clone(),
+                origin: "https://server/".into(),
+                epoch: 5,
+                room_id: room_id.clone(),
+                request: 3,
+                result: Ok(AccessUpdateKind::JoinRule(room_admin::RoomJoinRuleOption::Public)),
+            },
+        );
+        assert_eq!(
+            info.admin_data.as_ref().unwrap().join_rule,
+            room_admin::RoomJoinRuleOption::Public
+        );
+
+        // Role update completion
+        info.open_roles_panel(&mut cx);
+        assert!(info.editing_roles);
+        info.roles_request = 4;
+        info.roles_busy = true;
+        info.finish_role(
+            &mut cx,
+            &MemberRoleUpdated {
+                owner: owner.clone(),
+                origin: "https://server/".into(),
+                epoch: 5,
+                room_id: room_id.clone(),
+                request: 4,
+                target_user_id: user("@bob:server"),
+                result: Ok(50),
+            },
+        );
+        let bob_role = info
+            .admin_data
+            .as_ref()
+            .unwrap()
+            .member_roles
+            .iter()
+            .find(|r| r.user_id.as_str() == "@bob:server")
+            .unwrap();
+        assert_eq!(bob_role.power_level, room_admin::ViewerPowerLevel::Int(50));
+
+        // Knock decision completion removes processed request from queue
+        info.open_knocks_panel(&mut cx);
+        assert!(info.managing_knocks);
+        info.knocks_request = 5;
+        info.knocks_busy = true;
+        info.finish_knock(
+            &mut cx,
+            &KnockDecisionCompleted {
+                owner,
+                origin: "https://server/".into(),
+                epoch: 5,
+                room_id,
+                request: 5,
+                user_id: user("@knocker:server"),
+                approved: true,
+                result: Ok(()),
+            },
+        );
+        assert!(info.admin_data.as_ref().unwrap().knock_requests.is_empty());
+
+        // Draw panels cleanly with 0 script errors.
+        info.owner = None;
+        info.close_subpanels();
+        draw_information(&mut info, &mut cx);
+        info.editing_roles = true;
+        draw_information(&mut info, &mut cx);
+        info.editing_roles = false;
+        info.managing_knocks = true;
+        draw_information(&mut info, &mut cx);
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
     }
 }

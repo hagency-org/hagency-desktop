@@ -18,7 +18,11 @@ use std::{
 };
 use crate::mini_app::{MiniAppCardWidgetRefExt, SharedMiniApp};
 use crate::forwarding::{ForwardAction, ForwardBundle, ForwardCardWidgetRefExt, ForwardMessage};
-use crate::home::mobile_chat_info::MobileChatInfoWidgetExt;
+use crate::home::mobile_chat_info::{
+    MobileChatInfoWidgetExt,
+    pinned_messages_bar::{PinnedMessagesBarAction, PinnedMessagesBarWidgetExt},
+};
+use crate::home::create_poll_modal::CreatePollModalAction;
 use crate::shared::navigation_bar_button::NavigationBarButtonWidgetExt;
 
 use hashbrown::{HashMap, HashSet};
@@ -76,7 +80,7 @@ use crate::{
         popup_list::{PopupKind, enqueue_popup_notification},
         restore_status_view::RestoreStatusViewWidgetExt,
         room_input_popup_menu::{
-            RoomInputPopupMenuAction, RoomInputPopupMenuRef, RoomInputPopupMenuWidgetExt,
+            RoomInputPopupMenuAction, RoomInputPopupMenuPollAction, RoomInputPopupMenuRef, RoomInputPopupMenuWidgetExt,
         },
         text_or_image::{TextOrImageAction, TextOrImageRef, TextOrImageWidgetRefExt},
         timestamp::TimestampWidgetRefExt,
@@ -1260,6 +1264,8 @@ script_mod! {
                 width: Fill, height: Fill,
                 flow: Down,
 
+                pinned_messages_bar := mod.widgets.PinnedMessagesBar {}
+
                 // First, display the timeline of all messages/events.
                 timeline := mod.widgets.Timeline { }
 
@@ -2073,6 +2079,11 @@ impl Widget for RoomScreen {
             if let Some(action) = room_input_popup_menu.selected(actions) {
                 self.handle_room_input_popup_menu_action(cx, action);
             }
+            if room_input_popup_menu.create_poll_selected(actions) {
+                if let Some(room_id) = self.room_id().cloned() {
+                    cx.action(CreatePollModalAction::Open(room_id));
+                }
+            }
 
             for (index, wr) in portal_list.items_with_actions(actions) {
                 // Handle a hover-in action on the reaction list: show a reaction summary.
@@ -2420,12 +2431,27 @@ impl Widget for RoomScreen {
         let mut handled_disclosures = HashSet::new();
         for (index, wr) in disclosure_rows {
             if !handled_disclosures.insert(index) { continue; }
-            if wr.button(cx, ids!(system_updates)).clicked(&actions_generated_within_this_room_screen) {
+            let toggle = wr.button(cx, ids!(system_updates));
+            if toggle.clicked(&actions_generated_within_this_room_screen) {
+                toggle.reset_hover(cx);
                 if let Some(tl) = self.tl_state.as_mut() {
+                    let cleared_through = super::chat_actions::cleared_through(tl.kind.room_id());
+                    tl.refresh_system_update_groups(cleared_through);
+                    let group_range = tl
+                        .system_update_groups
+                        .as_ref()
+                        .and_then(|groups| groups.group_at(index))
+                        .map(|group| group.range.clone());
                     if let Some(event) = tl.items.get(index).and_then(|item| item.as_event()) {
                         let id = event.identifier();
-                        if !tl.expanded_system_updates.remove(&id) { tl.expanded_system_updates.insert(id); }
+                        if !tl.expanded_system_updates.remove(&id) {
+                            tl.expanded_system_updates.insert(id);
+                        }
                         tl.system_update_groups = None;
+                        if let Some(range) = group_range {
+                            tl.content_drawn_since_last_update.remove(range.clone());
+                            tl.profile_drawn_since_last_update.remove(range);
+                        }
                     }
                 }
                 self.relayout_redraws_left = 12;
@@ -2447,6 +2473,30 @@ impl Widget for RoomScreen {
                     self.handle_room_input_popup_menu_action(cx, room_popup_menu_action);
                     return false;
                 }
+            }
+            if matches!(
+                action.as_widget_action().cast(),
+                RoomInputPopupMenuPollAction::CreatePoll
+            ) {
+                if let Some(room_id) = self.room_id().cloned() {
+                    cx.action(CreatePollModalAction::Open(room_id));
+                }
+                return false;
+            }
+            if let PinnedMessagesBarAction::JumpToEvent { room_id, event_id } =
+                action.as_widget_action().cast()
+            {
+                if self.room_id() == Some(&room_id) {
+                    self.jump_to_event(
+                        cx,
+                        &event_id,
+                        None,
+                        crate::i18n::tr("pinned message").to_owned(),
+                        &portal_list,
+                        &loading_pane,
+                    );
+                }
+                return false;
             }
 
             // Handle the action that requests to show the user profile sliding pane.
@@ -2606,6 +2656,9 @@ impl Widget for RoomScreen {
                     }
                     let group_header = system_group.filter(|group| group.range.start == tl_idx)
                         .map(|group| (group.range.len(), group.expanded));
+                    let group_summary_label = system_group
+                        .filter(|group| group.range.start == tl_idx)
+                        .map(|group| format_system_update_group_label(tl_items, group.range.clone(), group.expanded));
 
                     // Determine whether this item's content and profile have been drawn since the last update.
                     // Pass this state to each of the `populate_*` functions so they can attempt to re-use
@@ -2814,6 +2867,13 @@ impl Widget for RoomScreen {
                             (item, ItemDrawnStatus::both_drawn())
                         }
                     };
+
+                    if let Some(summary) = group_summary_label {
+                        let btn = item.button(cx, ids!(system_updates));
+                        if btn.text() != summary {
+                            btn.set_text(cx, &summary);
+                        }
+                    }
 
                     // Now that we've drawn the item, add its index to the set of drawn items.
                     if item_new_draw_status.content_drawn {
@@ -3466,6 +3526,14 @@ impl RoomScreen {
                 }
                 TimelineUpdate::PinnedEvents(pinned_events) => {
                     self.pinned_events = pinned_events;
+                    if matches!(tl.kind, TimelineKind::MainRoom { .. }) {
+                        let bar = self.view.pinned_messages_bar(cx, ids!(pinned_messages_bar));
+                        if self.pinned_events.is_empty() {
+                            bar.clear(cx);
+                        } else {
+                            bar.load_for_room(cx, tl.kind.room_id().clone());
+                        }
+                    }
                     // We need to redraw any events that might have been pinned or unpinned
                     // in order to have all events properly reflect their pinned state.
                     // However, it's intractable to find exactly which events in the timeline
@@ -4748,7 +4816,11 @@ impl RoomScreen {
             room_input_bar_state: room_input_bar.save_state(),
         };
         tl.saved_state = state;
-        tl.shed_previews();
+        // Clear per-row draw flags because a single-pane `RoomScreen` reuses its
+        // `PortalList` across rooms, while keeping `media_cache`, `link_preview_cache`,
+        // `room_members`, `parsed_cards`, and `saved_state` warm inside the K=8 LRU.
+        tl.content_drawn_since_last_update.clear();
+        tl.profile_drawn_since_last_update.clear();
         // Store this Timeline's `TimelineUiState` until a RoomScreen shows it again.
         timeline_state_store::put_back(self.widget_uid(), tl);
     }
@@ -4797,6 +4869,9 @@ impl RoomScreen {
             tl_state.tombstone_info.as_ref(),
             tl_state.is_encrypted,
         );
+        if let Some(members) = tl_state.room_members.clone() {
+            room_input_bar.set_room_context(cx, self.widget_uid(), tl_state.kind.clone(), Some(members));
+        }
     }
 
     /// The request for the room's history that is this screen's to answer: one its own
@@ -5058,6 +5133,14 @@ impl RoomScreen {
         crate::agent_access::room_roster::request(room_name_id.room_id());
         self.view.action_room_board(cx, ids!(actions_board)).select(cx,
             if matches!(timeline_kind, TimelineKind::MainRoom { .. }) { Some(room_name_id.room_id().clone()) } else { None });
+        if !retrying_same_conversation {
+            let pinned_bar = self.view.pinned_messages_bar(cx, ids!(pinned_messages_bar));
+            if matches!(timeline_kind, TimelineKind::MainRoom { .. }) {
+                pinned_bar.load_for_room(cx, room_name_id.room_id().clone());
+            } else {
+                pinned_bar.clear(cx);
+            }
+        }
         self.view.view(cx, ids!(room_screen_wrapper)).set_visible(cx, true);
 
         // Tell the room input bar which room/thread we're now displaying.
@@ -5077,6 +5160,7 @@ impl RoomScreen {
         self.clear_typing(cx);
         self.view.identity_reset_banner(cx, ids!(identity_reset_banner)).show_or_hide(cx, None);
         self.view.action_room_board(cx, ids!(actions_board)).select(cx, None);
+        self.view.pinned_messages_bar(cx, ids!(pinned_messages_bar)).clear(cx);
         self.hide_timeline();
         // Dropping the loading pane state cancels any in-progress event search.
         self.loading_pane(cx, ids!(loading_pane)).hide(cx);
@@ -5813,13 +5897,45 @@ mod timeline_state_store {
         Missing,
     }
 
+    use std::collections::VecDeque;
+
+    /// Keep the K most recently visited hidden rooms warm (preserving their
+    /// `media_cache`, `link_preview_cache`, and `room_members`) so rapid room
+    /// switches restore instantaneously; older parked rooms shed heavy caches
+    /// while retaining their lightweight scroll position and reading anchor.
+    const RECENT_WARM_TIMELINES: usize = 8;
+
     thread_local! {
         /// All timeline states (for timelines that have been shown),
         /// one per room/thread timeline. Only relevant from the main UI thread.
         static TIMELINE_STATES: RefCell<HashMap<TimelineKind, StateEntry>> = RefCell::new(HashMap::new());
+        /// LRU order of recently parked timelines (oldest at front, newest at back).
+        static RECENT_WARM: RefCell<VecDeque<TimelineKind>> = RefCell::new(VecDeque::new());
+    }
+
+    fn remove_from_recent_warm(kind: &TimelineKind) {
+        RECENT_WARM.with_borrow_mut(|recent| {
+            recent.retain(|k| k != kind);
+        });
+    }
+
+    fn touch_recent_warm(states: &mut HashMap<TimelineKind, StateEntry>, kind: TimelineKind) {
+        RECENT_WARM.with_borrow_mut(|recent| {
+            recent.retain(|k| k != &kind);
+            recent.push_back(kind);
+            while recent.len() > RECENT_WARM_TIMELINES {
+                if let Some(evicted) = recent.pop_front()
+                    && let Some(StateEntry::Stored(tl)) = states.get_mut(&evicted)
+                {
+                    tl.shed_previews();
+                }
+            }
+        });
     }
 
     pub(crate) fn trim_parked_media() {
+        blurhash_texture_cache::clear();
+        RECENT_WARM.with_borrow_mut(|recent| recent.clear());
         TIMELINE_STATES.with(|states| {
             let Ok(mut states) = states.try_borrow_mut() else { return };
             for state in states.values_mut() {
@@ -5831,6 +5947,7 @@ mod timeline_state_store {
     }
 
     pub(super) fn release_history(kind: &TimelineKind, channel: usize) {
+        remove_from_recent_warm(kind);
         TIMELINE_STATES.with_borrow_mut(|states| {
             if let Some(StateEntry::Stored(state)) = states.get_mut(kind) {
                 if state.update_receiver.identity() > channel { return; }
@@ -5853,6 +5970,7 @@ mod timeline_state_store {
 
     /// Attempts to take ownership of the saved UI state for `kind`.
     pub(super) fn take(_cx: &mut Cx, kind: &TimelineKind, owner: WidgetUid) -> TakeResult {
+        remove_from_recent_warm(kind);
         TIMELINE_STATES.with_borrow_mut(|states| {
             match states.remove(kind) {
                 Some(StateEntry::Stored(state)) => {
@@ -5873,6 +5991,7 @@ mod timeline_state_store {
     /// This is only supposed to be used when a new timeline is created by taking
     /// the backend timeline endpoints.
     pub(super) fn mark_taken(_cx: &mut Cx, kind: &TimelineKind, owner: WidgetUid) {
+        remove_from_recent_warm(kind);
         TIMELINE_STATES.with_borrow_mut(|states| {
             match states.insert(kind.clone(), StateEntry::Taken { owner, invalidated: false }) {
                 Some(StateEntry::Stored(_)) => {
@@ -5904,12 +6023,14 @@ mod timeline_state_store {
                 Some(StateEntry::Taken { owner: current, invalidated }) if *current == owner => {
                     if *invalidated {
                         states.remove(&kind);
+                        remove_from_recent_warm(&kind);
                         return;
                     }
                 }
                 _ => return,
             }
-            states.insert(kind, StateEntry::Stored(state));
+            states.insert(kind.clone(), StateEntry::Stored(state));
+            touch_recent_warm(states, kind);
         });
     }
 
@@ -5918,6 +6039,7 @@ mod timeline_state_store {
     /// This is used when all timeline UI state is being reset globally, such as
     /// during logout or session teardown.
     pub(super) fn clear_all(_cx: &mut Cx) {
+        RECENT_WARM.with_borrow_mut(|recent| recent.clear());
         TIMELINE_STATES.with_borrow_mut(|states| {
             states.clear();
         });
@@ -5929,6 +6051,7 @@ mod timeline_state_store {
     /// This ensures that a new timeline (and async sync task) will be re-created for it
     /// the next time that we want to show it.
     pub(super) fn invalidate(_cx: &mut Cx, kind: &TimelineKind) {
+        remove_from_recent_warm(kind);
         TIMELINE_STATES.with_borrow_mut(|states| {
             if let Some(StateEntry::Taken { invalidated, .. }) = states.get_mut(kind) {
                 // If this timeline is currently being shown (it was `Taken`), just set the flag
@@ -5945,6 +6068,9 @@ mod timeline_state_store {
     /// Invalidates the states of a room's main timeline and all of its thread timelines,
     /// e.g., for when that room has been left or banned.
     pub(super) fn invalidate_entire_room(_cx: &mut Cx, room_id: &RoomId) {
+        RECENT_WARM.with_borrow_mut(|recent| {
+            recent.retain(|kind| kind.room_id() != room_id);
+        });
         TIMELINE_STATES.with_borrow_mut(|states| {
             states.retain(|kind, entry| {
                 if kind.room_id() != room_id {
@@ -5960,6 +6086,16 @@ mod timeline_state_store {
                 }
             });
         });
+    }
+
+    #[cfg(test)]
+    pub(super) fn warm_len() -> usize {
+        RECENT_WARM.with_borrow(|recent| recent.len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_warm(kind: &TimelineKind) -> bool {
+        RECENT_WARM.with_borrow(|recent| recent.iter().any(|k| k == kind))
     }
 
     /// Clears `content_drawn_since_last_update` on every cached timeline state so image/media
@@ -6969,10 +7105,11 @@ fn populate_message_view(
                         let html_or_plaintext_ref =
                             item.html_or_plaintext(cx, ids!(content.message));
                         item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
-                        new_drawn_status.content_drawn = populate_audio_message_content(
+                        new_drawn_status.content_drawn = populate_audio_message_content_with_event(
                             cx,
                             &html_or_plaintext_ref,
                             audio,
+                            Some(event_tl_item),
                         );
                         (item, false)
                     }
@@ -6985,32 +7122,69 @@ fn populate_message_view(
                         size: video.info.as_ref().and_then(|i| i.size).map(u64::from),
                         kind: DownloadKind::Video,
                     });
-                    let template = if mobile {
-                        if event_tl_item.is_own() { id!(MobileOwnMessage) } else { id!(MobileMessage) }
-                    } else if own_on_right {
-                        id!(OwnMessage)
-                    } else if use_compact_view {
-                        id!(CondensedMessage)
+                    let has_preview = !agent_reply
+                        && video.info.as_ref().is_some_and(|info| {
+                            info.thumbnail_source.is_some()
+                                || (info.blurhash.is_some()
+                                    && info.width.is_some()
+                                    && info.height.is_some())
+                        });
+                    if has_preview {
+                        let template = if mobile {
+                            if event_tl_item.is_own() { id!(MobileOwnImageMessage) } else { id!(MobileImageMessage) }
+                        } else if own_on_right {
+                            id!(OwnImageMessage)
+                        } else if use_compact_view {
+                            id!(CondensedImageMessage)
+                        } else {
+                            id!(ImageMessage)
+                        };
+                        let (item, existed) = list.item_with_existed(cx, item_id, template);
+                        if existed && item_drawn_status.content_drawn {
+                            (item, true)
+                        } else {
+                            let text_or_image_ref = item.text_or_image(cx, ids!(content.message.image));
+                            let thumb_drawn = populate_video_thumbnail_content(
+                                cx,
+                                &text_or_image_ref,
+                                video,
+                                media_cache,
+                            );
+                            let caption_view = item.view(cx, ids!(content.message.caption_view));
+                            let caption_ref = item.html_or_plaintext(cx, ids!(content.message.caption_view.caption));
+                            caption_ref.show_html(cx, format_video_metadata_html(video, false));
+                            caption_view.set_visible(cx, true);
+                            new_drawn_status.content_drawn = thumb_drawn;
+                            (item, false)
+                        }
                     } else {
-                        id!(Message)
-                    };
-                    let (item, existed) = list.item_with_existed(cx, item_id, template);
-                    if existed && item_drawn_status.content_drawn {
-                        (item, true)
-                    } else if agent_reply {
-                        item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
-                        new_drawn_status.content_drawn = true;
-                        (item, false)
-                    } else {
-                        let html_or_plaintext_ref =
-                            item.html_or_plaintext(cx, ids!(content.message));
-                        item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
-                        new_drawn_status.content_drawn = populate_video_message_content(
-                            cx,
-                            &html_or_plaintext_ref,
-                            video,
-                        );
-                        (item, false)
+                        let template = if mobile {
+                            if event_tl_item.is_own() { id!(MobileOwnMessage) } else { id!(MobileMessage) }
+                        } else if own_on_right {
+                            id!(OwnMessage)
+                        } else if use_compact_view {
+                            id!(CondensedMessage)
+                        } else {
+                            id!(Message)
+                        };
+                        let (item, existed) = list.item_with_existed(cx, item_id, template);
+                        if existed && item_drawn_status.content_drawn {
+                            (item, true)
+                        } else if agent_reply {
+                            item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
+                            new_drawn_status.content_drawn = true;
+                            (item, false)
+                        } else {
+                            let html_or_plaintext_ref =
+                                item.html_or_plaintext(cx, ids!(content.message));
+                            item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
+                            new_drawn_status.content_drawn = populate_video_message_content(
+                                cx,
+                                &html_or_plaintext_ref,
+                                video,
+                            );
+                            (item, false)
+                        }
                     }
                 }
                 MessageType::VerificationRequest(verification) => {
@@ -7324,6 +7498,9 @@ fn populate_message_view(
         is_blocked_by_failed_send,
         is_room_encrypted,
     );
+    if !used_cached_item {
+        item.as_message().mark_bubble_layout_dirty();
+    }
 
     let answer = match (&msg_like_content.kind, &derived.usage) {
         (MsgLikeKind::Message(msg), Some((end, _))) => msg.msgtype().body().get(..*end),
@@ -7520,12 +7697,16 @@ fn populate_message_view(
         #[cfg(not(feature = "agent_chat"))]
         let streaming = false;
         if streaming {
-            edited_indicator.set_visible(cx, false);
+            if edited_indicator.visible() {
+                edited_indicator.content().as_edited_indicator().hide(cx);
+                edited_indicator.set_visible(cx, false);
+            }
         } else {
             edited_indicator.set_visible(cx, true);
             edited_indicator.content().as_edited_indicator().set_latest_edit(cx, timeline_kind.room_id(), event_tl_item);
         }
-    } else {
+    } else if edited_indicator.visible() {
+        edited_indicator.content().as_edited_indicator().hide(cx);
         edited_indicator.set_visible(cx, false);
     }
 
@@ -7887,6 +8068,114 @@ fn populate_media_caption(
     caption_view.set_visible(cx, should_show);
 }
 
+fn blurhash_dimensions(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let aspect_ratio: f32 = width as f32 / height as f32;
+    let (mut capped_width, mut capped_height) = (width, height);
+    if capped_height > BLURHASH_IMAGE_MAX_SIZE {
+        capped_height = BLURHASH_IMAGE_MAX_SIZE;
+        capped_width = (capped_height as f32 * aspect_ratio).floor().max(1.0) as u32;
+    }
+    if capped_width > BLURHASH_IMAGE_MAX_SIZE {
+        capped_width = BLURHASH_IMAGE_MAX_SIZE;
+        capped_height = (capped_width as f32 / aspect_ratio).floor().max(1.0) as u32;
+    }
+    Some((capped_width.max(1), capped_height.max(1)))
+}
+
+/// Bounded UI-thread LRU cache of decoded 32px blurhash GPU textures so repeated
+/// draws and row recycling bind an existing `Texture` in O(1) without re-running
+/// cosine decoding or allocating duplicate GPU textures.
+mod blurhash_texture_cache {
+    use super::*;
+    use std::collections::VecDeque;
+
+    pub(super) const MAX_CACHED_TEXTURES: usize = 128;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct Key {
+        blurhash: String,
+        width: u32,
+        height: u32,
+    }
+
+    #[derive(Default)]
+    struct Cache {
+        entries: HashMap<Key, Texture>,
+        lru: VecDeque<Key>,
+    }
+
+    impl Cache {
+        fn get(&mut self, key: &Key) -> Option<Texture> {
+            let texture = self.entries.get(key)?.clone();
+            if let Some(pos) = self.lru.iter().position(|k| k == key) {
+                self.lru.remove(pos);
+            }
+            self.lru.push_back(key.clone());
+            Some(texture)
+        }
+
+        fn insert(&mut self, key: Key, texture: Texture) {
+            if let Some(pos) = self.lru.iter().position(|k| k == &key) {
+                self.lru.remove(pos);
+            }
+            self.entries.insert(key.clone(), texture);
+            self.lru.push_back(key);
+            while self.entries.len() > MAX_CACHED_TEXTURES {
+                if let Some(oldest) = self.lru.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn clear(&mut self) {
+            self.entries.clear();
+            self.lru.clear();
+        }
+    }
+
+    thread_local! {
+        static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
+    }
+
+    pub(super) fn get_or_decode(
+        cx: &mut Cx,
+        blurhash: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<Texture, image_cache::ImageError> {
+        let key = Key {
+            blurhash: blurhash.to_owned(),
+            width,
+            height,
+        };
+        if let Some(texture) = CACHE.with_borrow_mut(|cache| cache.get(&key)) {
+            return Ok(texture);
+        }
+        let data = blurhash::decode(blurhash, width, height, 1.0).map_err(|e| {
+            error!("Failed to decode blurhash {e:?}");
+            image_cache::ImageError::EmptyData
+        })?;
+        let img_buff = ImageBuffer::new(&data, width as usize, height as usize)?;
+        let texture = img_buff.into_new_texture(cx);
+        CACHE.with_borrow_mut(|cache| cache.insert(key, texture.clone()));
+        Ok(texture)
+    }
+
+    pub(super) fn clear() {
+        CACHE.with_borrow_mut(Cache::clear);
+    }
+
+    #[cfg(test)]
+    pub(super) fn len() -> usize {
+        CACHE.with_borrow(|cache| cache.entries.len())
+    }
+}
+
 fn decode_blurhash_into_image(
     cx: &mut Cx,
     image_info: Option<&ImageInfo>,
@@ -7905,33 +8194,15 @@ fn decode_blurhash_into_image(
     let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
         return Err(image_cache::ImageError::EmptyData);
     };
-    if width == 0 || height == 0 {
+    // Cap the blurhash to a max size of 32 pixels in each dimension; GPU linear
+    // filtering upscales the low-frequency gradient smoothly with 244x less work.
+    let Some((capped_width, capped_height)) = blurhash_dimensions(width, height) else {
         warning!("Image had an invalid aspect ratio (width or height of 0).");
         return Err(image_cache::ImageError::EmptyData);
-    }
-    let aspect_ratio: f32 = width as f32 / height as f32;
-    // Cap the blurhash to a max size of 500 pixels in each dimension
-    // because the `blurhash::decode()` function can be rather expensive.
-    let (mut capped_width, mut capped_height) = (width, height);
-    if capped_height > BLURHASH_IMAGE_MAX_SIZE {
-        capped_height = BLURHASH_IMAGE_MAX_SIZE;
-        capped_width = (capped_height as f32 * aspect_ratio).floor().max(1.0) as u32;
-    }
-    if capped_width > BLURHASH_IMAGE_MAX_SIZE {
-        capped_width = BLURHASH_IMAGE_MAX_SIZE;
-        capped_height = (capped_width as f32 / aspect_ratio).floor().max(1.0) as u32;
-    }
-    match blurhash::decode(blurhash, capped_width, capped_height, 1.0) {
-        Ok(data) => ImageBuffer::new(&data, capped_width as usize, capped_height as usize).map(|img_buff| {
-            let texture = Some(img_buff.into_new_texture(cx));
-            img.set_texture(cx, texture);
-            img.size_in_pixels(cx).unwrap_or_default()
-        }),
-        Err(e) => {
-            error!("Failed to decode blurhash {e:?}");
-            Err(image_cache::ImageError::EmptyData)
-        }
-    }
+    };
+    let texture = blurhash_texture_cache::get_or_decode(cx, blurhash, capped_width, capped_height)?;
+    img.set_texture(cx, Some(texture));
+    Ok(img.size_in_pixels(cx).unwrap_or_default())
 }
 
 fn show_loaded_timeline_image(
@@ -8349,46 +8620,278 @@ fn populate_file_message_content(
     true
 }
 
-/// Draws an audio message's content into the given `message_content_widget`.
-///
-/// Returns whether the audio message content was fully drawn.
+/// Formats a media duration in milliseconds as `mm:ss` (or `h:mm:ss` for >= 1 hour).
+fn format_media_duration(duration_ms: u64) -> String {
+    let total_secs = (duration_ms + 500) / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+/// Extracts MSC3245 voice marker and MSC1767 audio metadata (`duration` ms and `waveform` samples)
+/// from raw Matrix event JSON (checking `m.new_content` for edited events first).
+fn extract_msc1767_voice_and_waveform(raw_json: Option<&serde_json::Value>) -> (bool, Option<u64>, Vec<u64>) {
+    let Some(content) = raw_json.and_then(|v| v.get("content")) else {
+        return (false, None, Vec::new());
+    };
+    let effective = content.get("m.new_content").unwrap_or(content);
+    let is_voice = effective.get("org.matrix.msc3245.voice").is_some()
+        || content.get("org.matrix.msc3245.voice").is_some();
+    let audio_ext = effective
+        .get("org.matrix.msc1767.audio")
+        .or_else(|| content.get("org.matrix.msc1767.audio"));
+    let duration_ms = audio_ext
+        .and_then(|a| a.get("duration"))
+        .and_then(|d| d.as_u64());
+    let waveform = audio_ext
+        .and_then(|a| a.get("waveform"))
+        .and_then(|w| w.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_u64()).collect())
+        .unwrap_or_default();
+    (is_voice, duration_ms, waveform)
+}
+
+/// Renders MSC1767 waveform amplitude samples (`0..=1024`) as a compact Unicode bar strip.
+fn render_audio_waveform(samples: &[u64], bars: usize) -> String {
+    const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if samples.is_empty() || bars == 0 {
+        return String::new();
+    }
+    let max_sample = samples.iter().copied().max().unwrap_or(0).max(1);
+    let mut out = String::with_capacity(bars * 3);
+    for i in 0..bars {
+        let start = i * samples.len() / bars;
+        let end = ((i + 1) * samples.len() / bars).max(start + 1).min(samples.len());
+        let slice = &samples[start..end];
+        let peak = slice.iter().copied().max().unwrap_or(0);
+        let level = ((peak.saturating_mul(7) + max_sample / 2) / max_sample).min(7) as usize;
+        out.push(LEVELS[level]);
+    }
+    out
+}
+
+fn format_audio_metadata_html(
+    audio: &AudioMessageEventContent,
+    raw_json: Option<&serde_json::Value>,
+) -> String {
+    let (is_voice, ext_duration_ms, waveform) = extract_msc1767_voice_and_waveform(raw_json);
+    let duration_ms = ext_duration_ms.or_else(|| {
+        audio
+            .info
+            .as_ref()
+            .and_then(|info| info.duration)
+            .map(|d| d.as_millis() as u64)
+    });
+    let duration_badge = duration_ms
+        .map(|ms| format!("  <code>{}</code>", format_media_duration(ms)))
+        .unwrap_or_default();
+    let size = audio
+        .info
+        .as_ref()
+        .and_then(|info| info.size)
+        .map(|bytes| format!("  ({})", utils::format_decimal_file_size(bytes.into())))
+        .unwrap_or_default();
+    let mime = audio
+        .info
+        .as_ref()
+        .and_then(|info| info.mimetype.as_ref())
+        .map(|m| format!("  {}", htmlize::escape_text(m)))
+        .unwrap_or_default();
+    let filename = htmlize::escape_text(audio.filename());
+    let caption = audio
+        .formatted_caption()
+        .filter(|fb| fb.format == MessageFormat::Html)
+        .map(|fb| format!("{}<br>", fb.body))
+        .or_else(|| {
+            audio
+                .caption()
+                .map(|c| format!("{}<br>", utils::escape_text_and_line_breaks(c)))
+        })
+        .unwrap_or_default();
+
+    let waveform_bar = if !waveform.is_empty() {
+        render_audio_waveform(&waveform, 24)
+    } else if is_voice {
+        "▁▃▅▆▄▂▅▇▅▃▂▄▆▅▃▁".to_owned()
+    } else {
+        String::new()
+    };
+    let play_hint = crate::i18n::tr("Use Save and play to open the system player.");
+
+    if is_voice {
+        let label = crate::i18n::tr("Voice message");
+        format!(
+            "<b>▶ {label}</b>{duration_badge}{size}<br><code>{waveform_bar}</code><br>{caption}<i>{play_hint}</i>"
+        )
+    } else {
+        let label = crate::i18n::tr("Audio");
+        let wave_line = if waveform_bar.is_empty() {
+            String::new()
+        } else {
+            format!("<code>{waveform_bar}</code><br>")
+        };
+        format!(
+            "<b>▶ {label}</b>  <i>{filename}</i>{duration_badge}{size}{mime}<br>{wave_line}{caption}<i>{play_hint}</i>"
+        )
+    }
+}
+
+#[cfg(test)]
 fn populate_audio_message_content(
     cx: &mut Cx,
     message_content_widget: &HtmlOrPlaintextRef,
     audio: &AudioMessageEventContent,
 ) -> bool {
-    let filename = htmlize::escape_text(audio.filename());
-    let (duration, mime, size) = audio
-        .info
-        .as_ref()
-        .map(|info| (
-            info.duration
-                .map(|d| crate::i18n::format(",  {0} sec", &[("0", format!("{:.2}", d.as_secs_f64()))]))
-                .unwrap_or_default(),
-            info.mimetype
-                .as_ref()
-                .map(|m| format!("  {},", htmlize::escape_text(m)))
-                .unwrap_or_default(),
-            info.size
-                .map(|bytes| format!("  ({})", utils::format_decimal_file_size(bytes.into())))
-                .unwrap_or_default(),
-        ))
-        .unwrap_or_default();
-    let caption = audio.formatted_caption()
-        .filter(|fb| fb.format == MessageFormat::Html)
-        .map(|fb| format!("{}<br>", fb.body))
-        .or_else(|| audio.caption().map(|c| format!("{}<br>", utils::escape_text_and_line_breaks(c))))
-        .unwrap_or_default();
+    populate_audio_message_content_with_event(cx, message_content_widget, audio, None)
+}
 
-    // Audio uses the verified file-backed Save and play action.
-
-    message_content_widget.show_html(
-        cx,
-        crate::i18n::format("<b>Audio: </b>{caption}File: <i>{filename}</i>{size}{mime}{duration}<br> → <i>Use Save and play to open the system player.</i>", &[("caption", (caption).to_string()), ("filename", (filename).to_string()), ("size", (size).to_string()), ("mime", (mime).to_string()), ("duration", (duration).to_string())]),
-    );
+/// Draws an audio/voice message's content into the given `message_content_widget`.
+///
+/// Returns whether the audio message content was fully drawn.
+fn populate_audio_message_content_with_event(
+    cx: &mut Cx,
+    message_content_widget: &HtmlOrPlaintextRef,
+    audio: &AudioMessageEventContent,
+    event_tl_item: Option<&EventTimelineItem>,
+) -> bool {
+    let raw_json = event_tl_item
+        .and_then(|item| item.latest_json())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.json().get()).ok());
+    let html = format_audio_metadata_html(audio, raw_json.as_ref());
+    message_content_widget.show_html(cx, html);
     true
 }
 
+fn format_video_resolution_badge(width: u64, height: u64) -> String {
+    let tier = match width.min(height) {
+        h if h >= 2160 => " 4K",
+        h if h >= 1440 => " 1440p",
+        h if h >= 1080 => " 1080p",
+        h if h >= 720 => " 720p",
+        _ => "",
+    };
+    format!("{width}×{height}{tier}")
+}
+
+fn format_video_metadata_html(video: &VideoMessageEventContent, include_play_hint: bool) -> String {
+    let filename = htmlize::escape_text(video.filename());
+    let (duration_badge, resolution_badge, size, mime) = video
+        .info
+        .as_ref()
+        .map(|info| {
+            let duration = info
+                .duration
+                .map(|d| format!("  <code>{}</code>", format_media_duration(d.as_millis() as u64)))
+                .unwrap_or_default();
+            let resolution = info
+                .width
+                .zip(info.height)
+                .map(|(w, h)| format!("  <code>{}</code>", format_video_resolution_badge(u64::from(w), u64::from(h))))
+                .unwrap_or_default();
+            let size = info
+                .size
+                .map(|bytes| format!("  ({})", utils::format_decimal_file_size(bytes.into())))
+                .unwrap_or_default();
+            let mime = info
+                .mimetype
+                .as_ref()
+                .map(|m| format!("  {}", htmlize::escape_text(m)))
+                .unwrap_or_default();
+            (duration, resolution, size, mime)
+        })
+        .unwrap_or_default();
+    let caption = video
+        .formatted_caption()
+        .filter(|fb| fb.format == MessageFormat::Html)
+        .map(|fb| format!("{}<br>", fb.body))
+        .or_else(|| {
+            video
+                .caption()
+                .map(|c| format!("{}<br>", utils::escape_text_and_line_breaks(c)))
+        })
+        .unwrap_or_default();
+    let label = crate::i18n::tr("Video");
+    if include_play_hint {
+        let play_hint = crate::i18n::tr("Use Save and play to open the system player.");
+        format!(
+            "<b>▶ {label}</b>  <i>{filename}</i>{duration_badge}{resolution_badge}{size}{mime}<br>{caption}<i>{play_hint}</i>"
+        )
+    } else {
+        format!(
+            "<b>▶ {label}</b>  <i>{filename}</i>{duration_badge}{resolution_badge}{size}{mime}{}{caption}",
+            if caption.is_empty() { "" } else { "<br>" }
+        )
+    }
+}
+
+/// Renders a video message's thumbnail (or 32px cached blurhash fallback) into an
+/// `ImageMessage`'s `TextOrImage` slot without ever sending the video binary itself
+/// to an image decoder.
+fn populate_video_thumbnail_content(
+    cx: &mut Cx,
+    text_or_image_ref: &TextOrImageRef,
+    video: &VideoMessageEventContent,
+    media_cache: &mut MediaCache,
+) -> bool {
+    let Some(info) = video.info.as_deref() else {
+        return true;
+    };
+    let mut preview_info = ImageInfo::new();
+    preview_info.blurhash = info.blurhash.clone();
+    preview_info.width = info
+        .thumbnail_info
+        .as_deref()
+        .and_then(|t| t.width)
+        .or(info.width);
+    preview_info.height = info
+        .thumbnail_info
+        .as_deref()
+        .and_then(|t| t.height)
+        .or(info.height);
+    preview_info.mimetype = info
+        .thumbnail_info
+        .as_deref()
+        .and_then(|t| t.mimetype.clone());
+
+    if let Some(thumb_source) = info.thumbnail_source.as_ref() {
+        let (entry, _) = media_cache.try_get_media_or_fetch(thumb_source, MediaFormat::File);
+        match entry {
+            MediaCacheEntry::Loaded(data) => {
+                return show_loaded_timeline_image(
+                    cx,
+                    text_or_image_ref,
+                    thumb_source.clone(),
+                    thumb_source,
+                    &data,
+                    &MediaFormat::File,
+                    video.filename(),
+                );
+            }
+            MediaCacheEntry::Requested => {
+                let _ = text_or_image_ref.show_image(cx, None, |cx, img| {
+                    decode_blurhash_into_image(cx, Some(&preview_info), img)
+                });
+                return false;
+            }
+            MediaCacheEntry::Failed(_) | MediaCacheEntry::NotCached => {
+                let _ = text_or_image_ref.show_image(cx, None, |cx, img| {
+                    decode_blurhash_into_image(cx, Some(&preview_info), img)
+                });
+                return true;
+            }
+        }
+    }
+
+    let _ = text_or_image_ref.show_image(cx, None, |cx, img| {
+        decode_blurhash_into_image(cx, Some(&preview_info), img)
+    });
+    true
+}
 
 /// Draws a video message's content into the given `message_content_widget`.
 ///
@@ -8398,38 +8901,7 @@ fn populate_video_message_content(
     message_content_widget: &HtmlOrPlaintextRef,
     video: &VideoMessageEventContent,
 ) -> bool {
-    let filename = htmlize::escape_text(video.filename());
-    let (duration, mime, size, dimensions) = video
-        .info
-        .as_ref()
-        .map(|info| (
-            info.duration
-                .map(|d| crate::i18n::format(",  {0} sec", &[("0", format!("{:.2}", d.as_secs_f64()))]))
-                .unwrap_or_default(),
-            info.mimetype
-                .as_ref()
-                .map(|m| format!(",  {}", htmlize::escape_text(m)))
-                .unwrap_or_default(),
-            info.size
-                .map(|bytes| format!("  ({})", utils::format_decimal_file_size(bytes.into())))
-                .unwrap_or_default(),
-            info.width.and_then(|width|
-                info.height.map(|height| format!(",  {width}x{height}"))
-            ).unwrap_or_default(),
-        ))
-        .unwrap_or_default();
-    let caption = video.formatted_caption()
-        .filter(|fb| fb.format == MessageFormat::Html)
-        .map(|fb| format!("{}<br>", fb.body))
-        .or_else(|| video.caption().map(|c| format!("{}<br>", utils::escape_text_and_line_breaks(c))))
-        .unwrap_or_default();
-
-    // Video opens a user-owned verified file in the system player.
-
-    message_content_widget.show_html(
-        cx,
-        crate::i18n::format("<b>Video: </b>{caption}File: <i>{filename}</i>{size}{mime}{duration}{dimensions}<br> → <i>Use Save and play to open the system player.</i>", &[("caption", (caption).to_string()), ("filename", (filename).to_string()), ("size", (size).to_string()), ("mime", (mime).to_string()), ("duration", (duration).to_string()), ("dimensions", (dimensions).to_string())]),
-    );
+    message_content_widget.show_html(cx, format_video_metadata_html(video, true));
     true
 }
 
@@ -8951,6 +9423,66 @@ impl SmallStateEventContent for RoomMembershipChange {
     }
 }
 
+fn format_system_update_group_breakdown(
+    joined: usize,
+    left: usize,
+    profile: usize,
+    other: usize,
+) -> String {
+    let mut parts = Vec::new();
+    if joined > 0 {
+        parts.push(crate::i18n::format("{n} joined", &[("n", joined.to_string())]));
+    }
+    if left > 0 {
+        parts.push(crate::i18n::format("{n} left", &[("n", left.to_string())]));
+    }
+    if profile > 0 {
+        parts.push(crate::i18n::format("{n} profile", &[("n", profile.to_string())]));
+    }
+    if other > 0 {
+        parts.push(crate::i18n::format("{n} settings", &[("n", other.to_string())]));
+    }
+    parts.join(", ")
+}
+
+fn format_system_update_group_label(
+    items: &Vector<Arc<TimelineItem>>,
+    range: Range<usize>,
+    expanded: bool,
+) -> String {
+    let count = range.len();
+    if expanded {
+        return format!(
+            "▾ {}",
+            crate::i18n::format("Hide {count} room updates", &[("count", count.to_string())])
+        );
+    }
+    let (mut joined, mut left, mut profile, mut other) = (0usize, 0usize, 0usize, 0usize);
+    for idx in range {
+        let Some(event) = items.get(idx).and_then(|item| item.as_event()) else {
+            continue;
+        };
+        match event.content() {
+            TimelineItemContent::MembershipChange(change) => match change.content() {
+                StateEventContentChange::Original { content, .. }
+                    if content.membership == MembershipState::Join => joined += 1,
+                StateEventContentChange::Original { content, .. }
+                    if matches!(content.membership, MembershipState::Leave | MembershipState::Ban) => left += 1,
+                _ => other += 1,
+            },
+            TimelineItemContent::ProfileChange(_) => profile += 1,
+            _ => other += 1,
+        }
+    }
+    let breakdown = format_system_update_group_breakdown(joined, left, profile, other);
+    let base = crate::i18n::format("Show {count} room updates", &[("count", count.to_string())]);
+    if breakdown.is_empty() {
+        format!("▸ {base}")
+    } else {
+        format!("▸ {base} ({breakdown})")
+    }
+}
+
 /// Creates, populates, and adds a SmallStateEvent liveview widget to the given `PortalList`
 /// with the given `item_id`.
 ///
@@ -8971,6 +9503,11 @@ fn populate_small_state_event(
     let template = if super::home_screen::effective_is_desktop(cx) { id!(SmallStateEvent) } else { id!(MobileStateEvent) };
     let (item, existed) = list.item_with_existed(cx, item_id, template);
     present_system_update_group(cx, &item, group_header);
+    // When this row is the collapsed header of a folded group, its `body` is hidden:
+    // skip profile/avatar/content work until the user expands the group.
+    if group_header.is_some_and(|(_, open)| !open) {
+        return (item, ItemDrawnStatus::default());
+    }
     // The content of a small state event view may depend on the profile info,
     // so we can only mark the content as drawn after the profile has been fully drawn and cached.
     let skip_redrawing_profile = existed && item_drawn_status.profile_drawn;
@@ -9245,9 +9782,18 @@ pub struct Message {
     /// `True` while the thread-root summary chip has hover styling applied.
     #[rust] summary_hovered: bool,
     /// Cached natural bubble width for desktop `OwnMessage` and mobile bubbles,
-    /// avoiding HarfBuzz shaping every frame while invalidating on text, HTML mode,
-    /// font size/scale, or edited-indicator changes.
+    /// avoiding HarfBuzz shaping every frame while invalidating on content revision,
+    /// HTML doc identity, font size/scale, or edited-indicator changes.
     #[rust] cached_bubble_width: Option<CachedBubbleWidth>,
+    /// Incremented whenever message content or template state is populated/rebound,
+    /// letting `Message::draw_walk` verify cache validity in O(1) without cloning
+    /// or hashing full message text every frame.
+    #[rust] bubble_layout_revision: u64,
+    /// Cached child widget handles used by the `mobile_bubble` layout pass so
+    /// 120Hz redraws avoid repeating 25+ `ids!(...)` path lookups per frame.
+    #[rust] bubble_refs: Option<BubbleLayoutRefs>,
+    #[cfg(test)]
+    #[rust] bubble_measure_count: usize,
 
     // Belowhere: cached references to child widgets, for efficiency.
     #[rust] replied_to_message_view: Option<CollapsiblePreviewRef>,
@@ -9255,9 +9801,28 @@ pub struct Message {
     #[rust] send_status_indicator: Option<SendStatusIndicatorRef>,
 }
 
+struct BubbleLayoutRefs {
+    pt_label: LabelRef,
+    plaintext_view: WidgetRef,
+    html_view: WidgetRef,
+    html: HtmlRef,
+    body_content: ViewRef,
+    body_bubble: ViewRef,
+    mini_app_card: WidgetRef,
+    forward_card: WidgetRef,
+    link_preview: LinkPreviewRef,
+    agent_usage: WidgetRef,
+    edited_indicator: LazyViewRef,
+    mobile_reply_preview: WidgetRef,
+    thread_root_summary: WidgetRef,
+    cards: [WidgetRef; 13],
+}
+
 impl ScriptHook for Message {
     fn on_after_apply(&mut self, vm: &mut ScriptVm, apply: &Apply, scope: &mut Scope, _: ScriptValue) {
         self.appearance = crate::theme::snapshot_for_vm(vm);
+        self.cached_bubble_width = None;
+        self.bubble_layout_revision = self.bubble_layout_revision.wrapping_add(1);
         if apply.is_reload()
             && !self.hover_toolbar_widget.is_empty()
             && let Some(template) = self.hover_toolbar
@@ -9269,6 +9834,8 @@ impl ScriptHook for Message {
     fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
         self.applied_highlight = false;
         self.cached_bubble_width = None;
+        self.bubble_refs = None;
+        self.bubble_layout_revision = self.bubble_layout_revision.wrapping_add(1);
         self.summary_hovered = false;
         #[cfg(feature = "agent_chat")]
         {
@@ -9616,150 +10183,190 @@ impl Widget for Message {
         if self.mobile_bubble {
             let available = cx.turtle().rect().size.x;
             let max_width = (available - 100.0).min(available * 0.72).clamp(44.0, 640.0);
-            let is_shown = |path: &[LiveId]| is_widget_shown(&self.view.widget(cx, path));
-            let label = self.view.label(cx, ids!(content.message.plaintext_view.pt_label));
-            let mini_app = is_shown(ids!(content.mini_app_card))
-                || is_shown(ids!(content.forward_card));
-            let has_link_preview = self
-                .view
-                .widget(cx, ids!(content.link_preview_view))
-                .as_link_preview()
-                .has_visible_previews();
-            let agent_usage_expanded =
-                is_shown(ids!(content.agent_usage)) && is_shown(ids!(content.agent_usage.card));
+            let refs = self.bubble_refs.get_or_insert_with(|| BubbleLayoutRefs {
+                pt_label: self.view.label(cx, ids!(content.message.plaintext_view.pt_label)),
+                plaintext_view: self.view.widget(cx, ids!(content.message.plaintext_view)),
+                html_view: self.view.widget(cx, ids!(content.message.html_view)),
+                html: self.view.html(cx, ids!(content.message.html_view.html)),
+                body_content: self.view.view(cx, ids!(body.content)),
+                body_bubble: self.view.view(cx, ids!(body.content.bubble)),
+                mini_app_card: self.view.widget(cx, ids!(content.mini_app_card)),
+                forward_card: self.view.widget(cx, ids!(content.forward_card)),
+                link_preview: self.view.widget(cx, ids!(content.link_preview_view)).as_link_preview(),
+                agent_usage: self.view.widget(cx, ids!(content.agent_usage)),
+                edited_indicator: self.view.lazy_view(cx, ids!(content.edited_indicator)),
+                mobile_reply_preview: self.view.widget(cx, ids!(mobile_reply_preview)),
+                thread_root_summary: self.view.widget(cx, ids!(content.thread_root_summary)),
+                cards: [
+                    self.view.widget(cx, ids!(content.agent_run_card)),
+                    self.view.widget(cx, ids!(content.agent_run_card_1)),
+                    self.view.widget(cx, ids!(content.agent_run_card_2)),
+                    self.view.widget(cx, ids!(content.agent_approval_card)),
+                    self.view.widget(cx, ids!(content.agent_question_card)),
+                    self.view.widget(cx, ids!(content.agent_question_card_1)),
+                    self.view.widget(cx, ids!(content.agent_question_card_2)),
+                    self.view.widget(cx, ids!(content.octos_action_card)),
+                    self.view.widget(cx, ids!(content.memory_proposal_card)),
+                    self.view.widget(cx, ids!(content.skill_proposal_card)),
+                    self.view.widget(cx, ids!(content.gitfab_stage_card)),
+                    self.view.widget(cx, ids!(content.agent_reply)),
+                    self.view.widget(cx, ids!(content.download_section)),
+                ],
+            });
+            let mini_app = is_widget_shown(&refs.mini_app_card) || is_widget_shown(&refs.forward_card);
+            let has_link_preview = refs.link_preview.has_visible_previews();
+            let agent_usage_expanded = is_widget_shown(&refs.agent_usage)
+                && is_widget_shown(&self.view.widget(cx, ids!(content.agent_usage.card)));
             // A card under the text (a run, an approval, a question, expanded usage, link preview,
             // a download) needs room of its own: a bubble shrunk to a two-letter message squeezed it
             // into a strip. Never call `.visible()` on an uninstantiated lazy widget directly,
             // because `WidgetRef::empty().visible()` returns `true` in Makepad.
             let card = has_link_preview
                 || agent_usage_expanded
-                || [
-                    ids!(content.agent_run_card).as_slice(),
-                    ids!(content.agent_run_card_1).as_slice(),
-                    ids!(content.agent_run_card_2).as_slice(),
-                    ids!(content.agent_approval_card).as_slice(),
-                    ids!(content.agent_question_card).as_slice(),
-                    ids!(content.agent_question_card_1).as_slice(),
-                    ids!(content.agent_question_card_2).as_slice(),
-                    ids!(content.octos_action_card).as_slice(),
-                    ids!(content.memory_proposal_card).as_slice(),
-                    ids!(content.skill_proposal_card).as_slice(),
-                    ids!(content.gitfab_stage_card).as_slice(),
-                    ids!(content.agent_reply).as_slice(),
-                    ids!(content.download_section).as_slice(),
-                ]
-                .into_iter()
-                .any(&is_shown);
-            let edited_label_info = if is_shown(ids!(content.edited_indicator)) {
-                let edit_label = self
-                    .view
-                    .lazy_view(cx, ids!(content.edited_indicator))
-                    .content()
-                    .label(cx, ids!(edit_label));
-                edit_label.borrow().map(|el| {
-                    let edit_text = el.text();
-                    let edit_hash = hash_str(&edit_text).max(1);
-                    let edit_font_bits = el.draw_text.text_style.font_size.to_bits();
-                    (edit_label.clone(), edit_text, edit_hash, edit_font_bits)
-                })
-            } else {
-                None
-            };
-            let edited_hash = edited_label_info.as_ref().map_or(0, |(_, _, h, _)| *h);
-            let edited_font_size_bits = edited_label_info.as_ref().map_or(0, |(_, _, _, f)| *f);
-            let show_plaintext = is_shown(ids!(content.message.plaintext_view));
-            let show_html = is_shown(ids!(content.message.html_view));
+                || refs.cards.iter().any(is_widget_shown);
+            let edited_shown = !refs.edited_indicator.is_empty() && refs.edited_indicator.visible();
+            let edited_label_ref = edited_shown
+                .then(|| refs.edited_indicator.content().label(cx, ids!(edit_label)));
+            let edited_font_size_bits = edited_label_ref
+                .as_ref()
+                .and_then(|el| el.borrow().map(|l| l.draw_text.text_style.font_size.to_bits()))
+                .unwrap_or(0);
+            let show_plaintext = is_widget_shown(&refs.plaintext_view);
+            let show_html = is_widget_shown(&refs.html_view);
             // a quoted message and a thread's summary take the full width, not the bubble's
-            let has_quote = is_shown(ids!(mobile_reply_preview))
-                || is_shown(ids!(content.thread_root_summary));
+            let has_quote = is_widget_shown(&refs.mobile_reply_preview)
+                || is_widget_shown(&refs.thread_root_summary);
+            let pt_label = refs.pt_label.clone();
+            let html_ref = refs.html.clone();
+            let body_content = refs.body_content.clone();
+            let body_bubble = refs.body_bubble.clone();
+            let layout_rev = self.bubble_layout_revision;
+            let has_details = self.details.is_some();
             let natural_width = if mini_app {
                 max_width.min(280.0)
             } else if card {
                 max_width
             } else if show_plaintext {
-                label.borrow().map(|label| {
-                    let text = label.text();
-                    let hash = hash_str(&text);
+                pt_label.borrow().map(|label| {
                     let font_size_bits = label.draw_text.text_style.font_size.to_bits();
                     let scale_bits = label.draw_text.font_scale.to_bits();
-                    if let Some(cached) = self.cached_bubble_width
+                    // In production (`has_details`), all message text updates go through
+                    // `populate_message_view` and bump `bubble_layout_revision`, so steady-state
+                    // frames verify cache hits in O(1) with zero String clones or hashing.
+                    if has_details
+                        && let Some(cached) = self.cached_bubble_width
+                        && cached.layout_revision == layout_rev
                         && !cached.is_html
-                        && cached.text_hash == hash
-                        && cached.text_len == text.len()
                         && cached.font_size_bits == font_size_bits
                         && cached.font_scale_bits == scale_bits
-                        && cached.edited_hash == edited_hash
+                        && cached.edited_shown == edited_shown
                         && cached.edited_font_size_bits == edited_font_size_bits
                     {
                         return cached.natural_width;
                     }
+                    let text = label.text();
+                    let (key_a, key_b) = if has_details {
+                        (0, 0)
+                    } else {
+                        (hash_str(&text) as usize, text.len())
+                    };
+                    if !has_details
+                        && let Some(cached) = self.cached_bubble_width
+                        && cached.layout_revision == layout_rev
+                        && !cached.is_html
+                        && cached.content_key_a == key_a
+                        && cached.content_key_b == key_b
+                        && cached.font_size_bits == font_size_bits
+                        && cached.font_scale_bits == scale_bits
+                        && cached.edited_shown == edited_shown
+                        && cached.edited_font_size_bits == edited_font_size_bits
+                    {
+                        return cached.natural_width;
+                    }
+                    #[cfg(test)]
+                    {
+                        self.bubble_measure_count += 1;
+                    }
                     let mut measured = measure_label_text_width(cx, &label.draw_text, &text) + 22.0;
-                    if let Some((ref el_ref, ref edit_text, _, _)) = edited_label_info
+                    if let Some(el_ref) = &edited_label_ref
                         && let Some(el) = el_ref.borrow()
                     {
-                        measured = measured.max(measure_label_text_width(cx, &el.draw_text, edit_text) + 22.0);
+                        let edit_text = el.text();
+                        measured = measured.max(measure_label_text_width(cx, &el.draw_text, &edit_text) + 22.0);
                     }
                     self.cached_bubble_width = Some(CachedBubbleWidth {
+                        layout_revision: layout_rev,
                         is_html: false,
-                        text_hash: hash,
-                        text_len: text.len(),
+                        content_key_a: key_a,
+                        content_key_b: key_b,
                         font_size_bits,
                         font_scale_bits: scale_bits,
-                        edited_hash,
+                        edited_shown,
                         edited_font_size_bits,
                         natural_width: measured,
                     });
                     measured
                 }).unwrap_or(max_width)
             } else if show_html {
-                let html_body = self.view.html(cx, ids!(content.message.html_view.html)).text();
-                label.borrow().map(|label| {
-                    let hash = hash_str(&html_body);
+                if let (Some(html), Some(label)) = (html_ref.borrow(), pt_label.borrow()) {
+                    let doc_ptr = std::rc::Rc::as_ptr(&html.doc) as usize;
+                    let html_body: &str = html.body.as_ref();
+                    let body_len = html_body.len();
                     let font_size_bits = label.draw_text.text_style.font_size.to_bits();
                     let scale_bits = label.draw_text.font_scale.to_bits();
                     if let Some(cached) = self.cached_bubble_width
+                        && cached.layout_revision == layout_rev
                         && cached.is_html
-                        && cached.text_hash == hash
-                        && cached.text_len == html_body.len()
+                        && cached.content_key_a == doc_ptr
+                        && cached.content_key_b == body_len
                         && cached.font_size_bits == font_size_bits
                         && cached.font_scale_bits == scale_bits
-                        && cached.edited_hash == edited_hash
+                        && cached.edited_shown == edited_shown
                         && cached.edited_font_size_bits == edited_font_size_bits
                     {
-                        return cached.natural_width;
-                    }
-                    let measured = if let Some(compact) = extract_compact_html_text(&html_body) {
-                        let base_w = measure_label_text_width(cx, &label.draw_text, &compact.text);
-                        let mut w = (base_w * compact.width_multiplier + compact.extra_padding).ceil() + 22.0;
-                        if let Some((ref el_ref, ref edit_text, _, _)) = edited_label_info
-                            && let Some(el) = el_ref.borrow()
-                        {
-                            w = w.max(measure_label_text_width(cx, &el.draw_text, edit_text) + 22.0);
-                        }
-                        w
+                        cached.natural_width
                     } else {
-                        f64::INFINITY
-                    };
-                    self.cached_bubble_width = Some(CachedBubbleWidth {
-                        is_html: true,
-                        text_hash: hash,
-                        text_len: html_body.len(),
-                        font_size_bits,
-                        font_scale_bits: scale_bits,
-                        edited_hash,
-                        edited_font_size_bits,
-                        natural_width: measured,
-                    });
-                    measured
-                }).unwrap_or(max_width)
+                        #[cfg(test)]
+                        {
+                            self.bubble_measure_count += 1;
+                        }
+                        let measured = if let Some(compact) = extract_compact_html_text(html_body) {
+                            let base_w = measure_label_text_width(cx, &label.draw_text, &compact.text);
+                            let mut w = (base_w * compact.width_multiplier + compact.extra_padding).ceil() + 22.0;
+                            if let Some(el_ref) = &edited_label_ref
+                                && let Some(el) = el_ref.borrow()
+                            {
+                                let edit_text = el.text();
+                                w = w.max(measure_label_text_width(cx, &el.draw_text, &edit_text) + 22.0);
+                            }
+                            w
+                        } else {
+                            f64::INFINITY
+                        };
+                        self.cached_bubble_width = Some(CachedBubbleWidth {
+                            layout_revision: layout_rev,
+                            is_html: true,
+                            content_key_a: doc_ptr,
+                            content_key_b: body_len,
+                            font_size_bits,
+                            font_scale_bits: scale_bits,
+                            edited_shown,
+                            edited_font_size_bits,
+                            natural_width: measured,
+                        });
+                        measured
+                    }
+                } else {
+                    max_width
+                }
             } else {
                 max_width
             };
             let bubble_width = natural_width.clamp(44.0, max_width);
-            if let Some(mut content) = self.view.view(cx, ids!(body.content)).borrow_mut() {
+            if let Some(mut content) = body_content.borrow_mut() {
                 content.walk.width = Size::Fixed(if has_quote { max_width } else { bubble_width });
             }
-            if let Some(mut bubble) = self.view.view(cx, ids!(body.content.bubble)).borrow_mut() {
+            if let Some(mut bubble) = body_bubble.borrow_mut() {
                 bubble.walk.width = Size::Fixed(bubble_width);
             }
         }
@@ -9967,6 +10574,7 @@ impl Message {
     ) {
         // If the message details changed, reset any UI state that belongs to the old message.
         if self.details.as_ref().is_none_or(|d| d.timeline_event_id != details.timeline_event_id) {
+            self.bubble_layout_revision = self.bubble_layout_revision.wrapping_add(1);
             self.is_context_menu_open = false;
             self.pressed_touch_uid = None;
             self.set_toolbar_shown(cx, false, MessageAbilities::empty());
@@ -10045,6 +10653,12 @@ impl Message {
 }
 
 impl MessageRef {
+    fn mark_bubble_layout_dirty(&self) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.bubble_layout_revision = inner.bubble_layout_revision.wrapping_add(1);
+        }
+    }
+
     fn set_data(
         &self,
         cx: &mut Cx,
@@ -10067,6 +10681,7 @@ impl MessageRef {
 /// Takes `&mut Cx` (unused) to enforce that it's only called from the main UI thread.
 pub fn clear_timeline_states(cx: &mut Cx) {
     crate::sliding_sync::clear_timeline_interest();
+    blurhash_texture_cache::clear();
     timeline_state_store::clear_all(cx);
     input_bar_focus::clear(cx);
 }
@@ -11398,12 +12013,13 @@ mod auto_read_tests {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CachedBubbleWidth {
+    layout_revision: u64,
     is_html: bool,
-    text_hash: u64,
-    text_len: usize,
+    content_key_a: usize,
+    content_key_b: usize,
     font_size_bits: u32,
     font_scale_bits: u32,
-    edited_hash: u64,
+    edited_shown: bool,
     edited_font_size_bits: u32,
     natural_width: f64,
 }
@@ -11817,5 +12433,237 @@ mod compact_message_bubble_width_tests {
                 "expected None for complex HTML: {blocked}"
             );
         }
+    }
+
+    #[test]
+    fn zero_clone_bubble_cache_avoids_remeasure_on_steady_frames_and_invalidates_on_dirty() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let msg = make_message(&mut cx, "OwnMessage");
+        let message_ref = msg.as_message();
+        // Attach synthetic MessageDetails to exercise the production O(1) fast path.
+        {
+            let mut inner = message_ref.borrow_mut().unwrap();
+            inner.details = Some(MessageDetails {
+                thread_root_event_id: None,
+                timeline_event_id: TimelineEventItemId::EventId(matrix_sdk::ruma::owned_event_id!("$evt_fast")),
+                item_id: 0,
+                related_event_id: None,
+                room_screen_widget_uid: WidgetUid(1),
+                abilities: MessageAbilities::empty(),
+                should_be_highlighted: false,
+                selected_text: None,
+            });
+        }
+
+        // Plaintext fast path: measures once, then 20 steady-state frames measure 0 times.
+        msg.html_or_plaintext(&cx, ids!(content.message)).show_plaintext(&mut cx, "hello?");
+        message_ref.mark_bubble_layout_dirty();
+        draw_message(&mut cx, &msg, 1000.0);
+        let first_count = message_ref.borrow().unwrap().bubble_measure_count;
+        assert_eq!(first_count, 1);
+        for _ in 0..20 {
+            draw_message(&mut cx, &msg, 1000.0);
+        }
+        assert_eq!(
+            message_ref.borrow().unwrap().bubble_measure_count,
+            1,
+            "steady-state plaintext redraws must not re-measure"
+        );
+
+        // Updating text + bumping layout revision re-measures exactly once.
+        msg.html_or_plaintext(&cx, ids!(content.message)).show_plaintext(&mut cx, "a slightly wider message");
+        message_ref.mark_bubble_layout_dirty();
+        draw_message(&mut cx, &msg, 1000.0);
+        assert_eq!(message_ref.borrow().unwrap().bubble_measure_count, 2);
+        for _ in 0..10 {
+            draw_message(&mut cx, &msg, 1000.0);
+        }
+        assert_eq!(message_ref.borrow().unwrap().bubble_measure_count, 2);
+
+        // HTML fast path: Rc<HtmlDoc> identity hits cache with 0 re-measures on steady frames.
+        msg.html_or_plaintext(&cx, ids!(content.message)).show_html(&mut cx, "<p>compact html</p>");
+        draw_message(&mut cx, &msg, 1000.0);
+        assert_eq!(message_ref.borrow().unwrap().bubble_measure_count, 3);
+        for _ in 0..20 {
+            draw_message(&mut cx, &msg, 1000.0);
+        }
+        assert_eq!(
+            message_ref.borrow().unwrap().bubble_measure_count,
+            3,
+            "steady-state HTML redraws must hit Rc<HtmlDoc> cache without re-measuring"
+        );
+    }
+
+    #[test]
+    fn blurhash_texture_cache_caps_at_32px_reuses_texture_and_evicts_lru() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        blurhash_texture_cache::clear();
+
+        // Aspect ratio preserved and longest edge capped at 32px.
+        assert_eq!(blurhash_dimensions(1920, 1080), Some((32, 18)));
+        assert_eq!(blurhash_dimensions(1080, 1920), Some((18, 32)));
+        assert_eq!(blurhash_dimensions(20, 10), Some((20, 10)));
+        assert_eq!(blurhash_dimensions(0, 100), None);
+
+        // Repeated decode returns the exact same GPU Texture without allocating a new one.
+        let sample = "LEHV6nWB2yk8pyo0adR*.7kCMdnj";
+        let t1 = blurhash_texture_cache::get_or_decode(&mut cx, sample, 32, 18).unwrap();
+        let t2 = blurhash_texture_cache::get_or_decode(&mut cx, sample, 32, 18).unwrap();
+        assert_eq!(t1.texture_id(), t2.texture_id(), "cache hit must reuse GPU Texture");
+        assert_eq!(blurhash_texture_cache::len(), 1);
+
+        // Exceeding MAX_CACHED_TEXTURES evicts oldest entries cleanly.
+        for w in 1..=(blurhash_texture_cache::MAX_CACHED_TEXTURES as u32 + 10) {
+            let _ = blurhash_texture_cache::get_or_decode(&mut cx, sample, (w % 32) + 1, (w / 32) + 1);
+        }
+        assert!(blurhash_texture_cache::len() <= blurhash_texture_cache::MAX_CACHED_TEXTURES);
+        blurhash_texture_cache::clear();
+        assert_eq!(blurhash_texture_cache::len(), 0);
+    }
+
+    #[test]
+    fn recent_warm_timelines_lru_retains_8_and_sheds_oldest() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        timeline_state_store::clear_all(&mut cx);
+        let owner = WidgetUid(42);
+        let mut kinds = Vec::new();
+        for i in 0..10 {
+            let room_id: OwnedRoomId = format!("!warm-{i}:example.org").try_into().unwrap();
+            let kind = TimelineKind::MainRoom { room_id };
+            let (tx, rx) = crate::timeline_updates::channel();
+            let (request_sender, _req_rx) = tokio::sync::watch::channel(
+                crate::sliding_sync::TimelineRequest {
+                    backwards_paginate: Vec::new(),
+                    is_timeline_open: true,
+                },
+            );
+            let state = TimelineUiState {
+                kind: kind.clone(),
+                user_power: UserPowerLevels::assumed_until_fetched(),
+                is_encrypted: false,
+                room_members: Some(Arc::new(Vec::new())),
+                fully_paginated: false,
+                is_paginating: false,
+                items: Vector::new(),
+                index_of_last_own_sent: None,
+                index_of_first_own_failed: None,
+                content_drawn_since_last_update: RangeSet::new(),
+                profile_drawn_since_last_update: RangeSet::new(),
+                update_receiver: rx,
+                request_sender,
+                media_cache: MediaCache::new(Some(tx.clone())),
+                link_preview_cache: LinkPreviewCache::new(Some(tx)),
+                parsed_cards: HashMap::new(),
+                fetched_thread_summaries: HashMap::new(),
+                pending_thread_summary_fetches: HashSet::new(),
+                saved_state: SavedState {
+                    first_index_and_scroll: Some((i, 12.5)),
+                    was_at_end: false,
+                    anchor: None,
+                    room_input_bar_state: RoomInputBarState::default(),
+                },
+                message_highlight_animation_state: MessageHighlightAnimationState::default(),
+                pending_reached_start: false,
+                num_backwards_pagination_rounds_without_progress: 0,
+                last_sent_read_receipt: None,
+                last_sent_fully_read: None,
+                tombstone_info: None,
+                pending_downloads: SmallVec::new(),
+                thread_root_reactions: None,
+                expanded_reply_previews: HashSet::new(),
+                explicitly_requested_images: HashSet::new(),
+                expanded_system_updates: HashSet::new(),
+                system_update_groups: None,
+                #[cfg(feature = "agent_chat")]
+                agent_chat_approvals: ApprovalUiState::default(),
+                #[cfg(feature = "agent_chat")]
+                agent_chat_expiry_timer: Timer::empty(),
+                #[cfg(feature = "agent_chat")]
+                agent_chat_expiry_deadline_millis: None,
+            };
+            timeline_state_store::mark_taken(&mut cx, &kind, owner);
+            timeline_state_store::put_back(owner, state);
+            kinds.push(kind);
+        }
+        assert_eq!(timeline_state_store::warm_len(), 8);
+        assert!(!timeline_state_store::is_warm(&kinds[0]));
+        assert!(!timeline_state_store::is_warm(&kinds[1]));
+        for k in &kinds[2..] {
+            assert!(timeline_state_store::is_warm(k));
+        }
+
+        // Oldest evicted room shed heavy room_members, yet kept its scroll SavedState.
+        let timeline_state_store::TakeResult::Taken(oldest) =
+            timeline_state_store::take(&mut cx, &kinds[0], owner)
+        else {
+            panic!("evicted timeline must remain stored with saved scroll state");
+        };
+        assert!(oldest.room_members.is_none());
+        assert_eq!(oldest.saved_state.first_index_and_scroll, Some((0, 12.5)));
+
+        // A warm room retains its room_members cache immediately.
+        let timeline_state_store::TakeResult::Taken(newest) =
+            timeline_state_store::take(&mut cx, &kinds[9], owner)
+        else {
+            panic!("warm timeline must be retrievable");
+        };
+        assert!(newest.room_members.is_some());
+        assert_eq!(newest.saved_state.first_index_and_scroll, Some((9, 12.5)));
+        timeline_state_store::clear_all(&mut cx);
+    }
+
+    #[test]
+    fn voice_waveform_video_badges_and_state_group_summary_format_cleanly() {
+        assert_eq!(format_media_duration(0), "00:00");
+        assert_eq!(format_media_duration(5_400), "00:05");
+        assert_eq!(format_media_duration(125_600), "02:06");
+        assert_eq!(format_media_duration(3_665_000), "1:01:05");
+
+        let raw_voice = serde_json::json!({
+            "content": {
+                "msgtype": "m.audio",
+                "body": "voice.ogg",
+                "org.matrix.msc3245.voice": {},
+                "org.matrix.msc1767.audio": {
+                    "duration": 14200,
+                    "waveform": [0, 256, 512, 1024, 768, 128]
+                }
+            }
+        });
+        let (is_voice, duration_ms, waveform) = extract_msc1767_voice_and_waveform(Some(&raw_voice));
+        assert!(is_voice);
+        assert_eq!(duration_ms, Some(14200));
+        assert_eq!(waveform, vec![0, 256, 512, 1024, 768, 128]);
+        let bars = render_audio_waveform(&waveform, 6);
+        assert_eq!(bars.chars().count(), 6);
+        assert!(bars.starts_with('▁') && bars.contains('█'));
+
+        let audio = AudioMessageEventContent::plain(
+            "voice.ogg".into(),
+            matrix_sdk::ruma::owned_mxc_uri!("mxc://example.org/voice"),
+        );
+        let voice_html = format_audio_metadata_html(&audio, Some(&raw_voice));
+        assert!(voice_html.contains("Voice message"));
+        assert!(voice_html.contains("00:14"));
+        assert!(voice_html.contains('█'));
+
+        let mut video = VideoMessageEventContent::plain(
+            "demo.mp4".into(),
+            matrix_sdk::ruma::owned_mxc_uri!("mxc://example.org/video"),
+        );
+        let mut vinfo = matrix_sdk::ruma::events::room::message::VideoInfo::new();
+        vinfo.duration = Some(std::time::Duration::from_secs(75));
+        vinfo.width = Some(uint!(1920));
+        vinfo.height = Some(uint!(1080));
+        video.info = Some(Box::new(vinfo));
+        let video_html = format_video_metadata_html(&video, false);
+        assert!(video_html.contains("Video"));
+        assert!(video_html.contains("01:15"));
+        assert!(video_html.contains("1920×1080 1080p"));
+
+        let breakdown = format_system_update_group_breakdown(3, 1, 2, 0);
+        assert!(breakdown.contains("3 joined"));
+        assert!(breakdown.contains("1 left"));
+        assert!(breakdown.contains("2 profile"));
     }
 }

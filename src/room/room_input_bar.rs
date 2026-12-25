@@ -29,6 +29,9 @@ use super::draft_attachment::{
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use super::draft_attachment::spawn_stage_linux_clipboard_fallback;
 use super::speech_input::{SpeechInput, SpeechPhase};
+use super::voice_message::{
+    VoiceMessageSendResult, VoiceRecorderState, format_duration, spawn_send_voice_message,
+};
 use matrix_sdk::room::RoomMember;
 use matrix_sdk::room::reply::{EnforceThread, Reply};
 use ruma::events::room::message::AddMentions;
@@ -274,6 +277,12 @@ script_mod! {
 
                     // Opens the popup menu with the other things to send (photos, files, location).
                     open_popup_menu_button := mod.widgets.ComposerMoreButton {}
+
+                    // Starts or stops recording a native Matrix MSC3245 voice message.
+                    voice_message_button := mod.widgets.ComposerToolButton {
+                        draw_icon.svg: crate_resource("self://resources/icons/microphone.svg")
+                        a11y_name: #(crate::i18n::tr("Record voice message")) i18n_a11y_name: "Record voice message"
+                    }
                 }
 
                 emoji_picker_popup := View {
@@ -325,6 +334,70 @@ script_mod! {
                             }
                             text: #(crate::i18n::tr("Reading image…")) i18n_text: "Reading image…"
                         }
+                    }
+                }
+
+                // Inline MSC3245 voice message recorder bar (hidden while idle).
+                voice_recorder_bar := RoundedView {
+                    visible: false
+                    width: Fill, height: Fit
+                    flow: Flow.Right{wrap: true, row_align: RowAlign.Center}
+                    align: Align{x: 0.0, y: 0.5}
+                    margin: Inset{left: 6, right: 6, top: 4, bottom: 2}
+                    padding: Inset{left: 10, right: 10, top: 6, bottom: 6}
+                    spacing: 8
+                    wrap_spacing: 6
+                    show_bg: true
+                    draw_bg +: {
+                        color: mod.widgets.RINX_FIELD
+                        border_color: mod.widgets.RINX_BORDER
+                        border_size: 1.0
+                        border_radius: 6.0
+                    }
+
+                    voice_status_label := RinxLabel {
+                        width: Fit, height: Fit
+                        draw_text +: {
+                            color: mod.widgets.RINX_INK
+                            text_style: theme.font_bold { font_size: (11 * mod.widgets.RINX_TEXT_SCALE) }
+                        }
+                        text: "● Recording 0:00"
+                    }
+
+                    voice_waveform_label := RinxLabel {
+                        width: Fill, height: Fit
+                        draw_text +: {
+                            color: mod.widgets.RINX_ACCENT
+                            text_style: REGULAR_TEXT { font_size: (12 * mod.widgets.RINX_TEXT_SCALE) }
+                        }
+                        text: ""
+                    }
+
+                    voice_stop_button := RinxButton {
+                        visible: false
+                        width: Fit, height: (30.0 * mod.widgets.RINX_TEXT_SCALE)
+                        padding: Inset{left: 10, right: 10, top: 0, bottom: 0}
+                        text: #(crate::i18n::tr("Stop")) i18n_text: "Stop"
+                    }
+
+                    voice_to_text_button := RinxButton {
+                        visible: false
+                        width: Fit, height: (30.0 * mod.widgets.RINX_TEXT_SCALE)
+                        padding: Inset{left: 10, right: 10, top: 0, bottom: 0}
+                        text: #(crate::i18n::tr("Use text")) i18n_text: "Use text"
+                    }
+
+                    voice_send_button := RinxPrimaryButton {
+                        visible: false
+                        width: Fit, height: (30.0 * mod.widgets.RINX_TEXT_SCALE)
+                        padding: Inset{left: 12, right: 12, top: 0, bottom: 0}
+                        text: #(crate::i18n::tr("Send voice")) i18n_text: "Send voice"
+                    }
+
+                    voice_discard_button := RinxButton {
+                        width: Fit, height: (30.0 * mod.widgets.RINX_TEXT_SCALE)
+                        padding: Inset{left: 10, right: 10, top: 0, bottom: 0}
+                        text: #(crate::i18n::tr("Discard")) i18n_text: "Discard"
                     }
                 }
 
@@ -580,6 +653,12 @@ pub struct RoomInputBar {
     /// When an image paste arrived before the HAL's accompanying `Event::TextInput { was_paste: true }`,
     /// swallow that single trailing text paste so file-path garbage does not pollute the draft.
     #[rust] suppress_next_hal_text_paste: bool,
+    /// Inline MSC3245 voice message recording/ready/sending state machine.
+    #[rust] voice_recorder: VoiceRecorderState,
+    /// Optional native speech capture feeding live microphone levels and transcript during voice recording.
+    #[rust] voice_speech_capture: Option<SpeechInput>,
+    /// Monotonic correlation ID for in-flight async voice message uploads.
+    #[rust] next_voice_request_id: u64,
 }
 
 struct PendingPaste {
@@ -1067,7 +1146,15 @@ impl RoomInputBar {
         let switched_tab = if let Event::Actions(actions) = event {
             actions.iter().any(|action| matches!(action.as_widget_action().cast(), DockAction::TabWasPressed(_)))
         } else { false };
-        if switched_tab || matches!(event, Event::Background | Event::Shutdown) { self.stop_typing(); }
+        if switched_tab || matches!(event, Event::Background | Event::Shutdown) {
+            self.stop_typing();
+            if self.voice_recorder.is_recording() {
+                self.cancel_voice_recording(cx);
+            }
+        }
+        if self.voice_recorder.is_recording() {
+            self.poll_voice_capture(cx);
+        }
         if self.speech.is_some() {
             if switched_tab || matches!(event, Event::Background | Event::Shutdown) {
                 self.cancel_dictation(cx);
@@ -1165,6 +1252,28 @@ impl RoomInputBar {
             // Handle changes to the `send_on_enter` preference.
             if let Some(AppPreferencesAction::SendOnEnterChanged(v)) = action.downcast_ref() {
                 text_input.set_submit_on_enter(*v);
+                continue;
+            }
+            if let Some(voice_res) = action.downcast_ref::<VoiceMessageSendResult>()
+                && self.timeline_kind.as_ref().map(|k| k.room_id()) == Some(&voice_res.room_id)
+            {
+                let succeeded = voice_res.result.is_ok();
+                if self.voice_recorder.finish_send(voice_res.request_id, succeeded) {
+                    match &voice_res.result {
+                        Ok(_) => {
+                            self.clear_replying_to(cx);
+                            enqueue_popup_notification(
+                                crate::i18n::tr("Voice message sent."),
+                                PopupKind::Info,
+                                Some(3.0),
+                            );
+                        }
+                        Err(err) => {
+                            enqueue_popup_notification(err.clone(), PopupKind::Error, Some(6.0));
+                        }
+                    }
+                    self.sync_voice_recorder_bar(cx);
+                }
                 continue;
             }
             // Handle off-thread clipboard image staging results for this composer & room.
@@ -1273,6 +1382,52 @@ impl RoomInputBar {
 
         // The composer toolbar shortcuts. Each one goes through the text input
         // as an ordinary edit, so `@` and `/` open the same popups typing does.
+        if self.button(cx, ids!(voice_message_button)).clicked(actions)
+            && refs.input_bar.visible()
+            && !refs.editing_pane.is_currently_shown(cx)
+        {
+            if self.voice_recorder.is_recording() {
+                self.stop_voice_recording(cx);
+            } else if !self.voice_recorder.is_sending() {
+                self.start_voice_recording(cx, &text_input);
+            }
+        }
+        if self.button(cx, ids!(voice_stop_button)).clicked(actions)
+            && self.voice_recorder.is_recording()
+        {
+            self.stop_voice_recording(cx);
+        }
+        if self.button(cx, ids!(voice_discard_button)).clicked(actions)
+            && !self.voice_recorder.is_idle()
+            && !self.voice_recorder.is_sending()
+        {
+            self.cancel_voice_recording(cx);
+        }
+        if self.button(cx, ids!(voice_to_text_button)).clicked(actions) {
+            if let Some(transcript) = self.voice_recorder.transcript().map(ToOwned::to_owned) {
+                let existing = mentionable_text_input.text();
+                let combined = if existing.trim().is_empty() {
+                    transcript
+                } else {
+                    format!("{} {}", existing.trim_end(), transcript)
+                };
+                mentionable_text_input.set_text(cx, &combined);
+                self.cancel_voice_recording(cx);
+                self.refresh_send_button_enabled(cx);
+                text_input.set_key_focus(cx);
+            }
+        }
+        if self.button(cx, ids!(voice_send_button)).clicked(actions)
+            && self.voice_recorder.is_ready()
+        {
+            self.next_voice_request_id = self.next_voice_request_id.wrapping_add(1).max(1);
+            let req_id = self.next_voice_request_id;
+            if let Some(draft) = self.voice_recorder.begin_send(req_id) {
+                let reply = self.build_reply_metadata(&timeline_kind);
+                self.sync_voice_recorder_bar(cx);
+                spawn_send_voice_message(timeline_kind.room_id().clone(), req_id, draft, reply);
+            }
+        }
         if self.button(cx, ids!(send_attachment_button)).clicked(actions) {
             self.open_file_picker(cx, timeline_kind.clone());
         }
@@ -1389,6 +1544,41 @@ impl RoomInputBar {
             let has_staged = !self.staged_attachments.is_empty();
 
             if !entered_text.is_empty() && !has_staged {
+                let room_cmd_input = if matches!(
+                    crate::shared::slash_commands::split_command(&entered_text),
+                    Some((name, _))
+                        if name.eq_ignore_ascii_case("kick")
+                            || name.eq_ignore_ascii_case("ban")
+                            || name.eq_ignore_ascii_case("unban")
+                ) {
+                    mentionable_text_input.markdown_text().trim().to_owned()
+                } else {
+                    entered_text.clone()
+                };
+                if let Some(parsed_room_cmd) =
+                    crate::shared::slash_commands::parse_room_command(&room_cmd_input)
+                {
+                    match parsed_room_cmd {
+                        Ok(cmd) => {
+                            if !matches!(cmd, crate::shared::slash_commands::RoomSlashCommand::Help) {
+                                enqueue_popup_notification(
+                                    format!("Running /{}…", cmd.command_name()),
+                                    PopupKind::Info,
+                                    Some(2.5),
+                                );
+                            }
+                            crate::shared::slash_commands::execute_room_slash_command(
+                                timeline_kind.room_id().clone(),
+                                cmd,
+                            );
+                            mentionable_text_input.set_text(cx, "");
+                            self.enable_send_message_button(cx, false);
+                        }
+                        Err(error) => {
+                            enqueue_popup_notification(error, PopupKind::Error, Some(8.0));
+                        }
+                    }
+                } else {
                 match mentionable_text_input.parse_input(&entered_text) {
                     SlashCommandOutcome::Message(message) => {
                         let settings = crate::agent_access::current();
@@ -1435,6 +1625,7 @@ impl RoomInputBar {
                     SlashCommandOutcome::Error(error) => {
                         enqueue_popup_notification(error, PopupKind::Error, Some(8.0));
                     }
+                }
                 }
             } else if entered_text.is_empty() && has_staged {
                 if !self.check_if_upload_in_progress() {
@@ -1488,6 +1679,18 @@ impl RoomInputBar {
                     });
                 }
             } else if !entered_text.is_empty() && has_staged {
+                if let Some(parsed_room_cmd) =
+                    crate::shared::slash_commands::parse_room_command(&entered_text)
+                {
+                    match parsed_room_cmd {
+                        Ok(_) => enqueue_popup_notification(
+                            crate::i18n::tr("Send or remove your staged images before running a slash command."),
+                            PopupKind::Warning,
+                            Some(5.0),
+                        ),
+                        Err(error) => enqueue_popup_notification(error, PopupKind::Error, Some(8.0)),
+                    }
+                } else {
                 match mentionable_text_input.parse_input(&entered_text) {
                     SlashCommandOutcome::Message(message) => {
                         if self.check_if_upload_in_progress() {
@@ -1574,6 +1777,7 @@ impl RoomInputBar {
                     SlashCommandOutcome::Error(error) => {
                         enqueue_popup_notification(error, PopupKind::Error, Some(8.0));
                     }
+                }
                 }
             }
         }
@@ -1686,6 +1890,126 @@ impl RoomInputBar {
                 })
             }
         }
+    }
+
+    fn start_voice_recording(&mut self, cx: &mut Cx, text_input: &TextInputRef) {
+        self.cancel_dictation(cx);
+        self.voice_recorder.start();
+        if NativeSpeechSession::is_supported() {
+            if let Ok(capture) = SpeechInput::start(text_input) {
+                self.voice_speech_capture = Some(capture);
+            }
+        }
+        self.sync_voice_recorder_bar(cx);
+    }
+
+    fn poll_voice_capture(&mut self, cx: &mut Cx) {
+        let mut changed = false;
+        if let Some(capture) = self.voice_speech_capture.as_mut() {
+            let events = capture.poll();
+            let level = capture.latest_level();
+            if level > 0.0 || !events.is_empty() {
+                self.voice_recorder.push_level(level);
+                changed = true;
+            }
+            for event in events {
+                match event {
+                    NativeSpeechEvent::Transcript { text, .. } if !text.trim().is_empty() => {
+                        self.voice_recorder.set_transcript(text);
+                        changed = true;
+                    }
+                    NativeSpeechEvent::Stopped | NativeSpeechEvent::Error(_) => {
+                        capture.ended = true;
+                    }
+                    _ => {}
+                }
+            }
+            if capture.ended {
+                self.voice_speech_capture = None;
+            }
+        }
+        if changed {
+            self.sync_voice_recorder_bar(cx);
+        }
+    }
+
+    fn stop_voice_recording(&mut self, cx: &mut Cx) {
+        if let Some(capture) = self.voice_speech_capture.take() {
+            for sample in capture.level_samples() {
+                self.voice_recorder.push_level(sample);
+            }
+            let elapsed = capture.elapsed();
+            capture.cancel();
+            match self.voice_recorder.stop_with_duration(elapsed) {
+                Ok(_) => {}
+                Err(err) => {
+                    enqueue_popup_notification(err.to_string(), PopupKind::Warning, Some(4.0));
+                    self.voice_recorder.cancel();
+                }
+            }
+        } else {
+            match self.voice_recorder.stop() {
+                Ok(_) => {}
+                Err(err) => {
+                    enqueue_popup_notification(err.to_string(), PopupKind::Warning, Some(4.0));
+                    self.voice_recorder.cancel();
+                }
+            }
+        }
+        self.sync_voice_recorder_bar(cx);
+    }
+
+    fn cancel_voice_recording(&mut self, cx: &mut Cx) {
+        if let Some(capture) = self.voice_speech_capture.take() {
+            capture.cancel();
+        }
+        self.voice_recorder.cancel();
+        self.sync_voice_recorder_bar(cx);
+    }
+
+    fn sync_voice_recorder_bar(&mut self, cx: &mut Cx) {
+        let bar = self.view.view(cx, ids!(voice_recorder_bar));
+        let visible = !self.voice_recorder.is_idle();
+        bar.set_visible(cx, visible);
+        if !visible {
+            self.redraw(cx);
+            return;
+        }
+        let duration_str = format_duration(self.voice_recorder.duration());
+        let status = if self.voice_recorder.is_recording() {
+            format!("● Recording {duration_str}")
+        } else if self.voice_recorder.is_ready() {
+            format!("Voice message · {duration_str}")
+        } else {
+            format!("Sending voice ({duration_str})…")
+        };
+        self.view.label(cx, ids!(voice_status_label)).set_text(cx, &status);
+        let preview = self.voice_recorder.preview_bars(24);
+        self.view
+            .label(cx, ids!(voice_waveform_label))
+            .set_text(cx, &preview);
+
+        let is_recording = self.voice_recorder.is_recording();
+        let is_ready = self.voice_recorder.is_ready();
+        let is_sending = self.voice_recorder.is_sending();
+        let has_transcript = self.voice_recorder.transcript().is_some();
+
+        self.view
+            .button(cx, ids!(voice_stop_button))
+            .set_visible(cx, is_recording);
+        self.view
+            .button(cx, ids!(voice_send_button))
+            .set_visible(cx, is_ready);
+        self.view
+            .button(cx, ids!(voice_send_button))
+            .set_enabled(cx, is_ready && !is_sending);
+        self.view
+            .button(cx, ids!(voice_to_text_button))
+            .set_visible(cx, is_ready && has_transcript);
+        self.view
+            .button(cx, ids!(voice_discard_button))
+            .set_enabled(cx, !is_sending);
+        self.redraw(cx);
     }
 
     fn show_current_location_preview(&mut self, cx: &mut Cx) {
@@ -2421,6 +2745,7 @@ impl RoomInputBarRef {
         if inner.timeline_kind.as_ref() != Some(&timeline_kind) {
             inner.stop_typing();
             inner.cancel_dictation(cx);
+            inner.cancel_voice_recording(cx);
         }
         inner.room_screen_widget_uid = Some(room_screen_widget_uid);
         inner.timeline_kind = Some(timeline_kind);
@@ -2461,6 +2786,10 @@ impl RoomInputBarRef {
         if let Some(speech) = &inner.speech {
             speech.cancel();
         }
+        if let Some(capture) = inner.voice_speech_capture.take() {
+            capture.cancel();
+        }
+        inner.voice_recorder.cancel();
         // Clear the location preview. We don't save this state because the
         // current location might change by the next time the user opens this same room.
         inner.child_by_path(ids!(location_preview)).as_location_preview().clear();
@@ -2479,6 +2808,7 @@ impl RoomInputBarRef {
     ) {
         let Some(mut inner) = self.borrow_mut() else { return };
         inner.cancel_dictation(cx);
+        inner.cancel_voice_recording(cx);
         let RoomInputBarState {
             pending_sends,
             unsent_drafts,
@@ -3449,5 +3779,103 @@ mod composer_send_tests {
         assert_eq!(input.text(), "follow-up text");
         assert_eq!(composer.staged_attachments.len(), 1);
         assert_eq!(composer.staged_attachments[0].filename, "second.png");
+    }
+
+    #[test]
+    fn room_slash_commands_execute_live_from_composer_and_preserve_invalid_drafts() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (bar, _room) = new_test_input_bar(&mut cx);
+        let text_input_uid = {
+            let mut composer = bar.borrow_mut().unwrap();
+            let refs = composer.child_refs(&mut cx).clone();
+            refs.mentionable_text_input.set_text(&mut cx, "/help");
+            refs.mentionable_text_input.text_input_ref().widget_uid()
+        };
+
+        // Valid `/help` runs locally, clears the composer, and does NOT queue an outgoing room message.
+        let enter = cx.capture_actions(|cx| {
+            cx.widget_action(
+                text_input_uid,
+                TextInputAction::Returned("/help".into(), KeyModifiers::default()),
+            );
+        });
+        {
+            let mut composer = bar.borrow_mut().unwrap();
+            composer.handle_actions(&mut cx, &enter);
+            let refs = composer.child_refs(&mut cx).clone();
+            assert!(refs.mentionable_text_input.text().is_empty());
+            assert!(composer.pending_sends.is_empty());
+
+            // Invalid `/upgraderoom` keeps the text so the user can edit and retry.
+            refs.mentionable_text_input.set_text(&mut cx, "/upgraderoom");
+        }
+
+        let enter_invalid = cx.capture_actions(|cx| {
+            cx.widget_action(
+                text_input_uid,
+                TextInputAction::Returned("/upgraderoom".into(), KeyModifiers::default()),
+            );
+        });
+        {
+            let mut composer = bar.borrow_mut().unwrap();
+            composer.handle_actions(&mut cx, &enter_invalid);
+            let refs = composer.child_refs(&mut cx).clone();
+            assert_eq!(refs.mentionable_text_input.text(), "/upgraderoom");
+            assert!(composer.pending_sends.is_empty());
+        }
+    }
+
+    #[test]
+    fn voice_recorder_bar_records_stops_transfers_transcript_and_discards() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (bar, _room) = new_test_input_bar(&mut cx);
+
+        {
+            let mut composer = bar.borrow_mut().unwrap();
+            assert!(composer.voice_recorder.is_idle());
+            assert!(!composer.view.view(&mut cx, ids!(voice_recorder_bar)).visible());
+
+            // Simulate recording with level telemetry and transcript (hardware-free).
+            composer.voice_recorder.start();
+            for lvl in [0.15, 0.55, 0.9, 0.4] {
+                composer.voice_recorder.push_level(lvl);
+            }
+            composer.voice_recorder.set_transcript("Meeting starts in 5 minutes");
+            composer.sync_voice_recorder_bar(&mut cx);
+            assert!(composer.view.view(&mut cx, ids!(voice_recorder_bar)).visible());
+            assert!(composer.view.button(&mut cx, ids!(voice_stop_button)).visible());
+            assert!(!composer.view.button(&mut cx, ids!(voice_send_button)).visible());
+
+            // Finalize recording into Ready state.
+            composer
+                .voice_recorder
+                .stop_with_duration(std::time::Duration::from_millis(2400))
+                .expect("voice clip should finalize");
+            composer.sync_voice_recorder_bar(&mut cx);
+            assert!(composer.voice_recorder.is_ready());
+            assert!(composer.view.button(&mut cx, ids!(voice_send_button)).visible());
+            assert!(composer.view.button(&mut cx, ids!(voice_to_text_button)).visible());
+            assert!(
+                composer
+                    .view
+                    .label(&mut cx, ids!(voice_status_label))
+                    .text()
+                    .contains("0:02")
+            );
+        }
+
+        // Clicking "Use text" inserts the captured transcript into the composer and closes the voice bar.
+        let use_text_uid = bar.borrow().unwrap().view.button(&cx, ids!(voice_to_text_button)).widget_uid();
+        let click_use_text = cx.capture_actions(|cx| {
+            cx.widget_action(use_text_uid, ButtonAction::Clicked(KeyModifiers::default()));
+        });
+        {
+            let mut composer = bar.borrow_mut().unwrap();
+            composer.handle_actions(&mut cx, &click_use_text);
+            let refs = composer.child_refs(&mut cx).clone();
+            assert_eq!(refs.mentionable_text_input.text(), "Meeting starts in 5 minutes");
+            assert!(composer.voice_recorder.is_idle());
+            assert!(!composer.view.view(&mut cx, ids!(voice_recorder_bar)).visible());
+        }
     }
 }

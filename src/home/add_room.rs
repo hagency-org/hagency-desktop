@@ -27,7 +27,7 @@ script_mod! {
         }
         help_info := DetailNote {
             padding: Inset{left: 16 right: 16 top: 10 bottom: 10}
-            text: #(crate::i18n::tr("Find groups and Spaces by name on your server, or enter an alias, ID or Matrix link.")) i18n_text: "Find groups and Spaces by name on your server, or enter an alias, ID or Matrix link."
+            text: #(crate::i18n::tr("Find groups and Spaces by name on any Matrix server (e.g. server:matrix.org rust), or enter an alias, ID or Matrix link.")) i18n_text: "Find groups and Spaces by name on any Matrix server (e.g. server:matrix.org rust), or enter an alias, ID or Matrix link."
         }
         join_room_view := View {
             width: Fill,
@@ -42,7 +42,7 @@ script_mod! {
                 padding: Inset{left: 12, right: 12, top: 0, bottom: 0}
                 width: Fill
                 height: 40
-                empty_text: #(crate::i18n::tr("Room name, alias or link")) i18n_empty_text: "Room name, alias or link"
+                empty_text: #(crate::i18n::tr("Room name, server:matrix.org, alias or link")) i18n_empty_text: "Room name, server:matrix.org, alias or link"
                 autocapitalize: None,
                 autocorrect: Disabled,
             }
@@ -56,6 +56,24 @@ script_mod! {
                 draw_icon.svg: (ICON_SEARCH)
                 icon_walk: Walk{width: 16, height: 16}
                 text: #(crate::i18n::tr("Search")) i18n_text: "Search"
+            }
+        }
+        server_filter_view := View {
+            width: Fill,
+            height: Fit,
+            margin: Inset{ top: 0, bottom: 4, left: 10, right: 10 }
+            align: Align{y: 0.5}
+            spacing: 5
+            flow: Right
+
+            server_name_input := RobrixTextInput {
+                margin: Inset{top: 0, left: 5, right: 5, bottom: 0},
+                padding: Inset{left: 12, right: 12, top: 0, bottom: 0}
+                width: Fill
+                height: 36
+                empty_text: #(crate::i18n::tr("Server (optional, e.g. matrix.org)")) i18n_empty_text: "Server (optional, e.g. matrix.org)"
+                autocapitalize: None,
+                autocorrect: Disabled,
             }
         }
 
@@ -266,6 +284,7 @@ pub struct AddRoomScreen {
     #[rust] request: u64,
     #[rust] owner: Option<ruma::OwnedUserId>,
     #[rust] query: String,
+    #[rust] search_server: Option<OwnedServerName>,
     #[rust] results: Vec<DirectoryRoom>,
     #[rust] next_batch: Option<String>,
     #[rust] directory_status: String,
@@ -309,7 +328,7 @@ impl AddRoomScreen {
         self.redraw(cx);
     }
 
-    fn search(&mut self, cx: &mut Cx, query: String, since: Option<String>) {
+    fn search(&mut self, cx: &mut Cx, query: String, server: Option<OwnedServerName>, since: Option<String>) {
         let Some(client) = get_client() else { return; };
         let Some(owner) = client.user_id().map(ToOwned::to_owned) else { return; };
         self.owner = Some(owner.clone());
@@ -319,13 +338,18 @@ impl AddRoomScreen {
             self.view.portal_list(cx, ids!(directory_list)).set_first_id_and_scroll(0, 0.0);
         }
         self.query = query.clone();
+        self.search_server = server.clone();
         self.next_batch = None;
         self.searching = true;
         self.showing_results = true;
-        self.directory_status = crate::i18n::format("Searching {0}…", &[("0", (owner.server_name()).to_string())]);
+        let target_server = server
+            .as_deref()
+            .unwrap_or_else(|| owner.server_name())
+            .to_string();
+        self.directory_status = crate::i18n::format("Searching {0}…", &[("0", target_server)]);
         self.state = AddRoomState::WaitingOnUserInput;
         spawn_async_task(async move {
-            let result = room_directory::search(&client, &query, since).await;
+            let result = room_directory::search(&client, &query, server, since).await;
             Cx::post_action(ExploreResponse {owner, request, result: ExploreResult::Directory(result)});
         });
         self.redraw(cx);
@@ -444,6 +468,7 @@ impl Widget for AddRoomScreen {
                 cx.action(super::space_management::SpaceManagementAction::Open { parent: None });
             }
             let room_alias_id_input = self.view.text_input(cx, ids!(room_alias_id_input));
+            let server_name_input = self.view.text_input(cx, ids!(server_name_input));
             let search_for_room_button = self.view.button(cx, ids!(search_for_room_button));
             let cancel_button = self.view.button(cx, ids!(fetched_room_summary.buttons_view.cancel_button));
             let join_room_button = self.view.button(cx, ids!(fetched_room_summary.buttons_view.join_room_button));
@@ -452,22 +477,41 @@ impl Widget for AddRoomScreen {
                 self.back(cx);
             }
             if self.view.button(cx, ids!(more_results)).clicked(actions) && !self.searching {
-                if let Some(since) = self.next_batch.clone() { self.search(cx, self.query.clone(), Some(since)); }
+                if let Some(since) = self.next_batch.clone() {
+                    self.search(cx, self.query.clone(), self.search_server.clone(), Some(since));
+                }
             }
             let list = self.view.portal_list(cx, ids!(directory_list));
             for (index, item) in list.items_with_actions(actions) {
                 if !list.was_scrolling() && item.navigation_bar_button(cx, ids!(row)).clicked(actions) {
                     if let Some(room) = self.results.get(index) {
-                        let via = self.owner.as_ref().map(|owner| vec![owner.server_name().to_owned()]).unwrap_or_default();
+                        let mut via = Vec::new();
+                        if let Some(server) = self.search_server.clone() {
+                            via.push(server);
+                        }
+                        if let Some(room_server) = room.id.server_name().map(ToOwned::to_owned)
+                            && !via.contains(&room_server)
+                        {
+                            via.push(room_server);
+                        }
+                        if let Some(owner_server) = self.owner.as_ref().map(|o| o.server_name().to_owned())
+                            && !via.contains(&owner_server)
+                        {
+                            via.push(owner_server);
+                        }
                         self.preview(cx, room.id.clone().into(), via);
                         break;
                     }
                 }
             }
 
-            // Enable or disable the button based on if the text input is empty.
-            if let Some(text) = room_alias_id_input.changed(actions) {
-                search_for_room_button.set_enabled(cx, !text.trim().is_empty());
+            // Enable or disable the button based on whether either input is non-empty.
+            if room_alias_id_input.changed(actions).is_some()
+                || server_name_input.changed(actions).is_some()
+            {
+                let has_input = !room_alias_id_input.text().trim().is_empty()
+                    || !server_name_input.text().trim().is_empty();
+                search_for_room_button.set_enabled(cx, has_input);
             }
 
             // If the cancel button was clicked, hide the room preview and return to default state.
@@ -509,18 +553,19 @@ impl Widget for AddRoomScreen {
                 }
             }
 
-            // If the button was clicked or enter was pressed, try to parse the room address.
-            let new_room_query = search_for_room_button.clicked(actions)
-                .then(|| room_alias_id_input.text())
-                .or_else(|| room_alias_id_input.returned(actions).map(|(t, _)| t));
-            if let Some(t) = new_room_query {
-                let t = t.trim();
-                if !t.is_empty() {
+            // If the button was clicked or enter was pressed, try to parse the room address or directory query.
+            let submitted = search_for_room_button.clicked(actions)
+                || room_alias_id_input.returned(actions).is_some()
+                || server_name_input.returned(actions).is_some();
+            if submitted {
+                let query_text = room_alias_id_input.text();
+                let server_text = server_name_input.text();
+                if !query_text.trim().is_empty() || !server_text.trim().is_empty() {
                     self.results.clear();
                     self.next_batch = None;
-                    match room_query(t) {
+                    match room_query_with_server(&query_text, &server_text) {
                         Ok(RoomQuery::Address(id, via)) => self.preview(cx, id, via),
-                        Ok(RoomQuery::Name(name)) => self.search(cx, name, None),
+                        Ok(RoomQuery::Name { name, server }) => self.search(cx, name, server, None),
                         Err(error) => {
                             self.new_request();
                             self.searching = false;
@@ -541,11 +586,15 @@ impl Widget for AddRoomScreen {
                                 if !self.results.iter().any(|old| old.id == room.id) { self.results.push(room.clone()); }
                             }
                             self.next_batch = page.next_batch.clone();
+                            let searched_server = self
+                                .search_server
+                                .as_deref()
+                                .unwrap_or_else(|| response.owner.server_name());
                             self.directory_status = page.warning.clone().unwrap_or_else(|| {
                                 if self.results.is_empty() {
                                     "No rooms found. Try another name. Private or unlisted rooms need an alias, link or invitation.".into()
                                 } else {
-                                    format!("{} {} · {}", self.results.len(), if self.results.len() == 1 { "result" } else { "results" }, response.owner.server_name())
+                                    format!("{} {} · {}", self.results.len(), if self.results.len() == 1 { "result" } else { "results" }, searched_server)
                                 }
                             });
                         }
@@ -567,11 +616,13 @@ impl Widget for AddRoomScreen {
                     self.owner = None;
                     self.results.clear();
                     self.query.clear();
+                    self.search_server = None;
                     self.next_batch = None;
                     self.showing_results = false;
                     self.searching = false;
                     self.state = AddRoomState::WaitingOnUserInput;
                     room_alias_id_input.set_text(cx, "");
+                    server_name_input.set_text(cx, "");
                 }
             }
 
@@ -929,25 +980,107 @@ fn parse_address(text: &str) -> Result<(OwnedRoomOrAliasId, Vec<OwnedServerName>
     }    
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum RoomQuery {
-    Name(String),
+    Name {
+        name: String,
+        server: Option<OwnedServerName>,
+    },
     Address(OwnedRoomOrAliasId, Vec<OwnedServerName>),
 }
 
-fn room_query(text: &str) -> Result<RoomQuery, String> {
-    let text = text.trim();
-    if text.is_empty() { return Err("Enter a room name, alias or link.".into()); }
-    if let Ok((id, via)) = parse_address(text) { return Ok(RoomQuery::Address(id, via)); }
-    // Preserve helpful errors for malformed addresses; a bare #name is still a
-    // name query, so users need not supply a homeserver just to search.
-    if text.starts_with('!') || text.starts_with('@') || text.contains("://")
-        || text.starts_with("matrix:") || (text.starts_with('#') && text.contains(':')) {
-        return Err("This room address is invalid. Enter a room name, #alias:server, !id:server or Matrix room link.".into());
+fn parse_server_name(raw: &str) -> Result<OwnedServerName, String> {
+    let raw = raw.trim();
+    if raw.is_empty()
+        || raw.contains("://")
+        || raw.contains('/')
+        || raw.contains('?')
+        || raw.contains('#')
+        || raw.contains('@')
+        || raw.chars().any(char::is_whitespace)
+    {
+        return Err("Invalid server name. Enter a Matrix server domain such as matrix.org.".into());
     }
-    let name = text.strip_prefix('#').unwrap_or(text).trim();
-    if name.is_empty() { return Err("Enter a room name after #.".into()); }
-    Ok(RoomQuery::Name(name.to_owned()))
+    OwnedServerName::try_from(raw)
+        .map_err(|_| "Invalid server name. Enter a Matrix server domain such as matrix.org.".into())
+}
+
+/// Returns `true` if `after_at` (the substring after `@`) looks like a Matrix user ID
+/// (`localpart:server.name`) rather than a bare server name (`matrix.org` or `localhost:8448`).
+fn looks_like_matrix_user_id(after_at: &str) -> bool {
+    if after_at.starts_with('[') {
+        // IPv6 server literal such as `[::1]:8448`
+        return false;
+    }
+    if let Some((_, suffix)) = after_at.rsplit_once(':') {
+        return suffix.parse::<u16>().is_err();
+    }
+    false
+}
+
+#[cfg(test)]
+fn room_query(text: &str) -> Result<RoomQuery, String> {
+    room_query_with_server(text, "")
+}
+
+fn room_query_with_server(text: &str, server_input: &str) -> Result<RoomQuery, String> {
+    let text = text.trim();
+    let server_input = server_input.trim();
+    if text.is_empty() && server_input.is_empty() {
+        return Err("Enter a room name, alias or link.".into());
+    }
+    if !text.is_empty() {
+        if let Ok((id, via)) = parse_address(text) {
+            return Ok(RoomQuery::Address(id, via));
+        }
+        // Preserve helpful errors for malformed addresses; a bare #name is still a
+        // name query, so users need not supply a homeserver just to search.
+        if text.starts_with('!')
+            || text.contains("://")
+            || text.starts_with("matrix:")
+            || (text.starts_with('#') && text.contains(':'))
+        {
+            return Err("This room address is invalid. Enter a room name, #alias:server, !id:server or Matrix room link.".into());
+        }
+    }
+
+    let mut inline_server: Option<OwnedServerName> = None;
+    let mut name_tokens: Vec<&str> = Vec::new();
+    let mut had_inline_directive = false;
+    for token in text.split_whitespace() {
+        if token.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("server:")) {
+            had_inline_directive = true;
+            inline_server = Some(parse_server_name(&token[7..])?);
+        } else if let Some(after_at) = token.strip_prefix('@') {
+            if after_at.is_empty() || looks_like_matrix_user_id(after_at) {
+                return Err("This room address is invalid. Enter a room name, #alias:server, !id:server or Matrix room link.".into());
+            }
+            had_inline_directive = true;
+            inline_server = Some(parse_server_name(after_at)?);
+        } else {
+            name_tokens.push(token);
+        }
+    }
+
+    let server = match inline_server {
+        Some(server) => Some(server),
+        None if !server_input.is_empty() => Some(parse_server_name(server_input)?),
+        None => None,
+    };
+
+    let raw_name = if had_inline_directive {
+        name_tokens.join(" ")
+    } else {
+        text.to_owned()
+    };
+    let name = raw_name.strip_prefix('#').unwrap_or(&raw_name).trim().to_owned();
+    if raw_name.starts_with('#') && name.is_empty() {
+        return Err("Enter a room name after #.".into());
+    }
+    if name.is_empty() && server.is_none() {
+        return Err("Enter a room name, alias or link.".into());
+    }
+    Ok(RoomQuery::Name { name, server })
 }
 
 #[cfg(test)]
@@ -956,7 +1089,7 @@ mod tests {
     #[test]
     fn accepts_plain_partial_and_unicode_room_names() {
         for (input, expected) in [("  Rust  ", "Rust"), ("设计讨论", "设计讨论"), ("#rust", "rust"), ("Project: chat", "Project: chat")] {
-            assert!(matches!(room_query(input), Ok(RoomQuery::Name(name)) if name == expected));
+            assert!(matches!(room_query(input), Ok(RoomQuery::Name { name, server: None }) if name == expected));
         }
     }
     #[test]
@@ -972,5 +1105,54 @@ mod tests {
         for input in ["", "   ", "#", "#  ", "#room:", "@user:matrix.org", "https://example.com", "https://matrix.to/#/@user:matrix.org", "matrix:u/user:matrix.org"] {
             assert!(room_query(input).is_err(), "{input}");
         }
+    }
+    #[test]
+    fn parses_federated_server_directives_and_optional_server_input() {
+        let matrix_org = OwnedServerName::try_from("matrix.org").unwrap();
+        let kde_org = OwnedServerName::try_from("kde.org").unwrap();
+        let localhost_port = OwnedServerName::try_from("localhost:8448").unwrap();
+
+        assert_eq!(
+            room_query("server:matrix.org rust").unwrap(),
+            RoomQuery::Name { name: "rust".into(), server: Some(matrix_org.clone()) }
+        );
+        assert_eq!(
+            room_query("rust server:matrix.org").unwrap(),
+            RoomQuery::Name { name: "rust".into(), server: Some(matrix_org.clone()) }
+        );
+        assert_eq!(
+            room_query("server:matrix.org").unwrap(),
+            RoomQuery::Name { name: String::new(), server: Some(matrix_org.clone()) }
+        );
+        assert_eq!(
+            room_query("server:localhost:8448 demo").unwrap(),
+            RoomQuery::Name { name: "demo".into(), server: Some(localhost_port) }
+        );
+        assert_eq!(
+            room_query("@matrix.org rust").unwrap(),
+            RoomQuery::Name { name: "rust".into(), server: Some(matrix_org.clone()) }
+        );
+        assert_eq!(
+            room_query("@matrix.org").unwrap(),
+            RoomQuery::Name { name: String::new(), server: Some(matrix_org.clone()) }
+        );
+        assert_eq!(
+            room_query_with_server("rust", "matrix.org").unwrap(),
+            RoomQuery::Name { name: "rust".into(), server: Some(matrix_org.clone()) }
+        );
+        assert_eq!(
+            room_query_with_server("", "matrix.org").unwrap(),
+            RoomQuery::Name { name: String::new(), server: Some(matrix_org) }
+        );
+        // Inline server directive overrides the server box.
+        assert_eq!(
+            room_query_with_server("server:kde.org plasma", "matrix.org").unwrap(),
+            RoomQuery::Name { name: "plasma".into(), server: Some(kde_org) }
+        );
+        // Reject malformed server names.
+        for bad in ["server:", "server:https://matrix.org", "server:bad/path", "@"] {
+            assert!(room_query(bad).is_err(), "{bad}");
+        }
+        assert!(room_query_with_server("rust", "https://matrix.org").is_err());
     }
 }

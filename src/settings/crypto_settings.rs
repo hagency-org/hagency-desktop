@@ -94,6 +94,43 @@ script_mod! {
                 upload := RinxButton {width: Fit height: SETTINGS_BUTTON_HEIGHT text: #(crate::i18n::tr("Back up pending room keys")) i18n_text: "Back up pending room keys"}
             }
         }
+        export_section := View {
+            width: Fill height: Fit flow: Down spacing: 10 visible: false
+            export_open := RinxButton {
+                width: Fit height: SETTINGS_BUTTON_HEIGHT
+                text: #(crate::i18n::tr("Export room keys…")) i18n_text: "Export room keys…"
+            }
+            export_panel := RoundedView {
+                width: Fill height: Fit flow: Down spacing: 10 visible: false
+                padding: Inset{left: 12 right: 12 top: 10 bottom: 12}
+                show_bg: true
+                draw_bg +: {
+                    color: mod.widgets.RINX_SURFACE
+                    border_color: mod.widgets.RINX_BORDER
+                    border_size: 1.0
+                    border_radius: 4.0
+                }
+                RinxLabel {
+                    width: Fill height: Fit flow: Flow.Right{wrap: true}
+                    text: #(crate::i18n::tr("Export all encrypted Megolm room keys on this device to a passphrase-protected file. Keep both the file and passphrase private.")) i18n_text: "Export all encrypted Megolm room keys on this device to a passphrase-protected file. Keep both the file and passphrase private."
+                }
+                export_passphrase := RobrixTextInput {
+                    width: Fill height: Fit is_password: true
+                    autocapitalize: None autocorrect: Disabled content_type: Password
+                    empty_text: #(crate::i18n::tr("Export passphrase (at least 8 characters)")) i18n_empty_text: "Export passphrase (at least 8 characters)"
+                }
+                export_passphrase_confirm := RobrixTextInput {
+                    width: Fill height: Fit is_password: true
+                    autocapitalize: None autocorrect: Disabled content_type: Password
+                    empty_text: #(crate::i18n::tr("Confirm export passphrase")) i18n_empty_text: "Confirm export passphrase"
+                }
+                View {
+                    width: Fill height: Fit flow: Flow.Right{wrap: true, row_align: RowAlign.Center} spacing: 10 wrap_spacing: 10
+                    export_confirm := RinxButton {width: Fit height: SETTINGS_BUTTON_HEIGHT text: #(crate::i18n::tr("Export key file…")) i18n_text: "Export key file…"}
+                    export_cancel := RinxButton {width: Fit height: SETTINGS_BUTTON_HEIGHT text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"}
+                }
+            }
+        }
         reset_section := View {
             width: Fill height: Fit flow: Down spacing: 10 visible: false
             reset_lead := RinxLabel {
@@ -159,6 +196,9 @@ pub struct CryptoSettings {
     /// The reset warning is open: the reset itself is a second, separate press.
     #[rust]
     confirming_reset: bool,
+    /// The manual Megolm room key export passphrase form is open.
+    #[rust]
+    exporting_keys: bool,
     /// Deferred focus target waiting for the current session's snapshot to finish loading.
     #[rust]
     pending_focus: Option<CryptoSettingsFocusTarget>,
@@ -234,6 +274,41 @@ impl Widget for CryptoSettings {
             self.sync(cx);
             return;
         }
+        let can_export = backend::file_picker_supported() && self.state.is_some();
+        if self.view.button(cx, ids!(export_open)).clicked(actions) && can_export {
+            self.exporting_keys = true;
+            self.notice.clear();
+            self.sync(cx);
+            self.view
+                .text_input(cx, ids!(export_passphrase))
+                .set_key_focus(cx);
+            return;
+        }
+        if self.view.button(cx, ids!(export_cancel)).clicked(actions) {
+            self.close_export(cx);
+            self.notice.clear();
+            self.sync(cx);
+            return;
+        }
+        if self.view.button(cx, ids!(export_confirm)).clicked(actions)
+            && self.exporting_keys
+            && can_export
+        {
+            let passphrase = Zeroizing::new(self.view.text_input(cx, ids!(export_passphrase)).text());
+            let confirm = Zeroizing::new(
+                self.view
+                    .text_input(cx, ids!(export_passphrase_confirm))
+                    .text(),
+            );
+            if let Err(err) = backend::validate_export_passphrase(&passphrase, &confirm) {
+                self.notice = crate::i18n::tr(err).to_owned();
+                self.sync(cx);
+                return;
+            }
+            self.close_export(cx);
+            self.start(cx, Operation::ExportRoomKeys(passphrase));
+            return;
+        }
         let op = if self.view.button(cx, ids!(refresh)).clicked(actions) {
             Some(Operation::Refresh)
         } else if self.view.button(cx, ids!(setup)).clicked(actions)
@@ -294,6 +369,7 @@ impl CryptoSettings {
         self.notice.clear();
         self.pending_focus = None;
         self.view.text_input(cx, ids!(key_input)).set_text(cx, "");
+        self.close_export(cx);
         self.close_reset(cx);
         self.sync(cx);
     }
@@ -346,6 +422,16 @@ impl CryptoSettings {
         self.confirming_reset = false;
         self.view
             .text_input(cx, ids!(reset_password))
+            .set_text(cx, "");
+    }
+    /// Closes the room key export form and forgets any typed passphrases.
+    fn close_export(&mut self, cx: &mut Cx) {
+        self.exporting_keys = false;
+        self.view
+            .text_input(cx, ids!(export_passphrase))
+            .set_text(cx, "");
+        self.view
+            .text_input(cx, ids!(export_passphrase_confirm))
             .set_text(cx, "");
     }
     fn refresh(&mut self, cx: &mut Cx) {
@@ -451,7 +537,26 @@ impl CryptoSettings {
         self.view
             .widget(cx, ids!(upload))
             .set_visible(cx, s.is_some_and(|s| s.backup_connected));
+        let can_export = backend::file_picker_supported() && s.is_some();
         let can_reset = s.is_some_and(Snapshot::can_reset);
+        if !can_export && self.exporting_keys {
+            self.close_export(cx);
+        }
+        self.view
+            .widget(cx, ids!(export_section))
+            .set_visible(cx, can_export);
+        self.view
+            .widget(cx, ids!(export_open))
+            .set_visible(cx, can_export && !self.exporting_keys);
+        self.view
+            .widget(cx, ids!(export_panel))
+            .set_visible(cx, can_export && self.exporting_keys);
+        self.view
+            .text_input(cx, ids!(export_passphrase))
+            .set_disabled(cx, self.busy);
+        self.view
+            .text_input(cx, ids!(export_passphrase_confirm))
+            .set_disabled(cx, self.busy);
         if !can_reset && self.confirming_reset {
             self.close_reset(cx);
         }
@@ -482,6 +587,9 @@ impl CryptoSettings {
             ids!(restore),
             ids!(restore_file),
             ids!(upload),
+            ids!(export_open),
+            ids!(export_confirm),
+            ids!(export_cancel),
         ] {
             self.view.button(cx, id).set_enabled(cx, !self.busy);
         }
@@ -917,5 +1025,87 @@ mod tests {
             assert!(!panel.confirming_reset);
             install_link_client(None);
         });
+    }
+
+    #[test]
+    fn export_panel_validates_passphrase_and_clears_secrets_on_cancel() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut panel = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.CryptoSettings {} });
+            CryptoSettings::script_from_value(vm, value)
+        });
+        let press = |panel: &mut CryptoSettings, cx: &mut Cx, button: &[LiveId; 1]| {
+            let uid = panel.view.button(cx, button).widget_uid();
+            let actions = cx.capture_actions(|cx| {
+                cx.widget_action(uid, ButtonAction::Clicked(KeyModifiers::default()))
+            });
+            panel.handle_event(cx, &Event::Actions(actions), &mut Scope::empty());
+        };
+
+        // Without a loaded snapshot, export is hidden and cannot be opened.
+        panel.sync(&mut cx);
+        assert!(!panel.view.widget(&cx, ids!(export_section)).visible());
+        press(&mut panel, &mut cx, ids!(export_open));
+        assert!(!panel.exporting_keys);
+
+        // Once a snapshot exists, desktop builds show the export button.
+        panel.state = Some(Snapshot::default());
+        panel.sync(&mut cx);
+        if backend::file_picker_supported() {
+            assert!(panel.view.widget(&cx, ids!(export_section)).visible());
+            assert!(panel.view.button(&cx, ids!(export_open)).visible());
+            assert!(!panel.view.widget(&cx, ids!(export_panel)).visible());
+
+            press(&mut panel, &mut cx, ids!(export_open));
+            assert!(panel.exporting_keys);
+            assert!(panel.view.widget(&cx, ids!(export_panel)).visible());
+
+            // Too-short passphrase shows a validation notice and does not start an operation.
+            panel
+                .view
+                .text_input(&cx, ids!(export_passphrase))
+                .set_text(&mut cx, "short");
+            panel
+                .view
+                .text_input(&cx, ids!(export_passphrase_confirm))
+                .set_text(&mut cx, "short");
+            press(&mut panel, &mut cx, ids!(export_confirm));
+            assert!(!panel.busy);
+            assert!(panel.notice.contains("8 characters"));
+
+            // Mismatched passphrases are also rejected inline.
+            panel
+                .view
+                .text_input(&cx, ids!(export_passphrase))
+                .set_text(&mut cx, "long-passphrase-one");
+            panel
+                .view
+                .text_input(&cx, ids!(export_passphrase_confirm))
+                .set_text(&mut cx, "long-passphrase-two");
+            press(&mut panel, &mut cx, ids!(export_confirm));
+            assert!(!panel.busy);
+            assert!(panel.notice.contains("do not match"));
+
+            // Cancel closes the panel and wipes both passphrase fields.
+            press(&mut panel, &mut cx, ids!(export_cancel));
+            assert!(!panel.exporting_keys);
+            assert!(!panel.view.widget(&cx, ids!(export_panel)).visible());
+            assert!(
+                panel
+                    .view
+                    .text_input(&cx, ids!(export_passphrase))
+                    .text()
+                    .is_empty()
+            );
+            assert!(
+                panel
+                    .view
+                    .text_input(&cx, ids!(export_passphrase_confirm))
+                    .text()
+                    .is_empty()
+            );
+        }
     }
 }
