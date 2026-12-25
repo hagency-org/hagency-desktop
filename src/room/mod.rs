@@ -13,6 +13,7 @@ pub mod room_input_bar;
 mod speech_input;
 pub mod room_display_filter;
 pub mod typing_notice;
+pub mod voice_message;
 
 pub fn script_mod(vm: &mut ScriptVm) {
     reply_preview::script_mod(vm);

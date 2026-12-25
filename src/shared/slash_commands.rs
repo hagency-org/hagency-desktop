@@ -6,7 +6,21 @@
 
 use std::fmt::Write;
 use unicode_segmentation::UnicodeSegmentation;
-use ruma::{events::room::message::RoomMessageEventContent, matrix_uri::MatrixId, MatrixToUri, MatrixUri, OwnedUserId, UserId};
+use matrix_sdk::Room;
+use ruma::{
+    MatrixToUri, MatrixUri, OwnedRoomId, OwnedUserId, RoomVersionId, UserId,
+    api::client::room::upgrade_room,
+    events::{
+        SyncStateEvent,
+        room::{
+            member::{MembershipState, RoomMemberEventContent},
+            message::RoomMessageEventContent,
+        },
+    },
+    matrix_uri::MatrixId,
+};
+use crate::shared::popup_list::{PopupKind, enqueue_popup_notification};
+use crate::sliding_sync::get_client;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlashCommand {
@@ -129,23 +143,85 @@ pub static SLASH_COMMANDS: &[SlashCommand] = &[
         description: "Leave this room",
         usage: "/leave",
     },
+    SlashCommand {
+        name: "help",
+        aliases: &[],
+        description: "Show available slash commands",
+        usage: "/help",
+    },
+    SlashCommand {
+        name: "topic",
+        aliases: &[],
+        description: "Change the room topic",
+        usage: "/topic <new-topic>",
+    },
+    SlashCommand {
+        name: "roomname",
+        aliases: &[],
+        description: "Change the room name",
+        usage: "/roomname <new-name>",
+    },
+    SlashCommand {
+        name: "myroomnick",
+        aliases: &[],
+        description: "Change your display name in this room only",
+        usage: "/myroomnick <nick>",
+    },
+    SlashCommand {
+        name: "kick",
+        aliases: &[],
+        description: "Kick a user from this room",
+        usage: "/kick <user-id> [<reason>]",
+    },
+    SlashCommand {
+        name: "ban",
+        aliases: &[],
+        description: "Ban a user from this room",
+        usage: "/ban <user-id> [<reason>]",
+    },
+    SlashCommand {
+        name: "unban",
+        aliases: &[],
+        description: "Unban a user from this room",
+        usage: "/unban <user-id> [<reason>]",
+    },
+    SlashCommand {
+        name: "upgraderoom",
+        aliases: &[],
+        description: "Upgrade this room to a newer Matrix room version",
+        usage: "/upgraderoom <new-version>",
+    },
+    SlashCommand {
+        name: "converttodm",
+        aliases: &[],
+        description: "Mark this room as a direct message",
+        usage: "/converttodm",
+    },
+    SlashCommand {
+        name: "converttoroom",
+        aliases: &[],
+        description: "Convert this direct message into a regular room",
+        usage: "/converttoroom",
+    },
+    SlashCommand {
+        name: "discardsession",
+        aliases: &[],
+        description: "Discard the outbound E2EE session key for this room",
+        usage: "/discardsession",
+    },
 
     // TODO: add more of the commands below, most of which need backend matrix requests:
     //
     // * /knock <room-address> [reason]: `MatrixRequest::Knock` already takes an alias,
     //   so this mostly needs `add_room::parse_address` made public.
-    // * /kick, /ban, /unban <user-id> [reason]: one new membership-change `MatrixRequest`.
-    // * /topic [<topic>], /roomname <name>: one new state-event `MatrixRequest`.
     // * /react <emoji>, /redact [reason]: need to find the latest matching timeline item,
     //   like `MessageAction::EditLatest` does.
-    // * /help: show this list in the timeline.
     // * /op <user-id> [<power-level>], /deop <user-id>: power level writes, plus
     //   un-commenting the `UserPowerLevels::RoomPowerLevels` bit to gate them.
-    // * /myroomnick, /myroomavatar, /roomavatar, /myavatar: read-modify-write of our own
-    //   `m.room.member`, and the avatar ones also want a file picker.
+    // * /myroomavatar, /roomavatar, /myavatar: want a file picker.
     // * /join and /goto <room-address>: we can't resolve an alias to a room ID yet.
     //   See the `MatrixId::RoomAlias` TODO in `room_screen.rs`.
-    // * /upgraderoom, /converttodm, /converttoroom, /jumptodate, /devtools, /discardsession.
+    // * /jumptodate, /devtools.
     // * No counterpart in Rinx at all yet: /verify (we only do interactive SAS, not
     //   manual fingerprints), /addwidget, /rageshake, /status, /holdcall.
     // * Element's chat effects: /confetti, /fireworks, /rainfall, /snowfall, /hearts.
@@ -187,6 +263,293 @@ pub enum SlashCommandAction {
     SetDisplayName(String),
 }
 
+/// Standard Matrix room-level slash commands handled by [`execute_room_slash_command`].
+///
+/// Kept as a dedicated enum so callers with exhaustive matches on [`SlashCommandAction`]
+/// remain source-compatible while Wave 1 wires room-command dispatch into the input bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoomSlashCommand {
+    /// Display the formatted help reference of all slash commands.
+    Help,
+    /// Update the room's topic (`m.room.topic`).
+    SetTopic(String),
+    /// Update the room's name (`m.room.name`).
+    SetRoomName(String),
+    /// Update the current user's per-room display name (`m.room.member`).
+    SetRoomDisplayName(String),
+    /// Kick a user from the current room with an optional reason.
+    KickUser {
+        user_id: OwnedUserId,
+        reason: Option<String>,
+    },
+    /// Ban a user from the current room with an optional reason.
+    BanUser {
+        user_id: OwnedUserId,
+        reason: Option<String>,
+    },
+    /// Unban a user from the current room with an optional reason.
+    UnbanUser {
+        user_id: OwnedUserId,
+        reason: Option<String>,
+    },
+    /// Upgrade the room to a newer Matrix room version (`POST .../upgrade`).
+    UpgradeRoom(RoomVersionId),
+    /// Mark the current room as a direct message (`m.direct`).
+    ConvertToDm,
+    /// Remove the current room from direct messages (`m.direct`).
+    ConvertToRoom,
+    /// Discard the outbound Megolm session key so the next message rotates to a fresh key.
+    DiscardSession,
+}
+
+impl RoomSlashCommand {
+    /// Returns the canonical command name (without leading `/`).
+    pub fn command_name(&self) -> &'static str {
+        match self {
+            Self::Help => "help",
+            Self::SetTopic(_) => "topic",
+            Self::SetRoomName(_) => "roomname",
+            Self::SetRoomDisplayName(_) => "myroomnick",
+            Self::KickUser { .. } => "kick",
+            Self::BanUser { .. } => "ban",
+            Self::UnbanUser { .. } => "unban",
+            Self::UpgradeRoom(_) => "upgraderoom",
+            Self::ConvertToDm => "converttodm",
+            Self::ConvertToRoom => "converttoroom",
+            Self::DiscardSession => "discardsession",
+        }
+    }
+}
+
+/// Formats a readable reference of every command in [`SLASH_COMMANDS`].
+pub fn format_help_text() -> String {
+    let mut out = String::from("Available slash commands:\n");
+    for command in SLASH_COMMANDS {
+        let _ = writeln!(out, "{} — {}", command.usage, command.description);
+    }
+    out.trim_end().to_owned()
+}
+
+/// Parses a room-level slash command (`/help`, `/topic`, `/roomname`, `/myroomnick`,
+/// `/kick`, `/ban`, `/unban`).
+///
+/// Returns `None` if `text` is not one of these room-level commands (including escaped
+/// `//...` text, regular messages, or commands handled directly by [`parse_input`]).
+pub fn parse_room_command(text: &str) -> Option<Result<RoomSlashCommand, String>> {
+    if text.starts_with("//") {
+        return None;
+    }
+    let (name, raw_arg) = split_command(text)?;
+    let command = find_command(name)?;
+    let arg = raw_arg.trim();
+
+    match command.name {
+        "help" => {
+            if !arg.is_empty() {
+                return Some(Err(format!("Usage: {}", command.usage)));
+            }
+            Some(Ok(RoomSlashCommand::Help))
+        }
+        "topic" => {
+            if arg.is_empty() {
+                return Some(Err(format!("Usage: {}", command.usage)));
+            }
+            Some(Ok(RoomSlashCommand::SetTopic(arg.to_owned())))
+        }
+        "roomname" => {
+            if arg.is_empty() {
+                return Some(Err(format!("Usage: {}", command.usage)));
+            }
+            Some(Ok(RoomSlashCommand::SetRoomName(arg.to_owned())))
+        }
+        "myroomnick" => {
+            if arg.is_empty() {
+                return Some(Err(format!("Usage: {}", command.usage)));
+            }
+            Some(Ok(RoomSlashCommand::SetRoomDisplayName(arg.to_owned())))
+        }
+        "kick" | "ban" | "unban" => {
+            if arg.is_empty() {
+                return Some(Err(format!("Usage: {}", command.usage)));
+            }
+            let Some((user_id, reason)) = parse_user_id_and_reason(arg) else {
+                let first = arg.split_whitespace().next().unwrap_or(arg);
+                return Some(Err(format!(
+                    "\"{first}\" isn't a valid user ID; it should look like @user:server.org"
+                )));
+            };
+            Some(Ok(match command.name {
+                "kick" => RoomSlashCommand::KickUser { user_id, reason },
+                "ban" => RoomSlashCommand::BanUser { user_id, reason },
+                _ => RoomSlashCommand::UnbanUser { user_id, reason },
+            }))
+        }
+        "upgraderoom" => {
+            if arg.is_empty() || arg.split_whitespace().count() > 1 {
+                return Some(Err(format!("Usage: {}", command.usage)));
+            }
+            if arg.len() > 32
+                || !arg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            {
+                return Some(Err(format!(
+                    "\"{arg}\" isn't a valid Matrix room version (for example, 11 or 12)."
+                )));
+            }
+            match RoomVersionId::try_from(arg) {
+                Ok(version) => Some(Ok(RoomSlashCommand::UpgradeRoom(version))),
+                Err(_) => Some(Err(format!(
+                    "\"{arg}\" isn't a valid Matrix room version (for example, 11 or 12)."
+                ))),
+            }
+        }
+        "converttodm" => {
+            if !arg.is_empty() {
+                return Some(Err(format!("Usage: {}", command.usage)));
+            }
+            Some(Ok(RoomSlashCommand::ConvertToDm))
+        }
+        "converttoroom" => {
+            if !arg.is_empty() {
+                return Some(Err(format!("Usage: {}", command.usage)));
+            }
+            Some(Ok(RoomSlashCommand::ConvertToRoom))
+        }
+        "discardsession" => {
+            if !arg.is_empty() {
+                return Some(Err(format!("Usage: {}", command.usage)));
+            }
+            Some(Ok(RoomSlashCommand::DiscardSession))
+        }
+        _ => None,
+    }
+}
+
+/// Executes a [`RoomSlashCommand`] directly against `room`, returning a human-readable
+/// status message on success or an error message on failure.
+pub async fn execute_room_slash_command_on_room(
+    room: &Room,
+    command: RoomSlashCommand,
+) -> Result<String, String> {
+    match command {
+        RoomSlashCommand::Help => Ok(format_help_text()),
+        RoomSlashCommand::SetTopic(topic) => {
+            room.set_room_topic(&topic)
+                .await
+                .map_err(|e| format!("Failed to update room topic: {e}"))?;
+            Ok("Room topic updated.".to_owned())
+        }
+        RoomSlashCommand::SetRoomName(name) => {
+            room.set_name(name)
+                .await
+                .map_err(|e| format!("Failed to update room name: {e}"))?;
+            Ok("Room name updated.".to_owned())
+        }
+        RoomSlashCommand::SetRoomDisplayName(nick) => {
+            let own_user_id = room.own_user_id();
+            let mut member_content = match room
+                .get_state_event_static_for_key::<RoomMemberEventContent, _>(own_user_id)
+                .await
+            {
+                Ok(Some(raw)) => match raw.deserialize() {
+                    Ok(matrix_sdk::deserialized_responses::SyncOrStrippedState::Sync(
+                        SyncStateEvent::Original(original),
+                    )) => original.content,
+                    _ => RoomMemberEventContent::new(MembershipState::Join),
+                },
+                _ => {
+                    let mut fallback = RoomMemberEventContent::new(MembershipState::Join);
+                    if let Ok(Some(member)) = room.get_member_no_sync(own_user_id).await {
+                        fallback.avatar_url = member.avatar_url().map(ToOwned::to_owned);
+                    }
+                    fallback
+                }
+            };
+            member_content.membership = MembershipState::Join;
+            member_content.displayname = Some(nick.clone());
+            room.send_state_event_for_key(own_user_id, member_content)
+                .await
+                .map_err(|e| format!("Failed to update room display name: {e}"))?;
+            Ok(format!("Room display name changed to \"{nick}\"."))
+        }
+        RoomSlashCommand::KickUser { user_id, reason } => {
+            room.kick_user(&user_id, reason.as_deref())
+                .await
+                .map_err(|e| format!("Failed to kick {user_id}: {e}"))?;
+            Ok(format!("Kicked {user_id} from this room."))
+        }
+        RoomSlashCommand::BanUser { user_id, reason } => {
+            room.ban_user(&user_id, reason.as_deref())
+                .await
+                .map_err(|e| format!("Failed to ban {user_id}: {e}"))?;
+            Ok(format!("Banned {user_id} from this room."))
+        }
+        RoomSlashCommand::UnbanUser { user_id, reason } => {
+            room.unban_user(&user_id, reason.as_deref())
+                .await
+                .map_err(|e| format!("Failed to unban {user_id}: {e}"))?;
+            Ok(format!("Unbanned {user_id} from this room."))
+        }
+        RoomSlashCommand::UpgradeRoom(new_version) => {
+            let request = upgrade_room::v3::Request::new(
+                room.room_id().to_owned(),
+                new_version.clone(),
+            );
+            let response = room
+                .client()
+                .send(request)
+                .await
+                .map_err(|e| format!("Failed to upgrade room to version {new_version}: {e}"))?;
+            Ok(format!(
+                "Room upgraded to version {new_version}. Replacement room: {}",
+                response.replacement_room
+            ))
+        }
+        RoomSlashCommand::ConvertToDm => {
+            room.set_is_direct(true)
+                .await
+                .map_err(|e| format!("Failed to convert room to direct message: {e}"))?;
+            Ok("Room marked as a direct message.".to_owned())
+        }
+        RoomSlashCommand::ConvertToRoom => {
+            room.set_is_direct(false)
+                .await
+                .map_err(|e| format!("Failed to convert direct message to regular room: {e}"))?;
+            Ok("Room converted to a regular group room.".to_owned())
+        }
+        RoomSlashCommand::DiscardSession => {
+            room.discard_room_key()
+                .await
+                .map_err(|e| format!("Failed to discard outbound E2EE session: {e}"))?;
+            Ok("Outbound E2EE session discarded. The next message will use a fresh Megolm key.".to_owned())
+        }
+    }
+}
+
+/// Spawns an asynchronous task to execute `command` against `room_id` using the active
+/// Matrix client, surfacing the outcome as a popup notification.
+pub fn execute_room_slash_command(room_id: OwnedRoomId, command: RoomSlashCommand) {
+    if matches!(command, RoomSlashCommand::Help) {
+        enqueue_popup_notification(format_help_text(), PopupKind::Info, Some(12.0));
+        return;
+    }
+    crate::account_session::spawn(async move {
+        let Some(room) = get_client().and_then(|client| client.get_room(&room_id)) else {
+            enqueue_popup_notification(
+                "Could not find the current room. Sign in and try again.",
+                PopupKind::Error,
+                Some(5.0),
+            );
+            return;
+        };
+        match execute_room_slash_command_on_room(&room, command).await {
+            Ok(message) => enqueue_popup_notification(message, PopupKind::Info, Some(4.0)),
+            Err(error) => enqueue_popup_notification(error, PopupKind::Error, Some(6.0)),
+        }
+    });
+}
+
 /// Returns an iterator over all slash commands matching the given query.
 ///
 /// Matches against both the slash command name and any of its aliases,
@@ -208,6 +571,16 @@ pub fn parse_input(text: &str) -> SlashCommandOutcome {
     // A doubled slash escapes the command, so "//foo" sends the literal text "/foo".
     if text.starts_with("//") {
         return SlashCommandOutcome::Message(RoomMessageEventContent::text_markdown(&text[1..]));
+    }
+    if let Some(room_cmd) = parse_room_command(text) {
+        return match room_cmd {
+            Ok(RoomSlashCommand::Help) => SlashCommandOutcome::Error(format_help_text()),
+            Ok(cmd) => SlashCommandOutcome::Error(format!(
+                "Use execute_room_slash_command to run /{} in the active room.",
+                cmd.command_name()
+            )),
+            Err(err) => SlashCommandOutcome::Error(err),
+        };
     }
     let Some((name, arg)) = split_command(text) else {
         return SlashCommandOutcome::Message(RoomMessageEventContent::text_markdown(text));
@@ -310,6 +683,42 @@ fn parse_user_id(arg: &str) -> Option<OwnedUserId> {
         MatrixId::User(user_id) => Some(user_id),
         _ => None,
     }
+}
+
+/// Parses a target user ID (bare `@user:server`, Matrix URI, or inserted Markdown mention pill)
+/// followed by an optional free-form reason.
+fn parse_user_id_and_reason(arg: &str) -> Option<(OwnedUserId, Option<String>)> {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        return None;
+    }
+
+    // Handle an inserted Markdown mention pill `[Display Name](https://matrix.to/#/@user:server) [reason]`
+    // whose display name may contain spaces or brackets.
+    if arg.starts_with('[') {
+        let mut search_from = 0;
+        while let Some(rel) = arg[search_from..].find("](") {
+            let link_start = search_from + rel + 2;
+            if let Some(close_rel) = arg[link_start..].find(')') {
+                let link_end = link_start + close_rel;
+                let candidate = &arg[..=link_end];
+                if let Some(user_id) = parse_user_id(candidate) {
+                    let tail = arg[link_end + 1..].trim();
+                    let reason = (!tail.is_empty()).then(|| tail.to_owned());
+                    return Some((user_id, reason));
+                }
+            }
+            search_from = link_start;
+        }
+    }
+
+    let (target, tail) = match arg.split_once(char::is_whitespace) {
+        Some((first, rest)) => (first, rest.trim()),
+        None => (arg, ""),
+    };
+    let user_id = parse_user_id(target)?;
+    let reason = (!tail.is_empty()).then(|| tail.to_owned());
+    Some((user_id, reason))
 }
 
 pub(crate) fn split_command(text: &str) -> Option<(&str, &str)> {
@@ -830,5 +1239,446 @@ mod tests_slash_commands {
             action("/nick  Bob the Builder  "),
             SlashCommandAction::SetDisplayName(name) if name == "Bob the Builder",
         ));
+    }
+
+    #[test]
+    fn standard_room_commands_parse_and_validate() {
+        assert_eq!(parse_room_command("/help"), Some(Ok(RoomSlashCommand::Help)));
+        assert_eq!(
+            parse_room_command("/HELP"),
+            Some(Ok(RoomSlashCommand::Help))
+        );
+        assert_eq!(
+            parse_room_command("/help extra"),
+            Some(Err("Usage: /help".to_owned()))
+        );
+        assert_eq!(parse_room_command("//help"), None);
+        assert_eq!(parse_room_command("hello world"), None);
+        assert_eq!(parse_room_command("/me waves"), None);
+
+        assert_eq!(
+            parse_room_command("/topic  Release checklist  "),
+            Some(Ok(RoomSlashCommand::SetTopic("Release checklist".to_owned())))
+        );
+        assert_eq!(
+            parse_room_command("/topic"),
+            Some(Err("Usage: /topic <new-topic>".to_owned()))
+        );
+
+        assert_eq!(
+            parse_room_command("/roomname  Core Engineering  "),
+            Some(Ok(RoomSlashCommand::SetRoomName("Core Engineering".to_owned())))
+        );
+        assert_eq!(
+            parse_room_command("/roomname   "),
+            Some(Err("Usage: /roomname <new-name>".to_owned()))
+        );
+
+        assert_eq!(
+            parse_room_command("/myroomnick  Alice (On-Call) "),
+            Some(Ok(RoomSlashCommand::SetRoomDisplayName(
+                "Alice (On-Call)".to_owned()
+            )))
+        );
+        assert_eq!(
+            parse_room_command("/myroomnick"),
+            Some(Err("Usage: /myroomnick <nick>".to_owned()))
+        );
+
+        let bob = UserId::parse("@bob:server.org").unwrap();
+        assert_eq!(
+            parse_room_command("/kick @bob:server.org"),
+            Some(Ok(RoomSlashCommand::KickUser {
+                user_id: bob.clone(),
+                reason: None,
+            }))
+        );
+        assert_eq!(
+            parse_room_command("/kick @bob:server.org   spamming the channel "),
+            Some(Ok(RoomSlashCommand::KickUser {
+                user_id: bob.clone(),
+                reason: Some("spamming the channel".to_owned()),
+            }))
+        );
+        assert_eq!(
+            parse_room_command("/ban [Bob Smith](https://matrix.to/#/@bob:server.org) repeated abuse"),
+            Some(Ok(RoomSlashCommand::BanUser {
+                user_id: bob.clone(),
+                reason: Some("repeated abuse".to_owned()),
+            }))
+        );
+        assert_eq!(
+            parse_room_command("/unban [a](b](https://matrix.to/#/@bob:server.org) appeal accepted"),
+            Some(Ok(RoomSlashCommand::UnbanUser {
+                user_id: bob.clone(),
+                reason: Some("appeal accepted".to_owned()),
+            }))
+        );
+        assert!(
+            parse_room_command("/kick not-a-user")
+                .unwrap()
+                .unwrap_err()
+                .contains("@user:server.org")
+        );
+        assert_eq!(
+            parse_room_command("/ban"),
+            Some(Err("Usage: /ban <user-id> [<reason>]".to_owned()))
+        );
+        assert_eq!(
+            parse_room_command("/unban"),
+            Some(Err("Usage: /unban <user-id> [<reason>]".to_owned()))
+        );
+
+        assert_eq!(
+            parse_room_command("/upgraderoom 11"),
+            Some(Ok(RoomSlashCommand::UpgradeRoom(RoomVersionId::V11)))
+        );
+        assert_eq!(
+            parse_room_command("/upgraderoom 12"),
+            Some(Ok(RoomSlashCommand::UpgradeRoom(RoomVersionId::V12)))
+        );
+        assert_eq!(
+            parse_room_command("/upgraderoom"),
+            Some(Err("Usage: /upgraderoom <new-version>".to_owned()))
+        );
+        assert_eq!(
+            parse_room_command("/upgraderoom 11 extra"),
+            Some(Err("Usage: /upgraderoom <new-version>".to_owned()))
+        );
+        assert!(
+            parse_room_command("/upgraderoom v11!")
+                .unwrap()
+                .unwrap_err()
+                .contains("valid Matrix room version")
+        );
+
+        assert_eq!(
+            parse_room_command("/converttodm"),
+            Some(Ok(RoomSlashCommand::ConvertToDm))
+        );
+        assert_eq!(
+            parse_room_command("/converttodm now"),
+            Some(Err("Usage: /converttodm".to_owned()))
+        );
+        assert_eq!(
+            parse_room_command("/converttoroom"),
+            Some(Ok(RoomSlashCommand::ConvertToRoom))
+        );
+        assert_eq!(
+            parse_room_command("/converttoroom now"),
+            Some(Err("Usage: /converttoroom".to_owned()))
+        );
+        assert_eq!(
+            parse_room_command("/discardsession"),
+            Some(Ok(RoomSlashCommand::DiscardSession))
+        );
+        assert_eq!(
+            parse_room_command("/discardsession now"),
+            Some(Err("Usage: /discardsession".to_owned()))
+        );
+    }
+
+    #[test]
+    fn help_text_lists_all_registered_commands_and_autocomplete_includes_new_commands() {
+        let help = format_help_text();
+        for cmd in SLASH_COMMANDS {
+            assert!(
+                help.contains(cmd.usage),
+                "help text missing usage {:?}:\n{help}",
+                cmd.usage
+            );
+        }
+        // Calling parse_input("/help") surfaces the formatted help text locally instead of sending a message.
+        assert_eq!(error("/help"), help);
+
+        for name in [
+            "help",
+            "topic",
+            "roomname",
+            "myroomnick",
+            "kick",
+            "ban",
+            "unban",
+            "upgraderoom",
+            "converttodm",
+            "converttoroom",
+            "discardsession",
+        ] {
+            let matched: Vec<_> = matching_commands(name).map(|c| c.name).collect();
+            assert!(
+                matched.contains(&name),
+                "autocomplete for {name:?} did not include {name:?}: {matched:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn execute_room_slash_commands_dispatch_matrix_requests() {
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::any};
+
+        #[derive(Default)]
+        struct Capture {
+            calls: Vec<(String, String, Value)>,
+        }
+        #[derive(Clone, Default)]
+        struct MockHomeserver(Arc<Mutex<Capture>>);
+
+        impl Respond for MockHomeserver {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let path = request.url.path().to_owned();
+                let method = request.method.as_str().to_owned();
+                let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+                let ok = |v: Value| ResponseTemplate::new(200).set_body_json(v);
+
+                if path.ends_with("/sync") {
+                    return ok(json!({
+                        "next_batch": "s1",
+                        "rooms": {
+                            "join": {
+                                "!room:example.org": {
+                                    "state": {
+                                        "events": [
+                                            {
+                                                "type": "m.room.create",
+                                                "state_key": "",
+                                                "event_id": "$create",
+                                                "sender": "@alice:example.org",
+                                                "origin_server_ts": 1,
+                                                "content": { "creator": "@alice:example.org", "room_version": "10" }
+                                            },
+                                            {
+                                                "type": "m.room.member",
+                                                "state_key": "@alice:example.org",
+                                                "event_id": "$member",
+                                                "sender": "@alice:example.org",
+                                                "origin_server_ts": 2,
+                                                "content": {
+                                                    "membership": "join",
+                                                    "displayname": "Alice",
+                                                    "avatar_url": "mxc://example.org/alice-avatar"
+                                                }
+                                            },
+                                            {
+                                                "type": "m.room.member",
+                                                "state_key": "@bob:example.org",
+                                                "event_id": "$member_bob",
+                                                "sender": "@bob:example.org",
+                                                "origin_server_ts": 3,
+                                                "content": {
+                                                    "membership": "join",
+                                                    "displayname": "Bob"
+                                                }
+                                            }
+                                        ]
+                                    },
+                                    "timeline": { "events": [], "limited": false }
+                                }
+                            }
+                        }
+                    }));
+                }
+
+                if path.ends_with("/members") {
+                    return ok(json!({
+                        "chunk": [
+                            {
+                                "type": "m.room.member",
+                                "state_key": "@alice:example.org",
+                                "event_id": "$member",
+                                "sender": "@alice:example.org",
+                                "origin_server_ts": 2,
+                                "content": { "membership": "join" }
+                            },
+                            {
+                                "type": "m.room.member",
+                                "state_key": "@bob:example.org",
+                                "event_id": "$member_bob",
+                                "sender": "@bob:example.org",
+                                "origin_server_ts": 3,
+                                "content": { "membership": "join" }
+                            }
+                        ]
+                    }));
+                }
+
+                self.0.lock().unwrap().calls.push((method, path.clone(), body));
+                if path.ends_with("/upgrade") {
+                    return ok(json!({ "replacement_room": "!upgraded:example.org" }));
+                }
+                ok(json!({ "event_id": "$ok" }))
+            }
+        }
+
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let server = MockServer::start().await;
+            let mock = MockHomeserver::default();
+            Mock::given(any()).respond_with(mock.clone()).mount(&server).await;
+
+            let client = matrix_sdk::Client::builder()
+                .request_config(matrix_sdk::config::RequestConfig::new().disable_retry())
+                .http_client(
+                    matrix_sdk::reqwest::Client::builder()
+                        .no_proxy()
+                        .build()
+                        .unwrap(),
+                )
+                .homeserver_url(server.uri())
+                .server_versions([matrix_sdk::ruma::api::MatrixVersion::V1_11])
+                .build()
+                .await
+                .unwrap();
+            client
+                .matrix_auth()
+                .restore_session(
+                    serde_json::from_value(json!({
+                        "access_token": "fixture",
+                        "user_id": "@alice:example.org",
+                        "device_id": "SLASHTEST"
+                    }))
+                    .unwrap(),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            client
+                .sync_once(
+                    matrix_sdk::config::SyncSettings::default()
+                        .timeout(std::time::Duration::ZERO),
+                )
+                .await
+                .unwrap();
+            let room = client
+                .get_room(ruma::room_id!("!room:example.org"))
+                .expect("joined room from sync");
+
+            let help_msg = execute_room_slash_command_on_room(&room, RoomSlashCommand::Help)
+                .await
+                .unwrap();
+            assert!(help_msg.contains("/topic"));
+
+            execute_room_slash_command_on_room(
+                &room,
+                RoomSlashCommand::SetTopic("New sprint goals".to_owned()),
+            )
+            .await
+            .unwrap();
+
+            execute_room_slash_command_on_room(
+                &room,
+                RoomSlashCommand::SetRoomName("Matrix Core".to_owned()),
+            )
+            .await
+            .unwrap();
+
+            execute_room_slash_command_on_room(
+                &room,
+                RoomSlashCommand::SetRoomDisplayName("Alice (Lead)".to_owned()),
+            )
+            .await
+            .unwrap();
+
+            let bob = UserId::parse("@bob:example.org").unwrap();
+            execute_room_slash_command_on_room(
+                &room,
+                RoomSlashCommand::KickUser {
+                    user_id: bob.clone(),
+                    reason: Some("off topic".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+
+            execute_room_slash_command_on_room(
+                &room,
+                RoomSlashCommand::BanUser {
+                    user_id: bob.clone(),
+                    reason: Some("spam".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+
+            execute_room_slash_command_on_room(
+                &room,
+                RoomSlashCommand::UnbanUser {
+                    user_id: bob.clone(),
+                    reason: Some("resolved".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+
+            let upgrade_msg = execute_room_slash_command_on_room(
+                &room,
+                RoomSlashCommand::UpgradeRoom(RoomVersionId::V11),
+            )
+            .await
+            .unwrap();
+            assert!(upgrade_msg.contains("!upgraded:example.org"));
+
+            execute_room_slash_command_on_room(&room, RoomSlashCommand::ConvertToDm)
+                .await
+                .unwrap();
+
+            execute_room_slash_command_on_room(&room, RoomSlashCommand::ConvertToRoom)
+                .await
+                .unwrap();
+
+            let discard_msg =
+                execute_room_slash_command_on_room(&room, RoomSlashCommand::DiscardSession)
+                    .await
+                    .unwrap();
+            assert!(discard_msg.contains("Megolm"));
+
+            let calls = mock.0.lock().unwrap().calls.clone();
+            assert!(calls.iter().any(|(m, p, b)| {
+                m == "PUT" && p.contains("/state/m.room.topic") && b["topic"] == "New sprint goals"
+            }), "expected topic PUT in {calls:?}");
+            assert!(calls.iter().any(|(m, p, b)| {
+                m == "PUT" && p.contains("/state/m.room.name") && b["name"] == "Matrix Core"
+            }), "expected roomname PUT in {calls:?}");
+            assert!(calls.iter().any(|(m, p, b)| {
+                m == "PUT"
+                    && p.contains("/state/m.room.member/")
+                    && b["displayname"] == "Alice (Lead)"
+                    && b["membership"] == "join"
+                    && b["avatar_url"] == "mxc://example.org/alice-avatar"
+            }), "expected member PUT preserving avatar_url in {calls:?}");
+            assert!(calls.iter().any(|(m, p, b)| {
+                m == "POST"
+                    && p.ends_with("/kick")
+                    && b["user_id"] == "@bob:example.org"
+                    && b["reason"] == "off topic"
+            }), "expected kick POST in {calls:?}");
+            assert!(calls.iter().any(|(m, p, b)| {
+                m == "POST"
+                    && p.ends_with("/ban")
+                    && b["user_id"] == "@bob:example.org"
+                    && b["reason"] == "spam"
+            }), "expected ban POST in {calls:?}");
+            assert!(calls.iter().any(|(m, p, b)| {
+                m == "POST"
+                    && p.ends_with("/unban")
+                    && b["user_id"] == "@bob:example.org"
+                    && b["reason"] == "resolved"
+            }), "expected unban POST in {calls:?}");
+            assert!(calls.iter().any(|(m, p, b)| {
+                m == "POST"
+                    && p.ends_with("/upgrade")
+                    && b["new_version"] == "11"
+            }), "expected upgrade POST in {calls:?}");
+            assert!(calls.iter().any(|(m, p, b)| {
+                m == "PUT"
+                    && p.ends_with("/account_data/m.direct")
+                    && b["@bob:example.org"] == json!(["!room:example.org"])
+            }), "expected m.direct DM PUT in {calls:?}");
+            assert!(calls.iter().any(|(m, p, b)| {
+                m == "PUT"
+                    && p.ends_with("/account_data/m.direct")
+                    && b == &json!({})
+            }), "expected m.direct regular-room PUT in {calls:?}");
+        });
     }
 }

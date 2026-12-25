@@ -33,6 +33,7 @@ pub mod loading_pane;
 pub mod location_preview;
 pub mod main_desktop_ui;
 mod poll_card;
+pub mod create_poll_modal;
 pub mod room_screen;
 pub(crate) mod thread_root_reactions;
 pub mod agent_runtime_notice;
@@ -108,6 +109,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     // The hover toolbar is used by RoomScreen's DSL, so it must exist first.
     room_screen::hover_toolbar::script_mod(vm);
     poll_card::script_mod(vm);
+    create_poll_modal::script_mod(vm);
     room_screen::script_mod(vm);
     navigation_tab_bar::account_bar_script_mod(vm);
     room_filter_bubbles::script_mod(vm);
