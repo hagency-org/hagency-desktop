@@ -8,7 +8,7 @@ use crate::{
     room::FetchedRoomAvatar,
     shared::{
         avatar::AvatarWidgetExt, context_menu::ContextMenuClosed,
-        hover_highlight::handle_hover_hit, html_or_plaintext::{HtmlOrPlaintextRef, HtmlOrPlaintextWidgetExt},
+        hover_highlight::handle_hover_hit,
         unread_badge::{UnreadBadgeRef, UnreadBadgeWidgetExt as _},
     },
     utils::{self, relative_format}
@@ -34,6 +34,108 @@ impl RowTimes {
         }).unwrap_or_default();
         Self { desktop: relative_format(timestamp).unwrap_or_default(), mobile }
     }
+}
+
+/// Converts an HTML room preview snippet into a clean single-line plain-text
+/// string in a single pass: strips HTML tags, preserves word spacing across
+/// block/break tags, decodes common named and numeric HTML entities, and
+/// collapses runs of whitespace/newlines into single spaces.
+pub(crate) fn html_preview_to_plain_single_line(input: &str) -> String {
+    fn push_space(out: &mut String, pending_space: &mut bool) {
+        if !out.is_empty() {
+            *pending_space = true;
+        }
+    }
+
+    fn flush_char(out: &mut String, pending_space: &mut bool, ch: char) {
+        if ch.is_whitespace() || ch == '\u{00A0}' {
+            push_space(out, pending_space);
+            return;
+        }
+        if *pending_space {
+            out.push(' ');
+            *pending_space = false;
+        }
+        out.push(ch);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut pending_space = false;
+    let bytes = input.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'<' {
+            let after_lt = &input[i + 1..];
+            if let Some(comment_rest) = after_lt.strip_prefix("!--") {
+                if let Some(end) = comment_rest.find("-->") {
+                    i += 4 + end + 3;
+                    continue;
+                }
+            }
+            let starts_tag = after_lt
+                .as_bytes()
+                .first()
+                .is_some_and(|&c| c.is_ascii_alphabetic() || c == b'/' || c == b'!' || c == b'?');
+            if starts_tag && let Some(gt) = after_lt.find('>') {
+                let tag_inner = after_lt[..gt].trim();
+                let tag_body = tag_inner.strip_prefix('/').unwrap_or(tag_inner).trim_start();
+                let name_end = tag_body
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                    .unwrap_or(tag_body.len());
+                let tag_name = &tag_body[..name_end];
+                if tag_name.eq_ignore_ascii_case("br")
+                    || tag_name.eq_ignore_ascii_case("p")
+                    || tag_name.eq_ignore_ascii_case("div")
+                    || tag_name.eq_ignore_ascii_case("li")
+                    || tag_name.eq_ignore_ascii_case("tr")
+                    || tag_name.eq_ignore_ascii_case("td")
+                    || tag_name.eq_ignore_ascii_case("th")
+                    || tag_name.eq_ignore_ascii_case("blockquote")
+                    || tag_name.eq_ignore_ascii_case("pre")
+                    || tag_name.eq_ignore_ascii_case("hr")
+                    || (tag_name.len() == 2
+                        && tag_name.as_bytes()[0].eq_ignore_ascii_case(&b'h')
+                        && matches!(tag_name.as_bytes()[1], b'1'..=b'6'))
+                {
+                    push_space(&mut out, &mut pending_space);
+                }
+                i += 1 + gt + 1;
+                continue;
+            }
+        } else if b == b'&'
+            && let Some(semi_rel) = bytes[i + 1..].iter().take(16).position(|&c| c == b';')
+        {
+            let entity = &input[i + 1..i + 1 + semi_rel];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                flush_char(&mut out, &mut pending_space, ch);
+                i += semi_rel + 2;
+                continue;
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        flush_char(&mut out, &mut pending_space, ch);
+        i += ch.len_utf8();
+    }
+
+    out
 }
 
 /// Formats the compact Space tag pill text shown on a room row:
@@ -309,6 +411,163 @@ mod avatar_reuse_tests {
         mobile.draw_joined_room(&mut cx, &standalone_room);
         assert!(!mobile.view.view(&cx, ids!(space_tag)).visible());
     }
+
+    #[test]
+    fn html_preview_to_plain_single_line_strips_tags_decodes_entities_and_collapses_whitespace() {
+        assert_eq!(
+            html_preview_to_plain_single_line("<b>Alice</b>: Hello<br/>world"),
+            "Alice: Hello world"
+        );
+        assert_eq!(
+            html_preview_to_plain_single_line("<p>First line</p><p>Second\n\t  line</p>"),
+            "First line Second line"
+        );
+        assert_eq!(
+            html_preview_to_plain_single_line(
+                "a &amp; b &lt; c &gt; d &quot;e&quot; &#39;f&#x27;&nbsp;g"
+            ),
+            "a & b < c > d \"e\" 'f' g"
+        );
+        assert_eq!(
+            html_preview_to_plain_single_line(
+                "<ul><li>One</li><li>Two</li></ul><!-- hidden -->"
+            ),
+            "One Two"
+        );
+        assert_eq!(
+            html_preview_to_plain_single_line("x < 5 and y > 2"),
+            "x < 5 and y > 2"
+        );
+        assert_eq!(
+            html_preview_to_plain_single_line("Invited by <b>Alice</b> (@alice:example.org)"),
+            "Invited by Alice (@alice:example.org)"
+        );
+    }
+
+    #[test]
+    fn rooms_list_entry_renders_single_label_preview_and_recycles_cleanly() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        use matrix_sdk::ruma::events::tag::Tags;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (template_ref, mut entry_ref) = cx.with_vm(|vm| {
+            crate::theme::tests::install(vm, crate::theme::Selection::default());
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, { mod.widgets.RoomsListEntry {} });
+            let template_obj = value.as_object().expect("RoomsListEntry template");
+            let template_ref = vm.new_object_ref(template_obj);
+            let entry = WidgetRef::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty(), "RoomsListEntry DSL errors");
+            (template_ref, entry)
+        });
+
+        let draw_with_scope = |cx: &mut Cx, entry: &WidgetRef, scope: &mut Scope| {
+            let width = 320.0;
+            cx.redraw_all();
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, dvec2(width, 200.0));
+            let mut list = DrawList2d::new(cx);
+            let overlay = Overlay { draw_list: DrawList::new(cx) };
+            let event = DrawEvent { redraw_all: true, ..DrawEvent::default() };
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            overlay.begin(&mut cx2d);
+            cx2d.begin_root_turtle(dvec2(width, 200.0), Layout::flow_down());
+            entry.draw_walk_all(&mut cx2d, scope, Walk::new(Size::Fixed(width), Size::fit()));
+            overlay.end(&mut cx2d);
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        };
+
+        let html_room = JoinedRoomInfo {
+            user_power_levels: None,
+            notification_mode: None,
+            room_name_id: utils::RoomNameId::new(
+                matrix_sdk::RoomDisplayName::Named("Engineering".into()),
+                OwnedRoomId::try_from("!eng:test").unwrap(),
+            ),
+            num_unread_messages: 2,
+            num_unread_mentions: 0,
+            is_marked_unread: false,
+            canonical_alias: None,
+            alt_aliases: Vec::new(),
+            tags: Tags::new(),
+            latest: Some(super::super::rooms_list::LatestEventPreview {
+                text: "<b>Alice</b>: Check <a href=\"https://example.org\">this</a><br>line 2 &amp; more".into(),
+                direct_text: None,
+                sender: None,
+                timestamp: ruma::MilliSecondsSinceUnixEpoch::now(),
+            }),
+            times: RowTimes::new(ruma::MilliSecondsSinceUnixEpoch::now()),
+            room_avatar: FetchedRoomAvatar::Text("Engineering".into()),
+            has_been_shown: true,
+            is_selected: true,
+            is_direct: false,
+            is_tombstoned: false,
+            parent_space_names: Vec::new(),
+        };
+
+        draw_with_scope(&mut cx, &entry_ref, &mut Scope::with_props(&html_room));
+        assert_eq!(
+            entry_ref.label(&cx, ids!(FullPreview.bottom.preview.latest_message)).text(),
+            "Alice: Check this line 2 & more"
+        );
+
+        // Simulate PortalList reuse_items=true Reload recycling onto an invited room.
+        cx.with_vm(|vm| {
+            let val: ScriptValue = template_ref.as_object().into();
+            entry_ref.script_apply(vm, &Apply::Reload, &mut Scope::empty(), val);
+        });
+        let invited = InvitedRoomInfo {
+            room_name_id: utils::RoomNameId::new(
+                matrix_sdk::RoomDisplayName::Named("Design".into()),
+                OwnedRoomId::try_from("!design:test").unwrap(),
+            ),
+            canonical_alias: None,
+            alt_aliases: Vec::new(),
+            room_avatar: FetchedRoomAvatar::Text("Design".into()),
+            inviter_info: Some(InviterInfo {
+                user_id: ruma::user_id!("@bob:test").to_owned(),
+                display_name: Some("Bob".into()),
+                avatar_url: None,
+            }),
+            invite_state: super::super::rooms_list::InviteState::WaitingOnUserInput,
+            is_selected: false,
+            is_direct: false,
+            is_space: false,
+            parent_space_names: Vec::new(),
+        };
+        draw_with_scope(&mut cx, &entry_ref, &mut Scope::with_props(&invited));
+        assert_eq!(
+            entry_ref.label(&cx, ids!(FullPreview.bottom.preview.latest_message)).text(),
+            "Invited by Bob (@bob:test)"
+        );
+
+        // Micro-benchmark RoomsListEntry instantiation vs HtmlOrPlaintext baseline.
+        let iters = 30usize;
+        let (entry_us, html_or_pt_us) = cx.with_vm(|vm| {
+            let entry_val: ScriptValue = template_ref.as_object().into();
+            let html_val = script_eval!(vm, { mod.widgets.HtmlOrPlaintext {} });
+            let start = std::time::Instant::now();
+            for _ in 0..iters {
+                std::hint::black_box(WidgetRef::script_from_value(vm, entry_val));
+            }
+            let e_us = start.elapsed().as_micros() / iters as u128;
+            let start = std::time::Instant::now();
+            for _ in 0..iters {
+                std::hint::black_box(WidgetRef::script_from_value(vm, html_val));
+            }
+            let h_us = start.elapsed().as_micros() / iters as u128;
+            (e_us, h_us)
+        });
+        eprintln!(
+            "[MICROBENCH] RoomsListEntry (single Label)={entry_us}us | removed HtmlOrPlaintext cost={html_or_pt_us}us/row"
+        );
+    }
 }
 
 script_mod! {
@@ -395,57 +654,17 @@ script_mod! {
 
     mod.widgets.MessagePreview = View {
         width: Fill, height: Fit
-        latest_message := HtmlOrPlaintext {
-            html_view +: {
-                html +: {
-                    font_size: (9.3 * mod.widgets.RINX_TEXT_SCALE)
-                    max_lines: 2
-                    text_overflow: Ellipsis
-                    text_style_normal +: { font_size: (9.3 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.32 }
-                    text_style_italic +: { font_size: (9.3 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.32 }
-                    text_style_bold +: { font_size: (9.3 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.32 }
-                    text_style_bold_italic +: { font_size: (9.3 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.32 }
-                    text_style_fixed +: { font_size: (9.3 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.32 }
-                    // Scale down the pill (title font, avatar size, avatar text) to fit.
-                    a +: {
-                        matrix_link_view +: {
-                            matrix_link +: {
-                                pill_bg +: {
-                                    margin: Inset{top: 1}
-                                    padding: Inset{ left: 4.5, right: 3.0, bottom: -3.5, top: -3.5 }
-                                    draw_bg +: { border_radius: 4.5 }
-                                    avatar +: {
-                                        width: 13.0, height: 13.0,
-                                        text_view +: {
-                                            text +: {
-                                                draw_text +: {
-                                                    text_style +: { font_size: (6 * mod.widgets.RINX_TEXT_SCALE) }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    title +: {
-                                        draw_text +: {
-                                            text_style +: { font_size: (8.5 * mod.widgets.RINX_TEXT_SCALE) }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        latest_message := Label {
+            width: Fill, height: Fit
+            flow: Flow.Right{wrap: false}
+            padding: 0
+            max_lines: 1
+            text_overflow: Ellipsis
+            draw_text +: {
+                color: (RBX_FG_SECONDARY),
+                text_style: REGULAR_TEXT { font_size: (9.3 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.32 },
             }
-            plaintext_view +: {
-                pt_label +: {
-                    max_lines: 2
-                    text_overflow: Ellipsis
-                    draw_text +: {
-                        color: (RBX_FG_SECONDARY),
-                        text_style: REGULAR_TEXT { font_size: (9.3 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.32 },
-                    }
-                    text: #(crate::i18n::tr("[No recent messages]"))
-                }
-            }
+            text: #(crate::i18n::tr("[No recent messages]"))
         }
     }
 
@@ -625,8 +844,8 @@ script_mod! {
                 width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
                 mod.widgets.MessagePreview {
                     latest_message +: {
-                        html_view +: {html +: {max_lines: 1 font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}
-                        plaintext_view +: {pt_label +: {max_lines: 1 draw_text +: {text_style +: {font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}}}
+                        max_lines: 1
+                        draw_text +: {text_style +: {font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}
                     }
                 }
                 muted_indicator := View {
@@ -797,6 +1016,9 @@ pub struct RoomsListEntryContent {
     /// The avatar content that was last drawn for this room.
     #[rust] last_avatar: Option<FetchedRoomAvatar>,
     #[rust] last_avatar_room_name: Option<(ruma::OwnedRoomId, String)>,
+    /// Last raw preview string converted into `latest_message`, avoiding
+    /// repeated HTML stripping and label updates on unchanged frames.
+    #[rust] last_preview_raw: Option<String>,
     /// Widgets updated for every room-list draw.
     #[rust] child_refs: Option<EntryChildRefs>,
 }
@@ -807,7 +1029,7 @@ struct EntryChildRefs {
     timestamp: LabelRef,
     space_tag: ViewRef,
     space_tag_label: LabelRef,
-    latest_message: HtmlOrPlaintextRef,
+    latest_message: LabelRef,
     unread_badge: UnreadBadgeRef,
     tombstone_icon: ViewRef,
 }
@@ -824,10 +1046,27 @@ impl ScriptHook for RoomsListEntryContent {
         self.last_selection_drawn = None;
         if apply.is_reload() {
             self.child_refs = None;
+            self.last_preview_raw = None;
         }
     }
 
     fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
+        self.room_id = None;
+        self.room_name.clear();
+        self.space_names.clear();
+        self.space_tag_text.clear();
+        self.is_name_tooltip_shown = false;
+        self.is_context_menu_open = false;
+        self.is_invited = false;
+        self.swipe_open = false;
+        self.swipe_dragged = false;
+        self.left_swipe = Default::default();
+        self.latest_timestamp = 0;
+        self.has_unreads = false;
+        self.last_selection_drawn = None;
+        self.last_avatar = None;
+        self.last_avatar_room_name = None;
+        self.last_preview_raw = None;
         self.child_refs = None;
     }
 }
@@ -1040,10 +1279,23 @@ impl RoomsListEntryContent {
             timestamp: self.view.label(cx, ids!(timestamp)),
             space_tag: self.view.view(cx, ids!(space_tag)),
             space_tag_label: self.view.label(cx, ids!(space_tag_label)),
-            latest_message: self.view.html_or_plaintext(cx, ids!(latest_message)),
+            latest_message: self.view.label(cx, ids!(latest_message)),
             unread_badge: self.view.unread_badge(cx, ids!(unread_badge)),
             tombstone_icon: self.view.view(cx, ids!(tombstone_icon)),
         })
+    }
+
+    fn set_latest_message_preview(&mut self, cx: &mut Cx, raw_preview: &str, is_html: bool) {
+        if self.last_preview_raw.as_deref() == Some(raw_preview) {
+            return;
+        }
+        self.last_preview_raw = Some(raw_preview.to_owned());
+        let plain = if is_html {
+            Cow::Owned(html_preview_to_plain_single_line(raw_preview))
+        } else {
+            Cow::Borrowed(raw_preview)
+        };
+        self.child_refs(cx).latest_message.set_text(cx, &plain);
     }
 
     fn set_swipe_open(&mut self, cx: &mut Cx, open: bool) {
@@ -1090,10 +1342,10 @@ impl RoomsListEntryContent {
             let preview = if self.mobile && room_info.is_direct {
                 latest.direct_text.as_deref().unwrap_or(&latest.text)
             } else { &latest.text };
-            refs.latest_message.show_html(cx, preview);
+            self.set_latest_message_preview(cx, preview, true);
         } else {
             refs.timestamp.set_text(cx, "");
-            refs.latest_message.show_plaintext(cx, crate::i18n::tr("[No recent messages]"));
+            self.set_latest_message_preview(cx, crate::i18n::tr("[No recent messages]"), false);
         }
 
         // A permission request waiting for this account counts like a mention:
@@ -1143,7 +1395,7 @@ impl RoomsListEntryContent {
             Some(InviterInfo { user_id, .. }) => crate::i18n::format("Invited by {0}", &[("0", (htmlize::escape_text(user_id.as_str())).to_string())]),
             None => String::from("You were invited"),
         };
-        refs.latest_message.show_html(cx, &inviter_string);
+        self.set_latest_message_preview(cx, &inviter_string, true);
         // an invite cannot ever be tombstoned
         refs.tombstone_icon.set_visible(cx, false);
         refs.unread_badge.update_counts(false, 1, 0);
@@ -1185,13 +1437,6 @@ impl RoomsListEntryContent {
 
     /// Updates styling of the latest event preview based on whether the room is selected or not.
     pub fn update_latest_event_colors(&mut self, cx: &mut Cx, is_selected: bool) {
-        // Link colors must be re-applied on every draw because the HTML's link widgets
-        // get created dynamically during the draw walk. The selected row's accent
-        // wash takes a deeper link color, which keeps its contrast there.
-        let row = self.appearance.row_selected();
-        let link_color = if is_selected { row.link } else { self.appearance.accent };
-        self.child_refs(cx).latest_message.set_link_color(cx, Some(link_color));
-
         // Skip redrawing if nothing changed.
         if self.last_selection_drawn == Some(is_selected) {
             return;
@@ -1201,11 +1446,11 @@ impl RoomsListEntryContent {
         // The selected row signals the active room with its accent wash (see the
         // draw_bg shader). The name keeps its ink; the last message and time take
         // the row's deeper secondary ink, which keeps its contrast on the wash.
+        let row = self.appearance.row_selected();
         let secondary = if is_selected { row.muted } else { self.appearance.muted };
         let message_text_color = secondary;
         let room_name_color = self.appearance.ink;
         let timestamp_color = secondary;
-        let code_bg_color = self.appearance.role("color.code.background");
 
         // Toggle the background color via the animator (handles selected/deselected bg).
         self.animator_toggle(cx, is_selected, Animate::No, ids!(selected.on), ids!(selected.off));
@@ -1217,6 +1462,7 @@ impl RoomsListEntryContent {
         let refs = self.child_refs(cx).clone();
         refs.room_name.set_text_color(cx, room_name_color);
         refs.timestamp.set_text_color(cx, timestamp_color);
+        refs.latest_message.set_text_color(cx, message_text_color);
         refs.space_tag_label.set_text_color(cx, space_tag_fg);
         let mut space_tag = refs.space_tag;
         script_apply_eval!(cx, space_tag, {
@@ -1231,14 +1477,5 @@ impl RoomsListEntryContent {
                 color: #(space_tag_fg)
             }
         });
-
-        // Update text colors for the latest message preview (both HTML and plaintext variants).
-        if let Some(mut html) = self.view.html(cx, ids!(latest_message.html_view.html)).borrow_mut() {
-            html.set_font_color(cx, message_text_color);
-            html.set_code_color(cx, code_bg_color);
-            html.set_quote_bg_color(cx, code_bg_color);
-        }
-        self.view.label(cx, ids!(latest_message.plaintext_view.pt_label))
-            .set_text_color(cx, message_text_color);
     }
 }

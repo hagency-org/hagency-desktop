@@ -412,12 +412,12 @@ impl OwnerRuntime {
         let custody = match (hosted_slot.as_ref(), registered) {
             (Some(hosted), _) => {
                 let custody = hosted.custody.clone();
-                inner.close(hosted, true).await?;
+                Box::pin(inner.close(hosted, true)).await?;
                 hosted_slot.take();
                 Some(custody)
             }
             (None, Some(owner)) => {
-                owner.shutdown_checked().await.map_err(|error|static_code(&error.code))?;
+                Box::pin(owner.shutdown_checked()).await.map_err(|error|static_code(&error.code))?;
                 lock(&inner.registered).take();
                 lock(&inner.opening_custody).take()
             }
@@ -430,14 +430,14 @@ impl OwnerRuntime {
         drop(hosted_slot);
         let custody = match custody {
             Some(custody) => Some(custody),
-            None => match SdkCustody::restore(&inner.home.join(super::MATRIX), &enrollment.origin, &enrollment.owner).await {
+            None => match Box::pin(SdkCustody::restore(&inner.home.join(super::MATRIX), &enrollment.origin, &enrollment.owner)).await {
                 Ok(custody) => Some(custody),
                 Err(AuthError::NotEnrolled) => None,
                 Err(error) => return Err(error.code()),
             },
         };
         if let Some(custody) = custody {
-            custody.sign_out(&inner.home.join(super::MATRIX)).await.map_err(AuthError::code)?;
+            Box::pin(custody.sign_out(&inner.home.join(super::MATRIX))).await.map_err(AuthError::code)?;
         }
         Enrollment::withdraw(&inner.home).map_err(|e| e.code())?;
         *lock(&inner.reads) = Reads::default();
@@ -552,7 +552,7 @@ impl Inner {
             if self.stopping.load(Ordering::Acquire) {
                 return;
             }
-            match self.open_once().await {
+            match Box::pin(self.open_once()).await {
                 Ok(()) => return,
                 Err(OpenError::Terminal(code)) => {
                     tracing::warn!(code = %code, "Owner hosting startup failed");
@@ -609,7 +609,7 @@ impl Inner {
         let handoff = lock(&self.phase).1.clone().filter(|code| waiting_for_owner_handoff(code));
         self.set_phase(Phase::Starting, handoff);
         *lock(&self.health) = None;
-        let custody = SdkCustody::restore(&self.home.join(super::MATRIX), &enrollment.origin, &enrollment.owner)
+        let custody = Box::pin(SdkCustody::restore(&self.home.join(super::MATRIX), &enrollment.origin, &enrollment.owner))
             .await
             .map_err(|e| match e {
                 AuthError::Unavailable => OpenError::Retry(e.code().into()),
@@ -619,7 +619,7 @@ impl Inner {
         *lock(&self.opening_custody)=Some(custody.clone());
         let epoch = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let retired = Arc::new(AtomicBool::new(false));
-        let owner = match self.open_owner(&enrollment, &custody).await {
+        let owner = match Box::pin(self.open_owner(&enrollment, &custody)).await {
             Ok(opened) => opened,
             Err(error) => {
                 self.cleanup_registered().await;
@@ -652,7 +652,7 @@ impl Inner {
         // The owner's local Agents run with or without pools on this device.
         // Saved explicit consent is not authority: every restore re-enters
         // the normal start controller with fresh gates.
-        match owner.restore_runtime_intents().await {
+        match Box::pin(owner.restore_runtime_intents()).await {
             Ok(value) => {
                 let rows = value["recoveries"].as_array().map(Vec::as_slice).unwrap_or_default();
                 let restored = rows.iter().filter(|row| row["restored"] == true).count();

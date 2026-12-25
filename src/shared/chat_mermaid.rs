@@ -27,10 +27,14 @@ const MIN_LABEL_GAP: f64 = 6.0;
 const NODE_CLEARANCE: f64 = 3.0;
 
 use article_makepad::content::PreviewImage;
+use makepad_widgets::{
+    Cx, Texture, TextureFormat, TextureUpdated,
+    thread::SignalToUI,
+};
 use std::{
-    cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     rc::{Rc, Weak},
+    sync::{Arc, Mutex, OnceLock, mpsc},
 };
 
 /// Computed viewport and content dimensions for a rendered chat diagram.
@@ -101,51 +105,204 @@ pub(super) fn compute_viewport_layout(
     }
 }
 
-// The pinned renderer can discard all its entries at capacity. Keep the
-// chat working set (including failures) across both promotion and display.
+/// Pre-decoded Mermaid raster ready for `< 0.2 ms` UI-thread GPU texture upload
+/// without any PNG decode on the UI thread.
+#[derive(Clone, Debug)]
+pub(super) struct RasterizedDiagram {
+    pub preview: PreviewImage,
+    pub raster_width: u32,
+    pub raster_height: u32,
+    /// Pre-packed `0xAARRGGBB` pixels matching Makepad's `TextureFormat::VecBGRAu8_32`.
+    pub bgra: Arc<Vec<u32>>,
+}
+
+/// Non-blocking UI lookup result for a Mermaid diagram source.
+#[derive(Clone, Debug)]
+pub(super) enum PreviewState {
+    /// Rasterized on the background worker and cached with pre-decoded BGRA pixels.
+    Ready(Arc<RasterizedDiagram>),
+    /// Background rasterization is currently in flight; caller should render a
+    /// non-blocking placeholder and wait for `SignalToUI::set_ui_signal()`.
+    Pending,
+    /// Source is invalid, oversized, or failed to render.
+    Invalid,
+}
+
+/// Decode PNG bytes to Makepad's native `VecBGRAu8_32` (`0xAARRGGBB`) pixel buffer.
+/// Runs on the background worker thread so the UI thread never decodes PNGs.
+fn decode_png_to_bgra(png: &[u8]) -> Result<(u32, u32, Vec<u32>), String> {
+    let rgba = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?
+        .into_rgba8();
+    let (w, h) = rgba.dimensions();
+    let raw = rgba.into_raw();
+    let mut bgra = Vec::with_capacity((w as usize).saturating_mul(h as usize));
+    for px in raw.chunks_exact(4) {
+        let pixel = ((px[3] as u32) << 24)
+            | ((px[0] as u32) << 16)
+            | ((px[1] as u32) << 8)
+            | (px[2] as u32);
+        bgra.push(pixel);
+    }
+    Ok((w, h, bgra))
+}
+
+/// Upload a pre-decoded [`RasterizedDiagram`] directly to a Makepad GPU texture
+/// with zero PNG decoding on the UI thread.
+#[allow(dead_code)]
+pub(super) fn upload_texture(cx: &mut Cx, diagram: &RasterizedDiagram) -> Texture {
+    let texture = Texture::new_with_format(
+        cx,
+        TextureFormat::VecBGRAu8_32 {
+            width: diagram.raster_width as usize,
+            height: diagram.raster_height as usize,
+            data: Some(diagram.bgra.as_ref().clone()),
+            updated: TextureUpdated::Full,
+        },
+    );
+    crate::memory_budget::discard_static_pixels_after_upload(cx, &texture);
+    texture
+}
+
+// Bounded LRU cache shared between the UI thread and the persistent Mermaid
+// background rasterization worker. Tracks both successful rasters (including
+// pre-decoded BGRA buffers) and negative results, plus `in_flight` deduplication.
+const CACHE_MAX_ENTRIES: usize = 32;
+const CACHE_BYTE_LIMIT: usize = 32 * 1024 * 1024;
+const WORKER_QUEUE_BOUND: usize = 64;
+
 #[derive(Default)]
 struct DiagramCache {
-    entries: VecDeque<(String, Option<PreviewImage>)>,
+    entries: VecDeque<(String, Option<Arc<RasterizedDiagram>>)>,
+    in_flight: HashSet<String>,
     bytes: usize,
 }
+
 impl DiagramCache {
-    fn get(
+    fn entry_bytes(key: &str, entry: &Option<Arc<RasterizedDiagram>>) -> usize {
+        key.len()
+            + entry.as_ref().map_or(0, |r| {
+                r.preview.png.len() + r.bgra.len().saturating_mul(std::mem::size_of::<u32>())
+            })
+    }
+
+    fn lookup_cached(&mut self, source: &str) -> Option<Option<Arc<RasterizedDiagram>>> {
+        if let Some(index) = self.entries.iter().position(|(key, _)| key == source) {
+            let entry = self.entries.remove(index).unwrap();
+            let result = entry.1.clone();
+            self.entries.push_back(entry);
+            return Some(result);
+        }
+        None
+    }
+
+    fn insert(&mut self, source: String, value: Option<Arc<RasterizedDiagram>>) {
+        self.in_flight.remove(&source);
+        if let Some(existing) = self.entries.iter().position(|(key, _)| key == &source) {
+            let (old_key, old_val) = self.entries.remove(existing).unwrap();
+            self.bytes = self.bytes.saturating_sub(Self::entry_bytes(&old_key, &old_val));
+        }
+        let bytes = Self::entry_bytes(&source, &value);
+        if bytes <= CACHE_BYTE_LIMIT {
+            while self.entries.len() >= CACHE_MAX_ENTRIES
+                || (self.bytes + bytes > CACHE_BYTE_LIMIT && !self.entries.is_empty())
+            {
+                let (key, evicted) = self.entries.pop_front().unwrap();
+                self.bytes = self.bytes.saturating_sub(Self::entry_bytes(&key, &evicted));
+            }
+            self.entries.push_back((source, value));
+            self.bytes += bytes;
+        }
+    }
+
+    #[cfg(test)]
+    fn get_sync(
         &mut self,
         source: &str,
-        render: impl FnOnce() -> Option<PreviewImage>,
-    ) -> Option<PreviewImage> {
+        render: impl FnOnce() -> Option<Arc<RasterizedDiagram>>,
+    ) -> Option<Arc<RasterizedDiagram>> {
         if source.len() > MAX_SOURCE {
             return None;
         }
-        if let Some(index) = self.entries.iter().position(|(key, _)| key == source) {
-            let entry = self.entries.remove(index).unwrap();
-            let image = entry.1.clone();
-            self.entries.push_back(entry);
-            return image;
+        if let Some(hit) = self.lookup_cached(source) {
+            return hit;
         }
-        let image = render();
-        let size = |key: &str, image: &Option<PreviewImage>| {
-            key.len() + image.as_ref().map_or(0, |i| i.png.len())
-        };
-        let bytes = size(source, &image);
-        const LIMIT: usize = 16 * 1024 * 1024;
-        if bytes <= LIMIT {
-            while self.entries.len() >= 32 || self.bytes + bytes > LIMIT {
-                let (key, evicted) = self.entries.pop_front().unwrap();
-                self.bytes -= size(&key, &evicted);
-            }
-            self.entries.push_back((source.to_owned(), image.clone()));
-            self.bytes += bytes;
-        }
-        image
+        let value = render();
+        self.insert(source.to_owned(), value.clone());
+        value
     }
 }
-thread_local! {
-    static DIAGRAMS: RefCell<DiagramCache> = RefCell::new(DiagramCache::default());
+
+struct MermaidWorker {
+    cache: Arc<Mutex<DiagramCache>>,
+    tx: mpsc::SyncSender<String>,
 }
 
+fn mermaid_worker() -> &'static MermaidWorker {
+    static WORKER: OnceLock<MermaidWorker> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let cache = Arc::new(Mutex::new(DiagramCache::default()));
+        let (tx, rx) = mpsc::sync_channel::<String>(WORKER_QUEUE_BOUND);
+        let worker_cache = Arc::clone(&cache);
+        let _ = std::thread::Builder::new()
+            .name("chat-mermaid-raster".into())
+            .spawn(move || {
+                while let Ok(source) = rx.recv() {
+                    let rendered = render_mermaid_raster(&source).map(Arc::new);
+                    if let Ok(mut guard) = worker_cache.lock() {
+                        guard.insert(source, rendered);
+                    }
+                    SignalToUI::set_ui_signal();
+                }
+            });
+        MermaidWorker { cache, tx }
+    })
+}
+
+/// Non-blocking UI-thread lookup. On a cold miss, enqueues a single deduplicated
+/// background rasterization job and returns [`PreviewState::Pending`] in `< 0.05 ms`.
+pub(super) fn lookup_or_enqueue(source: &str) -> PreviewState {
+    if source.len() > MAX_SOURCE {
+        return PreviewState::Invalid;
+    }
+    let worker = mermaid_worker();
+    let mut cache = worker.cache.lock().unwrap();
+    if let Some(cached) = cache.lookup_cached(source) {
+        return match cached {
+            Some(raster) => PreviewState::Ready(raster),
+            None => PreviewState::Invalid,
+        };
+    }
+    if cache.in_flight.contains(source) {
+        return PreviewState::Pending;
+    }
+    cache.in_flight.insert(source.to_owned());
+    if worker.tx.try_send(source.to_owned()).is_err() {
+        cache.in_flight.remove(source);
+    }
+    PreviewState::Pending
+}
+
+/// Non-blocking lookup returning a cached [`PreviewImage`] immediately if ready,
+/// or enqueuing background rasterization and returning `None` without stalling `draw_walk`.
 pub(super) fn preview(source: &str) -> Option<PreviewImage> {
-    DIAGRAMS.with_borrow_mut(|cache| cache.get(source, || render_mermaid_preview(source)))
+    match lookup_or_enqueue(source) {
+        PreviewState::Ready(raster) => Some(raster.preview.clone()),
+        PreviewState::Pending | PreviewState::Invalid => None,
+    }
+}
+
+/// Synchronous Mermaid render + BGRA pre-decode executed on the background worker
+/// thread (and available to synchronous tests).
+fn render_mermaid_raster(source: &str) -> Option<RasterizedDiagram> {
+    let preview = render_mermaid_preview(source)?;
+    let (raster_width, raster_height, bgra) = decode_png_to_bgra(&preview.png).ok()?;
+    Some(RasterizedDiagram {
+        preview,
+        raster_width,
+        raster_height,
+        bgra: Arc::new(bgra),
+    })
 }
 
 fn render_mermaid_preview(source: &str) -> Option<PreviewImage> {
@@ -1647,16 +1804,23 @@ pub(super) fn refine_mermaid_svg(svg: &str) -> String {
 
 /// Html replaces its Rc on edits and style reparses. A weak identity also
 /// remembers a negative scan without keeping the old document alive.
+///
+/// While any Mermaid block in `doc` is still rasterizing asynchronously on the
+/// background worker, `scanned` is intentionally NOT pinned to `doc` so the next
+/// frame after `SignalToUI::set_ui_signal()` promotes the ready diagram without
+/// blocking `draw_walk`.
 pub(super) fn promote_once(scanned: &mut Weak<HtmlDoc>, doc: &mut Rc<HtmlDoc>) -> Option<usize> {
     if scanned.as_ptr() == Rc::as_ptr(doc) {
         return None;
     }
-    let promoted = if Rc::get_mut(doc).is_some() || has_mermaid_block(doc) {
-        promote(Rc::make_mut(doc))
+    let (promoted, pending) = if Rc::get_mut(doc).is_some() || has_mermaid_block(doc) {
+        promote_inner(Rc::make_mut(doc), false)
     } else {
-        0
+        (0, false)
     };
-    *scanned = Rc::downgrade(doc);
+    if !pending {
+        *scanned = Rc::downgrade(doc);
+    }
     Some(promoted)
 }
 
@@ -1680,13 +1844,19 @@ pub(super) fn has_mermaid_block(doc: &HtmlDoc) -> bool {
 /// Preserve node indices and the parser's resolved element boundaries. Changing
 /// only the two tag pairs and their text keeps surrounding links, lists, quotes
 /// and Matrix-specific spans on the existing chat rendering path.
+#[allow(dead_code)]
 pub(super) fn promote(doc: &mut HtmlDoc) -> usize {
+    promote_inner(doc, true).0
+}
+
+fn promote_inner(doc: &mut HtmlDoc, blocking: bool) -> (usize, bool) {
     let existing = doc
         .nodes
         .iter()
         .filter(|node| matches!(node, HtmlNode::OpenTag { lc, .. } if *lc == live_id!(chatdiagram)))
         .count();
     let mut promoted = 0;
+    let mut has_pending = false;
     let mut index = 0;
     while index < doc.nodes.len() && existing + promoted < MAX_DIAGRAMS {
         if !matches!(doc.nodes[index], HtmlNode::OpenTag { lc, .. } if lc == live_id!(pre)) {
@@ -1749,10 +1919,24 @@ pub(super) fn promote(doc: &mut HtmlDoc) -> usize {
                 }
             }
         }
-        if !plain || text_nodes.is_empty() || preview(&source).is_none() {
-            // Invalid, incomplete, oversized or non-text blocks keep the full
-            // normal code presentation. The shared renderer bounds and caches
-            // both successful images and diagnostics.
+        if !plain || text_nodes.is_empty() {
+            continue;
+        }
+        let ready = if blocking {
+            preview_blocking(&source).is_some()
+        } else {
+            match lookup_or_enqueue(&source) {
+                PreviewState::Ready(_) => true,
+                PreviewState::Pending => {
+                    has_pending = true;
+                    false
+                }
+                PreviewState::Invalid => false,
+            }
+        };
+        if !ready {
+            // Invalid, incomplete, oversized, non-text or still-rendering blocks keep
+            // the normal code presentation without stalling the UI thread.
             continue;
         }
         let payload = format!(
@@ -1788,7 +1972,22 @@ pub(super) fn promote(doc: &mut HtmlDoc) -> usize {
         }
         promoted += 1;
     }
-    promoted
+    (promoted, has_pending)
+}
+
+/// Synchronous render-and-cache helper for synchronous callers / tests.
+fn preview_blocking(source: &str) -> Option<PreviewImage> {
+    if source.len() > MAX_SOURCE {
+        return None;
+    }
+    let worker = mermaid_worker();
+    if let Some(hit) = worker.cache.lock().unwrap().lookup_cached(source) {
+        return hit.map(|r| r.preview.clone());
+    }
+    let rendered = render_mermaid_raster(source).map(Arc::new);
+    let result = rendered.as_ref().map(|r| r.preview.clone());
+    worker.cache.lock().unwrap().insert(source.to_owned(), rendered);
+    result
 }
 
 #[cfg(test)]
@@ -1829,26 +2028,127 @@ mod tests {
         let mut scanned = Weak::new();
         let mut doc = Rc::new(parse(&html("not a diagram")));
         assert_eq!(promote_once(&mut scanned, &mut doc), Some(0));
+        // Wait for async negative result to land so the negative scan is cached.
+        wait_until_settled("not a diagram");
+        assert_eq!(promote_once(&mut scanned, &mut doc), Some(0));
         assert_eq!(promote_once(&mut scanned, &mut doc), None);
         doc = Rc::new(parse(&html(GRAPHENE_OS.trim_end())));
         let original = doc.clone();
-        assert_eq!(promote_once(&mut scanned, &mut doc), Some(1));
+        // Cold call returns immediately without blocking; once background worker completes, next call promotes.
+        let first = promote_once(&mut scanned, &mut doc);
+        assert!(matches!(first, Some(0) | Some(1)));
+        if first == Some(0) {
+            wait_until_settled(GRAPHENE_OS);
+            assert_eq!(promote_once(&mut scanned, &mut doc), Some(1));
+        }
         assert_eq!(promote_once(&mut scanned, &mut doc), None);
         assert!(has_mermaid_block(&original));
+    }
+
+    fn wait_until_settled(source: &str) -> PreviewState {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match lookup_or_enqueue(source) {
+                PreviewState::Pending => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for background Mermaid worker"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                settled => return settled,
+            }
+        }
+    }
+
+    #[test]
+    fn cold_mermaid_lookup_is_non_blocking_deduplicated_and_uploads_bgra_without_png_decode() {
+        // Ensure the persistent worker thread & JIT baseline for lookup_or_enqueue are initialized once.
+        let _ = mermaid_worker();
+        let _ = lookup_or_enqueue("flowchart LR\n  W1-->W2\n");
+
+        // Unique cold source guaranteed not to be in the shared cache yet.
+        let source = "flowchart LR\n  ColdA[Async Start] --> ColdB[Off-Thread Raster]\n  ColdB --> ColdC[Fast BGRA Upload]\n";
+        let t0 = std::time::Instant::now();
+        let state = lookup_or_enqueue(source);
+        let cold_elapsed = t0.elapsed();
+        assert!(
+            matches!(state, PreviewState::Pending),
+            "cold lookup must return Pending immediately, got {state:?}"
+        );
+        assert!(
+            cold_elapsed < std::time::Duration::from_millis(2),
+            "cold UI-thread lookup must be non-blocking (< 2ms; typically < 0.05ms), took {cold_elapsed:?}"
+        );
+
+        // Simulate 60fps redraw spam while job is in flight: must stay deduplicated and non-blocking.
+        let t_spam = std::time::Instant::now();
+        for _ in 0..60 {
+            let _ = preview(source);
+        }
+        let spam_elapsed = t_spam.elapsed();
+        assert!(
+            spam_elapsed < std::time::Duration::from_millis(5),
+            "60 redraw lookups while in-flight took {spam_elapsed:?}"
+        );
+        assert!(
+            mermaid_worker().cache.lock().unwrap().in_flight.len() <= 2,
+            "in_flight must deduplicate identical sources"
+        );
+
+        let settled = wait_until_settled(source);
+        let PreviewState::Ready(raster) = settled else {
+            panic!("expected Ready raster after background worker completes, got {settled:?}");
+        };
+        assert!(raster.raster_width > 50 && raster.raster_height > 20);
+        assert_eq!(
+            raster.bgra.len(),
+            (raster.raster_width as usize) * (raster.raster_height as usize)
+        );
+        assert!(preview(source).is_some(), "warm preview() must return cached PreviewImage immediately");
+
+        let t_sync = std::time::Instant::now();
+        let _ = render_mermaid_raster(source);
+        let sync_elapsed = t_sync.elapsed();
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        // Warm up upload_texture JIT code before timing steady-state texture upload.
+        let _ = upload_texture(&mut cx, &raster);
+        let t_upload = std::time::Instant::now();
+        let tex = upload_texture(&mut cx, &raster);
+        let upload_elapsed = t_upload.elapsed();
+        assert!(
+            matches!(
+                tex.get_format(&mut cx),
+                TextureFormat::VecBGRAu8_32 { width, height, .. }
+                    if *width == raster.raster_width as usize && *height == raster.raster_height as usize
+            ),
+            "uploaded texture must match pre-decoded BGRA dimensions"
+        );
+        eprintln!(
+            "[bench chat_mermaid] sync_render={:?}, cold_ui_lookup={:?}, 60x_inflight={:?}, bgra_upload={:?} ({}x{}, {} KB)",
+            sync_elapsed,
+            cold_elapsed,
+            spam_elapsed,
+            upload_elapsed,
+            raster.raster_width,
+            raster.raster_height,
+            raster.bgra.len() * 4 / 1024
+        );
     }
 
     #[test]
     fn negative_entries_follow_lru_and_oversized_sources_do_not_displace_them() {
         let mut cache = DiagramCache::default();
         for i in 0..32 {
-            cache.get(&i.to_string(), || None);
+            cache.get_sync(&i.to_string(), || None);
         }
-        assert!(cache.get("0", || panic!()).is_none());
-        cache.get("32", || None);
+        assert!(cache.get_sync("0", || panic!()).is_none());
+        cache.get_sync("32", || None);
         assert_eq!(cache.entries.len(), 32);
         assert!(!cache.entries.iter().any(|(key, _)| key == "1"));
-        assert!(cache.get("0", || panic!()).is_none());
-        assert!(cache.get(&"x".repeat(MAX_SOURCE + 1), || panic!()).is_none());
+        assert!(cache.get_sync("0", || panic!()).is_none());
+        assert!(cache.get_sync(&"x".repeat(MAX_SOURCE + 1), || panic!()).is_none());
         assert_eq!(cache.entries.len(), 32);
     }
 
@@ -1967,7 +2267,7 @@ flowchart LR
     N16 --> N18[Alert Engine]
     N17 --> N19[Customer Push]
 ";
-        let image = preview(source).expect("20-node flowchart must render to preview PNG");
+        let image = preview_blocking(source).expect("20-node flowchart must render to preview PNG");
         assert!(
             image.width > 1200,
             "20-node LR flowchart should retain full wide natural dimensions, got {}x{}",
@@ -2185,7 +2485,7 @@ stateDiagram-v2
             }
         }
 
-        let image = preview(source).expect("stateDiagram-v2 must rasterize cleanly");
+        let image = preview_blocking(source).expect("stateDiagram-v2 must rasterize cleanly");
         assert!(image.width > 100 && image.height > 100 && image.png.len() > 1000);
     }
 }

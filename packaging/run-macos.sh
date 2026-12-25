@@ -73,6 +73,9 @@ fi
 if [[ -f $binary_dir/hagency-guardian ]]; then
     inputs+=$'\n'$(/usr/bin/shasum -a 256 "$binary_dir/hagency-guardian")
 fi
+if [[ -f $binary_dir/hagency-daemon ]]; then
+    inputs+=$'\n'$(/usr/bin/shasum -a 256 "$binary_dir/hagency-daemon")
+fi
 previous_inputs=
 if [[ -f $bundle_dir/inputs ]]; then previous_inputs=$(< "$bundle_dir/inputs"); fi
 if [[ $inputs != "$previous_inputs" || ! -f $bundle/Contents/MacOS/hagency ]]; then
@@ -97,6 +100,14 @@ if [[ $inputs != "$previous_inputs" || ! -f $bundle/Contents/MacOS/hagency ]]; t
     if [[ -f $binary_dir/hagency-guardian ]]; then
         cp "$binary_dir/hagency-guardian" "$staging/Hagency Desktop.app/Contents/MacOS/hagency-guardian"
         /usr/bin/codesign --force --sign - "$staging/Hagency Desktop.app/Contents/MacOS/hagency-guardian"
+    fi
+    if [[ -f $binary_dir/hagency-daemon ]]; then
+        cp "$binary_dir/hagency-daemon" "$staging/Hagency Desktop.app/Contents/MacOS/hagency-daemon"
+        /usr/bin/codesign --force --sign - "$staging/Hagency Desktop.app/Contents/MacOS/hagency-daemon"
+    fi
+    if [[ -d $packaging_dir/../resources/pdf-preview ]]; then
+        mkdir -p "$staging/Hagency Desktop.app/Contents/Resources/resources"
+        cp -R "$packaging_dir/../resources/pdf-preview" "$staging/Hagency Desktop.app/Contents/Resources/resources/pdf-preview"
     fi
     cp "$packaging_dir/macos/Info.plist" "$staging/Hagency Desktop.app/Contents/Info.plist"
     plist="$staging/Hagency Desktop.app/Contents/Info.plist"

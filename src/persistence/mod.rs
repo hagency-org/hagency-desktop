@@ -13,6 +13,7 @@ pub use app_state::*;
 
 pub mod space_graph;
 pub mod message_search_index;
+pub mod startup_hydration;
 
 /// For persisting state related to TSP wallets and identities.
 #[cfg(feature = "tsp")]

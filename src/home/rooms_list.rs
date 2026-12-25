@@ -157,6 +157,7 @@ script_mod! {
         list := PortalList {
             scroll_bar: mod.widgets.ChatListScrollBar {}
             keep_invisible: false,
+            reuse_items: true,
             // Nothing here listens for scroll position changes.
             emit_scroll_actions: false,
             auto_tail: false,

@@ -234,7 +234,8 @@ fn service_at_home(plist: &Path, exe: &Path, home: Option<&Path>) -> Service {
                     }
                 }
                 let program = Path::new(&program);
-                if program == exe || program.canonicalize().is_ok_and(|p| p == exe) {
+                let expected = ::hagency::service::daemon_executable_for(exe);
+                if program == expected || program.canonicalize().is_ok_and(|p| p == expected) {
                     Service::ThisApp
                 } else {
                     Service::OtherProgram
@@ -331,7 +332,7 @@ mod helper {
     /// This executable's daemon command line, carrying the isolated
     /// installation that a test-support build selected at startup.
     pub fn command(exe: &Path, args: &[&OsStr]) -> Command {
-        let mut command = Command::new(exe);
+        let mut command = Command::new(::hagency::service::daemon_executable_for(exe));
         #[cfg(feature = "onboarding-test-support")]
         if let Some(root) = ::hagency::native_owner::resource_activation_fixture_root() {
             command.arg("--hagency-isolated-installation-root").arg(root);
@@ -1929,6 +1930,23 @@ sys.stdin.read()
         assert_eq!(plist_program("<key>ProgramArguments</key><array><string>/a &amp; b</string></array>").as_deref(), Some("/a & b"));
         std::fs::write(&plist, "not a property list").unwrap();
         assert_eq!(service_at(&plist, &exe), Service::Unknown);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let macos_dir = exe.parent().unwrap();
+            std::fs::create_dir_all(macos_dir).unwrap();
+            std::fs::write(&exe, b"gui").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let sibling_daemon = macos_dir.join(::hagency::service::DAEMON_BINARY_NAME);
+            std::fs::write(&sibling_daemon, b"daemon").unwrap();
+            std::fs::set_permissions(&sibling_daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let canonical_daemon = sibling_daemon.canonicalize().unwrap();
+            write(&canonical_daemon);
+            assert_eq!(service_at(&plist, &exe), Service::ThisApp);
+            write(&exe);
+            assert_eq!(service_at(&plist, &exe), Service::OtherProgram);
+        }
     }
 
     #[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]

@@ -2126,8 +2126,40 @@ impl StartupChecks {
     }
 }
 
+type BoxedFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+#[allow(clippy::too_many_arguments)]
+fn run_host_boxed(
+    console: Console,
+    device: AuthorizedDevice,
+    path: PathBuf,
+    initial: BindingWork,
+    commands: mpsc::UnboundedReceiver<BindingWork>,
+    cancel: watch::Receiver<bool>,
+    stop: watch::Sender<bool>,
+    status: watch::Sender<RuntimeStatus>,
+) -> BoxedFuture<'static, Result<(), RuntimeError>> {
+    Box::pin(run_host_inner(
+        console, device, path, initial, commands, cancel, stop, status,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_host(
+    console: Console,
+    device: AuthorizedDevice,
+    path: PathBuf,
+    initial: BindingWork,
+    commands: mpsc::UnboundedReceiver<BindingWork>,
+    cancel: watch::Receiver<bool>,
+    stop: watch::Sender<bool>,
+    status: watch::Sender<RuntimeStatus>,
+) -> Result<(), RuntimeError> {
+    run_host_boxed(console, device, path, initial, commands, cancel, stop, status).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_host_inner(
     console: Console,
     device: AuthorizedDevice,
     path: PathBuf,
@@ -2157,7 +2189,7 @@ async fn run_host(
     let host = Arc::new(());
     initial.checks.verify(&host, &initial.config, &provider_tasks, &mut cancel, RuntimeError::Provider).await?;
     let mut ledger = open_worker_ledger(path.clone(), owner.clone(), profile_id.clone()).await?;
-    let (lease, history_snapshot, pre_covered) = acquire_for_start(
+    let (lease, history_snapshot, pre_covered) = Box::pin(acquire_for_start(
         &transport,
         &mut ledger,
         &owner,
@@ -2166,7 +2198,7 @@ async fn run_host(
         &status,
         &initial.status,
         RecoveryLeaseWait::default(),
-    )
+    ))
     .await?;
     // A bounded recovery wait may outlive the initial device snapshot. Acquire
     // used a fresh bearer; heartbeat must begin from that current capability,
@@ -2188,12 +2220,12 @@ async fn run_host(
     ));
     let _heartbeat_guard = AbortHeartbeat(monitor.abort_handle());
     let result=async {
-        let post_covered=post_acquire_coverage(&transport,&mut ledger,&owner,&agent,&history_snapshot,&mut cancel).await?;
+        let post_covered=Box::pin(post_acquire_coverage(&transport,&mut ledger,&owner,&agent,&history_snapshot,&mut cancel)).await?;
         let models_allowed=pre_covered && post_covered;
         local(ledger.recover_agent_executions(&owner,&agent))?;
         drop(ledger);
         status.send_replace(RuntimeStatus::new(&agent,if models_allowed{"online"}else{"ledger_recovery_required"},if models_allowed{None}else{Some("ledger_recovery_required")}));
-        supervise_bindings(initial,commands,&mut cancel,|work| {
+        Box::pin(supervise_bindings(initial,commands,&mut cancel,|work| {
             let transport=transport.clone();let owner=owner.clone();let profile_id=profile_id.clone();let path=path.clone();let reference=reference.clone();
             let host=host.clone();
             let provider_tasks=provider_tasks.clone();
@@ -2204,18 +2236,18 @@ async fn run_host(
                 let mut work=work;
                 let result=async {
                     let checks=work.checks;
-                    checks.verify(&host,&work.config,&provider_tasks,&mut work.receiver,RuntimeError::Profile).await?;
+                    Box::pin(checks.verify(&host,&work.config,&provider_tasks,&mut work.receiver,RuntimeError::Profile)).await?;
                     drop(checks);
                     let mut ledger=open_worker_ledger(path,owner.clone(),profile_id).await?;
                     let mut ready=RuntimeStatus::new(&work.config.agent_id,if models_allowed {if work.config.shared_workspace {"online"} else {"online_chat_only"}} else {"ledger_recovery_required"},if models_allowed{None}else{Some("ledger_recovery_required")}).with_capabilities(&work.config);ready.binding_id=Some(work.config.binding_id.clone());work.status.send_replace(ready);
-                    if models_allowed && (work.config.owner_direct || transport.supports_group_crypto()) {e2ee::prepare(&transport,&reference,&work.config,&mut work.receiver).await;}
-                    execution_loop_with_gate(&transport,&owner,&mut ledger,&work.config,&reference,&mut work.receiver,&work.status,models_allowed).await
+                    if models_allowed && (work.config.owner_direct || transport.supports_group_crypto()) {Box::pin(e2ee::prepare(&transport,&reference,&work.config,&mut work.receiver)).await;}
+                    Box::pin(execution_loop_with_gate(&transport,&owner,&mut ledger,&work.config,&reference,&mut work.receiver,&work.status,models_allowed)).await
                 }.await;
                 let mut final_status=RuntimeStatus::new(&work.config.agent_id,"stopped",failure_code(&result)).with_capabilities(&work.config);
                 final_status.binding_id=Some(work.config.binding_id.clone());work.status.send_replace(final_status);
                 completion.complete();
             })
-        }).await
+        })).await
     }.await;
     monitor.abort();
     let _ = monitor.await;
@@ -2702,7 +2734,9 @@ async fn execution_loop_with_gate<T: Transport>(
                     // run_turn is fenced by the renewing device lease, live
                     // dispatch checks and explicit owner stop. A long native
                     // turn does not expire merely because twenty minutes pass.
-                    run_turn(
+                    // Erase the turn Future at this coarse turn boundary so
+                    // execution_loop_with_gate stays compact on the stack.
+                    Box::pin(run_turn(
                             console,
                             lease,
                             ledger,
@@ -2713,7 +2747,7 @@ async fn execution_loop_with_gate<T: Transport>(
                             cancel,
                             status,
                             &mut sessions,
-                    )
+                    ))
                     .await
                 }
                 Err(error) => Err(error),
@@ -3263,7 +3297,7 @@ async fn run_turn<T: Transport>(
         hagency_agent_local::RequestPolicy::Deny => codex::ApprovalOutcome::Denied,
         hagency_agent_local::RequestPolicy::AskOwner if !has_approval_host => codex::ApprovalOutcome::Denied,
         hagency_agent_local::RequestPolicy::AskOwner => {
-            review_request(
+            Box::pin(review_request(
                 transport,
                 lease,
                 ledger,
@@ -3273,7 +3307,7 @@ async fn run_turn<T: Transport>(
                 &profile.cwd,
                 &queue,
                 cancel,
-            )
+            ))
             .await?
         }
     };
@@ -3461,8 +3495,10 @@ async fn run_turn<T: Transport>(
     let control_cancel = cancel.clone();
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let _typing = device.as_ref().and_then(|d| d.typing(&scope.room));
-    let result = tokio::select! {biased; _=canceled(cancel)=>Err(RuntimeError::Stopped), error=monitor_running(transport,lease,&prepared,permission_cancel)=>Err(error), r=async {
-        let model = async {
+    // Coarse turn-execution erasure: avoid nesting four levels of `tokio::select!`
+    // state machines directly inside `run_turn`'s outer Future frame.
+    let result = tokio::select! {biased; _=canceled(cancel)=>Err(RuntimeError::Stopped), error=Box::pin(monitor_running(transport,lease,&prepared,permission_cancel))=>Err(error), r=Box::pin(async {
+        let model = Box::pin(async {
         if !retained {
             provider.session.initialize().await.inspect_err(|error|{provider_failure("provider_initialize", error);})?;
             provider.session.verify_host_environment().await.inspect_err(|error|{provider_failure("provider_environment", error);})?;
@@ -3474,30 +3510,30 @@ async fn run_turn<T: Transport>(
             provider.session.open_context(ledger,&scope,&profile).await.inspect_err(|error|{provider_failure("provider_context", error);})?;
         }
         if !fresh_running(transport,lease,&prepared.dispatch,&prepared.execution_id,&mut pre_model_cancel).await {return Err(codex::Error::Protocol("running dispatch authorization lost"));}
-        provider.session.run_with_started_observed(ledger,owner,&scope,&prepared.execution_id,&prepared.dispatch.id,&input,BudgetMode::Postpaid,&queue,Some(started_tx),Some(&usage_observer)).await.inspect_err(|error|{provider_failure("provider_turn", error);})
+        Box::pin(provider.session.run_with_started_observed(ledger,owner,&scope,&prepared.execution_id,&prepared.dispatch.id,&input,BudgetMode::Postpaid,&queue,Some(started_tx),Some(&usage_observer))).await.inspect_err(|error|{provider_failure("provider_turn", error);})
             // The answer was read before the provider stream failed: it is still delivered, with unknown usage.
             .inspect(|completed|{if let Some(error) = &completed.late_failure {provider_failure("provider_turn_after_answer", error);}})
-        };
-        let model = async {
+        });
+        let model = Box::pin(async {
             tokio::select! {
                 result = model => result,
-                _ = questions::serve(transport, lease, config, owner, &prepared, question_cancel, question_receiver) => Err(codex::Error::Protocol("question bridge closed")),
-                _ = async {
+                _ = Box::pin(questions::serve(transport, lease, config, owner, &prepared, question_cancel, question_receiver)) => Err(codex::Error::Protocol("question bridge closed")),
+                _ = Box::pin(async {
                     match room_bridge {
                         Some((host, receiver)) => host.serve(receiver).await,
                         None => std::future::pending::<()>().await,
                     }
-                } => Err(codex::Error::Protocol("room bridge closed")),
-                _ = async {
+                }) => Err(codex::Error::Protocol("room bridge closed")),
+                _ = Box::pin(async {
                     if let Some(controls) = &controls {
                         controls.serve(transport, lease, config, &prepared, control_cancel).await;
                     }
                     // An unavailable Matrix card cannot abort a paid turn.
                     std::future::pending::<()>().await
-                } => unreachable!(),
+                }) => unreachable!(),
             }
-        };
-        let notice = async {
+        });
+        let notice = Box::pin(async {
             if started_rx.await.is_ok() {
                 if let Some(turn) = admission.as_mut() { turn.started(); }
                 match &device {
@@ -3509,13 +3545,13 @@ async fn run_turn<T: Transport>(
                     }
                 }
             }
-        };
+        });
         tokio::pin!(model, notice);
         tokio::select! {
             result = &mut model => result,
             _ = &mut notice => model.await,
         }
-    }=>match r {
+    })=>match r {
         Ok(completed)=>Ok(Ok(completed)),
         Err(codex::Error::Ledger(hagency_agent_local::Error::Denied))=>Ok(Err("⏸️ 本次请求未获 Agent 主人的处理授权，未调用模型。")),
         Err(codex::Error::Ledger(hagency_agent_local::Error::Budget))=>Ok(Err("⏸️ 已结算用量达到本期额度，暂不启动新任务。请联系 Agent 主人调整配额。本次未调用模型。")),
@@ -3528,7 +3564,7 @@ async fn run_turn<T: Transport>(
     };
     if let Some(controls) = &controls {
         if !matches!(tokio::time::timeout(Duration::from_secs(30),
-            controls.flush_messages(transport, lease, config, &prepared, cancel)).await, Ok(Ok(())))
+            Box::pin(controls.flush_messages(transport, lease, config, &prepared, cancel))).await, Ok(Ok(())))
         {
             tracing::warn!(code = "agent_message_delivery_pending", "Native messages remain in encrypted local custody");
         }
@@ -7729,5 +7765,29 @@ mod device_assignment_tests {
         let many_denied: Vec<String> = (1..=8).map(|i| format!("antigravity.tool_{i}")).collect();
         let capped = denied_tools_reply(&many_denied);
         assert!(capped.contains("tool_1, tool_2, tool_3, tool_4, tool_5 (+3 more)"), "{capped}");
+    }
+
+    #[test]
+    fn owned_runtime_top_level_futures_stay_compact_on_stack() {
+        fn assert_run_host_compact<F: std::future::Future>(
+            _: fn(
+                Console,
+                AuthorizedDevice,
+                PathBuf,
+                BindingWork,
+                mpsc::UnboundedReceiver<BindingWork>,
+                watch::Receiver<bool>,
+                watch::Sender<bool>,
+                watch::Sender<RuntimeStatus>,
+            ) -> F,
+        ) {
+            let size = std::mem::size_of::<F>();
+            eprintln!("[future-sizes] owned_runtime::run_host={size}B");
+            assert!(
+                size < 2048,
+                "owned_runtime::run_host Future size {size}B exceeds 2048B budget"
+            );
+        }
+        assert_run_host_compact(run_host);
     }
 }

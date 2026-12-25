@@ -108,6 +108,91 @@ fn systemctl(args: &[&str]) -> Result<(), String> {
 /// LaunchAgent label of the owner daemon.
 pub const DAEMON_LABEL: &str = "io.hagency.owner-daemon";
 
+/// File name of the standalone headless owner daemon binary installed beside
+/// the Desktop GUI binary.
+pub const DAEMON_BINARY_NAME: &str = if cfg!(windows) {
+    "hagency-daemon.exe"
+} else {
+    "hagency-daemon"
+};
+
+/// Resolve the daemon executable corresponding to `host`.
+///
+/// Prefers a validated sibling `hagency-daemon` binary in the same directory as
+/// `host` (regular non-symlink executable owned by the same user / effective UID
+/// and not group/world-writable, confirmed via `hagency_platform::file_identity`).
+/// Falls back seamlessly to `host` when the standalone binary is absent (e.g.
+/// under `makepad run` development builds).
+pub fn daemon_executable_for(host: &Path) -> PathBuf {
+    if host
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(DAEMON_BINARY_NAME))
+    {
+        return host.to_path_buf();
+    }
+    if let Some(sibling) = trusted_sibling_daemon(host) {
+        return sibling;
+    }
+    host.to_path_buf()
+}
+
+/// Resolve the daemon executable for the current process, preferring a
+/// validated sibling `hagency-daemon` binary next to `current_exe()`.
+pub fn daemon_executable() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .map_err(|e| format!("this binary's path: {e}"))?;
+    Ok(daemon_executable_for(&exe))
+}
+
+fn trusted_sibling_daemon(host: &Path) -> Option<PathBuf> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+    if !host.is_absolute() {
+        return None;
+    }
+    let parent = host.parent()?;
+    let candidate = parent.join(DAEMON_BINARY_NAME);
+    let dir = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority()).ok()?;
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let file = dir
+        .open_with(DAEMON_BINARY_NAME, &options)
+        .ok()?
+        .into_std();
+    let candidate_identity = hagency_platform::file_identity(&file).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = file.metadata().ok()?;
+        let mode = meta.permissions().mode();
+        if !meta.is_file() || mode & 0o111 == 0 || mode & 0o022 != 0 {
+            return None;
+        }
+        let host_uid = std::fs::metadata(host).ok()?.uid();
+        let effective_uid = rustix::process::geteuid().as_raw();
+        if meta.uid() != host_uid && meta.uid() != effective_uid {
+            return None;
+        }
+        let link_meta = std::fs::symlink_metadata(&candidate).ok()?;
+        if link_meta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    {
+        let link_meta = std::fs::symlink_metadata(&candidate).ok()?;
+        if !link_meta.is_file() || link_meta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    let reopened = std::fs::File::open(&candidate).ok()?;
+    if hagency_platform::file_identity(&reopened).ok()? != candidate_identity {
+        return None;
+    }
+    Some(candidate.canonicalize().unwrap_or(candidate))
+}
+
 /// Per-user service definition for `<exe> daemon run`, where `<exe>` is any
 /// binary that dispatches [`crate::daemon::cli::run_if_requested`]. KeepAlive
 /// restarts it after a crash; a clean exit (owner stop of the whole service)
@@ -266,9 +351,7 @@ pub fn install_daemon(home_dir: &Path) -> Result<String, String> {
     if !home_dir.is_absolute() {
         return Err("--home must be absolute".into());
     }
-    let exe = std::env::current_exe()
-        .and_then(|p| p.canonicalize())
-        .map_err(|e| format!("this binary's path: {e}"))?;
+    let exe = daemon_executable()?;
     let user_home = home()?;
     if !stable_daemon_executable(&exe, &user_home) {
         return Err("daemon_install_location_unsupported: Move the app to /Applications or ~/Applications before enabling login hosting. For a command-line build, install it in ~/.local/bin or /usr/local/bin first; temporary, disk-image and development paths cannot be used for a login service.".into());
@@ -379,8 +462,51 @@ mod tests {
     #[test]
     fn daemon_login_install_requires_durable_executable_location() {
         let user=Path::new("/Users/owner");
-        for path in ["/Applications/Hagency.app/Contents/MacOS/hagency-desktop","/Users/owner/Applications/Hagency.app/Contents/MacOS/hagency-desktop","/Users/owner/.local/bin/hagency"] { assert!(stable_daemon_executable(Path::new(path),user)); }
+        for path in [
+            "/Applications/Hagency.app/Contents/MacOS/hagency-desktop",
+            "/Applications/Hagency.app/Contents/MacOS/hagency-daemon",
+            "/Users/owner/Applications/Hagency.app/Contents/MacOS/hagency-desktop",
+            "/Users/owner/Applications/Hagency.app/Contents/MacOS/hagency-daemon",
+            "/Users/owner/.local/bin/hagency",
+            "/Users/owner/.local/bin/hagency-daemon",
+        ] {
+            assert!(stable_daemon_executable(Path::new(path), user), "{path}");
+        }
         for path in ["/Volumes/Hagency/Hagency.app/Contents/MacOS/hagency-desktop","/private/var/folders/x/AppTranslocation/Hagency.app/hagency","/Users/owner/dev/target/release/hagency"] { assert!(!stable_daemon_executable(Path::new(path),user)); }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_executable_prefers_validated_sibling_and_falls_back_to_host() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let host = root.join("hagency");
+        std::fs::write(&host, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Missing sibling falls back seamlessly to host executable.
+        assert_eq!(daemon_executable_for(&host), host);
+
+        // Valid sibling executable is preferred.
+        let daemon = root.join(DAEMON_BINARY_NAME);
+        std::fs::write(&daemon, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(daemon_executable_for(&host), daemon);
+        assert_eq!(daemon_executable_for(&daemon), daemon);
+
+        // Non-executable sibling is ignored.
+        std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(daemon_executable_for(&host), host);
+
+        // Group/world-writable sibling is ignored.
+        std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(daemon_executable_for(&host), host);
+
+        // Symlink sibling is ignored.
+        std::fs::remove_file(&daemon).unwrap();
+        symlink(&host, &daemon).unwrap();
+        assert_eq!(daemon_executable_for(&host), host);
     }
     #[test]
     fn daemon_service_runs_daemon_with_its_own_label_and_escaped_home() {

@@ -485,8 +485,9 @@ icons = [
     "./resources/icon.ico",
 ]
 out_dir = "./dist"
-# Pinned local assistant runtime and minimal process guardian; installed beside Hagency by the packager.
-external-binaries = ["./dist/runtime/octos", "./dist/runtime/hagency-guardian"]
+# Pinned local assistant runtime, minimal process guardian, and standalone headless owner daemon;
+# installed beside Hagency by the packager.
+external-binaries = ["./dist/runtime/octos", "./dist/runtime/hagency-guardian", "./dist/runtime/hagency-daemon"]
 
 ## Here, we define the list of resource directories for both Makepad and Rinx.
 ## The `src` directory is based on `./dist/` as the `out_dir` (above), which is where the
@@ -502,6 +503,8 @@ resources = [
     { src = "./dist/runtime/licenses/octos-LICENSE", target = "licenses/octos-LICENSE" },
     # The packaging hook stages by binary name. Makepad loads by crate name.
     { src = "./dist/resources/hagency", target = "rinx" },
+    # On-demand PDF.js viewer assets (loaded lazily from disk instead of .rodata).
+    { src = "./resources/pdf-preview", target = "resources/pdf-preview" },
 ]
 
 ## We use the `robius-packaging-commands` tool to build the entire Rinx app project,
@@ -518,7 +521,8 @@ robius-packaging-commands before-each-package \
     --path-to-binary ./target/release/hagency \
     --add-deb-dep geoclue-2.0 && \
 python3 tools/package-octos.py desktop && \
-python3 tools/package-guardian.py desktop"""
+python3 tools/package-guardian.py desktop && \
+python3 tools/package-daemon.py desktop"""
 
 ## This is not yet implemented, so remove it.
 # deep_link_protocols = [

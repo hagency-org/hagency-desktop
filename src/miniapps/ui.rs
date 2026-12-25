@@ -908,6 +908,8 @@ pub struct MiniAppsPanel {
     #[rust]
     parked: Option<ParkedPanel>,
     #[rust]
+    parked_reclaim_timer: Timer,
+    #[rust]
     pulse_session: super::space_pulse::SessionCache,
     #[rust]
     provider: Option<Provider>,
@@ -974,9 +976,90 @@ pub struct MiniAppsPanel {
     #[rust]
     edge_back_touch: EdgeBackTouch,
 }
+struct ParkedEntry {
+    park_id: u64,
+    parked_at: Instant,
+    ttl: Duration,
+}
+
+/// UI-thread LRU + idle-TTL registry bounding how many suspended `ScriptVm`
+/// isolates (~64 MB each) may remain parked across all `MiniAppsPanel` hosts.
+struct ParkedIsolateRegistry {
+    next_id: u64,
+    max_parked: usize,
+    entries: VecDeque<ParkedEntry>,
+}
+
+impl Default for ParkedIsolateRegistry {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            max_parked: super::sandbox::MAX_PARKED_ISOLATES,
+            entries: VecDeque::new(),
+        }
+    }
+}
+
+impl ParkedIsolateRegistry {
+    fn sweep_expired(&mut self, now: Instant) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| now.saturating_duration_since(entry.parked_at) < entry.ttl);
+        before - self.entries.len()
+    }
+
+    fn register(&mut self, now: Instant, ttl: Duration) -> u64 {
+        self.sweep_expired(now);
+        let park_id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.entries.push_back(ParkedEntry {
+            park_id,
+            parked_at: now,
+            ttl,
+        });
+        while self.entries.len() > self.max_parked {
+            self.entries.pop_front();
+        }
+        park_id
+    }
+
+    fn is_live(&mut self, park_id: u64, now: Instant) -> bool {
+        let Some(pos) = self.entries.iter().position(|e| e.park_id == park_id) else {
+            return false;
+        };
+        if now.saturating_duration_since(self.entries[pos].parked_at) >= self.entries[pos].ttl {
+            self.entries.remove(pos);
+            return false;
+        }
+        true
+    }
+
+    fn unregister(&mut self, park_id: u64) {
+        if let Some(pos) = self.entries.iter().position(|e| e.park_id == park_id) {
+            self.entries.remove(pos);
+        }
+    }
+}
+
+thread_local! {
+    static PARKED_REGISTRY: std::cell::RefCell<ParkedIsolateRegistry> =
+        std::cell::RefCell::new(ParkedIsolateRegistry::default());
+}
+
+struct ParkedIsolateGuard(u64);
+impl Drop for ParkedIsolateGuard {
+    fn drop(&mut self) {
+        let park_id = self.0;
+        let _ = PARKED_REGISTRY.try_with(|reg| reg.borrow_mut().unregister(park_id));
+    }
+}
+
 // Only the sealed Hagency panel has a single, self-rescheduling 15s refresh
 // after connection. Never suspend a busy panel or replay transient timers.
 struct ParkedPanel {
+    guard: ParkedIsolateGuard,
+    parked_at: Instant,
+    ttl: Duration,
     old: Lease,
     epoch: u64,
     digest: String,
@@ -987,6 +1070,23 @@ struct ParkedPanel {
 }
 impl ParkedPanel {
     fn suspend(cx: &mut Cx, card: &SplashRef, old: Lease, digest: String) -> Option<Self> {
+        Self::suspend_at(
+            cx,
+            card,
+            old,
+            digest,
+            Instant::now(),
+            super::sandbox::PARKED_ISOLATE_IDLE_TTL,
+        )
+    }
+    fn suspend_at(
+        cx: &mut Cx,
+        card: &SplashRef,
+        old: Lease,
+        digest: String,
+        now: Instant,
+        ttl: Duration,
+    ) -> Option<Self> {
         let heap = card.isolate_heap_key(cx)?;
         let mut timers = cx.script_data.timers.timers.iter().enumerate()
             .filter(|(_, timer)| timer.callback.heap_key() == heap);
@@ -999,26 +1099,46 @@ impl ParkedPanel {
         card.set_host_prompts(cx, false);
         let refresh = cx.script_data.timers.timers.remove(index);
         cx.stop_timer(refresh.timer);
+        let park_id = PARKED_REGISTRY.with(|reg| reg.borrow_mut().register(now, ttl));
         Some(Self {
+            guard: ParkedIsolateGuard(park_id),
+            parked_at: now,
+            ttl,
             old, digest, refresh, reads: None, epoch: crate::account_session::epoch(),
             theme: crate::theme::snapshot(cx).revision, language: crate::i18n::language(),
         })
     }
     fn current(&self) -> bool {
-        self.epoch == crate::account_session::epoch() && !crate::account_session::is_closing()
+        self.current_at(Instant::now())
+    }
+    fn current_at(&self, now: Instant) -> bool {
+        self.epoch == crate::account_session::epoch()
+            && !crate::account_session::is_closing()
+            && now.saturating_duration_since(self.parked_at) < self.ttl
+            && PARKED_REGISTRY.with(|reg| reg.borrow_mut().is_live(self.guard.0, now))
             && self.old.same_session(&self.old)
             && self.language == crate::i18n::language()
     }
-    fn resume(mut self, cx: &mut Cx, card: &SplashRef, lease: &Lease, digest: &str) -> bool {
+    fn resume(self, cx: &mut Cx, card: &SplashRef, lease: &Lease, digest: &str) -> bool {
+        self.resume_at(cx, card, lease, digest, Instant::now())
+    }
+    fn resume_at(
+        mut self,
+        cx: &mut Cx,
+        card: &SplashRef,
+        lease: &Lease,
+        digest: &str,
+        now: Instant,
+    ) -> bool {
         let heap = self.refresh.callback.heap_key();
-        if !self.current() || self.theme != crate::theme::snapshot(cx).revision || digest != self.digest || !self.old.same_session(lease)
+        if !self.current_at(now) || self.theme != crate::theme::snapshot(cx).revision || digest != self.digest || !self.old.same_session(lease)
             || self.old.identity().generation == lease.identity().generation
             || lease.check(&lease.identity().account).is_err()
             || card.isolate_heap_key(cx) != Some(heap)
             || cx.script_data.timers.timers.iter().any(|t| t.callback.heap_key() == heap)
             || !take_splash_host_requests_for(&[heap]).is_empty()
         {
-            card.set_text(cx, "");
+            super::sandbox::release_isolate(card, cx);
             return false;
         }
         self.refresh.timer = cx.start_timeout(15.0);
@@ -1030,8 +1150,12 @@ impl ParkedPanel {
 impl ScriptHook for MiniAppsPanel {
     fn on_before_apply(&mut self, vm: &mut ScriptVm, apply: &Apply, _scope: &mut Scope, _value: ScriptValue) {
         if self.parked.is_some() && matches!(apply, Apply::Rebake | Apply::ScriptReapply) {
+            let cx = vm.cx_mut();
+            cx.stop_timer(self.parked_reclaim_timer);
+            self.parked_reclaim_timer = Timer::empty();
             self.parked = None;
-            self.view.splash(vm.cx_mut(), ids!(card)).set_text(vm.cx_mut(), "");
+            let card = self.view.splash(cx, ids!(card));
+            super::sandbox::release_isolate(&card, cx);
         }
         // The outer Splash prototype owns its slot size; the running script
         // owns its root layout. A host rebake otherwise applies View's default
@@ -1488,7 +1612,23 @@ impl MiniAppsPanel {
                     || !message.is_empty()),
         );
     }
+    /// Sweeps expired or LRU-evicted parked isolates, releasing the heavy
+    /// `ScriptVm` heap (~64 MB) while keeping lightweight host state intact so
+    /// a subsequent open seamlessly starts a fresh isolate.
+    fn sweep_parked(&mut self, cx: &mut Cx, now: Instant) -> bool {
+        PARKED_REGISTRY.with(|reg| reg.borrow_mut().sweep_expired(now));
+        if self.parked.as_ref().is_some_and(|p| !p.current_at(now)) {
+            cx.stop_timer(self.parked_reclaim_timer);
+            self.parked_reclaim_timer = Timer::empty();
+            self.parked = None;
+            let card = self.view.splash(cx, ids!(card));
+            super::sandbox::release_isolate(&card, cx);
+            return true;
+        }
+        false
+    }
     fn close_panel(&mut self, cx: &mut Cx) {
+        self.sweep_parked(cx, Instant::now());
         let parked = if self.is_builtin_panel() && self.hagency.is_some() && self.board.is_none()
             && self.pending.is_empty() && self.approvals.is_empty() && self.assets.is_none()
             && self.owner_approvals.is_none() && self.project_room_reply.is_none()
@@ -1507,10 +1647,18 @@ impl MiniAppsPanel {
         if let Some(panel) = &mut parked {
             panel.reads = self.hagency.as_ref().and_then(|host| host.take_reads(&panel.old));
         }
+        cx.stop_timer(self.parked_reclaim_timer);
+        self.parked_reclaim_timer = if let Some(panel) = &parked {
+            cx.start_timeout(panel.ttl.as_secs_f64())
+        } else {
+            Timer::empty()
+        };
         self.parked = parked;
         self.end_instance(cx);
     }
     fn stop(&mut self, cx: &mut Cx) {
+        cx.stop_timer(self.parked_reclaim_timer);
+        self.parked_reclaim_timer = Timer::empty();
         self.parked = None;
         self.end_instance(cx);
     }
@@ -1985,6 +2133,7 @@ impl MiniAppsPanel {
     fn run(&mut self, cx: &mut Cx) -> Result<(), String> {
         let owner_approvals = self.owner_approvals.take();
         let saved_import_id = self.launching_saved_import.take();
+        self.sweep_parked(cx, Instant::now());
         if self.parked.is_none() { self.stop(cx); }
         self.owner_approvals = owner_approvals;
         let package = self.package.as_ref().ok_or("Review a bundle first")?;
@@ -2090,6 +2239,8 @@ impl MiniAppsPanel {
         if let Some(server) = &server {
             settings.serve_bundle(server.allowlist_entry(), !package.script);
         }
+        cx.stop_timer(self.parked_reclaim_timer);
+        self.parked_reclaim_timer = Timer::empty();
         let splash = self.view.splash(cx, ids!(card));
         let resumed = self.parked.take().is_some_and(|mut parked| {
             let reads = parked.reads.take();
@@ -2865,7 +3016,12 @@ impl MiniAppsPanel {
 impl Widget for MiniAppsPanel {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         if !self.open {
-            if self.parked.as_ref().is_some_and(|p| !p.current()) { self.stop(cx); }
+            if self.parked_reclaim_timer.is_event(event).is_some() {
+                self.parked_reclaim_timer = Timer::empty();
+            }
+            if self.sweep_parked(cx, Instant::now()) {
+                self.end_instance(cx);
+            }
             return;
         }
         // Desktop focus is routed by the exact mini-app window host. On mobile
@@ -3976,6 +4132,82 @@ mod agent_entry_tests {
         authority.invalidate();
         assert!(!parked.resume(&mut cx, &card, &issue(3), "digest"));
         assert!(card.isolate_heap_key(&mut cx).is_none());
+    }
+
+    #[test]
+    fn parked_panel_reclaims_isolate_after_idle_ttl_and_reopens_cleanly() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let card = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::i18n::install(vm);
+            let value = vm.eval(script! {use mod.prelude.widgets.* use mod.widgets.* Splash{}});
+            let widget = WidgetRef::script_from_value(vm, value);
+            widget.register_as_ui_root(vm);
+            widget.as_splash()
+        });
+        let authority = rinx_miniapp_core::SessionAuthority::default();
+        let issue = |generation| authority.issue(InstanceId {
+            app: super::super::palpo::APP_ID.into(), account: "alice".into(), room: None, generation,
+        }, ["read".to_owned()].into_iter().collect(), Default::default(), Instant::now() + Duration::from_secs(600));
+        let source = r#"start_timeout(15,||{}) value := Label{text:"state"}"#;
+        card.set_text(&mut cx, source);
+        assert!(card.last_errors().is_empty(), "{:?}", card.last_errors());
+        let t0 = Instant::now();
+        let ttl = super::super::sandbox::PARKED_ISOLATE_IDLE_TTL;
+        let parked = ParkedPanel::suspend_at(&mut cx, &card, issue(1), "digest".into(), t0, ttl).unwrap();
+        assert!(parked.current_at(t0 + ttl - Duration::from_secs(1)));
+        assert!(!parked.current_at(t0 + ttl));
+        // Resuming after idle TTL drops the heavy isolate cleanly and returns false so
+        // `MiniAppsPanel::run` seamlessly falls through to fresh render.
+        assert!(!parked.resume_at(&mut cx, &card, &issue(2), "digest", t0 + ttl));
+        assert!(card.isolate_heap_key(&mut cx).is_none());
+        // Seamless cold reopen succeeds with zero errors.
+        card.set_text(&mut cx, source);
+        assert!(card.last_errors().is_empty(), "{:?}", card.last_errors());
+        assert!(card.isolate_heap_key(&mut cx).is_some());
+    }
+
+    #[test]
+    fn parked_panel_evicts_oldest_isolate_when_exceeding_max_cap() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let make_card = |cx: &mut Cx| {
+            let card = cx.with_vm(|vm| {
+                makepad_widgets::script_mod(vm);
+                crate::i18n::install(vm);
+                let value = vm.eval(script! {use mod.prelude.widgets.* use mod.widgets.* Splash{}});
+                let widget = WidgetRef::script_from_value(vm, value);
+                widget.register_as_ui_root(vm);
+                widget.as_splash()
+            });
+            card.set_text(cx, r#"start_timeout(15,||{}) value := Label{text:"cap"}"#);
+            assert!(card.last_errors().is_empty(), "{:?}", card.last_errors());
+            card
+        };
+        let authority = rinx_miniapp_core::SessionAuthority::default();
+        let issue = |generation| authority.issue(InstanceId {
+            app: super::super::palpo::APP_ID.into(), account: "alice".into(), room: None, generation,
+        }, ["read".to_owned()].into_iter().collect(), Default::default(), Instant::now() + Duration::from_secs(600));
+        let t0 = Instant::now();
+        let ttl = super::super::sandbox::PARKED_ISOLATE_IDLE_TTL;
+
+        let c1 = make_card(&mut cx);
+        let c2 = make_card(&mut cx);
+        let c3 = make_card(&mut cx);
+        let p1 = ParkedPanel::suspend_at(&mut cx, &c1, issue(1), "d".into(), t0, ttl).unwrap();
+        let p2 = ParkedPanel::suspend_at(&mut cx, &c2, issue(2), "d".into(), t0 + Duration::from_secs(1), ttl).unwrap();
+        assert!(p1.current_at(t0 + Duration::from_secs(2)));
+        assert!(p2.current_at(t0 + Duration::from_secs(2)));
+        // Parking a 3rd isolate exceeds `MAX_PARKED_ISOLATES` (2) and LRU-evicts `p1`.
+        let p3 = ParkedPanel::suspend_at(&mut cx, &c3, issue(3), "d".into(), t0 + Duration::from_secs(2), ttl).unwrap();
+        assert!(!p1.current_at(t0 + Duration::from_secs(3)), "oldest parked isolate must be LRU-evicted");
+        assert!(p2.current_at(t0 + Duration::from_secs(3)));
+        assert!(p3.current_at(t0 + Duration::from_secs(3)));
+
+        // Evicted `p1` releases its isolate on resume; `p2` and `p3` still resume cleanly.
+        assert!(!p1.resume_at(&mut cx, &c1, &issue(4), "d", t0 + Duration::from_secs(3)));
+        assert!(c1.isolate_heap_key(&mut cx).is_none());
+        assert!(p2.resume_at(&mut cx, &c2, &issue(5), "d", t0 + Duration::from_secs(3)));
+        assert!(p3.resume_at(&mut cx, &c3, &issue(6), "d", t0 + Duration::from_secs(3)));
     }
 
     #[test]

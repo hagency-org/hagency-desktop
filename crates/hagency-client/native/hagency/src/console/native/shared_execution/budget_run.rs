@@ -316,8 +316,10 @@ async fn start_while_active(
         return Err(error);
     }
 }
+type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run(
+fn run_boxed(
     r: OwnerResourceRegistry,
     custody: SharedBudgetAttemptCustody,
     launch: Launch,
@@ -326,157 +328,192 @@ pub(super) async fn run(
     observed: u64,
     started: Instant,
     until: Instant,
-    mut cancel: watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
     sender: oneshot::Sender<Result<SharedExecutionProgress, NativeError>>,
     telemetry: crate::console::native::telemetry::OwnerTelemetry,
-) -> Result<(), DrainFailure> {
-    let launch = match launch {
-        Launch::Codex(launch) => launch,
-        Launch::Octos(launch) => {
-            return super::octos_run::run(r, super::claude_run::Claimed::Budget(Box::new((custody, d))), launch, io, until, cancel, sender).await;
-        }
-        Launch::Antigravity(launch) => {
-            return super::antigravity_run::run(
-                r,
-                super::claude_run::Claimed::Budget(Box::new((custody, d))),
-                launch,
-                io,
-                until,
-                cancel,
-                sender,
-                telemetry,
-            )
-            .await;
-        }
-        Launch::Claude(launch) => {
-            return super::claude_run::run(
-                r,
-                super::claude_run::Claimed::Budget(Box::new((custody, d))),
-                launch,
-                io,
-                observed,
-                started,
-                until,
-                cancel,
-                sender,
-                telemetry,
-            )
-            .await;
-        }
-    };
-    let mut sender = Some(sender);
-    let mut process = match launch.spawn(until) {
-        Ok(v) => v,
-        Err(error) => {
-            let _ = sender.take().unwrap().send(Err(error));
-            return Err(DrainFailure::Unknown);
-        }
-    };
-    let sink = match custody.bind_process(process.shared_text_process_source()) {
-        Ok(v) => Arc::new(v),
-        Err(e) => {
-            process.stop();
-            let _ = sender.take().unwrap().send(Err(store(e)));
-            return Err(DrainFailure::Unknown);
-        }
-    };
-    let result = guarded(&mut cancel, until, || async {
-        io.check_running(&d.command.original_runtime_command)
-            .await?;
-        process
-            .initialize()
-            .await
-            .map_err(|_| failure(409, "shared_execution_initialize_failed"))?;
-        io.check_running(&d.command.original_runtime_command)
-            .await?;
-        let observation = process
-            .qualify_shared_tools(
-                launch.instructions(),
-                d.command.web_search,
-                d.command.tool_policy.as_ref().map(|p| p.mode.as_str()),
-            )
-            .await
-            .map_err(|_| failure(409, "shared_execution_identity_failed"))?;
-        let receipt = sink.record(observation).await.map_err(store)?;
-        // Nothing has started yet, and the server answers an exact replay of
-        // this receipt with the lease it already made. So a boundary check
-        // that could not be made, or a lost reply, sends the same receipt
-        // again under a fresh scope instead of ending a run that never began.
-        let (b, (ack, at, sent)) = io
-            .settled(until, || async {
-                let b = io.bound().await?;
-                io::binding(&b.scope, &d.command.original_runtime_command, true)?;
-                let sent = upload_process(&b, &d, until, &receipt).await?;
-                Ok((b, sent))
-            })
-            .await?;
-        let lease = ack
-            .activity
-            .ok_or_else(|| failure(409, "shared_execution_activity_missing"))?;
-        let active = activity(&sink, lease, at, sent, &b)?;
-        process
-            .install_renewable_shared_text_activity(active.lease.authority.epoch, active.until)
-            .map_err(|_| failure(409, "shared_execution_expired"))?;
-        Ok(active)
-    })
-    .await;
-    let result = match result {
-        Ok(mut active) => {
-            let _ = sender
-                .take()
-                .unwrap()
-                .send(Ok(SharedExecutionProgress::Running {
-                    command_id: d.command.command_id.clone(),
-                }));
-            match process.shared_text_activity_control() {
-                Ok(control) => {
-                    work_loop(
-                        &io,
-                        &r,
-                        &sink,
-                        &control,
-                        &mut active,
-                        &mut process,
-                        &mut cancel,
-                        &telemetry,
+) -> BoxFuture<'static, Result<(), DrainFailure>> {
+    match launch {
+        Launch::Codex(launch) => Box::pin(async move {
+            let mut cancel = cancel;
+            let mut sender = Some(sender);
+            let mut process = match launch.spawn(until) {
+                Ok(v) => v,
+                Err(error) => {
+                    let _ = sender.take().unwrap().send(Err(error));
+                    return Err(DrainFailure::Unknown);
+                }
+            };
+            let sink = match custody.bind_process(process.shared_text_process_source()) {
+                Ok(v) => Arc::new(v),
+                Err(e) => {
+                    process.stop();
+                    let _ = sender.take().unwrap().send(Err(store(e)));
+                    return Err(DrainFailure::Unknown);
+                }
+            };
+            let result = Box::pin(guarded(&mut cancel, until, || async {
+                io.check_running(&d.command.original_runtime_command)
+                    .await?;
+                process
+                    .initialize()
+                    .await
+                    .map_err(|_| failure(409, "shared_execution_initialize_failed"))?;
+                io.check_running(&d.command.original_runtime_command)
+                    .await?;
+                let observation = process
+                    .qualify_shared_tools(
+                        launch.instructions(),
+                        d.command.web_search,
+                        d.command.tool_policy.as_ref().map(|p| p.mode.as_str()),
                     )
                     .await
+                    .map_err(|_| failure(409, "shared_execution_identity_failed"))?;
+                let receipt = sink.record(observation).await.map_err(store)?;
+                // Nothing has started yet, and the server answers an exact replay of
+                // this receipt with the lease it already made. So a boundary check
+                // that could not be made, or a lost reply, sends the same receipt
+                // again under a fresh scope instead of ending a run that never began.
+                let (b, (ack, at, sent)) = io
+                    .settled(until, || async {
+                        let b = io.bound().await?;
+                        io::binding(&b.scope, &d.command.original_runtime_command, true)?;
+                        let sent = upload_process(&b, &d, until, &receipt).await?;
+                        Ok((b, sent))
+                    })
+                    .await?;
+                let lease = ack
+                    .activity
+                    .ok_or_else(|| failure(409, "shared_execution_activity_missing"))?;
+                let active = activity(&sink, lease, at, sent, &b)?;
+                process
+                    .install_renewable_shared_text_activity(active.lease.authority.epoch, active.until)
+                    .map_err(|_| failure(409, "shared_execution_expired"))?;
+                Ok(active)
+            }))
+            .await;
+            let result = match result {
+                Ok(mut active) => {
+                    let _ = sender
+                        .take()
+                        .unwrap()
+                        .send(Ok(SharedExecutionProgress::Running {
+                            command_id: d.command.command_id.clone(),
+                        }));
+                    match process.shared_text_activity_control() {
+                        Ok(control) => {
+                            work_loop_boxed(
+                                &io,
+                                &r,
+                                &sink,
+                                &control,
+                                &mut active,
+                                &mut process,
+                                &mut cancel,
+                                &telemetry,
+                            )
+                            .await
+                        }
+                        Err(_) => Err(failure(409, "shared_execution_closed")),
+                    }
                 }
-                Err(_) => Err(failure(409, "shared_execution_closed")),
+                Err(e) => Err(e),
+            };
+            if let Some(sender) = sender.take() {
+                let _ = sender.send(
+                    result
+                        .as_ref()
+                        .map_err(|e| failure(e.status, &e.code))
+                        .map(|_| SharedExecutionProgress::Recorded {
+                            command_id: d.command.command_id.clone(),
+                            observation_id: String::new(),
+                            process_state: None,
+                        }),
+                );
             }
-        }
-        Err(e) => Err(e),
-    };
-    if let Some(sender) = sender.take() {
-        let _ = sender.send(
-            result
-                .as_ref()
-                .map_err(|e| failure(e.status, &e.code))
-                .map(|_| SharedExecutionProgress::Recorded {
-                    command_id: d.command.command_id.clone(),
-                    observation_id: String::new(),
-                    process_state: None,
-                }),
-        );
-    }
-    if let Err(error) = &result {
-        tracing::warn!(code = %error.code, "Shared text process ending after an operation failure");
-    }
-    // Original process cleanup is retained even when SDK/business authority is
-    // gone. Upload may fail, but local evidence is never discarded or recreated.
-    let observation = process.stop_shared_text_observation();
-    let stopped = observation.state() == ManagedProcessState::Stopped;
-    let receipt = sink
-        .record(observation)
-        .await
-        .map_err(|_| DrainFailure::Unknown)?;
-    let _ = report_process(&io, &r, &d.command, &receipt).await;
-    if stopped {
-        Ok(())
-    } else {
-        Err(DrainFailure::Unknown)
+            if let Err(error) = &result {
+                tracing::warn!(code = %error.code, "Shared text process ending after an operation failure");
+            }
+            // Original process cleanup is retained even when SDK/business authority is
+            // gone. Upload may fail, but local evidence is never discarded or recreated.
+            let observation = process.stop_shared_text_observation();
+            let stopped = observation.state() == ManagedProcessState::Stopped;
+            let receipt = sink
+                .record(observation)
+                .await
+                .map_err(|_| DrainFailure::Unknown)?;
+            let _ = Box::pin(report_process(&io, &r, &d.command, &receipt)).await;
+            if stopped {
+                Ok(())
+            } else {
+                Err(DrainFailure::Unknown)
+            }
+        }),
+        Launch::Octos(launch) => Box::pin(super::octos_run::run(
+            r,
+            super::claude_run::Claimed::Budget(Box::new((custody, d))),
+            launch,
+            io,
+            until,
+            cancel,
+            sender,
+        )),
+        Launch::Antigravity(launch) => Box::pin(super::antigravity_run::run(
+            r,
+            super::claude_run::Claimed::Budget(Box::new((custody, d))),
+            launch,
+            io,
+            until,
+            cancel,
+            sender,
+            telemetry,
+        )),
+        Launch::Claude(launch) => Box::pin(super::claude_run::run(
+            r,
+            super::claude_run::Claimed::Budget(Box::new((custody, d))),
+            launch,
+            io,
+            observed,
+            started,
+            until,
+            cancel,
+            sender,
+            telemetry,
+        )),
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run(
+    r: OwnerResourceRegistry,
+    custody: SharedBudgetAttemptCustody,
+    launch: Launch,
+    io: Io,
+    d: SharedRuntimeDelivery,
+    observed: u64,
+    started: Instant,
+    until: Instant,
+    cancel: watch::Receiver<bool>,
+    sender: oneshot::Sender<Result<SharedExecutionProgress, NativeError>>,
+    telemetry: crate::console::native::telemetry::OwnerTelemetry,
+) -> BoxFuture<'static, Result<(), DrainFailure>> {
+    run_boxed(
+        r, custody, launch, io, d, observed, started, until, cancel, sender, telemetry,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn work_loop_boxed<'a>(
+    io: &'a Io,
+    r: &'a OwnerResourceRegistry,
+    sink: &'a Arc<SharedBudgetAttemptProcessSink>,
+    control: &'a SharedTextActivityControl,
+    a: &'a mut Activity,
+    process: &'a mut OwnedSession,
+    cancel: &'a mut watch::Receiver<bool>,
+    telemetry: &'a crate::console::native::telemetry::OwnerTelemetry,
+) -> BoxFuture<'a, Result<(), NativeError>> {
+    Box::pin(work_loop(io, r, sink, control, a, process, cancel, telemetry))
+}
+
 async fn work_loop(
     io: &Io,
     r: &OwnerResourceRegistry,
@@ -626,7 +663,7 @@ async fn work_loop(
         r.prepare_shared_native_session(p, work.clone(), process).await.map_err(store)
     }).await?;
     let (b, _) = guarded(cancel, a.until, || proof(io, r, sink, a)).await?;
-    let mut history = prepare_while_active(
+    let mut history = Box::pin(prepare_while_active(
         io,
         r,
         sink,
@@ -634,12 +671,12 @@ async fn work_loop(
         a,
         cancel,
         super::history::Reader::new(io, &b, &work, plaintext_input.as_ref()),
-    )
+    ))
     .await?;
     // Opening a provider thread does not run the model. Finish it before
     // recording call admission, so startup failure cannot reserve the budget.
     let held = a.held.clone();
-    prepare_while_active(io, r, sink, control, a, cancel, async {
+    Box::pin(prepare_while_active(io, r, sink, control, a, cancel, async {
         io.check_under(&sink.command().original_runtime_command, &held)
             .await?;
         if history.is_some() {
@@ -671,10 +708,10 @@ async fn work_loop(
             })?;
         io.check_under(&sink.command().original_runtime_command, &held)
             .await
-    })
+    }))
     .await?;
     let input = if work.encrypted {
-        let text = prepare_while_active(
+        let text = Box::pin(prepare_while_active(
             io,
             r,
             sink,
@@ -682,16 +719,16 @@ async fn work_loop(
             a,
             cancel,
             super::e2ee::input(io, &b, &work),
-        )
+        ))
         .await?;
         let text = if let Some(history) = history.as_mut() {
-            prepare_while_active(io, r, sink, control, a, cancel, async {
+            Box::pin(prepare_while_active(io, r, sink, control, a, cancel, async {
                 Ok(if native_session.is_resuming() {
                     history.followup_prompt(text)
                 } else {
                     history.prompt(text).await
                 })
-            })
+            }))
             .await?
         } else {
             text
@@ -702,7 +739,7 @@ async fn work_loop(
         plaintext_input.ok_or_else(|| failure(409, "native_context_protocol_required"))?
     };
     guarded(cancel, a.until, || maybe_renew(io, r, sink, control, a)).await?;
-    let mut files = prepare_while_active(
+    let mut files = Box::pin(prepare_while_active(
         io,
         r,
         sink,
@@ -710,7 +747,7 @@ async fn work_loop(
         a,
         cancel,
         super::files::Files::new(io, &b, &work, process, Some(&input)),
-    )
+    ))
     .await?;
     let (_, p) = guarded(cancel, a.until, || proof(io, r, sink, a)).await?;
     let call = r.prepare_shared_input_call(p, work.clone(), input.clone())
@@ -745,7 +782,7 @@ async fn work_loop(
     // renewed only between steps, so the start is not asked again past the
     // latest moment of its renewal (`StartLease::between_renewals`).
     let activity: &Activity = a;
-    let issued = match guarded(cancel, a.until, || {
+    let issued = match Box::pin(guarded(cancel, a.until, || {
         super::budget_context_io::start(
             io,
             b,
@@ -764,7 +801,7 @@ async fn work_loop(
                 Ok::<_, NativeError>((b, p, lease))
             },
         )
-    })
+    }))
     .await
     {
         Ok(custody) => custody,
@@ -824,7 +861,7 @@ async fn work_loop(
     let mut questions: super::questions::Questions = super::questions::Questions::default();
     let mut deferred = std::collections::VecDeque::new();
     let mut last_control_poll = Instant::now() - Duration::from_secs(1);
-    let terminal_result: Result<SharedWorkReceipt, NativeError> = async {
+    let terminal_result: Result<SharedWorkReceipt, NativeError> = Box::pin(async {
       if approvals_enabled && start_stop.is_none() {super::approvals::enable(process)?;}
       if start_stop.is_none() {super::questions::enable(process)?;}
       let mut stop_reason = start_stop;
@@ -832,8 +869,8 @@ async fn work_loop(
         macro_rules! room_wait {
             ($future:expr) => { room_wait!(|_: &OwnedSession| true, $future) };
             ($admissible:expr, $future:expr) => {{
-                match prepare_while_active(io, r, sink, control, a, cancel,
-                    super::cooperative::wait($future, io, &sink.command().original_runtime_command, process, &mut capture, &mut usage, &mut run_controls, &mut deferred, $admissible)).await? {
+                match Box::pin(prepare_while_active(io, r, sink, control, a, cancel,
+                    super::cooperative::wait($future, io, &sink.command().original_runtime_command, process, &mut capture, &mut usage, &mut run_controls, &mut deferred, $admissible))).await? {
                     super::cooperative::Waiting::Ready(value) => value,
                     super::cooperative::Waiting::Stopped => continue 'turn,
                     super::cooperative::Waiting::Terminal(receipt) => break 'turn receipt,
@@ -1011,12 +1048,12 @@ async fn work_loop(
         }
       };
       Ok(terminal)
-    }.await;
+    }).await;
     if let Some(controls) = &mut run_controls {
-        controls.finish(process, &terminal_result).await;
+        Box::pin(controls.finish(process, &terminal_result)).await;
         if !matches!(tokio::time::timeout(Duration::from_secs(30),
-            prepare_while_active(io, r, sink, control, a, cancel,
-                controls.flush_messages(io, &sink.command().original_runtime_command))).await, Ok(Ok(())))
+            Box::pin(prepare_while_active(io, r, sink, control, a, cancel,
+                controls.flush_messages(io, &sink.command().original_runtime_command)))).await, Ok(Ok(())))
         {
             tracing::warn!(code = "shared_message_delivery_pending", "Native messages remain in encrypted local custody");
         }
@@ -1027,18 +1064,18 @@ async fn work_loop(
         Ok(receipt) => receipt,
         Err(error) => {
             let receipt =
-                super::stop_capture::settle(process, &mut capture, &mut usage, a.until).await;
+                Box::pin(super::stop_capture::settle(process, &mut capture, &mut usage, a.until)).await;
             if let Some(receipt) = receipt {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(1),
-                    report_work(io, r, sink.command(), &work, &receipt),
+                    Box::pin(report_work(io, r, sink.command(), &work, &receipt)),
                 )
                 .await;
             } else {
                 let _ = capture.record_unknown().await;
             }
             // Final usage first; then show the closed cards, best effort.
-            let _ = tokio::time::timeout(Duration::from_secs(3), questions.publish()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), Box::pin(questions.publish())).await;
             return Err(error);
         }
     };
@@ -1256,4 +1293,36 @@ pub(super) async fn report_work(
         super::context_io::observe_delivery(&b, r, &c.original_runtime_command, work).await?;
     }
     Ok(ack.value.reply_state)
+}
+
+#[cfg(test)]
+mod future_size_tests {
+    use super::*;
+
+    #[test]
+    fn budget_run_top_level_future_stays_compact_on_stack() {
+        fn assert_compact<F: std::future::Future>(
+            _: fn(
+                OwnerResourceRegistry,
+                SharedBudgetAttemptCustody,
+                Launch,
+                Io,
+                SharedRuntimeDelivery,
+                u64,
+                Instant,
+                Instant,
+                watch::Receiver<bool>,
+                oneshot::Sender<Result<SharedExecutionProgress, NativeError>>,
+                crate::console::native::telemetry::OwnerTelemetry,
+            ) -> F,
+        ) {
+            let size = std::mem::size_of::<F>();
+            eprintln!("[future-sizes] budget_run::run={size}B");
+            assert!(
+                size < 2048,
+                "budget_run::run Future size {size}B exceeds 2048B budget"
+            );
+        }
+        assert_compact(run);
+    }
 }

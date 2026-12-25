@@ -81,6 +81,11 @@ with tempfile.TemporaryDirectory(
         if (args.source_root/'tools/package-guardian.py').is_file():
             guardian = app/'Contents/MacOS/hagency-guardian'
             assert guardian.is_file() and os.access(guardian, os.X_OK), f'Missing packaged guardian at {guardian}'
+        if (args.source_root/'tools/package-daemon.py').is_file():
+            daemon = app/'Contents/MacOS/hagency-daemon'
+            assert daemon.is_file() and os.access(daemon, os.X_OK), f'Missing packaged daemon at {daemon}'
+        pdf_viewer = app/'Contents/Resources/resources/pdf-preview/view.html'
+        assert pdf_viewer.is_file(), f'Missing packaged PDF preview assets at {pdf_viewer}'
         subprocess.run(['codesign','--verify','--deep','--strict',str(app)], check=True)
     elif sys.platform == 'win32':
         install = temporary/'installed'

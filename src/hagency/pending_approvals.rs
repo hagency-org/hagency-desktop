@@ -29,10 +29,11 @@ use ::hagency::native_owner::ManagementCommand;
 use makepad_widgets::*;
 use matrix_sdk::ruma::RoomId;
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock};
 
 /// Seconds between management polls. Requests expire after at most 120 s, so
 /// this leaves the owner well over a minute even when nothing else refreshes.
@@ -171,29 +172,123 @@ impl State {
 static ROW_COUNT: AtomicUsize = AtomicUsize::new(0);
 static DECISION_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// Immutable lock-free read projection published on every mutation of `STATE`.
+/// Readers on the UI thread borrow a thread-local cached `Arc<ReadSnapshot>` via a
+/// single `AtomicU64::load(Acquire)` — zero `Mutex::lock` calls on UI rendering & sorting.
+#[derive(Default)]
+struct ReadSnapshot {
+    identity: String,
+    rows: Vec<PendingApproval>,
+    /// `room_id` -> `event_id` -> index into `rows` (O(1), zero-alloc lookup).
+    by_event: HashMap<String, HashMap<String, usize>>,
+    /// `room_id` -> `thread_root` (when `thread_root != event_id`) -> index into `rows`.
+    by_thread_root: HashMap<String, HashMap<String, usize>>,
+    /// `room_id` -> indices into `rows` (in arrival order).
+    by_room: HashMap<String, Vec<usize>>,
+    decisions: HashMap<String, LocalDecision>,
+}
+
+impl ReadSnapshot {
+    fn from_state(state: &State) -> Self {
+        let mut by_event: HashMap<String, HashMap<String, usize>> = HashMap::new();
+        let mut by_thread_root: HashMap<String, HashMap<String, usize>> = HashMap::new();
+        let mut by_room: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, row) in state.rows.iter().enumerate() {
+            let room = row.room_id();
+            let event = row.event_id();
+            let root = row.thread_root();
+            by_room.entry(room.to_owned()).or_default().push(idx);
+            by_event
+                .entry(room.to_owned())
+                .or_default()
+                .entry(event.to_owned())
+                .or_insert(idx);
+            if !root.is_empty() && root != event {
+                by_thread_root
+                    .entry(room.to_owned())
+                    .or_default()
+                    .entry(root.to_owned())
+                    .or_insert(idx);
+            }
+        }
+        let decisions = state
+            .decisions
+            .iter()
+            .map(|(k, (decision, _))| (k.clone(), decision.clone()))
+            .collect();
+        Self {
+            identity: state.identity.clone(),
+            rows: state.rows.clone(),
+            by_event,
+            by_thread_root,
+            by_room,
+            decisions,
+        }
+    }
+}
+
+static SNAPSHOT_VERSION: AtomicU64 = AtomicU64::new(0);
+static SNAPSHOT_LATEST: LazyLock<RwLock<Arc<ReadSnapshot>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(ReadSnapshot::default())));
+
+thread_local! {
+    static LOCAL_SNAPSHOT: RefCell<(u64, Arc<ReadSnapshot>)> =
+        RefCell::new((0, Arc::new(ReadSnapshot::default())));
+}
+
+fn publish_snapshot(state: &State) {
+    let snapshot = Arc::new(ReadSnapshot::from_state(state));
+    *SNAPSHOT_LATEST.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+    SNAPSHOT_VERSION.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+fn with_snapshot<R>(f: impl FnOnce(&ReadSnapshot) -> R) -> R {
+    let version = SNAPSHOT_VERSION.load(Ordering::Acquire);
+    LOCAL_SNAPSHOT.with_borrow_mut(|(cached_ver, cached)| {
+        if *cached_ver != version {
+            *cached = Arc::clone(&*SNAPSHOT_LATEST.read().unwrap_or_else(|e| e.into_inner()));
+            *cached_ver = version;
+        }
+        f(cached)
+    })
+}
+
 struct TrackedState(Mutex<State>);
-struct StateGuard<'a>(MutexGuard<'a, State>);
+struct StateGuard<'a> {
+    guard: MutexGuard<'a, State>,
+    mutated: bool,
+}
 impl Deref for StateGuard<'_> {
     type Target = State;
-    fn deref(&self) -> &State { &self.0 }
+    fn deref(&self) -> &State { &self.guard }
 }
 impl DerefMut for StateGuard<'_> {
-    fn deref_mut(&mut self) -> &mut State { &mut self.0 }
+    fn deref_mut(&mut self) -> &mut State {
+        self.mutated = true;
+        &mut self.guard
+    }
 }
 impl Drop for StateGuard<'_> {
     fn drop(&mut self) {
-        let prev_rows = ROW_COUNT.swap(self.0.rows.len(), Ordering::Release);
-        DECISION_COUNT.store(self.0.decisions.len(), Ordering::Release);
-        if (prev_rows == 0) != self.0.rows.is_empty() {
-            invalidate_counts();
+        if self.mutated {
+            let prev_rows = ROW_COUNT.swap(self.guard.rows.len(), Ordering::Release);
+            DECISION_COUNT.store(self.guard.decisions.len(), Ordering::Release);
+            if (prev_rows == 0) != self.guard.rows.is_empty() {
+                invalidate_counts();
+            }
+            publish_snapshot(&self.guard);
         }
     }
 }
 impl TrackedState {
     fn lock(&self) -> Result<StateGuard<'_>, PoisonError<StateGuard<'_>>> {
         match self.0.lock() {
-            Ok(guard) => Ok(StateGuard(guard)),
-            Err(poisoned) => Err(PoisonError::new(StateGuard(poisoned.into_inner()))),
+            Ok(guard) => Ok(StateGuard { guard, mutated: false }),
+            Err(poisoned) => Err(PoisonError::new(StateGuard {
+                guard: poisoned.into_inner(),
+                mutated: false,
+            })),
         }
     }
 }
@@ -638,15 +733,20 @@ pub(crate) fn has_pending_in_scope(identity: &str, room: &str, thread: &str) -> 
         return false;
     }
     let now = now_ms();
-    STATE.lock().is_ok_and(|state| {
-        state.identity == identity
-            && state.rows.iter().any(|request| {
-                !request.is_local()
-                    && request.room_id() == room
-                    && (thread.is_empty() || request.thread_root() == thread)
-                    && !matches!(request.local, LocalDecision::Sent(_))
-                    && request.expires_at_ms().is_none_or(|expires| expires > now)
-            })
+    with_snapshot(|snap| {
+        if snap.identity != identity {
+            return false;
+        }
+        let Some(indices) = snap.by_room.get(room) else {
+            return false;
+        };
+        indices.iter().any(|&idx| {
+            let request = &snap.rows[idx];
+            !request.is_local()
+                && (thread.is_empty() || request.thread_root() == thread)
+                && !matches!(request.local, LocalDecision::Sent(_))
+                && request.expires_at_ms().is_none_or(|expires| expires > now)
+        })
     })
 }
 
@@ -655,7 +755,12 @@ pub fn local_decision(id: &str) -> LocalDecision {
     if DECISION_COUNT.load(Ordering::Acquire) == 0 {
         return LocalDecision::None;
     }
-    STATE.lock().map_or(LocalDecision::None, |s| s.local(id))
+    with_snapshot(|snap| {
+        snap.decisions
+            .get(id)
+            .cloned()
+            .unwrap_or(LocalDecision::None)
+    })
 }
 
 /// The button text (a catalog key) of a decision.
@@ -692,8 +797,7 @@ pub fn count_for_room(room: &RoomId) -> u64 {
         let epoch = COUNTS_EPOCH.load(Ordering::Acquire);
         let now = now_ms();
         if snapshot.epoch != epoch || now >= snapshot.until {
-            let Ok(state) = STATE.lock() else { return 0 };
-            snapshot.refresh(&state.rows, now, epoch);
+            with_snapshot(|snap| snapshot.refresh(&snap.rows, now, epoch));
         }
         snapshot.rooms.get(room.as_str()).copied().unwrap_or(0)
     })
@@ -722,10 +826,7 @@ pub fn room_counts_snapshot() -> RoomCountsSnapshot {
         let epoch = COUNTS_EPOCH.load(Ordering::Acquire);
         let now = now_ms();
         if snapshot.epoch != epoch || now >= snapshot.until {
-            let Ok(state) = STATE.lock() else {
-                return RoomCountsSnapshot(None);
-            };
-            snapshot.refresh(&state.rows, now, epoch);
+            with_snapshot(|snap| snapshot.refresh(&snap.rows, now, epoch));
         }
         if snapshot.rooms.is_empty() {
             RoomCountsSnapshot(None)
@@ -775,7 +876,7 @@ pub fn total() -> u64 {
         return 0;
     }
     let now = now_ms();
-    STATE.lock().map_or(0, |s| s.rows.iter().filter(|p| p.actionable(now)).count() as u64)
+    with_snapshot(|snap| snap.rows.iter().filter(|p| p.actionable(now)).count() as u64)
 }
 /// The request raised by the message `event_id` in `room`, if any. In the
 /// room timeline a thread's root message also carries its thread's requests,
@@ -784,20 +885,39 @@ pub fn for_event(room: &RoomId, event_id: &str, include_thread_root: bool) -> Op
     if ROW_COUNT.load(Ordering::Acquire) == 0 {
         return None;
     }
-    let state = STATE.lock().ok()?;
-    state
-        .rows
-        .iter()
-        .filter(|p| p.room_id() == room.as_str())
-        .find(|p| p.event_id() == event_id || (include_thread_root && p.thread_root() == event_id && p.thread_root() != p.event_id()))
-        .cloned()
+    with_snapshot(|snap| {
+        let room_str = room.as_str();
+        let direct = snap
+            .by_event
+            .get(room_str)
+            .and_then(|events| events.get(event_id))
+            .copied();
+        let threaded = if include_thread_root {
+            snap.by_thread_root
+                .get(room_str)
+                .and_then(|roots| roots.get(event_id))
+                .copied()
+        } else {
+            None
+        };
+        let idx = match (direct, threaded) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }?;
+        Some(snap.rows[idx].clone())
+    })
 }
 /// Every pending request in `room`, newest first.
 pub fn for_room(room: &RoomId) -> Vec<PendingApproval> {
     if ROW_COUNT.load(Ordering::Acquire) == 0 {
         return Vec::new();
     }
-    STATE.lock().map_or(Vec::new(), |s| s.rows.iter().filter(|p| p.room_id() == room.as_str()).cloned().collect())
+    with_snapshot(|snap| {
+        snap.by_room
+            .get(room.as_str())
+            .map(|indices| indices.iter().map(|&idx| snap.rows[idx].clone()).collect())
+            .unwrap_or_default()
+    })
 }
 pub fn forget_identity() {
     if let Ok(mut state) = STATE.lock() {
@@ -1252,6 +1372,67 @@ mod tests {
         assert!(!decide(&nameless, "approve_once"));
         record_for_test("local:p1", LocalDecision::Sent("deny".into()));
         assert!(!decide(&row, "approve_once"), "answered once is enough");
+        forget_identity();
+    }
+
+    #[test]
+    fn lock_free_snapshot_reads_do_not_block_on_state_mutex_and_bench_100k() {
+        let _turn = TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        forget_identity();
+        {
+            let mut state = STATE.lock().unwrap();
+            state.identity = "me".into();
+            state.rows = (0..32)
+                .map(|i| PendingApproval {
+                    row: row(&format!("sap_{i}"), "!bench:x", &format!("$ev_{i}"), true),
+                    local: LocalDecision::None,
+                })
+                .collect();
+        }
+        let room = RoomId::parse("!bench:x").unwrap();
+        // Hold `STATE` write lock while reading on the UI hot path: would deadlock if any
+        // read acquired `STATE.lock()`.
+        let _held = STATE.lock().unwrap();
+        assert_eq!(for_event(&room, "$ev_7", false).unwrap().id(), "sap_7");
+        assert!(for_event(&room, "$miss", true).is_none());
+        assert_eq!(count_for_room(&room), 32);
+        assert_eq!(room_counts_snapshot().count(&room), 32);
+        assert_eq!(total(), 32);
+        assert_eq!(local_decision("sap_7"), LocalDecision::None);
+
+        let start = std::time::Instant::now();
+        let mut hits = 0usize;
+        for i in 0..100_000usize {
+            if for_event(&room, if i % 10 == 0 { "$ev_7" } else { "$miss" }, true).is_some() {
+                hits += 1;
+            }
+        }
+        let lock_free_elapsed = start.elapsed();
+        assert_eq!(hits, 10_000);
+        drop(_held);
+
+        // Baseline comparison: legacy Mutex::lock + linear Vec scan over the same 32 rows.
+        let baseline_start = std::time::Instant::now();
+        let mut baseline_hits = 0usize;
+        for i in 0..100_000usize {
+            let ev = if i % 10 == 0 { "$ev_7" } else { "$miss" };
+            let found = STATE.lock().ok().and_then(|state| {
+                state
+                    .rows
+                    .iter()
+                    .filter(|p| p.room_id() == room.as_str())
+                    .find(|p| p.event_id() == ev || (p.thread_root() == ev && p.thread_root() != p.event_id()))
+                    .cloned()
+            });
+            if found.is_some() {
+                baseline_hits += 1;
+            }
+        }
+        let baseline_elapsed = baseline_start.elapsed();
+        assert_eq!(baseline_hits, 10_000);
+        eprintln!(
+            "pending_approvals 100k lookups (32 active rows): before(Mutex+linear)={baseline_elapsed:?} after(lock-free+O(1))={lock_free_elapsed:?}"
+        );
         forget_identity();
     }
 }

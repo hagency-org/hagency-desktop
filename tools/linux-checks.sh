@@ -88,6 +88,8 @@ lib-features)
     runtime_probe
     step feature-tests "$client" "${tests[@]}" --locked -p hagency \
         --features shared-budget-execution,resource-adoption --lib
+    step daemon-bin-check "$client" cargo rustc --locked -p hagency \
+        --features shared-budget-execution --bin hagency-daemon -- -D warnings
     step current-profile "$client" bash "$root/tools/check-current-profile.sh"
     ;;
 app)

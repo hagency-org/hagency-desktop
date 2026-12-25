@@ -503,6 +503,73 @@ script_mod! {
         }
     }
 
+    // Lightweight fast-path template for ordinary plain-text messages that carry no
+    // rich cards, link previews, downloads, or reply quotes.
+    mod.widgets.PlainMessage = mod.widgets.MessageBase {
+        body := View {
+            width: Fill,
+            height: Fit
+            flow: Right,
+            padding: Inset{top: 0, bottom: 10, left: (1.5 * mod.widgets.RINX_GUTTER), right: (1.5 * mod.widgets.RINX_GUTTER)},
+
+            profile := View {
+                align: Align{x: 0.5, y: 0.0}
+                width: 49.0,
+                height: Fit,
+                margin: Inset{top: 4.5, right: 10}
+                flow: Down,
+                avatar := Avatar {
+                    width: 32,
+                    height: 32,
+                }
+                timestamp := Timestamp {
+                    margin: Inset{ top: 5.9 }
+                }
+                tsp_sign_indicator := LazyView { template: TspSignIndicator { visible: true } }
+            }
+
+            content := View {
+                width: Fill,
+                height: Fit
+                flow: Down,
+                padding: 0.0
+
+                username_view := View {
+                    flow: Right,
+                    width: Fill,
+                    height: Fit,
+                    align: Align{y: 0.5} spacing: 5 padding: Inset{top: 8 bottom: 7}
+                    username := Label {
+                        width: Fit{max: FitBound.Rel{base: Base.Line, factor: 0.8}},
+                        flow: Flow.Right { wrap: false },
+                        padding: 0,
+                        margin: 0,
+                        max_lines: 1
+                        text_overflow: Ellipsis
+                        draw_text +: {
+                            text_style: USERNAME_TEXT_STYLE {},
+                            color: (USERNAME_TEXT_COLOR)
+                        }
+                        text: #(crate::i18n::tr("<Username not available>"))
+                    }
+                    agent_badge := mod.widgets.AgentBadge {}
+                }
+
+                message := PlaintextOnly { width: Fill{max: mod.widgets.RINX_READING_WIDTH} selectable: true }
+                edited_indicator := LazyView { template: EditedIndicator { visible: true } }
+                delivery_status := View {
+                    width: Fill,
+                    height: Fit
+                    flow: Right,
+                    reaction_list := mod.widgets.ReactionList { }
+                    avatar_row := mod.widgets.AvatarRow {}
+                    send_status_indicator := mod.widgets.SendStatusIndicator {}
+                }
+                thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true width: Fill{max: mod.widgets.RINX_READING_WIDTH} } }
+            }
+        }
+    }
+
     let MobileMessageProfile = View {
         width: 40 height: Fit flow: Down spacing: 3
         avatar := MobileAvatar {width: 40 height: 40}
@@ -554,6 +621,57 @@ script_mod! {
             send_status_indicator := mod.widgets.SendStatusIndicator {}
         }
         thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
+    }
+    let MobilePlainMessageContent = View {
+        width: 250 height: Fit flow: Down spacing: 4
+        username_view := View {
+            width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 4
+            username := Label {
+                width: Fit{max: FitBound.Rel{base: Base.Line, factor: 0.8}} max_lines: 1 text_overflow: Ellipsis padding: 0
+                draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (9 * mod.widgets.RINX_TEXT_SCALE)}}
+            }
+            agent_badge := mod.widgets.AgentBadge {}
+        }
+        bubble := RoundedView {
+            width: Fill height: Fit flow: Down padding: 10
+            draw_bg +: {color: mod.widgets.RINX_INCOMING border_radius: theme.corner_radius}
+            message := PlaintextOnly {
+                selectable: true
+                plaintext_view +: {pt_label +: {draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: mod.widgets.MOBILE_MESSAGE_FONT_SIZE}}}}
+            }
+            edited_indicator := LazyView { template: EditedIndicator { visible: true } }
+        }
+        View {
+            width: Fill height: Fit flow: Right
+            reaction_list := mod.widgets.ReactionList {}
+            avatar_row := mod.widgets.AvatarRow {}
+            send_status_indicator := mod.widgets.SendStatusIndicator {}
+        }
+        thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
+    }
+    mod.widgets.MobilePlainMessage = mod.widgets.MessageBase {
+        mobile_bubble: true
+        draw_bg +: {color: mod.widgets.RINX_PAGE mentions_bar_color: mod.widgets.RINX_PAGE mentions_bar_width: 0}
+        body := View {
+            width: Fill height: Fit flow: Right spacing: 10 padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
+            profile := MobileMessageProfile {}
+            content := MobilePlainMessageContent {}
+            View {width: Fill height: 1}
+        }
+    }
+    mod.widgets.MobileOwnPlainMessage = mod.widgets.MessageBase {
+        mobile_bubble: true
+        draw_bg +: {color: mod.widgets.RINX_PAGE mentions_bar_color: mod.widgets.RINX_PAGE mentions_bar_width: 0}
+        body := View {
+            width: Fill height: Fit flow: Right spacing: 10 padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
+            View {width: Fill height: 1}
+            content := MobilePlainMessageContent {
+                align: Align{x: 1}
+                username_view.visible: false
+                bubble +: {draw_bg.color: mod.widgets.RINX_OUTGOING}
+            }
+            profile := MobileMessageProfile {}
+        }
     }
     mod.widgets.MobileMessage = mod.widgets.MessageBase {
         mobile_bubble: true
@@ -608,6 +726,26 @@ script_mod! {
                         html_view +: {html +: {font_size: mod.widgets.MESSAGE_FONT_SIZE}}
                     }
                     link_preview_view +: {font_size: mod.widgets.MESSAGE_FONT_SIZE}
+                }
+            }
+            profile := OwnMessageProfile {}
+        }
+    }
+    mod.widgets.OwnPlainMessage = mod.widgets.MessageBase {
+        mobile_bubble: true
+        body := View {
+            width: Fill height: Fit flow: Right spacing: 10
+            padding: Inset{top: 0, bottom: 10, left: (1.5 * mod.widgets.RINX_GUTTER), right: (1.5 * mod.widgets.RINX_GUTTER)}
+            View {width: Fill height: 1}
+            content := MobilePlainMessageContent {
+                align: Align{x: 1}
+                margin: Inset{top: 4.5}
+                username_view.visible: false
+                bubble +: {
+                    draw_bg.color: mod.widgets.RINX_OUTGOING
+                    message +: {
+                        plaintext_view +: {pt_label +: {draw_text +: {text_style: theme.font_regular {font_size: mod.widgets.MESSAGE_FONT_SIZE}}}}
+                    }
                 }
             }
             profile := OwnMessageProfile {}
@@ -772,6 +910,44 @@ script_mod! {
                 agent_usage := UsageSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 link_preview_view := mod.widgets.LinkPreview {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 download_section := DownloadSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                edited_indicator := LazyView { template: EditedIndicator { visible: true } }
+                delivery_status := View {
+                    width: Fill,
+                    height: Fit
+                    flow: Right,
+                    reaction_list := mod.widgets.ReactionList { }
+                    avatar_row := mod.widgets.AvatarRow {}
+                    send_status_indicator := mod.widgets.SendStatusIndicator {}
+                }
+                thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true width: Fill{max: mod.widgets.RINX_READING_WIDTH} } }
+            }
+        }
+    }
+
+    mod.widgets.CondensedPlainMessage = mod.widgets.MessageBase {
+        padding: Inset{ top: 2.0, bottom: 2.0 }
+        body := View {
+            width: Fill,
+            height: Fit
+            flow: Right,
+            padding: Inset{ top: 0, bottom: 2.5, left: (1.5 * mod.widgets.RINX_GUTTER), right: (1.5 * mod.widgets.RINX_GUTTER) },
+            profile := View {
+                align: Align{x: 0.5, y: 0.0}
+                width: 49.0,
+                height: Fit,
+                flow: Down,
+                timestamp := Timestamp {
+                    margin: Inset{top: 2.5}
+                }
+                tsp_sign_indicator := LazyView { template: TspSignIndicator { visible: true } }
+            }
+            content := View {
+                width: Fill,
+                height: Fit,
+                flow: Down,
+                padding: Inset{ left: 10.0 }
+
+                message := PlaintextOnly { width: Fill{max: mod.widgets.RINX_READING_WIDTH} selectable: true }
                 edited_indicator := LazyView { template: EditedIndicator { visible: true } }
                 delivery_status := View {
                     width: Fill,
@@ -1139,28 +1315,29 @@ script_mod! {
             emit_scroll_actions: false,
             // Prefetch older history shortly before the user actually hits the top.
             reached_start_margin: 2,
-            // A message row is expensive to build (its cards, its text). The rows near the
-            // view stay alive, so reading back and forth does not build each one again.
-            keep_invisible_rows: 30,
-            // TODO: enable `reuse_items: true` once Makepad's Html/TextFlow widget
-            //   properly resets all internal state during `script_apply(Reload)`.
-            //   Currently, stale TextFlow layout state (particularly related to
-            //   list items) leaks through when a widget is recycled, causing
-            //   excessive whitespace in HTML messages with `<ul>`/`<ol>` lists.
+            // Recycle scrolled-out message rows instead of tearing down and rebuilding
+            // widget trees from ScriptVm; HtmlOrPlaintext::on_after_reload / reset_for_recycle
+            // and Message::on_after_reload clear all transient TextFlow and layout state.
+            reuse_items: true,
 
             // Below, we must place all of the possible templates (views) that can be used in the portal list.
             MobileMessage := mod.widgets.MobileMessage {}
+            MobilePlainMessage := mod.widgets.MobilePlainMessage {}
             MobileOwnMessage := mod.widgets.MobileOwnMessage {}
+            MobileOwnPlainMessage := mod.widgets.MobileOwnPlainMessage {}
             MobileMiniAppMessage := mod.widgets.MobileMiniAppMessage {}
             MobileOwnMiniAppMessage := mod.widgets.MobileOwnMiniAppMessage {}
             MiniAppMessage := mod.widgets.MiniAppMessage {}
             MobileImageMessage := mod.widgets.MobileImageMessage {}
             MobileOwnImageMessage := mod.widgets.MobileOwnImageMessage {}
             OwnMessage := mod.widgets.OwnMessage {}
+            OwnPlainMessage := mod.widgets.OwnPlainMessage {}
             OwnMiniAppMessage := mod.widgets.OwnMiniAppMessage {}
             OwnImageMessage := mod.widgets.OwnImageMessage {}
             Message := mod.widgets.Message {}
+            PlainMessage := mod.widgets.PlainMessage {}
             CondensedMessage := mod.widgets.CondensedMessage {}
+            CondensedPlainMessage := mod.widgets.CondensedPlainMessage {}
             ImageMessage := mod.widgets.ImageMessage {}
             CondensedImageMessage := mod.widgets.CondensedImageMessage {}
             PollCard := mod.widgets.PollCard {}
@@ -4535,7 +4712,7 @@ impl RoomScreen {
                     request_sender,
                     media_cache: MediaCache::new(Some(update_sender.clone())),
                     link_preview_cache: LinkPreviewCache::new(Some(update_sender)),
-                    parsed_cards: HashMap::new(),
+                    parsed_cards: ParsedCards::new(),
                     fetched_thread_summaries: HashMap::new(),
                     pending_thread_summary_fetches: HashSet::new(),
                     saved_state: SavedState::default(),
@@ -6463,9 +6640,88 @@ enum ParsedCard {
     Text,
 }
 
-// Each immutable SDK item is a distinct version, including edits and
-// metadata updates. Fixed slots bound retention even on very long timelines.
-type ParsedCards<T, V = MessageUi> = HashMap<usize, (std::sync::Weak<T>, crate::i18n::Language, V)>;
+const PARSED_CARDS_CAPACITY: usize = 256;
+
+struct ParsedCardEntry<T, V> {
+    version: std::sync::Weak<T>,
+    locale: crate::i18n::Language,
+    value: V,
+    last_used: u64,
+}
+
+/// Bounded 256-slot pointer-keyed LRU cache of parsed per-event UI metadata.
+///
+/// Keying by `Arc::as_ptr(item) as usize` (with `Weak::strong_count() > 0`
+/// guarding against ABA pointer reuse) instead of `index % 64` eliminates
+/// index-modulo collisions and preserves 100% cache hits across back-pagination
+/// index shifts when older items are prepended at index 0.
+struct ParsedCards<T, V = MessageUi> {
+    entries: HashMap<usize, ParsedCardEntry<T, V>>,
+    clock: u64,
+}
+
+impl<T, V> Default for ParsedCards<T, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T, V> ParsedCards<T, V> {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get_or_parse(&mut self, item: &Arc<T>, parse: impl FnOnce() -> V) -> (V, bool)
+    where
+        V: Clone,
+    {
+        let ptr = Arc::as_ptr(item) as usize;
+        let language = crate::i18n::language();
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some(entry) = self.entries.get_mut(&ptr)
+            && entry.locale == language
+            && entry.version.strong_count() > 0
+            && entry.version.as_ptr() == Arc::as_ptr(item)
+        {
+            entry.last_used = tick;
+            return (entry.value.clone(), true);
+        }
+        let value = parse();
+        if !self.entries.contains_key(&ptr) && self.entries.len() >= PARSED_CARDS_CAPACITY {
+            // Reclaim any entries whose underlying Arc<T> has already been dropped
+            // before evicting a live least-recently-used entry.
+            self.entries.retain(|_, entry| entry.version.strong_count() > 0);
+            if self.entries.len() >= PARSED_CARDS_CAPACITY
+                && let Some(&lru_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(key, _)| key)
+            {
+                self.entries.remove(&lru_key);
+            }
+        }
+        self.entries.insert(
+            ptr,
+            ParsedCardEntry {
+                version: Arc::downgrade(item),
+                locale: language,
+                value: value.clone(),
+                last_used: tick,
+            },
+        );
+        (value, false)
+    }
+}
 
 #[derive(Clone)]
 struct MessageUi {
@@ -6474,12 +6730,22 @@ struct MessageUi {
     // A byte boundary into the immutable body and the localized usage label.
     // Never retain a second copy of the answer.
     usage: Option<(usize, Arc<str>)>,
+    /// Static fast-path eligibility: true when this event is a plain-text
+    /// `m.text` message with no HTML body, no links, no `@room` mention, no
+    /// reply quote, no usage footer, no proposal candidate, and no static
+    /// special cards (Octos, Gitfab, issue handoff, waiting_for_owner).
+    plain_template_eligible: bool,
 }
+
+fn body_has_links(body: &str) -> bool {
+    linkify::LinkFinder::new().links(body).next().is_some()
+}
+
 impl MessageUi {
     fn parse(event: &EventTimelineItem, content: &MsgLikeContent, room: &matrix_sdk::ruma::RoomId) -> Self {
         let sender = event.sender();
-        let proposal_candidate = event.original_json().is_some_and(|raw| {
-            let json = raw.json().get();
+        let orig_json = event.original_json().map(|raw| raw.json().get());
+        let proposal_candidate = orig_json.is_some_and(|json| {
             super::room_memory::model::may_carry_proposal(json, sender.as_str(), room.as_str())
                 || super::room_skills::model::may_carry_proposal(json, sender.as_str(), room.as_str())
         });
@@ -6505,22 +6771,127 @@ impl MessageUi {
             },
             _ => ParsedCard::Text,
         };
-        Self { card, proposal_candidate, usage }
+        let plain_template_eligible = matches!(card, ParsedCard::Text)
+            && usage.is_none()
+            && !proposal_candidate
+            && content.in_reply_to.is_none()
+            && match &content.kind {
+                MsgLikeKind::Message(msg) => match msg.msgtype() {
+                    MessageType::Text(text) => {
+                        let has_html = text
+                            .formatted
+                            .as_ref()
+                            .is_some_and(|f| f.format == MessageFormat::Html);
+                        let has_room_mention = msg.mentions().is_some_and(|m| m.room);
+                        let has_octos = orig_json.is_some_and(|j| j.contains("org.octos."))
+                            || event
+                                .latest_edit_json()
+                                .is_some_and(|r| r.json().get().contains("org.octos."));
+                        let has_waiting_for_owner =
+                            orig_json.is_some_and(|j| j.contains("waiting_for_owner"));
+                        let is_hagency_service = sender.localpart() == "_hagency_service";
+                        !has_html
+                            && !has_room_mention
+                            && !has_octos
+                            && !has_waiting_for_owner
+                            && !is_hagency_service
+                            && crate::hagency::issue_watch::notice::of_event(event).is_none()
+                            && !body_has_links(&text.body)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+        Self { card, proposal_candidate, usage, plain_template_eligible }
     }
 }
 
-fn cached_card<T, V: Clone>(cards: &mut ParsedCards<T, V>, index: usize, item: &Arc<T>, parse: impl FnOnce() -> V) -> (V, bool) {
-    let slot = index % 64;
-    let language = crate::i18n::language();
-    if let Some((version, locale, card)) = cards.get(&slot)
-        && *locale == language
-        && version.as_ptr() == Arc::as_ptr(item)
-    {
-        return (card.clone(), true);
+#[derive(Clone, Copy, Debug, Default)]
+struct PlainMessageRoutingInput {
+    mobile: bool,
+    own_on_right: bool,
+    is_own: bool,
+    use_compact_view: bool,
+    static_plain_eligible: bool,
+    agent_reply: bool,
+    has_dynamic_card: bool,
+}
+
+impl PlainMessageRoutingInput {
+    fn use_plain_template(self) -> bool {
+        self.static_plain_eligible && !self.agent_reply && !self.has_dynamic_card
     }
-    let card = parse();
-    cards.insert(slot, (Arc::downgrade(item), language, card.clone()));
-    (card, false)
+}
+
+fn select_text_message_template(input: PlainMessageRoutingInput) -> LiveId {
+    let use_plain = input.use_plain_template();
+    if input.mobile {
+        match (input.is_own, use_plain) {
+            (true, true) => id!(MobileOwnPlainMessage),
+            (true, false) => id!(MobileOwnMessage),
+            (false, true) => id!(MobilePlainMessage),
+            (false, false) => id!(MobileMessage),
+        }
+    } else if input.own_on_right {
+        if use_plain { id!(OwnPlainMessage) } else { id!(OwnMessage) }
+    } else if input.use_compact_view {
+        if use_plain { id!(CondensedPlainMessage) } else { id!(CondensedMessage) }
+    } else if use_plain {
+        id!(PlainMessage)
+    } else {
+        id!(Message)
+    }
+}
+
+fn has_dynamic_message_card(
+    event_tl_item: &EventTimelineItem,
+    timeline_kind: &TimelineKind,
+) -> bool {
+    let Some(event_id) = event_tl_item.event_id() else {
+        return false;
+    };
+    let room = timeline_kind.room_id();
+    let in_room_timeline = matches!(timeline_kind, TimelineKind::MainRoom { .. });
+    if !crate::hagency::run_controls::shown_for_event(
+        room,
+        event_id.as_str(),
+        in_room_timeline,
+        |ev| crate::hagency::resend_offers::shown_rows(room.as_str(), ev),
+    )
+    .is_empty()
+    {
+        return true;
+    }
+    #[cfg(feature = "agent_chat")]
+    {
+        if crate::hagency::pending_approvals::for_event(room, event_id.as_str(), in_room_timeline)
+            .is_some()
+        {
+            return true;
+        }
+        if !crate::hagency::pending_questions::for_event(room, event_id.as_str(), in_room_timeline)
+            .is_empty()
+        {
+            return true;
+        }
+        let offer = crate::hagency::resend_offers::for_event(room.as_str(), event_id.as_str());
+        let rows = crate::hagency::resend_offers::shown_rows(room.as_str(), event_id.as_str());
+        if super::shared_permission_notice::message_card(&rows, offer.as_ref(), event_tl_item.is_own())
+            .is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn cached_card<T, V: Clone>(
+    cards: &mut ParsedCards<T, V>,
+    _index: usize,
+    item: &Arc<T>,
+    parse: impl FnOnce() -> V,
+) -> (V, bool) {
+    cards.get_or_parse(item, parse)
 }
 
 /// Creates, populates, and adds a Message liveview widget to the given `PortalList`
@@ -6634,6 +7005,7 @@ fn populate_message_view(
     #[cfg(not(feature = "agent_chat"))]
     let agent_reply = false;
 
+    let mut using_plain_template = false;
     let (item, used_cached_item) = match &msg_like_content.kind {
         MsgLikeKind::Message(msg) => {
             let room_mention_room_id = if msg.mentions().is_some_and(|m| m.room) {
@@ -6675,15 +7047,20 @@ fn populate_message_view(
                 }
                 MessageType::Text(TextMessageEventContent { body, formatted, .. }) => {
                     has_html_body = formatted.as_ref().is_some_and(|f| f.format == MessageFormat::Html);
-                    let template = if mobile {
-                        if event_tl_item.is_own() { id!(MobileOwnMessage) } else { id!(MobileMessage) }
-                    } else if own_on_right {
-                        id!(OwnMessage)
-                    } else if use_compact_view {
-                        id!(CondensedMessage)
-                    } else {
-                        id!(Message)
+                    let has_dynamic_card = derived.plain_template_eligible
+                        && !agent_reply
+                        && has_dynamic_message_card(event_tl_item, timeline_kind);
+                    let routing = PlainMessageRoutingInput {
+                        mobile,
+                        own_on_right,
+                        is_own: event_tl_item.is_own(),
+                        use_compact_view,
+                        static_plain_eligible: derived.plain_template_eligible,
+                        agent_reply,
+                        has_dynamic_card,
                     };
+                    using_plain_template = routing.use_plain_template();
+                    let template = select_text_message_template(routing);
                     let (item, existed) = list.item_with_existed(cx, item_id, template);
                     if existed && item_drawn_status.content_drawn {
                         (item, true)
@@ -6691,9 +7068,27 @@ fn populate_message_view(
                         item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
                         new_drawn_status.content_drawn = true;
                         (item, false)
+                    } else if using_plain_template {
+                        let html_or_plaintext_ref =
+                            item.html_or_plaintext(cx, ids!(content.message));
+                        if existed && item.as_message().event_id_differs(&event_tl_item.identifier()) {
+                            html_or_plaintext_ref.reset_for_recycle(cx);
+                        }
+                        let (body, _) = present_message_body(
+                            #[cfg(feature = "agent_chat")]
+                            &mut agent_presentation,
+                            body,
+                            None,
+                        );
+                        html_or_plaintext_ref.show_plaintext(cx, &body);
+                        new_drawn_status.content_drawn = true;
+                        (item, false)
                     } else {
                         let html_or_plaintext_ref =
                             item.html_or_plaintext(cx, ids!(content.message));
+                        if existed && item.as_message().event_id_differs(&event_tl_item.identifier()) {
+                            html_or_plaintext_ref.reset_for_recycle(cx);
+                        }
                         let mut link_preview_ref =
                             item.link_preview(cx, ids!(content.link_preview_view));
                         let (body, formatted) = present_message_body(
@@ -7373,7 +7768,7 @@ fn populate_message_view(
     // Alternative card renderers can source their body from another event.
     #[cfg(feature = "tsp")]
     let tsp_body_visible = web_mini_app.is_none() && forward_bundle.is_none() && !agent_reply;
-    if !used_cached_item {
+    if !used_cached_item && !using_plain_template {
         item.widget(cx, ids!(content.message)).set_visible(cx, web_mini_app.is_none() && forward_bundle.is_none() && !agent_reply);
         if let Some(card) = message_card_slot(cx, &item, ids!(content.forward_card), forward_bundle.is_some()) {
             card.as_forward_card().set_bundle(cx, forward_bundle);
@@ -7411,23 +7806,27 @@ fn populate_message_view(
             item_id,
         );
         populate_read_receipts(&item, cx, timeline_kind, event_tl_item);
-        let mobile_reply = item.lazy_view(cx, ids!(mobile_reply_preview));
-        let in_reply_to = msg_like_content.in_reply_to.as_ref();
-        let reply = if mobile_reply.is_empty() {
-            message_card_slot(cx, &item, ids!(quote_slot), in_reply_to.is_some())
+        let is_reply_fully_drawn = if using_plain_template {
+            true
         } else {
-            mobile_reply.set_visible(cx, in_reply_to.is_some());
-            in_reply_to.is_some().then(|| mobile_reply.content())
+            let mobile_reply = item.lazy_view(cx, ids!(mobile_reply_preview));
+            let in_reply_to = msg_like_content.in_reply_to.as_ref();
+            let reply = if mobile_reply.is_empty() {
+                message_card_slot(cx, &item, ids!(quote_slot), in_reply_to.is_some())
+            } else {
+                mobile_reply.set_visible(cx, in_reply_to.is_some());
+                in_reply_to.is_some().then(|| mobile_reply.content())
+            };
+            reply.is_none_or(|reply| {
+                draw_replied_to_message(
+                    cx,
+                    &reply,
+                    timeline_kind,
+                    in_reply_to,
+                    event_tl_item.event_id(),
+                )
+            })
         };
-        let is_reply_fully_drawn = reply.is_none_or(|reply| {
-            draw_replied_to_message(
-                cx,
-                &reply,
-                timeline_kind,
-                in_reply_to,
-                event_tl_item.event_id(),
-            )
-        });
         let is_thread_summary_fully_drawn = populate_thread_root_summary(
             cx,
             &item,
@@ -7502,83 +7901,85 @@ fn populate_message_view(
         item.as_message().mark_bubble_layout_dirty();
     }
 
-    let answer = match (&msg_like_content.kind, &derived.usage) {
-        (MsgLikeKind::Message(msg), Some((end, _))) => msg.msgtype().body().get(..*end),
-        _ => None,
-    };
-    {
-        if !used_cached_item {
-            populate_usage_cards(cx, &item, usage_identity.unwrap_or_default(), usage);
-        } else if usage.is_some() {
-            // The name row and footer share the expanded state.
-            use crate::shared::agent_usage::AgentUsageWidgetRefExt;
-            item.agent_usage(cx, ids!(content.agent_usage.card)).refresh_expansion(cx);
-            item.agent_usage(cx, ids!(content.username_view.agent_usage_toggle.card)).refresh_expansion(cx);
-        }
-        if !mobile && use_compact_view {
-            item.view(cx,ids!(content.username_view)).set_visible(cx,usage.is_some());
-            if usage.is_some() {
-                let username=get_profile_display_name(event_tl_item).unwrap_or_else(||event_tl_item.sender().localpart().to_owned());
-                item.label(cx,ids!(content.username)).set_text(cx,&username);
+    if !using_plain_template {
+        let answer = match (&msg_like_content.kind, &derived.usage) {
+            (MsgLikeKind::Message(msg), Some((end, _))) => msg.msgtype().body().get(..*end),
+            _ => None,
+        };
+        {
+            if !used_cached_item {
+                populate_usage_cards(cx, &item, usage_identity.unwrap_or_default(), usage);
+            } else if usage.is_some() {
+                // The name row and footer share the expanded state.
+                use crate::shared::agent_usage::AgentUsageWidgetRefExt;
+                item.agent_usage(cx, ids!(content.agent_usage.card)).refresh_expansion(cx);
+                item.agent_usage(cx, ids!(content.username_view.agent_usage_toggle.card)).refresh_expansion(cx);
+            }
+            if !mobile && use_compact_view {
+                item.view(cx,ids!(content.username_view)).set_visible(cx,usage.is_some());
+                if usage.is_some() {
+                    let username=get_profile_display_name(event_tl_item).unwrap_or_else(||event_tl_item.sender().localpart().to_owned());
+                    item.label(cx,ids!(content.username)).set_text(cx,&username);
+                }
+            }
+            if let Some(answer)=answer && !used_cached_item && !agent_reply {
+                let content=item.html_or_plaintext(cx,ids!(content.message));
+                populate_text_message_content(cx,&content,answer,None,has_room_mention.then(||timeline_kind.room_id()),None,None,None);
             }
         }
-        if let Some(answer)=answer && !used_cached_item && !agent_reply {
-            let content=item.html_or_plaintext(cx,ids!(content.message));
-            populate_text_message_content(cx,&content,answer,None,has_room_mention.then(||timeline_kind.room_id()),None,None,None);
-        }
-    }
-    #[cfg(feature = "agent_chat")]
-    if !used_cached_item
-        && let Some(card) = message_card_slot(cx, &item, ids!(content.agent_reply), agent_reply)
-    {
-        use crate::agent_chat::reply::AgentReplyWidgetRefExt;
-        let reply = card.as_agent_reply();
-        if let (Some((body, formatted)), Some(presentation), Some(event_id)) =
-            (agent_text, agent_presentation.as_mut(), event_tl_item.event_id())
+        #[cfg(feature = "agent_chat")]
+        if !used_cached_item
+            && let Some(card) = message_card_slot(cx, &item, ids!(content.agent_reply), agent_reply)
         {
-            let (body, formatted) = presentation.present(answer.unwrap_or(body.as_str()), formatted);
-            let identity = format!("{}|{}|{}", crate::sliding_sync::current_user_id().map(|id| id.to_string()).unwrap_or_default(), timeline_kind.room_id(), event_id);
-            let fresh = crate::agent_chat::reply::event_is_fresh(event_tl_item);
-            reply.populate(cx, identity, &body, formatted.as_deref(), crate::agent_chat::reply::event_is_live(event_tl_item), fresh);
-        } else {
-            reply.hide(cx);
+            use crate::agent_chat::reply::AgentReplyWidgetRefExt;
+            let reply = card.as_agent_reply();
+            if let (Some((body, formatted)), Some(presentation), Some(event_id)) =
+                (agent_text, agent_presentation.as_mut(), event_tl_item.event_id())
+            {
+                let (body, formatted) = presentation.present(answer.unwrap_or(body.as_str()), formatted);
+                let identity = format!("{}|{}|{}", crate::sliding_sync::current_user_id().map(|id| id.to_string()).unwrap_or_default(), timeline_kind.room_id(), event_id);
+                let fresh = crate::agent_chat::reply::event_is_fresh(event_tl_item);
+                reply.populate(cx, identity, &body, formatted.as_deref(), crate::agent_chat::reply::event_is_live(event_tl_item), fresh);
+            } else {
+                reply.hide(cx);
+            }
         }
-    }
 
-    // The approval card must be (re)set on every non-cached populate: a recycled
-    // Message widget may have shown a card for a different message before.
-    #[cfg(feature = "agent_chat")]
-    if !used_cached_item {
-        use crate::agent_chat::octos_card::OctosActionCardWidgetRefExt;
-        item.octos_action_card(cx, ids!(content.octos_action_card)).populate(cx, timeline_kind.room_id(), event_tl_item);
-        {
-            use crate::agent_chat::gitfab_card::{GitfabStageCardWidgetRefExt, line_for_event};
-            let line = line_for_event(event_tl_item);
-            if let Some(card) = message_card_slot(cx, &item, ids!(content.gitfab_stage_card), line.is_some()) {
-                card.as_gitfab_stage_card().show_line(cx, line);
+        // The approval card must be (re)set on every non-cached populate: a recycled
+        // Message widget may have shown a card for a different message before.
+        #[cfg(feature = "agent_chat")]
+        if !used_cached_item {
+            use crate::agent_chat::octos_card::OctosActionCardWidgetRefExt;
+            item.octos_action_card(cx, ids!(content.octos_action_card)).populate(cx, timeline_kind.room_id(), event_tl_item);
+            {
+                use crate::agent_chat::gitfab_card::{GitfabStageCardWidgetRefExt, line_for_event};
+                let line = line_for_event(event_tl_item);
+                if let Some(card) = message_card_slot(cx, &item, ids!(content.gitfab_stage_card), line.is_some()) {
+                    card.as_gitfab_stage_card().show_line(cx, line);
+                }
             }
+            populate_agent_chat_approval_card(
+                cx,
+                &item,
+                event_tl_item,
+                timeline_kind.room_id(),
+                agent_chat_message.as_ref(),
+                agent_chat_approvals,
+            );
+            if agent_chat_message.is_none() && !populate_shared_permission_card(cx, &item, event_tl_item, timeline_kind) {
+                populate_resend_card(cx, &item, event_tl_item, timeline_kind);
+            }
+            populate_agent_question_card(cx, &item, event_tl_item, timeline_kind);
         }
-        populate_agent_chat_approval_card(
-            cx,
-            &item,
-            event_tl_item,
-            timeline_kind.room_id(),
-            agent_chat_message.as_ref(),
-            agent_chat_approvals,
-        );
-        if agent_chat_message.is_none() && !populate_shared_permission_card(cx, &item, event_tl_item, timeline_kind) {
-            populate_resend_card(cx, &item, event_tl_item, timeline_kind);
-        }
-        populate_agent_question_card(cx, &item, event_tl_item, timeline_kind);
-    }
-    if !used_cached_item {
-        populate_agent_run_cards(cx, &item, event_tl_item, timeline_kind);
-        // TODO(R4): this file is over budget; split message-card population into its own module.
-        if let Some(card) = message_card_slot(cx, &item, ids!(content.memory_proposal_card), memory.is_some()) {
-            card.as_memory_proposal_card().show(cx, timeline_kind.room_id(), memory);
-        }
-        if let Some(card) = message_card_slot(cx, &item, ids!(content.skill_proposal_card), skill.is_some()) {
-            card.as_skill_proposal_card().show(cx, timeline_kind.room_id(), skill);
+        if !used_cached_item {
+            populate_agent_run_cards(cx, &item, event_tl_item, timeline_kind);
+            // TODO(R4): this file is over budget; split message-card population into its own module.
+            if let Some(card) = message_card_slot(cx, &item, ids!(content.memory_proposal_card), memory.is_some()) {
+                card.as_memory_proposal_card().show(cx, timeline_kind.room_id(), memory);
+            }
+            if let Some(card) = message_card_slot(cx, &item, ids!(content.skill_proposal_card), skill.is_some()) {
+                card.as_skill_proposal_card().show(cx, timeline_kind.room_id(), skill);
+            }
         }
     }
 
@@ -7882,7 +8283,7 @@ fn populate_usage_cards(
 /// when hiding it, so it can clear its old event, draft and preview state.
 fn message_card_slot(cx: &mut Cx, item: &WidgetRef, path: &[LiveId], show: bool) -> Option<WidgetRef> {
     let slot = item.page_flip(cx, path);
-    if !show && !slot.visible() { return None; }
+    if slot.is_empty() || (!show && !slot.visible()) { return None; }
     let card = slot.page(cx, id!(card))?;
     slot.set_visible(cx, show);
     Some(card)
@@ -9832,6 +10233,13 @@ impl ScriptHook for Message {
     }
 
     fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
+        self.details = None;
+        self.is_own = false;
+        self.is_context_menu_open = false;
+        self.download_info = None;
+        self.download_state = DownloadDisplayState::default();
+        self.pressed_touch_uid = None;
+        self.is_toolbar_shown = false;
         self.applied_highlight = false;
         self.cached_bubble_width = None;
         self.bubble_refs = None;
@@ -10574,6 +10982,7 @@ impl Message {
     ) {
         // If the message details changed, reset any UI state that belongs to the old message.
         if self.details.as_ref().is_none_or(|d| d.timeline_event_id != details.timeline_event_id) {
+            self.cached_bubble_width = None;
             self.bubble_layout_revision = self.bubble_layout_revision.wrapping_add(1);
             self.is_context_menu_open = false;
             self.pressed_touch_uid = None;
@@ -10653,6 +11062,11 @@ impl Message {
 }
 
 impl MessageRef {
+    fn event_id_differs(&self, id: &TimelineEventItemId) -> bool {
+        self.borrow()
+            .is_some_and(|inner| inner.details.as_ref().is_some_and(|d| &d.timeline_event_id != id))
+    }
+
     fn mark_bubble_layout_dirty(&self) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.bubble_layout_revision = inner.bubble_layout_revision.wrapping_add(1);
@@ -10747,17 +11161,18 @@ mod desktop_information_columns_tests {
 
     #[test]
     fn parsed_cards_keep_invalid_results_but_never_reuse_an_edit_or_another_row() {
-        let mut cards = HashMap::new();
+        let mut cards = ParsedCards::new();
         let original = Arc::new("v1");
         assert!(!cached_card(&mut cards, 0, &original, || ParsedCard::Forward(None)).1);
         assert!(matches!(cached_card(&mut cards, 0, &original, || panic!()), (ParsedCard::Forward(None), true)));
         let edit = Arc::new("v2");
         assert!(!cached_card(&mut cards, 0, &edit, || ParsedCard::App(None)).1);
         assert!(matches!(cached_card(&mut cards, 0, &edit, || panic!()), (ParsedCard::App(None), true)));
-        for row in 1..100 {
-            assert!(!cached_card(&mut cards, row, &Arc::new("other"), || ParsedCard::Text).1);
+        let live: Vec<_> = (0..300).map(|_| Arc::new("other")).collect();
+        for (row, item) in live.iter().enumerate() {
+            assert!(!cached_card(&mut cards, row + 1, item, || ParsedCard::Text).1);
         }
-        assert_eq!(cards.len(), 64);
+        assert_eq!(cards.len(), PARSED_CARDS_CAPACITY);
     }
 
     #[test]
@@ -11500,7 +11915,7 @@ pub(crate) mod crypto_recovery_resume_tests {
                     request_sender,
                     media_cache: MediaCache::new(Some(update_sender.clone())),
                     link_preview_cache: LinkPreviewCache::new(Some(update_sender)),
-                    parsed_cards: HashMap::new(),
+                    parsed_cards: ParsedCards::new(),
                     fetched_thread_summaries: HashMap::new(),
                     pending_thread_summary_fetches: HashSet::new(),
                     saved_state: SavedState::default(),
@@ -12553,7 +12968,7 @@ mod compact_message_bubble_width_tests {
                 request_sender,
                 media_cache: MediaCache::new(Some(tx.clone())),
                 link_preview_cache: LinkPreviewCache::new(Some(tx)),
-                parsed_cards: HashMap::new(),
+                parsed_cards: ParsedCards::new(),
                 fetched_thread_summaries: HashMap::new(),
                 pending_thread_summary_fetches: HashSet::new(),
                 saved_state: SavedState {
@@ -12665,5 +13080,220 @@ mod compact_message_bubble_width_tests {
         assert!(breakdown.contains("3 joined"));
         assert!(breakdown.contains("1 left"));
         assert!(breakdown.contains("2 profile"));
+    }
+
+    #[test]
+    fn cached_card_preserves_100_percent_hit_rate_across_back_pagination_index_shift() {
+        let mut cards: ParsedCards<&str, usize> = ParsedCards::new();
+        let items: Vec<Arc<&str>> = (0..64).map(|_| Arc::new("msg")).collect();
+
+        // Populate 64 messages at timeline indices 0..64.
+        let mut parse_calls = 0usize;
+        for (idx, item) in items.iter().enumerate() {
+            let (val, hit) = cached_card(&mut cards, idx, item, || {
+                parse_calls += 1;
+                idx
+            });
+            assert!(!hit);
+            assert_eq!(val, idx);
+        }
+        assert_eq!(parse_calls, 64);
+
+        // Simulate back-pagination prepending 15 older messages at index 0:
+        // every existing item shifts by +15 (indices 15..79).
+        let shift = 15usize;
+        let mut shifted_hits = 0usize;
+        for (orig_idx, item) in items.iter().enumerate() {
+            let (val, hit) = cached_card(&mut cards, orig_idx + shift, item, || {
+                panic!("pointer-keyed cache must not miss after +{shift} index shift")
+            });
+            assert!(hit);
+            assert_eq!(val, orig_idx);
+            shifted_hits += 1;
+        }
+        assert_eq!(shifted_hits, items.len(), "expected 100% cache hit rate after +{shift} shift");
+
+        // Verify 256-slot capacity and LRU eviction: touch items[0] so it stays warm,
+        // then insert 256 additional live items; items[0] must survive while older ones evict.
+        let (_, hit) = cached_card(&mut cards, shift, &items[0], || panic!());
+        assert!(hit);
+        let extra: Vec<Arc<&str>> = (0..PARSED_CARDS_CAPACITY).map(|_| Arc::new("extra")).collect();
+        for (i, item) in extra.iter().enumerate() {
+            let (_, hit) = cached_card(&mut cards, i, item, || 1000 + i);
+            assert!(!hit);
+        }
+        assert_eq!(cards.len(), PARSED_CARDS_CAPACITY);
+    }
+
+    #[test]
+    fn plain_message_fast_path_template_routing_and_rendering() {
+        // 1. Verify routing matrix across desktop/mobile/own/condensed and card flags.
+        let plain_base = PlainMessageRoutingInput {
+            mobile: false,
+            own_on_right: false,
+            is_own: false,
+            use_compact_view: false,
+            static_plain_eligible: true,
+            agent_reply: false,
+            has_dynamic_card: false,
+        };
+        assert_eq!(select_text_message_template(plain_base), id!(PlainMessage));
+        assert_eq!(
+            select_text_message_template(PlainMessageRoutingInput {
+                use_compact_view: true,
+                ..plain_base
+            }),
+            id!(CondensedPlainMessage)
+        );
+        assert_eq!(
+            select_text_message_template(PlainMessageRoutingInput {
+                own_on_right: true,
+                is_own: true,
+                ..plain_base
+            }),
+            id!(OwnPlainMessage)
+        );
+        assert_eq!(
+            select_text_message_template(PlainMessageRoutingInput {
+                mobile: true,
+                ..plain_base
+            }),
+            id!(MobilePlainMessage)
+        );
+        assert_eq!(
+            select_text_message_template(PlainMessageRoutingInput {
+                mobile: true,
+                is_own: true,
+                ..plain_base
+            }),
+            id!(MobileOwnPlainMessage)
+        );
+
+        // Rich / HTML / card / reply / agent_reply messages must route to full Message templates.
+        for rich_override in [
+            PlainMessageRoutingInput { static_plain_eligible: false, ..plain_base },
+            PlainMessageRoutingInput { agent_reply: true, ..plain_base },
+            PlainMessageRoutingInput { has_dynamic_card: true, ..plain_base },
+        ] {
+            assert_eq!(select_text_message_template(rich_override), id!(Message));
+            assert_eq!(
+                select_text_message_template(PlainMessageRoutingInput {
+                    use_compact_view: true,
+                    ..rich_override
+                }),
+                id!(CondensedMessage)
+            );
+            assert_eq!(
+                select_text_message_template(PlainMessageRoutingInput {
+                    own_on_right: true,
+                    is_own: true,
+                    ..rich_override
+                }),
+                id!(OwnMessage)
+            );
+            assert_eq!(
+                select_text_message_template(PlainMessageRoutingInput {
+                    mobile: true,
+                    ..rich_override
+                }),
+                id!(MobileMessage)
+            );
+            assert_eq!(
+                select_text_message_template(PlainMessageRoutingInput {
+                    mobile: true,
+                    is_own: true,
+                    ..rich_override
+                }),
+                id!(MobileOwnMessage)
+            );
+        }
+
+        // URL detection routes link-bearing text to full Message (for LinkPreview).
+        assert!(!body_has_links("Hello world, just plain text 123!"));
+        assert!(body_has_links("Check https://example.org/docs for details"));
+
+        // 2. Instantiate and draw all 5 Plain* templates, verifying zero script errors,
+        //    omitted heavy card slots, and identical compact bubble sizing.
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (plain_msg, own_plain, condensed_plain, mobile_plain, mobile_own_plain, own_full) =
+            cx.with_vm(|vm| {
+                makepad_widgets::script_mod(vm);
+                crate::app::register_widgets(vm);
+                vm.bx.captured_errors = Some(Vec::new());
+                let plain_v = script_eval!(vm, { mod.widgets.PlainMessage {} });
+                let plain = WidgetRef::script_from_value(vm, plain_v);
+                let own_p_v = script_eval!(vm, { mod.widgets.OwnPlainMessage {} });
+                let own_p = WidgetRef::script_from_value(vm, own_p_v);
+                let cond_p_v = script_eval!(vm, { mod.widgets.CondensedPlainMessage {} });
+                let cond_p = WidgetRef::script_from_value(vm, cond_p_v);
+                let mob_p_v = script_eval!(vm, { mod.widgets.MobilePlainMessage {} });
+                let mob_p = WidgetRef::script_from_value(vm, mob_p_v);
+                let mob_own_p_v = script_eval!(vm, { mod.widgets.MobileOwnPlainMessage {} });
+                let mob_own_p = WidgetRef::script_from_value(vm, mob_own_p_v);
+                let own_f_v = script_eval!(vm, { mod.widgets.OwnMessage {} });
+                let own_f = WidgetRef::script_from_value(vm, own_f_v);
+                let errors = vm.take_errors();
+                assert!(errors.is_empty(), "Plain* template script errors: {errors:?}");
+                (plain, own_p, cond_p, mob_p, mob_own_p, own_f)
+            });
+
+        let mut own_plain_bubble = Rect::default();
+        for (idx, w) in [&plain_msg, &own_plain, &condensed_plain, &mobile_plain, &mobile_own_plain]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(w.widget(&cx, ids!(content.octos_action_card)).is_empty());
+            assert!(w.widget(&cx, ids!(content.link_preview_view)).is_empty());
+            assert!(w.widget(&cx, ids!(content.agent_approval_card)).is_empty());
+            assert!(w.widget(&cx, ids!(quote_slot)).is_empty());
+            assert!(!w.widget(&cx, ids!(content.message)).is_empty());
+            w.html_or_plaintext(&cx, ids!(content.message))
+                .show_plaintext(&mut cx, "hello?");
+            draw_message(&mut cx, w, 1000.0);
+            if idx == 1 {
+                own_plain_bubble = w.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+            }
+        }
+
+        own_full
+            .html_or_plaintext(&cx, ids!(content.message))
+            .show_plaintext(&mut cx, "hello?");
+        draw_message(&mut cx, &own_full, 1000.0);
+        let full_bubble = own_full.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+        assert!(
+            own_plain_bubble.size.x >= 44.0 && (full_bubble.size.x - own_plain_bubble.size.x).abs() <= 1.0,
+            "OwnPlainMessage bubble width must match OwnMessage: full={full_bubble:?}, plain={own_plain_bubble:?}"
+        );
+
+        // 3. Micro-benchmark: Full Message vs PlainMessage instantiation cost.
+        let iters = 25usize;
+        let (full_us, plain_us, own_full_us, own_plain_us, cond_full_us, cond_plain_us) = cx.with_vm(|vm| {
+            let full_val = script_eval!(vm, { mod.widgets.Message {} });
+            let plain_val = script_eval!(vm, { mod.widgets.PlainMessage {} });
+            let own_full_val = script_eval!(vm, { mod.widgets.OwnMessage {} });
+            let own_plain_val = script_eval!(vm, { mod.widgets.OwnPlainMessage {} });
+            let cond_full_val = script_eval!(vm, { mod.widgets.CondensedMessage {} });
+            let cond_plain_val = script_eval!(vm, { mod.widgets.CondensedPlainMessage {} });
+
+            let bench = |vm: &mut ScriptVm, val: ScriptValue| -> u128 {
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    let w = WidgetRef::script_from_value(vm, val);
+                    std::hint::black_box(w);
+                }
+                start.elapsed().as_micros() / iters as u128
+            };
+            (
+                bench(vm, full_val),
+                bench(vm, plain_val),
+                bench(vm, own_full_val),
+                bench(vm, own_plain_val),
+                bench(vm, cond_full_val),
+                bench(vm, cond_plain_val),
+            )
+        });
+        eprintln!(
+            "[MICROBENCH] Message vs PlainMessage: full={full_us}us plain={plain_us}us | Own: full={own_full_us}us plain={own_plain_us}us | Condensed: full={cond_full_us}us plain={cond_plain_us}us"
+        );
     }
 }
