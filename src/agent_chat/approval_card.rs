@@ -29,27 +29,27 @@ script_mod! {
         grab_key_focus: false
         visible: false
         width: Fit
-        height: (mod.widgets.RBX_CONTROL_H_MD)
+        height: mod.widgets.RINX_CTRL_MD
         spacing: 0
         padding: Inset{left: 12.0, right: 12.0, top: 7.0, bottom: 7.0}
         icon_walk: Walk{width: 0, height: 0}
         draw_bg +: {
-            color: (mod.widgets.RBX_SUCCESS_BG)
-            color_hover: (mod.widgets.RBX_SUCCESS_BG)
-            color_down: (mod.widgets.RBX_BG_PRESSED)
-            color_disabled: (mod.widgets.RBX_BG_DISABLED)
-            border_radius: (mod.widgets.RBX_RADIUS_MD)
+            color: mod.widgets.RINX_SUCCESS_BG
+            color_hover: mod.widgets.RINX_SUCCESS_BG
+            color_down: mod.widgets.RINX_PRESSED
+            color_disabled: mod.widgets.RINX_FIELD
+            border_radius: mod.widgets.RINX_RADIUS_SM
             border_size: 1.0
-            border_color: (mod.widgets.RBX_SUCCESS_FG)
-            border_color_hover: (mod.widgets.RBX_SUCCESS_FG)
-            border_color_down: (mod.widgets.RBX_SUCCESS_FG)
+            border_color: mod.widgets.RINX_SUCCESS_FG
+            border_color_hover: mod.widgets.RINX_SUCCESS_FG
+            border_color_down: mod.widgets.RINX_SUCCESS_FG
         }
         draw_text +: {
-            text_style: (mod.widgets.RBX_TEXT_BODY_STRONG)
-            color: (mod.widgets.RBX_SUCCESS_FG)
-            color_hover: (mod.widgets.RBX_SUCCESS_FG)
-            color_down: (mod.widgets.RBX_SUCCESS_FG)
-            color_disabled: (mod.widgets.RBX_FG_DISABLED)
+            text_style: theme.font_bold { font_size: mod.widgets.RINX_FONT_MD, line_spacing: 1.35 }
+            color: mod.widgets.RINX_SUCCESS_FG
+            color_hover: mod.widgets.RINX_SUCCESS_FG
+            color_down: mod.widgets.RINX_SUCCESS_FG
+            color_disabled: mod.widgets.RINX_DISABLED
         }
         text: ""
     }
@@ -58,27 +58,27 @@ script_mod! {
         grab_key_focus: false
         visible: false
         width: Fit
-        height: (mod.widgets.RBX_CONTROL_H_MD)
+        height: mod.widgets.RINX_CTRL_MD
         spacing: 0
         padding: Inset{left: 12.0, right: 12.0, top: 7.0, bottom: 7.0}
         icon_walk: Walk{width: 0, height: 0}
         draw_bg +: {
-            color: (mod.widgets.RBX_BG_SURFACE)
-            color_hover: (mod.widgets.RBX_BG_HOVER)
-            color_down: (mod.widgets.RBX_BG_PRESSED)
-            color_disabled: (mod.widgets.RBX_BG_DISABLED)
-            border_radius: (mod.widgets.RBX_RADIUS_MD)
+            color: mod.widgets.RINX_SURFACE
+            color_hover: mod.widgets.RINX_HOVER
+            color_down: mod.widgets.RINX_PRESSED
+            color_disabled: mod.widgets.RINX_FIELD
+            border_radius: mod.widgets.RINX_RADIUS_SM
             border_size: 1.0
-            border_color: (mod.widgets.RBX_STROKE_STRONG)
-            border_color_hover: (mod.widgets.RBX_STROKE_STRONG)
-            border_color_down: (mod.widgets.RBX_STROKE_STRONG)
+            border_color: mod.widgets.RINX_BORDER_STRONG
+            border_color_hover: mod.widgets.RINX_BORDER_STRONG
+            border_color_down: mod.widgets.RINX_BORDER_STRONG
         }
         draw_text +: {
-            text_style: (mod.widgets.RBX_TEXT_BODY_STRONG)
-            color: (mod.widgets.RBX_FG_SECONDARY)
-            color_hover: (mod.widgets.RBX_FG_PRIMARY)
-            color_down: (mod.widgets.RBX_FG_PRIMARY)
-            color_disabled: (mod.widgets.RBX_FG_DISABLED)
+            text_style: theme.font_bold { font_size: mod.widgets.RINX_FONT_MD, line_spacing: 1.35 }
+            color: mod.widgets.RINX_INK_SECONDARY
+            color_hover: mod.widgets.RINX_INK
+            color_down: mod.widgets.RINX_INK
+            color_disabled: mod.widgets.RINX_DISABLED
         }
         text: ""
     }
@@ -87,33 +87,33 @@ script_mod! {
         grab_key_focus: false
         visible: false
         width: Fit
-        height: (mod.widgets.RBX_CONTROL_H_MD)
+        height: mod.widgets.RINX_CTRL_MD
         spacing: 0
         padding: Inset{left: 12.0, right: 12.0, top: 7.0, bottom: 7.0}
         icon_walk: Walk{width: 0, height: 0}
         draw_bg +: {
-            color: (mod.widgets.RBX_DANGER_BG)
-            color_hover: (mod.widgets.RBX_DANGER_BG)
-            color_down: (mod.widgets.RBX_BG_PRESSED)
-            color_disabled: (mod.widgets.RBX_BG_DISABLED)
-            border_radius: (mod.widgets.RBX_RADIUS_MD)
+            color: mod.widgets.RINX_DANGER_BG
+            color_hover: mod.widgets.RINX_DANGER_BG
+            color_down: mod.widgets.RINX_PRESSED
+            color_disabled: mod.widgets.RINX_FIELD
+            border_radius: mod.widgets.RINX_RADIUS_SM
             border_size: 1.0
-            border_color: (mod.widgets.RBX_DANGER_FG)
-            border_color_hover: (mod.widgets.RBX_DANGER_FG)
-            border_color_down: (mod.widgets.RBX_DANGER_FG)
+            border_color: mod.widgets.RINX_DANGER_FG
+            border_color_hover: mod.widgets.RINX_DANGER_FG
+            border_color_down: mod.widgets.RINX_DANGER_FG
         }
         draw_text +: {
-            text_style: (mod.widgets.RBX_TEXT_BODY_STRONG)
-            color: (mod.widgets.RBX_DANGER_FG)
-            color_hover: (mod.widgets.RBX_DANGER_FG)
-            color_down: (mod.widgets.RBX_DANGER_FG)
-            color_disabled: (mod.widgets.RBX_FG_DISABLED)
+            text_style: theme.font_bold { font_size: mod.widgets.RINX_FONT_MD, line_spacing: 1.35 }
+            color: mod.widgets.RINX_DANGER_FG
+            color_hover: mod.widgets.RINX_DANGER_FG
+            color_down: mod.widgets.RINX_DANGER_FG
+            color_disabled: mod.widgets.RINX_DISABLED
         }
         text: ""
     }
 
     // The badge after an agent's name, sized exactly like robrix2's bot badge:
-    // 16px tall, 6px side padding, 3px radius. Accent-tinted for workflow roles;
+    // 16px tall, 6px side padding. Accent-tinted for workflow roles;
     // the neutral pair is applied at populate time for agents with no role.
     mod.widgets.AgentBadge = RoundedView {
         visible: false
@@ -124,15 +124,15 @@ script_mod! {
         padding: Inset{left: 6.0, right: 6.0}
         show_bg: true
         draw_bg +: {
-            color: (mod.widgets.RBX_ACCENT_SOFT)
-            border_radius: 3.0
+            color: mod.widgets.RINX_SELECTED
+            border_radius: mod.widgets.RINX_RADIUS_XS
         }
         agent_badge_label := Label {
             width: Fit, height: Fit
             padding: 0
             draw_text +: {
-                text_style: theme.font_regular { font_size: (8.5 * mod.widgets.RINX_TEXT_SCALE), top_drop: -0.08 }
-                color: (mod.widgets.RBX_ACCENT)
+                text_style: theme.font_regular { font_size: mod.widgets.RINX_FONT_2XS, top_drop: -0.08 }
+                color: mod.widgets.RINX_ACCENT
             }
             text: ""
         }
@@ -148,10 +148,10 @@ script_mod! {
 
         show_bg: true
         draw_bg +: {
-            color: (mod.widgets.RBX_WARNING_BG)
-            border_radius: (mod.widgets.RBX_RADIUS_SM)
+            color: mod.widgets.RINX_WARNING_BG
+            border_radius: mod.widgets.RINX_RADIUS_MD
             border_size: 1.0
-            border_color: (mod.widgets.RBX_WARNING_FG)
+            border_color: mod.widgets.RINX_WARNING_FG
         }
 
         header := View {
@@ -165,8 +165,8 @@ script_mod! {
                 flow: Flow.Right{wrap: true}
                 padding: 0
                 draw_text +: {
-                    text_style: (mod.widgets.RBX_TEXT_CARD_TITLE)
-                    color: (mod.widgets.RBX_WARNING_FG)
+                    text_style: theme.font_bold { font_size: mod.widgets.RINX_FONT_LG, line_spacing: 1.3 }
+                    color: mod.widgets.RINX_WARNING_FG
                 }
                 text: ""
             }
@@ -176,15 +176,15 @@ script_mod! {
                 padding: Inset{left: 8.0, right: 8.0, top: 4.0, bottom: 4.0}
                 show_bg: true
                 draw_bg +: {
-                    color: (mod.widgets.RBX_BG_SURFACE)
-                    border_radius: (mod.widgets.RBX_RADIUS_PILL)
+                    color: mod.widgets.RINX_SURFACE
+                    border_radius: mod.widgets.RINX_RADIUS_PILL
                 }
                 status_label := Label {
                     width: Fit, height: Fit
                     padding: 0
                     draw_text +: {
-                        text_style: (mod.widgets.RBX_TEXT_BADGE)
-                        color: (mod.widgets.RBX_WARNING_FG)
+                        text_style: theme.font_bold { font_size: mod.widgets.RINX_FONT_2XS }
+                        color: mod.widgets.RINX_WARNING_FG
                     }
                     text: ""
                 }
@@ -196,8 +196,8 @@ script_mod! {
             flow: Flow.Right{wrap: true}
             padding: 0
             draw_text +: {
-                text_style: (mod.widgets.RBX_TEXT_BODY)
-                color: (mod.widgets.RBX_FG_PRIMARY)
+                text_style: theme.font_regular { font_size: mod.widgets.RINX_FONT_MD, line_spacing: 1.35 }
+                color: mod.widgets.RINX_INK
             }
             text: ""
         }
@@ -218,8 +218,8 @@ script_mod! {
             flow: Flow.Right{wrap: true}
             padding: 0
             draw_text +: {
-                text_style: (mod.widgets.RBX_TEXT_META)
-                color: (mod.widgets.RBX_FG_SECONDARY)
+                text_style: theme.font_regular { font_size: mod.widgets.RINX_FONT_XS, line_spacing: 1.3 }
+                color: mod.widgets.RINX_INK_SECONDARY
             }
             text: #(crate::i18n::tr("Use these buttons to approve or deny. Text replies do not grant approval. Hagency validates the final decision."))
             i18n_text: "Use these buttons to approve or deny. Text replies do not grant approval. Hagency validates the final decision."

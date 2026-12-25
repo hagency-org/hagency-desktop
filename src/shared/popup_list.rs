@@ -157,9 +157,9 @@ script_mod! {
     mod.widgets.PopupSurface = RoundedShadowView {
         width: Fit height: Fit flow: Down
         draw_bg +: {
-            color: mod.widgets.RINX_SURFACE
-            border_color: mod.widgets.RINX_BORDER
-            border_size: 1.0 border_radius: 8.0
+            color: mod.widgets.RINX_ELEVATED
+            border_color: mod.widgets.RINX_BORDER_OVERLAY
+            border_size: 1.0 border_radius: mod.widgets.RINX_RADIUS_MD
             shadow_color: theme.color_elevation_4
             shadow_radius: 10.0 shadow_offset: vec2(0.0, 4.0)
         }
@@ -196,7 +196,7 @@ script_mod! {
                         width: Fill height: Fit padding: 0
                         draw_text +: {
                             color: mod.widgets.RINX_INK
-                            text_style: theme.font_bold{font_size: (11.5 * mod.widgets.RINX_TEXT_SCALE)}
+                            text_style: theme.font_bold{font_size: mod.widgets.RINX_FONT_MD}
                         }
                     }
                     details := ScrollYView {

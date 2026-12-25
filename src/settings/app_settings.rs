@@ -50,7 +50,7 @@ script_mod! {
 
     // The bold counterpart to `SETTINGS_REGULAR_TEXT_STYLE`, for setting labels.
     mod.widgets.SETTINGS_BOLD_TEXT_STYLE = theme.font_bold {
-        font_size: (mod.widgets.SETTINGS_REGULAR_FONT_SIZE),
+        font_size: mod.widgets.RINX_FONT_MD,
     }
 
     // A label for one setting. It has no vertical margin: spacing above the row
@@ -61,7 +61,7 @@ script_mod! {
         align: Align{x: 0.0, y: 0.5}
         flow: Flow.Right{wrap: false}
         draw_text +: {
-            color: (MESSAGE_TEXT_COLOR),
+            color: mod.widgets.RINX_INK,
             text_style: mod.widgets.SETTINGS_BOLD_TEXT_STYLE {},
         }
     }
@@ -73,9 +73,9 @@ script_mod! {
         flow: Flow.Right{wrap: true}
         margin: Inset{left: 14, top: 0, bottom: 0, right: 5}
         padding: 0,
-        font_size: (11 * mod.widgets.RINX_TEXT_SCALE),
-        font_color: mod.widgets.RINX_MUTED,
-        text_style_normal: MESSAGE_TEXT_STYLE { font_size: (11 * mod.widgets.RINX_TEXT_SCALE) },
+        font_size: mod.widgets.RINX_FONT_MD,
+        font_color: mod.widgets.RINX_INK_SECONDARY,
+        text_style_normal: MESSAGE_TEXT_STYLE { font_size: mod.widgets.RINX_FONT_MD },
     }
 
     // A radio button styled to match other Rinx settings controls.
@@ -85,27 +85,27 @@ script_mod! {
         padding: Inset{top: 6, bottom: 6, left: 10, right: 4}
 
         draw_text +: {
-            color: (MESSAGE_TEXT_COLOR),
-            color_hover: (MESSAGE_TEXT_COLOR),
-            color_active: (MESSAGE_TEXT_COLOR),
-            color_focus: (MESSAGE_TEXT_COLOR),
-            color_down: (MESSAGE_TEXT_COLOR),
+            color: mod.widgets.RINX_INK,
+            color_hover: mod.widgets.RINX_INK,
+            color_active: mod.widgets.RINX_INK,
+            color_focus: mod.widgets.RINX_INK,
+            color_down: mod.widgets.RINX_INK,
             text_style: SETTINGS_REGULAR_TEXT_STYLE {},
         }
 
         draw_bg +: {
-            color: (COLOR_PRIMARY),
-            color_hover: (COLOR_PRIMARY),
-            color_active: (COLOR_PRIMARY),
-            color_focus: (COLOR_PRIMARY),
-            color_down: (COLOR_PRIMARY),
-            border_color: (COLOR_SECONDARY_DARKER),
-            border_color_hover: (COLOR_ACTIVE_PRIMARY),
-            border_color_active: (COLOR_ACTIVE_PRIMARY_DARKER),
-            border_color_focus: (COLOR_ACTIVE_PRIMARY_DARKER),
-            border_color_down: (COLOR_ACTIVE_PRIMARY_DARKER),
+            color: mod.widgets.RINX_SURFACE,
+            color_hover: mod.widgets.RINX_SURFACE,
+            color_active: mod.widgets.RINX_SURFACE,
+            color_focus: mod.widgets.RINX_SURFACE,
+            color_down: mod.widgets.RINX_SURFACE,
+            border_color: mod.widgets.RINX_BORDER_STRONG,
+            border_color_hover: mod.widgets.RINX_ACCENT,
+            border_color_active: mod.widgets.RINX_ACCENT_HOVER,
+            border_color_focus: mod.widgets.RINX_ACCENT_HOVER,
+            border_color_down: mod.widgets.RINX_ACCENT_HOVER,
             mark_color: vec4(0.0, 0.0, 0.0, 0.0),
-            mark_color_active: (COLOR_ACTIVE_PRIMARY_DARKER),
+            mark_color_active: mod.widgets.RINX_ACCENT_HOVER,
         }
     }
 

@@ -27,8 +27,8 @@ script_mod! {
             width: Fill, height: Fit
             padding: 0
             draw_text +: {
-                text_style: (mod.widgets.RBX_TEXT_META)
-                color: (mod.widgets.RBX_INFO_FG)
+                text_style: theme.font_regular { font_size: mod.widgets.RINX_FONT_XS, line_spacing: 1.3 }
+                color: mod.widgets.RINX_INFO_FG
             }
             text: ""
         }
@@ -37,8 +37,8 @@ script_mod! {
             flow: Flow.Right{wrap: true}
             padding: 0
             draw_text +: {
-                text_style: (mod.widgets.RBX_TEXT_BODY)
-                color: (mod.widgets.RBX_FG_PRIMARY)
+                text_style: theme.font_regular { font_size: mod.widgets.RINX_FONT_MD, line_spacing: 1.35 }
+                color: mod.widgets.RINX_INK
             }
             text: ""
         }
@@ -68,8 +68,8 @@ script_mod! {
             flow: Flow.Right{wrap: true}
             padding: 0
             draw_text +: {
-                text_style: (mod.widgets.RBX_TEXT_META)
-                color: (mod.widgets.RBX_FG_SECONDARY)
+                text_style: theme.font_regular { font_size: mod.widgets.RINX_FONT_XS, line_spacing: 1.3 }
+                color: mod.widgets.RINX_INK_SECONDARY
             }
             text: ""
         }
@@ -89,8 +89,8 @@ script_mod! {
             flow: Flow.Right{wrap: true}
             padding: 0
             draw_text +: {
-                text_style: (mod.widgets.RBX_TEXT_BODY_STRONG)
-                color: (mod.widgets.RBX_FG_PRIMARY)
+                text_style: theme.font_bold { font_size: mod.widgets.RINX_FONT_MD, line_spacing: 1.35 }
+                color: mod.widgets.RINX_INK
             }
             text: ""
         }
@@ -109,10 +109,10 @@ script_mod! {
             spacing: 10.0
             padding: Inset{left: 16.0, right: 16.0, top: 12.0, bottom: 14.0}
             draw_bg +: {
-                color: (mod.widgets.RBX_INFO_BG)
-                border_radius: (mod.widgets.RBX_RADIUS_SM)
+                color: mod.widgets.RINX_INFO_BG
+                border_radius: mod.widgets.RINX_RADIUS_MD
                 border_size: 1.0
-                border_color: (mod.widgets.RBX_INFO_FG)
+                border_color: mod.widgets.RINX_INFO_FG
             }
 
             header := View {
@@ -126,8 +126,8 @@ script_mod! {
                     flow: Flow.Right{wrap: true}
                     padding: 0
                     draw_text +: {
-                        text_style: (mod.widgets.RBX_TEXT_CARD_TITLE)
-                        color: (mod.widgets.RBX_INFO_FG)
+                        text_style: theme.font_bold { font_size: mod.widgets.RINX_FONT_LG, line_spacing: 1.3 }
+                        color: mod.widgets.RINX_INFO_FG
                     }
                     text: ""
                 }

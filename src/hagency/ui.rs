@@ -728,75 +728,75 @@ fn projects_with_names(value: &Value) -> Vec<Value> {
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
-    let Text = Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
+    let Text = Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular{font_size: mod.widgets.RINX_FONT_MD}}}
     let Input = RobrixTextInput {
-        width: Fill height: 40 margin: 0 padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
-        draw_text.text_style: theme.font_regular{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}
+        width: Fill height: mod.widgets.RINX_CTRL_MD margin: 0 padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
+        draw_text.text_style: theme.font_regular{font_size: mod.widgets.RINX_FONT_MD}
     }
     let Select = RobrixSettingsDropDown {
-        width: Fill height: 40 margin: 0
+        width: Fill height: mod.widgets.RINX_CTRL_MD margin: 0
         popup_menu_position: PopupMenuPosition.BelowInput
-        draw_text.text_style: theme.font_regular{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}
+        draw_text.text_style: theme.font_regular{font_size: mod.widgets.RINX_FONT_MD}
         popup_menu: RobrixSettingsPopupMenu {
             width: 320
             menu_item: RobrixSettingsPopupMenuItem {
-                height: 36
-                draw_text.text_style: theme.font_regular{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}
+                height: mod.widgets.RINX_CTRL_MD
+                draw_text.text_style: theme.font_regular{font_size: mod.widgets.RINX_FONT_MD}
             }
         }
     }
     let Check = CheckBox {width: Fill label_walk +: {width: Fill}}
-    let Action = RobrixNeutralIconButton {height: 40 icon_walk: Walk{width: 0 height: 0} spacing: 0 padding: Inset{left: 14 right: 14 top: 0 bottom: 0}}
-    let Primary = RobrixIconButton {height: 40 icon_walk: Walk{width: 0 height: 0} spacing: 0 padding: Inset{left: 14 right: 14 top: 0 bottom: 0}}
-    let Danger = RobrixNegativeIconButton {height: 40 icon_walk: Walk{width: 0 height: 0} spacing: 0 padding: Inset{left: 14 right: 14 top: 0 bottom: 0}}
-    let Section = RoundedView {width: Fill height: Fit flow: Down padding: 16 spacing: 10
-        draw_bg +: {color: mod.widgets.RINX_SURFACE border_color: mod.widgets.RINX_BORDER border_size: 1 border_radius: 8}
+    let Action = RobrixNeutralIconButton {height: mod.widgets.RINX_CTRL_MD icon_walk: Walk{width: 0 height: 0} spacing: 0 padding: Inset{left: 14 right: 14 top: 0 bottom: 0}}
+    let Primary = RobrixIconButton {height: mod.widgets.RINX_CTRL_MD icon_walk: Walk{width: 0 height: 0} spacing: 0 padding: Inset{left: 14 right: 14 top: 0 bottom: 0}}
+    let Danger = RobrixNegativeIconButton {height: mod.widgets.RINX_CTRL_MD icon_walk: Walk{width: 0 height: 0} spacing: 0 padding: Inset{left: 14 right: 14 top: 0 bottom: 0}}
+    let Section = RoundedView {width: Fill height: Fit flow: Down padding: mod.widgets.RINX_SPACE_4 spacing: 10
+        draw_bg +: {color: mod.widgets.RINX_SURFACE border_color: mod.widgets.RINX_BORDER border_size: 1 border_radius: mod.widgets.RINX_RADIUS_MD}
     }
-    let DeviceBadge = RoundedView {width: Fit height: 28 align: Align{y:0.5} padding: Inset{left: 10 right: 10 top: 0 bottom: 0}
-        draw_bg +: {color: mod.widgets.RINX_HOVER border_radius: 8}
-        device_label := Label {width: Fit height: Fit padding: 0 max_lines: 1 text_overflow: Ellipsis draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_bold{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
+    let DeviceBadge = RoundedView {width: Fit height: mod.widgets.RINX_CTRL_SM align: Align{y:0.5} padding: Inset{left: 10 right: 10 top: 0 bottom: 0}
+        draw_bg +: {color: mod.widgets.RINX_FIELD border_radius: mod.widgets.RINX_RADIUS_SM}
+        device_label := Label {width: Fit height: Fit padding: 0 max_lines: 1 text_overflow: Ellipsis draw_text +: {color: mod.widgets.RINX_INK_SECONDARY text_style: theme.font_bold{font_size: mod.widgets.RINX_FONT_SM}}}
     }
     let Cards = PortalList {width: Fill height: Fill
-        Card := RoundedView {width: Fill height: Fit flow: Right padding: 16 spacing: 16 margin: Inset{bottom: 12} align: Align{y: 0.5}
-            draw_bg +: {color: mod.widgets.RINX_SURFACE border_color: mod.widgets.RINX_BORDER border_size: 1 border_radius: 8}
+        Card := RoundedView {width: Fill height: Fit flow: Right padding: mod.widgets.RINX_SPACE_4 spacing: mod.widgets.RINX_SPACE_4 margin: Inset{bottom: 12} align: Align{y: 0.5}
+            draw_bg +: {color: mod.widgets.RINX_SURFACE border_color: mod.widgets.RINX_BORDER border_size: 1 border_radius: mod.widgets.RINX_RADIUS_MD}
             View {width: Fill height: Fit flow: Down spacing: 6
-                title := Text {draw_text.text_style: theme.font_bold{font_size: (16 * mod.widgets.RINX_TEXT_SCALE)}}
+                title := Text {draw_text.text_style: theme.font_bold{font_size: mod.widgets.RINX_FONT_XL}}
                 badge_row := View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 6
                     device_badge := DeviceBadge {visible: false}
                     runtime_badge := DeviceBadge {visible: false}
                 }
-                summary := Text {draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
+                summary := Text {draw_text +: {color: mod.widgets.RINX_INK_SECONDARY text_style: theme.font_regular{font_size: mod.widgets.RINX_FONT_SM}}}
             }
-            service_control := RobrixNeutralIconButton {visible: false height: 40 spacing: 6 padding: Inset{left: 12 right: 12 top: 0 bottom: 0} icon_walk: Walk{width: 16 height: 16} draw_icon.svg: ICON_SERVICE_PLAY text: "Start"}
+            service_control := RobrixNeutralIconButton {visible: false height: mod.widgets.RINX_CTRL_MD spacing: 6 padding: Inset{left: 12 right: 12 top: 0 bottom: 0} icon_walk: Walk{width: mod.widgets.RINX_ICON_SM height: mod.widgets.RINX_ICON_SM} draw_icon.svg: ICON_SERVICE_PLAY text: "Start"}
             open := Action {text: #(crate::i18n::tr("View details")) i18n_text: "View details"}
         }
-        Provisioning := RoundedView {width: Fill height: Fit flow: Right padding: 16 spacing: 16 margin: Inset{bottom: 12} align: Align{y: 0.5}
-            draw_bg +: {color: mod.widgets.RINX_SURFACE border_color: mod.widgets.RINX_ACCENT border_size: 1 border_radius: 8}
+        Provisioning := RoundedView {width: Fill height: Fit flow: Right padding: mod.widgets.RINX_SPACE_4 spacing: mod.widgets.RINX_SPACE_4 margin: Inset{bottom: 12} align: Align{y: 0.5}
+            draw_bg +: {color: mod.widgets.RINX_SURFACE border_color: mod.widgets.RINX_ACCENT border_size: 1 border_radius: mod.widgets.RINX_RADIUS_MD}
             provisioning_spinner := PacedLoadingSpinner {width: 22 height: 22 draw_bg +: {color: mod.widgets.RINX_ACCENT stroke_width: 2.0}}
             View {width: Fill height: Fit flow: Down spacing: 6
-                title := Text {draw_text.text_style: theme.font_bold{font_size: (16 * mod.widgets.RINX_TEXT_SCALE)}}
+                title := Text {draw_text.text_style: theme.font_bold{font_size: mod.widgets.RINX_FONT_XL}}
                 badge_row := View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 6
                     setup_badge := DeviceBadge {}
                     runtime_badge := DeviceBadge {}
                     model_badge := DeviceBadge {}
                 }
-                summary := Text {width: Fill draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
+                summary := Text {width: Fill draw_text +: {color: mod.widgets.RINX_INK_SECONDARY text_style: theme.font_regular{font_size: mod.widgets.RINX_FONT_SM}}}
             }
             recreate := Action {visible: false text: #(crate::i18n::tr("Recreate")) i18n_text: "Recreate"}
             dismiss := Action {visible: false text: #(crate::i18n::tr("Close")) i18n_text: "Close"}
         }
         Filler := View {width: Fill height: 64}
-        Empty := RoundedView {width: Fill height: Fit flow: Down padding: 24 spacing: 12 margin: Inset{top: 8}
-            draw_bg +: {color: mod.widgets.RINX_SURFACE border_color: mod.widgets.RINX_BORDER border_size: 1 border_radius: theme.corner_radius}
+        Empty := RoundedView {width: Fill height: Fit flow: Down padding: mod.widgets.RINX_SPACE_6 spacing: 12 margin: Inset{top: 8}
+            draw_bg +: {color: mod.widgets.RINX_SURFACE border_color: mod.widgets.RINX_BORDER border_size: 1 border_radius: mod.widgets.RINX_RADIUS_MD}
             empty_message := Text {text: #(crate::i18n::tr("No Agent spaces yet. Choose Agent space in the creation wizard to get started.")) i18n_text: "No Agent spaces yet. Choose Agent space in the creation wizard to get started."}
         }
     }
     mod.widgets.HagencyPanel = #(HagencyPanel::register_widget(vm)) {
         ..mod.widgets.SolidView
         width: Fill height: Fill flow: Down padding: Inset{top: 16 left: 20 right: 0 bottom: 0} spacing: 12 draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
-        header_bar := View {width: Fill height: 40 margin: Inset{right: 20} spacing: 10 align: Align{y: 0.5}
+        header_bar := View {width: Fill height: mod.widgets.RINX_CTRL_MD margin: Inset{right: 20} spacing: 10 align: Align{y: 0.5}
             back := RinxBackButton {visible: false}
-            heading := Text {max_lines: 1 text_overflow: Ellipsis text: #(crate::i18n::tr("Agent spaces")) i18n_text: "Agent spaces" draw_text.text_style: theme.font_bold{font_size: (16 * mod.widgets.RINX_TEXT_SCALE)}}
+            heading := Text {max_lines: 1 text_overflow: Ellipsis text: #(crate::i18n::tr("Agent spaces")) i18n_text: "Agent spaces" draw_text.text_style: theme.font_bold{font_size: mod.widgets.RINX_FONT_XL}}
             loading_status := PacedLoadingSpinner {visible: false width: 18 height: 18 draw_bg +: {color: mod.widgets.RINX_MUTED stroke_width: 2.0}}
             new_item := Primary {text: #(crate::i18n::tr("Create a space or room…")) i18n_text: "Create a space or room…"}
             refresh := Action {text: #(crate::i18n::tr("Refresh")) i18n_text: "Refresh"}

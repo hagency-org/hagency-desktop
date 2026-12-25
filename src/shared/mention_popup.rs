@@ -38,17 +38,17 @@ script_mod! {
         width: Fill, height: #(ROW_HEIGHT), flow: Right, spacing: 9, align: Align{y: 0.5}
         padding: Inset{left: 10, right: 10}
         show_bg: true, cursor: MouseCursor.Hand
-        draw_bg +: { color: #00000000, border_radius: 5.0 }
+        draw_bg +: { color: #00000000, border_radius: mod.widgets.RINX_RADIUS_SM }
         avatar := Avatar { width: 30, height: 30 }
         info := View {
             width: Fill, height: Fit, flow: Down, spacing: 1
             title := Label {
                 width: Fill, height: Fit, max_lines: 1, text_overflow: Ellipsis, padding: 0
-                draw_text +: { color: (COLOR_TEXT), text_style: theme.font_bold {font_size: (11 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.0} }
+                draw_text +: { color: mod.widgets.RINX_INK, text_style: theme.font_bold {font_size: mod.widgets.RINX_FONT_MD, line_spacing: 1.0} }
             }
             subtitle := Label {
                 width: Fill, height: Fit, max_lines: 1, text_overflow: Ellipsis, padding: 0
-                draw_text +: { color: mod.widgets.RINX_MUTED, text_style: theme.font_regular {font_size: (9.5 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.0} }
+                draw_text +: { color: mod.widgets.RINX_INK_SECONDARY, text_style: theme.font_regular {font_size: mod.widgets.RINX_FONT_XS, line_spacing: 1.0} }
             }
         }
     }
@@ -58,11 +58,11 @@ script_mod! {
         width: Fill, height: #(ROW_HEIGHT), flow: Right, spacing: 10, align: Align{x: 0.5, y: 0.5}
         loading_spinner := PacedLoadingSpinner {
             width: 20, height: 20
-            draw_bg +: { color: (COLOR_ACTIVE_PRIMARY), stroke_width: 2.5 }
+            draw_bg +: { color: mod.widgets.RINX_ACCENT, stroke_width: 2.5 }
         }
         loading_label := Label {
             height: Fit
-            draw_text +: { color: mod.widgets.RINX_MUTED, text_style: theme.font_regular {font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)} }
+            draw_text +: { color: mod.widgets.RINX_INK_SECONDARY, text_style: theme.font_regular {font_size: mod.widgets.RINX_FONT_SM} }
         }
     }
 
@@ -73,7 +73,7 @@ script_mod! {
         empty_label := Label {
             width: Fill, height: Fit, max_lines: 2, text_overflow: Ellipsis
             align: Align{x: 0.5}
-            draw_text +: { color: mod.widgets.RINX_MUTED, text_style: theme.font_regular {font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)} }
+            draw_text +: { color: mod.widgets.RINX_INK_SECONDARY, text_style: theme.font_regular {font_size: mod.widgets.RINX_FONT_SM} }
         }
     }
 
@@ -97,10 +97,10 @@ script_mod! {
                 flow: Down
                 show_bg: true
                 draw_bg +: {
-                    color: (COLOR_PRIMARY)
-                    border_radius: 5.0
+                    color: mod.widgets.RINX_ELEVATED
+                    border_radius: mod.widgets.RINX_RADIUS_MD
                     border_size: 1.0
-                    border_color: (COLOR_SECONDARY)
+                    border_color: mod.widgets.RINX_BORDER_OVERLAY
                     shadow_color: #0006
                     shadow_radius: 12.0
                     shadow_offset: vec2(0.0, 3.0)
@@ -114,7 +114,7 @@ script_mod! {
                     show_bg: true
                     draw_bg +: {
                         color: (COLOR_ROBRIX_PURPLE)
-                        border_radius: 5.0
+                        border_radius: mod.widgets.RINX_RADIUS_SM
                     }
                     header_label := Label {
                         width: Fill, height: Fit, max_lines: 1, text_overflow: Ellipsis, padding: 0
