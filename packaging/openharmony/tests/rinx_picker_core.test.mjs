@@ -27,7 +27,7 @@ const MODULE_JSON5_PATH = path.resolve(
 
 async function loadCoreModule() {
   const etsSource = fs.readFileSync(CORE_ETS_PATH, 'utf8');
-  const jsSource = stripTypeScriptTypes(etsSource, { mode: 'transform' });
+  const jsSource = stripTypeScriptTypes(etsSource, { mode: 'strip' });
   const encoded = Buffer.from(jsSource, 'utf8').toString('base64');
   return import(`data:text/javascript;base64,${encoded}`);
 }
@@ -614,6 +614,14 @@ test('window stage destroy and recreate recovers cleanly', async () => {
 
 test('static contract check: N-API d.ts, system picker API 12 usage, and no storage permissions', () => {
   const dts = fs.readFileSync(INDEX_DTS_PATH, 'utf8');
+  assert.match(
+    dts,
+    /export const rinxInitOhosEnv:\s*\(\(filesDir:\s*string,\s*cacheDir:\s*string,\s*tempDir:\s*string\)\s*=>\s*boolean\)\s*\|\s*undefined;/,
+  );
+  assert.match(
+    dts,
+    /export const rinxDeliverOpenUrl:\s*\(\(url:\s*string\)\s*=>\s*boolean\)\s*\|\s*undefined;/,
+  );
   assert.match(dts, /export const rinxTakePicker:\s*\(\(\)\s*=>\s*string\)\s*\|\s*undefined;/);
   assert.match(
     dts,

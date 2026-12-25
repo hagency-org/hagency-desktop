@@ -177,9 +177,11 @@ fn duplicate_survives_caller_close_and_file_survives_until_last_owner() {
 fn unsafe_names_roots_and_descriptors_cannot_escape_the_sandbox() {
     let _lock = SERIAL.lock().unwrap();
     let sandbox = Sandbox::new();
-    for invalid in ["", "..", "/a/.", "x/../", "a\0b", "x\ny", &"x".repeat(256)] {
+    for invalid in ["", "  ..  ", "..", "/a/.", "x/../", "a\0b", "x\ny", &"x".repeat(256)] {
         assert_eq!(safe_name(invalid, None), "attachment");
     }
+    assert_eq!(safe_name("  photo.jpg  ", None), "photo.jpg");
+    assert_eq!(safe_name(&format!("{}.mp4", "中".repeat(90)), None), "attachment.mp4");
     assert_eq!(
         safe_name("..", Some(&"image/png".parse().unwrap())),
         "attachment.png"

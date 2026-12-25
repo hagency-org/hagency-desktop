@@ -186,6 +186,9 @@ fn stage_media(
                 .ok_or_else(|| crate::i18n::tr("Choose an image or video.").to_string())?,
         };
         name.set_extension(extension);
+        if name.as_os_str().len() > 255 {
+            name = PathBuf::from(format!("media.{extension}"));
+        }
     }
     let dir = root.join("moments-drafts").join(TransactionId::new().as_str());
     let mut builder = std::fs::DirBuilder::new();
@@ -540,6 +543,16 @@ mod draft_tests {
             drop(staged);
             assert_eq!(path.exists(), accept);
             assert_eq!(path.parent().unwrap().exists(), accept);
+        }
+        #[cfg(unix)]
+        {
+            let long_name = "a".repeat(255);
+            let long_source = robius_file_picker::LocalFile::from_bytes(&long_name, Some("image/jpeg"), b"media").unwrap();
+            let long_staged = stage_media(root.path(), epoch, long_source).unwrap();
+            let long_path = long_staged.0.lock().unwrap().as_ref().unwrap().clone();
+            assert_eq!(long_path.file_name().unwrap(), "media.jpg");
+            drop(long_staged);
+            assert!(!long_path.exists());
         }
         let document = robius_file_picker::LocalFile::from_bytes("notes.txt", None, b"text").unwrap();
         assert!(stage_media(root.path(), epoch, document).is_err());

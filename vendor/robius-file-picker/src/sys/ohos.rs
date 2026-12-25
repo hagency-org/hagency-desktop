@@ -202,8 +202,8 @@ impl Selection {
 
 fn safe_name(raw: &str, mime: Option<&mime_guess::Mime>) -> String {
     // Never pass a provider path, a dot component or a control character to join.
-    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or_default();
-    if !matches!(leaf.trim(), "" | "." | "..")
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+    if !matches!(leaf, "" | "." | "..")
         && leaf.len() <= 255
         && !leaf.chars().any(char::is_control)
     {
