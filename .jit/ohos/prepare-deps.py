@@ -8,7 +8,7 @@ from pathlib import Path
 packages = {p["name"]: Path(p["manifest_path"]).parent
             for p in json.load(sys.stdin)["packages"]}
 out = Path(".sources/ohos-deps")
-out.mkdir(exist_ok=True)
+out.mkdir(parents=True, exist_ok=True)
 
 
 def stage(source, name, patch_tag):

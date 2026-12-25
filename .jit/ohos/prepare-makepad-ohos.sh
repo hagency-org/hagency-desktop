@@ -32,7 +32,7 @@ makepad_head="$(git -C .sources/makepad rev-parse HEAD)"
 makepad_stamp="$(
     {
         printf 'makepad=%s\nohos_hal=%s\n' "$makepad_head" "$rev"
-        shasum -a 256 .jit/ohos/ability.patch
+        shasum -a 256 .jit/ohos/prepare-makepad-ohos.sh .jit/ohos/ability.patch
     } | shasum -a 256 | awk '{print $1}'
 )"
 deps_stamp="$(
