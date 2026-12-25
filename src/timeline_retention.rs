@@ -145,6 +145,30 @@ fn detach_cached_timeline(
     }
 }
 
+/// Dedicated background dropper thread for evicted `PerTimelineDetails`
+/// (`Arc<Timeline>`, subscriber handles).
+///
+/// Using a persistent `mpsc` worker thread instead of `tokio::task::spawn_blocking`
+/// avoids monomorphizing `tokio::runtime::task::unowned<BlockingTask<...>>` over
+/// deeply nested Matrix SDK `Timeline` types (which triggers a `NoSolution`
+/// normalization ICE in Makepad's `relax` JIT compiler) and eliminates per-eviction
+/// blocking-pool task allocation overhead.
+fn eviction_dropper_tx() -> &'static std::sync::mpsc::Sender<Vec<EvictedResources>> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<Vec<EvictedResources>>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<EvictedResources>>();
+        let _ = std::thread::Builder::new()
+            .name("rinx-timeline-evictor".to_owned())
+            .spawn(move || {
+                while let Ok(batch) = rx.recv() {
+                    drop(batch);
+                }
+            });
+        tx
+    })
+}
+
 /// Drops evicted `PerTimelineDetails` (`Arc<Timeline>`, subscriber handles)
 /// asynchronously off the UI thread and outside `ALL_JOINED_ROOMS` lock custody.
 fn finish_eviction_off_lock(evicted: Vec<EvictedResources>) {
@@ -155,10 +179,8 @@ fn finish_eviction_off_lock(evicted: Vec<EvictedResources>) {
         .iter()
         .map(|item| (item.kind.clone(), item.channel))
         .collect();
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn_blocking(move || drop(evicted));
-    } else {
-        backend_runtime().spawn_blocking(move || drop(evicted));
+    if let Err(err) = eviction_dropper_tx().send(evicted) {
+        drop(err.0);
     }
     for (kind, channel) in notifications {
         Cx::post_action(TimelineCacheEvicted(kind, channel));
