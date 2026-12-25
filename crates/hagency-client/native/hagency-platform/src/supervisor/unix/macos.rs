@@ -3,14 +3,27 @@
 use crate::{Launch, LiveRow, StopDetail, StopRefusal, StopReport, stdio::ChildPipes};
 use std::{
     io,
+    os::fd::RawFd,
     time::{Duration, Instant},
 };
 #[path = "macos/native.rs"]
 mod native;
 #[path = "macos/tracking.rs"]
 mod tracking;
-use native::{Root, Snapshot};
+use native::{ProcEvents, ProcWatcher, Root, Snapshot};
 use tracking::{Refusal, Tracking};
+
+/// Low-frequency safety heartbeat for idle `kevent` waits. While the supervised
+/// tree produces no `fork`/`exec`/`exit` events, the guardian blocks in the
+/// kernel with zero whole-system `proc_listallpids` polling.
+pub(super) const IDLE_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Outcome of one event-driven wait cycle in [`Scope::wait_and_observe`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct WaitOutcome {
+    pub control_ready: bool,
+    pub leader_exited: bool,
+}
 
 /// At most this many still-live rows travel in a `Stopped` frame.
 const LIVE_ROWS: usize = 8;
@@ -59,6 +72,10 @@ pub(super) struct Scope {
     root: Option<Root>,
     identity: Option<Snapshot>,
     tracking: Option<Tracking>,
+    watcher: Option<ProcWatcher>,
+    needs_reconcile: bool,
+    #[cfg(test)]
+    observe_census_count: u64,
     report: Option<StopReport>,
     evidence: Evidence,
 }
@@ -69,6 +86,10 @@ impl Scope {
             root: None,
             identity: None,
             tracking: None,
+            watcher: None,
+            needs_reconcile: false,
+            #[cfg(test)]
+            observe_census_count: 0,
             report: None,
             evidence: Evidence::default(),
         })
@@ -91,6 +112,9 @@ impl Scope {
         }
         let baseline = native::census()?;
         self.tracking = Some(Tracking::new(&baseline, root));
+        // Attach EVFILT_PROC (NOTE_FORK | NOTE_EXEC | NOTE_EXIT | NOTE_TRACK)
+        // BEFORE resuming the suspended root so no fork/exec/exit can race ahead.
+        self.watcher = Some(ProcWatcher::new(root.pid)?);
         if !native::signal(root, libc::SIGCONT)? {
             return Err(io::Error::other("paused child could not resume"));
         }
@@ -105,8 +129,251 @@ impl Scope {
             .ok_or_else(|| io::Error::other("scope has no leader"))?;
         Ok(native::observe(root.pid)?.is_some_and(|s| s.birth == root.birth && s.status != 5))
     }
+    /// Event-driven wait combining host control-socket readability and kernel
+    /// `EVFILT_PROC` process-tree events.
+    ///
+    /// - Zero `proc_listallpids` syscalls while the supervised tree is idle.
+    /// - Targeted single-PID observation on `NOTE_CHILD` / `NOTE_EXEC`.
+    /// - Automatic full-census fallback on `NOTE_TRACKERR`, unplaced child, or
+    ///   watcher error, followed by re-arming `EVFILT_PROC` on live owned PIDs.
+    pub(super) fn wait_and_observe(
+        &mut self,
+        control_fd: RawFd,
+        timeout: Duration,
+    ) -> io::Result<WaitOutcome> {
+        if self.needs_reconcile {
+            self.reconcile_full_census()?;
+        }
+        let events = match self.watcher.as_mut() {
+            Some(watcher) => match watcher.wait(Some(control_fd), timeout) {
+                Ok(events) => events,
+                Err(_) => {
+                    // Watcher failed: reconcile with full census and wake caller.
+                    self.reconcile_full_census()?;
+                    let leader_exited = !self.is_leader_running()?;
+                    return Ok(WaitOutcome {
+                        control_ready: true,
+                        leader_exited,
+                    });
+                }
+            },
+            None => {
+                self.reconcile_full_census()?;
+                let leader_exited = !self.is_leader_running()?;
+                return Ok(WaitOutcome {
+                    control_ready: true,
+                    leader_exited,
+                });
+            }
+        };
+        let control_ready = events.control_ready;
+        let mut leader_exited = events.leader_exited;
+        let timed_out = events.timed_out;
+        self.apply_proc_events(events)?;
+        if timed_out {
+            // Low-frequency safety heartbeat: verify our tracked owned PIDs
+            // (and leader liveness) without a whole-system `proc_listallpids`.
+            if self.needs_reconcile {
+                self.reconcile_full_census()?;
+            } else {
+                self.heartbeat_owned()?;
+            }
+            if !self.is_leader_running()? {
+                leader_exited = true;
+            }
+        }
+        Ok(WaitOutcome {
+            control_ready,
+            leader_exited,
+        })
+    }
+    #[allow(dead_code)]
     pub(super) fn observe(&mut self) -> io::Result<()> {
-        self.refresh().map(|_| ())
+        let events = match self.watcher.as_mut() {
+            Some(watcher) => watcher.wait(None, Duration::ZERO),
+            None => return self.reconcile_full_census(),
+        };
+        match events {
+            Ok(events) => self.apply_proc_events(events),
+            Err(_) => self.reconcile_full_census(),
+        }
+    }
+    fn apply_proc_events(&mut self, events: ProcEvents) -> io::Result<()> {
+        let mut need_census = events.needs_full_census;
+        let note_track = self
+            .watcher
+            .as_ref()
+            .is_some_and(ProcWatcher::supports_note_track);
+
+        // 1. Incrementally adopt children reported directly via kernel `NOTE_CHILD`.
+        for child_pid in events.children {
+            match native::observe_settled(child_pid) {
+                Ok(Some(snapshot)) => {
+                    let adopted = {
+                        let tracking = self
+                            .tracking
+                            .as_mut()
+                            .ok_or_else(|| io::Error::other("no original process tracking"))?;
+                        tracking.observe_descendant(snapshot)?
+                    };
+                    if adopted {
+                        if let Some(watcher) = self.watcher.as_mut() {
+                            if watcher.watch_pid(snapshot.pid).is_err() {
+                                need_census = true;
+                            }
+                        }
+                    } else {
+                        // Parent birth wasn't in `known` yet (e.g., short-lived middle
+                        // process): fall back to full census for session/group proof.
+                        need_census = true;
+                    }
+                }
+                Ok(None) => {
+                    // Ultra-short-lived child already exited; any grandchild it spawned
+                    // before exit receives its own `NOTE_CHILD` via `NOTE_TRACK`.
+                }
+                Err(_) => {
+                    need_census = true;
+                }
+            }
+        }
+
+        // 2. When `NOTE_FORK` fires on modern macOS (where unprivileged `NOTE_TRACK`
+        // returns `ENOTSUP`), discover and arm direct children via targeted
+        // `proc_listchildpids(ppid)` BFS (O(children) instead of O(all system PIDs)),
+        // falling back to a single full census only if a fork race vanished before
+        // we could observe it (e.g., double-fork daemonize).
+        if !events.forks.is_empty() && !note_track {
+            let mut visited = std::collections::BTreeSet::new();
+            let mut queue = std::collections::VecDeque::new();
+            for parent_pid in events.forks {
+                if visited.insert(parent_pid) {
+                    queue.push_back(parent_pid);
+                }
+            }
+            let mut discovered_any = false;
+            while let Some(ppid) = queue.pop_front() {
+                match native::list_child_pids(ppid) {
+                    Ok(child_pids) => {
+                        for child_pid in child_pids {
+                            if !visited.insert(child_pid) {
+                                continue;
+                            }
+                            match native::observe_settled(child_pid) {
+                                Ok(Some(snapshot)) => {
+                                    let adopted = {
+                                        let tracking = self
+                                            .tracking
+                                            .as_mut()
+                                            .ok_or_else(|| {
+                                                io::Error::other("no original process tracking")
+                                            })?;
+                                        tracking.observe_descendant(snapshot)?
+                                    };
+                                    if adopted {
+                                        discovered_any = true;
+                                        if let Some(watcher) = self.watcher.as_mut() {
+                                            if watcher.watch_pid(snapshot.pid).is_err() {
+                                                need_census = true;
+                                            }
+                                        }
+                                        // Also inspect this child's children in case it
+                                        // forked before we armed its EVFILT_PROC knote.
+                                        queue.push_back(snapshot.pid);
+                                    } else {
+                                        need_census = true;
+                                    }
+                                }
+                                Ok(None) => {
+                                    // Child already exited; could have orphaned a grandchild.
+                                    need_census = true;
+                                }
+                                Err(_) => {
+                                    need_census = true;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        need_census = true;
+                    }
+                }
+            }
+            if !discovered_any {
+                // Forked child vanished before `proc_listchildpids` saw it (classic
+                // short-lived helper or double-fork daemonize): reconcile once.
+                need_census = true;
+            }
+        }
+
+        // 3. Refresh audit version / status on `NOTE_EXEC` for tracked PIDs.
+        for exec_pid in events.execs {
+            if let Ok(Some(snapshot)) = native::observe_settled(exec_pid) {
+                let tracking = self
+                    .tracking
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("no original process tracking"))?;
+                tracking.refresh_owned_snapshot(snapshot)?;
+            }
+        }
+
+        if need_census {
+            self.reconcile_full_census()?;
+        }
+        Ok(())
+    }
+    fn heartbeat_owned(&mut self) -> io::Result<()> {
+        let known = self
+            .tracking
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no original process tracking"))?
+            .owned();
+        let mut need_census = false;
+        for row in known {
+            if row.status == 5 {
+                continue;
+            }
+            match native::observe_settled(row.pid) {
+                Ok(Some(current)) if current.birth == row.birth => {
+                    if let Some(tracking) = self.tracking.as_mut() {
+                        tracking.refresh_owned_snapshot(current)?;
+                    }
+                    if current.status != 5 {
+                        if let Some(watcher) = self.watcher.as_mut() {
+                            if watcher.watch_pid(current.pid).is_err() {
+                                need_census = true;
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {
+                    // Owned process exited or PID was reused by a foreign process.
+                }
+                Err(_) => {
+                    need_census = true;
+                }
+            }
+        }
+        if need_census {
+            self.reconcile_full_census()?;
+        }
+        Ok(())
+    }
+    fn reconcile_full_census(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            self.observe_census_count += 1;
+        }
+        let live = self.refresh()?;
+        self.needs_reconcile = false;
+        if let Some(watcher) = self.watcher.as_mut() {
+            for row in &live {
+                if watcher.watch_pid(row.pid).is_err() {
+                    self.needs_reconcile = true;
+                }
+            }
+        }
+        Ok(())
     }
     fn refresh(&mut self) -> io::Result<Vec<Snapshot>> {
         let tracking = self
@@ -312,5 +579,115 @@ mod tests {
         assert_eq!(rendered[1].exe, "");
         assert_eq!(rendered[1].ppid, 0);
         assert!(rendered.iter().all(|row| row.exe.len() <= 64));
+    }
+    #[test]
+    fn native_macos_kqueue_zero_census_while_idle_and_fast_control_wakeup() {
+        use std::{io::Write, os::fd::AsRawFd, os::unix::net::UnixStream};
+        let mut scope = Scope::prepare().unwrap();
+        let launch = Launch {
+            executable: "/bin/sleep".into(),
+            arguments: vec!["10".into()],
+            directory: std::env::temp_dir(),
+            environment: Default::default(),
+            require_crash_containment: false,
+        };
+        scope.start(&launch, None).unwrap();
+        let (control, mut peer) = UnixStream::pair().unwrap();
+
+        // While idle, `kevent` sleeps in the kernel with ZERO whole-system censuses.
+        let idle = scope
+            .wait_and_observe(control.as_raw_fd(), Duration::from_millis(200))
+            .unwrap();
+        assert!(!idle.control_ready);
+        assert!(!idle.leader_exited);
+        assert_eq!(
+            scope.observe_census_count, 0,
+            "idle wait must perform zero whole-system censuses"
+        );
+
+        // Control socket activity wakes `kevent` immediately without waiting for timeout.
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            peer.write_all(b"x").unwrap();
+            peer
+        });
+        let started = Instant::now();
+        let woken = scope
+            .wait_and_observe(control.as_raw_fd(), Duration::from_secs(5))
+            .unwrap();
+        let elapsed = started.elapsed();
+        let _peer = writer.join().unwrap();
+        assert!(woken.control_ready);
+        assert!(!woken.leader_exited);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "control wakeup took too long: {elapsed:?}"
+        );
+        assert_eq!(scope.observe_census_count, 0);
+
+        let report = scope.stop(Duration::from_secs(2)).unwrap();
+        assert!(report.leader_exited);
+        assert!(report.whole_tree_stopped);
+    }
+    #[test]
+    fn native_macos_kqueue_tracks_forked_grandchild_and_leader_exit() {
+        use std::{os::fd::AsRawFd, os::unix::net::UnixStream};
+        // 1. Leader forks a detached grandchild subshell and sleeps: kqueue tracks
+        // descendants and stop() proves the whole tree stopped.
+        let mut scope = Scope::prepare().unwrap();
+        let launch = Launch {
+            executable: "/bin/sh".into(),
+            arguments: vec!["-c".into(), "(/bin/sleep 30 &) ; /bin/sleep 30".into()],
+            directory: std::env::temp_dir(),
+            environment: Default::default(),
+            require_crash_containment: false,
+        };
+        scope.start(&launch, None).unwrap();
+        let (control, _peer) = UnixStream::pair().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let outcome = scope
+                .wait_and_observe(control.as_raw_fd(), Duration::from_millis(100))
+                .unwrap();
+            assert!(!outcome.leader_exited);
+            if scope.tracking.as_ref().unwrap().owned().len() >= 2 {
+                break;
+            }
+        }
+        assert!(
+            scope.tracking.as_ref().unwrap().owned().len() >= 2,
+            "kqueue NOTE_TRACK should discover spawned descendants"
+        );
+        let report = scope.stop(Duration::from_secs(2)).unwrap();
+        assert!(report.leader_exited);
+        assert!(report.whole_tree_stopped);
+
+        // 2. Short-lived leader delivers NOTE_EXIT promptly without polling.
+        let mut quick = Scope::prepare().unwrap();
+        let quick_launch = Launch {
+            executable: "/usr/bin/true".into(),
+            arguments: Vec::new(),
+            directory: std::env::temp_dir(),
+            environment: Default::default(),
+            require_crash_containment: false,
+        };
+        quick.start(&quick_launch, None).unwrap();
+        let (control2, _peer2) = UnixStream::pair().unwrap();
+        let started = Instant::now();
+        let mut exited = false;
+        while started.elapsed() < Duration::from_secs(2) {
+            let outcome = quick
+                .wait_and_observe(control2.as_raw_fd(), Duration::from_secs(2))
+                .unwrap();
+            if outcome.leader_exited {
+                exited = true;
+                break;
+            }
+        }
+        assert!(exited, "kqueue should report leader NOTE_EXIT promptly");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let report = quick.stop(Duration::from_secs(2)).unwrap();
+        assert!(report.leader_exited);
+        assert!(report.whole_tree_stopped);
     }
 }

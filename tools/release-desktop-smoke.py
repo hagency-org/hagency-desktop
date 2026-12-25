@@ -78,6 +78,9 @@ with tempfile.TemporaryDirectory(
         with (app/'Contents/Info.plist').open('rb') as plist:
             assert plistlib.load(plist)['CFBundleExecutable'] == binary.name
         kernel = app/'Contents/MacOS/octos'
+        if (args.source_root/'tools/package-guardian.py').is_file():
+            guardian = app/'Contents/MacOS/hagency-guardian'
+            assert guardian.is_file() and os.access(guardian, os.X_OK), f'Missing packaged guardian at {guardian}'
         subprocess.run(['codesign','--verify','--deep','--strict',str(app)], check=True)
     elif sys.platform == 'win32':
         install = temporary/'installed'

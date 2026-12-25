@@ -415,7 +415,7 @@ async fn spawn_inner(
     if kind == Kind::Codex {
         let guardian = match guardian {
             Some(path) => path.to_path_buf(),
-            None => hagency_platform::helper_executable()?,
+            None => hagency_platform::guardian_executable()?,
         };
         return Ok(Process {
             session: Session::Codex(Box::new(codex::Owned::spawn(profile, &guardian)?)),
@@ -549,7 +549,7 @@ async fn spawn_inner(
     }
     let guardian = match guardian {
         Some(path) => path.to_path_buf(),
-        None => hagency_platform::helper_executable()?,
+        None => hagency_platform::guardian_executable()?,
     };
     let launch = hagency_platform::Launch {
         executable: profile.executable.clone(),

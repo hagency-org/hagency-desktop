@@ -17,12 +17,89 @@ pub enum Error {
     State,
     #[error("another owner-client process is using this state directory")]
     AlreadyRunning,
+    #[error("process or system open file descriptor limit exhausted")]
+    TooManyOpenFiles,
     #[error("use a nonzero loopback listen address")]
     Address,
     #[error("native owner management is unavailable")]
     Management,
     #[error("owner-client HTTP listener failed")]
     Server,
+}
+
+#[cfg(unix)]
+const TARGET_OPEN_FILES: u64 = 65_536;
+#[cfg(unix)]
+const FALLBACK_OPEN_FILES: u64 = 10_240;
+
+/// Raise `RLIMIT_NOFILE` soft limit to `min(rlim_max, 65536)`, falling back to
+/// `min(rlim_max, 10240)` on platforms such as macOS where `OPEN_MAX` caps
+/// `setrlimit(RLIMIT_NOFILE)`.
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let limit = getrlimit(Resource::Nofile);
+    let current = limit.current.unwrap_or(u64::MAX);
+    for desired in [TARGET_OPEN_FILES, FALLBACK_OPEN_FILES] {
+        let wanted = limit.maximum.map_or(desired, |max| max.min(desired));
+        if current >= wanted {
+            return;
+        }
+        let raised = Rlimit {
+            current: Some(wanted),
+            maximum: limit.maximum,
+        };
+        if setrlimit(Resource::Nofile, raised).is_ok() {
+            tracing::info!(soft = wanted, "OwnerHost raised open file limit");
+            return;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn ensure_open_file_limit() {
+    static RAISED: std::sync::Once = std::sync::Once::new();
+    RAISED.call_once(raise_open_file_limit);
+}
+
+fn is_fd_exhausted(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(
+            rustix::io::Errno::from_io_error(error),
+            Some(rustix::io::Errno::MFILE | rustix::io::Errno::NFILE)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+fn map_io_lock_error(error: std::io::Error) -> Error {
+    if is_fd_exhausted(&error) {
+        tracing::error!(
+            error = %error,
+            "state lock verification failed due to open file limit exhaustion (EMFILE/ENFILE)"
+        );
+        Error::TooManyOpenFiles
+    } else {
+        Error::State
+    }
+}
+
+fn map_store_lock_error(error: hagency_store::Error) -> Error {
+    match error {
+        hagency_store::Error::Io(io_error) if is_fd_exhausted(&io_error) => {
+            tracing::error!(
+                error = %io_error,
+                "state lock verification failed due to open file limit exhaustion (EMFILE/ENFILE)"
+            );
+            Error::TooManyOpenFiles
+        }
+        _ => Error::State,
+    }
 }
 // Count by canonical path: a new open can win the kernel lock between
 // closing the file and dropping the previous registration.
@@ -72,6 +149,8 @@ fn allowed_entry(name: &str) -> bool {
         || (name.len()==21 && name.starts_with('.') && name.ends_with(".tmp") && name.as_bytes()[1..17].iter().all(|b|b.is_ascii_hexdigit()))
 }
 fn prepare(path: &Path) -> Result<State, Error> {
+    #[cfg(unix)]
+    ensure_open_file_limit();
     if !path.is_absolute() {
         return Err(Error::State);
     }
@@ -216,21 +295,22 @@ impl OwnerHost {
             self.state.path.parent().ok_or(Error::State)?,
             cap_std::ambient_authority(),
         )
-        .map_err(|_| Error::State)?;
+        .map_err(map_io_lock_error)?;
         let current = parent
             .open_dir_nofollow(self.state.path.file_name().ok_or(Error::State)?)
-            .map_err(|_| Error::State)?
+            .map_err(map_io_lock_error)?
             .into_std_file();
         let lock = hagency_store::private::open(&self.state.path.join(LOCK), false)
-            .map_err(|_| Error::State)?;
+            .map_err(map_store_lock_error)?;
         if !hagency_platform::same_directory(&self.state.directory, &current)
-            .map_err(|_| Error::State)?
-            || !hagency_platform::same_file(&self.state._lock, &lock).map_err(|_| Error::State)?
+            .map_err(map_io_lock_error)?
+            || !hagency_platform::same_file(&self.state._lock, &lock)
+                .map_err(map_io_lock_error)?
         {
             return Err(Error::State);
         }
-        hagency_store::private::check_handle(&current).map_err(|_| Error::State)?;
-        hagency_store::private::check_handle(&lock).map_err(|_| Error::State)
+        hagency_store::private::check_handle(&current).map_err(map_store_lock_error)?;
+        hagency_store::private::check_handle(&lock).map_err(map_store_lock_error)
     }
     pub fn router(self) -> Router {
         Router::new()
@@ -400,6 +480,38 @@ mod tests {
         host.console.retire();
         host.console.stop_owned_runtimes().await;
         host.console.stop_owner_provider().await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fd_exhaustion_is_distinguished_from_state_root_change_and_nofile_is_raised() {
+        raise_open_file_limit();
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        let expected_min = limit
+            .maximum
+            .map_or(FALLBACK_OPEN_FILES, |max| max.min(FALLBACK_OPEN_FILES));
+        assert!(
+            limit.current.unwrap_or(u64::MAX) >= expected_min,
+            "expected RLIMIT_NOFILE soft limit >= {expected_min}, got {:?}",
+            limit.current
+        );
+
+        let emfile = std::io::Error::from_raw_os_error(rustix::io::Errno::MFILE.raw_os_error());
+        let enfile = std::io::Error::from_raw_os_error(rustix::io::Errno::NFILE.raw_os_error());
+        let enoent = std::io::Error::from_raw_os_error(rustix::io::Errno::NOENT.raw_os_error());
+        assert!(matches!(map_io_lock_error(emfile), Error::TooManyOpenFiles));
+        assert!(matches!(map_io_lock_error(enfile), Error::TooManyOpenFiles));
+        assert!(matches!(map_io_lock_error(enoent), Error::State));
+        assert!(matches!(
+            map_store_lock_error(hagency_store::Error::Io(std::io::Error::from_raw_os_error(
+                rustix::io::Errno::MFILE.raw_os_error(),
+            ))),
+            Error::TooManyOpenFiles
+        ));
+        assert!(matches!(
+            map_store_lock_error(hagency_store::Error::Private),
+            Error::State
+        ));
     }
 
     #[tokio::test]

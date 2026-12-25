@@ -389,6 +389,331 @@ pub fn shared_base_overrides(home: &std::path::Path) -> Result<Vec<String>> {
         "features.memories=false".into(),
     ])
 }
+/// Bounded LRU + TTL cache for `sealed_shared_overrides`, keyed by
+/// `(executable, home, codex_home)` and guarded by exact file/directory
+/// fingerprints so unchanged Codex configurations skip the redundant cold-start
+/// inspection child process while any config or executable change immediately
+/// re-runs the real probe. Failures are never cached.
+const SHARED_OVERRIDES_CACHE_CAPACITY: usize = 32;
+const SHARED_OVERRIDES_CACHE_TTL: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PathFingerprint {
+    Missing,
+    Present {
+        #[cfg(unix)]
+        dev: u64,
+        #[cfg(unix)]
+        ino: u64,
+        len: u64,
+        is_dir: bool,
+        is_symlink: bool,
+        mtime_secs: i64,
+        mtime_nanos: u32,
+        #[cfg(unix)]
+        ctime_secs: i64,
+        #[cfg(unix)]
+        ctime_nanos: u32,
+    },
+}
+
+impl PathFingerprint {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self::Present {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                is_dir: meta.is_dir(),
+                is_symlink: meta.file_type().is_symlink(),
+                mtime_secs: meta.mtime(),
+                mtime_nanos: meta.mtime_nsec() as u32,
+                ctime_secs: meta.ctime(),
+                ctime_nanos: meta.ctime_nsec() as u32,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let (mtime_secs, mtime_nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| match t.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(d) => Some((d.as_secs() as i64, d.subsec_nanos())),
+                    Err(e) => {
+                        let d = e.duration();
+                        Some((-(d.as_secs() as i64), d.subsec_nanos()))
+                    }
+                })
+                .unwrap_or((0, 0));
+            Self::Present {
+                len: meta.len(),
+                is_dir: meta.is_dir(),
+                is_symlink: meta.file_type().is_symlink(),
+                mtime_secs,
+                mtime_nanos,
+            }
+        }
+    }
+
+    fn capture(path: &std::path::Path) -> Option<(Self, Option<Self>)> {
+        match std::fs::symlink_metadata(path) {
+            Ok(sym) => {
+                let link_fp = Self::from_metadata(&sym);
+                let target_fp = if sym.file_type().is_symlink() {
+                    match std::fs::metadata(path) {
+                        Ok(target) => Some(Self::from_metadata(&target)),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                            ) =>
+                        {
+                            Some(Self::Missing)
+                        }
+                        Err(_) => return None,
+                    }
+                } else {
+                    None
+                };
+                Some((link_fp, target_fp))
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Some((Self::Missing, None))
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SharedOverridesFingerprint {
+    entries: Vec<(PathFingerprint, Option<PathFingerprint>)>,
+}
+
+impl SharedOverridesFingerprint {
+    fn watched_paths(
+        executable: &std::path::Path,
+        home: &std::path::Path,
+        codex_home: &std::path::Path,
+    ) -> Vec<PathBuf> {
+        let mut paths = vec![
+            executable.to_path_buf(),
+            codex_home.to_path_buf(),
+            codex_home.join("config.toml"),
+            codex_home.join("config.json"),
+            codex_home.join("managed_config.toml"),
+            codex_home.join("requirements.toml"),
+            home.join(".codex"),
+            home.join(".codex").join("config.toml"),
+            home.join(".codex").join("config.json"),
+            home.join(".codex").join("managed_config.toml"),
+            home.join(".codex").join("requirements.toml"),
+        ];
+        #[cfg(unix)]
+        {
+            paths.push(PathBuf::from("/etc/codex"));
+            paths.push(PathBuf::from("/etc/codex/config.toml"));
+            paths.push(PathBuf::from("/etc/codex/config.json"));
+            paths.push(PathBuf::from("/etc/codex/managed_config.toml"));
+            paths.push(PathBuf::from("/etc/codex/requirements.toml"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            paths.push(PathBuf::from("/Library/Application Support/Codex"));
+            paths.push(PathBuf::from(
+                "/Library/Application Support/Codex/config.toml",
+            ));
+            paths.push(PathBuf::from(
+                "/Library/Application Support/Codex/managed_config.toml",
+            ));
+            paths.push(PathBuf::from(
+                "/Library/Application Support/Codex/requirements.toml",
+            ));
+        }
+        #[cfg(windows)]
+        {
+            if let Some(program_data) = std::env::var_os("ProgramData") {
+                let dir = PathBuf::from(program_data).join("OpenAI").join("Codex");
+                paths.push(dir.join("config.toml"));
+                paths.push(dir.join("managed_config.toml"));
+                paths.push(dir.join("requirements.toml"));
+                paths.push(dir);
+            }
+        }
+        paths
+    }
+
+    fn capture(
+        executable: &std::path::Path,
+        home: &std::path::Path,
+        codex_home: &std::path::Path,
+    ) -> Option<Self> {
+        let paths = Self::watched_paths(executable, home, codex_home);
+        let mut entries = Vec::with_capacity(paths.len());
+        for path in paths {
+            entries.push(PathFingerprint::capture(&path)?);
+        }
+        Some(Self { entries })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SharedOverridesCacheKey {
+    executable: PathBuf,
+    home: PathBuf,
+    codex_home: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+struct SharedOverridesCacheEntry {
+    fingerprint: SharedOverridesFingerprint,
+    overrides: Vec<String>,
+    inserted_at: Instant,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct SharedOverridesCache {
+    entries: BTreeMap<SharedOverridesCacheKey, SharedOverridesCacheEntry>,
+    tick: u64,
+}
+
+impl SharedOverridesCache {
+    fn get(
+        &mut self,
+        key: &SharedOverridesCacheKey,
+        fingerprint: &SharedOverridesFingerprint,
+        ttl: Duration,
+    ) -> Option<Vec<String>> {
+        let now = Instant::now();
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|e| now.duration_since(e.inserted_at) > ttl || &e.fingerprint != fingerprint);
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = tick;
+        Some(entry.overrides.clone())
+    }
+
+    fn insert(
+        &mut self,
+        key: SharedOverridesCacheKey,
+        fingerprint: SharedOverridesFingerprint,
+        overrides: Vec<String>,
+        capacity: usize,
+    ) {
+        if capacity == 0 {
+            return;
+        }
+        if !self.entries.contains_key(&key) && self.entries.len() >= capacity {
+            if let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict_key);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(
+            key,
+            SharedOverridesCacheEntry {
+                fingerprint,
+                overrides,
+                inserted_at: Instant::now(),
+                last_used: self.tick,
+            },
+        );
+    }
+}
+
+static SHARED_OVERRIDES_CACHE: std::sync::LazyLock<std::sync::Mutex<SharedOverridesCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(SharedOverridesCache::default()));
+
+fn validate_shared_override_paths(
+    executable: &std::path::Path,
+    home: &std::path::Path,
+    codex_home: &std::path::Path,
+) -> Result<()> {
+    for path in [executable, home, codex_home] {
+        if !path.is_absolute() || path.canonicalize().ok().as_deref() != Some(path) {
+            return Err(Error::Profile("canonical absolute paths required"));
+        }
+    }
+    if !executable.is_file() || !home.is_dir() || !codex_home.is_dir() {
+        return Err(Error::Profile("missing executable or directory"));
+    }
+    Ok(())
+}
+
+async fn sealed_shared_overrides_with_probe<F, Fut>(
+    cache: &std::sync::Mutex<SharedOverridesCache>,
+    executable: &std::path::Path,
+    home: &std::path::Path,
+    codex_home: &std::path::Path,
+    ttl: Duration,
+    capacity: usize,
+    probe: F,
+) -> Result<Vec<String>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<String>>>,
+{
+    let paths_valid = validate_shared_override_paths(executable, home, codex_home).is_ok();
+    let cache_key = SharedOverridesCacheKey {
+        executable: executable.to_path_buf(),
+        home: home.to_path_buf(),
+        codex_home: codex_home.to_path_buf(),
+    };
+    let before_fp = if paths_valid {
+        SharedOverridesFingerprint::capture(executable, home, codex_home)
+    } else {
+        None
+    };
+
+    if let Some(fp) = before_fp.as_ref() {
+        if let Some(cached) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key, fp, ttl)
+        {
+            return Ok(cached);
+        }
+    }
+
+    // Cache miss: run the real inspection probe. Never cache errors.
+    let overrides = probe().await?;
+
+    // TOCTOU guard: only cache if all watched files kept the exact same fingerprint
+    // across the probe window.
+    if let Some(before) = before_fp {
+        if let Some(after) = SharedOverridesFingerprint::capture(executable, home, codex_home) {
+            if before == after {
+                cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, after, overrides.clone(), capacity);
+            }
+        }
+    }
+
+    Ok(overrides)
+}
+
 /// No account/read or inference occurs in this inspection child. CLI empty
 /// table overrides MERGE, so explicitly disable every discovered MCP entry.
 /// The final child is re-verified before any credentials are used for inference.
@@ -397,26 +722,37 @@ pub async fn sealed_shared_overrides(
     home: &std::path::Path,
     codex_home: &std::path::Path,
 ) -> Result<Vec<String>> {
-    // Retain the private cwd through child shutdown. Account and configuration
-    // paths remain unchanged; Windows cannot create a process with a long cwd.
-    let inspection = inspection_step(
-        "workspace",
-        hagency_platform::codex_inspection_directory(home).map_err(Error::from),
-    )?;
-    let profile = Profile {
-        executable: executable.into(),
-        home: home.into(),
-        codex_home: codex_home.into(),
-        cwd: inspection.path().into(),
-        model: "probe".into(),
-        effort: "medium".into(),
-        shared_auth: true,
-        web_search: false,
-        environment: Default::default(),
-    };
-    inspection_step("profile", profile.validate())?;
-    let probe = inspection_step("spawn", profile.spawn_inner(&[]).await)?;
-    inspect_shared_configuration(inspection, probe).await
+    sealed_shared_overrides_with_probe(
+        &SHARED_OVERRIDES_CACHE,
+        executable,
+        home,
+        codex_home,
+        SHARED_OVERRIDES_CACHE_TTL,
+        SHARED_OVERRIDES_CACHE_CAPACITY,
+        || async {
+            // Retain the private cwd through child shutdown. Account and configuration
+            // paths remain unchanged; Windows cannot create a process with a long cwd.
+            let inspection = inspection_step(
+                "workspace",
+                hagency_platform::codex_inspection_directory(home).map_err(Error::from),
+            )?;
+            let profile = Profile {
+                executable: executable.into(),
+                home: home.into(),
+                codex_home: codex_home.into(),
+                cwd: inspection.path().into(),
+                model: "probe".into(),
+                effort: "medium".into(),
+                shared_auth: true,
+                web_search: false,
+                environment: Default::default(),
+            };
+            inspection_step("profile", profile.validate())?;
+            let probe = inspection_step("spawn", profile.spawn_inner(&[]).await)?;
+            inspect_shared_configuration(inspection, probe).await
+        },
+    )
+    .await
 }
 
 async fn inspect_shared_configuration(
@@ -2395,6 +2731,241 @@ mod tests {
             Error::Protocol("cross-turn event").diagnostic(),
             ("protocol", "cross-turn event")
         );
+    }
+
+    #[tokio::test]
+    async fn sealed_shared_overrides_cache_hits_invalidates_on_config_change_and_skips_errors() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let executable = root.join("codex-bin");
+        let home = root.join("home");
+        let codex_home = root.join("codex-home");
+        std::fs::write(&executable, b"codex-v1").unwrap();
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&codex_home).unwrap();
+
+        let cache = Mutex::new(SharedOverridesCache::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let run_probe = |reply: Result<Vec<String>>| {
+            let calls = Arc::clone(&calls);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                reply
+            }
+        };
+
+        // 1. Cold miss executes probe; subsequent call with identical fingerprint hits cache.
+        let first = sealed_shared_overrides_with_probe(
+            &cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::from_secs(60),
+            8,
+            || run_probe(Ok(vec!["mcp_servers.alpha.enabled=false".into()])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, vec!["mcp_servers.alpha.enabled=false"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let second = sealed_shared_overrides_with_probe(
+            &cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::from_secs(60),
+            8,
+            || run_probe(Ok(vec!["should-not-run".into()])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second, first);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "unchanged config must hit cache");
+
+        // 2. Adding `codex_home/config.toml` invalidates cache and re-runs probe.
+        let cfg = codex_home.join("config.toml");
+        std::fs::write(&cfg, b"[mcp_servers.beta]\ncommand = \"echo\"\n").unwrap();
+        let third = sealed_shared_overrides_with_probe(
+            &cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::from_secs(60),
+            8,
+            || run_probe(Ok(vec!["mcp_servers.beta.enabled=false".into()])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(third, vec!["mcp_servers.beta.enabled=false"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 3. Modifying `codex_home/config.toml` invalidates cache.
+        std::fs::write(&cfg, b"[mcp_servers.gamma]\ncommand = \"cat\"\n# changed\n").unwrap();
+        let fourth = sealed_shared_overrides_with_probe(
+            &cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::from_secs(60),
+            8,
+            || run_probe(Ok(vec!["mcp_servers.gamma.enabled=false".into()])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fourth, vec!["mcp_servers.gamma.enabled=false"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // 4. Deleting `codex_home/config.toml` invalidates cache.
+        std::fs::remove_file(&cfg).unwrap();
+        let fifth = sealed_shared_overrides_with_probe(
+            &cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::from_secs(60),
+            8,
+            || run_probe(Ok(vec![])),
+        )
+        .await
+        .unwrap();
+        assert!(fifth.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        // 5. Changing `home/.codex/config.toml` or replacing executable invalidates cache.
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::write(home.join(".codex").join("config.toml"), b"# home config\n").unwrap();
+        let _ = sealed_shared_overrides_with_probe(
+            &cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::from_secs(60),
+            8,
+            || run_probe(Ok(vec!["mcp_servers.home_srv.enabled=false".into()])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+        std::fs::write(&executable, b"codex-v2-upgraded").unwrap();
+        let _ = sealed_shared_overrides_with_probe(
+            &cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::from_secs(60),
+            8,
+            || run_probe(Ok(vec!["mcp_servers.v2.enabled=false".into()])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+
+        // 6. Probe errors are NEVER cached.
+        let err_cache = Mutex::new(SharedOverridesCache::default());
+        let err_calls = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let err_calls = Arc::clone(&err_calls);
+            let res = sealed_shared_overrides_with_probe(
+                &err_cache,
+                &executable,
+                &home,
+                &codex_home,
+                Duration::from_secs(60),
+                8,
+                || async move {
+                    err_calls.fetch_add(1, Ordering::SeqCst);
+                    Err(Error::Profile("probe failed"))
+                },
+            )
+            .await;
+            assert!(res.is_err());
+        }
+        assert_eq!(err_calls.load(Ordering::SeqCst), 2, "failures must never be cached");
+
+        // 7. TOCTOU guard: a config mutation occurring mid-probe prevents caching stale data.
+        let toctou_cache = Mutex::new(SharedOverridesCache::default());
+        let toctou_calls = Arc::new(AtomicUsize::new(0));
+        let cfg_mid = codex_home.join("config.toml");
+        let _ = sealed_shared_overrides_with_probe(
+            &toctou_cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::from_secs(60),
+            8,
+            || {
+                let toctou_calls = Arc::clone(&toctou_calls);
+                let cfg_mid = cfg_mid.clone();
+                async move {
+                    toctou_calls.fetch_add(1, Ordering::SeqCst);
+                    std::fs::write(&cfg_mid, b"# mutated during probe\n").unwrap();
+                    Ok(vec!["mcp_servers.stale.enabled=false".into()])
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(toctou_cache.lock().unwrap().entries.is_empty());
+
+        // 8. TTL expiry and bounded LRU capacity eviction.
+        let ttl_cache = Mutex::new(SharedOverridesCache::default());
+        let ttl_calls = Arc::new(AtomicUsize::new(0));
+        let _ = sealed_shared_overrides_with_probe(
+            &ttl_cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::from_secs(60),
+            8,
+            || {
+                let ttl_calls = Arc::clone(&ttl_calls);
+                async move {
+                    ttl_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec!["mcp_servers.ttl.enabled=false".into()])
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ttl_calls.load(Ordering::SeqCst), 1);
+        std::thread::sleep(Duration::from_millis(2));
+        let _ = sealed_shared_overrides_with_probe(
+            &ttl_cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::ZERO,
+            8,
+            || {
+                let ttl_calls = Arc::clone(&ttl_calls);
+                async move {
+                    ttl_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec!["mcp_servers.ttl.enabled=false".into()])
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ttl_calls.load(Ordering::SeqCst), 2, "expired TTL must re-run probe");
+
+        let mut lru = SharedOverridesCache::default();
+        let fp = SharedOverridesFingerprint::capture(&executable, &home, &codex_home).unwrap();
+        for idx in 0..4 {
+            let key = SharedOverridesCacheKey {
+                executable: executable.clone(),
+                home: home.join(format!("u{idx}")),
+                codex_home: codex_home.clone(),
+            };
+            lru.insert(key, fp.clone(), vec![format!("v{idx}")], 2);
+        }
+        assert_eq!(lru.entries.len(), 2, "cache must enforce bounded LRU capacity");
     }
     #[tokio::test]
     #[ignore = "operator-authorized installed Codex probe; two new isolated model turns"]

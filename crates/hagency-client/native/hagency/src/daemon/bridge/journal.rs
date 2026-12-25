@@ -48,6 +48,15 @@ impl Journal {
         let path = path
             .canonicalize()
             .map_err(|_| error(503, "daemon_bridge_journal_unavailable"))?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut companion = path.as_os_str().to_os_string();
+            companion.push(suffix);
+            let companion = std::path::PathBuf::from(companion);
+            if companion.symlink_metadata().is_ok() {
+                hagency_store::private::open_journal(&companion)
+                    .map_err(|_| error(503, "daemon_bridge_journal_unavailable"))?;
+            }
+        }
         let db = Connection::open_with_flags(
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -76,7 +85,7 @@ impl Journal {
         }
         // Only a file created by this call gets initialized. Existing files
         // must already carry the complete current recovery contract.
-        db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
             .map_err(|_| error(503, "daemon_bridge_journal_unavailable"))?;
         if created {
             let tx = db.unchecked_transaction().map_err(|_| error(503, "daemon_bridge_journal_unavailable"))?;

@@ -70,6 +70,9 @@ inputs=$(/usr/bin/shasum -a 256 "$binary" "$packaging_dir/macos/Info.plist" "$pa
 if [[ -f $binary_dir/octos ]]; then
     inputs+=$'\n'$(/usr/bin/shasum -a 256 "$binary_dir/octos")
 fi
+if [[ -f $binary_dir/hagency-guardian ]]; then
+    inputs+=$'\n'$(/usr/bin/shasum -a 256 "$binary_dir/hagency-guardian")
+fi
 previous_inputs=
 if [[ -f $bundle_dir/inputs ]]; then previous_inputs=$(< "$bundle_dir/inputs"); fi
 if [[ $inputs != "$previous_inputs" || ! -f $bundle/Contents/MacOS/hagency ]]; then
@@ -90,6 +93,10 @@ if [[ $inputs != "$previous_inputs" || ! -f $bundle/Contents/MacOS/hagency ]]; t
     if [[ -f $binary_dir/octos ]]; then
         cp "$binary_dir/octos" "$staging/Hagency Desktop.app/Contents/MacOS/octos"
         /usr/bin/codesign --force --sign - "$staging/Hagency Desktop.app/Contents/MacOS/octos"
+    fi
+    if [[ -f $binary_dir/hagency-guardian ]]; then
+        cp "$binary_dir/hagency-guardian" "$staging/Hagency Desktop.app/Contents/MacOS/hagency-guardian"
+        /usr/bin/codesign --force --sign - "$staging/Hagency Desktop.app/Contents/MacOS/hagency-guardian"
     fi
     cp "$packaging_dir/macos/Info.plist" "$staging/Hagency Desktop.app/Contents/Info.plist"
     plist="$staging/Hagency Desktop.app/Contents/Info.plist"
