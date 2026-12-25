@@ -921,7 +921,7 @@ mod browser_login_tests {
             root.register_as_ui_root(vm);
             root
         });
-        root.view(&mut cx, ids!(manual_server_row)).set_visible(&mut cx, true);
+        root.borrow_mut::<LoginScreen>().unwrap().edit_server(&mut cx);
         let pass = DrawPass::new(&mut cx);
         let mut list = DrawList2d::new(&mut cx);
         let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
