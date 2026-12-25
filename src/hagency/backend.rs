@@ -533,7 +533,7 @@ struct LocalCustody {
     caches: Mutex<Vec<std::sync::Weak<dyn LocalCache>>>,
     owners: Mutex<Vec<::hagency::native_owner::WeakNativeOwner>>,
     drains: std::sync::atomic::AtomicUsize,
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     requesting: std::sync::atomic::AtomicBool,
 }
 struct Inner {

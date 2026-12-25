@@ -1284,23 +1284,22 @@ async fn android_app_open_delivers_once_only_to_a_live_login() {
     let _serial = MOBILE_OAUTH_TEST_LOCK.lock().await;
     let stale = "org.hagency.hagency:/oauth/callback?code=stale&state=old";
     deliver(stale, false);
-    for uri in [
-        MOBILE_OAUTH_REDIRECT_URI,
-        MOBILE_OAUTH_REDIRECT_URI_DOUBLE_SLASH,
-    ] {
-        let (mut rx, _guard) = register_mobile_oauth_waiter();
-        deliver(stale, true);
-        deliver("https://example.org/", false);
-        assert!(matches!(
-            rx.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
-        let callback = format!("{uri}?code=fixture&state=test");
-        deliver(&callback, false);
-        deliver(stale, false);
-        assert_eq!(rx.try_recv().unwrap().unwrap(), callback);
-        assert!(!has_pending_mobile_oauth());
-    }
+    let (mut rx, _guard) = register_mobile_oauth_waiter();
+    deliver(stale, true);
+    deliver("https://example.org/", false);
+    deliver(
+        "org.hagency.hagency://oauth/callback?code=double-slash&state=test",
+        false,
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    let callback = format!("{MOBILE_OAUTH_REDIRECT_URI}?code=fixture&state=test");
+    deliver(&callback, false);
+    deliver(stale, false);
+    assert_eq!(rx.try_recv().unwrap().unwrap(), callback);
+    assert!(!has_pending_mobile_oauth());
 }
 
 #[tokio::test]

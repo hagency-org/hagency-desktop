@@ -409,13 +409,16 @@ fn scrub_jbyte_array(env: &jni::JNIEnv<'_>, array: &jni::objects::JByteArray<'_>
 #[cfg(target_os = "android")]
 fn extract_exception_chain<'local>(
     env: &mut jni::JNIEnv<'local>,
-    root: jni::objects::JObject<'local>,
+    root: &jni::objects::JObject<'_>,
 ) -> Vec<ExceptionEntry> {
     use jni::objects::JString;
 
     const MAX_DEPTH: usize = 4;
     let mut chain = Vec::with_capacity(MAX_DEPTH);
-    let mut current = root;
+    let Ok(mut current) = env.new_local_ref(root) else {
+        clear_pending_exception(env);
+        return chain;
+    };
 
     for _ in 0..MAX_DEPTH {
         if current.is_null() {
@@ -517,7 +520,13 @@ fn take_and_classify_jni_error(
     if throwable.is_null() {
         return Error::Unavailable;
     }
-    let chain = extract_exception_chain(env, jni::objects::JObject::from(throwable));
+    let root = jni::objects::JObject::from(throwable);
+    let chain = env
+        .with_local_frame(32, |frame_env| {
+            Ok::<_, jni::errors::Error>(extract_exception_chain(frame_env, &root))
+        })
+        .unwrap_or_default();
+    let _ = env.delete_local_ref(root);
     clear_pending_exception(env);
     classify_exception_chain(&chain, op)
 }

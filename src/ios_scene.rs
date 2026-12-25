@@ -78,6 +78,8 @@ unsafe extern "C" {
     fn object_getClassName(obj: Id) -> *const c_char;
     fn sel_registerName(name: *const c_char) -> Sel;
     fn objc_msgSend();
+    #[cfg(target_arch = "x86_64")]
+    fn objc_msgSend_stret();
     static _dispatch_main_q: c_void;
     fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: unsafe extern "C" fn(*mut c_void));
 }
@@ -168,6 +170,9 @@ unsafe fn msg_send_bool3(receiver: Id, selector: Sel, a1: Id, a2: Id, a3: Id) ->
 #[inline]
 unsafe fn msg_send_rect0(receiver: Id, selector: Sel) -> CGRect {
     unsafe {
+        #[cfg(target_arch = "x86_64")]
+        let f: unsafe extern "C" fn(Id, Sel) -> CGRect = transmute(objc_msgSend_stret as *const ());
+        #[cfg(not(target_arch = "x86_64"))]
         let f: unsafe extern "C" fn(Id, Sel) -> CGRect = transmute(objc_msgSend as *const ());
         f(receiver, selector)
     }
@@ -267,7 +272,7 @@ unsafe fn sync_window_geometry(win: Id, window_scene: Id) {
         if responds_to(vc, inset_sel) {
             msg_send_void0(vc, inset_sel);
         }
-        let style = DESIRED_UI_STYLE.load(Ordering::Relaxed);
+        let style = DESIRED_UI_STYLE.load(Ordering::Acquire);
         if style != 0 {
             apply_window_ui_style(win, style);
         }
@@ -288,16 +293,18 @@ unsafe fn apply_window_ui_style(win: Id, style: isize) {
 }
 
 unsafe extern "C" fn apply_desired_ui_style_on_main(_ctx: *mut c_void) {
-    let style = DESIRED_UI_STYLE.load(Ordering::Relaxed);
+    let style = DESIRED_UI_STYLE.load(Ordering::Acquire);
     if style == 0 {
         return;
     }
     unsafe {
-        for slot in [&HAL_WINDOW, &SCENE_WINDOW] {
-            let win = slot.load(Ordering::Acquire);
-            if !win.is_null() {
-                apply_window_ui_style(win, style);
-            }
+        let hal_win = HAL_WINDOW.load(Ordering::Acquire);
+        if !hal_win.is_null() {
+            apply_window_ui_style(hal_win, style);
+        }
+        let scene_win = SCENE_WINDOW.load(Ordering::Acquire);
+        if !scene_win.is_null() && scene_win != hal_win {
+            apply_window_ui_style(scene_win, style);
         }
     }
 }
@@ -307,7 +314,7 @@ unsafe extern "C" fn apply_desired_ui_style_on_main(_ctx: *mut c_void) {
 /// on-screen keyboard match Hagency's active appearance immediately.
 pub fn sync_user_interface_style(dark: bool) {
     let style: isize = if dark { 2 } else { 1 };
-    DESIRED_UI_STYLE.store(style, Ordering::Relaxed);
+    DESIRED_UI_STYLE.store(style, Ordering::Release);
     unsafe {
         dispatch_async_f(
             ptr::addr_of!(_dispatch_main_q),

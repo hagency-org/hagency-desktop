@@ -11,13 +11,22 @@ pub extern "system" fn on_app_open(
     is_path: jni::sys::jboolean,
     _at_launch: jni::sys::jboolean,
 ) {
-    if item.is_null() {
-        return;
-    }
-    if let Ok(value) = env.get_string(&item) {
-        let raw: String = value.into();
-        deliver(&raw, is_path != jni::sys::JNI_FALSE);
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if item.is_null() || env.exception_check().unwrap_or(true) {
+            return;
+        }
+        match env.get_string(&item) {
+            Ok(value) => {
+                let raw: String = value.into();
+                deliver(&raw, is_path != jni::sys::JNI_FALSE);
+            }
+            Err(_) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+            }
+        }
+    }));
 }
 
 pub(super) fn deliver(raw: &str, is_path: bool) {

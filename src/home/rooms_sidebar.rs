@@ -711,7 +711,7 @@ mod tests {
                 (unreads.size.y - 26.0).abs() < 0.5
                     && unreads.pos.y >= filters.pos.y - 0.5
                     && unreads.pos.y + unreads.size.y <= filters.pos.y + filters.size.y + 0.5,
-                "{style:?}: filter tag stays 26pt inside 32pt row without bottom clipping: {unreads:?} in {filters:?}"
+                "{style:?}: filter tag stays 26pt inside 38pt row without bottom clipping: {unreads:?} in {filters:?}"
             );
         }
     }
