@@ -1475,7 +1475,7 @@ async fn local_cached_room_timestamps(
         && let Ok((cache, _drop_handles)) = ec.room(room_id).await
         && let Ok(cached_events) = cache.events().await
     {
-        #[derive(Deserialize)]
+        #[derive(serde::Deserialize)]
         struct RawTsEnvelope<'a> {
             event_id: Option<std::borrow::Cow<'a, str>>,
             origin_server_ts: Option<u64>,
