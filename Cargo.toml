@@ -728,5 +728,5 @@ required-features = ["onboarding-test-support"]
 name = "message_metadata_review"
 required-features = ["onboarding-test-support"]
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
 ashpd = { version = "=0.10.3", default-features = false, features = ["async-std"] }

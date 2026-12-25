@@ -169,9 +169,28 @@ export default class EntryAbility extends UIAbility {
     this.openExternalUrl(url);
   }
 
+  private isSafeExternalUrl(url: string): boolean {
+    if (url.length === 0 || url.length > 8192) {
+      return false;
+    }
+    for (let i = 0; i < url.length; i++) {
+      const code = url.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f) {
+        return false;
+      }
+    }
+    const lower = url.toLowerCase();
+    return lower.startsWith('https://') || lower.startsWith('http://') || lower.startsWith('mailto:');
+  }
+
   private openExternalUrl(url: string): void {
+    const trimmed = url.trim();
+    if (!this.isSafeExternalUrl(trimmed)) {
+      hilog.warn(DOMAIN, 'makepad', 'rejected unsafe external URL');
+      return;
+    }
     const options: OpenLinkOptions = { appLinkingOnly: false };
-    this.context.openLink(url, options).catch((openErr: BusinessError) => {
+    this.context.openLink(trimmed, options).catch((openErr: BusinessError) => {
       hilog.warn(
         DOMAIN,
         'makepad',
@@ -181,7 +200,7 @@ export default class EntryAbility extends UIAbility {
       const fallbackWant: Want = {
         action: 'ohos.want.action.viewData',
         entities: ['entity.system.browsable'],
-        uri: url,
+        uri: trimmed,
       };
       this.context.startAbility(fallbackWant).catch((startErr: BusinessError) => {
         hilog.warn(

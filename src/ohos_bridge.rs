@@ -101,6 +101,9 @@ pub fn rinx_init_ohos_env(files_dir: String, cache_dir: String, temp_dir: String
     let mut slot = OHOS_ENV_DIRS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.as_ref() == Some(&dirs) {
+        return true;
+    }
     // SAFETY: Invoked during `EntryAbility.onCreate` initialization before
     // background tasks read these variables; writes are serialized under `OHOS_ENV_DIRS`.
     unsafe {

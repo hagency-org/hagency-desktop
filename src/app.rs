@@ -1907,6 +1907,7 @@ impl AppMain for App {
         if matches!(event, Event::Scroll(_)) { crate::shared::scroll_blocks::release_undrawn(cx); }
         if matches!(event, Event::Timer(_)) { crate::sliding_sync::collect_unclaimed_timelines(); }
         if matches!(event, Event::Signal) {
+            crate::login::ohos_bridge::process_incoming_open_urls();
             crate::avatar_cache::process_avatar_updates(cx);
             crate::profile::user_profile_cache::process_user_profile_updates(cx);
             crate::room_preview_cache::process_room_preview_updates(cx);

@@ -402,7 +402,7 @@ pub fn collect_images(cx: &mut Cx) {
 // a replacement from encoded bytes. Never opt in an animation atlas, a
 // CPU-edited surface, or a backend that restores a lost context from pixels.
 pub(crate) fn discard_static_pixels_after_upload(cx: &mut Cx, texture: &Texture) {
-    if cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"))
+    if cfg!(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))
         && texture.animation(cx).is_none()
         && matches!(texture.get_format(cx), TextureFormat::VecBGRAu8_32 { .. } | TextureFormat::VecMipBGRAu8_32 { .. })
     {
@@ -1569,7 +1569,7 @@ mod completion_tests {
     #[test]
     fn immutable_images_keep_pixels_until_upload_and_exclude_animated_atlases() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
-        let desktop = cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"));
+        let desktop = cfg!(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))));
         for animated in [false, true] {
             let mut buffer = image_cache::ImageBuffer::new(&[255; 8], 2, 1).unwrap();
             if animated {

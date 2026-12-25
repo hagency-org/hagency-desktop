@@ -26,8 +26,8 @@ export const socketSent: (id: string, ok: boolean) => void;
 export const socketClosed: (id: string) => void;
 
 // Hagency / Rinx N-API extensions (sandbox paths, OAuth deep link & browser bridge, private export).
-export const rinxInitOhosEnv: ((filesDir: string, cacheDir: string, tempDir: string) => void) | undefined;
-export const rinxDeliverOpenUrl: ((url: string) => void) | undefined;
+export const rinxInitOhosEnv: ((filesDir: string, cacheDir: string, tempDir: string) => boolean) | undefined;
+export const rinxDeliverOpenUrl: ((url: string) => boolean) | undefined;
 export const rinxTakeOpenUrl: (() => string) | undefined;
 export const rinxTakeExport: (() => string) | undefined;
 export const rinxAuthorizeExport: ((id: string) => boolean) | undefined;

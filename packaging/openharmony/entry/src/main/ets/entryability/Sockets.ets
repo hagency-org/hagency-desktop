@@ -60,6 +60,13 @@ export function socketOpen(request: string): void {
     }).catch((_: BusinessError) => makepad.socketOpened(id, true, undefined));
   }).catch((e: BusinessError) => {
     hilog.warn(DOMAIN, 'makepad', 'socket %{public}s did not open: %{public}d %{public}s', id, e.code, e.message);
+    if (streams.get(id) === stream) {
+      streams.delete(id);
+    }
+    stream.off('message');
+    stream.off('close');
+    stream.off('error');
+    stream.close().catch((_: BusinessError) => {});
     makepad.socketOpened(id, false, undefined);
   });
 }
