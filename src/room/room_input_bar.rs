@@ -135,7 +135,7 @@ script_mod! {
         show_bg: true,
         draw_bg +: {
             color: (RBX_BG_HOVER)
-            border_radius: 6.0
+            border_radius: mod.widgets.RINX_RADIUS_MD
             border_size: 1.0
             border_color: (RBX_STROKE_SOFT)
         }
@@ -148,7 +148,7 @@ script_mod! {
             thumb := Image {
                 width: Fill, height: Fill
                 fit: ImageFit.Smallest
-                draw_bg +: { border_radius: 4.0 }
+                draw_bg +: { border_radius: mod.widgets.RINX_RADIUS_XS }
             }
         }
 
@@ -585,7 +585,7 @@ script_mod! {
                             draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: (12.5 * mod.widgets.RINX_TEXT_SCALE)}}
                             draw_bg +: {
                                 color: mod.widgets.RINX_SURFACE color_hover: mod.widgets.RINX_SURFACE color_focus: mod.widgets.RINX_SURFACE
-                                color_empty: mod.widgets.RINX_SURFACE border_radius: 5
+                                color_empty: mod.widgets.RINX_SURFACE border_radius: mod.widgets.RINX_RADIUS_SM
                             }
                         }
                     }

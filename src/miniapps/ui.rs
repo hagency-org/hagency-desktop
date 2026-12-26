@@ -429,7 +429,7 @@ script_mod! {
             catalog_list := PortalList {width: Fill height: Fill
                 App := View {width: Fill height: Fit flow: Down padding: Inset{bottom: 8}
                     card := RoundedView {width: Fill height: Fit padding: 16 spacing: 12 flow: Right align: Align{y: 0.5}
-                        draw_bg +: {color: RINX_SURFACE border_color: RINX_BORDER border_size: 1 border_radius: theme.corner_radius}
+                        draw_bg +: {color: RINX_SURFACE border_color: RINX_BORDER border_size: 1 border_radius: RINX_RADIUS_MD}
                         article_icon := View {width: Fit height: Fit
                             Icon {width: 28 height: 28 draw_icon +: {svg: ICON_FILE color: RINX_ACCENT}}
                         }
@@ -450,7 +450,7 @@ script_mod! {
                     title := RinxLabel {text: #(crate::i18n::tr("Imported apps")) i18n_text: "Imported apps"}
                 }
                 ImportedApp := RoundedView {width: Fill height: Fit margin: Inset{bottom: 8} padding: 14 spacing: 10 flow: Down
-                    draw_bg +: {color: RINX_SURFACE border_color: RINX_BORDER border_size: 1 border_radius: theme.corner_radius}
+                    draw_bg +: {color: RINX_SURFACE border_color: RINX_BORDER border_size: 1 border_radius: RINX_RADIUS_MD}
                     top := View {width: Fill height: Fit flow: Right spacing: 12 align: Align{y: 0.5}
                         Icon {width: 24 height: 24 draw_icon +: {svg: ICON_SQUARES color: RINX_ACCENT}}
                         copy := View {width: Fill height: Fit flow: Down spacing: 4
@@ -537,7 +537,7 @@ script_mod! {
                     title := RinxPageTitle {width: Fill flow: Flow.Right{wrap: true}}
                 }
                 identity := RoundedView {width: Fill height: Fit padding: 16 flow: Down spacing: 8
-                    draw_bg +: {color: RINX_SURFACE border_color: RINX_BORDER border_size: 1 border_radius: theme.corner_radius}
+                    draw_bg +: {color: RINX_SURFACE border_color: RINX_BORDER border_size: 1 border_radius: RINX_RADIUS_MD}
                     runtime := RinxLabel {width: Fill flow: Flow.Right{wrap: true}}
                     account := RinxHint {width: Fill flow: Flow.Right{wrap: true}}
                 }
@@ -571,7 +571,7 @@ script_mod! {
                 owner := RinxLabel {width: Fill flow: Flow.Right{wrap: true}}
                 status := RinxLabel {width: Fill flow: Flow.Right{wrap: true}}
                 details := RoundedView {width: Fill height: Fit flow: Down padding: 16
-                    draw_bg +: {color: RINX_SURFACE border_color: RINX_BORDER border_size: 1 border_radius: theme.corner_radius}
+                    draw_bg +: {color: RINX_SURFACE border_color: RINX_BORDER border_size: 1 border_radius: RINX_RADIUS_MD}
                     copy := RinxLabel {width: Fill flow: Flow.Right{wrap: true}}
                 }
             }
@@ -587,7 +587,7 @@ script_mod! {
                 owner := RinxLabel {width: Fill flow: Flow.Right{wrap: true}}
                 status := RinxHint {width: Fill flow: Flow.Right{wrap: true}}
                 details := RoundedView {width: Fill height: Fit flow: Down padding: 16
-                    draw_bg +: {color: RINX_SURFACE border_color: RINX_BORDER border_size: 1 border_radius: theme.corner_radius}
+                    draw_bg +: {color: RINX_SURFACE border_color: RINX_BORDER border_size: 1 border_radius: RINX_RADIUS_MD}
                     copy := RinxLabel {width: Fill flow: Flow.Right{wrap: true}}
                 }
                 toggle_details := RinxButton {visible:false text: #(crate::i18n::tr("Show request details")) i18n_text: "Show request details"}

@@ -91,14 +91,20 @@ pub enum HeaderCategory {
     None,
 }
 impl HeaderCategory {
-    fn as_str(&self) -> &'static str {
+    fn localized_label(&self) -> &'static str {
         match self {
-            HeaderCategory::Invites => "Invites",
-            HeaderCategory::Favorites => "Favorites",
-            HeaderCategory::RegularRooms => "Rooms",
-            HeaderCategory::DirectRooms => "People",
-            HeaderCategory::LowPriority => "Low Priority",
-            HeaderCategory::LeftRooms => "Left Rooms",
+            HeaderCategory::Invites => crate::i18n::tr("Invites"),
+            HeaderCategory::Favorites => crate::i18n::tr("Favorites"),
+            HeaderCategory::RegularRooms => crate::i18n::tr("Rooms"),
+            HeaderCategory::DirectRooms => crate::i18n::tr("People"),
+            HeaderCategory::LowPriority => crate::i18n::tr("Low Priority"),
+            HeaderCategory::LeftRooms => {
+                if crate::i18n::language() == crate::i18n::Language::Chinese {
+                    "已离开的房间"
+                } else {
+                    "Left Rooms"
+                }
+            }
             HeaderCategory::None => "",
         }
     }
@@ -145,7 +151,7 @@ impl Widget for CollapsibleHeader {
         if let Some(mut arrow) = self.view.child_by_path(ids!(collapse_icon)).borrow_mut::<ExpandArrow>() {
             arrow.set_is_open_no_animate(self.is_expanded);
         }
-        self.view.child_by_path(ids!(label)).set_text(cx, self.category.as_str());
+        self.view.child_by_path(ids!(label)).set_text(cx, self.category.localized_label());
         self.view.child_by_path(ids!(unread_badge))
             .as_unread_badge()
             // Only mentions surface on the (calm) group header; the plain unread

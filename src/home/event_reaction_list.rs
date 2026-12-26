@@ -16,37 +16,66 @@ script_mod! {
     use mod.widgets.*
 
 
-    mod.widgets.COLOR_BUTTON_GREY = mod.widgets.RINX_FIELD
-    mod.widgets.REACTION_LIST_PADDING_RIGHT = 30.0;
+    mod.widgets.COLOR_BUTTON_GREY = mod.widgets.RINX_SURFACE
+    mod.widgets.REACTION_LIST_PADDING_RIGHT = 0.0;
 
     mod.widgets.ReactionList = #(ReactionList::register_widget(vm)) {
-        width: Fill,
+        width: Fit,
         height: Fit,
-        flow: Flow.Right{wrap: true},
-        margin: Inset{top: 5.0}
-        padding: Inset{
-            right: (mod.widgets.REACTION_LIST_PADDING_RIGHT)
-        }
+        flow: Flow.Right{wrap: true, row_align: RowAlign.Center},
+        spacing: 4.0,
+        wrap_spacing: 4.0,
+        margin: Inset{top: 3.0},
+        padding: 0,
         item: SolidView {
-            width: Fit, height: Fit, flow: Right, spacing: 4,
-            align: Align{y: 0.5}, padding: 6,
-            margin: Inset{top: 3, bottom: 3, left: 0, right: 6}
+            width: Fit,
+            height: (22.0 * mod.widgets.RINX_TEXT_SCALE),
+            flow: Flow.Right{wrap: false, row_align: RowAlign.Top},
+            spacing: 3.5,
+            align: Align{x: 0.5, y: 0.5},
+            padding: Inset{left: 7.0, right: 7.0, top: 0.0, bottom: 0.0},
+            margin: 0,
             draw_bg +: {
-                reaction_bg_color: instance(mod.widgets.RINX_FIELD)
+                reaction_bg_color: instance(mod.widgets.RINX_SURFACE)
                 reaction_border_color: instance(mod.widgets.RINX_BORDER)
                 color_hover: instance(mod.widgets.RINX_HOVER)
                 hover: instance(0.0)
                 pixel: fn() {
                     let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                    sdf.box(1.5, 1.5, self.rect_size.x - 3.0, self.rect_size.y - 3.0, 3.0)
-                    sdf.fill_keep(self.reaction_bg_color.mix(self.color_hover, self.hover * 0.2))
-                    sdf.stroke(self.reaction_border_color, 1.5)
+                    let r = min(self.rect_size.y * 0.5, 5.5)
+                    sdf.box(0.75, 0.75, self.rect_size.x - 1.5, self.rect_size.y - 1.5, r)
+                    sdf.fill_keep(self.reaction_bg_color.mix(self.color_hover, self.hover * 0.45))
+                    sdf.stroke(self.reaction_border_color, 1.0)
                     return sdf.result
                 }
             }
-            custom_emoji := mod.widgets.InlineImage {visible: false, width: 18, height: 18}
-            reaction := Label {width: Fit, height: Fit, draw_text +: {color: mod.widgets.RINX_INK, text_style: REGULAR_TEXT {font_size: 12}}}
-            count := Label {width: Fit, height: Fit, draw_text +: {color: mod.widgets.RINX_INK, text_style: REGULAR_TEXT {font_size: 10}}}
+            custom_emoji := mod.widgets.InlineImage {
+                visible: false,
+                width: (14.0 * mod.widgets.RINX_TEXT_SCALE),
+                height: (14.0 * mod.widgets.RINX_TEXT_SCALE),
+            }
+            reaction := Label {
+                width: Fit,
+                height: Fit,
+                padding: 0,
+                margin: 0,
+                draw_text +: {
+                    ink_centered: false,
+                    color: mod.widgets.RINX_INK,
+                    text_style: REGULAR_TEXT {font_size: (11.0 * mod.widgets.RINX_TEXT_SCALE)}
+                }
+            }
+            count := Label {
+                width: Fit,
+                height: Fit,
+                padding: 0,
+                margin: 0,
+                draw_text +: {
+                    ink_centered: false,
+                    color: mod.widgets.RINX_MUTED,
+                    text_style: USERNAME_TEXT_STYLE {font_size: (9.5 * mod.widgets.RINX_TEXT_SCALE)}
+                }
+            }
         }
     }
 
@@ -104,12 +133,12 @@ impl ScriptHook for ReactionList {
                 for (button, data) in &mut self.children {
                     button.script_apply(vm, apply, scope, template);
                     populate_reaction_button(vm.cx_mut(), button, data);
-                    let (bg, border) = if data.includes_user {
-                        (self.appearance.selected, self.appearance.accent)
+                    let (bg, border, count_color) = if data.includes_user {
+                        (self.appearance.selected, self.appearance.accent, self.appearance.accent)
                     } else {
-                        (self.appearance.field, self.appearance.border)
+                        (self.appearance.surface, self.appearance.border, self.appearance.muted)
                     };
-                    set_reaction_colors(vm.cx_mut(), button, bg, border);
+                    set_reaction_colors(vm.cx_mut(), button, bg, border, count_color);
                 }
             }
         }
@@ -117,6 +146,10 @@ impl ScriptHook for ReactionList {
 }
 impl Widget for ReactionList {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        if self.children.is_empty() {
+            self.area = Area::Empty;
+            return DrawStep::done();
+        }
         cx.begin_turtle(walk, self.layout);
         for (button, _) in self.children.iter_mut() {
             let _ = button.draw(cx, scope);
@@ -167,12 +200,12 @@ impl Widget for ReactionList {
                             reaction: reaction_data.reaction.clone(),
                         });
                         // update the reaction button before the timeline is updated
-                        let (bg_color, border_color) = if !reaction_data.includes_user {
-                            (self.appearance.selected, self.appearance.accent)
+                        let (bg_color, border_color, count_color) = if !reaction_data.includes_user {
+                            (self.appearance.selected, self.appearance.accent, self.appearance.accent)
                         } else {
-                            (self.appearance.field, self.appearance.border)
+                            (self.appearance.surface, self.appearance.border, self.appearance.muted)
                         };
-                        set_reaction_colors(cx, button_ref, bg_color, border_color);
+                        set_reaction_colors(cx, button_ref, bg_color, border_color, count_color);
                         self.do_hover_out(cx, scope, button_ref);
                     }
                     break;
@@ -222,6 +255,10 @@ impl ReactionList {
 
 
 impl ReactionListRef {
+    pub fn has_reactions(&self) -> bool {
+        self.borrow().is_some_and(|inner| !inner.children.is_empty())
+    }
+
     pub fn get_own_reactions(&self) -> Vec<String> {
         self.borrow().map(|inner| inner.children.iter()
             .filter(|(_, data)| data.includes_user).map(|(_, data)| data.reaction.clone()).collect()
@@ -300,12 +337,12 @@ impl ReactionListRef {
             if is_custom_emoji(reaction_text) {
                 inner.custom_emoji_images.push(button.inline_image(cx, ids!(custom_emoji)));
             }
-            let (bg_color, border_color) = if reaction_data.includes_user {
-                (inner.appearance.selected, inner.appearance.accent)
+            let (bg_color, border_color, count_color) = if reaction_data.includes_user {
+                (inner.appearance.selected, inner.appearance.accent, inner.appearance.accent)
             } else {
-                (inner.appearance.field, inner.appearance.border)
+                (inner.appearance.surface, inner.appearance.border, inner.appearance.muted)
             };
-            set_reaction_colors(cx, &button, bg_color, border_color);
+            set_reaction_colors(cx, &button, bg_color, border_color, count_color);
             inner.children.push((button, reaction_data));
         }
         inner.timeline_kind = Some(timeline_kind.clone());
@@ -488,11 +525,20 @@ fn populate_reaction_button(cx: &mut Cx, button: &ViewRef, data: &ReactionData) 
     button.label(cx, ids!(count)).set_text(cx, &data.reaction_senders.len().to_string());
 }
 
-fn set_reaction_colors(cx: &mut Cx, view: &ViewRef, background: Vec4f, border: Vec4f) {
-    if let Some(mut view) = view.borrow_mut() {
-        view.draw_bg.set_dyn_instance(cx, id!(reaction_bg_color), &[background.x, background.y, background.z, background.w]);
-        view.draw_bg.set_dyn_instance(cx, id!(reaction_border_color), &[border.x, border.y, border.z, border.w]);
-        view.redraw(cx);
+fn set_reaction_colors(
+    cx: &mut Cx,
+    view: &ViewRef,
+    background: Vec4f,
+    border: Vec4f,
+    count_color: Vec4f,
+) {
+    if let Some(mut inner) = view.borrow_mut() {
+        inner.draw_bg.set_dyn_instance(cx, id!(reaction_bg_color), &[background.x, background.y, background.z, background.w]);
+        inner.draw_bg.set_dyn_instance(cx, id!(reaction_border_color), &[border.x, border.y, border.z, border.w]);
+        inner.redraw(cx);
+    }
+    if let Some(mut label) = view.label(cx, ids!(count)).borrow_mut() {
+        label.draw_text.color = count_color;
     }
 }
 

@@ -131,9 +131,9 @@ script_mod! {
         width: Fill { max: (NAVIGATION_TAB_BAR_SIZE * 2) },
         // Non-fixed height: let the label grow down (important on Desktop mode).
         height: Fit
-        margin: 2,
+        margin: Inset{top: 0, bottom: 1, left: 2, right: 2},
         align: Align{ x: 0.5, y: 0.5 }
-        padding: 4,
+        padding: Inset{top: 1, bottom: 2, left: 2, right: 2},
 
         label := Label {
             padding: 0

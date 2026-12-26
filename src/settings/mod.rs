@@ -5,11 +5,13 @@ pub mod device_sessions;
 pub mod account_settings;
 pub(crate) mod crypto_settings;
 pub mod app_settings;
+pub mod notification_settings;
 pub mod privacy_settings;
 pub mod about_settings;
 pub mod app_preferences;
 pub mod appearance;
 pub mod theme_studio;
+pub mod window;
 
 pub fn script_mod(vm: &mut ScriptVm) {
     theme_studio::script_mod(vm);
@@ -17,6 +19,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     crypto_settings::script_mod(vm);
     account_settings::script_mod(vm);
     app_settings::script_mod(vm);
+    notification_settings::script_mod(vm);
     privacy_settings::script_mod(vm);
     about_settings::script_mod(vm);
     device_sessions::script_mod(vm);

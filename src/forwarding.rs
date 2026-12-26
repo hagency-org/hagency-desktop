@@ -22,7 +22,6 @@ use crate::{
 pub const MSGTYPE: &str = "rs.robius.robrix.forwarded_chat";
 const MAX_MESSAGES: usize = 100;
 const MAX_BUNDLE_BYTES: usize = 32_000;
-const CAPTION_PADDING: f64 = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ForwardMessage {
@@ -184,10 +183,19 @@ script_mod! {
         }
     }
     mod.widgets.ForwardPanel = #(ForwardPanel::register_widget(vm)) {
-        ..mod.widgets.SolidView
-        width: Fill height: Fill flow: Down
-        padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(CAPTION_PADDING) bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM}
-        draw_bg.color: mod.widgets.RINX_PAGE
+        ..mod.widgets.RoundedView
+        width: Fill { max: 560 }
+        height: Fill { max: 680 }
+        margin: Inset{top: 36, bottom: 24, left: 20, right: 20}
+        flow: Down
+        padding: Inset{top: 8, left: 2, right: 2, bottom: 12}
+        show_bg: true
+        draw_bg +: {
+            color: mod.widgets.RINX_PAGE
+            border_color: mod.widgets.RINX_BORDER_OVERLAY
+            border_size: 1.0
+            border_radius: mod.widgets.RINX_RADIUS_LG
+        }
         header := DetailHeader {title.text: #(crate::i18n::tr("Select Messages")) title.i18n_text: "Select Messages"}
         summary := Label {width: Fill height: Fit padding: 12 flow: Flow.Right{wrap: true} draw_text +: {color: mod.widgets.RINX_ACCENT text_style: theme.font_regular {font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}}
         messages_view := View {

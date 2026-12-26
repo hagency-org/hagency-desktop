@@ -28,8 +28,19 @@ fn each_button_maps_to_an_existing_message_action() {
         MessageAction::OpenMessageContextMenu { abs_pos, .. } if abs_pos == pos
     ));
     assert!(matches!(toolbar_action(ToolbarButton::ReplyInThread, d(), pos), MessageAction::ReplyInThread(x) if x.item_id == 7));
-    assert!(matches!(toolbar_action(ToolbarButton::CopyLink, d(), pos), MessageAction::CopyLink(x) if x.item_id == 7));
+    assert!(matches!(toolbar_action(ToolbarButton::CopyText, d(), pos), MessageAction::CopyText(x) if x.item_id == 7));
     assert!(matches!(toolbar_action(ToolbarButton::Forward, d(), pos), MessageAction::SelectForward(x) if x.item_id == 7));
+    #[cfg(feature = "agent_chat")]
+    {
+        assert!(matches!(
+            toolbar_action(ToolbarButton::ViewMarkdown, d(), pos),
+            MessageAction::ExportAnswer { details, pdf: false } if details.item_id == 7
+        ));
+        assert!(matches!(
+            toolbar_action(ToolbarButton::ViewPdf, d(), pos),
+            MessageAction::ExportAnswer { details, pdf: true } if details.item_id == 7
+        ));
+    }
 }
 
 #[test]
@@ -44,9 +55,15 @@ fn buttons_follow_the_context_menu_ability_flags() {
 
     let thread_view = all - MessageAbilities::CanReplyInThread;
     assert!(!ToolbarButton::ReplyInThread.is_shown(thread_view));
-    assert!(!ToolbarButton::CopyLink.is_shown(all - MessageAbilities::HasEventId));
+    assert!(!ToolbarButton::CopyText.is_shown(all - MessageAbilities::CanCopyText));
     assert!(!ToolbarButton::Forward.is_shown(all - MessageAbilities::CanForward));
     assert!(!ToolbarButton::React.is_shown(all - MessageAbilities::CanReact));
+    #[cfg(feature = "agent_chat")]
+    {
+        let short_greeting = all - MessageAbilities::PreferQuickExport;
+        assert!(!ToolbarButton::ViewMarkdown.is_shown(short_greeting));
+        assert!(!ToolbarButton::ViewPdf.is_shown(short_greeting));
+    }
 }
 
 #[test]

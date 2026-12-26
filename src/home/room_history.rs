@@ -194,8 +194,10 @@ script_mod! {
     use mod.widgets.*
 
     mod.widgets.RoomHistoryPanel = #(RoomHistoryPanel::register_widget(vm)) {
-        ..mod.widgets.SolidView
-        width: Fill height: Fill flow: Down draw_bg.color: mod.widgets.RINX_PAGE
+        ..mod.widgets.RoundedView
+        width: Fill height: Fill flow: Down
+        show_bg: true
+        draw_bg +: {color: mod.widgets.RINX_PAGE border_size: 0.0 border_radius: 0.0}
         padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(CAPTION_PADDING) bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM}
         header := DetailHeader {title.text: #(crate::i18n::tr("Search Chat History")) title.i18n_text: "Search Chat History"}
         room_name := Label {width: Fill height: Fit margin: 12 max_lines: 1 text_overflow: Ellipsis draw_text +: {color: mod.widgets.RINX_ACCENT text_style: theme.font_regular {font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}

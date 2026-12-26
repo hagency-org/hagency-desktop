@@ -639,7 +639,7 @@ script_mod! {
             color: mod.widgets.RINX_SELECTED
             border_color: mod.widgets.RINX_BORDER
             border_size: 0.75
-            border_radius: 4.0
+            border_radius: mod.widgets.RINX_RADIUS_XS
         }
         space_tag_icon := Icon {
             width: 10, height: 10
@@ -700,7 +700,7 @@ script_mod! {
             color_selected_hover: instance(RBX_BG_ROW_SELECTED_HOVER)
             border_color: instance(#0000)
             border_size: uniform(0.0)
-            border_radius: uniform(6.0)
+            border_radius: uniform(3.4)
             border_inset: uniform(vec4(0.0))
 
             get_color: fn() -> vec4 {

@@ -189,7 +189,7 @@ script_mod! {
             color: mod.widgets.RINX_FIELD
             color_hover: mod.widgets.RINX_HOVER
             color_down: mod.widgets.RINX_PRESSED
-            border_radius: 3.0
+            border_radius: mod.widgets.RINX_RADIUS_XS
             border_size: 1.0
             border_color: mod.widgets.RINX_BORDER
             border_color_hover: mod.widgets.RINX_BORDER

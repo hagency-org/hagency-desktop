@@ -730,8 +730,11 @@ impl Widget for HomeScreen {
                     Some(NavigationBarAction::GoToSpace { space_name_id }) => {
                         self.switch_to_tab(cx, app_state, SelectedTab::Space { space_name_id: space_name_id.clone() });
                     }
-                    // Only open the settings screen if it is not currently open.
+                    // Only open the embedded settings page when not hosted in a native desktop window.
                     Some(NavigationBarAction::OpenSettings | NavigationBarAction::OpenOwnProfile) => {
+                        if crate::settings::window::uses_native_window(cx) && effective_is_desktop(cx) {
+                            continue;
+                        }
                         if !matches!(app_state.selected_tab, SelectedTab::Settings) {
                             self.previous_selection = std::mem::replace(&mut app_state.selected_tab, SelectedTab::Settings);
                             cx.action(NavigationBarAction::TabSelected(app_state.selected_tab.clone()));

@@ -2,7 +2,7 @@ use crate::settings::device_sessions::DeviceSessionsWidgetExt;
 
 use makepad_widgets::*;
 
-use crate::{app::AppState, home::navigation_tab_bar::{NavigationBarAction, SelectedTab, get_own_profile}, profile::user_profile::UserProfile, settings::{PopulateMode, account_settings::AccountSettingsWidgetExt, app_settings::AppSettingsWidgetExt, crypto_settings::CryptoSettingsAction, privacy_settings::PrivacySettingsWidgetExt}};
+use crate::{app::AppState, home::navigation_tab_bar::{NavigationBarAction, SelectedTab, get_own_profile}, profile::user_profile::UserProfile, settings::{PopulateMode, account_settings::AccountSettingsWidgetExt, app_settings::AppSettingsWidgetExt, crypto_settings::CryptoSettingsAction, notification_settings::NotificationSettingsWidgetExt, privacy_settings::PrivacySettingsWidgetExt}};
 
 /// Accent "selected" style for a settings category tab.
 fn apply_settings_tab_selected(cx: &mut Cx, button: &mut ButtonRef) {
@@ -127,6 +127,7 @@ script_mod! {
 
                 category_account_button := mod.widgets.SettingsCategoryTab { text: #(crate::i18n::tr("Account")) i18n_text: "Account" }
                 category_devices_button := mod.widgets.SettingsCategoryTab { text: #(crate::i18n::tr("Devices and sessions")) i18n_text: "Devices and sessions" }
+                category_notifications_button := mod.widgets.SettingsCategoryTab { text: #(crate::i18n::tr("Notifications")) i18n_text: "Notifications" }
                 category_preferences_button := mod.widgets.SettingsCategoryTab { text: #(crate::i18n::tr("Preferences")) i18n_text: "Preferences" }
                 category_privacy_button := mod.widgets.SettingsCategoryTab { text: #(crate::i18n::tr("Privacy")) i18n_text: "Privacy" }
                 category_about_button := mod.widgets.SettingsCategoryTab { text: #(crate::i18n::tr("About")) i18n_text: "About" }
@@ -152,6 +153,13 @@ script_mod! {
                 devices_settings_page := ScrollYView {
                     width: Fill height: Fill flow: Down
                     device_sessions := DeviceSessions {}
+                }
+                notifications_settings_page := ScrollYView {
+                    width: Fill, height: Fill
+                    flow: Down
+                    padding: Inset{right: 12}
+                    notification_settings := NotificationSettings {}
+                    View { width: Fill, height: 20 }
                 }
                 preferences_settings_page := ScrollYView {
                     width: Fill, height: Fill
@@ -194,6 +202,7 @@ enum SettingsCategory {
     #[default]
     Account,
     Devices,
+    Notifications,
     Preferences,
     Privacy,
     About,
@@ -227,6 +236,11 @@ impl Widget for SettingsScreen {
             } else if self.view.button(cx, ids!(category_devices_button)).clicked(actions) {
                 self.set_selected_category(cx, SettingsCategory::Devices);
                 self.view.device_sessions(cx, ids!(device_sessions)).refresh(cx);
+            } else if self.view.button(cx, ids!(category_notifications_button)).clicked(actions) {
+                self.set_selected_category(cx, SettingsCategory::Notifications);
+                if let Some(app_state) = scope.data.get::<AppState>() {
+                    self.view.notification_settings(cx, ids!(notification_settings)).populate(cx, &app_state.app_prefs);
+                }
             } else if self.view.button(cx, ids!(category_preferences_button)).clicked(actions) {
                 self.set_selected_category(cx, SettingsCategory::Preferences);
             } else if self.view.button(cx, ids!(category_privacy_button)).clicked(actions) {
@@ -372,8 +386,9 @@ impl SettingsScreen {
         match mode {
             PopulateMode::Initial => {
                 self.view.account_settings(cx, ids!(account_settings)).populate(cx, profile);
+                self.view.notification_settings(cx, ids!(notification_settings)).populate(cx, &app_state.app_prefs);
                 self.view.app_settings(cx, ids!(app_settings)).populate(cx, &app_state.app_prefs);
-                self.view.privacy_settings(cx, ids!(privacy_settings)).populate(cx);
+                self.view.privacy_settings(cx, ids!(privacy_settings)).populate(cx, &app_state.app_prefs);
             }
             PopulateMode::AfterReapply => {
                 self.view.account_settings(cx, ids!(account_settings)).restore_after_reapply(cx);
@@ -391,6 +406,7 @@ impl SettingsScreen {
         let page = match self.selected_category {
             SettingsCategory::Account => id!(account_settings_page),
             SettingsCategory::Devices => id!(devices_settings_page),
+            SettingsCategory::Notifications => id!(notifications_settings_page),
             SettingsCategory::Preferences => id!(preferences_settings_page),
             SettingsCategory::Privacy => id!(privacy_settings_page),
             SettingsCategory::About => id!(about_settings_page),
@@ -400,6 +416,7 @@ impl SettingsScreen {
         let tabs = [
             (SettingsCategory::Account, ids!(category_account_button)),
             (SettingsCategory::Devices, ids!(category_devices_button)),
+            (SettingsCategory::Notifications, ids!(category_notifications_button)),
             (SettingsCategory::Preferences, ids!(category_preferences_button)),
             (SettingsCategory::Privacy, ids!(category_privacy_button)),
             (SettingsCategory::About, ids!(category_about_button)),

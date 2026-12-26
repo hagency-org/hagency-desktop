@@ -877,13 +877,21 @@ impl CreatePollModal {
         if let Some(container) = self.view.view(cx, ids!(options_container)).borrow() {
             for (idx, (_, row)) in container.children.iter().enumerate() {
                 let input = row.text_input(cx, ids!(option_input));
-                input.set_empty_text(cx, format!("Option {}", idx + 1));
+                let option_placeholder = if crate::i18n::language() == crate::i18n::Language::Chinese {
+                    format!("选项 {}", idx + 1)
+                } else {
+                    format!("Option {}", idx + 1)
+                };
+                input.set_empty_text(cx, option_placeholder);
                 input.set_disabled(cx, self.busy);
                 let remove = row.button(cx, ids!(remove_option_button));
                 remove.set_visible(cx, can_remove);
                 remove.set_enabled(cx, !self.busy && can_remove);
             }
         }
+
+        let zh = crate::i18n::language() == crate::i18n::Language::Chinese;
+        let bi = |en: &'static str, cn: &'static str| if zh { cn } else { en };
 
         self.view
             .text_input(cx, ids!(question_input))
@@ -898,17 +906,17 @@ impl CreatePollModal {
         single_btn.set_text(
             cx,
             if !self.multi_choice {
-                "● Single choice"
+                bi("● Single choice", "● 单选")
             } else {
-                "○ Single choice"
+                bi("○ Single choice", "○ 单选")
             },
         );
         multi_btn.set_text(
             cx,
             if self.multi_choice {
-                "● Multiple choice"
+                bi("● Multiple choice", "● 多选")
             } else {
-                "○ Multiple choice"
+                bi("○ Multiple choice", "○ 多选")
             },
         );
         single_btn.set_enabled(cx, !self.busy);
@@ -917,10 +925,14 @@ impl CreatePollModal {
         self.view
             .widget(cx, ids!(max_selections_row))
             .set_visible(cx, self.multi_choice);
-        self.view.label(cx, ids!(max_selections_label)).set_text(
-            cx,
-            &format!("Max selections: {} (of {})", self.max_selections, count),
-        );
+        let max_sel_text = if zh {
+            format!("最多可选：{} 项（共 {} 项）", self.max_selections, count)
+        } else {
+            format!("Max selections: {} (of {})", self.max_selections, count)
+        };
+        self.view
+            .label(cx, ids!(max_selections_label))
+            .set_text(cx, &max_sel_text);
         self.view
             .button(cx, ids!(decrease_max_button))
             .set_enabled(cx, !self.busy && self.multi_choice && self.max_selections > 2);
@@ -934,17 +946,17 @@ impl CreatePollModal {
         disclosed_btn.set_text(
             cx,
             if is_disclosed {
-                "● Show results immediately"
+                bi("● Show results immediately", "● 投票后立即公开结果")
             } else {
-                "○ Show results immediately"
+                bi("○ Show results immediately", "○ 投票后立即公开结果")
             },
         );
         undisclosed_btn.set_text(
             cx,
             if !is_disclosed {
-                "● Hide results until poll ends"
+                bi("● Hide results until poll ends", "● 投票结束前隐藏结果")
             } else {
-                "○ Hide results until poll ends"
+                bi("○ Hide results until poll ends", "○ 投票结束前隐藏结果")
             },
         );
         disclosed_btn.set_enabled(cx, !self.busy);
@@ -953,9 +965,15 @@ impl CreatePollModal {
         self.view.label(cx, ids!(visibility_hint)).set_text(
             cx,
             if is_disclosed {
-                "Voters see live results as soon as votes are cast."
+                bi(
+                    "Voters see live results as soon as votes are cast.",
+                    "成员投票后可实时查看当前票数统计。",
+                )
             } else {
-                "Results remain hidden until the poll creator or a moderator ends the poll."
+                bi(
+                    "Results remain hidden until the poll creator or a moderator ends the poll.",
+                    "结果将在发起人或管理员结束投票后公开。",
+                )
             },
         );
 
@@ -969,9 +987,9 @@ impl CreatePollModal {
         submit_btn.set_text(
             cx,
             if self.busy {
-                "Creating poll…"
+                bi("Creating poll…", "正在创建投票…")
             } else {
-                "Create poll"
+                crate::i18n::tr("Create poll")
             },
         );
         submit_btn.set_enabled(cx, !self.busy);

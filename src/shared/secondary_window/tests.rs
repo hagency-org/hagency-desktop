@@ -45,28 +45,37 @@ pub(crate) fn resize_and_draw(cx: &mut Cx, host: &WidgetRef, state: &mut crate::
 #[test]
 fn secondary_windows_restore_geometry_on_events_and_draws() {
     use crate::article_app::{ArticleAction, window::ArticleWindowHostWidgetRefExt};
+    use crate::home::{
+        space_management::SpaceManagementAction,
+        space_management_window::SpaceManagementWindowHostWidgetRefExt,
+    };
     use crate::moments::{ui::MomentsAction, window::MomentsWindowHostWidgetRefExt};
+    use crate::settings::window::SettingsWindowHostWidgetRefExt;
     use crate::shared::{web_browser::WebBrowserAction, web_browser_window::WebBrowserWindowHostWidgetRefExt};
     let mut cx = Cx::new(Box::new(|_, _| {}));
-    let [moments, article, reader] = cx.with_vm(|vm| {
+    let [moments, article, reader, space_mgmt, settings] = cx.with_vm(|vm| {
         makepad_widgets::script_mod(vm);
         crate::app::register_widgets(vm);
         [
             script_eval!(vm, {mod.widgets.MomentsWindowHost {}}),
             script_eval!(vm, {mod.widgets.ArticleWindowHost {}}),
             script_eval!(vm, {mod.widgets.WebBrowserWindowHost {}}),
+            script_eval!(vm, {mod.widgets.SpaceManagementWindowHost {}}),
+            script_eval!(vm, {mod.widgets.SettingsWindowHost {}}),
         ].map(|value| WidgetRef::script_from_value(vm, value))
     });
+    let mut state = crate::app::AppState::default();
     moments.as_moments_window_host().action(&mut cx, &MomentsAction::Open { author: None });
     article.as_article_window_host().action(&mut cx, &ArticleAction::Open);
     reader.as_web_browser_window_host().action(&mut cx, &WebBrowserAction::OpenMarkdown {
         title: "Local preview".into(), source: "# Preview".into(), account: None, attachment: None, save: None,
     });
+    space_mgmt.as_space_management_window_host().action(&mut cx, &SpaceManagementAction::Open { parent: None });
+    settings.as_settings_window_host().open(&mut cx, &state, false);
     cx.display_context.screen_size = dvec2(1280.0, 800.0);
     cx.display_context.safe_area_insets.top = 4.0;
     cx.display_context.updated_on_event_id = 42;
-    let mut state = crate::app::AppState::default();
-    for host in [moments, article, reader] {
+    for host in [moments, article, reader, space_mgmt, settings] {
         resize_and_draw(&mut cx, &host, &mut state, dvec2(520.0, 700.0));
     }
 }

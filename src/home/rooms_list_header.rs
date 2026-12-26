@@ -121,7 +121,7 @@ script_mod! {
                         svg: (ICON_CLOUD_OFFLINE),
                         color: (RBX_DANGER_FG),
                     }
-                    icon_walk: Walk{width: 25, height: Fit, margin: Inset{left: 1, bottom: 1}}
+                    icon_walk: Walk{width: 19, height: 19, margin: Inset{left: 1, bottom: 1}}
                 }
             }
 
@@ -133,7 +133,7 @@ script_mod! {
                         svg: (ICON_CLOUD_CHECKMARK),
                         color: (RBX_SUCCESS_FG),
                     }
-                    icon_walk: Walk{width: 25, height: Fit, margin: Inset{left: 1, bottom: 2}}
+                    icon_walk: Walk{width: 19, height: 19, margin: Inset{left: 1, bottom: 2}}
                 }
             }
         }

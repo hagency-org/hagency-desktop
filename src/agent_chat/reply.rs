@@ -356,8 +356,9 @@ pub struct AgentReply {
 impl AgentReply {
     fn render(&mut self, cx: &mut Cx) {
         let active = self.reveal.active();
-        // Do not offer an unfinished streaming fragment as a completed answer.
-        self.view.view(cx, ids!(answer_actions)).set_visible(cx, !self.reveal.live && !self.reveal.target.is_empty());
+        // Keep the message body clean at rest: Copy, Forward, Markdown, and PDF actions
+        // are surfaced progressively via the floating hover toolbar and message context menu.
+        self.view.view(cx, ids!(answer_actions)).set_visible(cx, false);
         for (path, label) in [
             (ids!(answer_actions.answer_copy), "Copy"),
             (ids!(answer_actions.answer_forward), "Forward answer"),
@@ -613,7 +614,7 @@ mod tests {
             assert_eq!(reply.clicked_action(&mut cx, &actions), Some(expected));
         }
         assert_eq!(reply.borrow().unwrap().reveal.target, body);
-        assert!(reply.borrow().unwrap().view.view(&mut cx, ids!(answer_actions)).visible());
+        assert!(!reply.borrow().unwrap().view.view(&mut cx, ids!(answer_actions)).visible());
         let uid = reply.borrow().unwrap().view.navigation_bar_button(&mut cx, ids!(answer_actions.answer_pdf)).widget_uid();
         let actions = cx.capture_actions(|cx| cx.widget_action(uid, crate::shared::navigation_bar_button::NavigationBarButtonAction::Clicked));
         reply.populate(&mut cx, "account|other-room|stream".into(), "partial", None, true, true);
@@ -623,7 +624,7 @@ mod tests {
         assert_eq!(reply.clicked_action(&mut cx, &actions), None);
         reply.populate(&mut cx, "other-account|room|final".into(), "new answer", None, false, false);
         assert_eq!(reply.borrow().unwrap().reveal.target, "new answer");
-        assert!(reply.borrow().unwrap().view.view(&mut cx, ids!(answer_actions)).visible());
+        assert!(!reply.borrow().unwrap().view.view(&mut cx, ids!(answer_actions)).visible());
     }
     #[test]
     fn folded_and_expanded_agent_reply_both_use_rich_text() {

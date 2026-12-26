@@ -23,7 +23,7 @@ use crate::shared::expand_arrow::ExpandArrow;
 use crate::shared::hover_highlight::handle_hover_hit_with_test;
 use crate::utils::replace_linebreaks_separators;
 /// The horizontal indent width (in pixels) per tree level.
-const TREE_INDENT_WIDTH: f64 = 44.0;
+const TREE_INDENT_WIDTH: f64 = 22.0;
 
 use crate::{
     app::AppStateAction,
@@ -205,19 +205,17 @@ script_mod! {
         width: Fill, height: Fill { min: 32 }
 
         draw_bg: DrawTreeLine {
-            indent_width: 44.0
+            indent_width: 22.0
             level: 0.0
             is_last: 0.0
             parent_mask: 0.0
-            line_color: mod.widgets.RINX_MUTED
+            line_color: mod.widgets.RINX_BORDER
 
             pixel: fn() {
                 let pos = self.pos * self.rect_size;
                 let indent = self.indent_width;
-                // Offset to center each vertical line under the parent-level avatar.
-                // Derived from: main_entry left padding (8) + expand_icon space (14)
-                // + half avatar width (16) = 38.
-                let half_indent = 38.0;
+                // Offset for each level's vertical tree line (8pt in from the column left edge).
+                let half_indent = 8.0;
 
                 // `pos` is in logical points, so one device pixel is 1/dpi of it.
                 let dpi = max(self.draw_pass.dpi_factor, 0.0001);
@@ -225,11 +223,6 @@ script_mod! {
                 let hp = px * 0.5;
                 // Line thickness in whole device pixels, never less than one.
                 let lw = max(floor(dpi + 0.5), 1.0);
-
-                // Snap each line onto the device pixel grid, then measure how much of it
-                // covers the sample's footprint. The old `abs(pos - k) < 0.5` test landed
-                // exactly between two sample centers and lit neither whenever a row
-                // started on a whole pixel, which is why these lines came and went.
 
                 // Horizontal arm of the elbow, centered vertically in the row.
                 let ay = floor((self.rect_size.y * 0.5 - 0.5 + self.rect_pos.y) * dpi + 0.5);
@@ -244,7 +237,6 @@ script_mod! {
 
                 let mut cov = 0.0;
 
-                // Dumb approach, but it works.
                 for i in 0..20 {
                     if f32(i) > self.level { break; }
 
@@ -255,26 +247,18 @@ script_mod! {
                     let stem_x = clamp((min(stem_r, pos.x + hp) - max(stem_l, pos.x - hp)) / px, 0.0, 1.0);
 
                     if f32(i) < self.level {
-                        // Check mask for parent levels
                         let mask_bit = modf(floor(self.parent_mask / pow(2.0, f32(i))), 2.0);
                         if mask_bit > 0.5 {
-                            // Full-height continuation line
                             cov = max(cov, stem_x);
                         }
                     } else {
-                        // Current level: connection to self.
-                        // Extend horizontal line to the center of the expand_icon:
-                        // spacer_end + left_padding(8) - expand_margin_left(6) + expand_width(16)/2 = +10
-                        let arm_end = (f32(i) + 1.0) * indent + 10.0;
+                        // Connect horizontal elbow neatly to the row's leading indent edge.
+                        let arm_end = (f32(i) + 1.0) * indent - 2.0;
                         let arm_x = clamp((min(arm_end, pos.x + hp) - max(stem_l, pos.x - hp)) / px, 0.0, 1.0);
-                        // max() rather than first-hit-wins, so the corner pixel doesn't
-                        // get whichever arm we happened to test first.
                         cov = max(cov, max(stem_x * stem_y, arm_x * arm_y));
                     }
                 }
 
-                // Premultiplied, since the blend is ONE / 1-SRC_ALPHA. cov 0 leaves the
-                // row's hover background alone.
                 return vec4(self.line_color.rgb * cov, cov);
             }
         }
@@ -291,9 +275,13 @@ script_mod! {
         draw_bg +: {
             hover: instance(0.0)
             color: instance(mod.widgets.RINX_SURFACE)
-            color_hover: instance(COLOR_LIST_ITEM_BG_HOVER)
+            color_hover: instance(mod.widgets.RINX_HOVER)
+            border_radius: uniform(6.0)
             pixel: fn() {
-                return mix(self.color, self.color_hover, self.hover);
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.border_radius)
+                sdf.fill(self.color.mix(self.color_hover, self.hover))
+                return sdf.result
             }
         }
 
@@ -302,7 +290,7 @@ script_mod! {
             height: Fit,
             flow: Right
             align: Align{x: 0, y: 0.5}
-            padding: Inset{top: 8, bottom: 8, left: 8, right: 12}
+            padding: Inset{top: 8, bottom: 8, left: 4, right: 12}
             cursor: MouseCursor.Hand
 
             // Invisible spacer whose width is set dynamically to match
@@ -311,49 +299,107 @@ script_mod! {
 
             // Expand/collapse arrow (animated triangle)
             expand_icon := mod.widgets.ExpandArrow {
-                width: 16,
-                height: 16,
-                margin: Inset{ left: -6, right: 4 }
+                width: 14,
+                height: 14,
+                margin: Inset{ left: -2, right: 4 }
                 draw_bg.color: mod.widgets.RINX_MUTED
-                draw_bg.border_radius: 1.5 // less rounded
+                draw_bg.border_radius: 1.5
             }
 
-            avatar := Avatar { width: 32, height: 32, margin: Inset{right: 8} }
+            // Subspaces use a 24×24 rounded-square identity tile (4.5px radius).
+            avatar := Avatar {
+                width: 24,
+                height: 24,
+                margin: Inset{right: 10}
+                text_view +: {
+                    draw_bg +: {
+                        pixel: fn() {
+                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                            sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 4.5)
+                            sdf.fill(self.color)
+                            return sdf.result
+                        }
+                    }
+                    text +: {
+                        draw_text +: {
+                            text_style: TITLE_TEXT { font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE) }
+                        }
+                    }
+                }
+                img_view +: {
+                    img +: {
+                        draw_bg +: {
+                            pixel: fn() {
+                                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 4.5)
+                                sdf.fill_keep(self.get_color())
+                                return sdf.result
+                            }
+                        }
+                    }
+                }
+            }
 
             content := View {
                 width: Fill
                 height: Fit
                 flow: Down
                 align: Align { y: 0.5 }
-                spacing: 5,
+                spacing: 3,
 
-                name_label := Label {
-                    width: Fill, height: Fit,
-                    margin: 0
-                    padding: 0
-                    flow: Flow.Right{wrap: true}
-                    max_lines: 2
-                    text_overflow: Ellipsis
-                    draw_text +: { text_style: REGULAR_TEXT {font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)}, color: mod.widgets.RINX_INK }
-                }
+                title_row := View {
+                    width: Fill
+                    height: Fit
+                    flow: Right
+                    spacing: 8
+                    align: Align { y: 0.5 }
 
-                suggested_tag := RoundedView {
-                    visible: false
-                    width: Fit, height: Fit,
-                    padding: Inset { left: 6, right: 6, top: 3, bottom: 3 }
-                    show_bg: true
-                    draw_bg +: {
-                        color: mod.widgets.RINX_SELECTED
-                        border_radius: 3.0
-                        border_size: 0.75
-                        border_color: (COLOR_INFO_BLUE)
-                    }
-                    suggested_label := Label {
-                        padding: 0
+                    name_label := Label {
+                        width: Fit{max: FitBound.Rel{base: Base.Full, factor: 0.68}}
+                        height: Fit
                         margin: 0
+                        padding: 0
+                        max_lines: 1
+                        text_overflow: Ellipsis
+                        draw_text +: { text_style: theme.font_bold {font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)}, color: mod.widgets.RINX_INK }
+                    }
+
+                    joined_tag := View {
+                        visible: false
                         width: Fit, height: Fit,
-                        text: #(crate::i18n::tr("Suggested")) i18n_text: "Suggested"
-                        draw_text +: { text_style: REGULAR_TEXT {font_size: (8.5 * mod.widgets.RINX_TEXT_SCALE)}, color: (COLOR_INFO_BLUE) }
+                        flow: Right,
+                        spacing: 3,
+                        align: Align { y: 0.5 }
+                        Icon {
+                            width: 12, height: 12,
+                            icon_walk: Walk{width: 12, height: 12}
+                            draw_icon +: { svg: (ICON_CHECKMARK), color: mod.widgets.RINX_SUCCESS_FG }
+                        }
+                        Label {
+                            padding: 0, margin: 0,
+                            width: Fit, height: Fit,
+                            text: #(crate::i18n::tr("Joined")) i18n_text: "Joined"
+                            draw_text +: { text_style: REGULAR_TEXT {font_size: (9.0 * mod.widgets.RINX_TEXT_SCALE)}, color: mod.widgets.RINX_MUTED }
+                        }
+                    }
+
+                    suggested_tag := View {
+                        visible: false
+                        width: Fit, height: Fit,
+                        flow: Right,
+                        spacing: 3,
+                        align: Align { y: 0.5 }
+                        Icon {
+                            width: 12, height: 12,
+                            icon_walk: Walk{width: 12, height: 12}
+                            draw_icon +: { svg: (ICON_INFO), color: mod.widgets.RINX_MUTED }
+                        }
+                        suggested_label := Label {
+                            padding: 0, margin: 0,
+                            width: Fit, height: Fit,
+                            text: #(crate::i18n::tr("Suggested")) i18n_text: "Suggested"
+                            draw_text +: { text_style: REGULAR_TEXT {font_size: (9.0 * mod.widgets.RINX_TEXT_SCALE)}, color: mod.widgets.RINX_MUTED }
+                        }
                     }
                 }
 
@@ -364,51 +410,73 @@ script_mod! {
                     flow: Flow.Right{wrap: true}
                     max_lines: 2
                     text_overflow: Ellipsis
-                    draw_text +: { text_style: REGULAR_TEXT {font_size: (8.5 * mod.widgets.RINX_TEXT_SCALE)}, color: mod.widgets.RINX_MUTED }
+                    draw_text +: { text_style: REGULAR_TEXT {font_size: (9.0 * mod.widgets.RINX_TEXT_SCALE)}, color: mod.widgets.RINX_MUTED }
                 }
             }
         }
 
-        buttons_view := RoundedView {
+        buttons_view := View {
             visible: false
             width: Fit,
             height: Fit,
             flow: Right,
-            spacing: 8,
-            padding: Inset { left: 8, right: 8, top: 4, bottom: 4 }
+            spacing: 6,
+            padding: 0
             align: Align{x: 1.0, y: 0.5}
-            margin: Inset{right: 16}
-
-            show_bg: true
-            draw_bg +: {
-                color: mod.widgets.RINX_FIELD
-                border_radius: 4.0
-                border_size: 0
-            }
+            margin: Inset{right: 10}
 
             join_button := RobrixPositiveIconButton {
                 width: Fit,
-                padding: 8
+                height: 26,
+                grab_key_focus: false
+                padding: Inset{left: 12, right: 12, top: 0, bottom: 0}
                 spacing: 0
+                align: Align{x: 0.5, y: 0.5}
                 icon_walk: Walk{width: 0, height: 0}
-                draw_text.text_style: REGULAR_TEXT {font_size: (9.5 * mod.widgets.RINX_TEXT_SCALE)}
+                draw_bg +: {
+                    color: mod.widgets.RINX_ACCENT
+                    color_hover: mod.widgets.RINX_ACCENT_HOVER
+                    color_down: mod.widgets.RINX_ACCENT_DOWN
+                    border_size: 0.0
+                    border_radius: 13.0
+                }
+                draw_text +: {
+                    color: mod.widgets.RINX_ON_ACCENT
+                    color_hover: mod.widgets.RINX_ON_ACCENT
+                    color_down: mod.widgets.RINX_ON_ACCENT
+                    color_focus: mod.widgets.RINX_ON_ACCENT
+                    text_style: theme.font_bold {font_size: (9.5 * mod.widgets.RINX_TEXT_SCALE)}
+                }
                 text: #(crate::i18n::tr("Join")) i18n_text: "Join"
             }
 
-            view_button := RobrixIconButton {
+            view_button := RobrixNeutralIconButton {
                 width: Fit,
-                padding: 8
+                height: 26,
+                grab_key_focus: false
+                padding: Inset{left: 12, right: 12, top: 0, bottom: 0}
                 spacing: 0
+                align: Align{x: 0.5, y: 0.5}
                 icon_walk: Walk{width: 0, height: 0}
+                draw_bg +: {
+                    color: mod.widgets.RINX_SURFACE
+                    border_color: mod.widgets.RINX_BORDER
+                    border_size: 1.0
+                    border_radius: 13.0
+                }
                 draw_text.text_style: REGULAR_TEXT {font_size: (9.5 * mod.widgets.RINX_TEXT_SCALE)}
                 text: #(crate::i18n::tr("View")) i18n_text: "View"
             }
 
             leave_button := RobrixNegativeIconButton {
                 width: Fit,
-                padding: 8
+                height: 26,
+                grab_key_focus: false
+                padding: Inset{left: 12, right: 12, top: 0, bottom: 0}
                 spacing: 0
+                align: Align{x: 0.5, y: 0.5}
                 icon_walk: Walk{width: 0, height: 0}
+                draw_bg +: { border_radius: 13.0 }
                 draw_text.text_style: REGULAR_TEXT {font_size: (9.5 * mod.widgets.RINX_TEXT_SCALE)}
                 text: #(crate::i18n::tr("Leave")) i18n_text: "Leave"
             }
@@ -429,12 +497,39 @@ script_mod! {
     }
 
     // Entry for a child room within a space, which cannot be expanded.
+    // Rooms use a circular 24×24 avatar (distinguishing rooms from rounded-square spaces).
     mod.widgets.RoomEntry = mod.widgets.SubspaceEntry {
         main_entry +: {
-            cursor: MouseCursor.Default
+            cursor: MouseCursor.Hand
             expand_icon := View {
-                width: 10
-                height: 16
+                width: 4
+                height: 14
+            }
+            avatar +: {
+                text_view +: {
+                    draw_bg +: {
+                        pixel: fn() {
+                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                            let c = self.rect_size * 0.5
+                            sdf.circle(c.x, c.y, min(c.x, c.y))
+                            sdf.fill(self.color)
+                            return sdf.result
+                        }
+                    }
+                }
+                img_view +: {
+                    img +: {
+                        draw_bg +: {
+                            pixel: fn() {
+                                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                let c = self.rect_size * 0.5
+                                sdf.circle(c.x, c.y, min(c.x, c.y))
+                                sdf.fill_keep(self.get_color())
+                                return sdf.result
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -509,141 +604,308 @@ script_mod! {
         tree_lines := mod.widgets.TreeLines {}
     }
 
-    // The main view that shows the lobby (homepage) for a space.
+    // The main view that shows the lobby (homepage) for a space, styled after
+    // Element Web's clean editorial Space Home canvas.
     mod.widgets.SpaceLobbyScreen = set_type_default() do #(SpaceLobbyScreen::register_widget(vm)) {
         ..mod.widgets.SolidView
 
         width: Fill, height: Fill,
         flow: Down,
+        align: Align { x: 0.5, y: 0.0 }
 
         show_bg: true
         draw_bg +: {
-            color: COLOR_PRIMARY
+            color: mod.widgets.RINX_SURFACE
         }
 
-        // Header with parent space info
-        header := SolidView {
-            width: Fill,
-            height: Fit,
-            flow: Down,
-            padding: Inset{left: 16, right: 16, top: 16, bottom: 8}
+        lobby_column := View {
+            width: Fill { max: 820.0 }
+            height: Fill
+            flow: Down
+            padding: Inset{left: 40, right: 40, top: 28, bottom: 0}
 
-            show_bg: true,
-            draw_bg.color: (COLOR_BG_PREVIEW)
-
-            space_info_row := View {
+            header := View {
                 width: Fill,
                 height: Fit,
-                flow: Right,
-                spacing: 10,
-                align: Align { y: 0.5 }
+                flow: Down,
+                padding: Inset{bottom: 6}
 
-                space_info_label := Label {
+                parent_avatar := Avatar {
+                    width: 60,
+                    height: 60,
+                    text_view +: {
+                        draw_bg +: {
+                            pixel: fn() {
+                                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 9.0)
+                                sdf.fill(self.color)
+                                return sdf.result
+                            }
+                        }
+                        text +: {
+                            draw_text +: {
+                                text_style: TITLE_TEXT { font_size: (24.0 * mod.widgets.RINX_TEXT_SCALE) }
+                            }
+                        }
+                    }
+                    img_view +: {
+                        img +: {
+                            draw_bg +: {
+                                pixel: fn() {
+                                    let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                    sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 9.0)
+                                    sdf.fill_keep(self.get_color())
+                                    return sdf.result
+                                }
+                            }
+                        }
+                    }
+                }
+
+                welcome_label := Label {
                     width: Fit,
                     height: Fit,
-                    flow: Flow.Right { wrap: false },
-                    margin: Inset{left: 2}
+                    padding: 0,
+                    margin: Inset{top: 14, bottom: 2}
                     draw_text +: {
-                        text_style: REGULAR_TEXT {font_size: (10 * mod.widgets.RINX_TEXT_SCALE)},
+                        text_style: REGULAR_TEXT {font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)},
                         color: mod.widgets.RINX_MUTED,
                     }
-                    text: #(crate::i18n::tr("Welcome to the space:")) i18n_text: "Welcome to the space:"
+                    text: #(crate::i18n::tr("Welcome to")) i18n_text: "Welcome to"
                 }
 
-                // Filter input bar for searching rooms/spaces in this space
-                filter_bar := mod.widgets.RoomFilterInputBar {
-                    input +: {
-                        empty_text: #(crate::i18n::tr("Filter this space...")) i18n_empty_text: "Filter this space..."
-                    }
-                }
-            }
-            
-            parent_space_row := View {
-                width: Fill,
-                height: Fit,
-                flow: Right,
-                align: Align{ y: 0.5 }
-                padding: Inset{ top: 8 }
-                
-                parent_avatar := Avatar {
-                    width: 36,
-                    height: 36,
-                    margin: Inset{ left: 5, right: 12 }
-                }
-                
                 parent_name := Label {
                     width: Fill,
                     height: Fit,
-                    flow: Flow.Right { wrap: false },
+                    padding: 0,
+                    margin: 0,
+                    max_lines: 2,
                     text_overflow: Ellipsis,
-                    margin: Inset{top: 4} // vertically center-align with the avatar
                     draw_text +: {
-                        text_style: TITLE_TEXT {font_size: (14 * mod.widgets.RINX_TEXT_SCALE)},
+                        text_style: TITLE_TEXT {font_size: (20.0 * mod.widgets.RINX_TEXT_SCALE)},
                         color: mod.widgets.RINX_INK,
                     }
                     text: ""
                 }
 
-                manage_button := RobrixNeutralIconButton {
-                    width: Fit height: 40
-                    text: #(crate::i18n::tr("Manage")) i18n_text: "Manage"
-                    icon_walk: Walk{width: 0 height: 0}
-                }
-                invite_button := RobrixPositiveIconButton {
-                    visible: false
-                    width: Fit
-                    align: Align{x: 0.5, y: 0.5}
-                    margin: Inset{left: 6}
-                    padding: 12,
-                    draw_icon.svg: (ICON_ADD_USER)
-                    icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1} }
-                    text: #(crate::i18n::tr("Invite")) i18n_text: "Invite"
-                }
-            }
-
-            // The space's topic is shown using linkified HTML (links in topics are common).
-            // Wrapped in a view so we can hide it.
-            space_topic_view := View {
-                visible: false,
-                width: Fill, height: Fit,
-                margin: Inset{left: 5, top: 8}
-
-                space_topic := MessageHtml {
+                // The space's topic is shown using linkified HTML (links in topics are common).
+                space_topic_view := View {
+                    visible: false,
                     width: Fill, height: Fit,
-                    margin: 0
-                    max_lines: 2
-                    text_overflow: Ellipsis
-                    font_size: (10 * mod.widgets.RINX_TEXT_SCALE)
-                    font_color: mod.widgets.RINX_MUTED
-                    text_style_normal      +: { font_size: (10 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.2 }
-                    text_style_italic      +: { font_size: (10 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.2 }
-                    text_style_bold        +: { font_size: (10 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.2 }
-                    text_style_bold_italic +: { font_size: (10 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.2 }
-                    text_style_fixed       +: { font_size: (10 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.2 }
-                    body: ""
+                    margin: Inset{top: 6}
+
+                    space_topic := MessageHtml {
+                        width: Fill, height: Fit,
+                        margin: 0
+                        max_lines: 2
+                        text_overflow: Ellipsis
+                        font_size: (10 * mod.widgets.RINX_TEXT_SCALE)
+                        font_color: mod.widgets.RINX_MUTED
+                        text_style_normal      +: { font_size: (10 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.25 }
+                        text_style_italic      +: { font_size: (10 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.25 }
+                        text_style_bold        +: { font_size: (10 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.25 }
+                        text_style_bold_italic +: { font_size: (10 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.25 }
+                        text_style_fixed       +: { font_size: (10 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.25 }
+                        body: ""
+                    }
+                }
+
+                space_info_row := View {
+                    width: Fill,
+                    height: Fit,
+                    flow: Right,
+                    spacing: 8,
+                    margin: Inset{top: 10}
+                    align: Align { y: 0.5 }
+
+                    visibility_globe := Icon {
+                        visible: false
+                        width: 14, height: 14,
+                        icon_walk: Walk{width: 14, height: 14}
+                        draw_icon +: { svg: (ICON_GLOBE), color: mod.widgets.RINX_MUTED }
+                    }
+                    visibility_lock := Icon {
+                        visible: false
+                        width: 14, height: 14,
+                        icon_walk: Walk{width: 14, height: 14}
+                        draw_icon +: { svg: (ICON_LOCK), color: mod.widgets.RINX_MUTED }
+                    }
+
+                    space_info_label := Label {
+                        width: Fit,
+                        height: Fit,
+                        padding: 0,
+                        flow: Flow.Right { wrap: false },
+                        draw_text +: {
+                            text_style: REGULAR_TEXT {font_size: (10.0 * mod.widgets.RINX_TEXT_SCALE)},
+                            color: mod.widgets.RINX_MUTED,
+                        }
+                        text: ""
+                    }
+
+                    View { width: Fill, height: 1 }
+
+                    invite_button := RobrixPositiveIconButton {
+                        visible: false
+                        width: Fit,
+                        height: 32,
+                        grab_key_focus: false
+                        align: Align{x: 0.5, y: 0.5}
+                        padding: Inset{left: 14, right: 14, top: 0, bottom: 0}
+                        spacing: 6
+                        draw_bg +: {
+                            color: mod.widgets.RINX_ACCENT
+                            color_hover: mod.widgets.RINX_ACCENT_HOVER
+                            color_down: mod.widgets.RINX_ACCENT_DOWN
+                            border_size: 0.0
+                            border_radius: 16.0
+                        }
+                        draw_icon +: {
+                            svg: (ICON_ADD_USER)
+                            color: mod.widgets.RINX_ON_ACCENT
+                            color_hover: mod.widgets.RINX_ON_ACCENT
+                            color_down: mod.widgets.RINX_ON_ACCENT
+                            color_focus: mod.widgets.RINX_ON_ACCENT
+                        }
+                        icon_walk: Walk{width: 15, height: 15}
+                        draw_text +: {
+                            color: mod.widgets.RINX_ON_ACCENT
+                            color_hover: mod.widgets.RINX_ON_ACCENT
+                            color_down: mod.widgets.RINX_ON_ACCENT
+                            color_focus: mod.widgets.RINX_ON_ACCENT
+                            text_style: theme.font_bold {font_size: (10.0 * mod.widgets.RINX_TEXT_SCALE)}
+                        }
+                        text: #(crate::i18n::tr("Invite")) i18n_text: "Invite"
+                    }
+
+                    manage_button := RobrixNeutralIconButton {
+                        width: 32,
+                        height: 32,
+                        grab_key_focus: false
+                        padding: 0,
+                        spacing: 0,
+                        align: Align{x: 0.5, y: 0.5}
+                        draw_bg +: {
+                            color: mod.widgets.RINX_SURFACE
+                            color_hover: mod.widgets.RINX_HOVER
+                            border_size: 0.0
+                            border_radius: 16.0
+                        }
+                        draw_icon +: { svg: (ICON_SETTINGS), color: mod.widgets.RINX_MUTED }
+                        icon_walk: Walk{width: 17, height: 17, margin: 0}
+                        text: ""
+                    }
+                }
+
+                // Full-width search bar matching Element Space Home
+                filter_bar := mod.widgets.RoomFilterInputBar {
+                    width: Fill
+                    margin: Inset{top: 16}
+                    draw_bg +: {
+                        color: mod.widgets.RINX_SURFACE
+                        border_color: mod.widgets.RINX_BORDER
+                        border_radius: mod.widgets.RINX_RADIUS_SM
+                        border_size: 1.0
+                    }
+                    input +: {
+                        empty_text: #(crate::i18n::tr("Search names and descriptions")) i18n_empty_text: "Search names and descriptions"
+                        draw_bg +: {
+                            color: mod.widgets.RINX_SURFACE
+                            color_hover: mod.widgets.RINX_SURFACE
+                            color_focus: mod.widgets.RINX_SURFACE
+                            color_down: mod.widgets.RINX_SURFACE
+                            color_empty: mod.widgets.RINX_SURFACE
+                        }
+                    }
+                }
+
+                section_header_row := View {
+                    width: Fill,
+                    height: Fit,
+                    flow: Right,
+                    spacing: 8,
+                    margin: Inset{top: 18, bottom: 4}
+                    align: Align { y: 0.5 }
+
+                    section_title := Label {
+                        width: Fit,
+                        height: Fit,
+                        padding: 0,
+                        draw_text +: {
+                            text_style: theme.font_bold {font_size: (11.5 * mod.widgets.RINX_TEXT_SCALE)},
+                            color: mod.widgets.RINX_INK,
+                        }
+                        text: #(crate::i18n::tr("Rooms and spaces")) i18n_text: "Rooms and spaces"
+                    }
+
+                    View { width: Fill, height: 1 }
+
+                    add_room_button := RobrixPositiveIconButton {
+                        width: Fit,
+                        height: 28,
+                        grab_key_focus: false
+                        align: Align{x: 0.5, y: 0.5}
+                        padding: Inset{left: 14, right: 14, top: 0, bottom: 0}
+                        spacing: 0
+                        icon_walk: Walk{width: 0, height: 0}
+                        draw_bg +: {
+                            color: mod.widgets.RINX_ACCENT
+                            color_hover: mod.widgets.RINX_ACCENT_HOVER
+                            color_down: mod.widgets.RINX_ACCENT_DOWN
+                            border_size: 0.0
+                            border_radius: 14.0
+                        }
+                        draw_text +: {
+                            color: mod.widgets.RINX_ON_ACCENT
+                            color_hover: mod.widgets.RINX_ON_ACCENT
+                            color_down: mod.widgets.RINX_ON_ACCENT
+                            color_focus: mod.widgets.RINX_ON_ACCENT
+                            text_style: theme.font_bold {font_size: (9.75 * mod.widgets.RINX_TEXT_SCALE)}
+                        }
+                        text: #(crate::i18n::tr("Add")) i18n_text: "Add"
+                    }
+
+                    manage_pill_button := RobrixNeutralIconButton {
+                        width: Fit,
+                        height: 28,
+                        grab_key_focus: false
+                        align: Align{x: 0.5, y: 0.5}
+                        padding: Inset{left: 14, right: 14, top: 0, bottom: 0}
+                        spacing: 0
+                        icon_walk: Walk{width: 0, height: 0}
+                        draw_bg +: {
+                            color: mod.widgets.RINX_SURFACE
+                            color_hover: mod.widgets.RINX_HOVER
+                            border_color: mod.widgets.RINX_BORDER
+                            border_size: 1.0
+                            border_radius: 14.0
+                        }
+                        draw_text.text_style: REGULAR_TEXT {font_size: (9.75 * mod.widgets.RINX_TEXT_SCALE)}
+                        text: #(crate::i18n::tr("Manage")) i18n_text: "Manage"
+                    }
                 }
             }
-        }
 
-        // The hierarchical tree list
-        tree_list := PortalList {
-            keep_invisible: false,
-            bounce_at_start: true,
-            bounce_at_end: true,
-            // Nothing here listens for scroll position changes.
-            emit_scroll_actions: false,
-            auto_tail: false,
-            width: Fill, height: Fill
-            flow: Down,
-            spacing: 0.0
+            // The hierarchical tree list
+            tree_list := PortalList {
+                keep_invisible: false,
+                bounce_at_start: true,
+                bounce_at_end: true,
+                // Nothing here listens for scroll position changes.
+                emit_scroll_actions: false,
+                auto_tail: false,
+                width: Fill, height: Fill
+                flow: Down,
+                spacing: 0.0
 
-            subspace_entry := mod.widgets.SubspaceEntry {}
-            room_entry := mod.widgets.RoomEntry {}
-            subspace_loading := mod.widgets.SubspaceLoadingEntry {}
-            status_label := mod.widgets.SpaceLobbyStatusLabel {}
-            bottom_filler := View {
-                width: Fill,
-                height: 80.0,
+                subspace_entry := mod.widgets.SubspaceEntry {}
+                room_entry := mod.widgets.RoomEntry {}
+                subspace_loading := mod.widgets.SubspaceLoadingEntry {}
+                status_label := mod.widgets.SpaceLobbyStatusLabel {}
+                bottom_filler := View {
+                    width: Fill,
+                    height: 80.0,
+                }
             }
         }
     }
@@ -1214,7 +1476,7 @@ impl Widget for SpaceLobbyScreen {
                     && self.space_name_id.as_ref().is_some_and(|space| update.is_current_for(space.room_id()))
                 {
                     self.can_invite = update.power_levels.can_invite();
-                    self.view.button(cx, ids!(header.parent_space_row.invite_button)).set_visible(cx, self.can_invite);
+                    self.view.button(cx, ids!(header.space_info_row.invite_button)).set_visible(cx, self.can_invite);
                     self.redraw(cx);
                 }
                 // Just like the rooms list header, handle updates to a space's name.
@@ -1237,15 +1499,18 @@ impl Widget for SpaceLobbyScreen {
                     {
                         self.space_avatar_state = AvatarState::Known(sr.avatar_url.clone());
                         self.space_avatar_state.update_from_cache(cx); // prefetch the avatar image
-                        self.view.label(cx, ids!(header.space_info_row.space_info_label)).set_text(cx, &format!(
-                            "{}  ·  {} {}",
-                            match sr.join_rule {
-                                Some(JoinRuleSummary::Public) => "🌐  Public space",
-                                _ => "🔒  Private space",
-                            },
-                            sr.num_joined_members,
-                            if sr.num_joined_members == 1 { "member" } else { "members" }
-                        ));
+                        let is_public = matches!(sr.join_rule, Some(JoinRuleSummary::Public));
+                        self.view.widget(cx, ids!(header.space_info_row.visibility_globe)).set_visible(cx, is_public);
+                        self.view.widget(cx, ids!(header.space_info_row.visibility_lock)).set_visible(cx, !is_public);
+                        let visibility_text = if is_public {
+                            crate::i18n::tr("Public space")
+                        } else {
+                            crate::i18n::tr("Private space")
+                        };
+                        self.view.label(cx, ids!(header.space_info_row.space_info_label)).set_text(
+                            cx,
+                            &format!("{visibility_text} · {}", lobby_member_count(sr.num_joined_members)),
+                        );
                         self.set_space_topic(cx, sr.topic.as_deref());
                         self.redraw(cx);
                     }
@@ -1289,9 +1554,26 @@ impl Widget for SpaceLobbyScreen {
                     SubspaceEntryAction::SpaceClicked { space_id } => {
                         self.toggle_space_expansion(cx, space_id);
                     }
-                    SubspaceEntryAction::RoomClicked { room_id: _ } => {
-                        // TODO: highlight the room, such that on mobile devices
-                        //       it will behave just like we hovered-in on desktop platforms.
+                    SubspaceEntryAction::RoomClicked { room_id } => {
+                        let is_joined = self.tree_entries.iter().any(|entry| matches!(
+                            entry,
+                            TreeEntry::Item { info, .. }
+                                if &info.id == room_id && matches!(info.state, Some(RoomState::Joined))
+                        ));
+                        if is_joined {
+                            cx.action(AppStateAction::NavigateToRoom {
+                                room_to_close: None,
+                                destination_room: self.basic_room_details_for(room_id),
+                            });
+                        } else {
+                            cx.action(JoinLeaveRoomModalAction::Open {
+                                kind: JoinLeaveModalKind::JoinRoom {
+                                    details: self.basic_room_details_for(room_id),
+                                    is_space: false,
+                                },
+                                show_tip: false,
+                            });
+                        }
                     }
                     SubspaceEntryAction::JoinClicked { room_id, is_space } => {
                         cx.action(JoinLeaveRoomModalAction::Open {
@@ -1332,13 +1614,16 @@ impl Widget for SpaceLobbyScreen {
                 }
             }
 
-            // Handle the invite button being clicked in the header.
-            if self.view.button(cx, ids!(header.parent_space_row.manage_button)).clicked(actions)
+            // Handle header & section action buttons.
+            let open_manage = self.view.button(cx, ids!(header.space_info_row.manage_button)).clicked(actions)
+                || self.view.button(cx, ids!(header.section_header_row.add_room_button)).clicked(actions)
+                || self.view.button(cx, ids!(header.section_header_row.manage_pill_button)).clicked(actions);
+            if open_manage
                 && let Some(space) = &self.space_name_id
             {
                 cx.action(super::space_management::SpaceManagementAction::Open {parent: Some(space.clone())});
             }
-            if self.can_invite && self.view.button(cx, ids!(header.parent_space_row.invite_button)).clicked(actions) {
+            if self.can_invite && self.view.button(cx, ids!(header.space_info_row.invite_button)).clicked(actions) {
                 if let Some(space_name_id) = self.space_name_id.as_ref() {
                     cx.action(InviteModalAction::Open(space_name_id.clone()));
                 }
@@ -1460,7 +1745,7 @@ impl Widget for SpaceLobbyScreen {
                             item.child_by_path(ids!(buttons_view.view_button)).set_visible(cx, show_view_button);
 
                             // Below, draw things that are common to child rooms and subspaces.
-                            item.child_by_path(ids!(main_entry.content.name_label)).as_label().set_text(cx, &info.name);
+                            item.child_by_path(ids!(main_entry.content.title_row.name_label)).as_label().set_text(cx, &info.name);
 
                             // Display avatar from stored data, or fetch from cache, or show initials
                             let avatar_ref = item.child_by_path(ids!(main_entry.avatar)).as_avatar();
@@ -1491,22 +1776,19 @@ impl Widget for SpaceLobbyScreen {
                                 spacer.walk.width = Size::Fixed(indent_pixel);
                             }
 
-                            // Show "Suggested" tag if recommended and not already joined
-                            let show_suggested = info.suggested
-                                && !matches!(info.state, Some(RoomState::Joined));
-                            item.child_by_path(ids!(main_entry.content.suggested_tag))
-                                .set_visible(cx, show_suggested);
+                            let is_joined = matches!(info.state, Some(RoomState::Joined));
+                            item.child_by_path(ids!(main_entry.content.title_row.joined_tag))
+                                .set_visible(cx, is_joined);
+                            item.child_by_path(ids!(main_entry.content.title_row.suggested_tag))
+                                .set_visible(cx, info.suggested);
 
-                            // Build the info label with join status, member count, and topic
-                            // Note: Public/Private is intentionally not shown per-item to reduce clutter
+                            // Build clean secondary metadata line (member count, room count, topic).
                             let info_label = item.child_by_path(ids!(main_entry.content.info_label)).as_label();
                             let mut info_text = String::new();
 
-                            // Add join status for rooms we haven't joined
-                            if let Some(state) = &info.state {
-                                if matches!(state, RoomState::Joined) {
-                                    info_text.push_str("✅ ");
-                                }
+                            if let Some(state) = &info.state
+                                && !matches!(state, RoomState::Joined)
+                            {
                                 info_text.push_str(crate::i18n::tr(match state {
                                     RoomState::Joined => "Joined",
                                     RoomState::Left => "Left",
@@ -1514,21 +1796,18 @@ impl Widget for SpaceLobbyScreen {
                                     RoomState::Knocked => "Knocked",
                                     RoomState::Banned => "Banned",
                                 }));
-                                info_text.push_str("  |  ");
+                                info_text.push_str(" · ");
                             }
 
-                            // Add member count
                             info_text.push_str(&lobby_member_count(info.num_joined_members));
 
-                            // Add children count for spaces
                             if let Some(c) = info.children_count.filter(|c| *c > 0) {
-                                info_text.push_str("  |  ");
+                                info_text.push_str(" · ");
                                 info_text.push_str(&lobby_room_count(c));
                             }
 
-                            // Add topic if available (the label truncates it at 2 lines)
                             if let Some(topic) = info.topic.as_deref().filter(|t| !t.is_empty()) {
-                                info_text.push_str("  |  ");
+                                info_text.push_str(" · ");
                                 info_text.push_str(topic);
                             }
 
@@ -1973,7 +2252,7 @@ impl SpaceLobbyScreen {
 
     pub fn set_displayed_space(&mut self, cx: &mut Cx, space_name_id: &RoomNameId) {
         let space_name = space_name_id.display();
-        let parent_name = self.view.label(cx, ids!(header.parent_space_row.parent_name));
+        let parent_name = self.view.label(cx, ids!(header.parent_name));
         parent_name.set_text(cx, &space_name);
 
         // If this space is already being displayed, then update its name here in case it changed.
@@ -1994,12 +2273,14 @@ impl SpaceLobbyScreen {
         self.session_epoch = crate::account_session::epoch();
         self.space_name_id = Some(space_name_id.clone());
         self.can_invite = false;
-        self.view.button(cx, ids!(header.parent_space_row.invite_button)).set_visible(cx, false);
+        self.view.button(cx, ids!(header.space_info_row.invite_button)).set_visible(cx, false);
         self.send_initial_space_requests(cx, space_name_id);
 
         // Clear the main content until we receive the async space info responses.
         self.tree_entries.clear();
         self.seen_children.clear();
+        self.view.widget(cx, ids!(header.space_info_row.visibility_globe)).set_visible(cx, false);
+        self.view.widget(cx, ids!(header.space_info_row.visibility_lock)).set_visible(cx, false);
         self.view.label(cx, ids!(header.space_info_row.space_info_label)).set_text(cx, "");
         // Also clear the avatar, so we don't show the previous space's avatar.
         self.space_avatar_state = AvatarState::Unknown;
@@ -2020,9 +2301,8 @@ impl SpaceLobbyScreen {
                 .unwrap_or_default()
         });
 
-        // TODO: move avatar setting to `draw_walk()`
-        // Set parent avatar
-        let avatar_ref = self.view.avatar(cx, ids!(header.parent_space_row.parent_avatar));
+        // Set parent avatar initial fallback until draw_walk resolves any cached MXC image.
+        let avatar_ref = self.view.avatar(cx, ids!(header.parent_avatar));
         let first_char = utils::user_name_first_letter(&space_name);
         avatar_ref.show_text(cx, None, None, first_char.unwrap_or("#"));
 
@@ -2033,7 +2313,9 @@ impl SpaceLobbyScreen {
         self.save_current_state();
         self.space_name_id = None;
         self.can_invite = false;
-        self.view.button(cx, ids!(header.parent_space_row.invite_button)).set_visible(cx, false);
+        self.view.button(cx, ids!(header.space_info_row.invite_button)).set_visible(cx, false);
+        self.view.widget(cx, ids!(header.space_info_row.visibility_globe)).set_visible(cx, false);
+        self.view.widget(cx, ids!(header.space_info_row.visibility_lock)).set_visible(cx, false);
         self.space_avatar_state = AvatarState::Unknown;
         self.last_avatar = None;
         self.space_request_sender = None;
@@ -2101,5 +2383,30 @@ mod lobby_text_tests {
         for (state, chinese) in [("Joined", "已加入"), ("Left", "已离开"), ("Invited", "已邀请"), ("Knocked", "已申请加入")] {
             assert_eq!(text_for(Chinese, state), chinese);
         }
+        assert_eq!(text_for(Chinese, "Welcome to"), "欢迎来到");
+        assert_eq!(text_for(Chinese, "Public space"), "公开空间");
+        assert_eq!(text_for(Chinese, "Private space"), "私有空间");
+        assert_eq!(text_for(Chinese, "Search names and descriptions"), "搜索名称与描述");
+    }
+
+    #[test]
+    fn space_lobby_screen_and_entries_instantiate_cleanly() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+
+            for (name, value) in [
+                ("SpaceLobbyScreen", script_eval!(vm, { mod.widgets.SpaceLobbyScreen {} })),
+                ("SubspaceEntry", script_eval!(vm, { mod.widgets.SubspaceEntry {} })),
+                ("RoomEntry", script_eval!(vm, { mod.widgets.RoomEntry {} })),
+            ] {
+                vm.bx.captured_errors = Some(Vec::new());
+                let widget = WidgetRef::script_from_value(vm, value);
+                let errors = vm.take_errors();
+                assert!(errors.is_empty(), "script errors instantiating {name}: {errors:?}");
+                assert!(!widget.is_empty(), "{name} must instantiate to a non-empty widget");
+            }
+        });
     }
 }

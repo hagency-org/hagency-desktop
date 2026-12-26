@@ -9,10 +9,43 @@ script_mod! {
 
     mod.widgets.SearchMessagesButton = set_type_default() do #(SearchMessagesButton::register_widget(vm)) {
         ..mod.widgets.RobrixNeutralIconButton
-        width: Fit, height: 35
+        width: Fit, height: mod.widgets.RINX_CTRL_MD
+        min_height: 0
+        flow: Flow.Right{wrap: false, row_align: RowAlign.Top}
+        align: Align{x: 0.5, y: 0.5}
+        margin: 0
+        padding: Inset{left: 14, right: 14, top: 0, bottom: 0}
+        spacing: 10
+        grab_key_focus: false
         enabled: true
-        draw_icon +: {svg: (ICON_SEARCH), color: mod.widgets.RINX_MUTED}
-        icon_walk: Walk{width: 16, height: 16}
+        draw_bg +: {
+            border_size: 1.0
+            border_radius: mod.widgets.RINX_RADIUS_SM
+            color: mod.widgets.RINX_SURFACE
+            color_hover: mod.widgets.RINX_HOVER
+            color_down: mod.widgets.RINX_PRESSED
+            color_disabled: mod.widgets.RINX_FIELD
+            border_color: mod.widgets.RINX_BORDER
+            border_color_hover: mod.widgets.RINX_BORDER_STRONG
+            border_color_down: mod.widgets.RINX_BORDER_STRONG
+            border_color_disabled: mod.widgets.RINX_BORDER
+            color_2_hover: vec4(-1.0, -1.0, -1.0, -1.0)
+            color_2_down: vec4(-1.0, -1.0, -1.0, -1.0)
+            color_2_focus: vec4(-1.0, -1.0, -1.0, -1.0)
+            color_2: vec4(-1.0, -1.0, -1.0, -1.0)
+            border_color_2: vec4(-1.0, -1.0, -1.0, -1.0)
+        }
+        draw_icon +: {svg: (ICON_SEARCH), color: mod.widgets.RINX_INK_SECONDARY}
+        icon_walk: Walk{width: mod.widgets.RINX_ICON_SM, height: mod.widgets.RINX_ICON_SM, margin: 0}
+        label_walk: Walk{width: Fit, height: Fit}
+        draw_text +: {
+            ink_centered: false
+            color: mod.widgets.RINX_INK
+            color_hover: mod.widgets.RINX_INK
+            color_down: mod.widgets.RINX_INK
+            color_disabled: mod.widgets.RINX_DISABLED
+            text_style: mod.widgets.REGULAR_TEXT {font_size: mod.widgets.RINX_FONT_MD}
+        }
         text: #(crate::i18n::tr("Search Messages")) i18n_text: "Search Messages"
     }
 }

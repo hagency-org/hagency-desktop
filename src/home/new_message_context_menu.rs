@@ -135,6 +135,16 @@ script_mod! {
                 text: #(crate::i18n::tr("Copy Text as HTML")) i18n_text: "Copy Text as HTML"
             }
 
+            view_markdown_button := mod.widgets.ContextMenuButton {
+                draw_icon +: { svg: (ICON_MARKDOWN_FILE) }
+                text: #(crate::i18n::tr("View as Markdown")) i18n_text: "View as Markdown"
+            }
+
+            view_pdf_button := mod.widgets.ContextMenuButton {
+                draw_icon +: { svg: (ICON_PDF_FILE) }
+                text: #(crate::i18n::tr("View as PDF")) i18n_text: "View as PDF"
+            }
+
             copy_link_to_message_button := mod.widgets.ContextMenuButton {
                 draw_icon +: { svg: (ICON_LINK) }
                 text: #(crate::i18n::tr("Copy Link to Message")) i18n_text: "Copy Link to Message"
@@ -197,10 +207,37 @@ bitflags! {
         const CanCancelSend = 1 << 9;
         /// Whether this message has a real event ID, i.e., it isn't a local echo.
         const HasEventId = 1 << 10;
-        const CanReport = 1 << 12;
         const CanForward = 1 << 11;
+        const CanReport = 1 << 12;
+        /// Whether this message has non-empty readable text that can be copied in one click.
+        const CanCopyText = 1 << 13;
+        /// Whether this message can be opened/exported as Markdown or PDF from the menu.
+        const CanExportDocument = 1 << 14;
+        /// Whether this message is a substantive/structured answer that warrants quick
+        /// Markdown / PDF icons directly in the hover toolbar.
+        const PreferQuickExport = 1 << 15;
     }
 }
+
+/// Returns `true` when `body` is long or structured enough (multi-line, >= 160 chars,
+/// or containing Markdown headings, lists, tables, or fenced code blocks) that surfacing
+/// quick Markdown/PDF buttons in the hover toolbar adds value without cluttering greetings.
+pub fn is_substantive_exportable_body(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.lines().nth(3).is_some()
+        || trimmed.chars().nth(160).is_some()
+        || trimmed.starts_with('#')
+        || trimmed.contains("\n#")
+        || trimmed.contains("```")
+        || trimmed.contains("\n- ")
+        || trimmed.contains("\n* ")
+        || trimmed.contains("\n1. ")
+        || trimmed.contains("\n|")
+}
+
 impl MessageAbilities {
     pub fn from_user_power_and_event(
         user_power_levels: &UserPowerLevels,
@@ -209,6 +246,7 @@ impl MessageAbilities {
         pinned_events: &[OwnedEventId],
         has_html: bool,
         is_thread_timeline: bool,
+        is_agent_reply: bool,
     ) -> Self {
         let mut abilities = Self::empty();
         let is_local_echo = event_tl_item.is_local_echo();
@@ -256,6 +294,27 @@ impl MessageAbilities {
                 && !matches!(message.kind, MsgLikeKind::Redacted),
         );
         abilities.set(Self::HasHtml, has_html);
+        let text_body = match &message.kind {
+            MsgLikeKind::Message(msg) => {
+                let body = msg.body();
+                (!body.trim().is_empty()).then_some((body, msg.msgtype()))
+            }
+            _ => None,
+        };
+        abilities.set(Self::CanCopyText, !is_redacted && text_body.is_some());
+        let can_export_doc = cfg!(feature = "agent_chat")
+            && !is_redacted
+            && event_tl_item.event_id().is_some()
+            && text_body.is_some_and(|(_, mt)| {
+                is_agent_reply || matches!(mt, MessageType::Text(_) | MessageType::Notice(_))
+            });
+        abilities.set(Self::CanExportDocument, can_export_doc);
+        abilities.set(
+            Self::PreferQuickExport,
+            can_export_doc
+                && is_agent_reply
+                && text_body.is_some_and(|(body, _)| is_substantive_exportable_body(body)),
+        );
         abilities
     }
 
@@ -484,6 +543,28 @@ impl WidgetMatchEvent for NewMessageContextMenu {
             );
             close_menu = true;
         }
+        else if self.button(cx, ids!(view_markdown_button)).clicked(actions) {
+            #[cfg(feature = "agent_chat")]
+            cx.widget_action(
+                details.room_screen_widget_uid,
+                MessageAction::ExportAnswer {
+                    details: details.clone(),
+                    pdf: false,
+                },
+            );
+            close_menu = true;
+        }
+        else if self.button(cx, ids!(view_pdf_button)).clicked(actions) {
+            #[cfg(feature = "agent_chat")]
+            cx.widget_action(
+                details.room_screen_widget_uid,
+                MessageAction::ExportAnswer {
+                    details: details.clone(),
+                    pdf: true,
+                },
+            );
+            close_menu = true;
+        }
         else if self.button(cx, ids!(copy_link_to_message_button)).clicked(actions) {
             cx.widget_action(
                 details.room_screen_widget_uid, 
@@ -558,6 +639,8 @@ impl NewMessageContextMenu {
         let pin_button = self.view.button(cx, ids!(pin_button));
         let copy_text_button = self.view.button(cx, ids!(copy_text_button));
         let copy_html_button = self.view.button(cx, ids!(copy_html_button));
+        let view_markdown_button = self.view.button(cx, ids!(view_markdown_button));
+        let view_pdf_button = self.view.button(cx, ids!(view_pdf_button));
         let copy_link_button = self.view.button(cx, ids!(copy_link_to_message_button));
         let view_source_button = self.view.button(cx, ids!(view_source_button));
         let jump_to_related_button = self.view.button(cx, ids!(jump_to_related_button));
@@ -579,6 +662,8 @@ impl NewMessageContextMenu {
         self.button(cx, ids!(copy_selection_button)).set_visible(cx, show_copy_selection);
         self.button(cx, ids!(copy_selection_button)).reset_hover(cx);
         let show_copy_html = details.abilities.contains(MessageAbilities::HasHtml);
+        let show_export_doc = cfg!(feature = "agent_chat")
+            && details.abilities.contains(MessageAbilities::CanExportDocument);
         let show_copy_link = details.abilities.contains(MessageAbilities::HasEventId);
         let show_view_source = details.abilities.contains(MessageAbilities::HasEventId);
         let show_forward = details.abilities.contains(MessageAbilities::CanForward);
@@ -612,6 +697,14 @@ impl NewMessageContextMenu {
         }
         pin_button.set_visible(cx, show_pin);
         copy_html_button.set_visible(cx, show_copy_html);
+        view_markdown_button.set_visible(cx, show_export_doc);
+        let pdf_label = if crate::shared::attachment_download::DownloadKind::Pdf.can_preview() {
+            crate::i18n::tr("View as PDF")
+        } else {
+            crate::i18n::tr("Export PDF")
+        };
+        view_pdf_button.set_text(cx, pdf_label);
+        view_pdf_button.set_visible(cx, show_export_doc);
         copy_link_button.set_visible(cx, show_copy_link);
         view_source_button.set_visible(cx, show_view_source);
         jump_to_related_button.set_visible(cx, show_jump_to_related);
@@ -629,6 +722,8 @@ impl NewMessageContextMenu {
         pin_button.reset_hover(cx);
         copy_text_button.reset_hover(cx);
         copy_html_button.reset_hover(cx);
+        view_markdown_button.reset_hover(cx);
+        view_pdf_button.reset_hover(cx);
         copy_link_button.reset_hover(cx);
         view_source_button.reset_hover(cx);
         jump_to_related_button.reset_hover(cx);
@@ -651,6 +746,7 @@ impl NewMessageContextMenu {
             + show_copy_text as usize
             + show_copy_selection as usize
             + show_copy_html as usize
+            + 2 * (show_export_doc as usize)
             + show_copy_link as usize
             + show_view_source as usize
             + show_forward as usize
@@ -701,5 +797,17 @@ mod compatibility_tests {
         assert!(!forward_only.contains(MessageAbilities::CanReport));
         let report_only = MessageAbilities::CanReport | MessageAbilities::HasEventId;
         assert!(!report_only.contains(MessageAbilities::CanForward));
+    }
+
+    #[test]
+    fn substantive_export_heuristic_skips_short_greetings_and_detects_structured_answers() {
+        assert!(!is_substantive_exportable_body(""));
+        assert!(!is_substantive_exportable_body("Hello! How can I help you today?"));
+        assert!(!is_substantive_exportable_body("Octos 是我在这个会话中的 AI 助手名称。"));
+
+        assert!(is_substantive_exportable_body("# 方案总结\n简短结论"));
+        assert!(is_substantive_exportable_body("代码如下：\n```rust\nfn main() {}\n```"));
+        assert!(is_substantive_exportable_body("第一行\n第二行\n第三行\n第四行"));
+        assert!(is_substantive_exportable_body(&"长文本回复内容".repeat(30)));
     }
 }

@@ -8,19 +8,39 @@ script_mod! {
     use mod.widgets.*
 
     mod.widgets.CreateAgentCta = #(CreateAgentCta::register_widget(vm)) {
-        width: Fill height: Fit flow: Down spacing: 12 visible: false
+        ..mod.widgets.RoundedView
+        width: Fill height: Fit flow: Down spacing: mod.widgets.RINX_SPACE_2 visible: false
+        padding: mod.widgets.RINX_SPACE_4
+        show_bg: true
+        draw_bg +: {
+            color: mod.widgets.RINX_SURFACE
+            border_color: mod.widgets.RINX_BORDER
+            border_size: 1.0
+            border_radius: mod.widgets.RINX_RADIUS_MD
+        }
         headline := Label {
             width: Fill height: Fit
             text: #(crate::i18n::tr("Start with your agent")) i18n_text: "Start with your agent"
-            draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold {font_size: (18.0 * mod.widgets.RINX_TEXT_SCALE)}}
+            draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold {font_size: mod.widgets.RINX_FONT_MD}}
         }
         hint := Label {
             width: Fill height: Fit flow: Flow.Right{wrap: true}
             text: #(crate::i18n::tr("One button creates an agent on this Mac's Claude Code or Codex login and opens its private chat. Rooms and invitations come after."))
             i18n_text: "One button creates an agent on this Mac's Claude Code or Codex login and opens its private chat. Rooms and invitations come after."
-            draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (14.0 * mod.widgets.RINX_TEXT_SCALE)}}
+            draw_text +: {color: mod.widgets.RINX_INK_SECONDARY text_style: theme.font_regular {font_size: mod.widgets.RINX_FONT_SM, line_spacing: 1.38}}
         }
-        create := Button {text: #(crate::i18n::tr("Create your agent")) i18n_text: "Create your agent"}
+        View {
+            width: Fill height: Fit flow: Right margin: Inset{top: 4}
+            create := RobrixIconButton {
+                height: mod.widgets.RINX_CTRL_SM
+                padding: Inset{left: 12, right: 12, top: 0, bottom: 0}
+                spacing: 6
+                draw_bg +: {border_radius: mod.widgets.RINX_RADIUS_SM}
+                icon_walk: Walk{width: 14, height: 14, margin: 0}
+                draw_icon.svg: ICON_ROBOT
+                text: #(crate::i18n::tr("Create your agent")) i18n_text: "Create your agent"
+            }
+        }
     }
 }
 

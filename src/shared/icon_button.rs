@@ -116,9 +116,14 @@ script_mod! {
     }
 
     mod.widgets.RinxBackButton = mod.widgets.RobrixNeutralIconButton {
-        text: #(crate::i18n::tr("Back")) i18n_text: "Back"
-        height: mod.widgets.RINX_CTRL_MD padding: Inset{left: 12 right: 12 top: 0 bottom: 0} spacing: 6
-        icon_walk: Walk{width: mod.widgets.RINX_ICON_SM height: mod.widgets.RINX_ICON_SM} draw_icon.svg: ICON_ARROW_BACK
+        text: ""
+        width: mod.widgets.RINX_CTRL_MD
+        height: mod.widgets.RINX_CTRL_MD
+        padding: 0
+        spacing: 0
+        align: Align{x: 0.5 y: 0.5}
+        icon_walk: Walk{width: mod.widgets.RINX_ICON_SM height: mod.widgets.RINX_ICON_SM margin: 0}
+        draw_icon.svg: ICON_ARROW_BACK
     }
 
     mod.widgets.RinxChatInfoButton = mod.widgets.RobrixNeutralIconButton {

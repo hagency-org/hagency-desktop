@@ -28,7 +28,7 @@ script_mod! {
     let ManagementTab = NavigationBarButton {
         width: Fit height: 36 flow: Right spacing: 8 padding: Inset{left: 12 right: 12}
         align: Align{y: 0.5}
-        draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_SELECTED border_radius: theme.corner_radius}
+        draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_SELECTED border_radius: 2.0}
         icon := Icon {icon_walk: Walk{width: 18 height: 18} draw_icon.color: mod.widgets.RINX_INK}
         label := RinxLabel {}
     }
@@ -53,9 +53,11 @@ script_mod! {
         }
         owner_host := OwnerDashboardHost {visible: false}
         mini_apps_panel := MiniAppsPanel {
+            padding: 0
             // A window's caption bar sits above the panel.
             panel_chrome +: {
-                padding: Inset{top: 12 right: 20 bottom: 20 left: 20}
+                padding: Inset{top: 10 right: 16 bottom: 14 left: 16}
+                spacing: 8
             }
         }
         management_panel := HagencyPanel {visible: false}

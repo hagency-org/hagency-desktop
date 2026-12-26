@@ -590,6 +590,12 @@ pub fn script_mod(vm: &mut ScriptVm) {
     let ctrl_md = (36. * s.text_scale).max(36.).min(ctrl_lg);
     let ctrl_sm = (28. * s.text_scale).max(28.).min(ctrl_md);
     let row_h = (40. * s.text_scale).max(40.);
+    // Makepad's `Sdf2d.box` renders twice the supplied `border_radius` in
+    // visual logical pixels. Scale the CSS/design radius into a balanced
+    // modern desktop SDF ladder — structured and slightly crisp without
+    // feeling sharp (default 6pt -> ~2.0 / 2.7 / 3.4 / 4.05 SDF, i.e.
+    // ~4px / 5.4px / 6.8px / 8px visual corner radii).
+    let r_sdf = (s.radius * 0.45).clamp(0., 5.2);
     script_eval!(vm, {
         mod.widgets.RINX_TEXT_SCALE = #(s.text_scale)
         mod.widgets.RINX_FONT_2XS = #(8.5 * s.text_scale)
@@ -604,10 +610,10 @@ pub fn script_mod(vm: &mut ScriptVm) {
         mod.widgets.RINX_META_SIZE = #(9.5 * s.text_scale)
         mod.widgets.RINX_TITLE_SIZE = #(17. * s.text_scale)
         mod.widgets.RINX_RADIUS_NONE = 0.0
-        mod.widgets.RINX_RADIUS_XS = #(s.radius * (2. / 3.))
-        mod.widgets.RINX_RADIUS_SM = #(s.radius)
-        mod.widgets.RINX_RADIUS_MD = #(s.radius * (4. / 3.))
-        mod.widgets.RINX_RADIUS_LG = #(s.radius * 2.)
+        mod.widgets.RINX_RADIUS_XS = #(r_sdf * 0.75)
+        mod.widgets.RINX_RADIUS_SM = #(r_sdf)
+        mod.widgets.RINX_RADIUS_MD = #(r_sdf * 1.25)
+        mod.widgets.RINX_RADIUS_LG = #(r_sdf * 1.5)
         mod.widgets.RINX_RADIUS_PILL = 999.0
         mod.widgets.RINX_SPACING = #(s.spacing_scale)
         mod.widgets.RINX_SPACE_1 = #(4. * s.spacing_scale)
@@ -768,7 +774,7 @@ mod controls {
                 color: RINX_SURFACE color_focus: RINX_SURFACE color_hover: RINX_HOVER color_down: RINX_PRESSED
                 color_2: vec4(-1., -1., -1., -1.)
                 border_color: RINX_BORDER border_color_hover: RINX_BORDER border_color_down: RINX_BORDER
-                border_color_focus: RINX_BORDER border_size: 1 border_radius: theme.corner_radius
+                border_color_focus: RINX_BORDER border_size: 1 border_radius: RINX_RADIUS_SM
             }
             draw_text +: {color: RINX_INK color_hover: RINX_INK color_down: RINX_INK color_focus: RINX_INK ink_centered: false text_style: theme.font_regular{font_size: RINX_BODY_SIZE}}
             draw_icon +: {color: RINX_INK}
@@ -783,7 +789,7 @@ mod controls {
         mod.widgets.RinxInput = TextInput {
             height: RINX_CONTROL_HEIGHT padding: Inset{left: 12 * RINX_SPACING right: 12 * RINX_SPACING top: 10 bottom: 10}
             draw_bg +: {color: RINX_FIELD color_hover: RINX_FIELD color_focus: RINX_FIELD color_empty: RINX_FIELD
-                border_color: RINX_BORDER border_color_focus: RINX_ACCENT border_radius: theme.corner_radius}
+                border_color: RINX_BORDER border_color_focus: RINX_ACCENT border_radius: RINX_RADIUS_SM}
             draw_text +: {color: RINX_INK color_hover: RINX_INK color_focus: RINX_INK text_style: theme.font_regular{font_size: RINX_BODY_SIZE}}
             draw_cursor.color: RINX_ACCENT
         }

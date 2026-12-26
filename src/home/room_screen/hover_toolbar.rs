@@ -50,8 +50,10 @@ script_mod! {
         }
         react_button := HoverToolbarButton {icon.draw_icon.svg: ICON_ADD_REACTION}
         reply_in_thread_button := HoverToolbarButton {icon.draw_icon.svg: ICON_REPLY_IN_THREAD}
-        copy_link_button := HoverToolbarButton {icon.draw_icon.svg: ICON_LINK}
+        copy_text_button := HoverToolbarButton {icon.draw_icon.svg: ICON_COPY}
         forward_button := HoverToolbarButton {icon.draw_icon.svg: ICON_ANSWER_FORWARD}
+        markdown_button := HoverToolbarButton {icon.draw_icon.svg: ICON_MARKDOWN_FILE}
+        pdf_button := HoverToolbarButton {icon.draw_icon.svg: ICON_PDF_FILE}
         more_button := HoverToolbarButton {icon.draw_icon.svg: ICON_MORE_VERT}
     }
 }
@@ -61,13 +63,35 @@ script_mod! {
 pub(crate) enum ToolbarButton {
     React,
     ReplyInThread,
-    CopyLink,
+    CopyText,
     Forward,
+    #[cfg(feature = "agent_chat")]
+    ViewMarkdown,
+    #[cfg(feature = "agent_chat")]
+    ViewPdf,
     More,
 }
 
 impl ToolbarButton {
-    pub(super) const ALL: [Self; 5] = [Self::React, Self::ReplyInThread, Self::CopyLink, Self::Forward, Self::More];
+    #[cfg(feature = "agent_chat")]
+    pub(super) const ALL: [Self; 7] = [
+        Self::React,
+        Self::ReplyInThread,
+        Self::CopyText,
+        Self::Forward,
+        Self::ViewMarkdown,
+        Self::ViewPdf,
+        Self::More,
+    ];
+
+    #[cfg(not(feature = "agent_chat"))]
+    pub(super) const ALL: [Self; 5] = [
+        Self::React,
+        Self::ReplyInThread,
+        Self::CopyText,
+        Self::Forward,
+        Self::More,
+    ];
 
     /// Whether this button applies to a message with the given abilities.
     /// Uses the same ability flags that gate the matching context-menu entries.
@@ -75,8 +99,12 @@ impl ToolbarButton {
         match self {
             Self::React => abilities.contains(MessageAbilities::CanReact),
             Self::ReplyInThread => abilities.contains(MessageAbilities::CanReplyInThread),
-            Self::CopyLink => abilities.contains(MessageAbilities::HasEventId),
+            Self::CopyText => abilities.contains(MessageAbilities::CanCopyText),
             Self::Forward => abilities.contains(MessageAbilities::CanForward),
+            #[cfg(feature = "agent_chat")]
+            Self::ViewMarkdown | Self::ViewPdf => {
+                abilities.contains(MessageAbilities::PreferQuickExport)
+            }
             Self::More => true,
         }
     }
@@ -86,8 +114,18 @@ impl ToolbarButton {
         match self {
             Self::React => "Add Reaction",
             Self::ReplyInThread => "Reply In Thread",
-            Self::CopyLink => "Copy Link to Message",
+            Self::CopyText => "Copy Text",
             Self::Forward => "Select / Forward",
+            #[cfg(feature = "agent_chat")]
+            Self::ViewMarkdown => "View as Markdown",
+            #[cfg(feature = "agent_chat")]
+            Self::ViewPdf => {
+                if crate::shared::attachment_download::DownloadKind::Pdf.can_preview() {
+                    "View as PDF"
+                } else {
+                    "Export PDF"
+                }
+            }
             Self::More => "More",
         }
     }
@@ -103,8 +141,12 @@ pub(super) fn toolbar_action(button: ToolbarButton, details: MessageDetails, men
             MessageAction::OpenMessageContextMenu { details, own_reactions: Vec::new(), abs_pos: menu_pos }
         }
         ToolbarButton::ReplyInThread => MessageAction::ReplyInThread(details),
-        ToolbarButton::CopyLink => MessageAction::CopyLink(details),
+        ToolbarButton::CopyText => MessageAction::CopyText(details),
         ToolbarButton::Forward => MessageAction::SelectForward(details),
+        #[cfg(feature = "agent_chat")]
+        ToolbarButton::ViewMarkdown => MessageAction::ExportAnswer { details, pdf: false },
+        #[cfg(feature = "agent_chat")]
+        ToolbarButton::ViewPdf => MessageAction::ExportAnswer { details, pdf: true },
     }
 }
 
@@ -146,8 +188,12 @@ impl MessageHoverToolbar {
         match button {
             ToolbarButton::React => self.view.navigation_bar_button(cx, ids!(react_button)),
             ToolbarButton::ReplyInThread => self.view.navigation_bar_button(cx, ids!(reply_in_thread_button)),
-            ToolbarButton::CopyLink => self.view.navigation_bar_button(cx, ids!(copy_link_button)),
+            ToolbarButton::CopyText => self.view.navigation_bar_button(cx, ids!(copy_text_button)),
             ToolbarButton::Forward => self.view.navigation_bar_button(cx, ids!(forward_button)),
+            #[cfg(feature = "agent_chat")]
+            ToolbarButton::ViewMarkdown => self.view.navigation_bar_button(cx, ids!(markdown_button)),
+            #[cfg(feature = "agent_chat")]
+            ToolbarButton::ViewPdf => self.view.navigation_bar_button(cx, ids!(pdf_button)),
             ToolbarButton::More => self.view.navigation_bar_button(cx, ids!(more_button)),
         }
     }

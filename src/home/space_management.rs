@@ -83,6 +83,7 @@ impl CreateRoomConfig {
 }
 
 pub(super) mod project_service;
+pub mod deep_admin;
 
 pub(super) struct FreshState {
     #[cfg(test)]
@@ -1074,6 +1075,7 @@ pub(super) struct Snapshot {
     rooms: Vec<RoomNameId>,
     children: HashSet<OwnedRoomId>,
     registered_rooms: Option<HashMap<OwnedRoomId, bool>>,
+    pub(super) deep: deep_admin::DeepSpaceState,
 }
 
 impl Snapshot {
@@ -1195,6 +1197,7 @@ pub(super) async fn snapshot(client: &Client, parent: Option<&OwnedRoomId>) -> R
         .sort_by_cached_key(|space| space.name.display().to_lowercase());
     data.rooms
         .sort_by_cached_key(|room| room.display().to_lowercase());
+    data.deep = deep_admin::load_deep_space_state(client, parent).await;
     matrix_context::ensure_current(client)?;
     Ok(data)
 }
@@ -1294,9 +1297,9 @@ script_mod! {
         label := Text {width: Fit}
         required_mark := Text {width: Fit text: "*" draw_text +: {color: mod.widgets.RINX_DANGER_FG}}
     }
-    let Section = RoundedView {width: Fill height: Fit flow: Down padding: 18 spacing: 12 draw_bg +: {color: mod.widgets.RINX_SURFACE border_radius: 8 border_size: 0}}
-    let Action = RinxButton {grab_key_focus: true height: (44 * mod.widgets.RINX_TEXT_SCALE) icon_walk: Walk{width: 0 height: 0} spacing: 0 draw_bg +: {
-        border_radius: 6
+    let Section = RoundedView {width: Fill height: Fit flow: Down padding: 16 spacing: 12 draw_bg +: {color: mod.widgets.RINX_SURFACE border_radius: mod.widgets.RINX_RADIUS_MD border_size: 1.0 border_color: mod.widgets.RINX_BORDER_SUBTLE}}
+    let Action = RinxButton {grab_key_focus: false height: (40 * mod.widgets.RINX_TEXT_SCALE) icon_walk: Walk{width: 0 height: 0} spacing: 0 draw_bg +: {
+        border_radius: mod.widgets.RINX_RADIUS_SM
         pixel: fn() {
             let sdf = Sdf2d.viewport(self.pos * self.rect_size)
             sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, self.border_radius)
@@ -1306,9 +1309,9 @@ script_mod! {
             return self.draw_focus_ring(sdf.result, fill)
         }
     }}
-    let Primary = Action {width: Fill height: (48 * mod.widgets.RINX_TEXT_SCALE) icon_walk: Walk{width: 0 height: 0} spacing: 0 draw_bg +: {border_radius: 6 color: mod.widgets.RINX_ACCENT color_focus: mod.widgets.RINX_ACCENT color_hover: mod.widgets.RINX_ACCENT_HOVER color_down: mod.widgets.RINX_ACCENT_DOWN border_size: 0 border_color_focus: mod.widgets.RINX_ON_ACCENT color_disabled: mod.widgets.RINX_BORDER} draw_text +: {color: mod.widgets.RINX_ON_ACCENT color_hover: mod.widgets.RINX_ON_ACCENT color_focus: mod.widgets.RINX_ON_ACCENT color_down: mod.widgets.RINX_ON_ACCENT text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)} color_disabled: mod.widgets.RINX_MUTED}}
+    let Primary = Action {width: Fill height: (42 * mod.widgets.RINX_TEXT_SCALE) icon_walk: Walk{width: 0 height: 0} spacing: 0 draw_bg +: {border_radius: mod.widgets.RINX_RADIUS_SM color: mod.widgets.RINX_ACCENT color_focus: mod.widgets.RINX_ACCENT color_hover: mod.widgets.RINX_ACCENT_HOVER color_down: mod.widgets.RINX_ACCENT_DOWN border_size: 0 border_color_focus: mod.widgets.RINX_ON_ACCENT color_disabled: mod.widgets.RINX_BORDER} draw_text +: {color: mod.widgets.RINX_ON_ACCENT color_hover: mod.widgets.RINX_ON_ACCENT color_focus: mod.widgets.RINX_ON_ACCENT color_down: mod.widgets.RINX_ON_ACCENT text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)} color_disabled: mod.widgets.RINX_MUTED}}
     let Quiet = Action {draw_bg +: {color: #0000 color_hover: mod.widgets.RINX_HOVER border_size: 0} draw_text +: {color: mod.widgets.RINX_ACCENT color_hover: mod.widgets.RINX_ACCENT}}
-    let Input = RinxInput {width: Fill height: (44 * mod.widgets.RINX_TEXT_SCALE) padding: Inset{left: 12 right: 12 top: 10 bottom: 10} draw_bg +: {border_size: 0 border_radius: 5} draw_text.text_style.font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}
+    let Input = RinxInput {width: Fill height: (40 * mod.widgets.RINX_TEXT_SCALE) padding: Inset{left: 12 right: 12 top: 9 bottom: 9} draw_bg +: {border_size: 0 border_radius: mod.widgets.RINX_RADIUS_SM} draw_text.text_style.font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}
     let Switch = ToggleFlat {
         width: 52 height: 44 text: "" padding: 0
         label_walk: Walk{width: 0 height: 0 margin: Inset{}}
@@ -1332,16 +1335,16 @@ script_mod! {
             base_color: instance(mod.widgets.RINX_SURFACE)
             selected_border: instance(mod.widgets.RINX_ACCENT)
             color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_SELECTED
-            border_color: mod.widgets.RINX_BORDER border_size: 1 border_radius: 8
+            border_color: mod.widgets.RINX_BORDER border_size: 1 border_radius: mod.widgets.RINX_RADIUS_MD
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                sdf.box(0.75, 0.75, self.rect_size.x - 1.5, self.rect_size.y - 1.5, 8.0)
+                sdf.box(0.75, 0.75, self.rect_size.x - 1.5, self.rect_size.y - 1.5, self.border_radius)
                 sdf.fill_keep(self.base_color.mix(self.color_hover, self.hover).mix(self.color_active, self.active))
                 sdf.stroke(self.border_color.mix(self.selected_border, max(self.active, self.focus)), 1.0)
                 return sdf.result
             }
         }
-        badge := RoundedView {width: 40 height: 40 align: Align{x: 0.5 y: 0.5} draw_bg +: {color: mod.widgets.RINX_SELECTED border_radius: 5.5}
+        badge := RoundedView {width: 38 height: 38 align: Align{x: 0.5 y: 0.5} draw_bg +: {color: mod.widgets.RINX_SELECTED border_radius: mod.widgets.RINX_RADIUS_SM}
             icon := Icon {icon_walk: Walk{width: 22 height: 22} draw_icon +: {color: mod.widgets.RINX_ACCENT}}
         }
         copy := View {width: Fill height: Fit flow: Down spacing: 5
@@ -1355,77 +1358,92 @@ script_mod! {
         }
     }
     mod.widgets.SpaceManagementPanel = #(SpaceManagementPanel::register_widget(vm)) {
-        ..mod.widgets.SolidView
-        width: Fill height: Fill flow: Down align: Align{x: 0.5} spacing: 0 padding: Inset{top: 32 left: 0 right: 0 bottom: 0}
-        draw_bg.color: mod.widgets.RINX_PAGE
-        navigation := View {width: Fill height: (56 * mod.widgets.RINX_TEXT_SCALE) padding: Inset{left: 16 right: 16} flow: Overlay align: Align{y: 0.5}
+        ..mod.widgets.RoundedView
+        width: Fill { max: 620 }
+        height: Fill { max: 680 }
+        margin: Inset{top: 36, bottom: 24, left: 20, right: 20}
+        flow: Down align: Align{x: 0.5} spacing: 0 padding: 0
+        show_bg: true
+        draw_bg +: {
+            color: mod.widgets.RINX_PAGE
+            border_color: mod.widgets.RINX_BORDER_OVERLAY
+            border_size: 1.0
+            border_radius: mod.widgets.RINX_RADIUS_LG
+        }
+        navigation := View {
+            width: Fill height: (52 * mod.widgets.RINX_TEXT_SCALE)
+            padding: Inset{left: 16 right: 16} flow: Overlay align: Align{y: 0.5}
             View {width: Fill height: Fill flow: Right align: Align{x: 0.5 y: 0.5}
-                Text {width: Fit text: #(crate::i18n::tr("Rooms and spaces")) i18n_text: "Rooms and spaces" draw_text.text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}
+                Text {width: Fit text: #(crate::i18n::tr("Rooms and spaces")) i18n_text: "Rooms and spaces" draw_text.text_style: theme.font_bold{font_size: mod.widgets.RINX_FONT_LG}}
             }
             View {width: Fill height: Fill flow: Right align: Align{y: 0.5}
                 close := Quiet {text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"}
                 View {width: Fill height: 1}
-                refresh := Quiet {width: (116 * mod.widgets.RINX_TEXT_SCALE) text: #(crate::i18n::tr("Refresh")) i18n_text: "Refresh" spacing: 6 draw_icon +: {svg: ICON_ROTATE_CW color: mod.widgets.RINX_ACCENT} icon_walk: Walk{width: 16 height: 16}}
             }
         }
-        body := View {width: Fill{max: 600} height: Fill flow: Down spacing: 16 padding: Inset{left: 20 right: 20 top: 8 bottom: 20}
-            mode_bar := RoundedView {width: Fill height: Fit padding: 3 spacing: 2 draw_bg +: {color: mod.widgets.RINX_HOVER border_radius: 6}
-                create_tab := Action {width: Fill height: (44 * mod.widgets.RINX_TEXT_SCALE) text: #(crate::i18n::tr("Create")) i18n_text: "Create" draw_bg +: {border_size: 0 border_radius: 4}}
-                manage_tab := Action {width: Fill height: (44 * mod.widgets.RINX_TEXT_SCALE) text: #(crate::i18n::tr("Manage space")) i18n_text: "Manage space" draw_bg +: {border_size: 0 border_radius: 4}}
+        navigation_divider := SolidView {
+            width: Fill height: 1 margin: Inset{left: 1, right: 1}
+            draw_bg +: {color: instance(mod.widgets.RINX_BORDER_SUBTLE)}
+        }
+        body := View {width: Fill height: Fill flow: Down spacing: 12 padding: Inset{left: 20 right: 14 top: 14 bottom: 18}
+            mode_bar := RoundedView {width: Fill height: Fit margin: Inset{right: 6} padding: 3 spacing: 2 draw_bg +: {color: mod.widgets.RINX_HOVER border_radius: mod.widgets.RINX_RADIUS_SM}
+                create_tab := Action {width: Fill height: (38 * mod.widgets.RINX_TEXT_SCALE) text: #(crate::i18n::tr("Create")) i18n_text: "Create" draw_bg +: {border_size: 0 border_radius: mod.widgets.RINX_RADIUS_XS}}
+                manage_tab := Action {width: Fill height: (38 * mod.widgets.RINX_TEXT_SCALE) text: #(crate::i18n::tr("Manage space")) i18n_text: "Manage space" draw_bg +: {border_size: 0 border_radius: mod.widgets.RINX_RADIUS_XS}}
             }
-            wizard_heading := View {width: Fill height: Fit flow: Down spacing: 8
-                View {width: Fill height: Fit align: Align{y: 0.5} spacing: 10
-                    wizard_step := Hint {}
-                    progress := View {width: 66 height: 3 spacing: 4
-                        progress_one := RoundedView {width: Fill height: Fill draw_bg +: {color: mod.widgets.RINX_ACCENT border_radius: 1.5}}
-                        progress_two := RoundedView {width: Fill height: Fill draw_bg +: {color: mod.widgets.RINX_BORDER border_radius: 1.5}}
-                        progress_three := RoundedView {width: Fill height: Fill draw_bg +: {color: mod.widgets.RINX_BORDER border_radius: 1.5}}
-                    }
-                }
-                wizard_title := Title {}
-                wizard_subtitle := Hint {}
-            }
-            status_card := RoundedView {visible: false width: Fill height: Fit flow: Right padding: 12 spacing: 10 draw_bg +: {color: mod.widgets.RINX_WARNING_BG border_radius: 6}
-                status_icon := Icon {icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: ICON_INFO color: mod.widgets.RINX_WARNING_FG}}
-                status := Hint {draw_text.color: mod.widgets.RINX_WARNING_FG}
-            }
-            parent_controls := Section {
-                parent_label := Hint {text: #(crate::i18n::tr("Choose a space for this room")) i18n_text: "Choose a space for this room"}
-                parent := DropDown {
-                    width: Fill height: (44 * mod.widgets.RINX_TEXT_SCALE) margin: Inset{} padding: Inset{left: 12 right: 36} align: Align{y: 0.5}
-                    labels: ["No parent space"]
-                    popup_menu_position: PopupMenuPosition.BelowInput
-                    popup_menu: RobrixSettingsPopupMenu {
-                        width: 420
-                        menu_item: RobrixSettingsPopupMenuItem {
-                            height: 36
-                            draw_text.text_style.font_size: (12 * mod.widgets.RINX_TEXT_SCALE)
-                        }
-                    }
-                    draw_text +: {color: mod.widgets.RINX_INK color_hover: mod.widgets.RINX_INK color_focus: mod.widgets.RINX_INK color_down: mod.widgets.RINX_INK text_style.font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}
-                    draw_bg +: {
-                        color: mod.widgets.RINX_FIELD color_hover: mod.widgets.RINX_HOVER border_color: mod.widgets.RINX_ACCENT arrow_color: mod.widgets.RINX_MUTED
-                        pixel: fn() {
-                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                            sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, 5.0)
-                            sdf.fill_keep(self.color.mix(self.color_hover, self.hover))
-                            sdf.stroke(self.border_color, self.focus)
-                            let x = self.rect_size.x - 23.0
-                            let y = self.rect_size.y * 0.5 - 2.0
-                            sdf.move_to(x - 4.0, y)
-                            sdf.line_to(x, y + 4.0)
-                            sdf.line_to(x + 4.0, y)
-                            sdf.stroke(self.arrow_color, 1.5)
-                            return sdf.result
-                        }
-                    }
-                }
-                // Why a room cannot be created yet, beside the choice it depends on and
-                // above the scrolling form, so it is seen without scrolling.
-                parent_reason := Hint {visible: false draw_text.color: mod.widgets.RINX_WARNING_FG}
-            }
-            create_form := ScrollYView {width: Fill height: Fill flow: Down spacing: 12 padding: Inset{right: 12}
+            page_scroll := ScrollYView {
+                width: Fill height: Fill flow: Down spacing: 14 padding: Inset{right: 10 bottom: 12}
                 scroll_bars +: {scroll_bar_y +: {bar_size: 7 bar_side_margin: 0 draw_bg +: {size: 3 border_size: 0 border_radius: 1.5 color: mod.widgets.RINX_BORDER color_hover: mod.widgets.RINX_MUTED color_drag: mod.widgets.RINX_MUTED}}}
+
+                wizard_heading := View {width: Fill height: Fit flow: Down spacing: 8
+                    View {width: Fill height: Fit align: Align{y: 0.5} spacing: 10
+                        wizard_step := Hint {}
+                        progress := View {width: 66 height: 3 spacing: 4
+                            progress_one := RoundedView {width: Fill height: Fill draw_bg +: {color: mod.widgets.RINX_ACCENT border_radius: 1.5}}
+                            progress_two := RoundedView {width: Fill height: Fill draw_bg +: {color: mod.widgets.RINX_BORDER border_radius: 1.5}}
+                            progress_three := RoundedView {width: Fill height: Fill draw_bg +: {color: mod.widgets.RINX_BORDER border_radius: 1.5}}
+                        }
+                    }
+                    wizard_title := Title {}
+                    wizard_subtitle := Hint {}
+                }
+                status_card := RoundedView {visible: false width: Fill height: Fit flow: Right padding: 12 spacing: 10 draw_bg +: {color: mod.widgets.RINX_WARNING_BG border_radius: 6}
+                    status_icon := Icon {icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: ICON_INFO color: mod.widgets.RINX_WARNING_FG}}
+                    status := Hint {draw_text.color: mod.widgets.RINX_WARNING_FG}
+                }
+                parent_controls := Section {
+                    parent_label := Hint {text: #(crate::i18n::tr("Choose a space for this room")) i18n_text: "Choose a space for this room"}
+                    parent := DropDown {
+                        width: Fill height: (44 * mod.widgets.RINX_TEXT_SCALE) margin: Inset{} padding: Inset{left: 12 right: 36} align: Align{y: 0.5}
+                        labels: ["No parent space"]
+                        popup_menu_position: PopupMenuPosition.BelowInput
+                        popup_menu: RobrixSettingsPopupMenu {
+                            width: 420
+                            menu_item: RobrixSettingsPopupMenuItem {
+                                height: 36
+                                draw_text.text_style.font_size: (12 * mod.widgets.RINX_TEXT_SCALE)
+                            }
+                        }
+                        draw_text +: {color: mod.widgets.RINX_INK color_hover: mod.widgets.RINX_INK color_focus: mod.widgets.RINX_INK color_down: mod.widgets.RINX_INK text_style.font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}
+                        draw_bg +: {
+                            color: mod.widgets.RINX_FIELD color_hover: mod.widgets.RINX_HOVER border_color: mod.widgets.RINX_ACCENT arrow_color: mod.widgets.RINX_MUTED
+                            pixel: fn() {
+                                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, 5.0)
+                                sdf.fill_keep(self.color.mix(self.color_hover, self.hover))
+                                sdf.stroke(self.border_color, self.focus)
+                                let x = self.rect_size.x - 23.0
+                                let y = self.rect_size.y * 0.5 - 2.0
+                                sdf.move_to(x - 4.0, y)
+                                sdf.line_to(x, y + 4.0)
+                                sdf.line_to(x + 4.0, y)
+                                sdf.stroke(self.arrow_color, 1.5)
+                                return sdf.result
+                            }
+                        }
+                    }
+                    parent_reason := Hint {visible: false draw_text.color: mod.widgets.RINX_WARNING_FG}
+                }
+                create_form := View {width: Fill height: Fit flow: Down spacing: 12
                 archive_review := Section {visible: false
                     Text {text: #(crate::i18n::tr("Unconfirmed archived creations")) i18n_text: "Unconfirmed archived creations"}
                     archived_record := DropDown {width: Fill labels: []}
@@ -1512,8 +1530,196 @@ script_mod! {
                         original_room := Input {visible: false empty_text: #(crate::i18n::tr("Original room ID · optional")) i18n_empty_text: "Original room ID · optional"}
                     }
                 }
+                }
+                manage_form := View {visible: false width: Fill height: Fit flow: Down spacing: 12
+                    leave_row := View {visible: false width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                        leave_hint := Hint {}
+                        leave_space := Quiet {width: Fit draw_text +: {color: mod.widgets.RINX_DANGER_FG}}
+                    }
+                    manage_subtab_bar := RoundedView {
+                        width: Fill height: Fit padding: 3 spacing: 2
+                        draw_bg +: {color: mod.widgets.RINX_HOVER border_radius: mod.widgets.RINX_RADIUS_SM}
+                        subtab_overview := Action {
+                            width: Fill height: (34 * mod.widgets.RINX_TEXT_SCALE)
+                            text: #(crate::i18n::tr("Overview & Hierarchy")) i18n_text: "Overview & Hierarchy"
+                            draw_bg +: {border_size: 0 border_radius: mod.widgets.RINX_RADIUS_XS}
+                        }
+                        subtab_members := Action {
+                            width: Fill height: (34 * mod.widgets.RINX_TEXT_SCALE)
+                            text: #(crate::i18n::tr("Members & Roles")) i18n_text: "Members & Roles"
+                            draw_bg +: {border_size: 0 border_radius: mod.widgets.RINX_RADIUS_XS}
+                        }
+                    }
+                    overview_pane := View {width: Fill height: Fit flow: Down spacing: 12
+                        manage_fields := View {width: Fill height: Fit flow: Down spacing: 12
+                        Section {
+                            spacing: 10
+                            View {
+                                width: Fill height: Fit flow: Right spacing: 12 align: Align{y: 0.5}
+                                space_avatar_preview := Avatar {
+                                    width: 44 height: 44
+                                    text_view +: {
+                                        text +: {
+                                            draw_text +: { text_style: TITLE_TEXT { font_size: 16.0 } }
+                                        }
+                                    }
+                                }
+                                View {
+                                    width: Fill height: Fit flow: Down spacing: 6
+                                    Hint {text: #(crate::i18n::tr("Space avatar")) i18n_text: "Space avatar"}
+                                    View {
+                                        width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8 wrap_spacing: 6
+                                        upload_space_avatar := Action {
+                                            width: Fit height: 32
+                                            padding: Inset{left: 12, right: 12, top: 0, bottom: 0}
+                                            text: #(crate::i18n::tr("Upload avatar…")) i18n_text: "Upload avatar…"
+                                        }
+                                        remove_space_avatar := Quiet {
+                                            width: Fit height: 32
+                                            padding: Inset{left: 10, right: 10, top: 0, bottom: 0}
+                                            text: #(crate::i18n::tr("Remove avatar")) i18n_text: "Remove avatar"
+                                        }
+                                    }
+                                }
+                            }
+                            Hint {text: #(crate::i18n::tr("Space name")) i18n_text: "Space name"}
+                            space_name := Input {empty_text: #(crate::i18n::tr("Space name")) i18n_empty_text: "Space name"}
+                            Hint {text: #(crate::i18n::tr("Topic")) i18n_text: "Topic"}
+                            space_topic := Input {empty_text: #(crate::i18n::tr("Topic")) i18n_empty_text: "Topic"}
+                            save := Primary {text: #(crate::i18n::tr("Save space details")) i18n_text: "Save space details"}
+                        }
+                        Section {
+                            spacing: 8
+                            Hint {text: #(crate::i18n::tr("Space visibility & join rule")) i18n_text: "Space visibility & join rule"}
+                            View {
+                                width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                                space_join_rule := RobrixSettingsDropDown {
+                                    width: Fill
+                                    labels: [
+                                        "Invite only (Private Space)",
+                                        "Public Space (Anyone can join)",
+                                        "Ask to join (Knock)"
+                                    ]
+                                }
+                                save_space_access := Action {
+                                    width: Fit
+                                    padding: Inset{left: 14, right: 14, top: 0, bottom: 0}
+                                    text: #(crate::i18n::tr("Apply access")) i18n_text: "Apply access"
+                                }
+                            }
+                        }
+                        existing_setup := Section {visible: false spacing: 8
+                            setup_title := Text {}
+                            existing_folder := Input {}
+                            existing_folder_error := Hint {visible: false text: #(crate::i18n::tr("Use up to 64 characters, with no slashes or colons, not starting with a dot.")) i18n_text: "Use up to 64 characters, with no slashes or colons, not starting with a dot."}
+                            finish_space_setup := Primary {}
+                        }
+                        registered_folder := Hint {visible: false}
+                    }
+                    rooms_section := RoundedView {
+                        width: Fill height: Fit flow: Down padding: 16 spacing: 10
+                        draw_bg +: {color: mod.widgets.RINX_SURFACE border_radius: mod.widgets.RINX_RADIUS_MD border_size: 1.0 border_color: mod.widgets.RINX_BORDER_SUBTLE}
+                        Hint {text: #(crate::i18n::tr("Rooms & Subspace Tree")) i18n_text: "Rooms & Subspace Tree"}
+                        View {
+                            width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                            subspace_name := Input {
+                                width: Fill
+                                empty_text: #(crate::i18n::tr("New subspace name…")) i18n_empty_text: "New subspace name…"
+                            }
+                            create_subspace := Action {
+                                width: Fit
+                                padding: Inset{left: 12, right: 12, top: 0, bottom: 0}
+                                text: #(crate::i18n::tr("+ Subspace")) i18n_text: "+ Subspace"
+                            }
+                        }
+                        search := Input {empty_text: #(crate::i18n::tr("Filter rooms")) i18n_empty_text: "Filter rooms"}
+                        rooms := PortalList {
+                            width: Fill height: 0
+                            drag_scrolling: false
+                            scroll_bar: ScrollBar { bar_size: 0.0 }
+                            Row := View {width: Fill height: Fit flow: Down padding: 8 spacing: 4
+                                name := Text {}
+                                id := Hint {}
+                                registration := Hint {visible: false}
+                                finish_registration := Action {visible: false width: Fill text: #(crate::i18n::tr("Finish setup")) i18n_text: "Finish setup"}
+                                View {
+                                    width: Fill height: Fit flow: Right spacing: 8
+                                    toggle := Action {width: Fill}
+                                    toggle_suggested := Quiet {
+                                        visible: false
+                                        width: Fit
+                                        padding: Inset{left: 10, right: 10, top: 0, bottom: 0}
+                                        text: #(crate::i18n::tr("Suggested")) i18n_text: "Suggested"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                members_pane := View {visible: false width: Fill height: Fit flow: Down spacing: 12
+                    Section {
+                        spacing: 8
+                        Hint {text: #(crate::i18n::tr("Invite user to space")) i18n_text: "Invite user to space"}
+                        View {
+                            width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                            invite_space_user := Input {
+                                width: Fill
+                                empty_text: "@alice:example.org"
+                            }
+                            invite_space_btn := Primary {
+                                width: Fit
+                                padding: Inset{left: 16, right: 16, top: 0, bottom: 0}
+                                text: #(crate::i18n::tr("Invite")) i18n_text: "Invite"
+                            }
+                        }
+                    }
+                    RoundedView {
+                        width: Fill height: Fit flow: Down padding: 16 spacing: 10
+                        draw_bg +: {color: mod.widgets.RINX_SURFACE border_radius: mod.widgets.RINX_RADIUS_MD border_size: 1.0 border_color: mod.widgets.RINX_BORDER_SUBTLE}
+                        space_members_count := Hint {text: #(crate::i18n::tr("Members")) i18n_text: "Members"}
+                        space_members_list := PortalList {
+                            width: Fill height: 0
+                            drag_scrolling: false
+                            scroll_bar: ScrollBar { bar_size: 0.0 }
+                            MemberRow := View {
+                                width: Fill height: Fit flow: Down padding: Inset{left: 8, right: 8, top: 8, bottom: 8} spacing: 6
+                                View {
+                                    width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                                    member_name := Text {width: Fill}
+                                    member_role := Hint {width: Fit}
+                                }
+                                member_id := Hint {}
+                                member_actions := View {
+                                    width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 6 wrap_spacing: 6
+                                    role_admin_btn := Quiet {
+                                        width: Fit height: 30
+                                        padding: Inset{left: 10, right: 10, top: 0, bottom: 0}
+                                        text: #(crate::i18n::tr("Admin (100)")) i18n_text: "Admin (100)"
+                                    }
+                                    role_mod_btn := Quiet {
+                                        width: Fit height: 30
+                                        padding: Inset{left: 10, right: 10, top: 0, bottom: 0}
+                                        text: #(crate::i18n::tr("Mod (50)")) i18n_text: "Mod (50)"
+                                    }
+                                    role_member_btn := Quiet {
+                                        width: Fit height: 30
+                                        padding: Inset{left: 10, right: 10, top: 0, bottom: 0}
+                                        text: #(crate::i18n::tr("Member (0)")) i18n_text: "Member (0)"
+                                    }
+                                    kick_member_btn := Quiet {
+                                        width: Fit height: 30
+                                        padding: Inset{left: 10, right: 10, top: 0, bottom: 0}
+                                        draw_text +: {color: mod.widgets.RINX_DANGER_FG}
+                                        text: #(crate::i18n::tr("Remove")) i18n_text: "Remove"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                }
             }
-            wizard_footer := View {width: Fill height: Fit flow: Down spacing: 10
+            wizard_footer := View {width: Fill height: Fit margin: Inset{right: 6} flow: Down spacing: 10
                 choose_actions := View {width: Fill height: Fit
                     wizard_next := Primary {text: #(crate::i18n::tr("Next step")) i18n_text: "Next step"}
                 }
@@ -1527,34 +1733,6 @@ script_mod! {
                     create_child := Primary {visible: false text: #(crate::i18n::tr("Create room")) i18n_text: "Create room"}
                     invite_created := Action {width: Fill text: #(crate::i18n::tr("Invite members")) i18n_text: "Invite members"}
                     created := Quiet {width: Fill text: #(crate::i18n::tr("Open")) i18n_text: "Open"}
-                }
-            }
-            manage_form := View {visible: false width: Fill height: Fill flow: Down spacing: 12
-                leave_row := View {visible: false width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
-                    leave_hint := Hint {}
-                    leave_space := Quiet {width: Fit draw_text +: {color: mod.widgets.RINX_DANGER_FG}}
-                }
-                manage_fields := ScrollYView {width: Fill height: Fit{max: FitBound.Rel{base: Base.Full, factor: 0.55}} flow: Down spacing: 12 padding: Inset{right: 10}
-                    space_name := Input {empty_text: #(crate::i18n::tr("Space name")) i18n_empty_text: "Space name"}
-                    space_topic := Input {empty_text: #(crate::i18n::tr("Topic")) i18n_empty_text: "Topic"}
-                    save := Primary {text: #(crate::i18n::tr("Save space details")) i18n_text: "Save space details"}
-                    existing_setup := Section {visible: false spacing: 8
-                        setup_title := Text {}
-                        existing_folder := Input {}
-                        existing_folder_error := Hint {visible: false text: #(crate::i18n::tr("Use up to 64 characters, with no slashes or colons, not starting with a dot.")) i18n_text: "Use up to 64 characters, with no slashes or colons, not starting with a dot."}
-                        finish_space_setup := Primary {}
-                    }
-                    registered_folder := Hint {visible: false}
-                }
-                search := Input {empty_text: #(crate::i18n::tr("Filter rooms")) i18n_empty_text: "Filter rooms"}
-                rooms := PortalList {width: Fill height: Fill
-                    Row := View {width: Fill height: Fit flow: Down padding: 8 spacing: 4
-                        name := Text {}
-                        id := Hint {}
-                        registration := Hint {visible: false}
-                        finish_registration := Action {visible: false width: Fill text: #(crate::i18n::tr("Finish setup")) i18n_text: "Finish setup"}
-                        toggle := Action {width: Fill}
-                    }
                 }
             }
         }
@@ -1580,8 +1758,19 @@ pub struct SpaceManagementPanel {
     /// `busy` because the chosen space is being read, not because something is being created.
     #[rust]
     loading: bool,
+    /// True while a background silent refresh is in flight without locking controls.
+    #[rust]
+    silent_loading: bool,
+    #[rust]
+    measured_rooms_height: Option<(usize, f64)>,
+    #[rust]
+    measured_members_height: Option<(usize, f64)>,
     #[rust]
     manage: bool,
+    #[rust]
+    manage_subtab: usize,
+    #[rust]
+    avatar_request: u64,
     #[rust]
     parent: Option<OwnedRoomId>,
     #[rust]
@@ -1857,11 +2046,95 @@ impl SpaceManagementPanel {
         });
         self.view.button(cx, ids!(save)).set_enabled(cx, !self.busy && self.choice().is_some_and(|c| c.can_edit));
         self.view.button(cx, ids!(created)).set_visible(cx, self.created.is_some());
+
+        // Sync Manage Space subtabs, Space avatar, JoinRule access, Subspace creator, and Member counter.
+        let on_members = self.manage_subtab == 1;
+        self.view.view(cx, ids!(overview_pane)).set_visible(cx, !on_members);
+        self.view.view(cx, ids!(members_pane)).set_visible(cx, on_members);
+        let theme = crate::theme::snapshot(cx);
+        for (btn_id, active) in [(id!(subtab_overview), !on_members), (id!(subtab_members), on_members)] {
+            let mut btn = self.view.button(cx, &[btn_id]);
+            let fill = if active { theme.surface } else { vec4(0.0, 0.0, 0.0, 0.0) };
+            let ink = if active { theme.ink } else { theme.muted };
+            script_apply_eval!(cx, btn, {
+                draw_bg +: { color: #(fill), color_focus: #(fill), color_hover: #(theme.hover) }
+                draw_text +: { color: #(ink), color_hover: #(theme.ink), color_focus: #(ink) }
+            });
+        }
+        let has_space = self.choice().is_some();
+        let perms = self.data.deep.permissions;
+        self.view
+            .button(cx, ids!(upload_space_avatar))
+            .set_enabled(cx, !self.busy && has_space && perms.can_edit_avatar);
+        self.view
+            .button(cx, ids!(remove_space_avatar))
+            .set_enabled(cx, !self.busy && has_space && perms.can_edit_avatar && self.data.deep.avatar_url.is_some());
+        if let Some(space) = self.choice() {
+            let avatar = crate::shared::avatar::AvatarWidgetExt::avatar(
+                &self.view,
+                cx,
+                ids!(space_avatar_preview),
+            );
+            if let Some(ref mxc) = self.data.deep.avatar_url
+                && let crate::avatar_cache::AvatarCacheEntry::Loaded(bytes) =
+                    crate::avatar_cache::get_or_fetch_avatar(cx, mxc)
+            {
+                let path = std::path::Path::new(mxc.as_str());
+                let _ = avatar.show_image(cx, None, |cx, img| {
+                    crate::memory_budget::load_avatar_thumbnail(&img, cx, path, bytes)
+                });
+            } else {
+                avatar.show_text(cx, None, None, space.name.display());
+            }
+        }
+        self.view
+            .drop_down(cx, ids!(space_join_rule))
+            .set_labels(cx, deep_admin::SpaceAccessPreset::dropdown_labels());
+        self.view
+            .button(cx, ids!(save_space_access))
+            .set_enabled(cx, !self.busy && has_space && perms.can_edit_join_rules);
+        let sub_name = self.view.text_input(cx, ids!(subspace_name)).text();
+        self.view.button(cx, ids!(create_subspace)).set_enabled(
+            cx,
+            !self.busy
+                && has_space
+                && self.choice().is_some_and(|c| c.can_link && c.can_register_rooms())
+                && !sub_name.trim().is_empty(),
+        );
+        self.view
+            .button(cx, ids!(invite_space_btn))
+            .set_enabled(cx, !self.busy && has_space && perms.can_invite);
+        let member_count_label = if chinese {
+            format!("空间成员（{}）", self.data.deep.members.len())
+        } else {
+            format!("Space members ({})", self.data.deep.members.len())
+        };
+        self.view
+            .label(cx, ids!(space_members_count))
+            .set_text(cx, &member_count_label);
+
+        let depths = self
+            .parent
+            .as_deref()
+            .map(|pid| deep_admin::compute_subspace_depths(pid, &self.data.deep.space_edges))
+            .unwrap_or_default();
         self.filtered = self.data.rooms.iter().filter(|room| {
             Some(room.room_id()) != self.parent.as_ref()
                 && (room.display().to_lowercase().contains(&self.query)
                     || room.room_id().as_str().to_lowercase().contains(&self.query))
         }).cloned().collect();
+        self.filtered.sort_by_key(|room| {
+            let rid = room.room_id();
+            let linked = self.data.children.contains(rid);
+            let nested = depths.get(rid).copied();
+            let is_space = self.data.deep.known_space_ids.contains(rid);
+            (
+                !linked && nested.is_none(),
+                nested.unwrap_or(usize::MAX),
+                !is_space,
+                room.display().to_lowercase(),
+            )
+        });
         self.view.redraw(cx);
     }
     fn set_archived_creations(&mut self, cx: &mut Cx, archived: &[super::creation_journal::Intent]) {
@@ -1906,6 +2179,17 @@ impl SpaceManagementPanel {
         self.load(cx);
     }
     fn load(&mut self, cx: &mut Cx) {
+        self.load_with_mode(cx, false);
+    }
+
+    pub fn refresh_silently(&mut self, cx: &mut Cx) {
+        if self.busy || self.silent_loading || !self.active {
+            return;
+        }
+        self.load_with_mode(cx, true);
+    }
+
+    fn load_with_mode(&mut self, cx: &mut Cx, silent: bool) {
         let Some(client) = get_client() else { return };
         let Some(owner) = client.user_id().map(ToOwned::to_owned) else {
             return;
@@ -1915,9 +2199,13 @@ impl SpaceManagementPanel {
         self.request = next_request();
         let request = self.request;
         let parent = self.parent.clone();
-        self.busy = true;
-        self.loading = true;
-        self.sync(cx);
+        if silent {
+            self.silent_loading = true;
+        } else {
+            self.busy = true;
+            self.loading = true;
+            self.sync(cx);
+        }
         let session=matrix_context::SessionPin::capture(&client);
         spawn_async_task(async move {
             let saved=match super::creation_journal::Journal::for_client(&client) {Ok(journal)=>journal.review_records().await.map_err(|e|e.to_string()),Err(e)=>Err(e.to_string())};
@@ -2019,12 +2307,38 @@ impl Widget for SpaceManagementPanel {
             {
                 self.status(cx, done.tone, &done.message);
             }
+            if let Some(picked) = action.downcast_ref::<deep_admin::SpaceAvatarPicked>()
+                && self.owner.as_ref() == Some(&picked.owner)
+                && self.parent.as_ref() == Some(&picked.space_id)
+                && self.avatar_request == picked.request
+                && !self.busy
+            {
+                match &picked.result {
+                    Ok((fname, mime, bytes)) => {
+                        if let Some(client) = get_client() {
+                            let space_id = picked.space_id.clone();
+                            let fname = fname.clone();
+                            let mime = mime.clone();
+                            let bytes = bytes.clone();
+                            self.run(cx, async move {
+                                let msg = deep_admin::upload_space_avatar_bytes(&client, &space_id, fname, mime, bytes).await?;
+                                Ok((msg, None, false))
+                            });
+                        }
+                    }
+                    Err(err) => self.status(cx, StatusTone::Error, err),
+                }
+            }
             if let Some(loaded) = action.downcast_ref::<Loaded>()
                 && self.current(&loaded.owner, loaded.request)
                 && loaded.session.as_ref().is_some_and(matrix_context::SessionPin::is_current)
             {
+                let was_silent = self.silent_loading;
                 self.busy = false;
                 self.loading = false;
+                self.silent_loading = false;
+                self.measured_rooms_height = None;
+                self.measured_members_height = None;
                 self.journal_failed=loaded.saved.is_err();
                 match &loaded.saved {
                     Ok(records) => {
@@ -2043,7 +2357,9 @@ impl Widget for SpaceManagementPanel {
                 match &loaded.result {
                     Ok(data) => {
                         self.data = data.clone();
-                        self.view.text_input(cx, ids!(existing_folder)).set_text(cx, data.pending_folder.as_deref().unwrap_or(""));
+                        if !was_silent || !cx.has_key_focus(self.view.text_input(cx, ids!(existing_folder)).area()) {
+                            self.view.text_input(cx, ids!(existing_folder)).set_text(cx, data.pending_folder.as_deref().unwrap_or(""));
+                        }
                         let labels = std::iter::once(crate::i18n::tr("No parent space").to_owned())
                             .chain(self.data.spaces.iter().map(|space| {
                                 format!(
@@ -2067,15 +2383,21 @@ impl Widget for SpaceManagementPanel {
                             self.parent = None;
                         }
                         if let Some(space) = self.choice() {
-                            self.view
-                                .text_input(cx, ids!(space_name))
-                                .set_text(cx, &space.name.display());
-                            self.view
-                                .text_input(cx, ids!(space_topic))
-                                .set_text(cx, &space.topic);
+                            let name_input = self.view.text_input(cx, ids!(space_name));
+                            if !was_silent || !cx.has_key_focus(name_input.area()) {
+                                name_input.set_text(cx, &space.name.display());
+                            }
+                            let topic_input = self.view.text_input(cx, ids!(space_topic));
+                            if !was_silent || !cx.has_key_focus(topic_input.area()) {
+                                topic_input.set_text(cx, &space.topic);
+                            }
                         }
+                        self.view
+                            .drop_down(cx, ids!(space_join_rule))
+                            .set_selected_item(cx, self.data.deep.access_preset.to_index());
                     }
-                    Err(error) => self.status(cx, StatusTone::Error, error),
+                    Err(error) if !was_silent => self.status(cx, StatusTone::Error, error),
+                    Err(_) => {}
                 }
                 self.sync(cx);
             }
@@ -2089,7 +2411,7 @@ impl Widget for SpaceManagementPanel {
                         if created.is_some() {
                             self.created = created.clone();
                             self.wizard_step = 2;
-                            self.view.view(cx, ids!(create_form)).set_scroll_pos(cx, dvec2(0.0, 0.0));
+                            self.view.view(cx, ids!(page_scroll)).set_scroll_pos(cx, dvec2(0.0, 0.0));
                             self.setup_pending = *pending;
                         }
                         self.status(cx, if *pending { StatusTone::Warning } else { StatusTone::Success }, message);
@@ -2097,9 +2419,9 @@ impl Widget for SpaceManagementPanel {
                             owner: done.owner.clone(),
                             parent: done.parent.clone(),
                         });
-                        self.load(cx);
+                        self.load_with_mode(cx, true);
                     }
-                    Err(error) => {self.status(cx, StatusTone::Error, error);self.load(cx);},
+                    Err(error) => {self.status(cx, StatusTone::Error, error);self.load_with_mode(cx, true);},
                 }
                 self.sync(cx);
             }
@@ -2136,10 +2458,6 @@ impl Widget for SpaceManagementPanel {
                 on_accept_clicked:Some(Box::new(move|cx|{if session.is_current(){cx.action(ArchiveCreation{session:session.clone(),operation:intent.operation});}})),..Default::default()
             });return;
         }
-        if self.view.button(cx, ids!(refresh)).clicked(actions) {
-            self.load(cx);
-            return;
-        }
         for (index,button) in [(0,id!(ordinary_kind)),(1,id!(agent_kind)),(2,id!(room_kind))] {
             if self.view.navigation_bar_button(cx,&[button]).clicked(actions) {
                 self.view.drop_down(cx,ids!(kind)).set_selected_item(cx,index);
@@ -2148,7 +2466,7 @@ impl Widget for SpaceManagementPanel {
         }
         if self.view.button(cx, ids!(wizard_next)).clicked(actions) {
             self.wizard_step = 1;
-            self.view.view(cx, ids!(create_form)).set_scroll_pos(cx, dvec2(0.0, 0.0));
+            self.view.view(cx, ids!(page_scroll)).set_scroll_pos(cx, dvec2(0.0, 0.0));
             self.sync(cx);
             self.view.text_input(cx, ids!(name)).set_key_focus(cx);
             return;
@@ -2156,7 +2474,7 @@ impl Widget for SpaceManagementPanel {
         if self.view.button(cx, ids!(wizard_back)).clicked(actions) {
             self.requested_project = None;
             self.wizard_step = 0;
-            self.view.view(cx, ids!(create_form)).set_scroll_pos(cx, dvec2(0.0, 0.0));
+            self.view.view(cx, ids!(page_scroll)).set_scroll_pos(cx, dvec2(0.0, 0.0));
             self.sync(cx);
             return;
         }
@@ -2194,14 +2512,35 @@ impl Widget for SpaceManagementPanel {
         }
         if self.view.button(cx, ids!(create_tab)).clicked(actions) {
             self.manage = false;
+            self.status(cx, StatusTone::Info, "");
+            self.view.view(cx, ids!(page_scroll)).set_scroll_pos(cx, dvec2(0.0, 0.0));
             self.sync(cx);
+            self.refresh_silently(cx);
         }
         if self.view.button(cx, ids!(manage_tab)).clicked(actions) {
             self.manage = true;
+            self.status(cx, StatusTone::Info, "");
+            self.view.view(cx, ids!(page_scroll)).set_scroll_pos(cx, dvec2(0.0, 0.0));
+            self.sync(cx);
+            self.refresh_silently(cx);
+        }
+        if self.view.button(cx, ids!(subtab_overview)).clicked(actions) {
+            self.manage_subtab = 0;
+            self.sync(cx);
+            self.refresh_silently(cx);
+        }
+        if self.view.button(cx, ids!(subtab_members)).clicked(actions) {
+            self.manage_subtab = 1;
+            self.sync(cx);
+            self.refresh_silently(cx);
+        }
+        if self.view.text_input(cx, ids!(subspace_name)).changed(actions).is_some() {
             self.sync(cx);
         }
         if let Some(index) = self.view.drop_down(cx, ids!(parent)).selected(actions) {
-            self.view.view(cx, ids!(manage_fields)).set_scroll_pos(cx, dvec2(0.0, 0.0));
+            self.status(cx, StatusTone::Info, "");
+            self.measured_rooms_height = None;
+            self.measured_members_height = None;
             self.parent = index
                 .checked_sub(1)
                 .and_then(|i| self.data.spaces.get(i))
@@ -2212,7 +2551,8 @@ impl Widget for SpaceManagementPanel {
             self.data.confirmed_folder = None;
             self.data.can_set_folder = false;
             self.data.folder_conflict = false;
-            self.load(cx);
+            self.load_with_mode(cx, true);
+            self.sync(cx);
             return;
         }
         if self.view.button(cx, ids!(leave_space)).clicked(actions)
@@ -2261,6 +2601,7 @@ impl Widget for SpaceManagementPanel {
         }
         if let Some(query) = self.view.text_input(cx, ids!(search)).changed(actions) {
             self.query = query.to_lowercase();
+            self.measured_rooms_height = None;
             self.sync(cx);
         }
         if self
@@ -2433,8 +2774,109 @@ impl Widget for SpaceManagementPanel {
         if self.manage
             && let Some(parent) = self.parent.clone()
         {
+            if self.view.button(cx, ids!(upload_space_avatar)).clicked(actions)
+                && let Some(owner) = self.owner.clone()
+            {
+                self.avatar_request = next_request();
+                if let Err(err) = deep_admin::pick_space_avatar_file(owner, parent, self.avatar_request) {
+                    self.status(cx, StatusTone::Error, &err);
+                }
+                return;
+            }
+            if self.view.button(cx, ids!(remove_space_avatar)).clicked(actions) {
+                let c = client.clone();
+                self.run(cx, async move {
+                    Ok((deep_admin::clear_space_avatar(&c, &parent).await?, None, false))
+                });
+                return;
+            }
+            if self.view.button(cx, ids!(save_space_access)).clicked(actions) {
+                let preset = deep_admin::SpaceAccessPreset::from_index(
+                    self.view.drop_down(cx, ids!(space_join_rule)).selected_item(),
+                );
+                let c = client.clone();
+                self.run(cx, async move {
+                    Ok((deep_admin::apply_space_access_preset(&c, &parent, preset).await?, None, false))
+                });
+                return;
+            }
+            if self.view.button(cx, ids!(create_subspace)).clicked(actions) {
+                let sub_name = self.view.text_input(cx, ids!(subspace_name)).text();
+                let is_public = self.data.deep.access_preset == deep_admin::SpaceAccessPreset::Public;
+                self.view.text_input(cx, ids!(subspace_name)).set_text(cx, "");
+                let c = client.clone();
+                self.run(cx, async move {
+                    Ok((deep_admin::create_and_link_subspace(&c, &parent, sub_name, is_public).await?, None, false))
+                });
+                return;
+            }
+            if self.view.button(cx, ids!(invite_space_btn)).clicked(actions) {
+                let raw_uid = self.view.text_input(cx, ids!(invite_space_user)).text();
+                self.view.text_input(cx, ids!(invite_space_user)).set_text(cx, "");
+                let c = client.clone();
+                self.run(cx, async move {
+                    Ok((deep_admin::invite_member_to_space(&c, &parent, raw_uid).await?, None, false))
+                });
+                return;
+            }
+
+            let members_list = self.view.portal_list(cx, ids!(space_members_list));
+            for (m_idx, m_item) in members_list.items_with_actions(actions) {
+                let Some(member) = self.data.deep.members.get(m_idx).cloned() else {
+                    continue;
+                };
+                let role_target = if m_item.button(cx, ids!(role_admin_btn)).clicked(actions) {
+                    Some(100_i64)
+                } else if m_item.button(cx, ids!(role_mod_btn)).clicked(actions) {
+                    Some(50_i64)
+                } else if m_item.button(cx, ids!(role_member_btn)).clicked(actions) {
+                    Some(0_i64)
+                } else {
+                    None
+                };
+                if let Some(level) = role_target {
+                    let c = client.clone();
+                    let target = member.user_id.clone();
+                    self.run(cx, async move {
+                        Ok((deep_admin::set_space_member_power(&c, &parent, target, level).await?, None, false))
+                    });
+                    return;
+                }
+                if m_item.button(cx, ids!(kick_member_btn)).clicked(actions) {
+                    let c = client.clone();
+                    let target = member.user_id.clone();
+                    self.run(cx, async move {
+                        Ok((deep_admin::kick_member_from_space(&c, &parent, target).await?, None, false))
+                    });
+                    return;
+                }
+            }
+
             let list = self.view.portal_list(cx, ids!(rooms));
             for (index, item) in list.items_with_actions(actions) {
+                if item.button(cx, ids!(toggle_suggested)).clicked(actions)
+                    && let Some(room) = self.filtered.get(index).cloned()
+                    && self.data.children.contains(room.room_id())
+                {
+                    let child_id = room.room_id().clone();
+                    let meta = self.data.deep.child_meta.get(&child_id).cloned().unwrap_or_default();
+                    let c = client.clone();
+                    self.run(cx, async move {
+                        Ok((
+                            deep_admin::set_space_child_suggested(
+                                &c,
+                                &parent,
+                                &child_id,
+                                !meta.suggested,
+                                meta.via,
+                            )
+                            .await?,
+                            None,
+                            false,
+                        ))
+                    });
+                    return;
+                }
                 let finish = item.button(cx, ids!(finish_registration)).clicked(actions);
                 if (item.button(cx, ids!(toggle)).clicked(actions) || finish)
                     && let Some(room) = self.filtered.get(index).cloned()
@@ -2518,38 +2960,169 @@ impl Widget for SpaceManagementPanel {
                 && self.parent == changed.parent
                 && !self.busy
             {
-                self.load(cx);
+                self.refresh_silently(cx);
             }
         }
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let mut rooms_list_ref = self.view.portal_list(cx, ids!(rooms));
+        let mut members_list_ref = self.view.portal_list(cx, ids!(space_members_list));
+        let rooms_uid = rooms_list_ref.widget_uid();
+        let members_uid = members_list_ref.widget_uid();
+
+        let room_count = self.filtered.len();
+        let rooms_target_h = if room_count == 0 {
+            0.0
+        } else if let Some((n, h)) = self.measured_rooms_height
+            && n == room_count
+        {
+            h
+        } else {
+            ((room_count.min(40) as f64) * 165.0).max(120.0)
+        };
+        script_apply_eval!(cx, rooms_list_ref, { height: #(rooms_target_h) });
+
+        let member_count = self.data.deep.members.len();
+        let members_target_h = if member_count == 0 {
+            0.0
+        } else if let Some((n, h)) = self.measured_members_height
+            && n == member_count
+        {
+            h
+        } else {
+            ((member_count.min(40) as f64) * 130.0).max(100.0)
+        };
+        script_apply_eval!(cx, members_list_ref, { height: #(members_target_h) });
+
+        let depths = self
+            .parent
+            .as_deref()
+            .map(|pid| deep_admin::compute_subspace_depths(pid, &self.data.deep.space_edges))
+            .unwrap_or_default();
         while let Some(step) = self.view.draw_walk(cx, scope, walk).step() {
-            if let Some(mut list) = step.borrow_mut::<PortalList>() {
-                list.set_item_range(cx, 0, self.filtered.len());
+            let step_uid = step.widget_uid();
+            if step_uid == rooms_uid
+                && let Some(mut list) = step.borrow_mut::<PortalList>()
+            {
+                list.set_item_range(cx, 0, room_count);
+                let mut first_top: Option<f64> = None;
+                let mut last_bottom: Option<f64> = None;
+                let mut drawn_count = 0usize;
                 while let Some(index) = list.next_visible_item(cx) {
                     let Some(room) = self.filtered.get(index) else {
                         continue;
                     };
                     let item = list.item(cx, index, id!(Row));
-                    item.label(cx, ids!(name)).set_text(cx, &room.display());
-                    item.label(cx, ids!(id))
-                        .set_text(cx, room.room_id().as_str());
+                    let rid = room.room_id();
+                    let is_direct = self.data.children.contains(rid);
+                    let is_space = self.data.deep.known_space_ids.contains(rid);
+                    let meta = self.data.deep.child_meta.get(rid);
+                    let suggested = meta.is_some_and(|m| m.suggested);
+                    let title = deep_admin::format_hierarchy_row_title(
+                        room,
+                        is_space,
+                        is_direct,
+                        depths.get(rid).copied(),
+                        suggested,
+                    );
+                    item.label(cx, ids!(name)).set_text(cx, &title);
+                    item.label(cx, ids!(id)).set_text(cx, rid.as_str());
                     item.button(cx, ids!(toggle)).set_text(
                         cx,
-                        crate::i18n::tr(if self.data.children.contains(room.room_id()) {
+                        crate::i18n::tr(if is_direct {
                             "Remove from space"
                         } else {
                             "Add to space"
                         }),
                     );
-                    let registration = self.room_registration(room.room_id());
+                    let registration = self.room_registration(rid);
                     item.label(cx, ids!(registration)).set_text(cx, crate::i18n::tr(registration.unwrap_or_default()));
                     item.label(cx, ids!(registration)).set_visible(cx, registration.is_some());
                     let writable = !self.busy && self.choice().is_some_and(|c| c.can_link);
-                    item.button(cx, ids!(finish_registration)).set_visible(cx, self.needs_room_registration(room.room_id()));
+                    item.button(cx, ids!(finish_registration)).set_visible(cx, self.needs_room_registration(rid));
                     item.button(cx, ids!(finish_registration)).set_enabled(cx, writable);
-                    item.button(cx, ids!(toggle)).set_enabled(cx, writable && (self.data.children.contains(room.room_id()) || self.can_register_rooms()));
+                    item.button(cx, ids!(toggle)).set_enabled(cx, writable && (is_direct || self.can_register_rooms()));
+                    let sug_btn = item.button(cx, ids!(toggle_suggested));
+                    sug_btn.set_visible(cx, is_direct);
+                    sug_btn.set_enabled(cx, writable);
+                    sug_btn.set_text(
+                        cx,
+                        &crate::i18n::tr(if suggested { "★ Suggested" } else { "☆ Suggest" }),
+                    );
                     item.draw_all(cx, scope);
+                    let r = item.area().rect(cx);
+                    if r.size.y > 0.0 {
+                        first_top.get_or_insert(r.pos.y);
+                        last_bottom = Some(r.pos.y + r.size.y);
+                        drawn_count += 1;
+                    }
+                }
+                if room_count > 0
+                    && room_count <= 40
+                    && drawn_count == room_count
+                    && let (Some(top), Some(bottom)) = (first_top, last_bottom)
+                {
+                    let exact = (bottom - top + 4.0).max(40.0);
+                    if self.measured_rooms_height.is_none_or(|(n, prev)| n != room_count || (prev - exact).abs() > 1.5) {
+                        self.measured_rooms_height = Some((room_count, exact));
+                        cx.redraw_all();
+                    }
+                }
+            } else if step_uid == members_uid
+                && let Some(mut list) = step.borrow_mut::<PortalList>()
+            {
+                let perms = self.data.deep.permissions;
+                list.set_item_range(cx, 0, member_count);
+                let mut first_top: Option<f64> = None;
+                let mut last_bottom: Option<f64> = None;
+                let mut drawn_count = 0usize;
+                while let Some(index) = list.next_visible_item(cx) {
+                    let Some(member) = self.data.deep.members.get(index) else {
+                        continue;
+                    };
+                    let item = list.item(cx, index, id!(MemberRow));
+                    let name_text = if member.is_invited {
+                        format!("{} ({})", member.display_name, crate::i18n::tr("Invited"))
+                    } else {
+                        member.display_name.clone()
+                    };
+                    item.label(cx, ids!(member_name)).set_text(cx, &name_text);
+                    item.label(cx, ids!(member_id)).set_text(cx, member.user_id.as_str());
+                    item.label(cx, ids!(member_role)).set_text(cx, &member.role_badge_text());
+
+                    let is_self = self.owner.as_ref() == Some(&member.user_id);
+                    let can_manage_target = !self.busy
+                        && !is_self
+                        && perms.viewer_power_level.strictly_exceeds(member.power_level);
+                    let can_edit_role = can_manage_target && perms.can_edit_power_levels;
+                    item.view(cx, ids!(member_actions))
+                        .set_visible(cx, can_edit_role || (can_manage_target && perms.can_kick));
+                    item.button(cx, ids!(role_admin_btn))
+                        .set_enabled(cx, can_edit_role && perms.viewer_power_level.allows_assigning(100));
+                    item.button(cx, ids!(role_mod_btn))
+                        .set_enabled(cx, can_edit_role && perms.viewer_power_level.allows_assigning(50));
+                    item.button(cx, ids!(role_member_btn))
+                        .set_enabled(cx, can_edit_role && perms.viewer_power_level.allows_assigning(0));
+                    item.button(cx, ids!(kick_member_btn))
+                        .set_enabled(cx, can_manage_target && perms.can_kick);
+                    item.draw_all(cx, scope);
+                    let r = item.area().rect(cx);
+                    if r.size.y > 0.0 {
+                        first_top.get_or_insert(r.pos.y);
+                        last_bottom = Some(r.pos.y + r.size.y);
+                        drawn_count += 1;
+                    }
+                }
+                if member_count > 0
+                    && member_count <= 40
+                    && drawn_count == member_count
+                    && let (Some(top), Some(bottom)) = (first_top, last_bottom)
+                {
+                    let exact = (bottom - top + 4.0).max(40.0);
+                    if self.measured_members_height.is_none_or(|(n, prev)| n != member_count || (prev - exact).abs() > 1.5) {
+                        self.measured_members_height = Some((member_count, exact));
+                        cx.redraw_all();
+                    }
                 }
             }
         }
@@ -2689,7 +3262,10 @@ impl SpaceManagementPanelRef {
                 inner.view.text_input(cx, ids!(folder_name)).set_text(cx, "");
                 inner.data = Snapshot::default();
                 inner.query.clear();
-                inner.view.view(cx, ids!(manage_fields)).set_scroll_pos(cx, dvec2(0.0, 0.0));
+                inner.silent_loading = false;
+                inner.measured_rooms_height = None;
+                inner.measured_members_height = None;
+                inner.view.view(cx, ids!(page_scroll)).set_scroll_pos(cx, dvec2(0.0, 0.0));
                 inner
                     .view
                     .drop_down(cx, ids!(kind))
@@ -2716,7 +3292,7 @@ impl SpaceManagementPanelRef {
                     inner.wizard_step = 1;
                     inner.view.drop_down(cx, ids!(kind)).set_selected_item(cx, 2);
                     inner.view.text_input(cx, ids!(name)).set_text(cx, name);
-                    inner.view.view(cx, ids!(create_form)).set_scroll_pos(cx, dvec2(0.0, 0.0));
+                    inner.view.view(cx, ids!(page_scroll)).set_scroll_pos(cx, dvec2(0.0, 0.0));
                 }
                 inner.status(cx, StatusTone::Info, "");
                 inner.load(cx);
@@ -2724,9 +3300,16 @@ impl SpaceManagementPanelRef {
             }
             SpaceManagementAction::Close => {
                 inner.active = false;
+                inner.silent_loading = false;
                 inner.data = Snapshot::default();
                 modal.close(cx);
             }
+        }
+    }
+
+    pub fn refresh_silently(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.refresh_silently(cx);
         }
     }
 }
@@ -3301,10 +3884,30 @@ mod tests {
         }
     }
     #[test]
-    fn navigation_clears_window_controls_and_keeps_refresh_in_viewport() {
+    fn navigation_clears_window_controls_and_manage_scrolls_as_unified_page() {
         use makepad_widgets::makepad_draw::cx_draw::CxDraw;
         let (mut cx, mut panel) = panel();
-        {
+        panel.manage = true;
+        let space_id: OwnedRoomId = "!space:example.org".try_into().unwrap();
+        panel.parent = Some(space_id.clone());
+        panel.data.spaces = vec![SpaceChoice {
+            name: RoomNameId::new(matrix_sdk::RoomDisplayName::Named("Agent Space".into()), space_id),
+            can_link: true,
+            can_edit: true,
+            topic: "Topic".into(),
+            remote_kind: None,
+            project_id: Some("p1".into()),
+        }];
+        panel.data.rooms = (0..3)
+            .map(|i| {
+                let id: OwnedRoomId = format!("!r{i}:example.org").try_into().unwrap();
+                RoomNameId::new(matrix_sdk::RoomDisplayName::Named(format!("Room {i}")), id)
+            })
+            .collect();
+        panel.sync(&mut cx);
+
+        for _ in 0..2 {
+            let walk = panel.walk(&mut cx);
             let pass = DrawPass::new(&mut cx);
             pass.set_size(&mut cx, dvec2(1000.0, 720.0));
             let mut list = DrawList2d::new(&mut cx);
@@ -3318,19 +3921,34 @@ mod tests {
             list.begin_always(&mut cx2d);
             overlay.begin(&mut cx2d);
             cx2d.begin_root_turtle(dvec2(1000.0, 720.0), Layout::flow_overlay());
-            panel.draw_walk_all(&mut cx2d, &mut Scope::empty(), Walk::fixed(1000.0, 720.0));
+            panel.draw_walk_all(&mut cx2d, &mut Scope::empty(), walk);
             overlay.end(&mut cx2d);
             cx2d.end_pass_sized_turtle();
             list.end(&mut cx2d);
             cx2d.end_pass(&pass);
         }
-        let close_rect = panel.view.button(&mut cx, ids!(close)).area().rect(&cx);
-        let refresh_rect = panel.view.button(&mut cx, ids!(refresh)).area().rect(&cx);
-        assert!(close_rect.pos.y >= 32.0, "Cancel must clear macOS traffic lights: {close_rect:?}");
-        assert!(refresh_rect.size.x >= 90.0, "Refresh button must keep usable width: {refresh_rect:?}");
+
+        let panel_rect = panel.view.area().rect(&cx);
         assert!(
-            refresh_rect.pos.x + refresh_rect.size.x <= 1000.0,
-            "Refresh button must not clip past right edge: {refresh_rect:?}"
+            panel_rect.size.x <= 620.5 && panel_rect.size.y <= 680.5,
+            "SpaceManagementPanel modal fallback keeps bounded dialog size: {panel_rect:?}"
+        );
+        let close_rect = panel.view.button(&mut cx, ids!(close)).area().rect(&cx);
+        assert!(close_rect.pos.y >= 32.0, "Modal Cancel must clear macOS traffic lights: {close_rect:?}");
+        // Manual Refresh button is removed in favor of silent refresh.
+        assert!(panel.view.button(&mut cx, ids!(refresh)).borrow().is_none());
+
+        // Manage Space overview must NOT clip `manage_fields` into a tiny 46% inner peephole;
+        // both `manage_fields` and `rooms_section` expand naturally inside `page_scroll`.
+        let fields_rect = panel.view.view(&mut cx, ids!(manage_fields)).area().rect(&cx);
+        let rooms_rect = panel.view.view(&mut cx, ids!(rooms_section)).area().rect(&cx);
+        assert!(
+            fields_rect.size.y >= 260.0,
+            "manage_fields must render at full natural height without 46% clipping, got {fields_rect:?}"
+        );
+        assert!(
+            rooms_rect.size.y >= 280.0,
+            "rooms_section must expand to fit its room rows inside unified page_scroll, got {rooms_rect:?}"
         );
     }
 

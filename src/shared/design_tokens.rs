@@ -257,7 +257,7 @@ script_mod! {
     mod.widgets.RBX_RADIUS_SM   = mod.widgets.RINX_RADIUS_SM
     mod.widgets.RBX_RADIUS_MD   = mod.widgets.RINX_RADIUS_MD
     mod.widgets.RBX_RADIUS_LG   = mod.widgets.RINX_RADIUS_LG
-    mod.widgets.RBX_RADIUS_XL   = (theme.corner_radius * 2.67)
+    mod.widgets.RBX_RADIUS_XL   = mod.widgets.RINX_RADIUS_LG
     // Fully-rounded (pill) — use on badges / chips.
     mod.widgets.RBX_RADIUS_PILL = mod.widgets.RINX_RADIUS_PILL
 

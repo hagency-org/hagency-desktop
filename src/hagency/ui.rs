@@ -825,7 +825,7 @@ script_mod! {
         lists_pane := View {width: Fill height: Fill margin: Inset{right: 20 bottom: 16} flow: Down spacing: 10
             list_intro := Section {
                 View {width: Fill height: Fit flow: Right spacing: 16 align: Align{y: 0.5}
-                    RoundedView {width: 48 height: 48 align: Align{x: 0.5 y: 0.5} draw_bg +: {color: mod.widgets.RINX_SELECTED border_radius: theme.corner_radius}
+                    RoundedView {width: 48 height: 48 align: Align{x: 0.5 y: 0.5} draw_bg +: {color: mod.widgets.RINX_SELECTED border_radius: mod.widgets.RINX_RADIUS_MD}
                         context_project_icon := View {width: 24 height: 24
                             Icon {width: Fill height: Fill draw_icon +: {svg: crate_resource("self://resources/icons/hagency-project.svg") color: mod.widgets.RINX_ACCENT}}
                         }

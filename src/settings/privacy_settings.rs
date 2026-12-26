@@ -6,8 +6,10 @@ use makepad_widgets::*;
 use matrix_sdk::ruma::OwnedUserId;
 
 use crate::{
+    app::AppState,
     block_user_modal::{BlockUserModalAction, BlockUserRequest},
     moments::dm_sharing::{SharingSettingChanged, change_sharing_setting, sharing_setting},
+    settings::app_preferences::{AppPreferences, ReadReceiptsPrivacy},
     sliding_sync::{BlockedUsersUpdated, get_blocked_users},
 };
 
@@ -93,6 +95,29 @@ script_mod! {
 
         TitleLabel {
             text: #(crate::i18n::tr("Privacy Settings")) i18n_text: "Privacy Settings"
+        }
+
+        SubsectionLabel {
+            text: #(crate::i18n::tr("Read Receipts")) i18n_text: "Read Receipts"
+        }
+
+        privacy_show_read_receipts_toggle := ToggleFlat {
+            margin: Inset{left: 6.5, top: 4, bottom: 2}
+            padding: Inset{left: 15}
+            draw_bg +: { size: 21 }
+            text: #(crate::i18n::tr("Show member read-receipt avatar stacks on messages")) i18n_text: "Show member read-receipt avatar stacks on messages"
+            draw_text +: { text_style: mod.widgets.SETTINGS_BOLD_TEXT_STYLE {} }
+        }
+
+        privacy_private_read_receipts_toggle := ToggleFlat {
+            margin: Inset{left: 6.5, top: 4, bottom: 4}
+            padding: Inset{left: 15}
+            draw_bg +: { size: 21 }
+            text: #(crate::i18n::tr("Send private read receipts only (m.read.private)")) i18n_text: "Send private read receipts only (m.read.private)"
+            draw_text +: { text_style: mod.widgets.SETTINGS_BOLD_TEXT_STYLE {} }
+        }
+        mod.widgets.SettingsSectionDescription {
+            body: #(crate::i18n::tr("<ul><li>When private read receipts are enabled, your unread badges still clear across your own devices without broadcasting public read avatars to other room members.</li></ul>")) i18n_body: "<ul><li>When private read receipts are enabled, your unread badges still clear across your own devices without broadcasting public read avatars to other room members.</li></ul>"
         }
 
         SubsectionLabel {
@@ -305,6 +330,28 @@ impl Widget for PrivacySettings {
             if let Some(share) = self.view.check_box(cx, ids!(moments_sharing_toggle)).changed(actions) {
                 change_sharing_setting(share);
             }
+            if let Some(app_state) = scope.data.get_mut::<AppState>() {
+                if let Some(show) = self
+                    .view
+                    .check_box(cx, ids!(privacy_show_read_receipts_toggle))
+                    .changed(actions)
+                {
+                    app_state.app_prefs.show_read_receipts = show;
+                    app_state.app_prefs.on_show_read_receipts_changed(cx);
+                }
+                if let Some(private_only) = self
+                    .view
+                    .check_box(cx, ids!(privacy_private_read_receipts_toggle))
+                    .changed(actions)
+                {
+                    app_state.app_prefs.read_receipts_privacy = if private_only {
+                        ReadReceiptsPrivacy::OnlyMyDevices
+                    } else {
+                        ReadReceiptsPrivacy::Everyone
+                    };
+                    app_state.app_prefs.on_read_receipts_privacy_changed(cx);
+                }
+            }
         }
         self.view.handle_event(cx, event, scope);
     }
@@ -362,11 +409,23 @@ impl PrivacySettings {
 }
 
 impl PrivacySettingsRef {
-    /// Reloads the list of blocked users and the Moments sharing setting shown by this section.
-    pub fn populate(&self, cx: &mut Cx) {
+    /// Reloads the list of blocked users, read-receipt privacy switches, and Moments sharing.
+    pub fn populate(&self, cx: &mut Cx, prefs: &AppPreferences) {
         let Some(mut inner) = self.borrow_mut() else { return };
         inner.blocked_users = Some(get_blocked_users());
         inner.assistant_rooms = Some(crate::assistant::granted_rooms());
+        inner
+            .view
+            .check_box(cx, ids!(privacy_show_read_receipts_toggle))
+            .set_active(cx, prefs.show_read_receipts, Animate::No);
+        inner
+            .view
+            .check_box(cx, ids!(privacy_private_read_receipts_toggle))
+            .set_active(
+                cx,
+                prefs.read_receipts_privacy == ReadReceiptsPrivacy::OnlyMyDevices,
+                Animate::No,
+            );
         inner.sync_moments_sharing(cx);
         inner.redraw(cx);
     }

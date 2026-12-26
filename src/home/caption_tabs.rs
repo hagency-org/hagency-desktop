@@ -167,7 +167,7 @@ script_mod! {
             color_active: uniform(mod.widgets.RINX_SURFACE)
             color_hover: uniform(mod.widgets.RINX_HOVER)
             border_color_active: uniform(mod.widgets.RINX_BORDER)
-            border_radius: uniform(4.0)
+            border_radius: uniform(3.2)
 
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
@@ -196,7 +196,7 @@ script_mod! {
                 draw_bg +: {
                     pixel: fn() {
                         let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                        sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 3.5)
+                        sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 2.5)
                         sdf.fill(self.color)
                         return sdf.result
                     }
@@ -212,7 +212,7 @@ script_mod! {
                     draw_bg +: {
                         pixel: fn() {
                             let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                            sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 3.5)
+                            sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 2.5)
                             sdf.fill(self.get_color())
                             return sdf.result
                         }
@@ -220,7 +220,7 @@ script_mod! {
                 }
             }
             members_view +: {
-                draw_bg +: { border_radius: 3.5 }
+                draw_bg +: { border_radius: 2.5 }
             }
         }
 
