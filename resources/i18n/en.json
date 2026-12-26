@@ -1,4 +1,9 @@
 {
+  "Camera permission is not granted to this runtime; using live virtual camera preview.": "Camera permission is not granted to this runtime; using live virtual camera preview.",
+  "The host allowed you to unmute your microphone.": "The host allowed you to unmute your microphone.",
+  "You are now the meeting host.": "You are now the meeting host.",
+  "Too many host passcode attempts. Try again later.": "Too many host passcode attempts. Try again later.",
+  "Incorrect host passcode.": "Incorrect host passcode.",
   "Your screen share was stopped.": "Your screen share was stopped.",
   "Join Meeting": "Join Meeting",
   "You are already in an active meeting. Leave it first to start or join another.": "You are already in an active meeting. Leave it first to start or join another.",
