@@ -266,7 +266,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -345,7 +345,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot 0.12.4",
  "percent-encoding",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
  "x11rb",
 ]
 
@@ -1496,7 +1496,7 @@ dependencies = [
  "cap-primitives",
  "cap-std",
  "io-lifetimes 3.0.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1513,7 +1513,7 @@ dependencies = [
  "maybe-owned",
  "rustix",
  "rustix-linux-procfs",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
  "winx",
 ]
 
@@ -1985,7 +1985,7 @@ dependencies = [
 [[package]]
 name = "combine"
 version = "4.6.7"
-source = "git+https://github.com/tyreseluo/hagency-meet.git?rev=eb79d36f035e91f26af65f94d20bed7fba522aee#eb79d36f035e91f26af65f94d20bed7fba522aee"
+source = "git+https://github.com/tyreseluo/hagency-meet.git?rev=3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8#3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8"
 dependencies = [
  "bytes",
  "memchr 2.8.3",
@@ -2931,7 +2931,7 @@ dependencies = [
 [[package]]
 name = "dimpl"
 version = "0.9.0"
-source = "git+https://github.com/tyreseluo/hagency-meet.git?rev=eb79d36f035e91f26af65f94d20bed7fba522aee#eb79d36f035e91f26af65f94d20bed7fba522aee"
+source = "git+https://github.com/tyreseluo/hagency-meet.git?rev=3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8#3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8"
 dependencies = [
  "aes 0.9.3",
  "arrayvec",
@@ -2949,7 +2949,7 @@ dependencies = [
  "spki 0.8.1",
  "subtle",
  "time",
- "x509-cert 0.3.2 (git+https://github.com/tyreseluo/hagency-meet.git?rev=eb79d36f035e91f26af65f94d20bed7fba522aee)",
+ "x509-cert 0.3.2 (git+https://github.com/tyreseluo/hagency-meet.git?rev=3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8)",
 ]
 
 [[package]]
@@ -2982,7 +2982,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.2",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -3324,7 +3324,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -4972,7 +4972,7 @@ dependencies = [
 [[package]]
 name = "hagency-meet-proto"
 version = "0.1.0"
-source = "git+https://github.com/tyreseluo/hagency-meet.git?rev=eb79d36f035e91f26af65f94d20bed7fba522aee#eb79d36f035e91f26af65f94d20bed7fba522aee"
+source = "git+https://github.com/tyreseluo/hagency-meet.git?rev=3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8#3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8"
 dependencies = [
  "base64 0.22.1",
  "hmac 0.12.1",
@@ -4989,7 +4989,7 @@ dependencies = [
 [[package]]
 name = "hagency-meet-ui"
 version = "0.1.0"
-source = "git+https://github.com/tyreseluo/hagency-meet.git?rev=eb79d36f035e91f26af65f94d20bed7fba522aee#eb79d36f035e91f26af65f94d20bed7fba522aee"
+source = "git+https://github.com/tyreseluo/hagency-meet.git?rev=3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8#3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8"
 dependencies = [
  "hagency-meet-proto",
  "hagency-rtc",
@@ -5041,7 +5041,7 @@ dependencies = [
 [[package]]
 name = "hagency-rtc"
 version = "0.1.0"
-source = "git+https://github.com/tyreseluo/hagency-meet.git?rev=eb79d36f035e91f26af65f94d20bed7fba522aee#eb79d36f035e91f26af65f94d20bed7fba522aee"
+source = "git+https://github.com/tyreseluo/hagency-meet.git?rev=3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8#3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8"
 dependencies = [
  "combine",
  "crossbeam-queue",
@@ -5064,7 +5064,7 @@ dependencies = [
 [[package]]
 name = "hagency-rtc-mobile"
 version = "0.1.0"
-source = "git+https://github.com/tyreseluo/hagency-meet.git?rev=eb79d36f035e91f26af65f94d20bed7fba522aee#eb79d36f035e91f26af65f94d20bed7fba522aee"
+source = "git+https://github.com/tyreseluo/hagency-meet.git?rev=3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8#3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -5935,7 +5935,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20fd6de4ccfcc187e38bc21cfa543cb5a302cb86a8b114eb7f0bf0dc9f8ac00f"
 dependencies = [
  "io-lifetimes 3.0.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -6004,7 +6004,7 @@ version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "82cb6a9f675da968c63b6208c641b9dca58fc0133ae53375736b1767b0cab8bd"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -6458,7 +6458,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07033963ba89ebaf1584d767badaa2e8fcec21aedea6b8c0346d487d49c28667"
 dependencies = [
  "cfg-if",
- "windows-targets 0.48.5",
+ "windows-targets 0.53.5",
 ]
 
 [[package]]
@@ -10222,7 +10222,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -11483,7 +11483,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -11561,7 +11561,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -11872,7 +11872,7 @@ dependencies = [
 [[package]]
 name = "sctp-proto"
 version = "0.10.9"
-source = "git+https://github.com/tyreseluo/hagency-meet.git?rev=eb79d36f035e91f26af65f94d20bed7fba522aee#eb79d36f035e91f26af65f94d20bed7fba522aee"
+source = "git+https://github.com/tyreseluo/hagency-meet.git?rev=3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8#3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8"
 dependencies = [
  "bytes",
  "crc",
@@ -12676,7 +12676,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -13425,7 +13425,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -14279,7 +14279,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -15000,7 +15000,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -15757,7 +15757,7 @@ dependencies = [
 [[package]]
 name = "x509-cert"
 version = "0.3.2"
-source = "git+https://github.com/tyreseluo/hagency-meet.git?rev=eb79d36f035e91f26af65f94d20bed7fba522aee#eb79d36f035e91f26af65f94d20bed7fba522aee"
+source = "git+https://github.com/tyreseluo/hagency-meet.git?rev=3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8#3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8"
 dependencies = [
  "const-oid 0.10.1",
  "der 0.8.3",

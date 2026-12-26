@@ -24,10 +24,10 @@ ignored = [
 ]
 
 [dependencies]
-hagency-meet-proto = { git = "https://github.com/tyreseluo/hagency-meet.git", rev = "eb79d36f035e91f26af65f94d20bed7fba522aee" }
-hagency-rtc = { git = "https://github.com/tyreseluo/hagency-meet.git", rev = "eb79d36f035e91f26af65f94d20bed7fba522aee" }
-hagency-rtc-mobile = { git = "https://github.com/tyreseluo/hagency-meet.git", rev = "eb79d36f035e91f26af65f94d20bed7fba522aee" }
-hagency-meet-ui = { git = "https://github.com/tyreseluo/hagency-meet.git", rev = "eb79d36f035e91f26af65f94d20bed7fba522aee" }
+hagency-meet-proto = { git = "https://github.com/tyreseluo/hagency-meet.git", rev = "3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8" }
+hagency-rtc = { git = "https://github.com/tyreseluo/hagency-meet.git", rev = "3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8" }
+hagency-rtc-mobile = { git = "https://github.com/tyreseluo/hagency-meet.git", rev = "3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8" }
+hagency-meet-ui = { git = "https://github.com/tyreseluo/hagency-meet.git", rev = "3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8" }
 hagency-platform = { path = "crates/hagency-client/native/hagency-platform" }
 matrix-sdk-store-encryption = "=0.19.1"
 matrix-sdk-sqlite = { version = "=0.19.1", default-features = false, features = ["crypto-store"] }
@@ -358,9 +358,9 @@ matrix-sdk-ui = { git = "https://github.com/matrix-org/matrix-rust-sdk.git", rev
 # Octos' existing OpenHarmony ioctl ABI correction for rustyline's nix 0.29.
 nix = { git = "https://github.com/octos-org/octos.git", rev = "deb433e9a452c03d8fe7f4f6a26b42785c47ced7" }
 # Makepad relax JIT std/macro compatibility patches for str0m WebRTC dependencies.
-sctp-proto = { git = "https://github.com/tyreseluo/hagency-meet.git", rev = "eb79d36f035e91f26af65f94d20bed7fba522aee" }
-dimpl = { git = "https://github.com/tyreseluo/hagency-meet.git", rev = "eb79d36f035e91f26af65f94d20bed7fba522aee" }
-combine = { git = "https://github.com/tyreseluo/hagency-meet.git", rev = "eb79d36f035e91f26af65f94d20bed7fba522aee" }
+sctp-proto = { git = "https://github.com/tyreseluo/hagency-meet.git", rev = "3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8" }
+dimpl = { git = "https://github.com/tyreseluo/hagency-meet.git", rev = "3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8" }
+combine = { git = "https://github.com/tyreseluo/hagency-meet.git", rev = "3dc9a45ccedac42f1d1528c58801ed1d8f0e73e8" }
 # Pending additive App Hub contract release; see vendor/octosense-app-contract/RINX-PATCH.md.
 octosense-app-contract = { path = "vendor/octosense-app-contract" }
 ## This is required to avoid a version conflict on the libsqlite3-sys crate,
