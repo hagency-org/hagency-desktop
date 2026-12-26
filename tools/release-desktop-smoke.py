@@ -158,7 +158,10 @@ with tempfile.TemporaryDirectory(
                 sign_in = any('Sign in to Hagency' in text or '登录 Hagency' in text for text in texts)
                 # The logo is an image file in the package. Text is no proof that the
                 # package's files are found: system fonts stand in for the bundled ones.
-                logo = any(node.get('path', '').endswith('login_screen.logo_image') for node in drawn)
+                logo = any(
+                    node.get('path', '').endswith(('login_screen.logo_image', 'login_screen.login_form.logo_image'))
+                    for node in drawn
+                )
                 pixels = image_readiness(image['png'])
                 seen = dict(signInText=sign_in, bundledLogo=logo, nonBlank=pixels['nonBlank'])
                 ready_frames = ready_frames + 1 if all(seen.values()) else 0
