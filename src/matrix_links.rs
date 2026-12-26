@@ -1,7 +1,7 @@
 //! Application Matrix permalinks. Parsing is never permission to join or send.
 //! One replaceable intent owns its original account, resolver and UI delivery.
 use crate::{app::SelectedRoom, room::BasicRoomDetails, utils::RoomNameId};
-use makepad_widgets::{Action, Cx, WidgetActionCast, WidgetActionOptionApi};
+use makepad_widgets::{Action, Cx, SignalToUI, WidgetActionCast, WidgetActionOptionApi};
 use matrix_sdk::{
     Client, Room, RoomState,
     ruma::{
@@ -12,7 +12,7 @@ use matrix_sdk::{
 use std::{
     fmt,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -108,8 +108,156 @@ pub(crate) fn parse(url: &str) -> Option<Result<Link, String>> {
         })
     })())
 }
+/// A request to display the meeting lobby. Only the server can authenticate credentials.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MeetDeepLinkRequested {
+    pub meeting_code: String,
+    pub pwd_token: Option<String>,
+    pub passcode: Option<String>,
+    pub raw_url: String,
+}
+
+// Never expose the passcode, token or URL through action logging.
+impl fmt::Debug for MeetDeepLinkRequested {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MeetDeepLinkRequested")
+            .field("meeting_code", &self.meeting_code)
+            .finish_non_exhaustive()
+    }
+}
+
+static PENDING_MEET: Mutex<Option<MeetDeepLinkRequested>> = Mutex::new(None);
+
+/// Consume once when the UI is ready, including on cold launch before a Cx exists.
+pub fn take_pending_meet_deep_link() -> Option<MeetDeepLinkRequested> {
+    PENDING_MEET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+// The OS entry point is also built without the RTC feature. Match the wire
+// format here without linking the meeting stack into that configuration.
+fn meeting_code(path: &str) -> Option<String> {
+    let digits = match path.as_bytes() {
+        [_, _, _, b'-', _, _, _, b'-', _, _, _] => path.replace('-', ""),
+        bytes if bytes.len() == 9 => path.to_owned(),
+        _ => return None,
+    };
+    if digits.len() != 9 || digits.starts_with('0') || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let sum: u8 = digits
+        .bytes()
+        .enumerate()
+        .map(|(i, c)| {
+            let n = c - b'0';
+            if i % 2 == 0 {
+                n
+            } else if n < 5 {
+                n * 2
+            } else {
+                n * 2 - 9
+            }
+        })
+        .sum();
+    (sum % 10 == 0).then_some(digits)
+}
+
+fn meeting_path(raw: &str) -> Option<&str> {
+    let (scheme, rest) = raw.split_once("://")?;
+    let (host, path) = rest.split_once('/')?;
+    if scheme.eq_ignore_ascii_case("https") && host.eq_ignore_ascii_case("meet.hagency.org") {
+        path.strip_prefix("j/")
+    } else if ["hagency", "org.hagency.hagency", "rinx"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+        && host.eq_ignore_ascii_case("meet")
+    {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+pub fn parse_meet_deep_link(raw: &str) -> Option<MeetDeepLinkRequested> {
+    // Match the original authority and path before any URL normalization.
+    if raw.len() > MAX_URL_BYTES
+        || raw.contains(['#', '\\'])
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let path = meeting_path(raw)?;
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let meeting_code = meeting_code(path)?;
+    let mut pwd_token = None;
+    let mut passcode = None;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "pwd"
+                if pwd_token.is_none()
+                    && (12..=16).contains(&value.len())
+                    && value
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) =>
+            {
+                pwd_token = Some(value.into_owned());
+            }
+            "passcode"
+                if passcode.is_none()
+                    && value.len() == 6
+                    && value.bytes().all(|c| c.is_ascii_digit()) =>
+            {
+                passcode = Some(value.into_owned());
+            }
+            _ => return None,
+        }
+    }
+    Some(MeetDeepLinkRequested {
+        meeting_code,
+        pwd_token,
+        passcode,
+        raw_url: raw.to_owned(),
+    })
+}
+
+fn route_meeting(raw: &str) -> bool {
+    let Some(request) = parse_meet_deep_link(raw) else {
+        // Invalid meeting URLs must not bounce back to the OS or a browser log.
+        if meeting_path(raw).is_some() {
+            return true;
+        }
+        return raw.len() <= MAX_URL_BYTES
+            && url::Url::parse(raw).is_ok_and(|url| {
+                let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+                host == "call.element.io"
+                    || (host == "meet.hagency.org" && url.path().starts_with("/j/"))
+                    || (matches!(url.scheme(), "hagency" | "org.hagency.hagency" | "rinx")
+                        && host.eq_ignore_ascii_case("meet"))
+            });
+    };
+    PENDING_MEET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(request.clone());
+    Cx::post_action(request);
+    SignalToUI::set_ui_signal();
+    true
+}
+
+// The existing HarmonyOS OAuth/Matrix queue only admits its own schemes.
+#[cfg(target_env = "ohos")]
+#[napi_derive_ohos::napi]
+pub fn rinx_deliver_meet_url(uri: String) -> bool {
+    route_meeting(&uri)
+}
+
 /// Common URL entry; recognized failures never fall through to an external app.
 pub(crate) fn open(url: &str) -> bool {
+    if route_meeting(url) {
+        return true;
+    }
     let Some(link) = parse(url) else {
         return false;
     };
@@ -118,12 +266,15 @@ pub(crate) fn open(url: &str) -> bool {
 }
 
 /// Route URLs delivered by the operating system or a subsequent app launch.
-pub(crate) fn handle_app_open(cx: &mut Cx, event: &makepad_widgets::makepad_platform::event::AppOpenEvent) {
+pub(crate) fn handle_app_open(
+    cx: &mut Cx,
+    event: &makepad_widgets::makepad_platform::event::AppOpenEvent,
+) {
     for item in &event.items {
         let Some(raw) = item.url() else {
             continue;
         };
-        if crate::login::homeserver::try_consume_mobile_oauth_callback(raw) {
+        if crate::login::homeserver::try_consume_mobile_oauth_callback(raw) || route_meeting(raw) {
             continue;
         }
         if let Some(link) = parse(raw) {
@@ -606,8 +757,13 @@ async fn verified_thread(
         ))
         .await
         .map_err(|error| {
-            if error.client_api_error_kind() == Some(&matrix_sdk::ruma::api::error::ErrorKind::NotFound) {
-                crate::i18n::tr("Your homeserver could not find this message for your account (M_NOT_FOUND).").to_owned()
+            if error.client_api_error_kind()
+                == Some(&matrix_sdk::ruma::api::error::ErrorKind::NotFound)
+            {
+                crate::i18n::tr(
+                    "Your homeserver could not find this message for your account (M_NOT_FOUND).",
+                )
+                .to_owned()
             } else {
                 error.to_string()
             }
@@ -701,3 +857,97 @@ async fn verified_thread(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod meet_tests {
+    use super::*;
+
+    #[test]
+    fn supported_meeting_links_normalize_and_redact_credentials() {
+        for prefix in [
+            "hagency://meet/",
+            "rinx://meet/",
+            "org.hagency.hagency://meet/",
+            "https://meet.hagency.org/j/",
+        ] {
+            for code in ["839204518", "839-204-518"] {
+                let url = format!("{prefix}{code}?passcode=001234&pwd=Abcd_1234567-Wxy");
+                let req = parse_meet_deep_link(&url).unwrap();
+                assert_eq!(req.meeting_code, "839204518");
+                assert_eq!(req.pwd_token.as_deref(), Some("Abcd_1234567-Wxy"));
+                assert_eq!(req.passcode.as_deref(), Some("001234"));
+                assert_eq!(req.raw_url, url);
+                let debug = format!("{req:?}");
+                assert!(!debug.contains("001234") && !debug.contains("Abcd_"));
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_invalid_meeting_links() {
+        for url in [
+            "hagency://meet/839-204-517",
+            "hagency://meet/000000000",
+            "hagency://meet/839 204 518",
+            "hagency://meet/839%20204%20518",
+            "hagency://meet/839204518 ",
+            "hagency://meet/83920-4518",
+            "hagency://user:pw@meet/839204518",
+            "hagency://@meet/839204518",
+            "hagency://meet:88/839204518",
+            "hagency://meet/a/../839204518",
+            "https://call.element.io/j/839204518",
+            "http://meet.hagency.org/j/839204518",
+            "https://meet.hagency.org.evil/j/839204518",
+            "https://evil@meet.hagency.org/j/839204518",
+            "hagency://meet/839204518?pwd=abc",
+            "hagency://meet/839204518?pwd=abc45678901%2F",
+            "hagency://meet/839204518?pwd=Abcd_1234567&pwd=Abcd_1234567",
+            "hagency://meet/839204518?passcode=123456&passcode=654321",
+            "hagency://meet/839204518?passcode=12345",
+            "hagency://meet/839204518?passcode=12345x",
+            "hagency://meet/839204518#passcode=123456",
+            "matrix:r/alias:test",
+            "org.hagency.hagency:/oauth/callback?state=xyz",
+        ] {
+            assert!(parse_meet_deep_link(url).is_none(), "{url}");
+        }
+        assert!(
+            parse_meet_deep_link(&format!(
+                "hagency://meet/839204518?pwd={}",
+                "A".repeat(MAX_URL_BYTES)
+            ))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn invalid_meeting_urls_do_not_escape_to_the_browser() {
+        assert!(open("https://call.element.io/j/839204518"));
+        assert!(open("https://name:pw@meet.hagency.org/j/839204518"));
+        assert!(open("hagency://meet/839-204-517"));
+        assert!(!open("https://example.org/"));
+    }
+
+    #[test]
+    fn latest_meeting_survives_cold_start_and_is_consumed_once() {
+        use makepad_widgets::makepad_platform::event::{AppOpenEvent, AppOpenItem, AppOpenSource};
+        assert!(open("hagency://meet/839204518"));
+        let url = "https://meet.hagency.org/j/900-000-001?passcode=001234";
+        let event = AppOpenEvent {
+            source: AppOpenSource::System,
+            items: vec![
+                AppOpenItem::Url(url.into()),
+                AppOpenItem::Url("rinx://meet/839204517".into()),
+            ],
+        };
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        handle_app_open(&mut cx, &event);
+        let pending = take_pending_meet_deep_link().unwrap();
+        assert_eq!(pending.meeting_code, "900000001");
+        assert_eq!(pending.raw_url, url);
+        assert_eq!(pending.passcode.as_deref(), Some("001234"));
+        assert_eq!(pending.pwd_token, None);
+        assert_eq!(take_pending_meet_deep_link(), None);
+    }
+}

@@ -37,3 +37,31 @@ export const rinxTakePicker: (() => string) | undefined;
 export const rinxFinishPicker: (
   (id: string, status: number, fd: number, name: string, mime: string) => boolean
 ) | undefined;
+
+// Hagency Meet control and media callbacks are optional in hosts without the RTC backend.
+export const rinxDeliverMeetUrl: ((uri: string) => boolean) | undefined;
+export const ohosMeetTakeCommandJson: (() => string) | undefined;
+export const ohosMeetReportPermissionResult: ((id: string, granted: boolean) => boolean) | undefined;
+export const ohosMeetReportCaptureStopped: ((id: string) => boolean) | undefined;
+export const ohosMeetOnFoldDisplayModeChanged: (
+  (width: number, height: number, posture: number, degrees: number) => boolean
+) | undefined;
+export const ohosMeetOnLifecycle: ((state: number) => boolean) | undefined;
+export const ohosMeetOnPower: ((state: number, saver: boolean) => boolean) | undefined;
+export const ohosMeetOnRouteDisconnected: ((bluetooth: boolean) => void) | undefined;
+export const ohosMeetPushCameraNv12: (
+  (data: Uint8Array, w: number, h: number, pts: number, deg: number) => boolean
+) | undefined;
+export const ohosMeetPushScreenNv12: (
+  (data: Uint8Array, w: number, h: number, pts: number, deg: number) => boolean
+) | undefined;
+export const ohosMeetPushEncodedH264: ((data: Uint8Array, pts: number, screen: boolean) => boolean) | undefined;
+export interface RemotePacket {
+  data: Uint8Array;
+  ptsUs: number;
+  streamId: number;
+  screen: boolean;
+}
+export const ohosMeetPopRemoteH264: (() => RemotePacket | null) | undefined;
+export const ohosMeetPushMicPcm16: ((samples: Int16Array) => boolean) | undefined;
+export const ohosMeetPullSpeakerPcm16: ((samples: Int16Array) => number) | undefined;

@@ -11,6 +11,14 @@
     {
       "name": "EntryAbility_label",
       "value": "Hagency"
+    },
+    {
+      "name": "camera_permission_reason",
+      "value": "用于在会议和通话中开启视频。"
+    },
+    {
+      "name": "microphone_permission_reason",
+      "value": "用于在会议和通话中发言。"
     }
   ]
 }

@@ -11,6 +11,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { display, window } from '@kit.ArkUI';
 import { BusinessError, deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import makepad from 'libmakepad.so';
+import { RinxMeetBridge } from './RinxMeetBridge';
 import { RinxExports } from './RinxExports';
 import { RinxPicker } from './RinxPicker';
 import { socketClose, socketOpen, socketSend } from './Sockets';
@@ -26,6 +27,7 @@ const FORWARD_LAUNCH_PARAMETERS: boolean = false;
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | undefined = undefined;
   private density: number = 1;
+  private meetBridge: RinxMeetBridge | undefined = undefined;
   private rinxExports: RinxExports | undefined = undefined;
   private rinxPicker: RinxPicker | undefined = undefined;
   private openUrlTimer: number = -1;
@@ -70,6 +72,8 @@ export default class EntryAbility extends UIAbility {
       launch,
     );
 
+    this.meetBridge = new RinxMeetBridge(this.context);
+    this.meetBridge.start();
     this.deliverWantUri(want);
     this.rinxExports = new RinxExports(this.context);
     this.rinxExports.start();
@@ -82,11 +86,16 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
-    windowStage.loadContent('pages/Index', (err) => {
-      if (err.code) {
-        hilog.error(DOMAIN, 'makepad', 'loadContent failed: %{public}s', JSON.stringify(err) ?? '');
-      }
-    });
+    try {
+      windowStage.loadContent('pages/Index', (err: BusinessError) => {
+        if (err.code) {
+          hilog.error(DOMAIN, 'makepad', 'loadContent failed: %{public}s', JSON.stringify(err) ?? '');
+        }
+      });
+    } catch (_) {
+      hilog.error(DOMAIN, 'makepad', 'Could not load main page');
+      return;
+    }
     this.rinxPicker?.setWindowReady(true);
     try {
       windowStage.on('windowStageEvent', (event: window.WindowStageEventType) => {
@@ -106,6 +115,7 @@ export default class EntryAbility extends UIAbility {
     }
     windowStage.getMainWindow().then((mainWindow) => {
       this.mainWindow = mainWindow;
+      this.meetBridge?.setWindow(mainWindow);
       try {
         // The input method is told which window its editor is in.
         makepad.windowId(mainWindow.getWindowProperties().id);
@@ -142,7 +152,9 @@ export default class EntryAbility extends UIAbility {
       return;
     }
     try {
-      makepad.rinxDeliverOpenUrl?.(uri);
+      if (!makepad.rinxDeliverMeetUrl?.(uri)) {
+        makepad.rinxDeliverOpenUrl?.(uri);
+      }
     } catch (e) {
       hilog.warn(DOMAIN, 'makepad', 'rinxDeliverOpenUrl failed: %{public}s', JSON.stringify(e));
     }
@@ -294,11 +306,13 @@ export default class EntryAbility extends UIAbility {
 
   onWindowStageDestroy(): void {
     this.rinxPicker?.setWindowReady(false);
+    this.meetBridge?.setWindow(undefined);
     this.mainWindow = undefined;
   }
 
   onForeground(): void {
     makepad.foreground();
+    this.meetBridge?.setForeground(true);
     this.rinxExports?.start();
     this.rinxPicker?.setForeground(true);
     this.startOpenUrlPoller();
@@ -308,11 +322,14 @@ export default class EntryAbility extends UIAbility {
   onBackground(): void {
     this.stopOpenUrlPoller();
     this.rinxPicker?.setForeground(false);
+    this.meetBridge?.setForeground(false);
     makepad.background();
   }
 
   onDestroy(): void {
     this.stopOpenUrlPoller();
+    this.meetBridge?.stop();
+    this.meetBridge = undefined;
     this.rinxPicker?.destroy();
     this.rinxPicker = undefined;
     this.rinxExports?.stop();
