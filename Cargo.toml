@@ -24,12 +24,12 @@ ignored = [
 ]
 
 [dependencies]
-hagency-meet-proto = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "8140eaa85558510807286ee9169387c9ebe6d185" }
-hagency-rtc = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "8140eaa85558510807286ee9169387c9ebe6d185" }
-hagency-rtc-mobile = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "8140eaa85558510807286ee9169387c9ebe6d185" }
-hagency-meet-ui = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "8140eaa85558510807286ee9169387c9ebe6d185" }
-hagency-meet-agent = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "8140eaa85558510807286ee9169387c9ebe6d185" }
-hagency-remote-desktop = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "8140eaa85558510807286ee9169387c9ebe6d185", features = ["makepad-ui"] }
+hagency-meet-proto = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "a9207324728b143f152cd9434adf00d77fb2b1ad" }
+hagency-rtc = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "a9207324728b143f152cd9434adf00d77fb2b1ad" }
+hagency-rtc-mobile = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "a9207324728b143f152cd9434adf00d77fb2b1ad" }
+hagency-meet-ui = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "a9207324728b143f152cd9434adf00d77fb2b1ad" }
+hagency-meet-agent = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "a9207324728b143f152cd9434adf00d77fb2b1ad" }
+hagency-remote-desktop = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "a9207324728b143f152cd9434adf00d77fb2b1ad", features = ["makepad-ui"] }
 hagency-platform = { path = "crates/hagency-client/native/hagency-platform" }
 matrix-sdk-store-encryption = "=0.19.1"
 matrix-sdk-sqlite = { version = "=0.19.1", default-features = false, features = ["crypto-store"] }
@@ -360,9 +360,9 @@ matrix-sdk-ui = { git = "https://github.com/matrix-org/matrix-rust-sdk.git", rev
 # Octos' existing OpenHarmony ioctl ABI correction for rustyline's nix 0.29.
 nix = { git = "https://github.com/octos-org/octos.git", rev = "deb433e9a452c03d8fe7f4f6a26b42785c47ced7" }
 # Makepad relax JIT std/macro compatibility patches for str0m WebRTC dependencies.
-sctp-proto = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "8140eaa85558510807286ee9169387c9ebe6d185" }
-dimpl = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "8140eaa85558510807286ee9169387c9ebe6d185" }
-combine = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "8140eaa85558510807286ee9169387c9ebe6d185" }
+sctp-proto = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "a9207324728b143f152cd9434adf00d77fb2b1ad" }
+dimpl = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "a9207324728b143f152cd9434adf00d77fb2b1ad" }
+combine = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "a9207324728b143f152cd9434adf00d77fb2b1ad" }
 # Pending additive App Hub contract release; see vendor/octosense-app-contract/RINX-PATCH.md.
 octosense-app-contract = { path = "vendor/octosense-app-contract" }
 ## This is required to avoid a version conflict on the libsqlite3-sys crate,

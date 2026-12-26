@@ -10,7 +10,7 @@ use makepad_widgets::makepad_platform::{
 };
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -63,7 +63,8 @@ pub(super) fn default_target() -> TargetKind {
     TargetKind::AppWindow
 }
 
-const PERIOD: Duration = Duration::from_millis(100);
+const PERIOD: Duration = Duration::from_millis(33);
+const KEEPALIVE: Duration = Duration::from_millis(500);
 const MAX_W: usize = 1280;
 const MAX_H: usize = 720;
 
@@ -167,7 +168,14 @@ struct AppFrame {
     rgba: Vec<u8>,
 }
 
+#[derive(Default)]
+struct Readback {
+    frame: Mutex<Option<AppFrame>>,
+    ready: Condvar,
+}
+
 pub(super) struct Stream {
+    readback: Arc<Readback>,
     sink: Option<u64>,
     waiting_for_redraw: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
@@ -176,7 +184,15 @@ pub(super) struct Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::Release);
+        {
+            let _guard = self
+                .readback
+                .frame
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.running.store(false, Ordering::Release);
+            self.readback.ready.notify_one();
+        }
         if let Some(handle) = self.sink.take() {
             remove_screen_capture(handle);
         }
@@ -208,10 +224,11 @@ impl Stream {
         } else {
             target
         };
-        let latest = Arc::new(Mutex::new(None));
+        let latest = Arc::new(Readback::default());
         let failed = Arc::new(AtomicBool::new(false));
         let waiting_for_redraw = Arc::new(AtomicBool::new(false));
         let mut stream = Self {
+            readback: latest.clone(),
             waiting_for_redraw: waiting_for_redraw.clone(),
             sink: None,
             running: running.clone(),
@@ -222,17 +239,17 @@ impl Stream {
             let slot = latest.clone();
             let opts = ScreenCaptureOptions {
                 window_id: Some(id),
-                max_fps: 10.,
+                max_fps: 30.,
             };
             stream.sink = Some(add_screen_capture(opts, move |frame| {
-                if frame.window_id == Some(id)
-                    && let Ok(mut slot) = slot.lock()
-                {
-                    *slot = Some(AppFrame {
+                if frame.window_id == Some(id) {
+                    let next = AppFrame {
                         width: frame.width,
                         height: frame.height,
                         rgba: frame.rgba.to_vec(),
-                    });
+                    };
+                    *slot.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
+                    slot.ready.notify_one();
                 }
             }));
         }
@@ -247,7 +264,23 @@ impl Stream {
                     let pts = clock.elapsed().as_micros() as u64;
                     let frame = match target {
                         TargetKind::AppWindow => {
-                            let new = latest.lock().unwrap_or_else(|e| e.into_inner()).take();
+                            let guard = latest.frame.lock().unwrap_or_else(|e| e.into_inner());
+                            let wait = if cached.is_some() {
+                                KEEPALIVE
+                            } else {
+                                Duration::from_millis(100)
+                            };
+                            let (mut slot, _) = latest
+                                .ready
+                                .wait_timeout_while(guard, wait, |slot| {
+                                    slot.is_none() && running.load(Ordering::Acquire)
+                                })
+                                .unwrap_or_else(|e| e.into_inner());
+                            if !running.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let new = slot.take();
+                            drop(slot);
                             if let Some(frame) = new {
                                 cached = to_nv12(
                                     &frame.rgba,
@@ -267,7 +300,7 @@ impl Stream {
                     };
                     if let Some(mut frame) = frame {
                         misses = 0;
-                        frame.pts_us = pts;
+                        frame.pts_us = clock.elapsed().as_micros() as u64;
                         if running.load(Ordering::Acquire) {
                             publish(frame);
                         }
@@ -282,7 +315,10 @@ impl Stream {
                             break;
                         }
                     }
-                    std::thread::sleep(PERIOD.saturating_sub(tick.elapsed()));
+                    // AppWindow is already throttled by Makepad's 30 fps readback.
+                    if target != TargetKind::AppWindow {
+                        std::thread::sleep(PERIOD.saturating_sub(tick.elapsed()));
+                    }
                 }
             })
             .ok()?;
@@ -761,7 +797,7 @@ mod tests {
         deliver_capture_frame(id, 2, 2, &[255; 16]);
         let first = recv.recv_timeout(Duration::from_secs(3)).unwrap();
         let second = recv.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert!(second.pts_us > first.pts_us);
+        assert!(second.pts_us >= first.pts_us + 490_000);
         assert_eq!(first.y_plane, second.y_plane);
         assert!(second.valid_nv12() && second.is_screen_share);
         drop(stream);
