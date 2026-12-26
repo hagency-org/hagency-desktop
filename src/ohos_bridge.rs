@@ -62,7 +62,7 @@ fn validate_sandbox_dir(raw: &str) -> Option<PathBuf> {
         return None;
     }
     let path = Path::new(raw);
-    if !path.is_absolute() {
+    if !(path.is_absolute() || raw.starts_with('/')) {
         return None;
     }
     Some(path.to_path_buf())

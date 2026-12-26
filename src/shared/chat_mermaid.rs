@@ -2086,9 +2086,10 @@ mod tests {
             matches!(state, PreviewState::Pending),
             "cold lookup must return Pending immediately, got {state:?}"
         );
+        let cold_budget_ms = if cfg!(debug_assertions) { 15 } else { 2 };
         assert!(
-            cold_elapsed < std::time::Duration::from_millis(2),
-            "cold UI-thread lookup must be non-blocking (< 2ms; typically < 0.05ms), took {cold_elapsed:?}"
+            cold_elapsed < std::time::Duration::from_millis(cold_budget_ms),
+            "cold UI-thread lookup must be non-blocking (< {cold_budget_ms}ms; typically < 0.05ms), took {cold_elapsed:?}"
         );
 
         // Simulate 60fps redraw spam while job is in flight: must stay deduplicated and non-blocking.
@@ -2097,14 +2098,21 @@ mod tests {
             let _ = preview(source);
         }
         let spam_elapsed = t_spam.elapsed();
+        let spam_budget_ms = if cfg!(debug_assertions) { 25 } else { 5 };
         assert!(
-            spam_elapsed < std::time::Duration::from_millis(5),
+            spam_elapsed < std::time::Duration::from_millis(spam_budget_ms),
             "60 redraw lookups while in-flight took {spam_elapsed:?}"
         );
-        assert!(
-            mermaid_worker().cache.lock().unwrap().in_flight.len() <= 2,
-            "in_flight must deduplicate identical sources"
-        );
+        {
+            let guard = mermaid_worker().cache.lock().unwrap();
+            let in_flight_matches = usize::from(guard.in_flight.contains(source));
+            let cached_matches = guard.entries.iter().filter(|(k, _)| k == source).count();
+            assert_eq!(
+                in_flight_matches + cached_matches,
+                1,
+                "in_flight/cache must deduplicate identical sources across 60 redraws"
+            );
+        }
 
         let settled = wait_until_settled(source);
         let PreviewState::Ready(raster) = settled else {
