@@ -2568,7 +2568,6 @@ impl AppStateSaveFingerprint {
 /// Creates no window and does not replace the host's theme.
 pub fn register_widgets(vm: &mut ScriptVm) {
     hagency_meet_ui::script_mod(vm);
-    hagency_remote_desktop::script_mod(vm);
     crate::i18n::install(vm);
     makepad_code_editor::script_mod(vm);
     crate::shared::script_mod(vm);

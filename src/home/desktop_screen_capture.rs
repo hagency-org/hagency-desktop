@@ -162,6 +162,102 @@ pub(super) fn to_nv12(
     })
 }
 
+// Store the hotspot relative to the native point bounds. Drawing in the
+// scaled image keeps the arrow crisp without modifying a CFData buffer.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cursor {
+    x: f64,
+    y: f64,
+    down: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Cursor {
+    fn at(point: [f64; 2], [left, top, w, h]: [f64; 4], down: bool) -> Option<Self> {
+        let x = (point[0] - left) / w;
+        let y = (point[1] - top) / h;
+        (w > 0. && h > 0. && (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y)).then_some(Self {
+            x,
+            y,
+            down,
+        })
+    }
+
+    fn pixels(self, width: usize, height: usize) -> (f64, f64) {
+        (self.x * width as f64, self.y * height as f64)
+    }
+
+    fn draw(self, frame: &mut DecodedVideoFrame, width: usize, height: usize) {
+        let (px, py) = self.pixels(width, height);
+        let (w, h) = (width & !1, height & !1);
+        let (ow, oh, dw, dh) = canvas(w, h);
+        if px >= w as f64 || py >= h as f64 || dw == 0 || dh == 0 {
+            return;
+        }
+        let (left, top) = (((ow - dw) / 2) & !1, ((oh - dh) / 2) & !1);
+        let x = left + (px * dw as f64 / w as f64) as usize;
+        let y = top + (py * dh as f64 / h as f64) as usize;
+        let scale = (dh as f64 / 720.).clamp(0.75, 2.);
+        let k = VideoColor::BT709.rgb_to_yuv_fixed();
+        // One-pixel white keyline around the arrow, including its stem.
+        const ARROW: [&[u8]; 20] = [
+            b"W",
+            b"WW",
+            b"WBW",
+            b"WBBW",
+            b"WBBBW",
+            b"WBBBBW",
+            b"WBBBBBW",
+            b"WBBBBBBW",
+            b"WBBBBBBBW",
+            b"WBBBBBBBBW",
+            b"WBBBBBBBBBW",
+            b"WBBBBBBBBBBW",
+            b"WBBBBBBBWWWWW",
+            b"WBBBWBBBW",
+            b"WBBW WBBW",
+            b"WBW  WBBBW",
+            b"WW    WBBW",
+            b"W     WBBBW",
+            b"       WWW",
+            b"       W",
+        ];
+        let color = |i: usize, j: usize| -> Option<[i32; 3]> {
+            let dx = (i as f64 - x as f64) / scale;
+            let dy = (j as f64 - y as f64) / scale;
+            if dx >= 0. && dy >= 0. {
+                match ARROW.get(dy as usize).and_then(|row| row.get(dx as usize)) {
+                    Some(b'W') => return Some([255; 3]),
+                    Some(b'B') => return Some([17, 24, 39]),
+                    _ => {}
+                }
+            }
+            (self.down && (100.0..144.0).contains(&(dx * dx + dy * dy))).then_some([9, 97, 111])
+        };
+        // Clip chroma blocks to the image, excluding letterbox padding.
+        for j in (y.saturating_sub(14).max(top) & !1..(y + 22).min(top + dh)).step_by(2) {
+            for i in (x.saturating_sub(14).max(left) & !1..(x + 16).min(left + dw)).step_by(2) {
+                let uv = (j / 2) * ow + i;
+                let mut chroma = [0; 2];
+                let mut covered = 0;
+                for (a, b) in [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)] {
+                    if let Some([r, g, bv]) = color(a, b) {
+                        let dot = |c: [i32; 3]| (c[0] * r + c[1] * g + c[2] * bv) >> 8;
+                        frame.y_plane[b * ow + a] = (dot(k.ky) + k.y_offset).clamp(0, 255) as u8;
+                        chroma[0] += dot(k.ku) + 128;
+                        chroma[1] += dot(k.kv) + 128;
+                        covered += 1;
+                    }
+                }
+                for (dst, value) in frame.uv_plane[uv..uv + 2].iter_mut().zip(chroma) {
+                    *dst = ((value + (4 - covered) * i32::from(*dst) + 2) / 4).clamp(0, 255) as u8;
+                }
+            }
+        }
+    }
+}
+
 struct AppFrame {
     width: u32,
     height: u32,
@@ -169,8 +265,16 @@ struct AppFrame {
 }
 
 #[derive(Default)]
+struct AppSlot {
+    frame: Option<AppFrame>,
+    cursor_changed: bool,
+    #[cfg(target_os = "macos")]
+    cursor: Option<Cursor>,
+}
+
+#[derive(Default)]
 struct Readback {
-    frame: Mutex<Option<AppFrame>>,
+    slot: Mutex<AppSlot>,
     ready: Condvar,
 }
 
@@ -185,11 +289,7 @@ pub(super) struct Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         {
-            let _guard = self
-                .readback
-                .frame
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _guard = self.readback.slot.lock().unwrap_or_else(|e| e.into_inner());
             self.running.store(false, Ordering::Release);
             self.readback.ready.notify_one();
         }
@@ -200,6 +300,22 @@ impl Drop for Stream {
 }
 
 impl Stream {
+    #[cfg(target_os = "macos")]
+    pub(super) fn is_app_window(&self) -> bool {
+        self.sink.is_some()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn update_app_cursor(&self, bounds: [f64; 4]) {
+        let cursor = os::cursor(bounds);
+        let mut slot = self.readback.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.cursor != cursor {
+            slot.cursor = cursor;
+            slot.cursor_changed = true;
+            self.readback.ready.notify_one();
+        }
+    }
+
     pub(super) fn needs_redraw(&self) -> bool {
         self.waiting_for_redraw.swap(false, Ordering::AcqRel)
     }
@@ -248,7 +364,7 @@ impl Stream {
                         height: frame.height,
                         rgba: frame.rgba.to_vec(),
                     };
-                    *slot.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
+                    slot.slot.lock().unwrap_or_else(|e| e.into_inner()).frame = Some(next);
                     slot.ready.notify_one();
                 }
             }));
@@ -264,7 +380,7 @@ impl Stream {
                     let pts = clock.elapsed().as_micros() as u64;
                     let frame = match target {
                         TargetKind::AppWindow => {
-                            let guard = latest.frame.lock().unwrap_or_else(|e| e.into_inner());
+                            let guard = latest.slot.lock().unwrap_or_else(|e| e.into_inner());
                             let wait = if cached.is_some() {
                                 KEEPALIVE
                             } else {
@@ -273,13 +389,18 @@ impl Stream {
                             let (mut slot, _) = latest
                                 .ready
                                 .wait_timeout_while(guard, wait, |slot| {
-                                    slot.is_none() && running.load(Ordering::Acquire)
+                                    slot.frame.is_none()
+                                        && !slot.cursor_changed
+                                        && running.load(Ordering::Acquire)
                                 })
                                 .unwrap_or_else(|e| e.into_inner());
                             if !running.load(Ordering::Acquire) {
                                 break;
                             }
-                            let new = slot.take();
+                            let new = slot.frame.take();
+                            slot.cursor_changed = false;
+                            #[cfg(target_os = "macos")]
+                            let cursor = slot.cursor;
                             drop(slot);
                             if let Some(frame) = new {
                                 cached = to_nv12(
@@ -289,9 +410,20 @@ impl Stream {
                                     (frame.width as usize).saturating_mul(4),
                                     [0, 1, 2],
                                     pts,
-                                );
+                                )
+                                .map(|image| (image, frame.width as usize, frame.height as usize));
                             }
-                            cached.clone()
+                            // Never paint into the cached image: moving the
+                            // cursor must restore the pixels under its old tip.
+                            cached.as_ref().map(|(image, _w, _h)| {
+                                #[cfg(target_os = "macos")]
+                                if let Some(cursor) = cursor {
+                                    let mut copy = image.clone();
+                                    cursor.draw(&mut copy, *_w, *_h);
+                                    return copy;
+                                }
+                                image.clone()
+                            })
                         }
                         #[cfg(any(target_os = "macos", target_os = "windows"))]
                         _ => os::capture(target, pts),
@@ -334,6 +466,13 @@ mod os {
     type Ref = *const c_void;
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct Point {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct Rect {
         x: f64,
         y: f64,
@@ -343,6 +482,12 @@ mod os {
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
+        fn CGEventCreate(source: Ref) -> Ref;
+        fn CGEventGetLocation(event: Ref) -> Point;
+        fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+        fn CGDisplayBounds(display: u32) -> Rect;
+        static kCGWindowBounds: Ref;
+        fn CGRectMakeWithDictionaryRepresentation(dict: Ref, out: *mut Rect) -> bool;
         fn CGMainDisplayID() -> u32;
         fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
         fn CGPreflightScreenCaptureAccess() -> bool;
@@ -512,6 +657,52 @@ mod os {
         }
     }
 
+    pub(super) fn cursor(bounds: [f64; 4]) -> Option<Cursor> {
+        // SAFETY: CGEventCreate accepts a null source for the current state.
+        // Owned releases the event after the point has been copied.
+        unsafe {
+            let event = CGEventCreate(std::ptr::null());
+            if event.is_null() {
+                return None;
+            }
+            let event = Owned(event);
+            let p = CGEventGetLocation(event.0);
+            Cursor::at([p.x, p.y], bounds, CGEventSourceButtonState(1, 0))
+        }
+    }
+
+    fn bounds(target: TargetKind) -> Option<[f64; 4]> {
+        // SAFETY: the array owns the window and bounds dictionaries until
+        // CGRectMakeWithDictionaryRepresentation has copied all four values.
+        unsafe {
+            let r = match target {
+                TargetKind::Display(id) => CGDisplayBounds(id),
+                TargetKind::OsWindow(id) => {
+                    let raw = CGWindowListCopyWindowInfo(1 << 3, id);
+                    if raw.is_null() {
+                        return None;
+                    }
+                    let windows = Owned(raw);
+                    if CFArrayGetCount(windows.0) < 1 {
+                        return None;
+                    }
+                    let info = CFArrayGetValueAtIndex(windows.0, 0);
+                    if info.is_null() {
+                        return None;
+                    }
+                    let dict = CFDictionaryGetValue(info, kCGWindowBounds);
+                    let mut rect = CGRectNull;
+                    if dict.is_null() || !CGRectMakeWithDictionaryRepresentation(dict, &mut rect) {
+                        return None;
+                    }
+                    rect
+                }
+                TargetKind::AppWindow => return None,
+            };
+            Some([r.x, r.y, r.w, r.h])
+        }
+    }
+
     pub(super) fn capture(target: TargetKind, pts: u64) -> Option<DecodedVideoFrame> {
         // SAFETY: the provider is borrowed from image. The data copy owns
         // the read-only bytes through conversion, even on early returns.
@@ -548,7 +739,12 @@ mod os {
             if ptr.is_null() || len == 0 || len < stride.checked_mul(h)? {
                 return None;
             }
-            to_nv12(std::slice::from_raw_parts(ptr, len), w, h, stride, rgb, pts)
+            let pointer = bounds(target).and_then(cursor);
+            let mut frame = to_nv12(std::slice::from_raw_parts(ptr, len), w, h, stride, rgb, pts)?;
+            if let Some(pointer) = pointer {
+                pointer.draw(&mut frame, w, h);
+            }
+            Some(frame)
         }
     }
 }
@@ -720,6 +916,61 @@ mod os {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_maps_negative_origins_and_retina_to_letterboxed_pixels() {
+        let cursor = Cursor::at([-1080., 225.], [-1440., 0., 1440., 900.], false).unwrap();
+        assert_eq!(cursor.pixels(2880, 1800), (720., 450.));
+        let mut image = to_nv12(&vec![128; 1280 * 720 * 4], 1280, 720, 5120, [0, 1, 2], 0).unwrap();
+        cursor.draw(&mut image, 2880, 1800);
+        let tip = 180 * 1280 + 64 + 288;
+        assert!(image.y_plane[tip] > 230);
+        assert!(image.y_plane[tip + 1280 * 4 + 1] < 50);
+        assert_eq!(image.y_plane[tip - 1], image.y_plane[0]);
+    }
+
+    #[test]
+    fn cursor_click_ring_and_arrow_clip_at_all_four_corners() {
+        let base = to_nv12(&[128; 64 * 64 * 4], 64, 64, 256, [0, 1, 2], 0).unwrap();
+        for x in [0., 63.] {
+            for y in [0., 63.] {
+                let mut image = base.clone();
+                let cursor = Cursor::at([x, y], [0., 0., 64., 64.], true).unwrap();
+                cursor.draw(&mut image, 64, 64);
+                assert!(image.valid_nv12());
+                assert!(image.y_plane[y as usize * 64 + x as usize] > 230);
+                assert_ne!(image.uv_plane, base.uv_plane);
+                let mut up = base.clone();
+                Cursor {
+                    down: false,
+                    ..cursor
+                }
+                .draw(&mut up, 64, 64);
+                assert_ne!(up.y_plane, image.y_plane);
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_outside_window_never_paints_or_clamps_to_an_edge() {
+        let mut image = to_nv12(&[128; 64 * 64 * 4], 64, 64, 256, [0, 1, 2], 0).unwrap();
+        let base = image.clone();
+        for point in [
+            [99., 240.],
+            [164., 220.],
+            [110., 199.],
+            [120., 264.],
+            [f64::NAN, 220.],
+        ] {
+            assert!(Cursor::at(point, [100., 200., 64., 64.], true).is_none());
+        }
+        // An odd final column is cropped from the NV12 source.
+        Cursor::at([64., 10.], [0., 0., 65., 64.], true)
+            .unwrap()
+            .draw(&mut image, 65, 64);
+        assert_eq!(image.y_plane, base.y_plane);
+        assert_eq!(image.uv_plane, base.uv_plane);
+    }
 
     #[test]
     fn padded_bgra_crops_odd_edges_and_preserves_chroma() {
