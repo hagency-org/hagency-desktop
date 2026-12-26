@@ -2234,28 +2234,27 @@ impl Widget for RoomsList {
                                 .unwrap_or_default();
                             let parent_chain = ParentChain::new();
                             if !is_fully_paginated {
-                                let Some(sender) = self.space_request_sender.as_ref() else {
+                                if let Some(sender) = self.space_request_sender.as_ref() {
+                                    if sender.send(SpaceRequest::SubscribeToSpaceRoomList {
+                                        space_id: space_name_id.room_id().clone(),
+                                        parent_chain: parent_chain.clone(),
+                                    }).is_err() {
+                                        error!("BUG: RoomsList: failed to send SubscribeToSpaceRoomList request for space {space_name_id}.");
+                                    }
+                                    if sender.send(SpaceRequest::PaginateSpaceRoomList {
+                                        space_id: space_name_id.room_id().clone(),
+                                        parent_chain: parent_chain.clone(),
+                                    }).is_err() {
+                                        error!("BUG: RoomsList: failed to send PaginateSpaceRoomList request for space {space_name_id}.");
+                                    }
+                                    if sender.send(SpaceRequest::GetChildren {
+                                        space_id: space_name_id.room_id().clone(),
+                                        parent_chain,
+                                    }).is_err() {
+                                        error!("BUG: RoomsList: failed to send GetRooms request for space {space_name_id}.");
+                                    }
+                                } else {
                                     error!("BUG: RoomsList: no space request sender was available.");
-                                    continue;
-                                };
-
-                                if sender.send(SpaceRequest::SubscribeToSpaceRoomList {
-                                    space_id: space_name_id.room_id().clone(),
-                                    parent_chain: parent_chain.clone(),
-                                }).is_err() {
-                                    error!("BUG: RoomsList: failed to send SubscribeToSpaceRoomList request for space {space_name_id}.");
-                                }
-                                if sender.send(SpaceRequest::PaginateSpaceRoomList {
-                                    space_id: space_name_id.room_id().clone(),
-                                    parent_chain: parent_chain.clone(),
-                                }).is_err() {
-                                    error!("BUG: RoomsList: failed to send PaginateSpaceRoomList request for space {space_name_id}.");
-                                }
-                                if sender.send(SpaceRequest::GetChildren {
-                                    space_id: space_name_id.room_id().clone(),
-                                    parent_chain,
-                                }).is_err() {
-                                    error!("BUG: RoomsList: failed to send GetRooms request for space {space_name_id}.");
                                 }
                             }
                         }
@@ -3018,10 +3017,13 @@ fn is_subspace_in_graph(
     false
 }
 
-/// Resolves the ordered, deduplicated list of parent Space display names for `room_id`.
+/// Resolves the ordered, deduplicated list of parent Space display names to show
+/// as tags for `room_id`.
 ///
-/// When `selected_space` is `Some(parent)` and `room_id` lives inside one of its
-/// nested subspaces, the closest direct subspace name is prioritized first.
+/// When `selected_space` is `Some(parent)`, `parent` itself is omitted because the
+/// active Space header already names it; if `room_id` also lives inside one of its
+/// nested subspaces, the closest subspace name is prioritized first, followed by
+/// any other Spaces containing `room_id`.
 fn resolve_room_space_names(
     room_id: &OwnedRoomId,
     graph: &HashMap<OwnedRoomId, SpaceMapValue>,
@@ -3030,6 +3032,9 @@ fn resolve_room_space_names(
 ) -> Vec<String> {
     let mut ranked: Vec<(u8, std::cmp::Reverse<usize>, String, String)> = Vec::new();
     for (space_id, space) in graph {
+        if selected_space == Some(space_id) {
+            continue;
+        }
         let contains = space.direct_child_rooms.contains(room_id)
             || space
                 .cached_children
@@ -3046,9 +3051,8 @@ fn resolve_room_space_names(
             continue;
         }
         let priority = match selected_space {
-            Some(sel) if space_id != sel && (space.parent_chain.contains(sel) || is_subspace_in_graph(graph, sel, space_id)) => 0,
-            Some(sel) if space_id == sel => 1,
-            Some(_) => 2,
+            Some(sel) if space.parent_chain.contains(sel) || is_subspace_in_graph(graph, sel, space_id) => 0,
+            Some(_) => 1,
             None => 0,
         };
         let lower = name.to_lowercase();
@@ -3184,19 +3188,146 @@ mod cached_space_tests {
                 "Hagency Community".to_string(),
             ]
         );
-        // Viewing `parent`: a room inside `sub` (and `parent`, `other`) prioritizes `sub` first,
-        // then `parent` itself, then unrelated `other`.
+        // Viewing `parent`: direct child rooms omit the redundant `parent` tag.
+        assert_eq!(
+            resolve_room_space_names(&room_general, &graph, Some(&parent), resolve),
+            Vec::<String>::new()
+        );
+        // Viewing `parent`: a room inside `sub` (and `parent`, `other`) omits redundant
+        // `parent`, prioritizing nested subspace `sub` first, then unrelated `other`.
         assert_eq!(
             resolve_room_space_names(&room_multi, &graph, Some(&parent), resolve),
             vec![
                 "Design Team".to_string(),
-                "Hagency Community".to_string(),
                 "Alpha Org".to_string(),
             ]
         );
+        // Viewing `parent`: a room inside subspace `sub` keeps its distinguishing subspace tag.
         assert_eq!(
             resolve_room_space_names(&room_sub, &graph, Some(&parent), resolve),
             vec!["Design Team".to_string()]
+        );
+        // Viewing `sub` directly: `sub` itself is omitted so the room has no redundant tag.
+        assert_eq!(
+            resolve_room_space_names(&room_sub, &graph, Some(&sub), resolve),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn selecting_space_hides_redundant_current_space_tag_and_returning_to_all_chats_restores_it() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut list = cx.with_vm(|vm| {
+            crate::theme::tests::install(vm, crate::theme::Selection::default());
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.RoomsList {} });
+            RoomsList::script_from_value(vm, value)
+        });
+
+        let id = |s: &str| OwnedRoomId::try_from(s).unwrap();
+        let parent_id = id("!parent:test");
+        let sub_id = id("!sub:test");
+        let room_general = id("!general:test");
+        let room_sub = id("!design:test");
+
+        let make_joined = |room_id: &OwnedRoomId, name: &str| JoinedRoomInfo {
+            user_power_levels: None,
+            notification_mode: None,
+            room_name_id: RoomNameId::new(
+                matrix_sdk::RoomDisplayName::Named(name.into()),
+                room_id.clone(),
+            ),
+            num_unread_messages: 0,
+            num_unread_mentions: 0,
+            is_marked_unread: false,
+            canonical_alias: None,
+            alt_aliases: Vec::new(),
+            tags: Tags::new(),
+            latest: None,
+            times: Default::default(),
+            room_avatar: FetchedRoomAvatar::Text(name.into()),
+            has_been_shown: true,
+            is_selected: false,
+            is_direct: false,
+            is_tombstoned: false,
+            parent_space_names: Vec::new(),
+        };
+
+        list.all_joined_rooms.insert(room_general.clone(), make_joined(&room_general, "general"));
+        list.all_joined_rooms.insert(room_sub.clone(), make_joined(&room_sub, "design"));
+        list.all_known_rooms_order.push_back(room_general.clone());
+        list.all_known_rooms_order.push_back(room_sub.clone());
+        list.space_names.insert(parent_id.clone(), "Hagency Community".into());
+        list.space_names.insert(sub_id.clone(), "Design Team".into());
+
+        let mut sub_chain = ParentChain::new();
+        sub_chain.push(parent_id.clone());
+        list.space_map.insert(
+            parent_id.clone(),
+            SpaceMapValue {
+                is_fully_paginated: true,
+                has_all_children: true,
+                direct_child_rooms: Arc::new([room_general.clone()].into_iter().collect()),
+                direct_subspaces: Arc::new([sub_id.clone()].into_iter().collect()),
+                ..Default::default()
+            },
+        );
+        list.space_map.insert(
+            sub_id.clone(),
+            SpaceMapValue {
+                is_fully_paginated: true,
+                has_all_children: true,
+                parent_chain: sub_chain,
+                direct_child_rooms: Arc::new([room_sub.clone()].into_iter().collect()),
+                ..Default::default()
+            },
+        );
+        list.refresh_room_space_names();
+
+        // Global All Chats view shows parent Space tags on both rooms.
+        assert_eq!(
+            list.all_joined_rooms[&room_general].parent_space_names,
+            vec!["Hagency Community".to_string()]
+        );
+        assert_eq!(
+            list.all_joined_rooms[&room_sub].parent_space_names,
+            vec!["Design Team".to_string()]
+        );
+
+        // Selecting "Hagency Community" hides the redundant tag on direct child `general`
+        // while keeping the distinguishing subspace tag on `design`.
+        let parent_name_id = RoomNameId::new(
+            matrix_sdk::RoomDisplayName::Named("Hagency Community".into()),
+            parent_id.clone(),
+        );
+        let select_space = cx.capture_actions(|cx| {
+            cx.action(NavigationBarAction::TabSelected(SelectedTab::Space {
+                space_name_id: parent_name_id.clone(),
+            }));
+        });
+        list.handle_event(&mut cx, &Event::Actions(select_space), &mut Scope::empty());
+        assert_eq!(
+            list.selected_space.as_ref().map(|s| s.room_id()),
+            Some(&parent_id)
+        );
+        assert!(
+            list.all_joined_rooms[&room_general].parent_space_names.is_empty(),
+            "direct child room inside selected Space must not show redundant Space tag"
+        );
+        assert_eq!(
+            list.all_joined_rooms[&room_sub].parent_space_names,
+            vec!["Design Team".to_string()]
+        );
+
+        // Returning to All Chats restores the Space tag on `general`.
+        let back_to_home = cx.capture_actions(|cx| {
+            cx.action(NavigationBarAction::TabSelected(SelectedTab::Home));
+        });
+        list.handle_event(&mut cx, &Event::Actions(back_to_home), &mut Scope::empty());
+        assert!(list.selected_space.is_none());
+        assert_eq!(
+            list.all_joined_rooms[&room_general].parent_space_names,
+            vec!["Hagency Community".to_string()]
         );
     }
 
