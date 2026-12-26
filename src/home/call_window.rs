@@ -169,6 +169,9 @@ script_mod! {
         width: Fill padding: 0 max_lines: 1 text_overflow: TextOverflow.Ellipsis
         draw_text +: {color: #xEDF2FA text_style +: {font_size: 10.5}} // theme-content: desktop control overlay
     }
+    mod.widgets.MeetStageLayer = set_type_default() do #(MeetStageLayer::register_widget(vm)) {
+        ..mod.widgets.SolidView
+    }
     mod.widgets.MeetSurface = View {
         width: Fill height: Fill flow: Overlay
         preparation := SolidView {
@@ -176,13 +179,14 @@ script_mod! {
             draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
             lobby := PreJoinLobbyView {}
         }
-        stage_container := SolidView {
+        stage_container := mod.widgets.MeetStageLayer {
             visible: false width: Fill height: Fill
             draw_bg +: {color: #x101722} // theme-content: match Hagency dark video stage canvas
             flow: Overlay
             stage := MeetingStageView {}
+            place_copilot := TurtleStep {}
             copilot_entry := View {
-                width: Fill height: Fit align: Align{x: 1.0} padding: Inset{top: 58 right: 18}
+                width: Fit height: Fit margin: Inset{top: 68 left: 20}
                 open_copilot := CopilotButton {text: #(crate::i18n::tr("Remote desktop · Freefall"))}
             }
             copilot_container := SolidView {
@@ -249,6 +253,47 @@ script_mod! {
         body +: { meeting_surface := mod.widgets.MeetSurface {} }
     }
     mod.widgets.CallWindowHost = #(CallWindowHost::register_widget(vm)) {}
+}
+
+// The stage decides whether its drawer replaces the video canvas during
+// layout. Position the entry after that decision, in the same draw pass.
+#[derive(Script, ScriptHook, Widget)]
+pub struct MeetStageLayer {
+    #[deref]
+    view: View,
+}
+
+impl Widget for MeetStageLayer {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        while let Some(step) = self.view.draw_walk(cx, scope, walk).step() {
+            if step != self.view.widget(cx, ids!(place_copilot)) {
+                return DrawStep::make_step_here(step);
+            }
+            let stage = self.view.widget(cx, ids!(stage));
+            let entry = self.view.view(cx, ids!(copilot_entry));
+            let show = stage.visible()
+                && stage.widget(cx, ids!(canvas)).visible()
+                && !self.view.widget(cx, ids!(copilot_container)).visible();
+            entry.set_visible(cx, show);
+            if show && let Some(mut entry) = entry.borrow_mut() {
+                let safe = cx.display_context.safe_area_insets;
+                // Compact and narrow headers grow beyond the desktop's 44pt.
+                let header = stage.widget(cx, ids!(header)).walk(cx).height;
+                let extra = match header {
+                    Size::Fixed(height) => (height - 44.).max(0.),
+                    _ => 0.,
+                };
+                let sharing = stage.widget(cx, ids!(share_banner)).visible();
+                entry.walk.margin.left = safe.left + 20.;
+                entry.walk.margin.top = safe.top + extra + if sharing { 118. } else { 68. };
+            }
+        }
+        DrawStep::done()
+    }
 }
 
 #[derive(Script, WidgetRef, WidgetRegister)]
@@ -517,5 +562,89 @@ impl CallWindowHostRef {
             h.focused = None;
             cx.widget_tree_mark_dirty(h.uid);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+
+    #[test]
+    fn copilot_entry_tracks_the_canvas_below_the_header_and_share_banner() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let page = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.MeetSurface {} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        page.widget(&cx, ids!(preparation))
+            .set_visible(&mut cx, false);
+        page.widget(&cx, ids!(stage_container))
+            .set_visible(&mut cx, true);
+        let stage = page.widget(&cx, ids!(stage));
+        let entry = page.widget(&cx, ids!(copilot_entry));
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let mut draw = |cx: &mut Cx, width| {
+            let size = dvec2(width, 760.);
+            cx.redraw_all();
+            pass.set_size(cx, size);
+            let event = std::mem::take(&mut cx.new_draw_event);
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx = Cx2d::new(&mut draw);
+            cx.begin_pass(&pass, None);
+            list.begin_always(&mut cx);
+            cx.begin_root_turtle(size, Layout::flow_overlay());
+            page.draw_all(&mut cx, &mut Scope::empty());
+            cx.end_pass_sized_turtle();
+            list.end(&mut cx);
+            cx.end_pass(&pass);
+        };
+        let click = |cx: &mut Cx, id| {
+            let uid = stage.button(cx, &[id]).widget_uid();
+            let actions = cx.capture_actions(|cx| {
+                cx.widget_action(uid, ButtonAction::Clicked(KeyModifiers::default()))
+            });
+            stage.handle_event(cx, &Event::Actions(actions), &mut Scope::empty());
+        };
+        draw(&mut cx, 1180.);
+        for id in [id!(advisor_btn), id!(members), id!(chat)] {
+            click(&mut cx, id);
+            draw(&mut cx, 1180.);
+            assert!(entry.visible() && stage.widget(&cx, ids!(drawer)).visible());
+            let button = entry.area().rect(&cx);
+            assert_eq!(button.pos, dvec2(20., 68.));
+            assert!(
+                button.pos.x + button.size.x
+                    < stage.widget(&cx, ids!(close_panel)).area().rect(&cx).pos.x
+            );
+            draw(&mut cx, 375.);
+            assert!(!entry.visible());
+            click(&mut cx, id!(close_panel));
+            draw(&mut cx, 375.);
+            let header = stage.widget(&cx, ids!(header)).area().rect(&cx);
+            assert!(
+                entry.visible() && entry.area().rect(&cx).pos.y >= header.pos.y + header.size.y
+            );
+        }
+        stage
+            .borrow_mut::<hagency_meet_ui::MeetingStageView>()
+            .unwrap()
+            .set_media(&mut cx, false, false, true);
+        for width in [1180., 740., 375.] {
+            draw(&mut cx, width);
+            let banner = stage.widget(&cx, ids!(share_banner)).area().rect(&cx);
+            let button = entry.area().rect(&cx);
+            assert!(banner.size.y > 0. && button.pos.y >= banner.pos.y + banner.size.y);
+            if width == 1180. {
+                assert_eq!(button.pos, dvec2(20., 118.));
+            }
+        }
+        page.widget(&cx, ids!(copilot_container))
+            .set_visible(&mut cx, true);
+        draw(&mut cx, 1180.);
+        assert!(!entry.visible());
     }
 }
