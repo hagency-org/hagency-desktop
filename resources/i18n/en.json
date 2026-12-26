@@ -1,4 +1,13 @@
 {
+  "Desktop": "Desktop",
+  " (primary)": " (primary)",
+  "Window": "Window",
+  "Hagency main window": "Hagency main window",
+  "Grant Screen Recording permission in macOS System Settings to share your full desktop; sharing Hagency window meanwhile.": "Grant Screen Recording permission in macOS System Settings to share your full desktop; sharing Hagency window meanwhile.",
+  "Screen sharing stopped. Check the selected source.": "Screen sharing stopped. Check the selected source.",
+  "'s Quick Meeting": "'s Quick Meeting",
+  "Meeting ID:": "Meeting ID:",
+  "The host has ended the meeting.": "The host has ended the meeting.",
   "Meetings": "Meetings",
   "Meeting unavailable. Check the meeting number and connection.": "Meeting unavailable. Check the meeting number and connection.",
   "Waiting for the host to admit you": "Waiting for the host to admit you",

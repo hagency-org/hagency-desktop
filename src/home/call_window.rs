@@ -163,19 +163,13 @@ script_mod! {
     mod.widgets.MeetSurface = View {
         width: Fill height: Fill flow: Overlay
         preparation := SolidView {
-            width: Fill height: Fill flow: Down align: Align{x: 0.5}
-            draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
-            heading := Label { text: #(crate::i18n::tr("Meetings")) draw_text.color: mod.widgets.RINX_INK }
-            View {
-                width: Fill height: Fit padding: 8 spacing: 8
-                display_name := TextInput { width: Fill empty_text: #(crate::i18n::tr("Your name")) }
-                passcode := TextInput { is_password: true width: Fill empty_text: #(crate::i18n::tr("Meeting passcode")) }
-            }
+            width: Fill height: Fill
+            draw_bg +: {color: #xF1F5F9} // theme-content: match the embedded pre-join card canvas
             lobby := PreJoinLobbyView {}
         }
         stage_container := SolidView {
             visible: false width: Fill height: Fill
-            draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
+            draw_bg +: {color: #x0B1120} // theme-content: seamless backdrop for the dark video stage
             stage := MeetingStageView {}
         }
         pip_container := View {
@@ -185,9 +179,9 @@ script_mod! {
     }
 
     mod.widgets.CallWindow = Window {
-        window.inner_size: vec2(1120, 720)
+        window.inner_size: vec2(1180, 760)
         window.title: #(crate::i18n::tr("Meetings"))
-        pass +: {clear_color: mod.widgets.RINX_PAGE}
+        pass +: {clear_color: #x0B1120} // theme-content: avoid a flash between stage frames
         body +: { meeting_surface := mod.widgets.MeetSurface {} }
     }
     mod.widgets.CallWindowHost = #(CallWindowHost::register_widget(vm)) {}
@@ -314,7 +308,7 @@ impl CallWindowHostRef {
             let size = if compact {
                 dvec2(320., 200.)
             } else {
-                dvec2(1120., 720.)
+                dvec2(1180., 760.)
             };
             cx.push_unique_platform_op(CxOsOp::RestoreWindow(id));
             cx.push_unique_platform_op(CxOsOp::ResizeWindow(id, size));

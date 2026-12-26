@@ -1,4 +1,13 @@
 {
+  "Desktop": "桌面",
+  " (primary)": "（主显示器）",
+  "Window": "窗口",
+  "Hagency main window": "Hagency 应用主窗口",
+  "Grant Screen Recording permission in macOS System Settings to share your full desktop; sharing Hagency window meanwhile.": "请在系统设置 → 隐私与安全性 → 屏幕录制中授权以共享整个桌面，当前已自动为您共享应用窗口。",
+  "Screen sharing stopped. Check the selected source.": "屏幕共享已停止，请检查所选的共享来源。",
+  "'s Quick Meeting": " 的快速会议",
+  "Meeting ID:": "会议号：",
+  "The host has ended the meeting.": "主持人已结束会议。",
   "Meetings": "会议",
   "Meeting unavailable. Check the meeting number and connection.": "无法打开会议，请检查会议号和网络连接。",
   "Waiting for the host to admit you": "等待主持人允许入会",

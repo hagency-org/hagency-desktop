@@ -1,6 +1,8 @@
 //! Account-scoped meeting workflow. Native callbacks and HTTP tasks never
 //! borrow widgets. Only the UI event loop changes the meeting surface.
+pub use super::desktop_screen_capture::{NativeCaptureTarget, TargetKind, screen_share_sources};
 use super::{
+    desktop_screen_capture,
     call_window::{self, CallWindowAction, CallWindowHostRef, CallWindowHostWidgetRefExt},
     navigation_tab_bar::{NavigationBarAction, SelectedTab},
     room_call_banner::{DEFAULT_FALLBACK_CALL_BASE, read_room_msc3401_state},
@@ -130,6 +132,13 @@ fn host(ui: &WidgetRef, cx: &mut Cx) -> CallWindowHostRef {
 }
 fn notice(message: &'static str, kind: PopupKind) {
     enqueue_popup_notification(tr(message), kind, Some(5.));
+}
+#[cfg(target_os = "macos")]
+pub(super) fn screen_permission_notice() {
+    notice(
+        "Grant Screen Recording permission in macOS System Settings to share your full desktop; sharing Hagency window meanwhile.",
+        PopupKind::Warning,
+    );
 }
 fn failed() {
     notice(
@@ -309,7 +318,7 @@ fn share(cx: &mut Cx, meeting: &MeetingInfo, room_id: Option<OwnedRoomId>) {
 enum Reply {
     Lobby(Intent, String),
     Scheduled(MeetingInfo, bool, Option<OwnedRoomId>),
-    Joined(JoinMeetingOutcome),
+    Joined(JoinMeetingOutcome, Option<Intent>),
     List(String, Vec<MeetingInfo>),
 }
 struct Job {
@@ -369,9 +378,11 @@ struct Create {
     room: Option<OwnedRoomId>,
     share: bool,
     video: bool,
+    direct_join: bool,
 }
 impl Create {
-    fn quick(title: String, pmi: bool, video: bool) -> Self {
+    fn quick(name: &str, pmi: bool, video: bool) -> Self {
+        let title = format!("{name}{}", tr("'s Quick Meeting"));
         Self {
             title,
             pmi,
@@ -381,11 +392,16 @@ impl Create {
             when: None,
             room: None,
             share: false,
+            direct_join: true,
         }
     }
     async fn run(self) -> Result<Reply, String> {
         let client = get_client();
         let base = server(client.as_ref()).await;
+        self.create_at(client.as_ref(), base).await
+    }
+
+    async fn create_at(self, client: Option<&Client>, base: String) -> Result<Reply, String> {
         let api = MeetApiClient::new(&base)?;
         let (start, end) = self
             .when
@@ -399,7 +415,7 @@ impl Create {
             scheduled_start_ms: start,
             scheduled_end_ms: end,
             matrix_room_id: self.room.as_ref().map(ToString::to_string),
-            openid_access_token: openid(client.as_ref(), &base).await.map(|v| v.0),
+            openid_access_token: openid(client, &base).await.map(|v| v.0),
             host_display_name: Some(display_name()),
         };
         // Creation requires a host identity. Retry only an explicit rejection,
@@ -409,7 +425,7 @@ impl Create {
                 if request.openid_access_token.is_some()
                     && ApiFailure::classify(&error) == ApiFailure::Unauthorized =>
             {
-                let (fresh, _) = openid(client.as_ref(), &base).await.ok_or(error)?;
+                let (fresh, _) = openid(client, &base).await.ok_or(error)?;
                 request.openid_access_token = Some(fresh);
                 api.create_meeting(&request).await?
             }
@@ -422,7 +438,12 @@ impl Create {
         intent.base = base;
         intent.video = self.video;
         intent.room = self.room.map(|r| (r, self.title.clone()));
-        Ok(Reply::Lobby(intent, self.title))
+        if self.direct_join {
+            let outcome = join(intent.clone(), display_name()).await?;
+            Ok(Reply::Joined(outcome, Some(intent)))
+        } else {
+            Ok(Reply::Lobby(intent, self.title))
+        }
     }
 }
 
@@ -448,9 +469,19 @@ async fn room_call(
         intent.video = video;
         return preview(intent).await;
     }
-    let mut create = Create::quick(title, false, video);
-    create.room = Some(room);
-    create.run().await
+    Create {
+        title,
+        pmi: false,
+        video,
+        policy: GuestJoinPolicy::PasscodeDirect,
+        pass: None,
+        when: None,
+        room: Some(room),
+        share: false,
+        direct_join: false,
+    }
+    .run()
+    .await
 }
 
 #[derive(Default)]
@@ -462,8 +493,10 @@ pub(crate) struct Coordinator {
     desktop: bool,
     pip: bool,
     connected: bool,
+    direct_stage: bool,
     secure_signaling: bool,
     timer: Timer,
+    agenda_retry: Option<(Timer, String)>,
     rtc: Option<RtcSessionController>,
     media: Devices,
     local: String,
@@ -477,12 +510,58 @@ pub(crate) struct Coordinator {
     title: String,
 }
 
+fn set_passcode_visible(cx: &mut Cx, page: &WidgetRef, visible: bool) {
+    page.widget(cx, ids!(passcode_group))
+        .set_visible(cx, visible);
+    page.widget(cx, ids!(passcode)).set_visible(cx, visible);
+}
+
+fn configure_lobby(cx: &mut Cx, page: &WidgetRef, intent: &Intent, title: &str) {
+    let name = display_name();
+    page.widget(cx, ids!(heading)).set_text(cx, title);
+    page.text_input(cx, ids!(display_name)).set_text(cx, &name);
+    page.text_input(cx, ids!(passcode))
+        .set_text(cx, intent.pass.as_deref().unwrap_or(""));
+    set_passcode_visible(cx, page, intent.token.is_none());
+    let badge = page.widget(cx, ids!(meeting_code_badge));
+    if !badge.is_empty() {
+        let formatted = MeetingCode::parse(&intent.code).map(|code| code.formatted());
+        badge.set_visible(cx, formatted.is_ok());
+        if let Ok(code) = formatted {
+            let prefix = tr("Meeting ID:");
+            let gap = if prefix.ends_with('：') { "" } else { " " };
+            badge.set_text(cx, &format!("{prefix}{gap}{code}"));
+        }
+    }
+    if let Some(mut lobby) = page
+        .widget(cx, ids!(lobby))
+        .borrow_mut::<PreJoinLobbyView>()
+    {
+        lobby.set_display_name(cx, &name);
+        lobby.set_devices_enabled(cx, false, intent.video);
+    }
+}
+
+fn end_message(reason: &str) -> &'static str {
+    match reason {
+        "ended_by_host" | "host_ended" => "The host has ended the meeting.",
+        _ => "Meeting ended",
+    }
+}
+
 impl Coordinator {
     fn refresh(&mut self, cx: &mut Cx, ui: &WidgetRef, state: &AppState) {
         self.needs_hub = true;
         self.hub(cx, ui, state);
-        self.list = Some(Job::spawn(async {
-            let base = server(get_client().as_ref()).await;
+        self.reload_agenda(None);
+    }
+
+    fn reload_agenda(&mut self, base: Option<String>) {
+        self.list = Some(Job::spawn(async move {
+            let base = match base {
+                Some(base) => base,
+                None => server(get_client().as_ref()).await,
+            };
             let items = MeetApiClient::new(&base)?.list_meetings().await?;
             Ok(Reply::List(base, items))
         }));
@@ -522,7 +601,14 @@ impl Coordinator {
         }
     }
 
-    fn open(&mut self, cx: &mut Cx, ui: &WidgetRef, intent: Intent, title: String) {
+    fn open(
+        &mut self,
+        cx: &mut Cx,
+        ui: &WidgetRef,
+        intent: Intent,
+        title: String,
+        direct_stage: bool,
+    ) {
         let desktop = DESKTOP.then(|| host(ui, cx).open(cx)).flatten();
         self.desktop = desktop.is_some();
         let page = desktop.unwrap_or_else(|| {
@@ -540,22 +626,26 @@ impl Coordinator {
             page
         });
         self.title = title;
-        page.label(cx, ids!(heading)).set_text(cx, &self.title);
-        page.text_input(cx, ids!(display_name))
-            .set_text(cx, &display_name());
-        page.text_input(cx, ids!(passcode))
-            .set_text(cx, intent.pass.as_deref().unwrap_or(""));
-        page.widget(cx, ids!(passcode))
-            .set_visible(cx, intent.token.is_none());
+        self.direct_stage = direct_stage;
+        page.widget(cx, ids!(preparation))
+            .set_visible(cx, !direct_stage);
+        page.widget(cx, ids!(stage_container))
+            .set_visible(cx, direct_stage);
+        page.widget(cx, ids!(pip_container)).set_visible(cx, false);
+        if direct_stage {
+            if let Some(info) = &intent.created
+                && let Some(mut stage) = page
+                    .widget(cx, ids!(stage))
+                    .borrow_mut::<MeetingStageView>()
+            {
+                stage.set_meeting(cx, info.clone());
+                stage.set_media(cx, false, intent.video, false);
+            }
+        } else {
+            configure_lobby(cx, &page, &intent, &self.title);
+        }
         self.media.open(cx, ui);
         self.media.update(cx, false, intent.video, false);
-        if let Some(mut lobby) = page
-            .widget(cx, ids!(lobby))
-            .borrow_mut::<PreJoinLobbyView>()
-        {
-            lobby.set_display_name(cx, &display_name());
-            lobby.set_devices_enabled(cx, false, intent.video);
-        }
         self.started = Some(Instant::now());
         self.intent = Some(intent);
         self.surface = Some(page);
@@ -568,12 +658,13 @@ impl Coordinator {
             return;
         };
         self.pip = pip;
+        let show_stage = self.connected || self.direct_stage;
         page.widget(cx, ids!(preparation))
-            .set_visible(cx, !self.connected);
+            .set_visible(cx, !show_stage);
         page.widget(cx, ids!(stage_container))
-            .set_visible(cx, self.connected && !pip);
+            .set_visible(cx, show_stage && !pip);
         page.widget(cx, ids!(pip_container))
-            .set_visible(cx, self.connected && pip);
+            .set_visible(cx, show_stage && pip);
         if let Some(mut mini) = page
             .widget(cx, ids!(meeting_pip))
             .borrow_mut::<MeetingMiniPipView>()
@@ -587,7 +678,23 @@ impl Coordinator {
         page.redraw(cx);
     }
 
+    fn leave(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        if self.surface.is_none() {
+            return;
+        }
+        let base = self.intent.as_ref().map(|i| i.base.clone());
+        self.close(cx, ui);
+        if let Some(base) = base {
+            self.reload_agenda(Some(base.clone()));
+            // Last-peer removal can lag behind closing the WebSocket.
+            self.agenda_retry = Some((cx.start_timeout(0.35), base));
+        }
+    }
+
     pub(crate) fn close(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        if let Some((timer, _)) = self.agenda_retry.take() {
+            cx.stop_timer(timer);
+        }
         self.job = None;
         self.list = None;
         self.needs_hub = false;
@@ -610,6 +717,7 @@ impl Coordinator {
             overlay.set_visible(cx, false);
         }
         self.connected = false;
+        self.direct_stage = false;
         self.pip = false;
         self.local.clear();
         self.intent = None;
@@ -666,6 +774,16 @@ impl Coordinator {
         state: &AppState,
         actions: &Actions,
     ) {
+        if !self.connected
+            && !self.direct_stage
+            && let Some(page) = &self.surface
+            && let Some(name) = page.text_input(cx, ids!(display_name)).changed(actions)
+            && let Some(mut lobby) = page
+                .widget(cx, ids!(lobby))
+                .borrow_mut::<PreJoinLobbyView>()
+        {
+            lobby.set_display_name(cx, name.trim());
+        }
         let active_room = || state.selected_room.as_ref().map(|r| r.room_id().clone());
         for action in actions {
             if let Some(NavigationBarAction::TabSelected(SelectedTab::Meetings)) =
@@ -689,7 +807,7 @@ impl Coordinator {
             }
             if let Some(action) = action.downcast_ref::<CallWindowAction>() {
                 match action {
-                    CallWindowAction::HangUp => self.close(cx, ui),
+                    CallWindowAction::HangUp => self.leave(cx, ui),
                     CallWindowAction::Focus => self.compact(cx, ui, false),
                     CallWindowAction::Join {
                         room_id,
@@ -720,7 +838,7 @@ impl Coordinator {
                     with_video,
                 } if self.surface.is_none() && self.job.is_none() => {
                     self.job = Some(Job::spawn(
-                        Create::quick(tr("Meetings").to_owned(), use_pmi, with_video).run(),
+                        Create::quick(&display_name(), use_pmi, with_video).run(),
                     ));
                 }
                 Schedule {
@@ -747,6 +865,7 @@ impl Coordinator {
                         when: Some((start_ms, duration_minutes)),
                         room,
                         share: share_to_matrix,
+                        direct_join: false,
                         video: false,
                     };
                     self.job = Some(Job::spawn(request.run()));
@@ -776,18 +895,30 @@ impl Coordinator {
                     else {
                         continue;
                     };
-                    let name = page.text_input(cx, ids!(display_name)).text();
+                    // Older lobby widgets supply neither editable field. Keep
+                    // the account name and any credentials from the invitation.
+                    let input = page.widget(cx, ids!(display_name));
+                    let name = if input.is_empty() {
+                        display_name()
+                    } else {
+                        input.text().trim().to_owned()
+                    };
                     if name.trim().is_empty() {
                         failed();
                         continue;
                     }
-                    let pass = page.text_input(cx, ids!(passcode)).text();
-                    intent.pass = (!pass.trim().is_empty()).then(|| pass.trim().to_owned());
+                    let field = page.widget(cx, ids!(passcode));
+                    if !field.is_empty() && field.visible() {
+                        let pass = field.text();
+                        intent.pass = (!pass.trim().is_empty()).then(|| pass.trim().to_owned());
+                    }
                     self.media.update(cx, microphone, camera, false);
                     page.label(cx, ids!(heading))
                         .set_text(cx, tr("Joining meeting…"));
                     self.job = Some(Job::spawn(async move {
-                        join(intent, name).await.map(Reply::Joined)
+                        join(intent, name)
+                            .await
+                            .map(|result| Reply::Joined(result, Option::None))
                     }));
                 }
                 CancelPreJoin => self.close(cx, ui),
@@ -815,10 +946,14 @@ impl Coordinator {
                             }),
                     );
                 }
-                LeaveOrEndMeeting { end_for_all: true } => self.send(Signal::HostControl {
-                    command: Control::EndMeetingForAll,
-                }),
-                LeaveOrEndMeeting { end_for_all: false } => self.close(cx, ui),
+                // Keep the authenticated socket alive until MeetingEnded is
+                // delivered. Dropping the controller here can cancel the send.
+                LeaveOrEndMeeting { end_for_all: true } if self.connected => {
+                    self.send(Signal::HostControl {
+                        command: Control::EndMeetingForAll,
+                    })
+                }
+                LeaveOrEndMeeting { .. } => self.leave(cx, ui),
                 HostControl(command) => self.send(Signal::HostControl { command }),
                 SendChat(text) => self.send(Signal::ChatMessage { text }),
                 SetMicrophone(_) | SetCamera(_) | SetScreenSharing(_) | FlipCamera
@@ -837,6 +972,12 @@ impl Coordinator {
         if matches!(event, Event::Shutdown) {
             self.close(cx, ui);
             return;
+        }
+        if let Some((timer, _)) = &self.agenda_retry
+            && timer.is_event(event).is_some()
+            && let Some((_, base)) = self.agenda_retry.take()
+        {
+            self.reload_agenda(Some(base));
         }
         self.media.event(cx, event);
         if let Event::Clipboard(response) = event
@@ -892,7 +1033,7 @@ impl Coordinator {
                 .flatten()
             {
                 match result {
-                    Ok(Reply::Lobby(intent, title)) => self.open(cx, ui, intent, title),
+                    Ok(Reply::Lobby(intent, title)) => self.open(cx, ui, intent, title, false),
                     Ok(Reply::Scheduled(info, send, room)) => {
                         if send {
                             share(cx, &info, room);
@@ -910,7 +1051,21 @@ impl Coordinator {
                             hub.set_meetings(cx, meetings);
                         }
                     }
-                    Ok(Reply::Joined(join)) => {
+                    Ok(Reply::Joined(join, quick)) => {
+                        if let Some(intent) = quick {
+                            let title = intent
+                                .created
+                                .as_ref()
+                                .map(|info| info.title.clone())
+                                .unwrap_or_default();
+                            self.open(
+                                cx,
+                                ui,
+                                intent,
+                                title,
+                                matches!(&join, JoinMeetingOutcome::Joined { .. }),
+                            );
+                        }
                         self.secure_signaling = match &join {
                             JoinMeetingOutcome::Waiting { ws_url, .. }
                             | JoinMeetingOutcome::Joined { ws_url, .. } => {
@@ -919,7 +1074,10 @@ impl Coordinator {
                         };
                         match RtcSessionController::start(join, self.media.bridge.clone(), None) {
                             Ok(rtc) => self.rtc = Some(rtc),
-                            Err(_) => failed(),
+                            Err(_) => {
+                                failed();
+                                self.leave(cx, ui);
+                            }
                         }
                     }
                     Err(error) => {
@@ -933,7 +1091,7 @@ impl Coordinator {
                                 if let Some(intent) = &mut self.intent {
                                     intent.token = None;
                                 }
-                                page.widget(cx, ids!(passcode)).set_visible(cx, true);
+                                set_passcode_visible(cx, page, true);
                                 page.text_input(cx, ids!(passcode)).set_text(cx, "");
                                 page.label(cx, ids!(heading))
                                     .set_text(cx, tr("Incorrect meeting passcode."));
@@ -964,10 +1122,24 @@ impl Coordinator {
         };
         let stage_ref = page.widget(cx, ids!(stage));
         let mini_ref = page.widget(cx, ids!(meeting_pip));
+        let stream = self.media.capture.as_ref().and_then(|c| c.stream.as_ref());
+        if stream.is_some_and(|s| s.needs_redraw()) {
+            cx.redraw_all();
+        }
+        if stream.is_some_and(|s| s.failed()) {
+            self.media
+                .action(cx, &MeetUiAction::SetScreenSharing(false));
+            self.media_state(cx);
+            notice(
+                "Screen sharing stopped. Check the selected source.",
+                PopupKind::Warning,
+            );
+        }
         if self.media.tick() {
             self.media_state(cx);
         }
         if !self.connected
+            && !self.direct_stage
             && let Some(mut lobby) = page
                 .widget(cx, ids!(lobby))
                 .borrow_mut::<PreJoinLobbyView>()
@@ -1007,8 +1179,7 @@ impl Coordinator {
                     self_participant: me,
                 } => {
                     self.connected = true;
-                    self.media.bridge.audio.clear_mic();
-                    self.media.publishing.store(true, Ordering::Release);
+                    self.media.on_connected(cx, self.intent.as_mut());
                     self.local = me.peer_id.clone();
                     if let Some(intent) = &self.intent {
                         if let Some((id, title)) = &intent.room {
@@ -1042,8 +1213,6 @@ impl Coordinator {
                             );
                             stage.set_supports_camera_flip(cx, !DESKTOP);
                         }
-                        let [mic, camera, _] = self.media.flags;
-                        self.media.update(cx, mic, camera, intent.screen);
                     }
                     self.media_state(cx);
                     self.compact(cx, ui, false);
@@ -1057,11 +1226,8 @@ impl Coordinator {
                         .iter()
                         .map(|p| &p.peer_id)
                         .ne(peers.iter().map(|p| &p.peer_id));
-                    if self.media.roster_dirty && self.media.flags[2] && DESKTOP {
-                        // Ensure a newly joined viewer sees a static shared window.
-                        cx.redraw_all();
-                    }
                     self.peers = peers;
+                    self.sync_local_level();
                     if let Some(mut stage) = stage_ref.borrow_mut::<MeetingStageView>() {
                         stage.set_participants(cx, self.peers.clone());
                     }
@@ -1086,16 +1252,24 @@ impl Coordinator {
                         lobby.set_microphone_level(cx, level);
                     }
                 }
-                RtcClientEvent::Disconnected { .. } => {
+                // The RTC controller maps ServerSignalMsg::MeetingEnded
+                // to Disconnected and preserves the server reason.
+                RtcClientEvent::Disconnected { reason } => {
                     if self.connected {
-                        notice("Meeting ended", PopupKind::Info);
+                        notice(end_message(&reason), PopupKind::Info);
                     } else {
                         failed();
                     }
-                    self.close(cx, ui);
+                    self.leave(cx, ui);
                     return;
                 }
             }
+        }
+        if self.connected
+            && self.sync_local_level()
+            && let Some(mut stage) = stage_ref.borrow_mut::<MeetingStageView>()
+        {
+            stage.set_participants(cx, self.peers.clone());
         }
         let Some(rtc) = &self.rtc else {
             return;
@@ -1208,6 +1382,23 @@ impl Coordinator {
             self.pending_subscriptions.pop_front();
         }
     }
+    fn sync_local_level(&mut self) -> bool {
+        let Some(peer) = self.peers.iter_mut().find(|p| p.peer_id == self.local) else {
+            return false;
+        };
+        let level =
+            if peer.audio_muted || self.media.mobile_state.is_some_and(|state| state.mic_muted) {
+                0.
+            } else {
+                self.media.level().clamp(0., 1.)
+            };
+        if peer.speaking_level == level {
+            return false;
+        }
+        peer.speaking_level = level;
+        true
+    }
+
     fn speaker(&self) -> Option<&ParticipantSummary> {
         self.peers.iter().max_by(|a, b| {
             let rank = |p: &ParticipantSummary| (p.peer_id != self.local, !p.video_muted);
@@ -1223,9 +1414,7 @@ use makepad_widgets::makepad_platform::{
     video::{CameraFrameOwned, CameraFrameRef, VideoInputsEvent, VideoPixelFormat},
     video_file::{
         VideoStreamDecoder, VideoStreamEncoder, VideoStreamEncoderOptions, StreamVideoCodec,
-        VideoColor, nv12,
     },
-    screen_capture::{ScreenCaptureOptions, add_screen_capture, remove_screen_capture},
 };
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
@@ -1235,53 +1424,13 @@ use std::sync::{
 // Keep OS codec objects on their owning threads. The pinned HAL's generic
 // Cx video_decoder_start_box is a stub. The stream API accepts Annex B and
 // has VideoToolbox, Media Foundation and Linux implementations.
-enum CaptureFrame {
-    Camera(DecodedVideoFrame),
-    Window(u32, u32, u64, Vec<u8>),
-}
-impl CaptureFrame {
-    fn nv12(self) -> Option<DecodedVideoFrame> {
-        match self {
-            Self::Camera(frame) => Some(frame),
-            Self::Window(w, h, time_ns, mut rgba) => {
-                let (width, height) = (w & !1, h & !1);
-                if width == 0 || height == 0 || rgba.len() < w as usize * height as usize * 4 {
-                    return None;
-                }
-                if width != w {
-                    let stride = w as usize * 4;
-                    for y in 1..height as usize {
-                        rgba.copy_within(y * stride..(y + 1) * stride - 4, y * (stride - 4));
-                    }
-                }
-                let mut y_plane = Vec::new();
-                nv12::rgba8_to_nv12(&rgba, width, height, VideoColor::BT709, &mut y_plane);
-                let uv_plane = y_plane.split_off(width as usize * height as usize);
-                Some(DecodedVideoFrame {
-                    width,
-                    height,
-                    pts_us: time_ns / 1000,
-                    peer_id: String::new(),
-                    is_screen_share: true,
-                    y_plane,
-                    uv_plane,
-                    rotation_deg: 0,
-                })
-            }
-        }
-    }
-}
-
 struct Capture {
     active: Arc<AtomicBool>,
-    handle: Option<u64>,
+    stream: Option<desktop_screen_capture::Stream>,
 }
 impl Drop for Capture {
     fn drop(&mut self) {
         self.active.store(false, Ordering::Release);
-        if let Some(handle) = self.handle {
-            remove_screen_capture(handle);
-        }
     }
 }
 impl Capture {
@@ -1289,8 +1438,8 @@ impl Capture {
         bridge: Arc<MediaBridge>,
         publishing: Arc<AtomicBool>,
         screen: bool,
-    ) -> Option<(Self, SyncSender<(CaptureFrame, bool)>)> {
-        let (tx, rx) = sync_channel::<(CaptureFrame, bool)>(2);
+    ) -> Option<(Self, SyncSender<(DecodedVideoFrame, bool)>)> {
+        let (tx, rx) = sync_channel::<(DecodedVideoFrame, bool)>(2);
         let active = Arc::new(AtomicBool::new(true));
         let running = active.clone();
         std::thread::Builder::new()
@@ -1299,13 +1448,10 @@ impl Capture {
                 let mut encoder = None;
                 let mut size = (0, 0);
                 let mut pixels = Vec::new();
-                while let Ok((source, was_live)) = rx.recv() {
+                while let Ok((frame, was_live)) = rx.recv() {
                     if !running.load(Ordering::Acquire) {
                         break;
                     }
-                    let Some(frame) = source.nv12() else {
-                        continue;
-                    };
                     let pts = frame.pts_us;
                     let live = was_live && publishing.load(Ordering::Acquire);
                     if live {
@@ -1362,31 +1508,29 @@ impl Capture {
         Some((
             Self {
                 active,
-                handle: None,
+                stream: None,
             },
             tx,
         ))
     }
 
-    fn window(id: usize, bridge: Arc<MediaBridge>, publishing: Arc<AtomicBool>) -> Option<Self> {
+    fn screen(
+        target: TargetKind,
+        window_id: Option<usize>,
+        bridge: Arc<MediaBridge>,
+        publishing: Arc<AtomicBool>,
+    ) -> Option<Self> {
         let (mut capture, tx) = Self::start(bridge, publishing.clone(), true)?;
-        let options = ScreenCaptureOptions {
-            window_id: Some(id),
-            max_fps: 10.,
-        };
-        capture.handle = Some(add_screen_capture(options, move |frame| {
-            if frame.window_id == Some(id) && publishing.load(Ordering::Acquire) {
-                let _ = tx.try_send((
-                    CaptureFrame::Window(
-                        frame.width,
-                        frame.height,
-                        frame.time_ns,
-                        frame.rgba.to_vec(),
-                    ),
-                    true,
-                ));
-            }
-        }));
+        capture.stream = Some(desktop_screen_capture::Stream::start(
+            target,
+            window_id,
+            capture.active.clone(),
+            move |frame| {
+                if publishing.load(Ordering::Acquire) {
+                    let _ = tx.try_send((frame, true));
+                }
+            },
+        )?);
         Some(capture)
     }
 }
@@ -1448,6 +1592,7 @@ struct Devices {
     bridge: Arc<MediaBridge>,
     publishing: Arc<AtomicBool>,
     window_id: Option<usize>,
+    selected_source: Option<TargetKind>,
     camera_capture: Option<Capture>,
     capture: Option<Capture>,
     decode: Option<SyncSender<VideoAccessUnit>>,
@@ -1719,7 +1864,7 @@ impl Devices {
         cx.camera_frame_input(0, move |frame| {
             let live = publishing.load(Ordering::Acquire);
             if let Some(frame) = frame_nv12(frame, String::new(), false) {
-                let _ = tx.try_send((CaptureFrame::Camera(frame), live));
+                let _ = tx.try_send((frame, live));
             }
         });
         cx.use_video_input(&[(input_id, format_id)]);
@@ -1743,9 +1888,16 @@ impl Devices {
         }
         if DESKTOP && prev[2] != flags[2] {
             self.capture = if flags[2] {
-                if let Some(capture) = self.window_id.and_then(|id| {
-                    Capture::window(id, self.bridge.clone(), self.publishing.clone())
-                }) {
+                let target = self
+                    .selected_source
+                    .take()
+                    .unwrap_or_else(desktop_screen_capture::default_target);
+                if let Some(capture) = Capture::screen(
+                    target,
+                    self.window_id,
+                    self.bridge.clone(),
+                    self.publishing.clone(),
+                ) {
                     cx.redraw_all();
                     Some(capture)
                 } else {
@@ -1769,6 +1921,35 @@ impl Devices {
             }
         }
     }
+    fn on_connected(&mut self, cx: &mut Cx, intent: Option<&mut Intent>) {
+        self.bridge.audio.clear_mic();
+        self.publishing.store(true, Ordering::Release);
+        // Consume the hub's one-time request. A reconnect after the user
+        // stops sharing must not restart desktop capture.
+        if intent.is_some_and(|intent| std::mem::take(&mut intent.screen)) {
+            self.start_screen_share(cx, None);
+        }
+    }
+
+    // The source picker can pass an ID from screen_share_sources. An expired
+    // window selection must never silently widen to the primary display.
+    fn start_screen_share(&mut self, cx: &mut Cx, source_id: Option<&str>) {
+        let [mic, camera, sharing] = self.flags;
+        if let Some(id) = source_id.filter(|_| DESKTOP) {
+            let Some(target) = screen_share_sources().into_iter().find(|s| s.id == id) else {
+                notice(
+                    "Screen sharing stopped. Check the selected source.",
+                    PopupKind::Warning,
+                );
+                return;
+            };
+            if sharing {
+                self.update(cx, mic, camera, false);
+            }
+            self.selected_source = Some(target.kind);
+        }
+        self.update(cx, mic, camera, true);
+    }
     fn action(&mut self, cx: &mut Cx, action: &MeetUiAction) {
         // A native prompt may have been denied since the last UI request.
         // Let an explicit retry reach the permission queue again.
@@ -1784,7 +1965,8 @@ impl Devices {
         match action {
             MeetUiAction::SetCamera(value) => self.update(cx, mic, *value, screen),
             MeetUiAction::SetMicrophone(value) => self.update(cx, *value, camera, screen),
-            MeetUiAction::SetScreenSharing(value) => self.update(cx, mic, camera, *value),
+            MeetUiAction::SetScreenSharing(true) => self.start_screen_share(cx, None),
+            MeetUiAction::SetScreenSharing(false) => self.update(cx, mic, camera, false),
             MeetUiAction::FlipCamera => {
                 let _ = self.backend().flip_camera();
             }
@@ -2036,9 +2218,12 @@ mod tests {
             if let Some((head, body)) = raw.split_once("\r\n\r\n")
                 && let Ok(json) = serde_json::from_str::<serde_json::Value>(body)
             {
-                assert!(
-                    head.starts_with(&format!("POST /api/v1/meetings/{}/{route} ", code.digits()))
-                );
+                let path = if route.is_empty() {
+                    "/api/v1/meetings".to_owned()
+                } else {
+                    format!("/api/v1/meetings/{}/{route}", code.digits())
+                };
+                assert!(head.starts_with(&format!("POST {path} ")));
                 assert!(!head.to_lowercase().contains("authorization:"));
                 break json;
             }
@@ -2051,6 +2236,111 @@ mod tests {
         socket.write_all(headers.as_bytes()).await.unwrap();
         socket.write_all(reply.as_bytes()).await.unwrap();
         body
+    }
+
+    fn participant(id: &str) -> ParticipantSummary {
+        ParticipantSummary {
+            peer_id: id.into(),
+            user_id: None,
+            display_name: id.into(),
+            avatar_url: None,
+            role: ParticipantRole::Host,
+            audio_muted: false,
+            video_muted: false,
+            screen_sharing: false,
+            hand_raised: false,
+            speaking_level: 0.15,
+        }
+    }
+
+    #[test]
+    fn local_meter_follows_capture_and_clears_on_mute_without_changing_remote_levels() {
+        let mut c = Coordinator {
+            local: "self".into(),
+            peers: vec![participant("remote"), participant("self")],
+            ..Default::default()
+        };
+        c.media.flags[0] = true;
+        c.media
+            .mic_level
+            .store(0.61_f32.to_bits(), Ordering::Relaxed);
+        assert!(c.sync_local_level());
+        assert_eq!(c.peers[1].speaking_level, 0.61);
+        assert!(!c.sync_local_level());
+        c.peers[1].audio_muted = true;
+        assert!(c.sync_local_level());
+        assert_eq!(c.peers[1].speaking_level, 0.);
+        assert_eq!(c.peers[0].speaking_level, 0.15);
+    }
+
+    #[test]
+    fn lobby_badge_credentials_and_end_notice_follow_the_locale() {
+        use crate::i18n::{Language, set_language};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let page = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm,{mod.widgets.View{
+                heading := mod.widgets.Label {}
+                meeting_code_badge := mod.widgets.Label {visible:false}
+                display_name := mod.widgets.TextInput {}
+                passcode_group := mod.widgets.View {passcode := mod.widgets.TextInput {}}
+            }});
+            WidgetRef::script_from_value(vm, value)
+        });
+        let code = MeetingCode::from_prefix8("12345678").unwrap();
+        let mut intent = Intent {
+            code: code.digits().into(),
+            token: Some("signed".into()),
+            ..Default::default()
+        };
+        configure_lobby(&mut cx, &page, &intent, "Sync");
+        let badge = page.widget(&cx, ids!(meeting_code_badge));
+        assert!(badge.visible());
+        assert_eq!(badge.text(), format!("Meeting ID: {code}"));
+        assert!(!page.widget(&cx, ids!(passcode_group)).visible());
+        assert!(!page.widget(&cx, ids!(passcode)).visible());
+        assert_eq!(end_message("host_ended"), end_message("ended_by_host"));
+        assert_eq!(end_message("closed"), "Meeting ended");
+        set_language(&mut cx, Language::Chinese).unwrap();
+        intent.token = None;
+        configure_lobby(&mut cx, &page, &intent, "Sync");
+        assert_eq!(badge.text(), format!("会议号：{code}"));
+        assert!(page.widget(&cx, ids!(passcode_group)).visible());
+        assert!(page.widget(&cx, ids!(passcode)).visible());
+        assert_eq!(Create::quick("Lin", false, false).title, "Lin 的快速会议");
+        assert_eq!(tr(end_message("ended_by_host")), "主持人已结束会议。");
+        set_language(&mut cx, Language::English).unwrap();
+    }
+
+    #[tokio::test]
+    async fn quick_meeting_creates_and_joins_in_one_job_with_invitation_and_camera_choice() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let code = MeetingCode::from_prefix8("12345678").unwrap();
+        let server = tokio::spawn(async move {
+            let info = serde_json::json!({
+                "meeting_id":"m","meeting_code":code.digits(),"formatted_code":code.formatted(),
+                "title":"Lin's Quick Meeting","host_user_id":"@lin:example.org","host_display_name":"Lin",
+                "status":"live","guest_join_policy":"passcode_direct","locked":false,
+                "guest_screen_share_allowed":false,"has_passcode":true,"pwd_token":"signed",
+                "join_url":"https://meet.example.org","deep_link_url":"hagency://meet","participant_count":0
+            });
+            let request = join_reply(&listener, &code, "", "200 OK", info.clone()).await;
+            assert_eq!(request["title"], "Lin's Quick Meeting");
+            let reply = serde_json::json!({"state":"joined","session_ticket":"ticket","ws_url":"ws://127.0.0.1/ws","ice_servers":[],"meeting":info,"self_participant":participant("self")});
+            let body = join_reply(&listener, &code, "join-guest", "200 OK", reply).await;
+            assert_eq!(body["pwd_token"], "signed");
+        });
+        let reply = Create::quick("Lin", false, true)
+            .create_at(None, base)
+            .await
+            .unwrap();
+        let Reply::Joined(JoinMeetingOutcome::Joined { .. }, Some(intent)) = reply else {
+            panic!("expected direct join");
+        };
+        assert!(intent.video && intent.created.is_some());
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -2165,11 +2455,58 @@ mod tests {
         }
     }
 
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    #[test]
+    fn hub_share_starts_on_connect_and_stays_off_after_stop_and_reconnect() {
+        use makepad_widgets::makepad_platform::screen_capture::deliver_capture_frame;
+        use std::time::Duration;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut media = Devices {
+            // Exercise the app-only path without accessing a real screen.
+            window_id: Some(789124),
+            selected_source: Some(TargetKind::AppWindow),
+            ..Default::default()
+        };
+        media.desktop = Some(Arc::new(hagency_rtc::desktop::DesktopMediaBackend::new(
+            media.bridge.clone(),
+        )));
+        let mut intent = Intent {
+            screen: true,
+            ..Default::default()
+        };
+        assert!(!media.flags[2]);
+        media.on_connected(&mut cx, Some(&mut intent));
+        assert!(media.flags[2] && media.publishing.load(Ordering::Acquire));
+        assert!(media.desktop.as_ref().unwrap().capture_state()[2]);
+        deliver_capture_frame(media.window_id, 128, 96, &vec![255; 128 * 96 * 4]);
+        let start = Instant::now();
+        let preview = loop {
+            if let Some(frame) = media.bridge.pop_frame() {
+                break frame;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(4),
+                "no shared preview"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(preview.is_screen_share && preview.valid_nv12());
+        media.action(&mut cx, &MeetUiAction::SetScreenSharing(false));
+        assert!(!media.flags[2] && media.capture.is_none());
+        assert!(!intent.screen);
+        media.on_connected(&mut cx, Some(&mut intent));
+        assert!(!media.flags[2]);
+    }
+
     #[test]
     fn window_share_crops_odd_edges_without_mixing_rows() {
         let mut rgba = vec![0; 3 * 3 * 4];
         rgba[12..20].fill(255);
-        let frame = CaptureFrame::Window(3, 3, 4000, rgba).nv12().unwrap();
+        let frame = desktop_screen_capture::to_nv12(&rgba, 3, 3, 12, [0, 1, 2], 4).unwrap();
         assert!(frame.valid_nv12() && frame.is_screen_share);
         assert_eq!((frame.width, frame.height, frame.pts_us), (2, 2, 4));
         assert!(frame.y_plane[0] < frame.y_plane[2]);
