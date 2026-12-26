@@ -87,7 +87,7 @@ use crate::{
     },
     sliding_sync::{BackwardsPaginateUntilEventRequest, MatrixRequest, PaginationDirection, TimelineEndpoints, TimelineKind, TimelineRequestSender, UserPowerLevels, submit_async_request, take_timeline_endpoints, TimelineEndpointsRecreated}, utils::{self, MEDIA_THUMBNAIL_FORMAT, RoomNameId, unix_time_millis_to_datetime}
 };
-use crate::home::event_reaction_list::ReactionListWidgetRefExt;
+use crate::home::event_reaction_list::{ReactionListRef, ReactionListWidgetExt, ReactionListWidgetRefExt};
 use crate::home::room_read_receipt::AvatarRowWidgetRefExt;
 use crate::home::failed_send_banner::{BlockedSend, FailedSendBannerWidgetExt};
 use crate::home::send_status_indicator::{self, SendStatusIndicatorAction, SendStatusIndicatorRef, SendStatusIndicatorWidgetExt};
@@ -154,10 +154,10 @@ script_mod! {
 
     mod.widgets.REACTION_TEXT_COLOR = mod.widgets.RINX_ACCENT
 
-    mod.widgets.COLOR_THREAD_SUMMARY_BG = mod.widgets.RINX_FIELD
+    mod.widgets.COLOR_THREAD_SUMMARY_BG = mod.widgets.RINX_SURFACE
     mod.widgets.COLOR_THREAD_SUMMARY_BG_HOVER = mod.widgets.RINX_HOVER
     mod.widgets.COLOR_THREAD_SUMMARY_BORDER = mod.widgets.RINX_BORDER
-    mod.widgets.COLOR_THREAD_SUMMARY_REPLY_COUNT = mod.widgets.RINX_MUTED
+    mod.widgets.COLOR_THREAD_SUMMARY_REPLY_COUNT = mod.widgets.RINX_ACCENT
 
     // An empty view that takes up no space in the portal list.
     mod.widgets.Empty = View { }
@@ -250,49 +250,88 @@ script_mod! {
         }
     }
 
-    // Preserve the reply card; stack its metadata to leave more horizontal
-    // room for the two-line latest-reply preview.
+    // Compact single-line inline pill for a message's thread reply count and latest reply preview.
     mod.widgets.ThreadRootSummary = RoundedView {
         visible: false
-        width: Fill
-        height: Fit
-        flow: Right
+        width: Fit
+        height: (22.0 * mod.widgets.RINX_TEXT_SCALE)
+        flow: Flow.Right{wrap: false, row_align: RowAlign.Top}
         align: Align{x: 0.0, y: 0.5}
-        spacing: 8
-        margin: Inset{top: 5}
-        padding: 12
+        spacing: 4.5
+        margin: Inset{top: 3.0}
+        padding: Inset{left: 8.0, right: 7.0, top: 0.0, bottom: 0.0}
         cursor: MouseCursor.Hand
         show_bg: true
         draw_bg +: {
             color: mod.widgets.COLOR_THREAD_SUMMARY_BG
-            border_radius: 4
-            border_size: 1.5
+            border_radius: mod.widgets.RINX_RADIUS_SM
+            border_size: 1.0
             border_color: mod.widgets.COLOR_THREAD_SUMMARY_BORDER
         }
-        View {
-            width: Fit height: Fit
-            flow: Down spacing: 2
-            align: Align{x: 0.5}
-            Icon {
-                width: 25 height: 25
-                draw_icon +: {
-                    svg: crate_resource("self://resources/icons/double_chat.svg")
-                    color: mod.widgets.COLOR_THREAD_SUMMARY_REPLY_COUNT
-                }
-                icon_walk: Walk{width: 25 height: 25}
+        Icon {
+            width: (13.0 * mod.widgets.RINX_TEXT_SCALE)
+            height: (13.0 * mod.widgets.RINX_TEXT_SCALE)
+            draw_icon +: {
+                svg: crate_resource("self://resources/icons/double_chat.svg")
+                color: mod.widgets.COLOR_THREAD_SUMMARY_REPLY_COUNT
             }
-            thread_summary_count := Label {
-                width: Fit padding: 0
-                draw_text +: {
-                    text_style: USERNAME_TEXT_STYLE {font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}
-                    color: mod.widgets.COLOR_THREAD_SUMMARY_REPLY_COUNT
-                }
-                text: ""
+            icon_walk: Walk{
+                width: (13.0 * mod.widgets.RINX_TEXT_SCALE)
+                height: (13.0 * mod.widgets.RINX_TEXT_SCALE)
             }
         }
-        thread_summary_latest := MessageHtml {
-            max_lines: 2
+        thread_summary_count := Label {
+            width: Fit
+            height: Fit
+            padding: 0
+            margin: 0
+            flow: Flow.Right{wrap: false}
+            draw_text +: {
+                ink_centered: false
+                text_style: USERNAME_TEXT_STYLE {font_size: (9.5 * mod.widgets.RINX_TEXT_SCALE)}
+                color: mod.widgets.COLOR_THREAD_SUMMARY_REPLY_COUNT
+            }
+            text: ""
+        }
+        thread_summary_sep := Label {
+            width: Fit
+            height: Fit
+            padding: 0
+            margin: 0
+            flow: Flow.Right{wrap: false}
+            draw_text +: {
+                ink_centered: false
+                text_style: SMALL_STATE_TEXT_STYLE {font_size: (9.5 * mod.widgets.RINX_TEXT_SCALE)}
+                color: mod.widgets.RINX_MUTED
+            }
+            text: "·"
+        }
+        thread_summary_latest := Label {
+            width: Fit{max: FitBound.Abs(220.0)}
+            height: Fit
+            padding: 0
+            margin: 0
+            max_lines: 1
+            flow: Flow.Right{wrap: false}
             text_overflow: Ellipsis
+            draw_text +: {
+                ink_centered: false
+                text_style: SMALL_STATE_TEXT_STYLE {font_size: (9.5 * mod.widgets.RINX_TEXT_SCALE)}
+                color: mod.widgets.RINX_MUTED
+            }
+            text: ""
+        }
+        Icon {
+            width: (10.0 * mod.widgets.RINX_TEXT_SCALE)
+            height: (10.0 * mod.widgets.RINX_TEXT_SCALE)
+            draw_icon +: {
+                svg: crate_resource("self://resources/icons/chevron_right.svg")
+                color: mod.widgets.RINX_MUTED
+            }
+            icon_walk: Walk{
+                width: (10.0 * mod.widgets.RINX_TEXT_SCALE)
+                height: (10.0 * mod.widgets.RINX_TEXT_SCALE)
+            }
         }
     }
 
@@ -492,13 +531,22 @@ script_mod! {
                 edited_indicator := LazyView { template: EditedIndicator { visible: true } }
                 delivery_status := View {
                     width: Fill,
-                    height: Fit
+                    height: Fit,
                     flow: Right,
-                    reaction_list := mod.widgets.ReactionList { }
+                    align: Align{x: 0.0, y: 0.5},
+                    spacing: 8.0,
+                    View {
+                        width: Fill,
+                        height: Fit,
+                        flow: Flow.Right{wrap: true, row_align: RowAlign.Center},
+                        spacing: 6.0,
+                        wrap_spacing: 4.0,
+                        reaction_list := mod.widgets.ReactionList { }
+                        thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
+                    }
                     avatar_row := mod.widgets.AvatarRow {}
                     send_status_indicator := mod.widgets.SendStatusIndicator {}
                 }
-                thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true width: Fill{max: mod.widgets.RINX_READING_WIDTH} } }
             }
         }
     }
@@ -559,13 +607,22 @@ script_mod! {
                 edited_indicator := LazyView { template: EditedIndicator { visible: true } }
                 delivery_status := View {
                     width: Fill,
-                    height: Fit
+                    height: Fit,
                     flow: Right,
-                    reaction_list := mod.widgets.ReactionList { }
+                    align: Align{x: 0.0, y: 0.5},
+                    spacing: 8.0,
+                    View {
+                        width: Fill,
+                        height: Fit,
+                        flow: Flow.Right{wrap: true, row_align: RowAlign.Center},
+                        spacing: 6.0,
+                        wrap_spacing: 4.0,
+                        reaction_list := mod.widgets.ReactionList { }
+                        thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
+                    }
                     avatar_row := mod.widgets.AvatarRow {}
                     send_status_indicator := mod.widgets.SendStatusIndicator {}
                 }
-                thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true width: Fill{max: mod.widgets.RINX_READING_WIDTH} } }
             }
         }
     }
@@ -588,7 +645,7 @@ script_mod! {
         }
         bubble := RoundedView {
             width: Fill height: Fit flow: Down padding: 10
-            draw_bg +: {color: mod.widgets.RINX_INCOMING border_radius: theme.corner_radius}
+            draw_bg +: {color: mod.widgets.RINX_INCOMING border_radius: mod.widgets.RINX_RADIUS_LG}
             message := HtmlOrPlaintext {
                 selectable: true
                 plaintext_view +: {pt_label +: {draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: mod.widgets.MOBILE_MESSAGE_FONT_SIZE}}}}
@@ -614,13 +671,18 @@ script_mod! {
             edited_indicator := LazyView { template: EditedIndicator { visible: true } }
         }
         mobile_reply_preview := LazyView { template: mod.widgets.MobileRepliedToMessage { visible: true } }
-        View {
-            width: Fill height: Fit flow: Right
+        footer_row := View {
+            width: Fit{max: FitBound.Rel{base: Base.Full, factor: 1.0}}
+            height: Fit
+            flow: Flow.Right{wrap: true, row_align: RowAlign.Center}
+            align: Align{y: 0.5}
+            spacing: 6.0
+            wrap_spacing: 4.0
             reaction_list := mod.widgets.ReactionList {}
+            thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
             avatar_row := mod.widgets.AvatarRow {}
             send_status_indicator := mod.widgets.SendStatusIndicator {}
         }
-        thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
     }
     let MobilePlainMessageContent = View {
         width: 250 height: Fit flow: Down spacing: 4
@@ -634,20 +696,25 @@ script_mod! {
         }
         bubble := RoundedView {
             width: Fill height: Fit flow: Down padding: 10
-            draw_bg +: {color: mod.widgets.RINX_INCOMING border_radius: theme.corner_radius}
+            draw_bg +: {color: mod.widgets.RINX_INCOMING border_radius: mod.widgets.RINX_RADIUS_LG}
             message := PlaintextOnly {
                 selectable: true
                 plaintext_view +: {pt_label +: {draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: mod.widgets.MOBILE_MESSAGE_FONT_SIZE}}}}
             }
             edited_indicator := LazyView { template: EditedIndicator { visible: true } }
         }
-        View {
-            width: Fill height: Fit flow: Right
+        footer_row := View {
+            width: Fit{max: FitBound.Rel{base: Base.Full, factor: 1.0}}
+            height: Fit
+            flow: Flow.Right{wrap: true, row_align: RowAlign.Center}
+            align: Align{y: 0.5}
+            spacing: 6.0
+            wrap_spacing: 4.0
             reaction_list := mod.widgets.ReactionList {}
+            thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
             avatar_row := mod.widgets.AvatarRow {}
             send_status_indicator := mod.widgets.SendStatusIndicator {}
         }
-        thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
     }
     mod.widgets.MobilePlainMessage = mod.widgets.MessageBase {
         mobile_bubble: true
@@ -669,6 +736,7 @@ script_mod! {
                 align: Align{x: 1}
                 username_view.visible: false
                 bubble +: {draw_bg.color: mod.widgets.RINX_OUTGOING}
+                footer_row +: {align: Align{x: 1.0, y: 0.5}}
             }
             profile := MobileMessageProfile {}
         }
@@ -693,6 +761,7 @@ script_mod! {
                 align: Align{x: 1}
                 username_view.visible: false
                 bubble +: {draw_bg.color: mod.widgets.RINX_OUTGOING}
+                footer_row +: {align: Align{x: 1.0, y: 0.5}}
             }
             profile := MobileMessageProfile {}
         }
@@ -727,6 +796,7 @@ script_mod! {
                     }
                     link_preview_view +: {font_size: mod.widgets.MESSAGE_FONT_SIZE}
                 }
+                footer_row +: {align: Align{x: 1.0, y: 0.5}}
             }
             profile := OwnMessageProfile {}
         }
@@ -747,6 +817,7 @@ script_mod! {
                         plaintext_view +: {pt_label +: {draw_text +: {text_style: theme.font_regular {font_size: mod.widgets.MESSAGE_FONT_SIZE}}}}
                     }
                 }
+                footer_row +: {align: Align{x: 1.0, y: 0.5}}
             }
             profile := OwnMessageProfile {}
         }
@@ -792,13 +863,18 @@ script_mod! {
         download_section := DownloadSlot {}
         edited_indicator := LazyView { template: EditedIndicator { visible: true } }
         mobile_reply_preview := LazyView { template: mod.widgets.MobileRepliedToMessage { visible: true } }
-        View {
-            width: Fill height: Fit flow: Right
+        footer_row := View {
+            width: Fit{max: FitBound.Rel{base: Base.Full, factor: 1.0}}
+            height: Fit
+            flow: Flow.Right{wrap: true, row_align: RowAlign.Center}
+            align: Align{y: 0.5}
+            spacing: 6.0
+            wrap_spacing: 4.0
             reaction_list := mod.widgets.ReactionList {}
+            thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
             avatar_row := mod.widgets.AvatarRow {}
             send_status_indicator := mod.widgets.SendStatusIndicator {}
         }
-        thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
     }
     mod.widgets.MobileImageMessage = mod.widgets.MessageBase {
         mobile_media: true
@@ -826,6 +902,7 @@ script_mod! {
                         image_view +: { align: Align{x: 1.0} }
                     }
                 }
+                footer_row +: {align: Align{x: 1.0, y: 0.5}}
             }
             profile := MobileMessageProfile {}
         }
@@ -847,6 +924,7 @@ script_mod! {
                         image_view +: { align: Align{x: 1.0} }
                     }
                 }
+                footer_row +: {align: Align{x: 1.0, y: 0.5}}
             }
             profile := OwnMessageProfile {}
         }
@@ -913,13 +991,22 @@ script_mod! {
                 edited_indicator := LazyView { template: EditedIndicator { visible: true } }
                 delivery_status := View {
                     width: Fill,
-                    height: Fit
+                    height: Fit,
                     flow: Right,
-                    reaction_list := mod.widgets.ReactionList { }
+                    align: Align{x: 0.0, y: 0.5},
+                    spacing: 8.0,
+                    View {
+                        width: Fill,
+                        height: Fit,
+                        flow: Flow.Right{wrap: true, row_align: RowAlign.Center},
+                        spacing: 6.0,
+                        wrap_spacing: 4.0,
+                        reaction_list := mod.widgets.ReactionList { }
+                        thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
+                    }
                     avatar_row := mod.widgets.AvatarRow {}
                     send_status_indicator := mod.widgets.SendStatusIndicator {}
                 }
-                thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true width: Fill{max: mod.widgets.RINX_READING_WIDTH} } }
             }
         }
     }
@@ -951,13 +1038,22 @@ script_mod! {
                 edited_indicator := LazyView { template: EditedIndicator { visible: true } }
                 delivery_status := View {
                     width: Fill,
-                    height: Fit
+                    height: Fit,
                     flow: Right,
-                    reaction_list := mod.widgets.ReactionList { }
+                    align: Align{x: 0.0, y: 0.5},
+                    spacing: 8.0,
+                    View {
+                        width: Fill,
+                        height: Fit,
+                        flow: Flow.Right{wrap: true, row_align: RowAlign.Center},
+                        spacing: 6.0,
+                        wrap_spacing: 4.0,
+                        reaction_list := mod.widgets.ReactionList { }
+                        thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
+                    }
                     avatar_row := mod.widgets.AvatarRow {}
                     send_status_indicator := mod.widgets.SendStatusIndicator {}
                 }
-                thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true width: Fill{max: mod.widgets.RINX_READING_WIDTH} } }
             }
         }
     }
@@ -1047,11 +1143,20 @@ script_mod! {
                     width: Fill,
                     height: Fit,
                     flow: Right,
-                    reaction_list := mod.widgets.ReactionList { }
+                    align: Align{x: 0.0, y: 0.5},
+                    spacing: 8.0,
+                    View {
+                        width: Fill,
+                        height: Fit,
+                        flow: Flow.Right{wrap: true, row_align: RowAlign.Center},
+                        spacing: 6.0,
+                        wrap_spacing: 4.0,
+                        reaction_list := mod.widgets.ReactionList { }
+                        thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
+                    }
                     avatar_row := mod.widgets.AvatarRow {}
                     send_status_indicator := mod.widgets.SendStatusIndicator {}
                 }
-                thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true width: Fill{max: mod.widgets.RINX_READING_WIDTH} } }
             }
         }
     }
@@ -1119,11 +1224,20 @@ script_mod! {
                     width: Fill,
                     height: Fit,
                     flow: Right,
-                    reaction_list := mod.widgets.ReactionList { }
+                    align: Align{x: 0.0, y: 0.5},
+                    spacing: 8.0,
+                    View {
+                        width: Fill,
+                        height: Fit,
+                        flow: Flow.Right{wrap: true, row_align: RowAlign.Center},
+                        spacing: 6.0,
+                        wrap_spacing: 4.0,
+                        reaction_list := mod.widgets.ReactionList { }
+                        thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
+                    }
                     avatar_row := mod.widgets.AvatarRow {}
                     send_status_indicator := mod.widgets.SendStatusIndicator {}
                 }
-                thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true width: Fill{max: mod.widgets.RINX_READING_WIDTH} } }
             }
         }
     }
@@ -1135,26 +1249,101 @@ script_mod! {
         width: Fill,
         height: Fit,
         flow: Down,
-        margin: Inset{ top: 4.0, bottom: 4.0 }
+        margin: Inset{ top: 3.0, bottom: 3.0 }
         padding: Inset{ top: 1.0, bottom: 1.0 }
         spacing: 0.0
         cursor: MouseCursor.Default
 
-        system_updates := RinxButton {
+        system_updates_row := View {
             visible: false
             width: Fill
-            height: Fit{min: FitBound.Abs(36.0)}
-            margin: Inset{ left: 12.0, right: 12.0 }
-            padding: Inset{ left: 14.0, right: 14.0, top: 8.0, bottom: 8.0 }
-            spacing: 0.0
-            flow: Flow.Right{wrap: true, row_align: RowAlign.Top}
-            align: Align{x: 0.5, y: 0.5}
-            icon_walk: Walk{width: 0.0, height: 0.0}
-            icon_end_walk: Walk{width: 0.0, height: 0.0}
-            label_walk: Walk{width: Fill, height: Fit}
-            label_align: Align{x: 0.5, y: 0.5}
-            draw_text +: {
-                text_style +: { line_spacing: 1.25 }
+            height: Fit
+            flow: Flow.Right{wrap: false, row_align: RowAlign.Top}
+            align: Align{x: 0.0, y: 0.5}
+            padding: Inset{
+                left: (1.5 * mod.widgets.RINX_GUTTER + 8.5),
+                right: (1.5 * mod.widgets.RINX_GUTTER + 8.5),
+                top: 2.0,
+                bottom: 2.0,
+            }
+            spacing: 8.0
+
+            system_updates_avatars := mod.widgets.AvatarRow {
+                visible: false
+                always_show: true
+                max_visible: 5
+                margin: Inset{ top: 0.0, bottom: 0.0, left: 0.0, right: 2.0 }
+            }
+
+            system_updates_summary := Label {
+                width: Fill
+                height: Fit
+                flow: Flow.Right{wrap: true}
+                margin: 0
+                padding: Inset{ top: 2.0, bottom: 2.0, left: 0.0, right: 0.0 }
+                draw_text +: {
+                    ink_centered: false
+                    text_style: SMALL_STATE_TEXT_STYLE {
+                        font_size: mod.widgets.RINX_META_SIZE,
+                        line_spacing: 1.2,
+                    }
+                    color: mod.widgets.RINX_MUTED
+                }
+                text: ""
+            }
+
+            system_updates_spacer := View {
+                visible: false
+                width: Fill
+                height: 1.0
+            }
+
+            system_updates := mod.widgets.RinxFocusButton {
+                visible: false
+                width: Fit
+                height: Fit
+                min_height: 0
+                grab_key_focus: false
+                margin: Inset{ left: 6.0, right: 0.0, top: 0.0, bottom: 0.0 }
+                padding: Inset{ left: 0.0, right: 0.0, top: 2.0, bottom: 2.0 }
+                spacing: 0.0
+                icon_walk: Walk{width: 0.0, height: 0.0}
+                icon_end_walk: Walk{width: 0.0, height: 0.0}
+                label_walk: Walk{width: Fit, height: Fit}
+                draw_bg +: {
+                    color: #0000
+                    color_focus: #0000
+                    color_hover: #0000
+                    color_down: #0000
+                    color_2: vec4(-1., -1., -1., -1.)
+                    border_size: 0.0
+                    border_radius: 0.0
+                    underline_color: uniform(mod.widgets.RINX_INK)
+                    underline_color_hover: uniform(mod.widgets.RINX_ACCENT)
+                    pixel: fn() {
+                        let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                        let uy = self.rect_size.y - 1.5
+                        sdf.rect(0.0, uy, self.rect_size.x, 1.0)
+                        let line_col = self.underline_color.mix(
+                            self.underline_color_hover,
+                            max(self.hover, self.down)
+                        )
+                        sdf.fill(line_col)
+                        return sdf.result
+                    }
+                }
+                draw_text +: {
+                    ink_centered: false
+                    color: mod.widgets.RINX_INK
+                    color_hover: mod.widgets.RINX_ACCENT
+                    color_down: mod.widgets.RINX_ACCENT
+                    color_focus: mod.widgets.RINX_INK
+                    text_style: theme.font_bold {
+                        font_size: mod.widgets.RINX_META_SIZE,
+                        line_spacing: 1.2,
+                    }
+                }
+                text: #(crate::i18n::tr("expand")) i18n_text: "expand"
             }
         }
 
@@ -1162,22 +1351,28 @@ script_mod! {
             width: Fill,
             height: Fit
             flow: Right,
-            padding: Inset{ left: 7.0, right: 10.0, top: 2.0, bottom: 2.0 }
-            spacing: 5.0
+            align: Align{x: 0.0, y: 0.5}
+            padding: Inset{
+                left: (1.5 * mod.widgets.RINX_GUTTER + 8.5),
+                right: (1.5 * mod.widgets.RINX_GUTTER + 8.5),
+                top: 2.0,
+                bottom: 2.0,
+            }
+            spacing: 6.0
 
             left_container := View {
-                align: Align{x: 0.5, y: 0}
-                width: 70.0,
+                align: Align{x: 0.0, y: 0.5}
+                width: 34.0,
                 height: Fit
 
                 timestamp := Timestamp {
-                    margin: Inset{top: 3}
+                    margin: 0
                 }
             }
 
             avatar := Avatar {
-                width: 19.,
-                height: 19.,
+                width: 18.,
+                height: 18.,
                 margin: 0
 
                 text_view +: {
@@ -1193,8 +1388,8 @@ script_mod! {
             // All other small state events will not show this button.
             invite_user_button := RobrixPositiveIconButton {
                 visible: false
-                margin: Inset{ top: -1.5, left: 2, right: 2}
-                padding: Inset{top: 4, bottom: 4, left: 9, right: 9}
+                margin: Inset{ top: 0.0, left: 2, right: 2}
+                padding: Inset{top: 3, bottom: 3, left: 9, right: 9}
                 draw_bg +: {
                     border_size: 0.75
                 }
@@ -1208,9 +1403,10 @@ script_mod! {
                 width: Fill,
                 height: Fit
                 flow: Flow.Right{wrap: true},
-                margin: Inset{top: 2.5}
+                margin: 0
                 padding: Inset{ top: 0.0, bottom: 0.0, left: 0.0, right: 0.0 }
                 draw_text +: {
+                    ink_centered: false,
                     text_style: SMALL_STATE_TEXT_STYLE {},
                     color: (SMALL_STATE_TEXT_COLOR)
                 }
@@ -1218,7 +1414,7 @@ script_mod! {
             }
 
             avatar_row := mod.widgets.AvatarRow {
-                margin: Inset{ top: 2.0, right: 0.0 }
+                margin: 0
             }
         }
     }
@@ -1226,8 +1422,8 @@ script_mod! {
 
     mod.widgets.MobileStateEvent = mod.widgets.SmallStateEvent {
         padding: Inset{ top: 3.0, bottom: 3.0 }
-        system_updates +: {
-            margin: Inset{ left: 16.0, right: 16.0 }
+        system_updates_row +: {
+            padding: Inset{ left: 16.0, right: 16.0, top: 2.0, bottom: 2.0 }
         }
         body +: {
             flow: Down
@@ -1476,6 +1672,7 @@ script_mod! {
                 width: Fill, height: Fill,
                 flow: Down,
 
+                room_call_banner := mod.widgets.RoomCallBanner {}
                 pinned_messages_bar := mod.widgets.PinnedMessagesBar {}
 
                 // First, display the timeline of all messages/events.
@@ -2686,14 +2883,26 @@ impl Widget for RoomScreen {
                     return false;
                 }
             }
-            if matches!(
-                action.as_widget_action().cast(),
-                RoomInputPopupMenuPollAction::CreatePoll
-            ) {
-                if let Some(room_id) = self.room_id().cloned() {
-                    cx.action(CreatePollModalAction::Open(room_id));
+            match action.as_widget_action().cast() {
+                RoomInputPopupMenuPollAction::CreatePoll => {
+                    if let Some(room_id) = self.room_id().cloned() {
+                        cx.action(CreatePollModalAction::Open(room_id));
+                    }
+                    return false;
                 }
-                return false;
+                RoomInputPopupMenuPollAction::StartCall => {
+                    if let Some(room) = self.room_name_id.as_ref() {
+                        let call_url = call_link::room_call_url_or_default(room.room_id());
+                        cx.action(super::call_window::CallWindowAction::Join {
+                            room_id: room.room_id().clone(),
+                            room_name: room.display().into_owned(),
+                            call_url,
+                            with_video: false,
+                        });
+                    }
+                    return false;
+                }
+                RoomInputPopupMenuPollAction::None => {}
             }
             if let PinnedMessagesBarAction::JumpToEvent { room_id, event_id } =
                 action.as_widget_action().cast()
@@ -2868,9 +3077,18 @@ impl Widget for RoomScreen {
                     }
                     let group_header = system_group.filter(|group| group.range.start == tl_idx)
                         .map(|group| (group.range.len(), group.expanded));
-                    let group_summary_label = system_group
+                    let group_presentation = system_group
                         .filter(|group| group.range.start == tl_idx)
-                        .map(|group| format_system_update_group_label(tl_items, group.range.clone(), group.expanded));
+                        .map(|group| {
+                            build_system_update_group_presentation(
+                                cx,
+                                &tl_state.kind,
+                                tl_items,
+                                group.range.clone(),
+                                group.expanded,
+                            )
+                        });
+                    let group_summary_label = group_presentation.as_ref().map(|(label, _)| label.clone());
 
                     // Determine whether this item's content and profile have been drawn since the last update.
                     // Pass this state to each of the `populate_*` functions so they can attempt to re-use
@@ -3087,11 +3305,15 @@ impl Widget for RoomScreen {
                         }
                     };
 
-                    if let Some(summary) = group_summary_label {
-                        let btn = item.button(cx, ids!(system_updates));
-                        if btn.text() != summary {
-                            btn.set_text(cx, &summary);
-                        }
+                    if let Some((ref summary, ref actors)) = group_presentation {
+                        present_system_update_group_with_actors(
+                            cx,
+                            &item,
+                            Some(&tl_state.kind),
+                            group_header,
+                            Some(summary.as_str()),
+                            actors,
+                        );
                     }
 
                     // Now that we've drawn the item, add its index to the set of drawn items.
@@ -5162,8 +5384,18 @@ impl RoomScreen {
         }
         if !self.view.view(cx, ids!(desktop_chat_header)).visible() { return; }
         let room_id = self.room_name_id.as_ref().map(|r| r.room_id().clone());
+        let room_display = self.room_name_id.as_ref().map(|r| r.display().into_owned());
         if let Event::Actions(actions) = event
-            && call_link::handle_call_button(&self.view.navigation_bar_button(cx, ids!(desktop_call_button)), actions, room_id.as_deref()) { return; }
+            && call_link::handle_call_button(
+                cx,
+                &self.view.navigation_bar_button(cx, ids!(desktop_call_button)),
+                actions,
+                room_id.as_deref(),
+                room_display.as_deref(),
+            )
+        {
+            return;
+        }
         if let Event::Actions(actions) = event
             && self.view.navigation_bar_button(cx, ids!(desktop_chat_info_button)).clicked(actions) {
             self.set_desktop_chat_info_visible(cx, !self.chat_info_requested);
@@ -5353,11 +5585,19 @@ impl RoomScreen {
         self.view.action_room_board(cx, ids!(actions_board)).select(cx,
             if matches!(timeline_kind, TimelineKind::MainRoom { .. }) { Some(room_name_id.room_id().clone()) } else { None });
         if !retrying_same_conversation {
+            use super::room_call_banner::RoomCallBannerWidgetExt;
             let pinned_bar = self.view.pinned_messages_bar(cx, ids!(pinned_messages_bar));
+            let call_banner = self.view.room_call_banner(cx, ids!(room_call_banner));
             if matches!(timeline_kind, TimelineKind::MainRoom { .. }) {
                 pinned_bar.load_for_room(cx, room_name_id.room_id().clone());
+                call_banner.load_for_room(
+                    cx,
+                    room_name_id.clone(),
+                    call_link::room_call_url(Some(room_name_id.room_id())),
+                );
             } else {
                 pinned_bar.clear(cx);
+                call_banner.clear(cx);
             }
         }
         self.view.view(cx, ids!(room_screen_wrapper)).set_visible(cx, true);
@@ -7906,6 +8146,7 @@ fn populate_message_view(
             pinned_events,
             has_html_body,
             timeline_kind.thread_root_event_id().is_some(),
+            agent_reply,
         ),
         should_be_highlighted: event_tl_item.is_highlighted() || has_room_mention,
         selected_text: None,
@@ -9651,12 +9892,49 @@ fn populate_thread_root_summary(
         1 => Cow::Borrowed(crate::i18n::tr("1 reply")),
         n => Cow::Owned(crate::i18n::format("{n} replies", &[("n", (n).to_string())]))
     };
+    let plain_preview = plain_text_from_thread_preview_html(&latest_preview);
+    let has_preview = !plain_preview.is_empty();
     let summary_content = thread_summary_view.content();
-    summary_content.label(cx, ids!(thread_summary_count))
+    summary_content
+        .label(cx, ids!(thread_summary_count))
         .set_text(cx, &replies_count_text);
-    summary_content.html(cx, ids!(thread_summary_latest))
-        .set_text(cx, &latest_preview);
+    summary_content
+        .label(cx, ids!(thread_summary_sep))
+        .set_visible(cx, has_preview);
+    let latest_label = summary_content.label(cx, ids!(thread_summary_latest));
+    latest_label.set_visible(cx, has_preview);
+    latest_label.set_text(cx, &plain_preview);
     fully_drawn
+}
+
+/// Converts a single-line HTML preview snippet (e.g. `<b>sender</b>: message`)
+/// into clean single-line plain text for the compact thread reply pill.
+fn plain_text_from_thread_preview_html(html: &str) -> String {
+    let mut stripped = String::with_capacity(html.len());
+    let mut chars = html.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '<' {
+            let mut tag = String::new();
+            for tc in chars.by_ref() {
+                if tc == '>' {
+                    break;
+                }
+                tag.push(tc);
+            }
+            let tag_name = tag
+                .trim_start_matches('/')
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            if matches!(tag_name, "br" | "br/" | "p" | "div" | "li") {
+                stripped.push(' ');
+            }
+        } else {
+            stripped.push(ch);
+        }
+    }
+    let unescaped = htmlize::unescape(&stripped);
+    unescaped.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Generates a rich HTML text preview of the given `timeline_item_content`
@@ -9866,64 +10144,129 @@ impl SmallStateEventContent for RoomMembershipChange {
     }
 }
 
-fn format_system_update_group_breakdown(
-    joined: usize,
-    left: usize,
-    profile: usize,
-    other: usize,
-) -> String {
-    let mut parts = Vec::new();
-    if joined > 0 {
-        parts.push(crate::i18n::format("{n} joined", &[("n", joined.to_string())]));
+fn format_actor_clause_zh(names: &[String], verb: &str) -> Option<String> {
+    match names {
+        [] => None,
+        [a] => Some(format!("{a} {verb}")),
+        [a, b] => Some(format!("{a} 和 {b} {verb}")),
+        [a, rest @ ..] => Some(format!("{a} 等 {} 人{verb}", 1 + rest.len())),
     }
-    if left > 0 {
-        parts.push(crate::i18n::format("{n} left", &[("n", left.to_string())]));
-    }
-    if profile > 0 {
-        parts.push(crate::i18n::format("{n} profile", &[("n", profile.to_string())]));
-    }
-    if other > 0 {
-        parts.push(crate::i18n::format("{n} settings", &[("n", other.to_string())]));
-    }
-    parts.join(", ")
 }
 
-fn format_system_update_group_label(
+fn format_actor_clause_en(names: &[String], singular: &str, plural: &str) -> Option<String> {
+    match names {
+        [] => None,
+        [a] => Some(format!("{a} {singular}")),
+        [a, _] => Some(format!("{a} and one other {plural}")),
+        [a, rest @ ..] => Some(format!("{a} and {} others {plural}", rest.len())),
+    }
+}
+
+fn push_unique_name(target: &mut Vec<String>, name: String) {
+    if !name.is_empty() && !target.contains(&name) {
+        target.push(name);
+    }
+}
+
+fn resolve_update_actor_name(
+    cx: &mut Cx,
+    timeline_kind: &TimelineKind,
+    event: &EventTimelineItem,
+    user_id: &OwnedUserId,
+) -> String {
+    if event.sender() == user_id
+        && let Some(name) = get_profile_display_name(event)
+        && !name.trim().is_empty()
+    {
+        return name;
+    }
+    crate::profile::user_profile_cache::get_user_display_name_for_room(cx, user_id.clone(), Some(timeline_kind.room_id()), false)
+        .into_option()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| user_id.localpart().to_owned())
+}
+
+fn build_system_update_group_presentation(
+    cx: &mut Cx,
+    timeline_kind: &TimelineKind,
     items: &Vector<Arc<TimelineItem>>,
     range: Range<usize>,
     expanded: bool,
-) -> String {
+) -> (String, Vec<OwnedUserId>) {
     let count = range.len();
     if expanded {
-        return format!(
-            "▾ {}",
-            crate::i18n::format("Hide {count} room updates", &[("count", count.to_string())])
-        );
+        return (String::new(), Vec::new());
     }
-    let (mut joined, mut left, mut profile, mut other) = (0usize, 0usize, 0usize, 0usize);
+    let mut actors: Vec<OwnedUserId> = Vec::new();
+    let mut joined = Vec::new();
+    let mut left = Vec::new();
+    let mut banned = Vec::new();
+    let mut invited = Vec::new();
+    let mut profile = Vec::new();
+    let mut settings_count = 0usize;
+
     for idx in range {
         let Some(event) = items.get(idx).and_then(|item| item.as_event()) else {
             continue;
         };
+        let target_uid = match event.content() {
+            TimelineItemContent::MembershipChange(change) => change.user_id().to_owned(),
+            _ => event.sender().to_owned(),
+        };
+        if !actors.contains(&target_uid) && actors.len() < 12 {
+            actors.push(target_uid.clone());
+        }
+        let actor_name = resolve_update_actor_name(cx, timeline_kind, event, &target_uid);
         match event.content() {
             TimelineItemContent::MembershipChange(change) => match change.content() {
-                StateEventContentChange::Original { content, .. }
-                    if content.membership == MembershipState::Join => joined += 1,
-                StateEventContentChange::Original { content, .. }
-                    if matches!(content.membership, MembershipState::Leave | MembershipState::Ban) => left += 1,
-                _ => other += 1,
+                StateEventContentChange::Original { content, .. } => match content.membership {
+                    MembershipState::Join => push_unique_name(&mut joined, actor_name),
+                    MembershipState::Leave => push_unique_name(&mut left, actor_name),
+                    MembershipState::Ban => push_unique_name(&mut banned, actor_name),
+                    MembershipState::Invite => push_unique_name(&mut invited, actor_name),
+                    _ => settings_count += 1,
+                },
+                _ => settings_count += 1,
             },
-            TimelineItemContent::ProfileChange(_) => profile += 1,
-            _ => other += 1,
+            TimelineItemContent::ProfileChange(_) => push_unique_name(&mut profile, actor_name),
+            _ => settings_count += 1,
         }
     }
-    let breakdown = format_system_update_group_breakdown(joined, left, profile, other);
-    let base = crate::i18n::format("Show {count} room updates", &[("count", count.to_string())]);
-    if breakdown.is_empty() {
-        format!("▸ {base}")
+
+    let zh = crate::i18n::language() == crate::i18n::Language::Chinese;
+    let mut clauses = Vec::new();
+    if zh {
+        if let Some(c) = format_actor_clause_zh(&joined, "加入了房间") { clauses.push(c); }
+        if let Some(c) = format_actor_clause_zh(&invited, "获邀加入") { clauses.push(c); }
+        if let Some(c) = format_actor_clause_zh(&left, "离开了房间") { clauses.push(c); }
+        if let Some(c) = format_actor_clause_zh(&banned, "被封禁") { clauses.push(c); }
+        if let Some(c) = format_actor_clause_zh(&profile, "更新了个人资料") { clauses.push(c); }
+        if settings_count > 0 {
+            clauses.push(format!("变更了 {settings_count} 项房间设置"));
+        }
     } else {
-        format!("▸ {base} ({breakdown})")
+        if let Some(c) = format_actor_clause_en(&joined, "joined", "joined") { clauses.push(c); }
+        if let Some(c) = format_actor_clause_en(&invited, "was invited", "were invited") { clauses.push(c); }
+        if let Some(c) = format_actor_clause_en(&left, "left", "left") { clauses.push(c); }
+        if let Some(c) = format_actor_clause_en(&banned, "was banned", "were banned") { clauses.push(c); }
+        if let Some(c) = format_actor_clause_en(&profile, "updated their profile", "updated their profile") { clauses.push(c); }
+        if settings_count > 0 {
+            clauses.push(if settings_count == 1 {
+                "1 room setting changed".to_owned()
+            } else {
+                format!("{settings_count} room settings changed")
+            });
+        }
     }
+
+    let summary = if clauses.is_empty() {
+        crate::i18n::format("Show {count} room updates", &[("count", count.to_string())])
+    } else if zh {
+        clauses.join("，")
+    } else {
+        clauses.join(", ")
+    };
+    (summary, actors)
 }
 
 /// Creates, populates, and adds a SmallStateEvent liveview widget to the given `PortalList`
@@ -10258,6 +10601,7 @@ struct BubbleLayoutRefs {
     agent_usage: WidgetRef,
     edited_indicator: LazyViewRef,
     mobile_reply_preview: WidgetRef,
+    reaction_list: ReactionListRef,
     thread_root_summary: WidgetRef,
     cards: [WidgetRef; 13],
 }
@@ -10414,11 +10758,11 @@ impl Widget for Message {
                 }
                 Hit::FingerHoverOut(_) => {
                     self.summary_hovered = false;
-                    apply_hover(cx, self.appearance.field);
+                    apply_hover(cx, self.appearance.surface);
                 }
                 Hit::FingerMove(fe) if !fe.is_over => {
                     self.summary_hovered = false;
-                    apply_hover(cx, self.appearance.field);
+                    apply_hover(cx, self.appearance.surface);
                 }
                 Hit::FingerLongPress(_) => {
                     self.summary_hovered = true;
@@ -10432,7 +10776,7 @@ impl Widget for Message {
                         if still_hovered {
                             self.appearance.hover
                         } else {
-                            self.appearance.field
+                            self.appearance.surface
                         },
                     );
                     // Same as the reply preview: this press never reaches the body's
@@ -10497,7 +10841,7 @@ impl Widget for Message {
             self.summary_hovered = false;
             let mut summary = self.thread_root_summary_view(cx);
             script_apply_eval!(cx, summary, {
-                draw_bg.color: #(self.appearance.field)
+                draw_bg.color: #(self.appearance.surface)
             });
         }
 
@@ -10647,6 +10991,7 @@ impl Widget for Message {
                 agent_usage: self.view.widget(cx, ids!(content.agent_usage)),
                 edited_indicator: self.view.lazy_view(cx, ids!(content.edited_indicator)),
                 mobile_reply_preview: self.view.widget(cx, ids!(mobile_reply_preview)),
+                reaction_list: self.view.reaction_list(cx, ids!(content.reaction_list)),
                 thread_root_summary: self.view.widget(cx, ids!(content.thread_root_summary)),
                 cards: [
                     self.view.widget(cx, ids!(content.agent_run_card)),
@@ -10684,9 +11029,11 @@ impl Widget for Message {
                 .unwrap_or(0);
             let show_plaintext = is_widget_shown(&refs.plaintext_view);
             let show_html = is_widget_shown(&refs.html_view);
-            // a quoted message and a thread's summary take the full width, not the bubble's
-            let has_quote = is_widget_shown(&refs.mobile_reply_preview)
-                || is_widget_shown(&refs.thread_root_summary);
+            // Quoted reply previews take the full column width; compact reaction/thread pills
+            // allow the footer row up to 420px while keeping the message bubble itself compact.
+            let has_quote = is_widget_shown(&refs.mobile_reply_preview);
+            let has_footer_pills =
+                refs.reaction_list.has_reactions() || is_widget_shown(&refs.thread_root_summary);
             let pt_label = refs.pt_label.clone();
             let html_ref = refs.html.clone();
             let body_content = refs.body_content.clone();
@@ -10814,8 +11161,15 @@ impl Widget for Message {
                 max_width
             };
             let bubble_width = natural_width.clamp(44.0, max_width);
+            let content_width = if has_quote {
+                max_width
+            } else if has_footer_pills {
+                bubble_width.max(max_width.min(420.0))
+            } else {
+                bubble_width
+            };
             if let Some(mut content) = body_content.borrow_mut() {
-                content.walk.width = Size::Fixed(if has_quote { max_width } else { bubble_width });
+                content.walk.width = Size::Fixed(content_width);
             }
             if let Some(mut bubble) = body_bubble.borrow_mut() {
                 bubble.walk.width = Size::Fixed(bubble_width);
@@ -12095,7 +12449,8 @@ pub(crate) use restore::RoomMembershipChanged;
 #[path = "room_screen/call_link.rs"]
 mod call_link;
 use system_updates::{
-    SystemUpdateGroups, is_groupable_system_update, present_system_update_group_with_label,
+    SystemUpdateGroups, is_groupable_system_update, present_system_update_group_with_actors,
+    present_system_update_group_with_label,
 };
 
 /// Offline layout fixture using the production disclosure presentation.
@@ -12896,6 +13251,50 @@ mod compact_message_bubble_width_tests {
     }
 
     #[test]
+    fn compact_reaction_and_thread_pills_align_inline_under_own_bubble() {
+        assert_eq!(
+            plain_text_from_thread_preview_html("<b>tyreseluo-codex-astra</b>: Agent &amp; 运行记录<br/>ok"),
+            "tyreseluo-codex-astra: Agent & 运行记录 ok"
+        );
+        assert_eq!(
+            plain_text_from_thread_preview_html("<i>Loading latest reply...</i>"),
+            "Loading latest reply..."
+        );
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let msg = make_message(&mut cx, "OwnMessage");
+        msg.html_or_plaintext(&cx, ids!(content.message))
+            .show_plaintext(&mut cx, "can you hear me?");
+
+        let summary_lazy = msg.lazy_view(&cx, ids!(content.thread_root_summary));
+        summary_lazy.set_visible(&mut cx, true);
+        let summary_content = summary_lazy.content();
+        summary_content
+            .label(&cx, ids!(thread_summary_count))
+            .set_text(&mut cx, "1 条回复");
+        summary_content
+            .label(&cx, ids!(thread_summary_latest))
+            .set_text(&mut cx, "tyreseluo-codex-astra: Agent 运行记录");
+
+        draw_message(&mut cx, &msg, 1000.0);
+
+        let bubble_rect = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+        let summary_rect = summary_content.area().rect(&cx);
+        assert!(
+            summary_rect.size.y > 0.0 && summary_rect.size.y <= 26.0,
+            "ThreadRootSummary pill must be a compact single-line chip (<=26pt tall), got {summary_rect:?}"
+        );
+        assert!(
+            summary_rect.size.x > 80.0 && summary_rect.size.x < 400.0,
+            "ThreadRootSummary pill must fit content instead of stretching to 640px, got {summary_rect:?}"
+        );
+        assert!(
+            ((summary_rect.pos.x + summary_rect.size.x) - (bubble_rect.pos.x + bubble_rect.size.x)).abs() <= 1.5,
+            "OwnMessage ThreadRootSummary right edge must hug outgoing bubble right edge (bubble={bubble_rect:?}, summary={summary_rect:?})"
+        );
+    }
+
+    #[test]
     fn zero_clone_bubble_cache_avoids_remeasure_on_steady_frames_and_invalidates_on_dirty() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let msg = make_message(&mut cx, "OwnMessage");
@@ -13121,10 +13520,18 @@ mod compact_message_bubble_width_tests {
         assert!(video_html.contains("01:15"));
         assert!(video_html.contains("1920×1080 1080p"));
 
-        let breakdown = format_system_update_group_breakdown(3, 1, 2, 0);
-        assert!(breakdown.contains("3 joined"));
-        assert!(breakdown.contains("1 left"));
-        assert!(breakdown.contains("2 profile"));
+        assert_eq!(
+            format_actor_clause_en(&["durim".into(), "Henry".into()], "joined", "joined").as_deref(),
+            Some("durim and one other joined")
+        );
+        assert_eq!(
+            format_actor_clause_zh(
+                &["Tyrese".into(), "Alice".into(), "Bob".into()],
+                "加入了房间",
+            )
+            .as_deref(),
+            Some("Tyrese 等 3 人加入了房间")
+        );
     }
 
     #[test]

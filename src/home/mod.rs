@@ -34,6 +34,7 @@ pub mod location_preview;
 pub mod main_desktop_ui;
 mod poll_card;
 pub mod create_poll_modal;
+pub mod room_call_banner;
 pub mod room_screen;
 pub(crate) mod thread_root_reactions;
 pub mod agent_runtime_notice;
@@ -52,6 +53,8 @@ pub mod sidebar_action_menu;
 pub mod search_messages;
 pub mod space_lobby;
 pub mod space_management;
+pub mod space_management_window;
+pub mod call_window;
 pub mod room_registration;
 pub mod new_room_dialog;
 pub mod spaces_bar;
@@ -110,6 +113,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     room_screen::hover_toolbar::script_mod(vm);
     poll_card::script_mod(vm);
     create_poll_modal::script_mod(vm);
+    room_call_banner::script_mod(vm);
     room_screen::script_mod(vm);
     navigation_tab_bar::account_bar_script_mod(vm);
     room_filter_bubbles::script_mod(vm);
@@ -128,6 +132,8 @@ pub fn script_mod(vm: &mut ScriptVm) {
     caption_new_tab_popover::script_mod(vm);
     navigation_tab_bar::script_mod(vm);
     upload_progress::script_mod(vm);
+    space_management_window::script_mod(vm);
+    call_window::script_mod(vm);
     // Keep HomeScreen last, it references many widgets registered above.
     home_screen::script_mod(vm);
 }

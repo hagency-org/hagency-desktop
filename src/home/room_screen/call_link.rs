@@ -318,13 +318,35 @@ pub fn sync_call_button(cx: &mut Cx, button: &NavigationBarButtonRef, room_id: O
     button.set_visible(cx, call_button_visible(room_id));
 }
 
-/// Opens the room's Element Call link when the call button was clicked;
-/// returns whether it was.
-pub fn handle_call_button(button: &NavigationBarButtonRef, actions: &Actions, room_id: Option<&RoomId>) -> bool {
+/// Builds a room Element Call link using the configured/discovered base URL,
+/// falling back to `DEFAULT_FALLBACK_CALL_BASE` (`https://call.element.io`) for
+/// explicit user-initiated call actions.
+pub fn room_call_url_or_default(room_id: &RoomId) -> String {
+    let base = configured_call_base()
+        .unwrap_or_else(|| crate::home::room_call_banner::DEFAULT_FALLBACK_CALL_BASE.to_owned());
+    element_call_room_url(&base, room_id)
+}
+
+/// Opens the room's MatrixRTC / Element Call session inside the standalone native
+/// OS Call Mini-Window (`CallWindowHost`) when the header call button is clicked.
+pub fn handle_call_button(
+    cx: &mut Cx,
+    button: &NavigationBarButtonRef,
+    actions: &Actions,
+    room_id: Option<&RoomId>,
+    room_name: Option<&str>,
+) -> bool {
     if !button.clicked(actions) {
         return false;
     }
-    if let Some(url) = room_call_url(room_id) { crate::utils::open_url(&url); }
+    if let (Some(rid), Some(url)) = (room_id, room_call_url(room_id)) {
+        cx.action(crate::home::call_window::CallWindowAction::Join {
+            room_id: rid.to_owned(),
+            room_name: room_name.unwrap_or(rid.as_str()).to_owned(),
+            call_url: url,
+            with_video: false,
+        });
+    }
     true
 }
 

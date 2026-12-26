@@ -133,15 +133,18 @@ converge onto **7 UI steps + 1 monospace role**, all multiplied by
 
 ### 4.1 Corner Radius Ladder (`r = theme.corner_radius`, default `6.0pt`)
 
-All rounded containers and controls derive from `r` so customer themes adjusting
-`shape.surface.radius` (`0..24px`) restyle the entire interface coherently:
+Makepad's `Sdf2d.box` draws twice the supplied `border_radius` in visual logical
+pixels. All rounded containers and controls derive from `r_sdf = clamp(r * 0.45, 0.0, 5.2)`
+(`2.7` SDF default) so desktop controls look structured yet approachable (`~4px–8px`
+visual) rather than sharp rectangles or oversized pills, while customer `.octotheme`
+files adjusting `shape.surface.radius` (`0..24px`) still restyle the interface proportionally:
 
 - `RINX_RADIUS_NONE` = `0.0` — Hairlines, flush bars
-- `RINX_RADIUS_XS` = `r * 0.67` (`4.0pt` default) — Inline code, small tags, checkboxes
-- `RINX_RADIUS_SM` = `r * 1.0` (`6.0pt` default) — Buttons, text inputs, dropdowns, segment items
-- `RINX_RADIUS_MD` = `r * 1.33` (`8.0pt` default) — Standard cards, approval cards, code blocks
-- `RINX_RADIUS_LG` = `r * 2.0` (`12.0pt` default) — Grouped list containers, modals, floating popovers
-- `RINX_RADIUS_PILL` = `999.0` — Status pills, unread badges, switches, circular avatars
+- `RINX_RADIUS_XS` = `r_sdf * 0.75` (`2.025` SDF / `~4pt` visual default) — Inline code, small tags, filter chips, icon buttons
+- `RINX_RADIUS_SM` = `r_sdf * 1.0` (`2.7` SDF / `~5.4pt` visual default) — Buttons, text inputs, dropdowns, segment items
+- `RINX_RADIUS_MD` = `r_sdf * 1.25` (`3.375` SDF / `~6.8pt` visual default) — Standard cards, list row highlights, code blocks
+- `RINX_RADIUS_LG` = `r_sdf * 1.5` (`4.05` SDF / `~8.1pt` visual default) — Grouped list containers, chat bubbles, modals, floating dialog windows
+- `RINX_RADIUS_PILL` = `999.0` — Circular avatars, switches, and unread count dots
 
 ### 4.2 4pt Spacing Grid (`× RINX_SPACING`)
 

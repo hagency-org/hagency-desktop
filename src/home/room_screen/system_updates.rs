@@ -81,31 +81,75 @@ pub(super) fn present_system_update_group_with_label(
     group: Option<(usize, bool)>,
     summary_label: Option<&str>,
 ) {
+    present_system_update_group_with_actors(cx, item, None, group, summary_label, &[]);
+}
+
+pub(super) fn present_system_update_group_with_actors(
+    cx: &mut Cx,
+    item: &WidgetRef,
+    timeline_kind: Option<&TimelineKind>,
+    group: Option<(usize, bool)>,
+    summary_label: Option<&str>,
+    actors: &[OwnedUserId],
+) {
+    let row = item.view(cx, ids!(system_updates_row));
     let toggle = item.button(cx, ids!(system_updates));
-    let show_toggle = group.is_some();
-    if toggle.visible() != show_toggle {
-        toggle.set_visible(cx, show_toggle);
+    let summary_view = item.label(cx, ids!(system_updates_summary));
+    let spacer = item.view(cx, ids!(system_updates_spacer));
+    let avatars_view = item.widget(cx, ids!(system_updates_avatars));
+
+    let show_group = group.is_some();
+    if row.visible() != show_group {
+        row.set_visible(cx, show_group);
+    }
+    if toggle.visible() != show_group {
+        toggle.set_visible(cx, show_group);
     }
     let body = item.view(cx, ids!(body));
     let show_body = group.is_none_or(|(_, open)| open);
     if body.visible() != show_body {
         body.set_visible(cx, show_body);
     }
+
     if let Some((count, open)) = group {
-        let fallback;
-        let label = match summary_label {
-            Some(text) => text,
-            None => {
-                fallback = crate::i18n::format(
-                    if open { "Hide {count} room updates" } else { "Show {count} room updates" },
-                    &[("count", count.to_string())],
-                );
-                &fallback
-            }
-        };
-        if toggle.text() != label {
-            toggle.set_text(cx, label);
+        let action_label = crate::i18n::tr(if open { "collapse" } else { "expand" });
+        if toggle.text() != action_label {
+            toggle.set_text(cx, &action_label);
         }
+        if open {
+            summary_view.set_visible(cx, false);
+            avatars_view.set_visible(cx, false);
+            spacer.set_visible(cx, true);
+        } else {
+            spacer.set_visible(cx, false);
+            summary_view.set_visible(cx, true);
+            let fallback;
+            let text = match summary_label.filter(|s| !s.trim().is_empty()) {
+                Some(t) => t,
+                None => {
+                    fallback = crate::i18n::format(
+                        "Show {count} room updates",
+                        &[("count", count.to_string())],
+                    );
+                    &fallback
+                }
+            };
+            if summary_view.text() != text {
+                summary_view.set_text(cx, text);
+            }
+            let show_avatars = timeline_kind.is_some() && !actors.is_empty();
+            avatars_view.set_visible(cx, show_avatars);
+            if let Some(kind) = timeline_kind
+                && !actors.is_empty()
+            {
+                item.avatar_row(cx, ids!(system_updates_avatars))
+                    .set_actor_avatars(cx, kind, actors);
+            }
+        }
+    } else {
+        avatars_view.set_visible(cx, false);
+        summary_view.set_visible(cx, false);
+        spacer.set_visible(cx, false);
     }
 }
 
@@ -213,10 +257,18 @@ mod tests {
     fn system_updates_pill_wraps_within_symmetric_bounds_across_narrow_widths_and_scales() {
         let pane_width = 360.0;
         let pane = DVec2 { x: pane_width, y: 600.0 };
-        let collapsed_label = "\u{25B8} \u{5C55}\u{5F00} 8 \u{6761}\u{4F1A}\u{8BDD}\u{66F4}\u{65B0} (1 \u{4EBA}\u{52A0}\u{5165}, 7 \u{9879}\u{8BBE}\u{7F6E}\u{53D8}\u{66F4})";
-        let expanded_label = "\u{25BE} \u{6536}\u{8D77} 8 \u{6761}\u{4F1A}\u{8BDD}\u{66F4}\u{65B0}";
+        let collapsed_summary = "Tyrese Luo and one other joined, Henry updated their profile, 7 room settings changed";
+        let room_id: OwnedRoomId = "!updates:example.org".try_into().unwrap();
+        let kind = TimelineKind::MainRoom { room_id };
+        let actors: Vec<OwnedUserId> = vec![
+            "@tyrese:example.org".try_into().unwrap(),
+            "@henry:example.org".try_into().unwrap(),
+        ];
 
-        for (template_name, expected_margin) in [("SmallStateEvent", 12.0), ("MobileStateEvent", 16.0)] {
+        for (template_name, expected_left, expected_right) in [
+            ("SmallStateEvent", 32.5, 32.5),
+            ("MobileStateEvent", 16.0, 16.0),
+        ] {
             for text_scale in [1.0_f32, 1.5_f32] {
                 let mut cx = Cx::new(Box::new(|_, _| {}));
                 cx.init_cx_os();
@@ -250,99 +302,132 @@ mod tests {
 
                 let row = root.widget(&cx, ids!(row));
                 row.label(&mut cx, ids!(content)).set_text(&mut cx, "Original membership event");
-                present_system_update_group_with_label(
+                present_system_update_group_with_actors(
                     &mut cx,
                     &row,
+                    Some(&kind),
                     Some((8, false)),
-                    Some(collapsed_label),
+                    Some(collapsed_summary),
+                    &actors,
                 );
                 let runs = draw_in_pane(&mut cx, &root, pane);
 
-                let pill_btn = row.button(&cx, ids!(system_updates));
-                let pill_widget = row.widget(&cx, ids!(system_updates));
-                let pill_rect = pill_btn.area().rect(&cx);
-                let left_margin = pill_rect.pos.x;
-                let right_margin = pane_width - (pill_rect.pos.x + pill_rect.size.x);
+                let summary_widget = row.widget(&cx, ids!(system_updates_summary));
+                let avatars_rect = row.widget(&cx, ids!(system_updates_avatars)).area().rect(&cx);
+                let toggle_btn = row.button(&cx, ids!(system_updates));
+                let toggle_rect = toggle_btn.area().rect(&cx);
+
                 assert!(
-                    (left_margin - right_margin).abs() <= 0.5,
-                    "{template_name} scale={text_scale}: pill left/right margins must be symmetric \
-                     (left={left_margin:.2}, right={right_margin:.2}, rect={pill_rect:?})"
+                    avatars_rect.size.x > 0.0 && (avatars_rect.pos.x - expected_left).abs() <= 1.0,
+                    "{template_name} scale={text_scale}: actor avatar stack must lead inline row at {expected_left}pt, got {avatars_rect:?}"
                 );
+                let right_gap = pane_width - (toggle_rect.pos.x + toggle_rect.size.x);
                 assert!(
-                    (left_margin - expected_margin).abs() <= 0.5,
-                    "{template_name} scale={text_scale}: expected {expected_margin}pt side margin, \
-                     got {left_margin:.2} (rect={pill_rect:?})"
-                );
-                assert!(
-                    pill_rect.size.y >= 35.5,
-                    "{template_name} scale={text_scale}: pill height must meet minimum tap target ({pill_rect:?})"
+                    (right_gap - expected_right).abs() <= 1.0,
+                    "{template_name} scale={text_scale}: expand link must stay pinned on right ({expected_right}pt), got gap={right_gap:.2} rect={toggle_rect:?}"
                 );
 
-                let run = text_run_for(&cx, &runs, &pill_widget);
+                let run = text_run_for(&cx, &runs, &summary_widget);
                 assert!(
                     !run.truncated,
-                    "{template_name} scale={text_scale}: wrapped pill summary must not truncate"
+                    "{template_name} scale={text_scale}: wrapped inline summary must not truncate"
                 );
                 assert!(
-                    run.area.is_valid(&cx),
-                    "{template_name} scale={text_scale}: expected valid glyph area"
-                );
-                let glyph_union = run.area.rect_union(&cx);
-                assert!(
-                    glyph_union.size.x > 0.0 && glyph_union.size.y > 0.0,
-                    "{template_name} scale={text_scale}: empty glyph bounds {glyph_union:?}"
-                );
-                assert!(
-                    glyph_union.pos.x >= pill_rect.pos.x + 4.0
-                        && glyph_union.pos.x + glyph_union.size.x
-                            <= pill_rect.pos.x + pill_rect.size.x - 4.0,
-                    "{template_name} scale={text_scale}: text overflows pill horizontally \
-                     (glyphs={glyph_union:?}, pill={pill_rect:?})"
-                );
-                assert!(
-                    glyph_union.pos.y >= pill_rect.pos.y + 1.0
-                        && glyph_union.pos.y + glyph_union.size.y
-                            <= pill_rect.pos.y + pill_rect.size.y - 1.0,
-                    "{template_name} scale={text_scale}: text overflows pill vertically \
-                     (glyphs={glyph_union:?}, pill={pill_rect:?})"
-                );
-                assert!(
-                    run.rect.pos.x >= pill_rect.pos.x
-                        && run.rect.pos.x + run.rect.size.x
-                            <= pill_rect.pos.x + pill_rect.size.x + 0.5
-                        && run.rect.pos.y >= pill_rect.pos.y
-                        && run.rect.pos.y + run.rect.size.y
-                            <= pill_rect.pos.y + pill_rect.size.y + 0.5,
-                    "{template_name} scale={text_scale}: laid-out text run exceeds pill bounds \
-                     (run={:?}, pill={pill_rect:?})",
+                    run.rect.pos.x + run.rect.size.x <= toggle_rect.pos.x + 1.0,
+                    "{template_name} scale={text_scale}: summary text must not collide with right expand action (summary={:?}, toggle={toggle_rect:?})",
                     run.rect
                 );
 
-                // Verify clicking the pill still emits a standard ButtonAction::Clicked
-                // and toggles the folded event body cleanly.
-                let uid = pill_btn.widget_uid();
-                let actions = cx.capture_actions(|cx| {
-                    cx.widget_action(uid, ButtonAction::Clicked(KeyModifiers::default()));
-                });
-                assert!(
-                    pill_btn.clicked(&actions),
-                    "{template_name} scale={text_scale}: system_updates must remain clickable via ButtonRef"
-                );
-                present_system_update_group_with_label(
+                // On a single-line summary, verify that the actor avatars, summary text,
+                // and right-pinned expand button share the exact same horizontal centerline.
+                present_system_update_group_with_actors(
                     &mut cx,
                     &row,
-                    Some((8, true)),
-                    Some(expanded_label),
-                );
-                assert!(row.view(&cx, ids!(body)).visible());
-                assert_eq!(pill_btn.text(), expanded_label);
-                present_system_update_group_with_label(
-                    &mut cx,
-                    &row,
+                    Some(&kind),
                     Some((8, false)),
-                    Some(collapsed_label),
+                    Some("Tyrese Luo joined the room"),
+                    &actors,
                 );
-                assert!(!row.view(&cx, ids!(body)).visible());
+                let wide_runs = draw_in_pane(&mut cx, &root, DVec2 { x: 800.0, y: 600.0 });
+                let single_summary_run = text_run_for(&cx, &wide_runs, &summary_widget);
+                let single_toggle_run = text_run_for(&cx, &wide_runs, &row.widget(&cx, ids!(system_updates)));
+                let single_avatars_rect = row.widget(&cx, ids!(system_updates_avatars)).area().rect(&cx);
+                let summary_cy = single_summary_run.rect.pos.y + single_summary_run.rect.size.y * 0.5;
+                let toggle_cy = single_toggle_run.rect.pos.y + single_toggle_run.rect.size.y * 0.5;
+                let avatars_cy = single_avatars_rect.pos.y + single_avatars_rect.size.y * 0.5;
+                assert!(
+                    (summary_cy - toggle_cy).abs() <= 1.0,
+                    "{template_name} scale={text_scale}: summary and expand link must be vertically centered on the same baseline (summary_cy={summary_cy:.2}, toggle_cy={toggle_cy:.2})"
+                );
+                assert!(
+                    (avatars_cy - toggle_cy).abs() <= 2.0,
+                    "{template_name} scale={text_scale}: actor avatars and expand link must share horizontal centerline (avatars_cy={avatars_cy:.2}, toggle_cy={toggle_cy:.2})"
+                );
+
+                // Restore narrow pane before testing expand/collapse transition.
+                present_system_update_group_with_actors(
+                    &mut cx,
+                    &row,
+                    Some(&kind),
+                    Some((8, false)),
+                    Some(collapsed_summary),
+                    &actors,
+                );
+                let _ = draw_in_pane(&mut cx, &root, pane);
+
+                // Clicking expand switches the right-pinned action to collapse and reveals body,
+                // without grabbing sticky keyboard focus or drawing an outline box.
+                let click_pt = toggle_btn.area().rect(&cx).pos + dvec2(2.0, 2.0);
+                root.handle_event(
+                    &mut cx,
+                    &Event::MouseDown(MouseDownEvent {
+                        abs: click_pt,
+                        button: MouseButton::PRIMARY,
+                        window_id: WindowId(0, 0),
+                        modifiers: KeyModifiers::default(),
+                        time: 0.0,
+                        handled: Default::default(),
+                    }),
+                    &mut Scope::empty(),
+                );
+                let actions = cx.capture_actions(|cx| {
+                    root.handle_event(
+                        cx,
+                        &Event::MouseUp(MouseUpEvent {
+                            abs: click_pt,
+                            button: MouseButton::PRIMARY,
+                            window_id: WindowId(0, 0),
+                            modifiers: KeyModifiers::default(),
+                            time: 0.01,
+                        }),
+                        &mut Scope::empty(),
+                    );
+                });
+                assert!(toggle_btn.clicked(&actions));
+                assert!(
+                    !cx.has_key_focus(toggle_btn.area()),
+                    "{template_name} scale={text_scale}: clicking expand/collapse must not leave sticky key focus ring on toggle"
+                );
+
+                present_system_update_group_with_actors(
+                    &mut cx,
+                    &row,
+                    Some(&kind),
+                    Some((8, true)),
+                    None,
+                    &actors,
+                );
+                let _ = draw_in_pane(&mut cx, &root, pane);
+                assert!(row.view(&cx, ids!(body)).visible());
+                assert!(!row.widget(&cx, ids!(system_updates_summary)).visible());
+                assert!(!row.widget(&cx, ids!(system_updates_avatars)).visible());
+                assert_eq!(toggle_btn.text(), crate::i18n::tr("collapse"));
+                let collapsed_right_gap =
+                    pane_width - (toggle_btn.area().rect(&cx).pos.x + toggle_btn.area().rect(&cx).size.x);
+                assert!(
+                    (collapsed_right_gap - expected_right).abs() <= 1.0,
+                    "{template_name} scale={text_scale}: collapse link must remain right-aligned when expanded (gap={collapsed_right_gap:.2})"
+                );
             }
         }
     }

@@ -782,7 +782,7 @@ mod button_alignment_tests {
                     use mod.widgets.*
                     View {
                         width: Fill height: Fill flow: Down spacing: 6
-                        back_btn := RinxBackButton { width: 180 }
+                        back_btn := RinxBackButton {}
                         ctx_btn := ContextMenuButton {
                             width: 220
                             draw_icon.svg: ICON_SETTINGS
@@ -804,8 +804,38 @@ mod button_alignment_tests {
             });
 
             let runs = draw_tree(&mut cx, &root);
+            assert!(
+                root.button(&cx, ids!(back_btn)).text().is_empty(),
+                "RinxBackButton must be icon-only without a Back text label"
+            );
+            let back_widget = root.widget(&cx, ids!(back_btn));
+            let back_container = back_widget.area().rect(&cx);
+            assert!(
+                (back_container.size.x - back_container.size.y).abs() <= 0.5,
+                "RinxBackButton scale={text_scale}: expected square icon-only box, got {back_container:?}"
+            );
+            let back_icon_rect = back_widget
+                .borrow::<Button>()
+                .expect("Button")
+                .draw_icon
+                .draw_vars
+                .area
+                .rect(&cx);
+            assert!(
+                back_icon_rect.size.x > 0.0 && back_icon_rect.size.y > 0.0,
+                "RinxBackButton scale={text_scale}: icon was not drawn ({back_icon_rect:?})"
+            );
+            let back_dx = ((back_icon_rect.pos.x + back_icon_rect.size.x * 0.5)
+                - (back_container.pos.x + back_container.size.x * 0.5))
+                .abs();
+            let back_dy = (rect_center_y(back_icon_rect) - rect_center_y(back_container)).abs();
+            assert!(
+                back_dx <= 0.5 && back_dy <= 0.5,
+                "RinxBackButton scale={text_scale}: icon offset ({back_dx:.2}, {back_dy:.2}) exceeds 0.5px \
+                 (icon={back_icon_rect:?}, container={back_container:?})"
+            );
+
             for (name, path) in [
-                ("RinxBackButton", ids!(back_btn)),
                 ("ContextMenuButton", ids!(ctx_btn)),
                 ("RoomInputPopupMenuButton", ids!(input_btn)),
                 ("RobrixIconButton@36", ids!(icon_36)),
@@ -1013,6 +1043,56 @@ mod button_alignment_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn all_lucide_ui_icons_parse_and_have_positive_bounds_in_makepad_svg() {
+        use makepad_widgets::makepad_draw::svg::{Transform2d, parse_svg, viewbox_transform};
+        use std::path::Path;
+
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let icons_dir = manifest_dir.join("resources/icons");
+        let mut svg_paths: Vec<_> = std::fs::read_dir(&icons_dir)
+            .expect("resources/icons directory")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("svg"))
+            .collect();
+        svg_paths.push(manifest_dir.join("resources/icon_jump_to_bottom.svg"));
+        svg_paths.sort();
+
+        assert!(
+            svg_paths.len() >= 140,
+            "expected >=140 UI icon SVGs, found {}",
+            svg_paths.len()
+        );
+
+        for path in svg_paths {
+            let raw = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed reading {}: {e}", path.display()));
+            let doc = parse_svg(&raw);
+            assert!(
+                !doc.root.is_empty(),
+                "SVG parsed to empty root nodes: {}",
+                path.display()
+            );
+            let (lw, lh) = doc.logical_size();
+            let base_xf = if let Some(ref vb) = doc.viewbox {
+                let (sx, sy, tx, ty) = viewbox_transform(vb, lw, lh);
+                Transform2d { a: sx, c: 0.0, e: tx, b: 0.0, d: sy, f: ty }
+            } else {
+                Transform2d::identity()
+            };
+            let (min_x, min_y, max_x, max_y) = doc
+                .compute_bounds_with_transform(&base_xf)
+                .unwrap_or_else(|| panic!("no SVG bounds for {}", path.display()));
+            let bw = max_x - min_x;
+            let bh = max_y - min_y;
+            assert!(
+                bw > 8.0 && bh > 8.0,
+                "SVG bounds must be positive and non-degenerate for {}: ({min_x}, {min_y})..({max_x}, {max_y})",
+                path.display()
+            );
         }
     }
 }

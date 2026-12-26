@@ -92,6 +92,30 @@ script_mod! {
             text_style: theme.font_bold{font_size: OD_SIZE_BODY}
         }
     }
+    mod.widgets.OdBackButton = mod.widgets.OdButton {
+        width: OD_CONTROL height: OD_CONTROL padding: 0 text: ""
+        draw_bg +: {
+            arrow_color: OD_ACCENT arrow_color_disabled: OD_MUTED
+            arrow_size: uniform(5.5 * OD_TEXT_SCALE)
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, self.border_radius)
+                sdf.fill_keep(self.color.mix(self.color_hover, self.hover).mix(self.color_down, self.down).mix(self.color_disabled, self.disabled))
+                sdf.stroke(self.border_color_focus, 2.0 * self.focus * (1.0 - self.disabled))
+                let c = self.rect_size * 0.5
+                let s = self.arrow_size
+                let ink = self.arrow_color.mix(self.arrow_color_disabled, self.disabled)
+                sdf.move_to(c.x - s, c.y)
+                sdf.line_to(c.x + s, c.y)
+                sdf.stroke(ink, 1.8)
+                sdf.move_to(c.x - s * 0.15, c.y - s * 0.85)
+                sdf.line_to(c.x - s, c.y)
+                sdf.line_to(c.x - s * 0.15, c.y + s * 0.85)
+                sdf.stroke(ink, 1.8)
+                return sdf.result
+            }
+        }
+    }
     // Keep the native DropDown behavior, with a disclosure painted after the
     // face. The framework's default arrow is overpainted by its opaque fill.
     mod.widgets.OdDropDown = DropDown {
@@ -189,11 +213,11 @@ script_mod! {
         width: Fit height: OD_CONTROL flow: Overlay
         sel := RoundedView {
             visible: false width: Fill height: Fill
-            draw_bg +: {color: OD_SELECTED border_color: OD_ACCENT border_size: 1.0 border_radius: 18.0}
+            draw_bg +: {color: OD_SELECTED border_color: OD_ACCENT border_size: 1.0 border_radius: OD_RADIUS_SMALL}
         }
         chip := mod.widgets.OdButton {
             height: Fill padding: Inset{left: 14 right: 14}
-            draw_bg +: {border_radius: 18.0}
+            draw_bg +: {border_radius: OD_RADIUS_SMALL}
             draw_text +: {text_style: theme.font_regular{font_size: OD_SIZE_CAPTION}}
         }
     }
@@ -205,7 +229,7 @@ script_mod! {
     let Badge = RoundedView {
         width: Fit height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
         padding: Inset{left: 6 right: 10 top: 4 bottom: 4}
-        draw_bg +: {color: OD_FIELD border_radius: 12.0}
+        draw_bg +: {color: OD_FIELD border_radius: OD_RADIUS_SMALL}
         glyph := OdGlyph {width: 16 height: 16}
         text := mod.widgets.OdCaption {width: Fit flow: Right}
     }
@@ -527,7 +551,7 @@ script_mod! {
                 visible: false width: Fill height: Fit flow: Down spacing: 12
                 od_detail := mod.widgets.OdCard {
                     visible: false
-                    od_detail_back := mod.widgets.OdButton {text: "Back"}
+                    od_detail_back := mod.widgets.OdBackButton {}
                     od_detail_title := mod.widgets.OdTitle {}
                     od_detail_line := mod.widgets.OdCaption {}
                     od_detail_status := StatusRow {}
@@ -1585,7 +1609,7 @@ impl OwnerDashboard {
         let start = self.pager(cx, "resources", self.view.widget(cx, ids!(od_resources_pager)), p.resources.len());
         fill_resources(cx, &self.view.od_list(cx, ids!(od_resources)), &p.resources, start, locale, self.wide == Some(true));
         if let Some(d) = detail {
-            self.button(cx, ids!(od_detail_back), t(Msg::Back), true, true);
+            self.button(cx, ids!(od_detail_back), "", true, true);
             self.label(cx, ids!(od_detail_title), &d.row.name);
             self.label(cx, ids!(od_detail_line), &d.row.line);
             let status = self.view.view(cx, ids!(od_detail_status));

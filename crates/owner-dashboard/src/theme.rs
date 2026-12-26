@@ -154,8 +154,8 @@ pub fn tokens_for_vm(vm: &mut ScriptVm) -> Tokens {
         critical,
         neutral,
         progress,
-        // iOS-style grouped cards: rounder than controls, derived from the theme.
-        radius: (radius * 2.0).clamp(8.0, 14.0),
+        // Balanced modern desktop grouped cards & controls (Makepad Sdf2d.box draws 2x radius).
+        radius: (radius * 0.58).clamp(0.0, 4.8),
         text_scale,
         control_height: number(vm, "octo_control_height").unwrap_or(44.0).max(44.0).max(24.0 * text_scale + 20.0),
         motion: number(vm, "octo_motion_ms").unwrap_or(150.0) / 1000.0,

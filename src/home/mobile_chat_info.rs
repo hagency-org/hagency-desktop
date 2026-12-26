@@ -113,7 +113,7 @@ mod dsl {
                     draw_bg +: {border_size: 0 border_radius: 5} draw_text.text_style.font_size: (12 * mod.widgets.RINX_TEXT_SCALE)
                     empty_text: #(crate::i18n::tr("Room name")) i18n_empty_text: "Room name"}
                 rename_status := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: mod.widgets.RINX_MUTED}
-                rename_save := RobrixPositiveIconButton {text: #(crate::i18n::tr("Save")) i18n_text: "Save" width: Fill height: 40 padding: 10 icon_walk: Walk{width: 0 height: 0}}
+                rename_save := RobrixPositiveIconButton {text: #(crate::i18n::tr("Save")) i18n_text: "Save" width: Fill height: 40 padding: 10 spacing: 0 icon_walk: Walk{width: 0 height: 0}}
             }
             topic_panel := View {visible: false width: Fill height: Fit flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 12} spacing: 10
                 topic_back := RinxBackButton {}
@@ -124,7 +124,7 @@ mod dsl {
                     draw_bg +: {border_size: 0 border_radius: 5} draw_text.text_style.font_size: (12 * mod.widgets.RINX_TEXT_SCALE)
                     empty_text: #(crate::i18n::tr("Topic")) i18n_empty_text: "Topic"}
                 topic_status := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: mod.widgets.RINX_MUTED}
-                topic_save := RobrixPositiveIconButton {text: #(crate::i18n::tr("Save")) i18n_text: "Save" width: Fill height: 40 padding: 10 icon_walk: Walk{width: 0 height: 0}}
+                topic_save := RobrixPositiveIconButton {text: #(crate::i18n::tr("Save")) i18n_text: "Save" width: Fill height: 40 padding: 10 spacing: 0 icon_walk: Walk{width: 0 height: 0}}
             }
             avatar_panel := View {visible: false width: Fill height: Fit flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 12} spacing: 10
                 avatar_back := RinxBackButton {}
@@ -135,7 +135,7 @@ mod dsl {
                 }
                 avatar_status := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: mod.widgets.RINX_MUTED}
                 avatar_upload := RobrixPositiveIconButton {text: "Upload photo" width: Fill height: 40 padding: 10 icon_walk: Walk{width: 14 height: 14} draw_icon.svg: ICON_UPLOAD}
-                avatar_remove := RobrixNegativeIconButton {visible: false text: "Remove photo" width: Fill height: 38 padding: 10 icon_walk: Walk{width: 0 height: 0}}
+                avatar_remove := RobrixNegativeIconButton {visible: false text: "Remove photo" width: Fill height: 38 padding: 10 spacing: 0 icon_walk: Walk{width: 0 height: 0}}
             }
             access_panel := View {visible: false width: Fill height: Fit flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 12} spacing: 10
                 access_back := RinxBackButton {}
@@ -146,16 +146,16 @@ mod dsl {
                 join_rule_dropdown := RobrixSettingsDropDown {width: Fill height: 40 margin: 0 labels: ["Invite only", "Knock (request to join)", "Public"]
                     popup_menu_position: PopupMenuPosition.BelowInput
                     popup_menu: RobrixSettingsPopupMenu {width: 248 menu_item: RobrixSettingsPopupMenuItem {height: 36}}}
-                join_rule_save := RobrixPositiveIconButton {text: "Save join rule" width: Fill height: 36 padding: 8 icon_walk: Walk{width: 0 height: 0}}
+                join_rule_save := RobrixPositiveIconButton {text: "Save join rule" width: Fill height: 36 padding: 8 spacing: 0 icon_walk: Walk{width: 0 height: 0}}
                 history_title := Label {width: Fill height: Fit text: "History visibility"
                     draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_bold{font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)}}}
                 history_visibility_dropdown := RobrixSettingsDropDown {width: Fill height: 40 margin: 0 labels: ["Shared (all members)", "Since invited", "Since joined", "World readable (public)"]
                     popup_menu_position: PopupMenuPosition.BelowInput
                     popup_menu: RobrixSettingsPopupMenu {width: 248 menu_item: RobrixSettingsPopupMenuItem {height: 36}}}
-                history_visibility_save := RobrixPositiveIconButton {text: "Save history visibility" width: Fill height: 36 padding: 8 icon_walk: Walk{width: 0 height: 0}}
+                history_visibility_save := RobrixPositiveIconButton {text: "Save history visibility" width: Fill height: 36 padding: 8 spacing: 0 icon_walk: Walk{width: 0 height: 0}}
                 access_status := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: mod.widgets.RINX_MUTED}
             }
-            roles_panel := View {visible: false width: Fill height: Fill flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 12} spacing: 8
+            roles_panel := View {visible: false width: Fill height: Fill flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 16} spacing: 8
                 roles_back := RinxBackButton {}
                 roles_panel_title := Label {width: Fill height: Fit text: "Roles & Permissions"
                     draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
@@ -183,18 +183,18 @@ mod dsl {
                 role_editor := RoundedView {visible: false width: Fill height: Fit flow: Down spacing: 8
                     padding: Inset{left: 12 right: 12 top: 10 bottom: 10}
                     draw_bg +: {color: mod.widgets.RINX_SURFACE border_radius: 6.0 border_size: 1.0 border_color: mod.widgets.RINX_BORDER}
-                    role_target_label := Label {width: Fill height: Fit max_lines: 1 text_overflow: Ellipsis
+                    role_target_label := Label {width: Fill height: Fit flow: Flow.Right{wrap: true}
                         draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
-                    View {width: Fill height: Fit flow: Right spacing: 6
-                        role_preset_admin := RobrixNeutralIconButton {width: Fill height: 30 padding: 4 icon_walk: Walk{width: 0 height: 0} text: "Admin (100)"}
-                        role_preset_mod := RobrixNeutralIconButton {width: Fill height: 30 padding: 4 icon_walk: Walk{width: 0 height: 0} text: "Mod (50)"}
-                        role_preset_default := RobrixNeutralIconButton {width: Fill height: 30 padding: 4 icon_walk: Walk{width: 0 height: 0} text: "Member (0)"}
+                    role_presets_row := View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 6 wrap_spacing: 6
+                        role_preset_admin := RobrixNeutralIconButton {width: Fit height: 30 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} spacing: 0 icon_walk: Walk{width: 0 height: 0} text: "Admin (100)"}
+                        role_preset_mod := RobrixNeutralIconButton {width: Fit height: 30 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} spacing: 0 icon_walk: Walk{width: 0 height: 0} text: "Moderator (50)"}
+                        role_preset_default := RobrixNeutralIconButton {width: Fit height: 30 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} spacing: 0 icon_walk: Walk{width: 0 height: 0} text: "Member (0)"}
                     }
-                    View {width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
+                    role_custom_row := View {width: Fill height: Fit flow: Right spacing: 6 align: Align{y: 0.5}
                         role_custom_input := RinxInput {width: Fill height: 34 padding: Inset{left: 8 right: 8 top: 6 bottom: 6}
                             draw_bg +: {border_size: 0 border_radius: 4} draw_text.text_style.font_size: (11 * mod.widgets.RINX_TEXT_SCALE)
                             empty_text: "Custom level (0-100)"}
-                        role_custom_apply := RobrixPositiveIconButton {width: Fit height: 34 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} icon_walk: Walk{width: 0 height: 0} text: "Apply"}
+                        role_custom_apply := RobrixPositiveIconButton {width: Fit height: 34 padding: Inset{left: 12 right: 12 top: 0 bottom: 0} spacing: 0 icon_walk: Walk{width: 0 height: 0} text: #(crate::i18n::tr("Apply")) i18n_text: "Apply"}
                     }
                 }
             }
@@ -234,7 +234,7 @@ mod dsl {
                     draw_bg +: {border_size: 0 border_radius: 5} draw_text.text_style.font_size: (12 * mod.widgets.RINX_TEXT_SCALE)
                     empty_text: #(crate::i18n::tr("Nickname")) i18n_empty_text: "Nickname"}
                 nick_status := Label {width: Fill height: Fit flow: Flow.Right{wrap: true} draw_text.color: mod.widgets.RINX_MUTED}
-                nick_save := RobrixPositiveIconButton {text: #(crate::i18n::tr("Save")) i18n_text: "Save" width: Fill height: 40 padding: 10 icon_walk: Walk{width: 0 height: 0}}
+                nick_save := RobrixPositiveIconButton {text: #(crate::i18n::tr("Save")) i18n_text: "Save" width: Fill height: 40 padding: 10 spacing: 0 icon_walk: Walk{width: 0 height: 0}}
             }
             services_panel := View {visible: false width: Fill height: Fit flow: Down padding: Inset{left: 16 right: 16 top: 12 bottom: 12} spacing: 10
                 services_back := RinxBackButton {}
@@ -249,8 +249,8 @@ mod dsl {
                     popup_menu_position: PopupMenuPosition.BelowInput
                     popup_menu: RobrixSettingsPopupMenu {width: 256 menu_item: RobrixSettingsPopupMenuItem {height: 36}}}
                 View {width: Fill height: 36 flow: Right spacing: 8
-                    configure_service := RobrixNeutralIconButton {text: #(crate::i18n::tr("Open Service")) i18n_text: "Open Service" height: 36 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} width: Fill icon_walk: Walk{width: 0 height: 0}}
-                    refresh_services := RobrixNeutralIconButton {text: #(crate::i18n::tr("Refresh")) i18n_text: "Refresh" height: 36 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} icon_walk: Walk{width: 0 height: 0}}
+                    configure_service := RobrixNeutralIconButton {text: #(crate::i18n::tr("Open Service")) i18n_text: "Open Service" height: 36 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} spacing: 0 width: Fill icon_walk: Walk{width: 0 height: 0}}
+                    refresh_services := RobrixNeutralIconButton {text: #(crate::i18n::tr("Refresh")) i18n_text: "Refresh" height: 36 padding: Inset{left: 10 right: 10 top: 0 bottom: 0} spacing: 0 icon_walk: Walk{width: 0 height: 0}}
                 }
             }
             memory_view := View {visible: false width: Fill height: Fill flow: Down
@@ -3169,10 +3169,23 @@ impl Widget for MobileChatInfo {
                 );
             }
             let viewer_pl = self.admin_data.as_ref().map_or(room_admin::ViewerPowerLevel::Int(0), |a| a.permissions.viewer_power_level);
-            self.view.button(cx, ids!(role_preset_admin)).set_enabled(cx, !self.roles_busy && viewer_pl.allows_assigning(room_admin::ROLE_ADMIN_LEVEL));
-            self.view.button(cx, ids!(role_preset_mod)).set_enabled(cx, !self.roles_busy && viewer_pl.allows_assigning(room_admin::ROLE_MODERATOR_LEVEL));
-            self.view.button(cx, ids!(role_preset_default)).set_enabled(cx, !self.roles_busy);
-            self.view.button(cx, ids!(role_custom_apply)).set_enabled(cx, !self.roles_busy);
+            let default_pl = self.admin_data.as_ref().map_or(room_admin::ROLE_DEFAULT_LEVEL, |a| a.permissions.users_default);
+            let admin_btn = self.view.button(cx, ids!(role_preset_admin));
+            admin_btn.set_text(cx, &room_admin::RolePreset::Admin.badge_label());
+            admin_btn.set_enabled(cx, !self.roles_busy && viewer_pl.allows_assigning(room_admin::ROLE_ADMIN_LEVEL));
+            let mod_btn = self.view.button(cx, ids!(role_preset_mod));
+            mod_btn.set_text(cx, &room_admin::RolePreset::Moderator.badge_label());
+            mod_btn.set_enabled(cx, !self.roles_busy && viewer_pl.allows_assigning(room_admin::ROLE_MODERATOR_LEVEL));
+            let default_btn = self.view.button(cx, ids!(role_preset_default));
+            default_btn.set_text(cx, &format!("{} ({default_pl})", room_admin::bilingual("Member", "成员")));
+            default_btn.set_enabled(cx, !self.roles_busy);
+            self.view.text_input(cx, ids!(role_custom_input)).set_empty_text(
+                cx,
+                room_admin::bilingual("Custom level (0-100)", "自定义等级 (0-100)").to_owned(),
+            );
+            let apply_btn = self.view.button(cx, ids!(role_custom_apply));
+            apply_btn.set_text(cx, crate::i18n::tr("Apply"));
+            apply_btn.set_enabled(cx, !self.roles_busy);
         }
         self.view.view(cx, ids!(knocks_panel)).set_visible(cx, self.managing_knocks);
         if self.managing_knocks {
@@ -3942,7 +3955,7 @@ mod information_target_tests {
         info.services_open=true;draw_information(&mut info,&mut cx);
         assert!(info.view.view(&mut cx,ids!(services_panel)).visible());
         assert!(!info.view.view(&mut cx,ids!(information_list)).visible());
-        assert_eq!(info.view.button(&mut cx,ids!(services_back)).text(),crate::i18n::tr("Back"));
+        assert_eq!(info.view.button(&mut cx,ids!(services_back)).text(),"");
         // The button that opens a service is there before an Agent is picked and for an Agent
         // with a service on this owner's devices, and gone for one a pool runs.
         assert!(info.view.button(&mut cx,ids!(configure_service)).visible());
@@ -3962,14 +3975,14 @@ mod information_target_tests {
         info.memory_open=true;draw_information(&mut info,&mut cx);
         assert!(info.view.view(&mut cx,ids!(memory_view)).visible());
         assert!(!info.view.view(&mut cx,ids!(information_list)).visible());
-        assert_eq!(info.view.button(&mut cx,ids!(memory_back)).text(),crate::i18n::tr("Back"));
+        assert_eq!(info.view.button(&mut cx,ids!(memory_back)).text(),"");
         info.memory_open=false;draw_information(&mut info,&mut cx);
         assert!(!info.view.view(&mut cx,ids!(memory_view)).visible());
         assert!(info.view.view(&mut cx,ids!(information_list)).visible());
         info.skills_open=true;draw_information(&mut info,&mut cx);
         assert!(info.view.view(&mut cx,ids!(skills_view)).visible());
         assert!(!info.view.view(&mut cx,ids!(information_list)).visible());
-        assert_eq!(info.view.button(&mut cx,ids!(skills_back)).text(),crate::i18n::tr("Back"));
+        assert_eq!(info.view.button(&mut cx,ids!(skills_back)).text(),"");
         info.skills_open=false;draw_information(&mut info,&mut cx);
         assert!(!info.view.view(&mut cx,ids!(skills_view)).visible());
         assert!(info.view.view(&mut cx,ids!(information_list)).visible());
@@ -4559,6 +4572,185 @@ mod information_target_tests {
         info.editing_roles = false;
         info.managing_knocks = true;
         draw_information(&mut info, &mut cx);
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    }
+
+    #[test]
+    fn roles_panel_uses_icon_only_back_and_localizes_unclipped_role_editor() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        use matrix_sdk::ruma::{
+            events::room::{
+                history_visibility::HistoryVisibility,
+                join_rules::JoinRule,
+                power_levels::RoomPowerLevelsEventContent,
+            },
+            int, user_id,
+        };
+        use ruma::room_version_rules::AuthorizationRules;
+
+        struct ResetLanguage(crate::i18n::Language);
+        impl Drop for ResetLanguage {
+            fn drop(&mut self) {
+                let mut cx = Cx::new(Box::new(|_, _| {}));
+                let _ = crate::i18n::set_language(&mut cx, self.0);
+            }
+        }
+        let _guard = ResetLanguage(crate::i18n::language());
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut info = new_panel(&mut cx);
+        for back_id in [
+            ids!(rename_back),
+            ids!(topic_back),
+            ids!(avatar_back),
+            ids!(access_back),
+            ids!(roles_back),
+            ids!(knocks_back),
+            ids!(nick_back),
+            ids!(services_back),
+            ids!(memory_back),
+            ids!(skills_back),
+            ids!(threads_back),
+        ] {
+            assert_eq!(
+                info.view.button(&mut cx, back_id).text(),
+                "",
+                "subpanel back button {back_id:?} must be icon-only"
+            );
+        }
+
+        let room_id = matrix_sdk::ruma::room_id!("!roles:hagency.org").to_owned();
+        let room = RoomNameId::new(
+            matrix_sdk::RoomDisplayName::Named("General".into()),
+            room_id,
+        );
+        let members = vec![
+            member("@creator:hagency.org", "Creator"),
+            member("@tyreseluo:hagency.org", "Tyrese Luo"),
+        ];
+        let mut pl = RoomPowerLevelsEventContent::new(&AuthorizationRules::V12);
+        pl.users
+            .insert(user_id!("@tyreseluo:hagency.org").to_owned(), int!(100));
+        let levels = RoomPowerLevels::new(
+            pl.into(),
+            &AuthorizationRules::V12,
+            [user("@creator:hagency.org")],
+        );
+        let admin_data = room_admin::RoomAdminData::build(
+            None,
+            Some(JoinRule::Invite),
+            HistoryVisibility::Shared,
+            Some(&levels),
+            user_id!("@creator:hagency.org"),
+            &members,
+            &HashSet::new(),
+            &HashSet::new(),
+            &[],
+        );
+        info.room = Some(room.clone());
+        info.data = Some(ChatInfoData {
+            can_add_agent: true,
+            can_invite: true,
+            room,
+            topic: String::new(),
+            members,
+            banned_members: HashSet::new(),
+            removable: HashSet::new(),
+            can_rename: true,
+            invited: HashSet::new(),
+            mode: None,
+        });
+        info.admin_data = Some(admin_data);
+        info.editing_roles = true;
+        info.selected_role_user = Some(user("@tyreseluo:hagency.org"));
+
+        crate::i18n::set_language(&mut cx, crate::i18n::Language::Chinese).unwrap();
+
+        for width in [260.0_f64, 280.0_f64] {
+            {
+                cx.redraw_all();
+                let pass = DrawPass::new(&mut cx);
+                pass.set_size(&mut cx, dvec2(width, 720.0));
+                let mut list = DrawList2d::new(&mut cx);
+                let overlay = Overlay {
+                    draw_list: DrawList::new(&mut cx),
+                };
+                let event = DrawEvent::default();
+                let mut draw = CxDraw::new(&mut cx, &event);
+                let mut cx2d = Cx2d::new(&mut draw);
+                cx2d.begin_pass(&pass, None);
+                list.begin_always(&mut cx2d);
+                overlay.begin(&mut cx2d);
+                cx2d.begin_root_turtle(dvec2(width, 720.0), Layout::flow_overlay());
+                info.draw_walk_all(
+                    &mut cx2d,
+                    &mut Scope::empty(),
+                    Walk {
+                        width: Size::Fixed(width),
+                        height: Size::Fixed(720.0),
+                        ..Walk::default()
+                    },
+                );
+                overlay.end(&mut cx2d);
+                cx2d.end_pass_sized_turtle();
+                list.end(&mut cx2d);
+                cx2d.end_pass(&pass);
+            }
+
+            assert_eq!(
+                info.view.label(&mut cx, ids!(role_target_label)).text(),
+                "Tyrese Luo (@tyreseluo:hagency.org)"
+            );
+            assert_eq!(
+                info.view.button(&mut cx, ids!(role_preset_admin)).text(),
+                "管理员 (100)"
+            );
+            assert_eq!(
+                info.view.button(&mut cx, ids!(role_preset_mod)).text(),
+                "版主 (50)"
+            );
+            assert_eq!(
+                info.view.button(&mut cx, ids!(role_preset_default)).text(),
+                "成员 (0)"
+            );
+            assert_eq!(
+                info.view.button(&mut cx, ids!(role_custom_apply)).text(),
+                "应用"
+            );
+
+            let panel_area = info.view.view(&mut cx, ids!(roles_panel)).area();
+            let panel_rect = panel_area.rect(&cx);
+            let editor_area = info.view.view(&mut cx, ids!(role_editor)).area();
+            let editor_rect = editor_area.rect(&cx);
+            assert!(
+                editor_rect.size.x > 0.0
+                    && editor_rect.size.y > 0.0
+                    && editor_rect.pos.y + editor_rect.size.y
+                        <= panel_rect.pos.y + panel_rect.size.y + 0.5,
+                "width={width}: role_editor {editor_rect:?} overflows roles_panel {panel_rect:?}"
+            );
+
+            for (name, btn_id) in [
+                ("admin", ids!(role_preset_admin)),
+                ("mod", ids!(role_preset_mod)),
+                ("default", ids!(role_preset_default)),
+                ("apply", ids!(role_custom_apply)),
+            ] {
+                let btn_area = info.view.button(&mut cx, btn_id).area();
+                let btn_rect = btn_area.rect(&cx);
+                assert!(
+                    btn_rect.size.x > 40.0
+                        && btn_rect.size.y >= 29.5
+                        && btn_rect.pos.x >= editor_rect.pos.x - 0.5
+                        && btn_rect.pos.x + btn_rect.size.x
+                            <= editor_rect.pos.x + editor_rect.size.x + 0.5
+                        && btn_rect.pos.y + btn_rect.size.y
+                            <= editor_rect.pos.y + editor_rect.size.y + 0.5,
+                    "width={width}: {name} button {btn_rect:?} clipped outside role_editor {editor_rect:?}"
+                );
+            }
+        }
         cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
     }
 }

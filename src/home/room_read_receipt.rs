@@ -4,52 +4,99 @@ use crate::settings::app_preferences::AppPreferencesGlobal;
 use crate::shared::avatar::{AvatarRef, AvatarWidgetRefExt};
 use crate::sliding_sync::TimelineKind;
 use crate::utils::human_readable_list;
+use crate::{LivePtr, widget_ref_from_live_ptr};
 use indexmap::IndexMap;
 use makepad_widgets::*;
-use crate::{LivePtr, widget_ref_from_live_ptr};
-use matrix_sdk::ruma::{events::receipt::Receipt, OwnedUserId, OwnedRoomId};
+use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, events::receipt::Receipt};
 use matrix_sdk_ui::timeline::EventTimelineItem;
 
 use std::cmp;
 
-
-/// The maximum number of items to display in the read receipts AvatarRow
-/// and its accompanying tooltip.
-pub const MAX_VISIBLE_AVATARS_IN_READ_RECEIPT: usize = 3;
+/// The default maximum number of member avatars to display in the read receipts
+/// `AvatarRow` and its accompanying tooltip before collapsing into a `+N` badge.
+pub const MAX_VISIBLE_AVATARS_IN_READ_RECEIPT: usize = 4;
 
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
-
     mod.widgets.AvatarRow = #(AvatarRow::register_widget(vm)) {
         align: Align{y: 0.5},
+        always_show: false,
+        max_visible: 4,
         avatar_template: Avatar {
-            width: 15.0,
-            height: 15.0,
+            width: 17.0,
+            height: 17.0,
             text_view +: {
+                draw_bg +: {
+                    ring_color: uniform(mod.widgets.RINX_PAGE)
+                    pixel: fn() {
+                        let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                        let c = self.rect_size * 0.5
+                        let r = min(self.rect_size.x, self.rect_size.y) * 0.5 - 0.75
+                        sdf.circle(c.x, c.y, r)
+                        sdf.fill_keep(self.color)
+                        sdf.stroke(self.ring_color, 1.3)
+                        return sdf.result
+                    }
+                }
                 text +: {
                     draw_text +: {
-                        text_style: theme.font_regular { font_size: (6.0 * mod.widgets.RINX_TEXT_SCALE) }
+                        text_style: TITLE_TEXT { font_size: (6.5 * mod.widgets.RINX_TEXT_SCALE) }
+                    }
+                }
+            }
+            img_view +: {
+                img +: {
+                    draw_bg +: {
+                        ring_color: uniform(mod.widgets.RINX_PAGE)
+                        pixel: fn() {
+                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                            let c = self.rect_size * 0.5
+                            let r = min(self.rect_size.x, self.rect_size.y) * 0.5 - 0.75
+                            sdf.circle(c.x, c.y, r)
+                            sdf.fill_keep(self.get_color())
+                            sdf.stroke(self.ring_color, 1.3)
+                            return sdf.result
+                        }
                     }
                 }
             }
         }
-        margin: Inset{top: 5, right: 0},
+        margin: Inset{top: 4, right: 0},
         width: Fit,
-        height: 15.0,
-        plus_template: Label {
-            padding: 0,
-            flow: Flow.Right { wrap: false },
-            draw_text +: {
-                color: mod.widgets.RINX_MUTED,
-                text_style: TITLE_TEXT { font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}
+        height: 17.0,
+        plus_template: RoundedView {
+            width: Fit,
+            height: 16.0,
+            margin: Inset{left: 3.0},
+            padding: Inset{left: 5.0, right: 5.0, top: 0.0, bottom: 0.0},
+            align: Align{x: 0.5, y: 0.5},
+            show_bg: true,
+            draw_bg +: {
+                color: mod.widgets.RINX_FIELD
+                border_color: mod.widgets.RINX_BORDER
+                border_size: 0.75
+                border_radius: mod.widgets.RINX_RADIUS_PILL
             }
-            text: ""
+            plus_label := Label {
+                width: Fit,
+                height: Fit,
+                padding: 0,
+                margin: 0,
+                flow: Flow.Right { wrap: false },
+                draw_text +: {
+                    color: mod.widgets.RINX_INK_SECONDARY,
+                    text_style: TITLE_TEXT { font_size: (8.5 * mod.widgets.RINX_TEXT_SCALE) }
+                }
+                text: ""
+            }
         }
     }
 }
-/// The widget that displays a list of read receipts.
+
+/// Displays an Element-style overlapping member avatar stack (used for message
+/// read receipts as well as folded timeline actor summaries).
 #[derive(Script, Widget, ScriptHook)]
 pub struct AvatarRow {
     #[redraw]
@@ -59,44 +106,72 @@ pub struct AvatarRow {
     deref: View,
     #[walk]
     walk: Walk,
-    /// The template for the avatars
+    /// When true (e.g. actor avatar stack on folded timeline summaries), render
+    /// regardless of the `show_read_receipts` user preference and suppress
+    /// read-receipt hover popovers.
+    #[live]
+    always_show: bool,
+    /// Maximum visible overlapping avatars before showing `+N`.
+    #[live]
+    max_visible: usize,
+    /// The template for individual circular halo-ringed avatars.
     #[live]
     avatar_template: Option<LivePtr>,
     #[layout]
     layout: Layout,
-    /// Label template for truncated number of people seen
+    /// Rounded pill template for the `+N` overflow counter.
     #[live]
     plus_template: Option<LivePtr>,
-    /// A vector containing its avatarRef, its drawn status and username
-    ///
-    /// Storing the drawn status helps prevent unnecessary set avatar in the draw_walk function
+    /// Avatar instances paired with whether their profile/image finished loading.
     #[rust]
     buttons: Vec<(AvatarRef, bool)>,
     #[rust]
-    label: Option<LabelRef>,
-    /// The area of the widget
+    plus_pill: Option<WidgetRef>,
     #[redraw]
     #[area]
     #[rust]
     area: Area,
-    /// The read receipts for this row, keyed by user id.
+    /// Read receipts keyed by user id (when used for read receipts).
     #[rust]
-    read_receipts: Option<indexmap::IndexMap<matrix_sdk::ruma::OwnedUserId, Receipt>>,
-    /// The timeline these read receipts belong to.
+    read_receipts: Option<IndexMap<OwnedUserId, Receipt>>,
+    /// Ordered actor user IDs (when used for folded state/actor summaries).
+    #[rust]
+    actor_users: Vec<OwnedUserId>,
     #[rust]
     timeline_kind: Option<TimelineKind>,
 }
 
+impl AvatarRow {
+    #[inline]
+    fn visible_cap(&self) -> usize {
+        if self.max_visible == 0 {
+            MAX_VISIBLE_AVATARS_IN_READ_RECEIPT
+        } else {
+            self.max_visible
+        }
+    }
+
+    #[inline]
+    fn total_users(&self) -> usize {
+        if !self.actor_users.is_empty() {
+            self.actor_users.len()
+        } else {
+            self.read_receipts.as_ref().map_or(0, IndexMap::len)
+        }
+    }
+}
+
 impl Widget for AvatarRow {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        // The avatars aren't children of this widget (they're created from a template),
-        // so we have to manually forward events to them (mostly async image loads).
         if let Event::Actions(_) = event {
             for (avatar_ref, _) in self.buttons.iter() {
                 avatar_ref.handle_event(cx, event, scope);
             }
         }
 
+        if self.always_show {
+            return;
+        }
         let Some(read_receipts) = &self.read_receipts else {
             return;
         };
@@ -107,103 +182,157 @@ impl Widget for AvatarRow {
         let widget_rect = self.area.rect(cx);
 
         let should_hover_in = match event.hits(cx, self.area) {
-            Hit::FingerLongPress(_)
-            | Hit::FingerHoverIn(..) => true,
+            Hit::FingerLongPress(_) | Hit::FingerHoverIn(..) => true,
             Hit::FingerUp(fue) if fue.is_over && fue.is_primary_hit() => true,
             Hit::FingerHoverOut(_) => {
-                cx.widget_action(uid,  RoomScreenTooltipActions::HoverOut);
+                cx.widget_action(uid, RoomScreenTooltipActions::HoverOut);
                 false
             }
             _ => false,
         };
         if should_hover_in {
-            if let Some(read_receipts) = &self.read_receipts {
-                cx.widget_action(
-                    uid, 
-                    RoomScreenTooltipActions::HoverInReadReceipt {
-                        widget_rect,
-                        read_receipts: read_receipts.clone(),
-                    },
-                );
-            }
+            cx.widget_action(
+                uid,
+                RoomScreenTooltipActions::HoverInReadReceipt {
+                    widget_rect,
+                    read_receipts: read_receipts.clone(),
+                },
+            );
         }
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        if !cx.global::<AppPreferencesGlobal>().0.show_read_receipts {
+        if !self.always_show && !cx.global::<AppPreferencesGlobal>().0.show_read_receipts {
             self.area = Area::Empty;
             return DrawStep::done();
         }
-        if self.read_receipts.as_ref().is_none_or(|r| r.is_empty()) {
-            // If we drew nothing, clear the widget's area
+        let total = self.total_users();
+        if total == 0 {
             self.area = Area::Empty;
             return DrawStep::done();
         }
-        // Avatars show a text placeholder while being fetched,
-        // keep retrying them until their image arrives.
         self.update_undrawn_avatars(cx);
-        cx.begin_turtle(walk, Layout::default());
-        crate::shared::avatar::draw_stacked_avatars(cx, scope, self.buttons.iter().map(|(avatar, _)| avatar));
-        if self.read_receipts.as_ref().is_some_and(|r| r.len() > MAX_VISIBLE_AVATARS_IN_READ_RECEIPT) {
-            if let Some(label) = &mut self.label {
-                let _ = label.draw(cx, scope);
+        let layout = Layout {
+            align: Align { x: 0.0, y: 0.5 },
+            ..Layout::default()
+        };
+        cx.begin_turtle(walk, layout);
+        crate::shared::avatar::draw_stacked_avatars(
+            cx,
+            scope,
+            self.buttons.iter().map(|(avatar, _)| avatar),
+        );
+        let cap = self.visible_cap();
+        if total > cap {
+            if let Some(pill) = &mut self.plus_pill {
+                let _ = pill.draw_all(cx, scope);
             }
         }
         cx.end_turtle_with_area(&mut self.area);
         DrawStep::done()
     }
 }
+
 impl AvatarRow {
-    /// Sets the avatar row with the given receipts map.
-    ///
-    /// If the length of the receipts map changes, the number of avatar buttons is updated.
-    /// Each avatar button is then updated with the correct username and drawn status by calling
-    /// `set_avatar_and_get_username` on it.
-    /// Finally, the `read_receipts` field is updated to contain a clone of the given receipts map.
-    ///
-    /// This function is called by the `RoomScreen` widget when it needs to update the read receipts list.
+    /// Populates the avatar stack from a message's read receipts map.
     pub fn set_avatar_row(
         &mut self,
         cx: &mut Cx,
         timeline_kind: &TimelineKind,
         receipts_map: &IndexMap<OwnedUserId, Receipt>,
     ) {
-        // Rebuild the list of avatars if anything visible changes.
+        self.actor_users.clear();
+        let cap = self.visible_cap();
         let receipts_changed = self.read_receipts.as_ref().is_none_or(|existing| {
-            existing.len() != receipts_map.len() ||
-                !existing.keys().rev().take(MAX_VISIBLE_AVATARS_IN_READ_RECEIPT).eq(
-                    receipts_map.keys().rev().take(MAX_VISIBLE_AVATARS_IN_READ_RECEIPT)
-                )
+            existing.len() != receipts_map.len()
+                || !existing
+                    .keys()
+                    .rev()
+                    .take(cap)
+                    .eq(receipts_map.keys().rev().take(cap))
         });
         if receipts_changed {
             self.buttons.clear();
-            for _ in 0..cmp::min(MAX_VISIBLE_AVATARS_IN_READ_RECEIPT, receipts_map.len()) {
+            for _ in 0..cmp::min(cap, receipts_map.len()) {
                 self.buttons.push((
                     widget_ref_from_live_ptr(cx, self.avatar_template).as_avatar(),
                     false,
                 ));
             }
-            let label = widget_ref_from_live_ptr(cx, self.plus_template).as_label();
-            if receipts_map.len() > MAX_VISIBLE_AVATARS_IN_READ_RECEIPT {
-                label.set_text(cx, &format!(
-                    " + {}",
-                    receipts_map.len() - MAX_VISIBLE_AVATARS_IN_READ_RECEIPT,
-                ));
+            let pill = widget_ref_from_live_ptr(cx, self.plus_template);
+            if receipts_map.len() > cap {
+                pill.label(cx, ids!(plus_label))
+                    .set_text(cx, &format!("+{}", receipts_map.len() - cap));
             }
-            self.label = Some(label);
+            self.plus_pill = Some(pill);
             self.read_receipts = Some(receipts_map.clone());
         }
         self.timeline_kind = Some(timeline_kind.clone());
         self.update_undrawn_avatars(cx);
     }
 
-    /// Populates avatars that haven't been drawn.
-    ///
-    /// An avatar stays marked un-drawn while its image is being fetched
-    /// (showing a text placeholder), so this gets retried on each draw.
+    /// Populates the avatar stack from an ordered list of actor user IDs
+    /// (e.g. for Element-style folded room update rows).
+    pub fn set_actor_avatars(
+        &mut self,
+        cx: &mut Cx,
+        timeline_kind: &TimelineKind,
+        actors: &[OwnedUserId],
+    ) {
+        self.read_receipts = None;
+        let cap = self.visible_cap();
+        let changed = self.actor_users.len() != actors.len()
+            || !self
+                .actor_users
+                .iter()
+                .take(cap)
+                .eq(actors.iter().take(cap));
+        if changed {
+            self.buttons.clear();
+            for _ in 0..cmp::min(cap, actors.len()) {
+                self.buttons.push((
+                    widget_ref_from_live_ptr(cx, self.avatar_template).as_avatar(),
+                    false,
+                ));
+            }
+            let pill = widget_ref_from_live_ptr(cx, self.plus_template);
+            if actors.len() > cap {
+                pill.label(cx, ids!(plus_label))
+                    .set_text(cx, &format!("+{}", actors.len() - cap));
+            }
+            self.plus_pill = Some(pill);
+            self.actor_users = actors.to_vec();
+        }
+        self.timeline_kind = Some(timeline_kind.clone());
+        self.update_undrawn_avatars(cx);
+    }
+
+    /// Populates avatars whose profile/image has not finished loading yet.
     fn update_undrawn_avatars(&mut self, cx: &mut Cx) {
-        let Some(read_receipts) = self.read_receipts.as_ref() else { return };
-        let Some(timeline_kind) = self.timeline_kind.as_ref() else { return };
+        let Some(timeline_kind) = self.timeline_kind.as_ref() else {
+            return;
+        };
+        if !self.actor_users.is_empty() {
+            for ((avatar_ref, drawn), user_id) in
+                self.buttons.iter_mut().zip(self.actor_users.iter())
+            {
+                if !*drawn {
+                    let (_, drawn_status) = avatar_ref.set_avatar_and_get_username(
+                        cx,
+                        timeline_kind,
+                        user_id,
+                        None,
+                        None,
+                        false,
+                    );
+                    *drawn = drawn_status;
+                }
+            }
+            return;
+        }
+        let Some(read_receipts) = self.read_receipts.as_ref() else {
+            return;
+        };
         for ((avatar_ref, drawn), (user_id, _)) in
             self.buttons.iter_mut().zip(read_receipts.iter().rev())
         {
@@ -220,7 +349,13 @@ impl AvatarRow {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn visible_button_count(&self) -> usize {
+        self.buttons.len()
+    }
 }
+
 impl AvatarRowRef {
     /// Handles hover in action
     pub fn hover_in(&self, actions: &Actions) -> RoomScreenTooltipActions {
@@ -249,14 +384,20 @@ impl AvatarRowRef {
             inner.set_avatar_row(cx, timeline_kind, receipts_map);
         }
     }
+    /// See [`AvatarRow::set_actor_avatars()`].
+    pub fn set_actor_avatars(
+        &mut self,
+        cx: &mut Cx,
+        timeline_kind: &TimelineKind,
+        actors: &[OwnedUserId],
+    ) {
+        if let Some(ref mut inner) = self.borrow_mut() {
+            inner.set_actor_avatars(cx, timeline_kind, actors);
+        }
+    }
 }
 
-/// Populate the read receipts avatar row in a message item
-///
-/// Given a reference to item widget (typically a MessageEventMarker), a Cx2d, a
-/// room ID, and an EventTimelineItem, this will populate the avatar
-/// row of the item with the read receipts of the event.
-///
+/// Populates the read receipts avatar stack in a message item.
 pub fn populate_read_receipts(
     item: &WidgetRef,
     cx: &mut Cx,
@@ -270,14 +411,7 @@ pub fn populate_read_receipts(
     );
 }
 
-/// Populate the tooltip text for a read receipts avatar row.
-///
-/// Given a Cx2d, an IndexMap of read receipts, and a room ID, this
-/// will populate the tooltip text for the read receipts avatar row.
-///
-/// The tooltip will contain up to the first `MAX_VISIBLE_AVATARS_IN_READ_RECEIPT` displayable names of the users
-/// who have seen this event. If there are more than `MAX_VISIBLE_AVATARS_IN_READ_RECEIPT` users, the tooltip
-/// will contain the string "and N others".
+/// Builds localized tooltip text for a read-receipts avatar stack.
 pub fn populate_tooltip(
     cx: &mut Cx,
     read_receipts: IndexMap<OwnedUserId, Receipt>,
@@ -294,11 +428,55 @@ pub fn populate_tooltip(
         })
         .collect();
     for _ in display_names.len()..read_receipts.len() {
-        display_names.push(String::from(""));
+        display_names.push(String::new());
     }
-    format!(
-        "Seen by {}:\n{}",
-        read_receipts.len(),
-        human_readable_list(&display_names, MAX_VISIBLE_AVATARS_IN_READ_RECEIPT)
-    )
+    let names = human_readable_list(&display_names, MAX_VISIBLE_AVATARS_IN_READ_RECEIPT);
+    if crate::i18n::language() == crate::i18n::Language::Chinese {
+        format!("已读（{}人）：\n{}", read_receipts.len(), names)
+    } else {
+        format!("Seen by {}:\n{}", read_receipts.len(), names)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avatar_row_caps_visible_stack_at_four_and_formats_overflow_pill_and_bilingual_tooltip() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut row = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, { mod.widgets.AvatarRow {} });
+            let row = AvatarRow::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            row
+        });
+
+        let room_id: OwnedRoomId = "!receipts:example.org".try_into().unwrap();
+        let kind = TimelineKind::MainRoom {
+            room_id: room_id.clone(),
+        };
+        let mut receipts = IndexMap::new();
+        for idx in 1..=6 {
+            let uid: OwnedUserId = format!("@reader{idx}:example.org").try_into().unwrap();
+            let receipt: Receipt = serde_json::from_value(serde_json::json!({})).unwrap();
+            receipts.insert(uid, receipt);
+        }
+        row.set_avatar_row(&mut cx, &kind, &receipts);
+        assert_eq!(row.visible_button_count(), 4);
+        assert_eq!(
+            row.plus_pill
+                .as_ref()
+                .unwrap()
+                .label(&cx, ids!(plus_label))
+                .text(),
+            "+2"
+        );
+
+        let tooltip = populate_tooltip(&mut cx, receipts, &room_id);
+        assert!(tooltip.contains('6'), "tooltip should include count: {tooltip}");
+    }
 }

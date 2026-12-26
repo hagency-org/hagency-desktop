@@ -80,7 +80,7 @@ script_mod! {
 
     let ChatSwitchButton = NavigationBarButton {
         width: Fill height: Fill
-        draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_SURFACE border_radius: 2.5}
+        draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_SURFACE border_radius: mod.widgets.RINX_RADIUS_XS}
         label := Label {
             draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: (11.5 * mod.widgets.RINX_TEXT_SCALE)}}
         }
@@ -96,7 +96,7 @@ script_mod! {
                 color: mod.widgets.RINX_FIELD
                 border_color: mod.widgets.RINX_BORDER
                 border_size: 1.0
-                border_radius: 3.5
+                border_radius: mod.widgets.RINX_RADIUS_SM
             }
             all_chats := ChatSwitchButton {label.text: #(crate::i18n::tr("All Chats")) label.i18n_text: "All Chats"}
             joined_spaces_tab := ChatSwitchButton {label.text: #(crate::i18n::tr("Spaces")) label.i18n_text: "Spaces"}
@@ -154,7 +154,7 @@ script_mod! {
                         color: mod.widgets.RINX_SURFACE
                         border_color: mod.widgets.RINX_BORDER
                         border_size: 1.0
-                        border_radius: 3.5
+                        border_radius: mod.widgets.RINX_RADIUS_SM
                     }
                     input +: {
                         empty_text: #(crate::i18n::tr("Search")) i18n_empty_text: "Search"

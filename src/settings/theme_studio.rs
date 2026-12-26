@@ -18,15 +18,22 @@ pub enum ThemeStudioAction {
     },
 }
 
-const CAPTION_PADDING: f64 = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
-
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
     mod.widgets.ThemeStudio = #(ThemeStudio::register_widget(vm)) {
-        ..mod.widgets.SolidView
-        width: Fill{max: 920} height: Fill flow: Down padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(CAPTION_PADDING) + 12 right: 20 bottom: 20 left: 20} spacing: 12
-        show_bg: true draw_bg.color: RINX_PAGE
+        ..mod.widgets.RoundedView
+        width: Fill { max: 780 }
+        height: Fill { max: 700 }
+        margin: Inset{top: 36, bottom: 24, left: 20, right: 20}
+        flow: Down padding: Inset{top: 18 right: 22 bottom: 18 left: 22} spacing: 12
+        show_bg: true
+        draw_bg +: {
+            color: RINX_ELEVATED
+            border_color: RINX_BORDER_OVERLAY
+            border_size: 1.0
+            border_radius: RINX_RADIUS_LG
+        }
         header := View {width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 12
             RinxPageTitle {width: Fill text: #(crate::i18n::tr("Customize appearance")) i18n_text: "Customize appearance"}
             studio_close := RinxButton {text: #(crate::i18n::tr("Close")) i18n_text: "Close"}
@@ -65,9 +72,9 @@ script_mod! {
             }
             basic_preview := RinxButton {text: #(crate::i18n::tr("Preview changes")) i18n_text: "Preview changes"}
             RinxHint {width: Fill text: #(crate::i18n::tr("Preview changes the open app temporarily. Apply keeps it; Cancel restores your previous appearance.")) i18n_text: "Preview changes the open app temporarily. Apply keeps it; Cancel restores your previous appearance."}
-            preview_gallery := RoundedView {width: Fill height: Fit padding: 14 flow: Down spacing: 10 draw_bg +: {color: RINX_SURFACE border_radius: theme.corner_radius}
+            preview_gallery := RoundedView {width: Fill height: Fit padding: 14 flow: Down spacing: 10 draw_bg +: {color: RINX_SURFACE border_radius: RINX_RADIUS_MD}
                 RinxLabel {text: #(crate::i18n::tr("Chat, mini app, form and reader")) i18n_text: "Chat, mini app, form and reader"}
-                RoundedView {width: Fill height: Fit padding: 10 draw_bg +: {color: RINX_OUTGOING border_radius: theme.corner_radius}
+                RoundedView {width: Fill height: Fit padding: 10 draw_bg +: {color: RINX_OUTGOING border_radius: RINX_RADIUS_LG}
                     RinxLabel {width: Fill text: #(crate::i18n::tr("A message with readable text and balanced margins.")) i18n_text: "A message with readable text and balanced margins."}
                 }
                 View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 8

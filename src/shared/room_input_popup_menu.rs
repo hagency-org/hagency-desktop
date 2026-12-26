@@ -95,11 +95,15 @@ script_mod! {
                 draw_icon.svg: ICON_USAGE
                 text: #(crate::i18n::tr("Create poll")) i18n_text: "Create poll"
             }
+            start_call_button := mod.widgets.RoomInputPopupMenuButton {
+                draw_icon.svg: crate_resource("self://resources/icons/video_call.svg")
+                text: #(crate::i18n::tr("Voice or video call")) i18n_text: "Voice or video call"
+            }
         }
     }
 }
 
-/// Dedicated action emitted when the "Create poll" button in [`RoomInputPopupMenu`] is clicked.
+/// Dedicated action emitted when the "Create poll" or "Voice or video call" button in [`RoomInputPopupMenu`] is clicked.
 ///
 /// Kept separate from [`RoomInputPopupMenuAction`] so parallel branches do not collide on
 /// `room_screen.rs`'s exhaustive match; Wave 1 integration can handle this directly or fold
@@ -108,6 +112,8 @@ script_mod! {
 pub enum RoomInputPopupMenuPollAction {
     /// Emitted by the RoomInputPopupMenu when the create poll button is clicked.
     CreatePoll,
+    /// Emitted when the user starts or joins an audio/video call from the `+` menu.
+    StartCall,
     #[default]
     None,
 }
@@ -169,6 +175,11 @@ impl WidgetMatchEvent for RoomInputPopupMenu {
             cx.widget_action(self.widget_uid(), RoomInputPopupMenuPollAction::CreatePoll);
             return;
         }
+        if self.button(cx, ids!(start_call_button)).clicked(actions) {
+            self.close(cx);
+            cx.widget_action(self.widget_uid(), RoomInputPopupMenuPollAction::StartCall);
+            return;
+        }
 
         let action = if self.button(cx, ids!(upload_photo_video_button)).clicked(actions) {
             RoomInputPopupMenuAction::UploadPhotoOrVideo
@@ -217,6 +228,7 @@ impl RoomInputPopupMenu {
         self.button(cx, ids!(article_editor_button)).reset_hover(cx);
         self.button(cx, ids!(share_mini_app_button)).reset_hover(cx);
         self.button(cx, ids!(create_poll_button)).reset_hover(cx);
+        self.button(cx, ids!(start_call_button)).reset_hover(cx);
     }
 
     pub fn is_event_within_popup_menu(&self, cx: &mut Cx, event: &Event) -> bool {

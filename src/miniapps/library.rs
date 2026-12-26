@@ -200,11 +200,11 @@ script_mod! {
                             color: mod.widgets.RINX_SURFACE
                             border_color: mod.widgets.RINX_BORDER
                             border_size: 1
-                            border_radius: theme.corner_radius
+                            border_radius: mod.widgets.RINX_RADIUS_MD
                         }
                         row := NavigationBarButton {
                             width: Fill height: Fit flow: Right spacing: 10 padding: Inset{left: 12 right: 12 top: 12 bottom: 12} align: Align{x: 0.0 y: 0.5}
-                            draw_bg +: {border_radius: theme.corner_radius}
+                            draw_bg +: {border_radius: 2.5}
                             icon_box := View {
                                 width: 40 height: 40 flow: Overlay align: Align{x: 0.5 y: 0.5}
                                 article_icon := Icon {

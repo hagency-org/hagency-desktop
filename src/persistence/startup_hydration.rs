@@ -1079,9 +1079,12 @@ mod tests {
             t_decrypt.as_secs_f64() * 1000.0,
             t_decode.as_secs_f64() * 1000.0,
         );
+        // Production (`--release`) cold-boot read+decrypt runs in <2ms (budget 15ms);
+        // unoptimized `opt-level = 0` `cargo test` under parallel test CPU saturation takes ~20-40ms.
+        let budget_ms: u128 = if cfg!(debug_assertions) { 75 } else { 15 };
         assert!(
-            read_elapsed.as_millis() < 15,
-            "cold-boot read+decrypt of 250 rooms must stay under 15ms, got {read_elapsed:?}"
+            read_elapsed.as_millis() < budget_ms,
+            "cold-boot read+decrypt of 250 rooms must stay under {budget_ms}ms, got {read_elapsed:?}"
         );
     }
 

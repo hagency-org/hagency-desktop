@@ -424,7 +424,7 @@ mod account_overlay {
                         content := PositiveConfirmationModal {
                             buttons_view +: { accept_button +: {
                                 draw_icon +: { svg: (ICON_INVITE) }
-                                icon_walk: Walk{width: 28, height: Fit, margin: Inset{left: -10, right: 2} }
+                                icon_walk: Walk{width: 16, height: 16, margin: 0 }
                             } }
                         }
                     }
@@ -554,7 +554,17 @@ mod account_overlay {
                 room_history_slot := LazyModalSlot {
                     template: Modal {
                         can_dismiss: false
-                        content := RoomHistoryPanel {}
+                        content := RoomHistoryPanel {
+                            width: Fill { max: 640 }
+                            height: Fill { max: 680 }
+                            margin: Inset{top: 36, bottom: 24, left: 20, right: 20}
+                            padding: Inset{top: 8, left: 2, right: 2, bottom: 12}
+                            draw_bg +: {
+                                border_color: mod.widgets.RINX_BORDER_OVERLAY
+                                border_size: 1.0
+                                border_radius: mod.widgets.RINX_RADIUS_LG
+                            }
+                        }
                     }
                 }
                 create_poll_slot := LazyModalSlot {
@@ -585,6 +595,9 @@ script_mod! {
             article_window_host := ArticleWindowHost {}
             web_browser_window_host := WebBrowserWindowHost {}
             mini_apps_window_host := MiniAppsWindowHost {}
+            space_management_window_host := SpaceManagementWindowHost {}
+            settings_window_host := SettingsWindowHost {}
+            call_window_host := CallWindowHost {}
 
             main_window := Window {
                 window.inner_size: vec2(1280, 800)
@@ -1294,10 +1307,52 @@ impl MatchEvent for App {
                     if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(space_management_modal)) {
                         self.ui.space_management_panel(cx, ids!(space_management_modal.content)).action(cx, modal, action);
                     }
+                    self.space_management_window_host(cx).close(cx);
+                } else if self.docks_mini_apps() && crate::home::home_screen::effective_is_desktop(cx) {
+                    self.space_management_window_host(cx).action(cx, action);
                 } else {
                     let modal = self.ensure_overlay_modal(cx, id!(space_management_modal));
                     self.ui.space_management_panel(cx, ids!(space_management_modal.content)).action(cx, modal, action);
                 }
+            }
+            if let Some(action) = action.downcast_ref::<crate::home::call_window::CallWindowAction>() {
+                if matches!(action, crate::home::call_window::CallWindowAction::HangUp) {
+                    self.call_window_host(cx).close(cx);
+                } else if self.docks_mini_apps() && crate::home::home_screen::effective_is_desktop(cx) {
+                    self.call_window_host(cx).action(cx, action);
+                } else if let crate::home::call_window::CallWindowAction::Join { call_url, .. } = action
+                    && let Ok(parsed) = url::Url::parse(call_url)
+                {
+                    let modal = self.ensure_overlay_modal(cx, id!(web_browser_modal));
+                    self.ui.web_browser(cx, ids!(web_browser_modal.content)).action(cx, modal, &WebBrowserAction::Open(parsed));
+                }
+            }
+            if let Some(nav) = action.downcast_ref::<NavigationBarAction>() {
+                match nav {
+                    NavigationBarAction::OpenSettings
+                        if self.docks_mini_apps() && crate::home::home_screen::effective_is_desktop(cx) =>
+                    {
+                        crate::settings::window::set_uses_native_window(cx, true);
+                        self.settings_window_host(cx).open(cx, &self.app_state, false);
+                    }
+                    NavigationBarAction::OpenOwnProfile
+                        if self.docks_mini_apps() && crate::home::home_screen::effective_is_desktop(cx) =>
+                    {
+                        crate::settings::window::set_uses_native_window(cx, true);
+                        self.settings_window_host(cx).open(cx, &self.app_state, true);
+                    }
+                    NavigationBarAction::CloseSettings => {
+                        self.settings_window_host(cx).close(cx);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(focus) = action.downcast_ref::<crate::settings::crypto_settings::CryptoSettingsAction>()
+                && focus.pin.is_current()
+                && self.docks_mini_apps()
+                && crate::home::home_screen::effective_is_desktop(cx)
+            {
+                self.settings_window_host(cx).open(cx, &self.app_state, false);
             }
             #[cfg(feature = "agent_chat")]
             if let Some(action) = action.downcast_ref::<AgentOpsAction>() {
@@ -2346,6 +2401,9 @@ impl App {
         if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(space_management_modal)) {
             self.ui.space_management_panel(cx, ids!(space_management_modal.content)).action(cx, modal, &SpaceManagementAction::Close);
         }
+        self.space_management_window_host(cx).close(cx);
+        self.settings_window_host(cx).close(cx);
+        self.call_window_host(cx).close(cx);
         // The New room form holds the old account's draft and request id.
         if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(new_room_modal)) {
             crate::home::new_room_dialog::NewRoomDialogWidgetRefExt::new_room_dialog(&self.ui, cx, ids!(new_room_modal.content)).action(cx, modal, &crate::home::new_room_dialog::NewRoomAction::Close);
@@ -2535,6 +2593,7 @@ pub fn register_widgets(vm: &mut ScriptVm) {
     crate::home::script_mod(vm);
     crate::login::script_mod(vm);
     crate::logout::script_mod(vm);
+    crate::settings::window::script_mod(vm);
     account_overlay::script_mod(vm);
     embedded_content::script_mod(vm);
 }
@@ -3052,6 +3111,10 @@ impl App {
         if !e.modifiers.is_primary() {
             return;
         }
+        if e.key_code == KeyCode::Comma && self.app_state.logged_in {
+            cx.action(NavigationBarAction::OpenSettings);
+            return;
+        }
         let current = self.app_state.app_prefs.ui_zoom;
         let new_zoom = match e.key_code {
             KeyCode::Equals | KeyCode::NumpadEquals | KeyCode::NumpadAdd => {
@@ -3071,13 +3134,25 @@ impl App {
             items: vec![
                 MacosMenu::Sub {
                     name: "Hagency".into(),
-                    items: vec![MacosMenu::Item {
-                        name: "Quit Hagency".into(),
-                        command: live_id!(quit),
-                        key: KeyCode::KeyQ,
-                        shift: false,
-                        enabled: true,
-                    dock: false,}],
+                    items: vec![
+                        MacosMenu::Item {
+                            name: "Settings…".into(),
+                            command: live_id!(open_settings),
+                            key: KeyCode::Comma,
+                            shift: false,
+                            enabled: true,
+                            dock: false,
+                        },
+                        MacosMenu::Line,
+                        MacosMenu::Item {
+                            name: "Quit Hagency".into(),
+                            command: live_id!(quit),
+                            key: KeyCode::KeyQ,
+                            shift: false,
+                            enabled: true,
+                            dock: false,
+                        },
+                    ],
                 },
                 MacosMenu::Sub {
                     name: "View".into(),
@@ -3112,6 +3187,12 @@ impl App {
 
     /// Connects `MacosMenuCommand`s to the existing zoom shortcut handlers.
     fn handle_ui_zoom_menu_command(&mut self, cx: &mut Cx, command: LiveId) {
+        if command == live_id!(open_settings) {
+            if self.app_state.logged_in {
+                cx.action(NavigationBarAction::OpenSettings);
+            }
+            return;
+        }
         let current = self.app_state.app_prefs.ui_zoom;
         let new_zoom = if command == live_id!(zoom_in) {
             current.zoom_in_by(UiZoom::STEP)
@@ -3174,6 +3255,9 @@ impl App {
                     // so close its secondary windows with the main one.
                     self.moments_window_host(cx).close(cx);
                     self.article_window_host(cx).close(cx);
+                    self.space_management_window_host(cx).close(cx);
+                    self.settings_window_host(cx).close(cx);
+                    self.call_window_host(cx).close(cx);
                     self.close_web_browser(cx);
                     self.close_mini_apps(cx);
                 }
@@ -3183,6 +3267,9 @@ impl App {
                     self.preserve_reader_session(cx);
                     self.moments_window_host(cx).close(cx);
                     self.article_window_host(cx).close(cx);
+                    self.space_management_window_host(cx).close(cx);
+                    self.settings_window_host(cx).close(cx);
+                    self.call_window_host(cx).close(cx);
                     self.close_web_browser(cx);
                     self.close_mini_apps(cx);
                 }
@@ -3216,6 +3303,21 @@ impl App {
     fn article_window_host(&self, cx: &mut Cx) -> crate::article_app::window::ArticleWindowHostRef {
         use crate::article_app::window::ArticleWindowHostWidgetRefExt;
         self.ui.widget(cx, ids!(article_window_host)).as_article_window_host()
+    }
+
+    fn space_management_window_host(&self, cx: &mut Cx) -> crate::home::space_management_window::SpaceManagementWindowHostRef {
+        use crate::home::space_management_window::SpaceManagementWindowHostWidgetRefExt;
+        self.ui.widget(cx, ids!(space_management_window_host)).as_space_management_window_host()
+    }
+
+    fn settings_window_host(&self, cx: &mut Cx) -> crate::settings::window::SettingsWindowHostRef {
+        use crate::settings::window::SettingsWindowHostWidgetRefExt;
+        self.ui.widget(cx, ids!(settings_window_host)).as_settings_window_host()
+    }
+
+    fn call_window_host(&self, cx: &mut Cx) -> crate::home::call_window::CallWindowHostRef {
+        use crate::home::call_window::CallWindowHostWidgetRefExt;
+        self.ui.widget(cx, ids!(call_window_host)).as_call_window_host()
     }
 
     fn persistence_owner(&self) -> Option<OwnedUserId> {
@@ -5286,12 +5388,14 @@ mod caption_controls_tests {
         assert_eq!(app.caption_tabs_snapshot.active_tab, Some(r2.tab_id()));
         assert_eq!(app.ui.caption_tab_bar(&cx, ids!(caption_tab_bar)).tab_count(&cx), 2);
 
-        // Navigate to Settings, then click tab r1 -> returns to home chat view on r1.
+        // Navigate to Settings -> on desktop, Settings opens in its own native OS window
+        // while keeping the main chat view pinned on Home!
         let open_settings = cx.capture_actions(|cx| {
             cx.action(NavigationBarAction::OpenSettings);
         });
         dispatch_all(&mut cx, &mut app, open_settings);
-        assert_eq!(app.app_state.selected_tab, SelectedTab::Settings);
+        assert!(app.settings_window_host(&mut cx).is_open());
+        assert_eq!(app.app_state.selected_tab, SelectedTab::Home);
 
         let select_r1 = cx.capture_actions(|cx| {
             cx.action(CaptionTabBarAction::SelectTab(r1.tab_id()));
@@ -5429,7 +5533,7 @@ mod caption_controls_tests {
             );
         }
         assert!(!app.ui.caption_menu(&cx, ids!(caption_menu)).is_currently_shown());
-        assert_eq!(app.app_state.selected_tab, SelectedTab::Settings);
+        assert!(app.settings_window_host(&mut cx).is_open());
 
         // 2. Return to Chats and open AccountMenu over RoomsSidebar; verify AccountMenu
         //    settings_item wins MouseMove + click over RoomsSidebar underneath.
