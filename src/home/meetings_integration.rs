@@ -34,7 +34,7 @@ use makepad_widgets::*;
 use matrix_sdk::{Client, ruma::OwnedRoomId};
 use std::{
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
 
@@ -277,9 +277,11 @@ fn share(cx: &mut Cx, meeting: &MeetingInfo, room_id: Option<OwnedRoomId>) {
     if !copied {
         cx.copy_to_clipboard(&text);
     }
-    notice("Meeting invitation copied", PopupKind::Success);
+    notice(
+        "Meeting invitation copied to clipboard.",
+        PopupKind::Success,
+    );
     let Some(id) = room_id else {
-        notice("Choose a chat to share the invitation", PopupKind::Info);
         return;
     };
     let Some(room) = get_client().and_then(|c| c.get_room(&id)) else {
@@ -498,8 +500,20 @@ pub(crate) struct Coordinator {
     timer: Timer,
     agenda_retry: Option<(Timer, String)>,
     rtc: Option<RtcSessionController>,
+    #[cfg(test)]
+    signal_sink: Option<std::sync::mpsc::Sender<Signal>>,
     media: Devices,
     local: String,
+    local_role: ParticipantRole,
+    hand_raised: bool,
+    guest_screen_share_allowed: bool,
+    self_unmute_blocked: bool,
+    mute_all_blocks_unmute: bool,
+    // HostControlApplied is separate from the RTC roster. The latter
+    // retains the role from Welcome/PeerJoined even after promotion.
+    role_changes: std::collections::HashMap<String, ParticipantRole>,
+    sources_refreshed: Option<Instant>,
+    meeting: Option<MeetingInfo>,
     peers: Vec<ParticipantSummary>,
     waiting: Vec<(String, String)>,
     subscriptions: Vec<(String, bool, VideoQualityLayer)>,
@@ -699,6 +713,7 @@ impl Coordinator {
         self.list = None;
         self.needs_hub = false;
         self.clipboard_request = None;
+        self.reset_controls();
         if self.surface.take().is_none() {
             return;
         }
@@ -729,17 +744,219 @@ impl Coordinator {
         cx.redraw_all();
     }
 
-    fn send(&self, msg: Signal) {
-        if let Some(rtc) = &self.rtc
-            && rtc.send(msg).is_err()
-        {
+    fn send(&self, msg: Signal) -> bool {
+        #[cfg(test)]
+        if let Some(sink) = &self.signal_sink {
+            return sink.send(msg).is_ok();
+        }
+        let Some(rtc) = &self.rtc else { return false };
+        if rtc.send(msg).is_err() {
             failed();
+            return false;
+        }
+        true
+    }
+
+    fn reset_controls(&mut self) {
+        self.hand_raised = false;
+        self.local_role = ParticipantRole::default();
+        self.guest_screen_share_allowed = false;
+        self.self_unmute_blocked = false;
+        self.mute_all_blocks_unmute = false;
+        self.role_changes.clear();
+        self.sources_refreshed = None;
+        self.meeting = None;
+    }
+
+    fn is_moderator(&self) -> bool {
+        matches!(
+            self.local_role,
+            ParticipantRole::Host | ParticipantRole::CoHost
+        )
+    }
+
+    fn can_share_screen(&self) -> bool {
+        self.local_role != ParticipantRole::Guest || self.guest_screen_share_allowed
+    }
+
+    fn sync_stage_controls(&self, cx: &mut Cx, stage: &mut MeetingStageView) {
+        stage.set_host(cx, self.is_moderator());
+    }
+
+    fn update_roster(&mut self, mut peers: Vec<ParticipantSummary>) {
+        self.role_changes
+            .retain(|id, _| peers.iter().any(|p| &p.peer_id == id));
+        for peer in &mut peers {
+            if peer.role != ParticipantRole::Host
+                && let Some(role) = self.role_changes.get(&peer.peer_id)
+            {
+                peer.role = *role;
+            }
+            if peer.peer_id == self.local {
+                // Level-only snapshots may arrive before the RaiseHand echo.
+                peer.hand_raised = self.hand_raised;
+                self.local_role = peer.role;
+            }
+        }
+        self.peers = peers;
+    }
+
+    fn refresh_controls(&self, cx: &mut Cx) {
+        if let Some(page) = &self.surface
+            && let Some(mut stage) = page
+                .widget(cx, ids!(stage))
+                .borrow_mut::<MeetingStageView>()
+        {
+            stage.set_participants(cx, self.peers.clone());
+            self.sync_stage_controls(cx, &mut stage);
+        }
+    }
+
+    // The pinned UI does not emit SetHandRaised yet.
+    #[allow(dead_code, reason = "wired by the next hagency-meet-ui revision")]
+    fn set_hand_raised(&mut self, cx: &mut Cx, raised: bool) {
+        if !self.connected || self.hand_raised == raised {
+            return;
+        }
+        if !self.send(Signal::RaiseHand { raised }) {
+            // Restore the optimistic button state if the command queue is full.
+            self.refresh_controls(cx);
+            return;
+        }
+        self.hand_raised = raised;
+        if let Some(me) = self.peers.iter_mut().find(|p| p.peer_id == self.local) {
+            me.hand_raised = raised;
+        }
+        self.refresh_controls(cx);
+    }
+
+    fn update_meeting(&mut self, cx: &mut Cx, update: impl Fn(&mut MeetingInfo)) {
+        if let Some(created) = self.intent.as_mut().and_then(|i| i.created.as_mut()) {
+            update(created);
+        }
+        if let Some(meeting) = &mut self.meeting {
+            update(meeting);
+            if let Some(page) = &self.surface
+                && let Some(mut stage) = page
+                    .widget(cx, ids!(stage))
+                    .borrow_mut::<MeetingStageView>()
+            {
+                stage.set_meeting(cx, meeting.clone());
+            }
+        }
+    }
+
+    fn apply_host_control(&mut self, cx: &mut Cx, command: Control) {
+        match command {
+            Control::AdmitWaiting { wait_id } | Control::RejectWaiting { wait_id } => {
+                self.waiting.retain(|(id, _)| id != &wait_id);
+            }
+            Control::AdmitAllWaiting => self.waiting.clear(),
+            Control::SetLocked { locked } => self.update_meeting(cx, |m| m.locked = locked),
+            Control::SetWaitingRoom { enabled } => self.update_meeting(cx, |m| {
+                m.guest_join_policy = if enabled {
+                    GuestJoinPolicy::WaitingRoom
+                } else {
+                    GuestJoinPolicy::PasscodeDirect
+                };
+            }),
+            Control::MuteAll { allow_self_unmute } => {
+                self.mute_all_blocks_unmute = !allow_self_unmute;
+                if !self.is_moderator() {
+                    self.self_unmute_blocked = !allow_self_unmute;
+                    self.media.action(cx, &MeetUiAction::SetMicrophone(false));
+                    self.media_state(cx);
+                }
+            }
+            Control::MutePeer { peer_id } if peer_id == self.local => {
+                self.media.action(cx, &MeetUiAction::SetMicrophone(false));
+                self.media_state(cx);
+            }
+            Control::RequestUnmute { peer_id } if peer_id == self.local => {
+                // Permission to unmute is not consent to activate the mic.
+                self.self_unmute_blocked = false;
+                notice(
+                    "The host asked you to unmute your microphone.",
+                    PopupKind::Info,
+                );
+            }
+            Control::SetGuestScreenShare { allowed } => {
+                self.guest_screen_share_allowed = allowed;
+                if !self.can_share_screen() && self.media.flags[2] {
+                    self.media
+                        .action(cx, &MeetUiAction::SetScreenSharing(false));
+                    if let Some(me) = self.peers.iter_mut().find(|p| p.peer_id == self.local) {
+                        me.screen_sharing = false;
+                    }
+                    self.media_state(cx);
+                    notice(
+                        "The host disabled screen sharing for guests.",
+                        PopupKind::Warning,
+                    );
+                }
+                self.update_meeting(cx, |m| m.guest_screen_share_allowed = allowed);
+                self.refresh_controls(cx);
+            }
+            Control::SetCoHost { peer_id, is_cohost } => {
+                let role = if is_cohost {
+                    ParticipantRole::CoHost
+                } else {
+                    ParticipantRole::Member
+                };
+                if peer_id == self.local && self.local_role != ParticipantRole::Host {
+                    self.local_role = role;
+                    self.self_unmute_blocked = !is_cohost && self.mute_all_blocks_unmute;
+                }
+                if let Some(peer) = self.peers.iter_mut().find(|p| p.peer_id == peer_id) {
+                    if peer.role == ParticipantRole::Host {
+                        return;
+                    }
+                    peer.role = role;
+                }
+                self.role_changes.insert(peer_id, role);
+                self.refresh_controls(cx);
+            }
+            // PeerLeft and MeetingEnded arrive via the RTC event queue.
+            Control::MutePeer { .. }
+            | Control::RequestUnmute { .. }
+            | Control::KickPeer { .. }
+            | Control::EndMeetingForAll => {}
+        }
+    }
+
+    fn refresh_share_sources(&mut self, cx: &mut Cx, stage_ref: &WidgetRef) {
+        if !self.connected
+            || !DESKTOP
+            || self
+                .sources_refreshed
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+        {
+            return;
+        }
+        if let Some(mut stage) = stage_ref.borrow_mut::<MeetingStageView>() {
+            self.sources_refreshed = Some(Instant::now());
+            stage.set_screen_share_sources(
+                cx,
+                screen_share_sources()
+                    .into_iter()
+                    .map(|s| hagency_meet_ui::ScreenShareSource {
+                        id: s.id,
+                        title: s.title,
+                        is_display: matches!(s.kind, TargetKind::Display(_)),
+                    })
+                    .collect(),
+            );
         }
     }
 
     fn media_state(&self, cx: &mut Cx) {
         let [mic, camera, share] = if let Some(state) = self.media.mobile_state {
-            [!state.mic_muted, state.camera_on, state.screen_on]
+            // A native stop acknowledgement may trail a host revocation.
+            [
+                !state.mic_muted && self.media.flags[0],
+                state.camera_on,
+                state.screen_on && self.media.flags[2],
+            ]
         } else {
             self.media.flags
         };
@@ -951,11 +1168,30 @@ impl Coordinator {
                 LeaveOrEndMeeting { end_for_all: true } if self.connected => {
                     self.send(Signal::HostControl {
                         command: Control::EndMeetingForAll,
-                    })
+                    });
                 }
                 LeaveOrEndMeeting { .. } => self.leave(cx, ui),
-                HostControl(command) => self.send(Signal::HostControl { command }),
-                SendChat(text) => self.send(Signal::ChatMessage { text }),
+                HostControl(command) => {
+                    self.send(Signal::HostControl { command });
+                }
+                SendChat(text) => {
+                    self.send(Signal::ChatMessage { text });
+                }
+                SetScreenSharing(true) | StartScreenShareWithSource { .. }
+                    if !self.connected || !self.can_share_screen() =>
+                {
+                    if self.connected {
+                        notice(
+                            "The host disabled screen sharing for guests.",
+                            PopupKind::Warning,
+                        );
+                        self.media_state(cx);
+                    }
+                }
+                SetMicrophone(true) if self.connected && self.self_unmute_blocked => {
+                    notice("The host has disabled self-unmute.", PopupKind::Warning);
+                    self.media_state(cx);
+                }
                 StartScreenShareWithSource { source_id } if self.connected && DESKTOP => {
                     self.media.start_screen_share(cx, Some(&source_id));
                     self.media_state(cx);
@@ -1183,8 +1419,21 @@ impl Coordinator {
                     self_participant: me,
                 } => {
                     self.connected = true;
-                    self.media.on_connected(cx, self.intent.as_mut());
+                    self.reset_controls();
                     self.local = me.peer_id.clone();
+                    self.local_role = me.role;
+                    self.guest_screen_share_allowed = meeting.guest_screen_share_allowed;
+                    self.meeting = Some(meeting.clone());
+                    if !self.can_share_screen()
+                        && let Some(intent) = &mut self.intent
+                        && std::mem::take(&mut intent.screen)
+                    {
+                        notice(
+                            "The host disabled screen sharing for guests.",
+                            PopupKind::Warning,
+                        );
+                    }
+                    self.media.on_connected(cx, self.intent.as_mut());
                     if let Some(intent) = &self.intent {
                         if let Some((id, title)) = &intent.room {
                             if call_window::active_local_call_for_room(id).is_none() {
@@ -1202,10 +1451,7 @@ impl Coordinator {
                         }
                         if let Some(mut stage) = stage_ref.borrow_mut::<MeetingStageView>() {
                             stage.set_meeting(cx, meeting);
-                            stage.set_host(
-                                cx,
-                                matches!(me.role, ParticipantRole::Host | ParticipantRole::CoHost),
-                            );
+                            self.sync_stage_controls(cx, &mut stage);
                             stage.set_local_peer(cx, &me.peer_id);
                             stage.set_security(
                                 cx,
@@ -1216,19 +1462,6 @@ impl Coordinator {
                                 },
                             );
                             stage.set_supports_camera_flip(cx, !DESKTOP);
-                            if DESKTOP {
-                                stage.set_screen_share_sources(
-                                    cx,
-                                    screen_share_sources()
-                                        .into_iter()
-                                        .map(|s| hagency_meet_ui::ScreenShareSource {
-                                            id: s.id,
-                                            title: s.title,
-                                            is_display: matches!(s.kind, TargetKind::Display(_)),
-                                        })
-                                        .collect(),
-                                );
-                            }
                         }
                     }
                     self.media_state(cx);
@@ -1243,7 +1476,7 @@ impl Coordinator {
                         .iter()
                         .map(|p| &p.peer_id)
                         .ne(peers.iter().map(|p| &p.peer_id));
-                    self.peers = peers;
+                    self.update_roster(peers);
                     self.sync_local_level();
                     if let Some(mut stage) = stage_ref.borrow_mut::<MeetingStageView>() {
                         stage.set_participants(cx, self.peers.clone());
@@ -1288,10 +1521,7 @@ impl Coordinator {
         {
             stage.set_participants(cx, self.peers.clone());
         }
-        let Some(rtc) = &self.rtc else {
-            return;
-        };
-        while let Some(signal) = rtc.pop_signal() {
+        while let Some(signal) = self.rtc.as_ref().and_then(|r| r.pop_signal()) {
             match signal {
                 ServerSignalMsg::WaitingGuestArrived {
                     wait_id,
@@ -1301,26 +1531,9 @@ impl Coordinator {
                     self.waiting.retain(|(id, _)| id != &wait_id);
                     self.waiting.push((wait_id, display_name));
                 }
-                ServerSignalMsg::HostControlApplied { command, .. } => match command {
-                    Control::AdmitWaiting { wait_id } | Control::RejectWaiting { wait_id } => {
-                        self.waiting.retain(|(id, _)| id != &wait_id)
-                    }
-                    Control::AdmitAllWaiting => self.waiting.clear(),
-                    Control::SetLocked { locked } => {
-                        if let Some(mut stage) = stage_ref.borrow_mut::<MeetingStageView>() {
-                            stage.set_locked(cx, locked);
-                        }
-                    }
-                    Control::MutePeer { peer_id } if peer_id == self.local => {
-                        self.media.action(cx, &MeetUiAction::SetMicrophone(false));
-                        self.media_state(cx);
-                    }
-                    Control::MuteAll { .. } => {
-                        self.media.action(cx, &MeetUiAction::SetMicrophone(false));
-                        self.media_state(cx);
-                    }
-                    _ => {}
-                },
+                ServerSignalMsg::HostControlApplied { command, .. } => {
+                    self.apply_host_control(cx, command);
+                }
                 ServerSignalMsg::Error { .. } => failed(),
                 _ => continue,
             }
@@ -1331,6 +1544,10 @@ impl Coordinator {
         if !self.connected {
             return;
         }
+        self.refresh_share_sources(cx, &stage_ref);
+        let Some(rtc) = &self.rtc else {
+            return;
+        };
         while let Some(mut frame) = rtc.pop_frame() {
             if frame.peer_id.is_empty() {
                 frame.peer_id = self.local.clone();
@@ -2271,6 +2488,157 @@ mod tests {
     }
 
     #[test]
+    fn host_controls_and_hand_raise_survive_rtc_roster_updates() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut me = participant("me");
+        me.role = ParticipantRole::Member;
+        me.audio_muted = true;
+        let roster = vec![participant("host"), me];
+        let page = meeting_surface(&mut cx);
+        let controls = page.widget(&cx, ids!(host_controls));
+        assert!(!controls.is_empty() && !controls.visible());
+        let mut c = Coordinator {
+            surface: Some(page),
+            connected: true,
+            local: "me".into(),
+            peers: roster.clone(),
+            signal_sink: Some(tx),
+            ..Default::default()
+        };
+        c.apply_host_control(
+            &mut cx,
+            Control::MuteAll {
+                allow_self_unmute: false,
+            },
+        );
+        assert!(c.self_unmute_blocked);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Signal::UpdateMediaState {
+                audio_muted: true,
+                ..
+            })
+        ));
+        c.apply_host_control(
+            &mut cx,
+            Control::RequestUnmute {
+                peer_id: "other".into(),
+            },
+        );
+        assert!(c.self_unmute_blocked);
+        c.apply_host_control(
+            &mut cx,
+            Control::RequestUnmute {
+                peer_id: "me".into(),
+            },
+        );
+        assert!(!c.self_unmute_blocked && !c.media.flags[0]);
+        assert!(rx.try_recv().is_err());
+
+        c.set_hand_raised(&mut cx, true);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Signal::RaiseHand { raised: true })
+        ));
+        assert!(c.hand_raised && c.peers[1].hand_raised && !c.peers[0].hand_raised);
+        c.apply_host_control(
+            &mut cx,
+            Control::SetCoHost {
+                peer_id: "me".into(),
+                is_cohost: true,
+            },
+        );
+        c.update_roster(roster.clone());
+        assert!(controls.visible());
+        assert!(c.is_moderator() && c.peers[1].hand_raised);
+        assert_eq!(c.peers[1].role, ParticipantRole::CoHost);
+        c.apply_host_control(
+            &mut cx,
+            Control::MuteAll {
+                allow_self_unmute: false,
+            },
+        );
+        assert!(rx.try_recv().is_err());
+        c.apply_host_control(
+            &mut cx,
+            Control::SetCoHost {
+                peer_id: "me".into(),
+                is_cohost: false,
+            },
+        );
+        c.update_roster(roster);
+        assert!(!controls.visible());
+        assert!(!c.is_moderator() && c.self_unmute_blocked);
+        assert_eq!(c.peers[1].role, ParticipantRole::Member);
+        assert_eq!(c.peers[0].role, ParticipantRole::Host);
+        c.set_hand_raised(&mut cx, false);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Signal::RaiseHand { raised: false })
+        ));
+        assert!(!c.hand_raised && !c.peers[1].hand_raised);
+        c.set_hand_raised(&mut cx, true);
+        c.leave(&mut cx, &WidgetRef::empty());
+        assert!(!c.connected && !c.hand_raised && c.role_changes.is_empty());
+    }
+
+    #[test]
+    fn host_revocation_stops_guest_sharing_and_clears_waiting_guests() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut me = participant("me");
+        me.role = ParticipantRole::Guest;
+        me.screen_sharing = true;
+        let mut c = Coordinator {
+            connected: true,
+            local: "me".into(),
+            local_role: me.role,
+            peers: vec![me],
+            signal_sink: Some(tx),
+            guest_screen_share_allowed: true,
+            waiting: vec![
+                ("1".into(), "A".into()),
+                ("2".into(), "B".into()),
+                ("3".into(), "C".into()),
+            ],
+            ..Default::default()
+        };
+        c.media.flags[2] = true;
+        c.apply_host_control(&mut cx, Control::SetGuestScreenShare { allowed: false });
+        assert!(!c.can_share_screen() && !c.media.flags[2] && !c.peers[0].screen_sharing);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Signal::UpdateMediaState {
+                screen_sharing: false,
+                ..
+            })
+        ));
+        c.apply_host_control(&mut cx, Control::SetGuestScreenShare { allowed: true });
+        assert!(c.can_share_screen() && !c.media.flags[2]);
+        c.local_role = ParticipantRole::Member;
+        c.media.flags[2] = true;
+        c.apply_host_control(&mut cx, Control::SetGuestScreenShare { allowed: false });
+        assert!(c.can_share_screen() && c.media.flags[2]);
+        assert!(rx.try_recv().is_err());
+        c.apply_host_control(
+            &mut cx,
+            Control::AdmitWaiting {
+                wait_id: "1".into(),
+            },
+        );
+        c.apply_host_control(
+            &mut cx,
+            Control::RejectWaiting {
+                wait_id: "2".into(),
+            },
+        );
+        assert_eq!(c.waiting, vec![("3".into(), "C".into())]);
+        c.apply_host_control(&mut cx, Control::AdmitAllWaiting);
+        assert!(c.waiting.is_empty());
+    }
+
+    #[test]
     fn local_meter_follows_capture_and_clears_on_mute_without_changing_remote_levels() {
         let mut c = Coordinator {
             local: "self".into(),
@@ -2530,10 +2898,8 @@ mod tests {
         assert_eq!(frame.y_plane[2], frame.y_plane[3]);
     }
 
-    #[test]
-    fn meeting_surface_contains_live_widgets_and_only_lobby_starts_visible() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        let page = cx.with_vm(|vm| {
+    fn meeting_surface(cx: &mut Cx) -> WidgetRef {
+        cx.with_vm(|vm| {
             makepad_widgets::script_mod(vm);
             crate::app::register_widgets(vm);
             vm.capture_errors();
@@ -2542,7 +2908,13 @@ mod tests {
             let errors = vm.take_errors();
             assert!(errors.is_empty(), "{errors:?}");
             page
-        });
+        })
+    }
+
+    #[test]
+    fn meeting_surface_contains_live_widgets_and_only_lobby_starts_visible() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let page = meeting_surface(&mut cx);
         assert!(
             page.widget(&cx, ids!(lobby))
                 .borrow::<PreJoinLobbyView>()

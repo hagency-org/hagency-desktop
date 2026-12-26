@@ -164,12 +164,12 @@ script_mod! {
         width: Fill height: Fill flow: Overlay
         preparation := SolidView {
             width: Fill height: Fill
-            draw_bg +: {color: #xF1F5F9} // theme-content: match the embedded pre-join card canvas
+            draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
             lobby := PreJoinLobbyView {}
         }
         stage_container := SolidView {
             visible: false width: Fill height: Fill
-            draw_bg +: {color: #x0B1120} // theme-content: seamless backdrop for the dark video stage
+            draw_bg +: {color: #x101722} // theme-content: match Hagency dark video stage canvas
             stage := MeetingStageView {}
         }
         pip_container := View {
@@ -181,7 +181,7 @@ script_mod! {
     mod.widgets.CallWindow = Window {
         window.inner_size: vec2(1180, 760)
         window.title: #(crate::i18n::tr("Meetings"))
-        pass +: {clear_color: #x0B1120} // theme-content: avoid a flash between stage frames
+        pass +: {clear_color: #x101722} // theme-content: match Hagency dark video stage canvas
         body +: { meeting_surface := mod.widgets.MeetSurface {} }
     }
     mod.widgets.CallWindowHost = #(CallWindowHost::register_widget(vm)) {}
