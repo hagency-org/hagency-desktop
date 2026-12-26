@@ -55,6 +55,7 @@ pub mod space_lobby;
 pub mod space_management;
 pub mod space_management_window;
 pub mod call_window;
+pub mod meetings_integration;
 pub mod room_registration;
 pub mod new_room_dialog;
 pub mod spaces_bar;

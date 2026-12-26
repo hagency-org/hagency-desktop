@@ -200,6 +200,10 @@ script_mod! {
                         }
                     }
 
+                    meetings_page := View {
+                        width: Fill height: Fill
+                        AccountCachedWidget { meeting_hub := mod.widgets.MeetingHubView {} }
+                    }
                     contacts_page := MobileHub {kind: 0}
                     discover_page := MobileHub {kind: 1}
                     me_page := MobileHub {kind: 2}
@@ -285,6 +289,10 @@ script_mod! {
                                 }
                             }
 
+                            meetings_page := View {
+                                width: Fill height: Fill
+                                AccountCachedWidget { meeting_hub := mod.widgets.MeetingHubView {} }
+                            }
                             contacts_page := MobileHub {kind: 0}
                             discover_page := MobileHub {kind: 1}
                             me_page := MobileHub {kind: 2}
@@ -912,7 +920,7 @@ impl Widget for HomeScreen {
         // the PageFlip widget will have been reset to its default,
         // so we must re-set it to the correct page based on `app_state.selected_tab`.
         self.update_active_page_from_selection(cx, app_state);
-        let show_tabs = matches!(app_state.selected_tab, SelectedTab::Home | SelectedTab::Agents | SelectedTab::Contacts | SelectedTab::Discover | SelectedTab::Me | SelectedTab::Space {..})
+        let show_tabs = matches!(app_state.selected_tab, SelectedTab::Home | SelectedTab::Agents | SelectedTab::Meetings | SelectedTab::Contacts | SelectedTab::Discover | SelectedTab::Me | SelectedTab::Space {..})
             && !(app_state.selected_tab == SelectedTab::Contacts && self.mobile_detail_open);
         self.view.view(cx, ids!(mobile_navigation)).set_visible(cx, show_tabs);
         let desktop_nav_rail = self.view.widget(cx, ids!(Desktop.desktop_nav_rail));
@@ -1148,6 +1156,7 @@ impl HomeScreen {
                     SelectedTab::Space { .. }
                     | SelectedTab::Home => id!(home_page),
                     SelectedTab::Agents => id!(agents_page),
+                    SelectedTab::Meetings => id!(meetings_page),
                     SelectedTab::Contacts => id!(contacts_page),
                     SelectedTab::Discover => id!(discover_page),
                     SelectedTab::Me => id!(me_page),
