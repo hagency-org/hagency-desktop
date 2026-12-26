@@ -1926,7 +1926,7 @@ mod mini_apps_side_tests {
     use crate::hagency::ui::HagencyAction;
     use crate::miniapps::{
         MiniAppsAction,
-        side::{MiniAppsSideRegionRef, MiniAppsSideRegionWidgetExt, SideLayout, CHAT_MIN, HANDLE, ROOMS_DEFAULT, SIDE_DEFAULT, SIDE_MIN},
+        side::{MiniAppsSideRegionRef, MiniAppsSideRegionWidgetExt, SideLayout, CHAT_MIN, HANDLE, ROOMS_DEFAULT, SIDE_DEFAULT, SIDE_MIN, SIDE_SNAP_CLOSE},
         surface::SurfaceKey,
     };
     use crate::shared::navigation_bar_button::NavigationBarButtonAction;
@@ -2448,6 +2448,96 @@ mod mini_apps_side_tests {
         for r in inside {
             assert!(r.pos.x + r.size.x <= docked.pos.x + docked.size.x + 1.0, "nothing runs past the tab's right edge: {r:?} in {docked:?}");
         }
+    }
+
+    /// Drag through the requested raw widths, redrawing between moves so the
+    /// handle must keep its capture even when it jumps to the right edge.
+    fn drag_side(cx: &mut Cx, home: &mut HomeScreen, state: &mut AppState, width: f64, widths: &[f64]) {
+        use std::cell::Cell;
+        let region = side(cx, home);
+        let from = region.docked_width().unwrap() - HANDLE;
+        let grip = rect(cx, home, ids!(mini_apps_side.handle));
+        assert_eq!(grip.size.x, HANDLE);
+        let start = grip.pos + grip.size * 0.5;
+        let mut abs = start;
+        let window_id = WindowId(0, 0);
+        let button = MouseButton::PRIMARY;
+        let modifiers = KeyModifiers::default();
+        cx.fingers.first_mouse_button = Some((button, window_id));
+        let down = Event::MouseDown(MouseDownEvent {
+            abs, button, window_id, modifiers, handled: Cell::new(Area::Empty), time: 1.0,
+        });
+        home.handle_event(cx, &down, &mut Scope::with_data(state));
+        for (i, &raw) in widths.iter().enumerate() {
+            abs = start + dvec2(from - raw, 0.0);
+            let moved = Event::MouseMove(MouseMoveEvent {
+                abs, lock_delta: DVec2::default(), window_id, modifiers,
+                handled: Cell::new(Area::Empty), time: 1.1 + i as f64 * 0.1,
+            });
+            home.handle_event(cx, &moved, &mut Scope::with_data(state));
+            frame(cx, home, state, width);
+            let preview = raw < SIDE_SNAP_CLOSE;
+            assert_eq!(region.docked_width(), Some(if preview { HANDLE } else { raw.max(SIDE_MIN) + HANDLE }));
+            assert_eq!(home.view.widget(cx, ids!(mini_apps_side.frame)).visible(), !preview);
+            assert!(home.view.widget(cx, ids!(mini_apps_side.handle)).visible());
+            if preview {
+                let handle = rect(cx, home, ids!(mini_apps_side.handle));
+                assert!((handle.pos.x + HANDLE - width).abs() < 0.01, "{handle:?}");
+            }
+        }
+        let up = Event::MouseUp(MouseUpEvent { abs, button, window_id, modifiers, time: 2.0 });
+        home.handle_event(cx, &up, &mut Scope::with_data(state));
+        cx.fingers.first_mouse_button = None;
+        frame(cx, home, state, width);
+    }
+
+    #[test]
+    fn snapping_the_side_closed_keeps_the_agent_tab_and_its_width_for_reopening() {
+        let width = 1280.0;
+        let (mut cx, mut home, mut state) = home(width);
+        state.mini_apps_width = Some(420.0);
+        frame(&mut cx, &mut home, &mut state, width);
+        frame(&mut cx, &mut home, &mut state, width);
+        let full = rect(&mut cx, &home, ids!(dock)).size.x;
+        let region = side(&mut cx, &home);
+        region.open(&mut cx, &MiniAppsAction::OpenAgent);
+        frame(&mut cx, &mut home, &mut state, width);
+        let agent = region.selected().unwrap();
+        let panel = region.surface(&mut cx, agent).panel(&mut cx);
+        assert_eq!(region.docked_width(), Some(420.0 + HANDLE));
+
+        drag_side(&mut cx, &mut home, &mut state, width, &[SIDE_SNAP_CLOSE, SIDE_SNAP_CLOSE - 1.0]);
+        assert!(!home.view.widget(&mut cx, ids!(mini_apps_side)).visible());
+        assert_eq!(region.docked_width(), None);
+        assert_eq!(home.view.widget(&mut cx, ids!(Desktop.home_screen_page_flip)).walk(&mut cx).width, Size::fill());
+        assert_eq!(rect(&mut cx, &home, ids!(dock)).size.x, full);
+        assert_eq!(state.mini_apps_width, Some(420.0));
+        assert_eq!(region.tabs(), vec![agent]);
+        assert!(panel.is_open());
+
+        region.open(&mut cx, &MiniAppsAction::OpenAgent);
+        frame(&mut cx, &mut home, &mut state, width);
+        assert_docked_beside_chat(&mut cx, &home, width);
+        assert_eq!(region.docked_width(), Some(420.0 + HANDLE));
+        assert_eq!(region.tabs(), vec![agent]);
+        assert_eq!(region.surface(&mut cx, agent).panel(&mut cx).widget_uid(), panel.widget_uid());
+        region.close_all(&mut cx);
+    }
+
+    #[test]
+    fn dragging_back_out_of_snap_preview_keeps_the_pane_docked() {
+        let width = 1000.0;
+        let (mut cx, mut home, mut state) = home(width);
+        frame(&mut cx, &mut home, &mut state, width);
+        frame(&mut cx, &mut home, &mut state, width);
+        let region = side(&mut cx, &home);
+        region.open(&mut cx, &MiniAppsAction::Open);
+        frame(&mut cx, &mut home, &mut state, width);
+        drag_side(&mut cx, &mut home, &mut state, width, &[120.0, SIDE_SNAP_CLOSE, 320.0]);
+        assert_docked_beside_chat(&mut cx, &home, width);
+        assert_eq!(region.docked_width(), Some(320.0 + HANDLE));
+        assert_eq!(state.mini_apps_width, Some(320.0));
+        region.close_all(&mut cx);
     }
 
     #[test]
