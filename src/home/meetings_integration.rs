@@ -781,6 +781,8 @@ impl Coordinator {
 
     fn sync_stage_controls(&self, cx: &mut Cx, stage: &mut MeetingStageView) {
         stage.set_host(cx, self.is_moderator());
+        stage.set_guest_screen_share_allowed(cx, self.guest_screen_share_allowed);
+        stage.set_hand_raised(cx, self.hand_raised);
     }
 
     fn update_roster(&mut self, mut peers: Vec<ParticipantSummary>) {
@@ -812,8 +814,6 @@ impl Coordinator {
         }
     }
 
-    // The pinned UI does not emit SetHandRaised yet.
-    #[allow(dead_code, reason = "wired by the next hagency-meet-ui revision")]
     fn set_hand_raised(&mut self, cx: &mut Cx, raised: bool) {
         if !self.connected || self.hand_raised == raised {
             return;
@@ -1177,6 +1177,7 @@ impl Coordinator {
                 SendChat(text) => {
                     self.send(Signal::ChatMessage { text });
                 }
+                SetHandRaised(raised) => self.set_hand_raised(cx, raised),
                 SetScreenSharing(true) | StartScreenShareWithSource { .. }
                     if !self.connected || !self.can_share_screen() =>
                 {
