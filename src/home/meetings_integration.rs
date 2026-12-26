@@ -956,6 +956,10 @@ impl Coordinator {
                 LeaveOrEndMeeting { .. } => self.leave(cx, ui),
                 HostControl(command) => self.send(Signal::HostControl { command }),
                 SendChat(text) => self.send(Signal::ChatMessage { text }),
+                StartScreenShareWithSource { source_id } if self.connected && DESKTOP => {
+                    self.media.start_screen_share(cx, Some(&source_id));
+                    self.media_state(cx);
+                }
                 SetMicrophone(_) | SetCamera(_) | SetScreenSharing(_) | FlipCamera
                 | SetAudioRoute(_) | SelectDevice(_)
                     if self.surface.is_some() =>
@@ -1212,6 +1216,19 @@ impl Coordinator {
                                 },
                             );
                             stage.set_supports_camera_flip(cx, !DESKTOP);
+                            if DESKTOP {
+                                stage.set_screen_share_sources(
+                                    cx,
+                                    screen_share_sources()
+                                        .into_iter()
+                                        .map(|s| hagency_meet_ui::ScreenShareSource {
+                                            id: s.id,
+                                            title: s.title,
+                                            is_display: matches!(s.kind, TargetKind::Display(_)),
+                                        })
+                                        .collect(),
+                                );
+                            }
                         }
                     }
                     self.media_state(cx);
