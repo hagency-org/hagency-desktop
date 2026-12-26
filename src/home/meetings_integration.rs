@@ -615,6 +615,20 @@ impl Coordinator {
             {
                 self.refresh(cx, ui, state);
             }
+            if let Some(req) = action.downcast_ref::<crate::matrix_links::MeetDeepLinkRequested>() {
+                let _ = crate::matrix_links::take_pending_meet_deep_link();
+                let intent = Intent {
+                    code: req.meeting_code.clone(),
+                    pass: req.passcode.clone(),
+                    token: req.pwd_token.clone(),
+                    ..Default::default()
+                };
+                if self.surface.is_some() {
+                    self.compact(cx, ui, false);
+                } else if self.job.is_none() {
+                    self.job = Some(Job::spawn(preview(intent)));
+                }
+            }
             if let Some(action) = action.downcast_ref::<CallWindowAction>() {
                 match action {
                     CallWindowAction::HangUp => self.close(cx, ui),
@@ -796,7 +810,19 @@ impl Coordinator {
             event,
             Event::Signal | Event::Startup | Event::Foreground | Event::AppOpen(_)
         ) {
-            if let Some(intent) = EXTERNAL.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some(intent) = EXTERNAL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .or_else(|| {
+                    crate::matrix_links::take_pending_meet_deep_link().map(|req| Intent {
+                        code: req.meeting_code,
+                        pass: req.passcode,
+                        token: req.pwd_token,
+                        ..Default::default()
+                    })
+                })
+            {
                 if self.surface.is_some() {
                     self.compact(cx, ui, false);
                 } else if self.job.is_none() {
