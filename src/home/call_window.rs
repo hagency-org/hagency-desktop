@@ -160,6 +160,15 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
+    let CopilotButton = ButtonFlat {
+        width: Fit height: 30 margin: 0 padding: Inset{left: 10 right: 10}
+        draw_text +: {color: #xEDF2FA color_hover: #xFFFFFF color_down: #xFFFFFF text_style +: {font_size: 10.5}} // theme-content: desktop control overlay
+        draw_bg +: {border_radius: 15 border_size: 0 color: #x09616F color_default: #x09616F color_hover: #x0B7987 color_down: #x075260} // theme-content: desktop control overlay
+    }
+    let CopilotLabel = Label {
+        width: Fill padding: 0 max_lines: 1 text_overflow: TextOverflow.Ellipsis
+        draw_text +: {color: #xEDF2FA text_style +: {font_size: 10.5}} // theme-content: desktop control overlay
+    }
     mod.widgets.MeetSurface = View {
         width: Fill height: Fill flow: Overlay
         preparation := SolidView {
@@ -170,7 +179,37 @@ script_mod! {
         stage_container := SolidView {
             visible: false width: Fill height: Fill
             draw_bg +: {color: #x101722} // theme-content: match Hagency dark video stage canvas
+            flow: Overlay
             stage := MeetingStageView {}
+            copilot_entry := View {
+                width: Fill height: Fit align: Align{x: 1.0} padding: Inset{top: 58 right: 18}
+                open_copilot := CopilotButton {text: #(crate::i18n::tr("Remote desktop · Freefall"))}
+            }
+            copilot_container := SolidView {
+                visible: false width: Fill height: Fill flow: Down
+                draw_bg +: {color: #x101722} // theme-content: video stage canvas
+                copilot_header := SolidView {
+                    width: Fill height: 38 flow: Right align: Align{y: 0.5} spacing: 8 padding: Inset{left: 10 right: 8}
+                    draw_bg +: {color: #x1B2636} // theme-content: desktop control overlay
+                    View {
+                        width: Fill height: Fit flow: Down spacing: 1
+                        copilot_title := CopilotLabel {text: #(crate::i18n::tr("Remote desktop · Freefall co-pilot"))}
+                        copilot_hint := CopilotLabel {text: #(crate::i18n::tr("Local desktop preview")) draw_text +: {color: #x94A3B8 text_style +: {font_size: 9.}}} // theme-content: desktop control overlay
+                    }
+                    close_copilot := CopilotButton {text: #(crate::i18n::tr("Back to meeting"))}
+                }
+                copilot_notice := CopilotLabel {
+                    visible: false max_lines: 4 padding: Inset{left: 10 right: 10 top: 6 bottom: 6}
+                }
+                control_prompt := SolidView {
+                    visible: false width: Fill height: 38 flow: Right align: Align{y: 0.5} spacing: 5 padding: Inset{left: 10 right: 8}
+                    draw_bg +: {color: #x1B2636} // theme-content: desktop control overlay
+                    control_requester := CopilotLabel {}
+                    approve_control := CopilotButton {text: #(crate::i18n::tr("Allow control"))}
+                    deny_control := CopilotButton {text: #(crate::i18n::tr("Deny"))}
+                }
+                copilot := RemoteDesktopCopilotView {width: Fill height: Fill}
+            }
         }
         pip_container := View {
             visible: false width: Fill height: Fill

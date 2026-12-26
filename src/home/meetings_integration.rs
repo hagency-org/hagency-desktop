@@ -40,6 +40,1041 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+use futures_util::FutureExt;
+use hagency_meet_agent::{
+    AdvisorReply, AdvisorRequest, ChatTurn, DispatchReceipt, MatrixAndWebhookDispatcher,
+    MeetingAgentSession, ProposalStatus, ReplyAudience, ScreenContextHint,
+};
+use hagency_meet_ui::{UiAgentTaskProposal, VideoTexture};
+use hagency_remote_desktop::{
+    self as remote, AutopilotState, ControlGrantState as Grant, RemoteControlMode as Mode,
+    RemoteCopilotUiAction as CopilotAction, RemoteDesktopCopilotView as CopilotView,
+    RemoteDesktopMessage as Wire, RemoteDesktopSession,
+};
+
+impl Coordinator {
+    fn begin_advisor(&mut self, cx: &mut Cx, room: &str) {
+        // The embedded observer is distinct from the local human. The human's
+        // own chat echo can wake the advisor too. Never change RTC media here.
+        self.advisor = Some(MeetingAgentSession::new(
+            room,
+            format!("observer:{}", uuid::Uuid::new_v4()),
+        ));
+        self.sync_advisor(cx);
+    }
+
+    fn sync_advisor(&self, cx: &mut Cx) {
+        let Some(agent) = &self.advisor else { return };
+        let memory = agent.memory();
+        if let Some(mut stage) = self.stage(cx).borrow_mut::<MeetingStageView>() {
+            stage.set_advisor_state(
+                cx,
+                agent.is_listening(),
+                agent.mode() == hagency_meet_agent::AgentPresenceMode::AwakenedAdvisor,
+                &memory.current_topic,
+            );
+            stage.set_task_proposals(
+                cx,
+                memory
+                    .proposals
+                    .iter()
+                    .filter(|p| p.status != ProposalStatus::Dismissed)
+                    .map(|p| UiAgentTaskProposal {
+                        proposal_id: p.proposal_id.clone(),
+                        target_label: p.target.label().into(),
+                        title: p.title.clone(),
+                        detail: p.instruction.clone(),
+                        meta: p.meta(),
+                        dispatched: p.status == ProposalStatus::Dispatched,
+                    })
+                    .collect(),
+            );
+        }
+    }
+
+    fn advisor_reply(&self, cx: &mut Cx, result: Option<Result<Option<AdvisorReply>, String>>) {
+        match result {
+            Some(Ok(Some(reply))) => {
+                // Recaps have no room transport. Public responses are shown
+                // in the drawer without echoing every observer into chat.
+                if let Some(mut stage) = self.stage(cx).borrow_mut::<MeetingStageView>() {
+                    stage.push_advisor_reply(
+                        cx,
+                        &reply.spoken_brief,
+                        &reply.detailed_markdown,
+                        matches!(reply.audience, ReplyAudience::Private { .. }),
+                    );
+                }
+            }
+            Some(Ok(None)) => {}
+            _ => self.toast(cx, tr("Meeting advisor unavailable."), PopupKind::Warning),
+        }
+        self.sync_advisor(cx);
+    }
+
+    fn chat_received(&mut self, cx: &mut Cx, sender: Option<&str>, name: String, text: String) {
+        if let Some(raw) = text.strip_prefix(RDP_PREFIX) {
+            // Never infer input authority from display names or JSON. RTC
+            // adapters without sender IDs are only usable for human chat.
+            if let Some(peer) = sender {
+                self.receive_desktop(cx, peer, raw);
+            } else if raw.len() <= 4096
+                && self
+                    .copilot
+                    .missing_identity_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                && let Ok(packet) = serde_json::from_str::<DesktopPacket>(raw)
+                && packet.to == self.local
+                && matches!(
+                    packet.message,
+                    Wire::Control(Grant::RequestControl { .. } | Grant::RespondControl { .. })
+                )
+            {
+                self.copilot.missing_identity_at = Some(Instant::now());
+                self.toast(
+                    cx,
+                    tr("Desktop control requires verified participant identity."),
+                    PopupKind::Warning,
+                );
+            }
+            return;
+        }
+        if let Some(mut stage) = self.stage(cx).borrow_mut::<MeetingStageView>() {
+            stage.push_chat(cx, &name, &text);
+        }
+        if text.starts_with("[任务派单 -> ") {
+            return;
+        }
+        let Some(agent) = &mut self.advisor else {
+            return;
+        };
+        // The pinned RuleAndContext backend is entirely synchronous. Poll it
+        // once rather than blocking the render loop on a runtime or network.
+        let result = agent
+            .ingest_chat(ChatTurn {
+                sender_peer_id: sender.unwrap_or_default().to_owned(),
+                sender_name: name,
+                text,
+                elapsed_secs: self.elapsed.unwrap_or_default(),
+            })
+            .now_or_never();
+        self.advisor_reply(cx, result);
+    }
+
+    fn advisor_action(
+        &mut self,
+        cx: &mut Cx,
+        action: &MeetUiAction,
+        selected: Option<OwnedRoomId>,
+    ) {
+        let Some(agent) = &mut self.advisor else {
+            return;
+        };
+        match action {
+            MeetUiAction::SetAdvisorListening(on) => {
+                agent.set_listening(*on);
+                self.sync_screen_context(cx);
+            }
+            MeetUiAction::AskMeetingAdvisor { .. } | MeetUiAction::RequestAdvisorCatchUp => {
+                let name = self
+                    .peers
+                    .iter()
+                    .find(|p| p.peer_id == self.local)
+                    .map(|p| p.display_name.clone())
+                    .unwrap_or_else(display_name);
+                let request = if let MeetUiAction::AskMeetingAdvisor { prompt } = action {
+                    AdvisorRequest::GiveOpinion {
+                        requester_name: name,
+                        custom_prompt: prompt.clone(),
+                        include_screen_context: agent.memory().screen.is_some(),
+                    }
+                } else {
+                    AdvisorRequest::CatchMeUp {
+                        requester_peer_id: self.local.clone(),
+                        requester_name: name,
+                    }
+                };
+                let result = agent.request(request).now_or_never().map(|r| r.map(Some));
+                self.advisor_reply(cx, result);
+                return;
+            }
+            MeetUiAction::DismissAdvisorTask { proposal_id } => {
+                let _ = agent.dismiss_proposal(proposal_id);
+            }
+            MeetUiAction::ApproveAdvisorTask { proposal_id } => {
+                let Some(task) = agent.memory().proposals.iter().find(|p| {
+                    p.proposal_id == *proposal_id && p.status == ProposalStatus::PendingApproval
+                }) else {
+                    return;
+                };
+                let target = task.target.label().to_owned();
+                let text = format!("[任务派单 -> {target}] {}", task.title);
+                let room = self
+                    .intent
+                    .as_ref()
+                    .and_then(|i| i.room.as_ref().map(|r| r.0.clone()))
+                    .or_else(|| {
+                        self.meeting
+                            .as_ref()?
+                            .matrix_room_id
+                            .as_deref()?
+                            .try_into()
+                            .ok()
+                    })
+                    .or(selected);
+                let chat_sent = self.send(Signal::ChatMessage { text });
+                let epoch = account_session::epoch();
+                let agent = self.advisor.as_mut().unwrap();
+                agent.set_dispatch_sink(MatrixAndWebhookDispatcher::new(move |payload| {
+                    let id = payload.webhook_json["proposal_id"]
+                        .as_str()
+                        .ok_or("missing proposal")?
+                        .to_owned();
+                    if let Some(room) = room.as_ref().and_then(|id| get_client()?.get_room(id)) {
+                        account_session::spawn(async move {
+                            if epoch == account_session::epoch()
+                                && room
+                                    .send_raw("m.room.message", payload.matrix_content)
+                                    .await
+                                    .is_err()
+                                && epoch == account_session::epoch()
+                            {
+                                notice("Could not send the task to Matrix.", PopupKind::Warning);
+                                SignalToUI::set_ui_signal();
+                            }
+                        });
+                    } else if !chat_sent {
+                        return Err("No task transport".into());
+                    }
+                    Ok(DispatchReceipt { delivery_id: id })
+                }));
+                if agent.approve_proposal(proposal_id).is_ok() {
+                    self.toast(
+                        cx,
+                        &format!("{} {target}", tr("Task dispatched to")),
+                        PopupKind::Success,
+                    );
+                } else {
+                    self.toast(cx, tr("Task dispatch failed."), PopupKind::Warning);
+                }
+            }
+            _ => return,
+        }
+        self.sync_screen_context(cx);
+        self.sync_advisor(cx);
+    }
+}
+
+const RDP_PREFIX: &str = "\u{2063}hagency-rdp1:";
+const LEASE_SECS: u32 = 120;
+
+// No identity field: only the authenticated sender on the server signal
+// may operate a grant. A fresh request nonce binds responses and sequence
+// numbers to this instance of the share.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopPacket {
+    to: String,
+    grant: uuid::Uuid,
+    sequence: u64,
+    message: Wire,
+}
+
+struct ControlLink {
+    peer: String,
+    id: uuid::Uuid,
+    requested: Mode,
+    hosting: bool,
+    approved: bool,
+    deadline: Instant,
+    tx: u64,
+    rx: u64,
+}
+impl ControlLink {
+    fn new(peer: String, id: uuid::Uuid, requested: Mode, hosting: bool) -> Self {
+        Self {
+            peer,
+            id,
+            requested,
+            hosting,
+            approved: false,
+            deadline: Instant::now() + Duration::from_secs(30),
+            tx: 0,
+            rx: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Copilot {
+    session: Option<RemoteDesktopSession>,
+    link: Option<ControlLink>,
+    escape: remote::DoubleEscape,
+    presenter: Option<String>,
+    missing_identity_at: Option<Instant>,
+    texture: VideoTexture,
+    next_step: Option<Instant>,
+    mode: Mode,
+    takeover: bool,
+    live_input: bool,
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    worker: Option<oneshot::Receiver<DriverResult>>,
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    driver: Option<PathBuf>,
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+enum DriverResult {
+    Plan(PathBuf, Vec<remote::PlannedDesktopStep>),
+    Preview(String),
+    Finished(u64, bool),
+    Failed,
+}
+
+impl Copilot {
+    fn upload(&mut self, cx: &mut Cx, page: &WidgetRef, frame: &DecodedVideoFrame) {
+        if !page.widget(cx, ids!(copilot_container)).visible() {
+            return;
+        }
+        if self.texture.upload_nv12(cx, frame).is_ok()
+            && let Some(texture) = self.texture.texture()
+            && let Some(view) = page.widget(cx, ids!(copilot)).borrow::<CopilotView>()
+        {
+            view.set_screen(cx, texture.clone());
+        }
+    }
+
+    fn start_session(&mut self, live: bool) {
+        self.live_input = false;
+        #[cfg(all(target_os = "macos", not(test)))]
+        if live {
+            use remote::DesktopInputInjector;
+            let injector = remote::MacOsCgEventInjector::default();
+            if injector.is_accessibility_trusted() {
+                self.live_input = true;
+                self.session = Some(RemoteDesktopSession::new(
+                    remote::MacOsCgEventInjector::main_display(),
+                    Arc::new(injector),
+                ));
+                return;
+            }
+        }
+        let _ = live;
+        self.session = Some(RemoteDesktopSession::new(
+            remote::DisplayBounds {
+                origin_x: 0,
+                origin_y: 0,
+                width: 1280,
+                height: 720,
+            },
+            Arc::new(remote::RecordingDryRunInjector::default()),
+        ));
+    }
+
+    fn preview(&mut self, peer: &str, goal: &str) -> bool {
+        use remote::{PlannedDesktopStep as Step, DesktopAction as Op, RemoteInputEvent as Input};
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        let mut steps = remote::scripted_plan(goal).unwrap_or_default();
+        if steps.is_empty() || steps.iter().all(|s| matches!(s.action, Op::Preview)) {
+            let mut click = Step::new(
+                goal,
+                Op::Click {
+                    x_norm: 0.68,
+                    y_norm: 0.42,
+                },
+            );
+            click.requires_confirmation = true;
+            steps = vec![
+                Step::new(
+                    tr("Locate target"),
+                    Op::Input {
+                        event: Input::MouseMove {
+                            x_norm: 0.32,
+                            y_norm: 0.35,
+                        },
+                    },
+                ),
+                click,
+                Step::new(
+                    tr("Preview typing"),
+                    Op::Input {
+                        event: Input::Text {
+                            text: "Preview".into(),
+                        },
+                    },
+                ),
+            ];
+        }
+        session.start_task(peer, steps, true).is_ok()
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    fn plan(&mut self, peer: &str, goal: String) {
+        let Some(mut guard) = self.session.as_mut().and_then(|s| s.task_guard(peer).ok()) else {
+            return;
+        };
+        let (tx, rx) = oneshot::channel();
+        self.worker = Some(rx);
+        account_session::spawn(async move {
+            let result = match remote::FreefallProbe::doctor().await {
+                remote::FreefallStatus::Ready { path, .. } if guard.active() => {
+                    let mut steps = Vec::new();
+                    let runner = remote::FreefallCliRunner::new(path.clone());
+                    let plan = runner
+                        .plan(&mut guard, &goal, |step| {
+                            if steps.len() < 257 {
+                                steps.push(step)
+                            }
+                        })
+                        .await;
+                    if plan.is_err() || !guard.active() || steps.len() > 256 {
+                        DriverResult::Failed
+                    } else {
+                        // Plain CLI output is descriptive, not a structured
+                        // plan. Submit the actual single-turn command for review.
+                        if steps
+                            .iter()
+                            .all(|s| matches!(s.action, remote::DesktopAction::Preview))
+                        {
+                            steps = vec![remote::PlannedDesktopStep::new(
+                                "Freefall",
+                                remote::DesktopAction::Cli { goal },
+                            )];
+                        }
+                        for step in &mut steps {
+                            step.requires_confirmation = true;
+                        }
+                        DriverResult::Plan(path, steps)
+                    }
+                }
+                _ => DriverResult::Preview(goal),
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    fn execute(&mut self, job: remote::ApprovedAction) {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(target_os = "linux", not(target_env = "ohos"))
+        ))]
+        if let Some(path) = self.driver.clone() {
+            let (tx, rx) = oneshot::channel();
+            self.worker = Some(rx);
+            account_session::spawn(async move {
+                let id = job.id();
+                let ok = if matches!(job.action(), remote::DesktopAction::Mcp { .. }) {
+                    if let Ok(mut mcp) = remote::FreefallMcpSession::start(&path).await {
+                        let ok = mcp.execute(job).await.is_ok();
+                        mcp.stop().await;
+                        ok
+                    } else {
+                        false
+                    }
+                } else {
+                    remote::FreefallCliRunner::new(path)
+                        .execute(job, |_| {})
+                        .await
+                        .is_ok()
+                };
+                let _ = tx.send(DriverResult::Finished(id, ok));
+            });
+            return;
+        }
+        if let Some(session) = &mut self.session {
+            let _ = session.complete_action(job.id(), false);
+        }
+    }
+}
+
+impl Coordinator {
+    fn copilot_view(&self, cx: &Cx) -> WidgetRef {
+        self.surface
+            .as_ref()
+            .map(|p| p.widget(cx, ids!(copilot)))
+            .unwrap_or_default()
+    }
+
+    fn show_copilot(&mut self, cx: &mut Cx, show: bool) {
+        if !show {
+            self.stop_copilot(cx);
+            self.copilot_notice_until.set(None);
+            if let Some(page) = &self.surface {
+                page.widget(cx, ids!(copilot_notice)).set_visible(cx, false);
+                page.image(cx, ids!(copilot.screen)).set_texture(cx, None);
+            }
+        }
+        if let Some(page) = &self.surface {
+            page.widget(cx, ids!(stage)).set_visible(cx, !show);
+            page.widget(cx, ids!(copilot_entry)).set_visible(cx, !show);
+            page.widget(cx, ids!(copilot_container))
+                .set_visible(cx, show);
+            page.redraw(cx);
+        }
+        if show {
+            self.sync_screen_context(cx);
+        }
+    }
+
+    fn copilot_hint(&self, cx: &mut Cx, text: &str) {
+        if let Some(page) = &self.surface {
+            page.widget(cx, ids!(copilot_hint)).set_text(cx, text);
+        }
+    }
+
+    fn sync_screen_context(&mut self, cx: &mut Cx) {
+        let presenter = self
+            .peers
+            .iter()
+            .find(|p| p.screen_sharing && (p.peer_id != self.local || self.media.flags[2]))
+            .map(|p| (p.peer_id.clone(), p.display_name.clone()))
+            .or_else(|| self.media.flags[2].then(|| (self.local.clone(), display_name())));
+        let id = presenter.as_ref().map(|p| p.0.clone());
+        if self.copilot.presenter != id
+            || self
+                .copilot
+                .link
+                .as_ref()
+                .is_some_and(|l| !self.peers.iter().any(|p| p.peer_id == l.peer))
+        {
+            self.stop_copilot(cx);
+            self.copilot.presenter = id;
+            self.copilot.texture = VideoTexture::default();
+            if let Some(page) = &self.surface {
+                page.image(cx, ids!(copilot.screen)).set_texture(cx, None);
+            }
+        }
+        let title = self
+            .meeting
+            .as_ref()
+            .map(|m| m.title.clone())
+            .unwrap_or_default();
+        if let Some(agent) = self.advisor.as_mut() {
+            let (w, h) = self.copilot.texture.size();
+            agent.set_screen_context(presenter.as_ref().map(|(_, name)| ScreenContextHint {
+                presenter_name: name.clone(),
+                title_or_ocr_summary: title,
+                width: w as u32,
+                height: h as u32,
+            }));
+        }
+        if self.copilot.mode == Mode::ViewOnly && self.copilot.link.is_none() {
+            self.copilot_hint(
+                cx,
+                presenter
+                    .as_ref()
+                    .map(|p| p.1.as_str())
+                    .unwrap_or(tr("Local desktop preview")),
+            );
+        }
+    }
+
+    fn copilot_buttons(&mut self, cx: &mut Cx, actions: &Actions) {
+        let Some(page) = &self.surface else { return };
+        if page.button(cx, ids!(open_copilot)).clicked(actions) {
+            self.show_copilot(cx, true);
+        } else if page.button(cx, ids!(close_copilot)).clicked(actions) {
+            self.show_copilot(cx, false);
+        } else {
+            let approve = page.button(cx, ids!(approve_control)).clicked(actions);
+            if approve || page.button(cx, ids!(deny_control)).clicked(actions) {
+                self.respond_control(cx, approve);
+            }
+        }
+    }
+
+    fn set_copilot_mode(&mut self, cx: &mut Cx, mode: Mode, takeover: bool) {
+        self.copilot.mode = mode;
+        self.copilot.takeover = takeover;
+        if let Some(mut view) = self.copilot_view(cx).borrow_mut::<CopilotView>() {
+            view.set_mode(cx, mode, takeover);
+        }
+    }
+
+    fn send_desktop(&mut self, msg: Wire) -> bool {
+        let Some(link) = self.copilot.link.as_mut() else {
+            return false;
+        };
+        link.tx += 1;
+        let packet = DesktopPacket {
+            to: link.peer.clone(),
+            grant: link.id,
+            sequence: link.tx,
+            message: msg,
+        };
+        let Ok(body) = serde_json::to_string(&packet) else {
+            return false;
+        };
+        if body.len() + RDP_PREFIX.len() > 4096 {
+            return false;
+        }
+        self.send(Signal::ChatMessage {
+            text: format!("{RDP_PREFIX}{body}"),
+        })
+    }
+
+    fn stop_copilot(&mut self, cx: &mut Cx) {
+        if let Some(mut session) = self.copilot.session.take() {
+            session.emergency_stop();
+        }
+        if self.copilot.link.is_some() {
+            self.send_desktop(Wire::Control(Grant::EmergencyStop));
+        }
+        let presenter = self.copilot.presenter.take();
+        self.copilot = Copilot {
+            presenter,
+            ..Default::default()
+        };
+        self.set_copilot_mode(cx, Mode::ViewOnly, false);
+        if let Some(page) = &self.surface {
+            page.widget(cx, ids!(control_prompt)).set_visible(cx, false);
+        }
+    }
+
+    fn request_mode(&mut self, cx: &mut Cx, mode: Mode) {
+        self.stop_copilot(cx);
+        if mode == Mode::ViewOnly {
+            return;
+        }
+        let request = Grant::RequestControl {
+            controller_peer_id: self.local.clone(),
+            controller_name: display_name(),
+            requested_mode: mode,
+            reason: String::new(),
+        };
+        if let Some(peer) = self.copilot.presenter.clone().filter(|p| *p != self.local) {
+            self.copilot.link = Some(ControlLink::new(peer, uuid::Uuid::new_v4(), mode, false));
+            if self.send_desktop(Wire::Control(request)) {
+                self.copilot_hint(cx, tr("Control request sent."));
+            } else {
+                self.stop_copilot(cx);
+            }
+            return;
+        }
+        self.start_local_mode(cx, mode, &request, false);
+    }
+
+    fn start_local_mode(&mut self, cx: &mut Cx, mode: Mode, request: &Grant, live: bool) {
+        self.copilot.start_session(live);
+        if let Some(s) = &mut self.copilot.session
+            && s.request_control(&self.local, request).is_ok()
+            && s.respond_control(&self.local, true, mode, LEASE_SECS)
+                .is_ok()
+        {
+            self.set_copilot_mode(cx, mode, false);
+            if !self.copilot.live_input {
+                self.copilot_hint(cx, tr("Preview only"));
+            }
+        }
+    }
+
+    fn respond_control(&mut self, cx: &mut Cx, approved: bool) {
+        let Some(link) = self
+            .copilot
+            .link
+            .as_mut()
+            .filter(|l| l.hosting && !l.approved && l.deadline > Instant::now())
+        else {
+            return;
+        };
+        let Some(session) = &mut self.copilot.session else {
+            return;
+        };
+        let mode = link.requested;
+        let Ok(response) = session.respond_control(&link.peer, approved, mode, LEASE_SECS) else {
+            return;
+        };
+        link.approved = approved;
+        link.deadline = Instant::now() + Duration::from_secs(LEASE_SECS.into());
+        if let Some(page) = &self.surface {
+            page.widget(cx, ids!(control_prompt)).set_visible(cx, false);
+        }
+        let sent = self.send_desktop(Wire::Control(response));
+        if !approved || !sent {
+            self.copilot.link = None;
+            self.stop_copilot(cx);
+        } else {
+            self.set_copilot_mode(cx, mode, false);
+            if !self.copilot.live_input {
+                self.copilot_hint(cx, tr("Preview only"));
+            }
+        }
+    }
+    fn receive_desktop(&mut self, cx: &mut Cx, sender: &str, raw: &str) {
+        if !self.connected || sender == self.local || raw.len() > 4096 {
+            return;
+        }
+        let Ok(packet) = serde_json::from_str::<DesktopPacket>(raw) else {
+            return;
+        };
+        if packet.to != self.local {
+            return;
+        }
+        let Some(peer) = self.peers.iter().find(|p| p.peer_id == sender) else {
+            return;
+        };
+        if let Wire::Control(request @ Grant::RequestControl { requested_mode, .. }) =
+            &packet.message
+        {
+            if !self.media.flags[2]
+                || self.copilot.presenter.as_deref() != Some(&self.local)
+                || self.copilot.link.is_some()
+                || self.copilot.session.is_some()
+                || packet.sequence != 1
+            {
+                return;
+            }
+            let name = peer.display_name.clone();
+            let live = self.media.capture.as_ref().is_some_and(|c| c.main_display);
+            self.copilot.start_session(live);
+            if !self
+                .copilot
+                .session
+                .as_mut()
+                .is_some_and(|s| s.request_control(sender, request).is_ok())
+            {
+                self.copilot.session = None;
+                return;
+            }
+            let mut link = ControlLink::new(sender.into(), packet.grant, *requested_mode, true);
+            link.rx = packet.sequence;
+            self.copilot.link = Some(link);
+            self.show_copilot(cx, true);
+            if let Some(page) = &self.surface {
+                let title = if *requested_mode == Mode::FreefallAutopilot {
+                    tr("Freefall request from")
+                } else {
+                    tr("Control requested by")
+                };
+                page.widget(cx, ids!(control_requester))
+                    .set_text(cx, &format!("{title} · {name} ({sender})"));
+                page.widget(cx, ids!(control_prompt)).set_visible(cx, true);
+            }
+            if !self.copilot.live_input {
+                self.preview_notice(cx);
+            }
+            return;
+        }
+        let Some(link) = self.copilot.link.as_mut() else {
+            return;
+        };
+        if link.peer != sender
+            || packet.grant != link.id
+            || packet.sequence <= link.rx
+            || Instant::now() >= link.deadline
+        {
+            return;
+        }
+        if matches!(
+            packet.message,
+            Wire::Control(Grant::EmergencyStop | Grant::RevokeControl { .. })
+        ) {
+            self.copilot.link = None;
+            self.stop_copilot(cx);
+            return;
+        }
+        if packet.sequence != link.rx + 1 {
+            self.stop_copilot(cx);
+            return;
+        }
+        link.rx = packet.sequence;
+        match packet.message {
+            Wire::Control(Grant::RespondControl {
+                approved,
+                mode,
+                lease_ttl_secs,
+            }) if !link.hosting && !link.approved => {
+                if approved && link.requested == mode && (1..=LEASE_SECS).contains(&lease_ttl_secs)
+                {
+                    link.approved = true;
+                    link.deadline = Instant::now() + Duration::from_secs(lease_ttl_secs.into());
+                    self.set_copilot_mode(cx, mode, false);
+                    self.copilot_hint(
+                        cx,
+                        tr("Input is sent through meeting chat. Never type secrets."),
+                    );
+                } else {
+                    self.copilot.link = None;
+                    self.stop_copilot(cx);
+                    self.copilot_hint(cx, tr("Control request declined."));
+                }
+            }
+            Wire::Input(input)
+                if link.hosting && link.approved && self.media.flags[2] && input.valid() =>
+            {
+                if let Some(s) = &mut self.copilot.session
+                    && (s.human_input(sender, input).is_err() || s.mode() == Mode::ViewOnly)
+                {
+                    self.stop_copilot(cx);
+                }
+            }
+            Wire::Telemetry(event) if !link.hosting && link.approved => {
+                if let Some(mut view) = self.copilot_view(cx).borrow_mut::<CopilotView>() {
+                    view.telemetry(cx, &event);
+                }
+            }
+            // A controller cannot approve a host-side effect on its own.
+            _ => {}
+        }
+    }
+
+    fn preview_notice(&self, cx: &mut Cx) {
+        let text = if cfg!(target_os = "macos") {
+            tr(
+                "Enable Accessibility for Hagency Desktop in macOS Privacy & Security to control this display. Preview only.",
+            )
+        } else {
+            tr("Preview only")
+        };
+        self.copilot_hint(cx, text);
+        self.toast(cx, text, PopupKind::Warning);
+    }
+
+    fn start_copilot_task(&mut self, cx: &mut Cx, goal: String, dry: bool) {
+        if goal.trim().is_empty() || goal.len() > 4096 {
+            return;
+        }
+        if self.copilot.link.as_ref().is_some_and(|link| link.hosting)
+            || (!dry
+                && self
+                    .copilot
+                    .presenter
+                    .as_ref()
+                    .is_some_and(|id| *id != self.local))
+        {
+            self.copilot_hint(cx, tr("Only the presenter can start a live task."));
+            return;
+        }
+        if self.copilot.session.as_ref().is_some_and(|s| {
+            !matches!(
+                s.brake().state(),
+                AutopilotState::Idle | AutopilotState::Finished | AutopilotState::Aborted
+            )
+        }) {
+            return;
+        }
+        // A viewer can rehearse over a remote screen. Its goal stays on this
+        // device and takeover input must never use a previous remote grant.
+        self.stop_copilot(cx);
+        let mode = Mode::FreefallAutopilot;
+        self.start_local_mode(
+            cx,
+            mode,
+            &Grant::RequestControl {
+                controller_peer_id: self.local.clone(),
+                controller_name: display_name(),
+                requested_mode: mode,
+                reason: String::new(),
+            },
+            !dry && DESKTOP,
+        );
+        if !dry && DESKTOP {
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "windows",
+                all(target_os = "linux", not(target_env = "ohos"))
+            ))]
+            if !cfg!(target_os = "macos") || self.copilot.live_input {
+                self.copilot_hint(cx, tr("Checking Freefall…"));
+                self.copilot.plan(&self.local, goal);
+                return;
+            }
+            self.preview_notice(cx);
+        }
+        if !self.copilot.preview(&self.local, &goal) {
+            self.copilot_hint(cx, tr("Freefall task failed."));
+        }
+    }
+
+    fn copilot_action(&mut self, cx: &mut Cx, action: CopilotAction) {
+        if !self.connected {
+            return;
+        }
+        match action {
+            CopilotAction::EmergencyStop => {
+                self.stop_copilot(cx);
+                self.copilot_hint(cx, tr("Remote control stopped."));
+                return;
+            }
+            CopilotAction::RequestMode(mode) => self.request_mode(cx, mode),
+            CopilotAction::Input(event) => {
+                if !event.valid() {
+                    return;
+                }
+                if let Some(link) = &self.copilot.link {
+                    if !link.hosting
+                        && link.approved
+                        && self.copilot.mode == Mode::HumanRemote
+                        && !matches!(event, remote::RemoteInputEvent::ClipboardSync { .. })
+                        && !self.send_desktop(Wire::Input(event))
+                    {
+                        self.stop_copilot(cx);
+                    }
+                } else if let Some(s) = self.copilot.session.as_mut() {
+                    let _ = s.human_input(&self.local, event);
+                }
+            }
+            CopilotAction::Start { goal, dry_run } => self.start_copilot_task(cx, goal, dry_run),
+            CopilotAction::Decide {
+                approval_id,
+                decision,
+            } => {
+                if let Some(session) = self.copilot.session.as_mut()
+                    && let Ok(Some(job)) = session.decide(&approval_id, decision)
+                {
+                    self.copilot.execute(job);
+                }
+            }
+            CopilotAction::ResumeAutopilot => {
+                if let Some(s) = &mut self.copilot.session {
+                    let _ = s.resume_autopilot();
+                }
+            }
+            CopilotAction::None => return,
+        }
+        self.sync_telemetry(cx);
+    }
+
+    fn sync_telemetry(&mut self, cx: &mut Cx) {
+        let Some(s) = self.copilot.session.as_ref() else {
+            return;
+        };
+        let mode = s.mode();
+        let takeover = matches!(s.brake().state(), AutopilotState::HumanTakeover);
+        if (mode, takeover) != (self.copilot.mode, self.copilot.takeover) {
+            self.set_copilot_mode(cx, mode, takeover);
+        }
+        let widget = self.copilot_view(cx);
+        while let Some(event) = self
+            .copilot
+            .session
+            .as_mut()
+            .and_then(|s| s.pop_telemetry())
+        {
+            if let Some(mut view) = widget.borrow_mut::<CopilotView>() {
+                view.telemetry(cx, &event);
+            }
+            if self
+                .copilot
+                .link
+                .as_ref()
+                .is_some_and(|l| l.hosting && l.approved)
+            {
+                self.send_desktop(Wire::Telemetry(event));
+            }
+        }
+    }
+
+    fn copilot_tick(&mut self, cx: &mut Cx) {
+        let now = Instant::now();
+        if self
+            .copilot_notice_until
+            .get()
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.copilot_notice_until.set(None);
+            if let Some(page) = &self.surface {
+                page.widget(cx, ids!(copilot_notice)).set_visible(cx, false);
+            }
+        }
+        if self
+            .copilot
+            .link
+            .as_ref()
+            .is_some_and(|l| now >= l.deadline)
+            || self.copilot.session.as_mut().is_some_and(|s| s.poll())
+        {
+            let unanswered = self
+                .copilot
+                .link
+                .as_ref()
+                .is_some_and(|l| !l.hosting && !l.approved);
+            self.stop_copilot(cx);
+            if unanswered {
+                self.toast(
+                    cx,
+                    tr("No control response. Both clients need verified participant identities."),
+                    PopupKind::Warning,
+                );
+            }
+            self.copilot_hint(cx, tr("Remote control stopped."));
+            return;
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(target_os = "linux", not(target_env = "ohos"))
+        ))]
+        if let Some(rx) = self.copilot.worker.as_mut() {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(oneshot::error::TryRecvError::Empty) => return,
+                Err(_) => DriverResult::Failed,
+            };
+            self.copilot.worker = None;
+            let ok = match result {
+                DriverResult::Plan(path, steps) => {
+                    self.copilot.driver = Some(path);
+                    self.copilot
+                        .session
+                        .as_mut()
+                        .is_some_and(|s| s.start_task(&self.local, steps, false).is_ok())
+                }
+                DriverResult::Preview(goal) => {
+                    self.copilot_hint(cx, tr("Freefall is unavailable. Running a preview."));
+                    self.copilot.preview(&self.local, &goal)
+                }
+                DriverResult::Finished(id, ok) => {
+                    self.copilot
+                        .session
+                        .as_mut()
+                        .is_some_and(|s| s.complete_action(id, ok).is_ok())
+                        && ok
+                }
+                DriverResult::Failed => false,
+            };
+            if !ok {
+                if let Some(s) = self.copilot.session.as_mut() {
+                    s.abort();
+                }
+                self.copilot_hint(cx, tr("Freefall task failed."));
+            }
+        }
+        if let Some(s) = self.copilot.session.as_mut()
+            && matches!(s.brake().state(), AutopilotState::Running)
+            && self
+                .copilot
+                .next_step
+                .is_none_or(|deadline| now >= deadline)
+        {
+            self.copilot.next_step = Some(now + Duration::from_millis(650));
+            if let Ok(Some(job)) = s.advance() {
+                self.copilot.execute(job);
+            }
+        }
+        self.sync_telemetry(cx);
+    }
+}
+
 const DESKTOP: bool = cfg!(any(
     target_os = "macos",
     target_os = "windows",
@@ -677,6 +1712,9 @@ fn save_recording(tmp: &Path, dir: &Path, code: &str) -> std::io::Result<PathBuf
 
 #[derive(Default)]
 pub(crate) struct Coordinator {
+    advisor: Option<MeetingAgentSession>,
+    copilot: Copilot,
+    copilot_notice_until: std::cell::Cell<Option<Instant>>,
     job: Option<Job>,
     list: Option<Job>,
     intent: Option<Intent>,
@@ -789,7 +1827,13 @@ impl Coordinator {
             return;
         }
         if let Some(page) = &self.surface {
-            if page.widget(cx, ids!(stage_container)).visible() {
+            if page.widget(cx, ids!(copilot_container)).visible() {
+                let banner = page.widget(cx, ids!(copilot_notice));
+                banner.set_text(cx, text);
+                banner.set_visible(cx, true);
+                self.copilot_notice_until
+                    .set(Some(Instant::now() + Duration::from_secs(6)));
+            } else if page.widget(cx, ids!(stage_container)).visible() {
                 if let Some(mut v) = page
                     .widget(cx, ids!(stage))
                     .borrow_mut::<MeetingStageView>()
@@ -1096,6 +2140,9 @@ impl Coordinator {
     }
 
     fn compact(&mut self, cx: &mut Cx, ui: &WidgetRef, pip: bool) {
+        if pip {
+            self.show_copilot(cx, false);
+        }
         let Some(page) = self.surface.as_ref() else {
             return;
         };
@@ -1199,6 +2246,10 @@ impl Coordinator {
         self.needs_hub = false;
         self.clipboard_request = None;
         self.close_dialog(cx, ui);
+        self.show_copilot(cx, false);
+        self.copilot_view(cx)
+            .widget(cx, ids!(goal))
+            .set_text(cx, "");
         self.stop_recording_on_leave(cx, ui);
         self.pip_view = None;
         self.entered_passcode = None;
@@ -1294,6 +2345,8 @@ impl Coordinator {
     }
 
     fn reset_controls(&mut self) {
+        self.advisor = None;
+        self.copilot = Copilot::default();
         self.entered_host_passcode = None;
         self.elapsed = None;
         self.auto_share = false;
@@ -1583,6 +2636,9 @@ impl Coordinator {
                 screen_sharing: share,
             });
         }
+        if self.connected {
+            self.sync_screen_context(cx);
+        }
         if let Some(message) = self.media.device_warning.take() {
             self.toast(cx, message, PopupKind::Warning);
         }
@@ -1769,6 +2825,15 @@ impl Coordinator {
             }
         }
     }
+    fn begin_share(&mut self, cx: &mut Cx, source: Option<String>) {
+        // A controller's lease is scoped to one particular capture.
+        if self.media.flags[2] && source.is_some() {
+            self.stop_copilot(cx);
+        }
+        self.media.start_screen_share(cx, source.as_deref());
+        self.media_state(cx);
+    }
+
     fn request_share(&mut self, cx: &mut Cx, source: Option<String>) {
         if !self.connected || !self.can_share_screen() {
             return;
@@ -1795,8 +2860,7 @@ impl Coordinator {
                 PopupKind::Info,
             );
         } else {
-            self.media.start_screen_share(cx, source.as_deref());
-            self.media_state(cx);
+            self.begin_share(cx, source);
         }
     }
 
@@ -1824,8 +2888,7 @@ impl Coordinator {
                 PopupKind::Info,
             );
         } else if approved {
-            self.media.start_screen_share(cx, source.as_deref());
-            self.media_state(cx);
+            self.begin_share(cx, source);
         } else {
             self.toast(
                 cx,
@@ -1869,8 +2932,17 @@ impl Coordinator {
         {
             lobby.set_display_name(cx, name.trim());
         }
+        if self.connected {
+            self.copilot_buttons(cx, actions);
+        }
         let active_room = || state.selected_room.as_ref().map(|r| r.room_id().clone());
         for action in actions {
+            if self.connected
+                && let Some(command) = action.downcast_ref::<CopilotAction>()
+            {
+                self.copilot_action(cx, command.clone());
+                continue;
+            }
             if let Some(notification) = action.downcast_ref::<MeetingNotice>() {
                 self.toast(cx, &notification.0, notification.1);
                 continue;
@@ -2185,6 +3257,15 @@ impl Coordinator {
                 HostControl(command) => {
                     self.send(Signal::HostControl { command });
                 }
+                SetAdvisorListening(_)
+                | AskMeetingAdvisor { .. }
+                | RequestAdvisorCatchUp
+                | ApproveAdvisorTask { .. }
+                | DismissAdvisorTask { .. }
+                    if self.connected =>
+                {
+                    self.advisor_action(cx, action, active_room())
+                }
                 SendChat(text) => {
                     self.send(Signal::ChatMessage { text });
                 }
@@ -2231,6 +3312,14 @@ impl Coordinator {
     }
 
     pub(crate) fn event(&mut self, cx: &mut Cx, ui: &WidgetRef, state: &AppState, event: &Event) {
+        if self.connected
+            && let Event::KeyDown(k) = event
+            && k.key_code == KeyCode::Escape
+            && !k.is_repeat
+            && self.copilot.escape.press(Instant::now())
+        {
+            self.copilot_action(cx, CopilotAction::EmergencyStop);
+        }
         if matches!(event, Event::Shutdown) {
             self.close(cx, ui);
             return;
@@ -2480,6 +3569,12 @@ impl Coordinator {
                 }
         );
         match signal {
+            ServerSignalMsg::ChatBroadcast {
+                sender_peer_id,
+                sender_name,
+                text,
+                ..
+            } => self.chat_received(cx, Some(&sender_peer_id), sender_name, text),
             ServerSignalMsg::WaitingGuestArrived {
                 wait_id,
                 display_name,
@@ -2646,6 +3741,7 @@ impl Coordinator {
                         meeting.participant_count.max(1),
                     );
                     self.local = me.peer_id.clone();
+                    self.begin_advisor(cx, &meeting.meeting_id);
                     // Wait for the full roster before taking over an active share.
                     self.meeting = Some(meeting.clone());
                     if !self.can_share_screen()
@@ -2711,6 +3807,7 @@ impl Coordinator {
                         .map(|p| &p.peer_id)
                         .ne(peers.iter().map(|p| &p.peer_id));
                     self.update_roster(peers);
+                    self.sync_screen_context(cx);
                     if let Some(m) = &self.meeting {
                         update_live(cx, &m.meeting_code, MeetingStatus::Live, self.peers.len());
                     }
@@ -2726,11 +3823,7 @@ impl Coordinator {
                 }
                 RtcClientEvent::ChatReceived {
                     sender_name, text, ..
-                } => {
-                    if let Some(mut stage) = stage_ref.borrow_mut::<MeetingStageView>() {
-                        stage.push_chat(cx, &sender_name, &text);
-                    }
-                }
+                } => self.chat_received(cx, None, sender_name, text),
                 RtcClientEvent::LocalAudioLevel(level) => {
                     if let Some(mut lobby) = page
                         .widget(cx, ids!(lobby))
@@ -2773,6 +3866,7 @@ impl Coordinator {
         if !self.connected {
             return;
         }
+        self.copilot_tick(cx);
         self.start_requested_share(cx);
         self.clock(cx);
         self.refresh_share_sources(cx, &stage_ref);
@@ -2785,6 +3879,11 @@ impl Coordinator {
                     continue;
                 }
                 frame.peer_id = self.local.clone();
+            }
+            if frame.is_screen_share
+                && self.copilot.presenter.as_deref() == Some(frame.peer_id.as_str())
+            {
+                self.copilot.upload(cx, &page, &frame);
             }
             if let Some(mut stage) = stage_ref.borrow_mut::<MeetingStageView>() {
                 let _ = stage.set_frame(cx, &frame);
@@ -2895,6 +3994,7 @@ use std::sync::{
 // Cx video_decoder_start_box is a stub. The stream API accepts Annex B and
 // has VideoToolbox, Media Foundation and Linux implementations.
 struct Capture {
+    main_display: bool,
     active: Arc<AtomicBool>,
     stream: Option<desktop_screen_capture::Stream>,
 }
@@ -2978,6 +4078,7 @@ impl Capture {
         Some((
             Self {
                 active,
+                main_display: false,
                 stream: None,
             },
             tx,
@@ -2991,6 +4092,18 @@ impl Capture {
         publishing: Arc<AtomicBool>,
     ) -> Option<Self> {
         let (mut capture, tx) = Self::start(bridge, publishing.clone(), true)?;
+        #[cfg(target_os = "macos")]
+        {
+            // App-window fallback must not grant control over the whole desktop.
+            #[link(name = "CoreGraphics", kind = "framework")]
+            unsafe extern "C" {
+                fn CGPreflightScreenCaptureAccess() -> bool;
+            }
+            // SAFETY: a synchronous, parameterless permission check.
+            capture.main_display = matches!(target, TargetKind::Display(_))
+                && target == desktop_screen_capture::default_target()
+                && unsafe { CGPreflightScreenCaptureAccess() };
+        }
         capture.stream = Some(desktop_screen_capture::Stream::start(
             target,
             window_id,
@@ -4097,6 +5210,266 @@ mod tests {
     fn meeting_action(cx: &mut Cx, c: &mut Coordinator, action: MeetUiAction) {
         let actions: ActionsBuf = vec![Box::new(action)];
         c.actions(cx, &WidgetRef::empty(), &AppState::default(), &actions);
+    }
+
+    #[test]
+    fn advisor_listens_wakes_keeps_recaps_private_and_dispatches_once() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut c, rx) = stage_coordinator(&mut cx);
+        c.begin_advisor(&mut cx, "room");
+        let stage = c.stage(&cx);
+        let feed = stage.view(&cx, ids!(advisor_feed));
+        c.chat_received(&mut cx, None, "Lin".into(), "团队决定周五发布".into());
+        assert_eq!(
+            c.advisor.as_ref().unwrap().mode(),
+            hagency_meet_agent::AgentPresenceMode::ShadowListener
+        );
+        assert!(feed.borrow().unwrap().children.is_empty());
+        c.media.flags[2] = true;
+        c.sync_screen_context(&mut cx);
+        assert!(c.advisor.as_ref().unwrap().memory().screen.is_some());
+        c.media.flags[2] = false;
+        c.sync_screen_context(&mut cx);
+        assert!(c.advisor.as_ref().unwrap().memory().screen.is_none());
+        c.chat_received(&mut cx, Some("p"), "Lin".into(), "@Claude 如何推进".into());
+        assert_eq!(feed.borrow().unwrap().children.len(), 1);
+        meeting_action(
+            &mut cx,
+            &mut c,
+            MeetUiAction::AskMeetingAdvisor {
+                prompt: Some("给出建议".into()),
+            },
+        );
+        meeting_action(&mut cx, &mut c, MeetUiAction::RequestAdvisorCatchUp);
+        let rows = feed.borrow().unwrap().children.clone();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[0].1.widget(&cx, ids!(insight_label)).text(),
+            "私密补课"
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(!c.media.flags[0]);
+        for task in ["请 Muse 做一张海报", "Work Buddy 修一下登录问题"] {
+            c.chat_received(&mut cx, Some("p"), "Lin".into(), task.into());
+        }
+        assert!(stage.widget(&cx, ids!(advisor_dot)).visible());
+        let ids: Vec<_> = c
+            .advisor
+            .as_ref()
+            .unwrap()
+            .memory()
+            .proposals
+            .iter()
+            .map(|p| p.proposal_id.clone())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        for _ in 0..2 {
+            meeting_action(
+                &mut cx,
+                &mut c,
+                MeetUiAction::ApproveAdvisorTask {
+                    proposal_id: ids[0].clone(),
+                },
+            );
+        }
+        meeting_action(
+            &mut cx,
+            &mut c,
+            MeetUiAction::DismissAdvisorTask {
+                proposal_id: ids[1].clone(),
+            },
+        );
+        assert!(
+            matches!(rx.try_recv(),Ok(Signal::ChatMessage{text}) if text.starts_with("[任务派单 -> "))
+        );
+        assert!(rx.try_recv().is_err());
+        let proposals = &c.advisor.as_ref().unwrap().memory().proposals;
+        assert_eq!(proposals[0].status, ProposalStatus::Dispatched);
+        assert_eq!(proposals[1].status, ProposalStatus::Dismissed);
+        assert!(!stage.widget(&cx, ids!(advisor_dot)).visible());
+        meeting_action(&mut cx, &mut c, MeetUiAction::SetAdvisorListening(false));
+        assert!(!c.advisor.as_ref().unwrap().is_listening());
+        c.reset_controls();
+        assert!(c.advisor.is_none());
+    }
+
+    fn click_copilot_button(cx: &mut Cx, c: &mut Coordinator, root: &WidgetRef, id: LiveId) {
+        let uid = root.button(cx, &[id]).widget_uid();
+        let actions = cx.capture_actions(|cx| {
+            cx.widget_action(uid, ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        let actions = if root.borrow::<CopilotView>().is_some() {
+            cx.capture_actions(|cx| {
+                root.handle_event(cx, &Event::Actions(actions), &mut Scope::empty())
+            })
+        } else {
+            actions
+        };
+        c.actions(cx, &WidgetRef::empty(), &AppState::default(), &actions);
+    }
+
+    #[test]
+    fn copilot_mobile_takeover_resume_and_double_escape() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut c, _rx) = stage_coordinator(&mut cx);
+        let page = c.surface.clone().unwrap();
+        let panel = page.widget(&cx, ids!(copilot_container));
+        assert!(!panel.visible());
+        click_copilot_button(&mut cx, &mut c, &page, id!(open_copilot));
+        assert!(panel.visible());
+        assert!(!c.stage(&cx).visible());
+        let frame = DecodedVideoFrame {
+            peer_id: "p".into(),
+            is_screen_share: true,
+            width: 2,
+            height: 2,
+            y_plane: vec![16, 16, 235, 235],
+            uv_plane: vec![128, 128],
+            rotation_deg: 0,
+            pts_us: 1,
+        };
+        c.copilot.upload(&mut cx, &page, &frame);
+        let pixels = c.copilot.texture.texture().unwrap().take_vec_u32(&mut cx);
+        assert_eq!(pixels, [0xff000000, 0xff000000, 0xffffffff, 0xffffffff]);
+        let root = c.copilot_view(&cx);
+        {
+            let mut view = root.borrow_mut::<CopilotView>().unwrap();
+            view.set_viewport_width(&mut cx, 720.);
+            assert!(!view.is_mobile_layout());
+            view.set_viewport_width(&mut cx, 375.);
+            assert!(view.is_mobile_layout());
+        }
+        c.copilot_action(
+            &mut cx,
+            CopilotAction::Start {
+                goal: "删除草稿".into(),
+                dry_run: true,
+            },
+        );
+        c.copilot_tick(&mut cx);
+        c.copilot.next_step = None;
+        c.copilot_tick(&mut cx);
+        assert!(matches!(
+            c.copilot.session.as_ref().unwrap().brake().state(),
+            AutopilotState::PausedForApproval { .. }
+        ));
+        click_copilot_button(&mut cx, &mut c, &root, id!(takeover));
+        assert!(c.copilot.takeover);
+        assert!(root.borrow::<CopilotView>().unwrap().viewport().zoom >= 2.5);
+        click_copilot_button(&mut cx, &mut c, &root, id!(resume));
+        assert_eq!(c.copilot.mode, Mode::FreefallAutopilot);
+        assert!(!c.copilot.takeover);
+        c.agenda_account = Some((account_session::epoch(), false));
+        let esc = Event::KeyDown(KeyEvent {
+            key_code: KeyCode::Escape,
+            ..Default::default()
+        });
+        for stopped in [false, true] {
+            c.event(&mut cx, &WidgetRef::empty(), &AppState::default(), &esc);
+            assert_eq!(c.copilot.session.is_none(), stopped);
+        }
+        click_copilot_button(&mut cx, &mut c, &page, id!(close_copilot));
+        assert!(!panel.visible());
+        assert!(c.stage(&cx).visible());
+    }
+
+    #[test]
+    fn preview_brakes_until_approved_then_finishes_without_live_input() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut c, rx) = stage_coordinator(&mut cx);
+        let mut presenter = participant("other");
+        presenter.screen_sharing = true;
+        c.peers.push(presenter);
+        c.show_copilot(&mut cx, true);
+        c.copilot_action(
+            &mut cx,
+            CopilotAction::Start {
+                goal: "支付订单".into(),
+                dry_run: false,
+            },
+        );
+        assert!(c.copilot.session.is_none());
+        c.copilot_action(
+            &mut cx,
+            CopilotAction::Start {
+                goal: "支付订单".into(),
+                dry_run: true,
+            },
+        );
+        assert!(!c.copilot.live_input);
+        assert!(rx.try_recv().is_err());
+        for _ in 0..3 {
+            c.copilot.next_step = None;
+            c.copilot_tick(&mut cx);
+        }
+        let root = c.copilot_view(&cx);
+        assert!(matches!(
+            c.copilot.session.as_ref().unwrap().brake().state(),
+            AutopilotState::PausedForApproval { .. }
+        ));
+        click_copilot_button(&mut cx, &mut c, &root, id!(approve));
+        c.copilot.next_step = None;
+        c.copilot_tick(&mut cx);
+        assert!(matches!(
+            c.copilot.session.as_ref().unwrap().brake().state(),
+            AutopilotState::Finished
+        ));
+        c.copilot_action(&mut cx, CopilotAction::EmergencyStop);
+        assert!(c.copilot.session.is_none());
+    }
+
+    #[test]
+    fn desktop_packets_are_hidden_and_require_authenticated_sender_and_consent() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut c, rx) = stage_coordinator(&mut cx);
+        c.begin_advisor(&mut cx, "room");
+        c.peers.push(participant("peer"));
+        c.peers.push(participant("other"));
+        c.media.flags[2] = true;
+        c.peers[0].screen_sharing = true;
+        c.sync_screen_context(&mut cx);
+        let mut packet = DesktopPacket {
+            to: "me".into(),
+            grant: uuid::Uuid::new_v4(),
+            sequence: 1,
+            message: Wire::Control(Grant::RequestControl {
+                controller_peer_id: "peer".into(),
+                controller_name: "Lin".into(),
+                requested_mode: Mode::HumanRemote,
+                reason: String::new(),
+            }),
+        };
+        let text = format!("{RDP_PREFIX}{}", serde_json::to_string(&packet).unwrap());
+        for sender in [None, Some("other")] {
+            c.chat_received(&mut cx, sender, "Lin".into(), text.clone());
+            assert!(c.copilot.link.is_none());
+        }
+        c.apply_server_signal(
+            &mut cx,
+            ServerSignalMsg::ChatBroadcast {
+                sender_peer_id: "peer".into(),
+                sender_name: "Lin".into(),
+                text,
+                sent_at_ms: 1,
+            },
+        );
+        assert!(c.advisor.as_ref().unwrap().memory().turns.is_empty());
+        assert!(c.stage(&cx).widget(&cx, ids!(chat_empty)).visible());
+        assert!(!c.copilot.link.as_ref().unwrap().approved);
+        assert_eq!(c.copilot.mode, Mode::ViewOnly);
+        c.respond_control(&mut cx, true);
+        assert!(
+            matches!(rx.try_recv(),Ok(Signal::ChatMessage{text}) if text.starts_with(RDP_PREFIX))
+        );
+        assert_eq!(c.copilot.mode, Mode::HumanRemote);
+        packet.sequence = 2;
+        packet.message = Wire::Control(Grant::EmergencyStop);
+        let raw = serde_json::to_string(&packet).unwrap();
+        c.receive_desktop(&mut cx, "other", &raw);
+        assert!(c.copilot.link.is_some());
+        c.receive_desktop(&mut cx, "peer", &raw);
+        assert!(c.copilot.link.is_none());
+        assert_eq!(c.copilot.mode, Mode::ViewOnly);
     }
 
     #[test]
