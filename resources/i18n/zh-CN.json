@@ -1,5 +1,8 @@
 {
-  "Camera permission is not granted to this runtime; using live virtual camera preview.": "当前运行环境未获摄像头系统授权，已自动启用实时虚拟摄像头画面。",
+  "Camera access is not authorized. Enable Hagency Desktop in macOS System Settings → Privacy & Security → Camera, then try again.": "未授予摄像头权限，无法开启视频。请前往 macOS「系统设置 → 隐私与安全性 → 摄像头」勾选授权 Hagency Desktop 后重试。",
+  "This unbundled CLI process cannot request macOS camera permission. Launch Hagency Desktop via its .app bundle to authorize the camera.": "当前为无应用包命令行进程，macOS 禁止弹出摄像头授权；请通过 Hagency Desktop 应用包启动以授权真实摄像头。",
+  "Microphone access is not authorized. Enable Hagency Desktop in macOS System Settings → Privacy & Security → Microphone, then try again.": "未授予麦克风权限，无法开启麦克风。请前往 macOS「系统设置 → 隐私与安全性 → 麦克风」勾选授权 Hagency Desktop 后重试。",
+  "This unbundled CLI process cannot request macOS microphone permission. Launch Hagency Desktop via its .app bundle to authorize the microphone.": "当前为无应用包命令行进程，macOS 禁止弹出麦克风授权；请通过 Hagency Desktop 应用包启动以授权麦克风。",
   "The host allowed you to unmute your microphone.": "主持人已允许您解除静音。",
   "You are now the meeting host.": "您已成为会议主持人。",
   "Too many host passcode attempts. Try again later.": "主持人密码尝试次数过多，请稍后再试。",
@@ -42,7 +45,6 @@
   "Meeting passcode": "入会密码",
   "Choose a chat to share the invitation": "选择要发送会议邀请的聊天",
   "Camera": "摄像头",
-  "Preview pattern": "预览测试图",
   "Meeting device unavailable": "会议设备不可用",
   "Joining meeting\u2026": "正在加入会议…",
   "Error": "错误",

@@ -696,6 +696,8 @@ pub(crate) struct Coordinator {
     recorder_name: Option<String>,
     recording: Option<Recording>,
     agenda_account: Option<(u64, bool)>,
+    agenda: Vec<MeetingInfo>,
+    recently_ended: HashMap<String, Instant>,
     desktop: bool,
     pip: bool,
     connected: bool,
@@ -727,7 +729,6 @@ pub(crate) struct Coordinator {
     pending_subscriptions: std::collections::VecDeque<Signal>,
     needs_hub: bool,
     clipboard_request: Option<u64>,
-    started: Option<Instant>,
     title: String,
 }
 
@@ -943,12 +944,56 @@ impl Coordinator {
             Ok(Reply::List(base, items))
         }));
     }
+    fn apply_agenda(
+        &mut self,
+        cx: &mut Cx,
+        ui: &WidgetRef,
+        base: &str,
+        mut meetings: Vec<MeetingInfo>,
+    ) {
+        // A list fetched during WebSocket shutdown can still contain the last
+        // snapshot of a dissolved meeting. Filter before updating chat cards too.
+        self.recently_ended
+            .retain(|_, at| at.elapsed() < Duration::from_secs(3));
+        meetings.retain(|m| {
+            m.status != MeetingStatus::Ended && !self.recently_ended.contains_key(&m.meeting_code)
+        });
+        if let Ok(mut live) = LIVE_MEETINGS.lock() {
+            for v in live.values_mut() {
+                *v = (MeetingStatus::Ended, 0);
+            }
+            for m in &meetings {
+                if let Ok(code) = MeetingCode::parse(&m.meeting_code) {
+                    live.insert(code.digits().to_owned(), (m.status, m.participant_count));
+                }
+            }
+            if self.connected
+                && let Some(m) = &self.meeting
+            {
+                live.insert(
+                    m.meeting_code.clone(),
+                    (MeetingStatus::Live, self.peers.len().max(1)),
+                );
+            }
+        }
+        self.agenda = meetings;
+        if let Some(mut hub) = ui
+            .widget(cx, ids!(meeting_hub))
+            .borrow_mut::<MeetingHubView>()
+        {
+            hub.set_server_url(cx, base);
+            hub.set_meetings(cx, self.agenda.clone());
+        }
+        cx.redraw_all();
+    }
+
     fn hub(&mut self, cx: &mut Cx, ui: &WidgetRef, state: &AppState) {
         let widget = ui.widget(cx, ids!(meeting_hub));
         if let Some(mut hub) = widget.borrow_mut::<MeetingHubView>() {
             let initial_base =
                 call_link::override_base().unwrap_or_else(|| DEFAULT_FALLBACK_CALL_BASE.to_owned());
             hub.set_server_url(cx, &initial_base);
+            hub.set_meetings(cx, self.agenda.clone());
             let room = state.selected_room.as_ref().map(|r| {
                 (
                     r.room_id().to_string(),
@@ -987,6 +1032,16 @@ impl Coordinator {
         direct_stage: bool,
     ) {
         self.close_dialog(cx, ui);
+        #[cfg(target_os = "macos")]
+        let intent =
+            if !direct_stage && self.media.access(Permission::AudioInput) != AvAccess::Granted {
+                Intent {
+                    microphone: false,
+                    ..intent
+                }
+            } else {
+                intent
+            };
         let desktop = DESKTOP.then(|| host(ui, cx).open(cx)).flatten();
         self.desktop = desktop.is_some();
         let page = desktop.unwrap_or_else(|| {
@@ -1033,9 +1088,9 @@ impl Coordinator {
         self.media.sync_lobby(cx, &page);
         self.media
             .update(cx, intent.microphone, intent.video, false);
-        self.started = Some(Instant::now());
         self.intent = Some(intent);
         self.surface = Some(page);
+        self.media_state(cx);
         self.timer = cx.start_interval(1. / 30.);
         cx.redraw_all();
     }
@@ -1079,35 +1134,59 @@ impl Coordinator {
             .unwrap_or_default()
     }
 
+    fn last_quick_participant(&self) -> bool {
+        self.connected
+            && self.peers.len() <= 1
+            && self.meeting.as_ref().is_some_and(|meeting| {
+                meeting.scheduled_start_ms.is_none()
+                    && meeting.scheduled_end_ms.is_none()
+                    && !meeting.meeting_code.starts_with('9')
+                    && meeting.status != MeetingStatus::Ended
+            })
+    }
+
     fn leave(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         if self.surface.is_none() {
             return;
         }
+        let end_quick = self.last_quick_participant();
         if self.connected
             && let Some(meeting) = &self.meeting
         {
-            let count = self.peers.len().saturating_sub(1);
-            update_live(
-                cx,
-                &meeting.meeting_code,
-                if count == 0 || meeting.status == MeetingStatus::Ended {
-                    MeetingStatus::Ended
-                } else {
-                    MeetingStatus::Live
-                },
-                if meeting.status == MeetingStatus::Ended {
-                    0
-                } else {
-                    count
-                },
-            );
+            let code = &meeting.meeting_code;
+            if end_quick || meeting.status == MeetingStatus::Ended {
+                update_live(cx, code, MeetingStatus::Ended, 0);
+                self.recently_ended.insert(code.clone(), Instant::now());
+                self.agenda.retain(|m| &m.meeting_code != code);
+                if let Some(mut hub) = ui
+                    .widget(cx, ids!(meeting_hub))
+                    .borrow_mut::<MeetingHubView>()
+                {
+                    hub.set_meetings(cx, self.agenda.clone());
+                }
+            } else {
+                update_live(cx, code, meeting.status, self.peers.len().saturating_sub(1));
+            }
+        }
+        if end_quick {
+            self.stop_recording_on_leave(cx, ui);
+            if self.send(Signal::HostControl {
+                command: Control::EndMeetingForAll,
+            }) && let Some(rtc) = self.rtc.take()
+            {
+                // Dropping the controller immediately can cancel its queued write.
+                // Give the server a short chance to acknowledge without delaying UI cleanup.
+                account_session::spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_millis(450), rtc.closed()).await;
+                });
+            }
         }
         let base = self.intent.as_ref().map(|i| i.base.clone());
         self.close(cx, ui);
         if let Some(base) = base {
             self.reload_agenda(Some(base.clone()));
             // Last-peer removal can lag behind closing the WebSocket.
-            self.agenda_retry = Some((cx.start_timeout(0.35), base));
+            self.agenda_retry = Some((cx.start_timeout(0.5), base));
         }
     }
 
@@ -1151,7 +1230,6 @@ impl Coordinator {
         self.waiting.clear();
         self.subscriptions.clear();
         self.pending_subscriptions.clear();
-        self.started = None;
         cx.redraw_all();
     }
 
@@ -1505,7 +1583,17 @@ impl Coordinator {
                 screen_sharing: share,
             });
         }
+        if let Some(message) = self.media.device_warning.take() {
+            self.toast(cx, message, PopupKind::Warning);
+        }
         if let Some(page) = &self.surface {
+            if DESKTOP
+                && let Some(mut lobby) = page
+                    .widget(cx, ids!(lobby))
+                    .borrow_mut::<PreJoinLobbyView>()
+            {
+                lobby.set_devices_enabled(cx, mic, camera);
+            }
             if let Some(mut stage) = page
                 .widget(cx, ids!(stage))
                 .borrow_mut::<MeetingStageView>()
@@ -2047,6 +2135,7 @@ impl Coordinator {
                     self.media.update(cx, microphone, camera, false);
                     page.label(cx, ids!(heading))
                         .set_text(cx, tr("Joining meeting…"));
+                    self.media_state(cx);
                     self.job = Some(Job::spawn(async move {
                         join(intent, name)
                             .await
@@ -2082,7 +2171,9 @@ impl Coordinator {
                 }
                 // Keep the authenticated socket alive until MeetingEnded is
                 // delivered. Dropping the controller here can cancel the send.
-                LeaveOrEndMeeting { end_for_all: true } if self.connected => {
+                LeaveOrEndMeeting { end_for_all: true }
+                    if self.connected && !self.last_quick_participant() =>
+                {
                     self.send(Signal::HostControl {
                         command: Control::EndMeetingForAll,
                     });
@@ -2155,6 +2246,8 @@ impl Coordinator {
                 }
             }
             self.agenda_account = Some(account);
+            self.agenda.clear();
+            self.recently_ended.clear();
             if let Ok(mut live) = LIVE_MEETINGS.lock() {
                 live.clear();
             }
@@ -2166,7 +2259,19 @@ impl Coordinator {
         {
             self.reload_agenda(Some(base));
         }
+        #[cfg(target_os = "macos")]
+        if let Event::PermissionResult(result) = event
+            && self
+                .media
+                .permission_result(cx, result, self.self_unmute_blocked)
+        {
+            self.media_state(cx);
+        }
+        let previous_flags = self.media.flags;
         self.media.event(cx, event);
+        if previous_flags != self.media.flags {
+            self.media_state(cx);
+        }
         if matches!(event, Event::AudioDevices(_) | Event::VideoInputs(_))
             && let Some(page) = &self.surface
         {
@@ -2249,37 +2354,7 @@ impl Coordinator {
                         }
                         self.refresh(cx, ui, state);
                     }
-                    Ok(Reply::List(base, meetings)) => {
-                        if let Ok(mut live) = LIVE_MEETINGS.lock() {
-                            for v in live.values_mut() {
-                                *v = (MeetingStatus::Ended, 0);
-                            }
-                            for m in &meetings {
-                                if let Ok(code) = MeetingCode::parse(&m.meeting_code) {
-                                    live.insert(
-                                        code.digits().to_owned(),
-                                        (m.status, m.participant_count),
-                                    );
-                                }
-                            }
-                            if self.connected
-                                && let Some(m) = &self.meeting
-                            {
-                                live.insert(
-                                    m.meeting_code.clone(),
-                                    (MeetingStatus::Live, self.peers.len().max(1)),
-                                );
-                            }
-                        }
-                        cx.redraw_all();
-                        if let Some(mut hub) = ui
-                            .widget(cx, ids!(meeting_hub))
-                            .borrow_mut::<MeetingHubView>()
-                        {
-                            hub.set_server_url(cx, &base);
-                            hub.set_meetings(cx, meetings);
-                        }
-                    }
+                    Ok(Reply::List(base, meetings)) => self.apply_agenda(cx, ui, &base, meetings),
                     Ok(Reply::Joined(join, quick)) => {
                         self.close_dialog(cx, ui);
                         if let Some(mut intent) = quick {
@@ -2544,32 +2619,7 @@ impl Coordinator {
                     recent = Some(frame);
                 }
                 if let Some(frame) = recent {
-                    let hardware = !DESKTOP
-                        || self
-                            .media
-                            .camera_capture
-                            .as_ref()
-                            .is_some_and(|c| c.last_hardware_us.load(Ordering::Acquire) != 0);
-                    if !hardware {
-                        lobby.set_device_label(cx, DeviceKind::Camera, tr("Preview pattern"));
-                    } else if !self.media.preview_seen {
-                        let label = self
-                            .media
-                            .video
-                            .as_ref()
-                            .and_then(|v| {
-                                v.descs.get(self.media.selected[2] % v.descs.len().max(1))
-                            })
-                            .map(|d| d.name.as_str())
-                            .unwrap_or(tr("Camera"));
-                        lobby.set_device_label(cx, DeviceKind::Camera, label);
-                    }
-                    self.media.preview_seen = hardware;
                     let _ = lobby.set_frame(cx, &frame);
-                } else if !DESKTOP && !self.media.preview_seen {
-                    lobby.set_device_label(cx, DeviceKind::Camera, tr("Preview pattern"));
-                    let pts = self.started.map_or(0, |t| t.elapsed().as_micros() as u64);
-                    let _ = lobby.set_frame(cx, &hagency_rtc::synthetic::pattern(pts));
                 }
             }
         }
@@ -2580,6 +2630,7 @@ impl Coordinator {
                     self_participant: me,
                 } => {
                     self.connected = true;
+                    self.recently_ended.remove(&meeting.meeting_code);
                     let meeting = self.joined_meeting(meeting);
                     self.connected_controls(&meeting, &me);
                     if me.unmute_blocked {
@@ -2703,6 +2754,8 @@ impl Coordinator {
                     } else {
                         failed();
                     }
+                    // A disconnected socket cannot accept an end command.
+                    self.rtc = None;
                     self.leave(cx, ui);
                     return;
                 }
@@ -2728,6 +2781,9 @@ impl Coordinator {
         };
         while let Some(mut frame) = rtc.pop_frame() {
             if frame.peer_id.is_empty() {
+                if !frame.is_screen_share && !self.media.flags[1] {
+                    continue;
+                }
                 frame.peer_id = self.local.clone();
             }
             if let Some(mut stage) = stage_ref.borrow_mut::<MeetingStageView>() {
@@ -2831,7 +2887,7 @@ use makepad_widgets::makepad_platform::{
     },
 };
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     mpsc::{sync_channel, SyncSender},
 };
 
@@ -2949,60 +3005,6 @@ impl Capture {
     }
 }
 
-struct CameraCapture {
-    capture: Capture,
-    start: Instant,
-    tx: SyncSender<(DecodedVideoFrame, bool)>,
-    // Zero while the virtual camera owns the feed.
-    last_hardware_us: Arc<AtomicU64>,
-}
-
-impl CameraCapture {
-    // Some cameras stop delivering frames without a device-removal event.
-    // Only restart the virtual feed if no fresh frame won the race.
-    fn check_stream(&self, publishing: &Arc<AtomicBool>) {
-        let last = self.last_hardware_us.load(Ordering::Acquire);
-        if last != 0
-            && self.start.elapsed().as_micros() > u128::from(last) + 1_000_000
-            && self
-                .last_hardware_us
-                .compare_exchange(last, 0, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            self.virtual_camera(publishing.clone());
-        }
-    }
-
-    // Both producers use the same timestamps, bounded encoder queue and
-    // publication gate. A listed device alone does not prove it delivers frames.
-    fn virtual_camera(&self, publishing: Arc<AtomicBool>) {
-        let active = self.capture.active.clone();
-        let tx = self.tx.clone();
-        let start = self.start;
-        let last_hardware_us = self.last_hardware_us.clone();
-        if std::thread::Builder::new()
-            .name("meeting-virtual-cam".into())
-            .spawn(move || {
-                while active.load(Ordering::Acquire)
-                    && last_hardware_us.load(Ordering::Acquire) == 0
-                {
-                    let mut frame =
-                        hagency_rtc::synthetic::pattern(start.elapsed().as_micros() as u64);
-                    // Empty peer ID identifies local frames for mapping to the actual RTC peer ID.
-                    frame.peer_id.clear();
-                    if last_hardware_us.load(Ordering::Acquire) != 0 {
-                        break;
-                    }
-                    let _ = tx.try_send((frame, publishing.load(Ordering::Acquire)));
-                    std::thread::sleep(Duration::from_millis(66));
-                }
-            })
-            .is_err()
-        {
-            notice("Meeting device unavailable", PopupKind::Warning);
-        }
-    }
-}
 fn decoder_worker(bridge: Arc<MediaBridge>) -> Option<SyncSender<VideoAccessUnit>> {
     let (tx, rx) = sync_channel::<VideoAccessUnit>(16);
     std::thread::Builder::new()
@@ -3063,27 +3065,32 @@ fn perceptual_mic_level(raw_rms: f32) -> f32 {
 }
 
 #[cfg(target_os = "macos")]
-fn camera_permission() -> makepad_widgets::makepad_platform::permission::PermissionStatus {
-    use makepad_apple_sys::*;
-    use makepad_widgets::makepad_platform::permission::PermissionStatus;
-    // The HAL asks AVFoundation for access even on the first empty device
-    // list. Never initiate that prompt from a runner lacking a usage string.
-    // SAFETY: synchronous class queries on the UI thread. Both the bundle
-    // and its returned usage string are borrowed for the duration of the call.
-    unsafe {
-        let status: isize =
-            msg_send![class!(AVCaptureDevice), authorizationStatusForMediaType: AVMediaTypeVideo];
-        if status == 3 {
-            return PermissionStatus::Granted;
-        }
-        let bundle: ObjcId = msg_send![class!(NSBundle), mainBundle];
-        let key = str_to_nsstring("NSCameraUsageDescription");
-        let usage: ObjcId = msg_send![bundle, objectForInfoDictionaryKey: key];
-        if status == 0 && !usage.is_null() {
-            PermissionStatus::NotDetermined
-        } else {
-            PermissionStatus::DeniedPermanent
-        }
+use makepad_widgets::makepad_platform::permission::{Permission, PermissionResult, PermissionStatus};
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AvAccess {
+    Granted,
+    Requestable,
+    Denied,
+    MissingUsage,
+}
+
+#[cfg(target_os = "macos")]
+fn access_warning(permission: Permission, missing_usage: bool) -> &'static str {
+    match (permission, missing_usage) {
+        (Permission::Camera, true) => tr(
+            "This unbundled CLI process cannot request macOS camera permission. Launch Hagency Desktop via its .app bundle to authorize the camera.",
+        ),
+        (Permission::Camera, false) => tr(
+            "Camera access is not authorized. Enable Hagency Desktop in macOS System Settings → Privacy & Security → Camera, then try again.",
+        ),
+        (Permission::AudioInput, true) => tr(
+            "This unbundled CLI process cannot request macOS microphone permission. Launch Hagency Desktop via its .app bundle to authorize the microphone.",
+        ),
+        _ => tr(
+            "Microphone access is not authorized. Enable Hagency Desktop in macOS System Settings → Privacy & Security → Microphone, then try again.",
+        ),
     }
 }
 
@@ -3091,7 +3098,14 @@ struct Devices {
     #[cfg(target_os = "macos")]
     camera_request: Option<i32>,
     #[cfg(target_os = "macos")]
-    camera_warned: bool,
+    mic_request: Option<i32>,
+    #[cfg(target_os = "macos")]
+    pending_camera_enable: bool,
+    #[cfg(target_os = "macos")]
+    pending_mic_enable: bool,
+    #[cfg(all(test, target_os = "macos"))]
+    test_access: Option<[AvAccess; 2]>,
+    device_warning: Option<&'static str>,
     video_primed: bool,
     mic_enabled: Arc<AtomicBool>,
     connect_audio: bool,
@@ -3103,7 +3117,7 @@ struct Devices {
     publishing: Arc<AtomicBool>,
     window_id: Option<usize>,
     selected_source: Option<TargetKind>,
-    camera_capture: Option<CameraCapture>,
+    camera_capture: Option<Capture>,
     capture: Option<Capture>,
     decode: Option<SyncSender<VideoAccessUnit>>,
     mobile_state: Option<hagency_rtc_mobile::MobileState>,
@@ -3115,7 +3129,6 @@ struct Devices {
     selected: [usize; 3],
     mic_level: Arc<AtomicU32>,
     active: bool,
-    preview_seen: bool,
     roster_dirty: bool,
     decoders: Vec<(String, bool)>,
     #[cfg(any(
@@ -3132,7 +3145,14 @@ impl Default for Devices {
             #[cfg(target_os = "macos")]
             camera_request: None,
             #[cfg(target_os = "macos")]
-            camera_warned: false,
+            mic_request: None,
+            #[cfg(target_os = "macos")]
+            pending_camera_enable: false,
+            #[cfg(target_os = "macos")]
+            pending_mic_enable: false,
+            #[cfg(all(test, target_os = "macos"))]
+            test_access: Some([AvAccess::Granted; 2]),
+            device_warning: None,
             video_primed: false,
             mic_enabled: Default::default(),
             connect_audio: true,
@@ -3156,7 +3176,6 @@ impl Default for Devices {
             selected: Default::default(),
             mic_level: Default::default(),
             active: Default::default(),
-            preview_seen: Default::default(),
             roster_dirty: Default::default(),
             decoders: Default::default(),
             #[cfg(any(
@@ -3197,6 +3216,93 @@ fn frame_nv12(
     })
 }
 
+#[cfg(target_os = "macos")]
+impl Devices {
+    fn access(&self, permission: Permission) -> AvAccess {
+        #[cfg(test)]
+        if let Some(access) = self.test_access {
+            return access[usize::from(permission == Permission::Camera)];
+        }
+        use makepad_apple_sys::*;
+        // SAFETY: synchronous AVFoundation and NSBundle queries on the UI
+        // thread. The returned usage string and bundle are borrowed here.
+        unsafe {
+            let (media_type, key) = match permission {
+                Permission::Camera => (AVMediaTypeVideo, "NSCameraUsageDescription"),
+                Permission::AudioInput => (AVMediaTypeAudio, "NSMicrophoneUsageDescription"),
+                _ => return AvAccess::Denied,
+            };
+            let status: isize =
+                msg_send![class!(AVCaptureDevice), authorizationStatusForMediaType: media_type];
+            match status {
+                3 => AvAccess::Granted,
+                0 => {
+                    let bundle: ObjcId = msg_send![class!(NSBundle), mainBundle];
+                    let key = str_to_nsstring(key);
+                    let usage: ObjcId = msg_send![bundle, objectForInfoDictionaryKey: key];
+                    if usage.is_null() {
+                        AvAccess::MissingUsage
+                    } else {
+                        AvAccess::Requestable
+                    }
+                }
+                _ => AvAccess::Denied,
+            }
+        }
+    }
+
+    fn authorize(&mut self, cx: &mut Cx, permission: Permission) -> bool {
+        match self.access(permission) {
+            AvAccess::Granted => return true,
+            AvAccess::Requestable => {
+                let (pending, request) = if permission == Permission::Camera {
+                    (&mut self.pending_camera_enable, &mut self.camera_request)
+                } else {
+                    (&mut self.pending_mic_enable, &mut self.mic_request)
+                };
+                *pending = true;
+                request.get_or_insert_with(|| cx.request_permission(permission));
+            }
+            access => {
+                self.device_warning =
+                    Some(access_warning(permission, access == AvAccess::MissingUsage))
+            }
+        }
+        false
+    }
+
+    fn permission_result(&mut self, cx: &mut Cx, result: &PermissionResult, blocked: bool) -> bool {
+        let wanted = match result.permission {
+            Permission::Camera if self.camera_request == Some(result.request_id) => {
+                self.camera_request = None;
+                std::mem::take(&mut self.pending_camera_enable)
+            }
+            Permission::AudioInput if self.mic_request == Some(result.request_id) => {
+                self.mic_request = None;
+                std::mem::take(&mut self.pending_mic_enable) && !blocked && self.connect_audio
+            }
+            _ => return false,
+        };
+        if !self.active || !wanted {
+            return false;
+        }
+        let [mic, camera, screen] = self.flags;
+        let granted = result.status == PermissionStatus::Granted;
+        if !granted {
+            self.device_warning = Some(access_warning(result.permission, false));
+        }
+        if result.permission == Permission::Camera {
+            if granted {
+                self.prime_video(cx);
+            }
+            self.update(cx, mic, granted, screen);
+        } else {
+            self.update(cx, granted, camera, screen);
+        }
+        true
+    }
+}
+
 impl Devices {
     fn backend(&self) -> &dyn PlatformMediaBackend {
         #[cfg(any(
@@ -3224,13 +3330,6 @@ impl Devices {
                 self.audio = Some(devices.clone());
                 if self.active {
                     self.audio_devices(cx);
-                }
-            }
-            #[cfg(target_os = "macos")]
-            Event::PermissionResult(result) if self.camera_request == Some(result.request_id) => {
-                self.camera_request = None;
-                if self.active && self.flags[1] {
-                    self.camera(cx);
                 }
             }
             Event::VideoInputs(devices) if DESKTOP => {
@@ -3270,7 +3369,6 @@ impl Devices {
         self.active = true;
         self.mic_enabled = Arc::default();
         self.connect_audio_atomic = Arc::new(AtomicBool::new(self.connect_audio));
-        self.preview_seen = false;
         self.mic_level = Arc::default();
         self.route = Default::default();
         if !DESKTOP {
@@ -3384,6 +3482,12 @@ impl Devices {
             return [None; 2];
         }
         std::array::from_fn(|i| {
+            // Muting keeps an authorized input bound, but opening the lobby
+            // must never cause CoreAudio to request permission on its own.
+            #[cfg(target_os = "macos")]
+            if i == 0 && self.access(Permission::AudioInput) != AvAccess::Granted {
+                return None;
+            }
             let options = self.audio_options(i == 0);
             options
                 .get(self.selected[i] % options.len().max(1))
@@ -3456,26 +3560,10 @@ impl Devices {
     }
 
     fn prime_video(&mut self, cx: &mut Cx) -> bool {
+        // Apple HAL asks AVFoundation for access even on an empty device list.
         #[cfg(target_os = "macos")]
-        {
-            use makepad_widgets::makepad_platform::permission::{Permission, PermissionStatus};
-            let status = camera_permission();
-            if status != PermissionStatus::Granted {
-                if self.flags[1] {
-                    if status == PermissionStatus::NotDetermined {
-                        if self.camera_request.is_none() {
-                            self.camera_request = Some(cx.request_permission(Permission::Camera));
-                        }
-                    } else if !self.camera_warned {
-                        self.camera_warned = true;
-                        notice(
-                            "Camera permission is not granted to this runtime; using live virtual camera preview.",
-                            PopupKind::Info,
-                        );
-                    }
-                }
-                return false;
-            }
+        if self.access(Permission::Camera) != AvAccess::Granted {
+            return false;
         }
         if !self.video_primed {
             cx.use_video_input(&[]);
@@ -3489,7 +3577,6 @@ impl Devices {
 
     fn camera(&mut self, cx: &mut Cx) {
         self.camera_capture = None;
-        self.preview_seen = false;
         if self.video_primed {
             cx.use_video_input(&[]);
             cx.camera_frame_input(0, |_| {});
@@ -3497,32 +3584,19 @@ impl Devices {
         if !self.flags[1] {
             return;
         }
-        let publishing = self.publishing.clone();
-        let Some((capture, tx)) = Capture::start(self.bridge.clone(), publishing.clone(), false)
-        else {
-            notice("Meeting device unavailable", PopupKind::Warning);
-            return;
-        };
-        let start = Instant::now();
-        let last_hardware_us = Arc::new(AtomicU64::new(0));
-        let camera = CameraCapture {
-            capture,
-            start,
-            tx: tx.clone(),
-            last_hardware_us: last_hardware_us.clone(),
-        };
-        camera.virtual_camera(publishing.clone());
-        self.camera_capture = Some(camera);
         if !self.prime_video(cx) {
+            #[cfg(target_os = "macos")]
+            self.camera_unavailable(access_warning(Permission::Camera, false));
             return;
         }
-        let Some(devices) = &self.video else {
-            return;
-        };
+        // HAL enumerates asynchronously. The avatar stays visible while
+        // waiting for VideoInputs and the first real frame.
+        let Some(devices) = &self.video else { return };
         let Some(camera) = devices
             .descs
             .get(self.selected[2] % devices.descs.len().max(1))
         else {
+            self.camera_unavailable(tr("Meeting device unavailable"));
             return;
         };
         let Some(format) = camera
@@ -3542,24 +3616,47 @@ impl Devices {
                 )
             })
         else {
+            self.camera_unavailable(tr("Meeting device unavailable"));
             return;
         };
         let (input_id, format_id) = (camera.input_id, format.format_id);
+        let publishing = self.publishing.clone();
+        let Some((capture, tx)) = Capture::start(self.bridge.clone(), publishing.clone(), false)
+        else {
+            self.camera_unavailable(tr("Meeting device unavailable"));
+            return;
+        };
+        self.camera_capture = Some(capture);
         cx.camera_frame_input(0, move |frame| {
             let live = publishing.load(Ordering::Acquire);
-            if let Some(mut frame) = frame_nv12(frame, String::new(), false) {
-                let pts = (start.elapsed().as_micros() as u64).max(1);
-                frame.pts_us = pts;
-                if tx.try_send((frame, live)).is_ok() {
-                    last_hardware_us.store(pts, Ordering::Release);
-                }
+            if let Some(frame) = frame_nv12(frame, String::new(), false) {
+                let _ = tx.try_send((frame, live));
             }
         });
         cx.use_video_input(&[(input_id, format_id)]);
     }
+
+    fn camera_unavailable(&mut self, message: &'static str) {
+        self.flags[1] = false;
+        let _ = self.backend().set_camera_enabled(false);
+        self.device_warning = Some(message);
+    }
+
     fn update(&mut self, cx: &mut Cx, mic: bool, camera: bool, screen: bool) {
         let prev = self.flags;
         let mut flags = [mic && self.connect_audio, camera, screen];
+        #[cfg(target_os = "macos")]
+        {
+            if flags[0] && !prev[0] {
+                flags[0] = self.authorize(cx, Permission::AudioInput);
+                if flags[0] && self.bound_audio[0].is_none() {
+                    self.audio_devices(cx);
+                }
+            }
+            if flags[1] && !prev[1] {
+                flags[1] = self.authorize(cx, Permission::Camera);
+            }
+        }
         for (i, on) in flags.iter_mut().enumerate() {
             if *on == prev[i] {
                 continue;
@@ -3634,6 +3731,12 @@ impl Devices {
         self.update(cx, mic, camera, true);
     }
     fn action(&mut self, cx: &mut Cx, action: &MeetUiAction) {
+        #[cfg(target_os = "macos")]
+        match action {
+            MeetUiAction::SetMicrophone(false) => self.pending_mic_enable = false,
+            MeetUiAction::SetCamera(false) => self.pending_camera_enable = false,
+            _ => {}
+        }
         // A native prompt may have been denied since the last UI request.
         // Let an explicit retry reach the permission queue again.
         if let Some(state) = self.mobile_state {
@@ -3685,6 +3788,14 @@ impl Devices {
         self.mic_enabled.store(false, Ordering::Release);
         self.connect_audio_atomic.store(false, Ordering::Release);
         self.active = false;
+        #[cfg(target_os = "macos")]
+        {
+            self.pending_camera_enable = false;
+            self.pending_mic_enable = false;
+            self.camera_request = None;
+            self.mic_request = None;
+        }
+        self.device_warning = None;
         self.publishing.store(false, Ordering::Release);
         self.update(cx, false, false, false);
         if DESKTOP {
@@ -3718,9 +3829,6 @@ impl Devices {
                 return true;
             }
         } else {
-            if let Some(camera) = &self.camera_capture {
-                camera.check_stream(&self.publishing);
-            }
             while let Some(packet) = self.bridge.pop_encoded() {
                 if self.decode.is_none() {
                     self.decode = decoder_worker(self.bridge.clone());
@@ -4006,47 +4114,274 @@ mod tests {
                 .visible_tracks()
                 .contains(&("me".into(), false))
         );
-        let t = Instant::now();
-        let mut pts = None;
-        loop {
-            if let Some(frame) = c.media.bridge.pop_frame() {
-                assert!(frame.valid_nv12() && frame.peer_id.is_empty() && !frame.is_screen_share);
-                if let Some(first) = pts {
-                    assert!(frame.pts_us > first);
-                    break;
-                }
-                pts = Some(frame.pts_us);
-            }
-            assert!(t.elapsed() < Duration::from_secs(3));
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        // Simulate hardware taking the feed, then stalling without a HAL event.
-        let camera = c.media.camera_capture.as_mut().unwrap();
-        camera.last_hardware_us.store(1, Ordering::Release);
-        std::thread::sleep(Duration::from_millis(100));
-        while c.media.bridge.pop_frame().is_some() {}
-        camera.start = Instant::now() - Duration::from_secs(2);
-        c.media.tick();
-        assert_eq!(
-            c.media
-                .camera_capture
-                .as_ref()
-                .unwrap()
-                .last_hardware_us
-                .load(Ordering::Acquire),
-            0
-        );
-        let restart = Instant::now();
-        while c.media.bridge.pop_frame().is_none() {
-            assert!(restart.elapsed() < Duration::from_secs(3));
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        assert!(c.media.camera_capture.is_none());
+        assert!(c.media.bridge.pop_frame().is_none());
         meeting_action(&mut cx, &mut c, MeetUiAction::SetCamera(false));
         meeting_action(&mut cx, &mut c, MeetUiAction::SetMicrophone(false));
         assert!(c.media.camera_capture.is_none());
         assert!(c.peers[0].audio_muted && c.peers[0].video_muted);
         assert_eq!(c.peers[0].speaking_level, 0.);
         c.media.close(&mut cx);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn denied_and_unbundled_media_roll_back_and_explain_every_click() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut c, _rx) = stage_coordinator(&mut cx);
+        c.media.test_access = Some([AvAccess::Denied; 2]);
+        c.media.open(&mut cx, &WidgetRef::empty());
+        let stage = c.stage(&cx);
+        let toast = stage.widget(&cx, ids!(toast_text));
+        let lobby = c.surface.as_ref().unwrap().widget(&cx, ids!(lobby));
+        for access in [AvAccess::Denied, AvAccess::MissingUsage] {
+            c.media.test_access = Some([access; 2]);
+            for _ in 0..2 {
+                lobby
+                    .borrow_mut::<PreJoinLobbyView>()
+                    .unwrap()
+                    .set_devices_enabled(&mut cx, true, true);
+                toast.set_text(&mut cx, "");
+                meeting_action(&mut cx, &mut c, MeetUiAction::SetCamera(true));
+                assert_eq!(
+                    toast.text(),
+                    access_warning(Permission::Camera, access == AvAccess::MissingUsage)
+                );
+                assert_eq!(stage.widget(&cx, ids!(camera)).text(), "开启视频");
+                assert!(!lobby.check_box(&cx, ids!(video_on)).active(&cx));
+                assert!(c.peers[0].video_muted && !c.media.flags[1]);
+                toast.set_text(&mut cx, "");
+                meeting_action(&mut cx, &mut c, MeetUiAction::SetMicrophone(true));
+                assert_eq!(
+                    toast.text(),
+                    access_warning(Permission::AudioInput, access == AvAccess::MissingUsage)
+                );
+                assert_eq!(stage.widget(&cx, ids!(mute)).text(), "解除静音");
+                assert!(!lobby.check_box(&cx, ids!(audio_on)).active(&cx));
+                assert!(c.peers[0].audio_muted && !c.media.mic_enabled.load(Ordering::Acquire));
+            }
+        }
+        assert!(c.media.camera_request.is_none() && c.media.mic_request.is_none());
+        assert!(!c.media.video_primed && c.media.camera_capture.is_none());
+        assert!(c.media.bridge.pop_frame().is_none());
+        c.media.close(&mut cx);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn permission_event(
+        cx: &mut Cx,
+        c: &mut Coordinator,
+        permission: Permission,
+        status: PermissionStatus,
+    ) {
+        let state = AppState::default();
+        c.agenda_account = Some((account_session::epoch(), state.logged_in));
+        let request_id = if permission == Permission::Camera {
+            c.media.camera_request
+        } else {
+            c.media.mic_request
+        }
+        .unwrap();
+        c.media.test_access.as_mut().unwrap()[usize::from(permission == Permission::Camera)] =
+            if status == PermissionStatus::Granted {
+                AvAccess::Granted
+            } else {
+                AvAccess::Denied
+            };
+        c.event(
+            cx,
+            &WidgetRef::empty(),
+            &state,
+            &Event::PermissionResult(PermissionResult {
+                permission,
+                request_id,
+                status,
+            }),
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn lobby_waits_for_permission_then_syncs_the_real_media_switches() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let _ = meeting_surface(&mut cx);
+        let mut c = Coordinator::default();
+        c.media.test_access = Some([AvAccess::Requestable; 2]);
+        c.open(
+            &mut cx,
+            &WidgetRef::empty(),
+            Intent {
+                microphone: true,
+                ..Default::default()
+            },
+            "Lobby".into(),
+            false,
+        );
+        let lobby = c.surface.as_ref().unwrap().widget(&cx, ids!(lobby));
+        let mic = lobby.check_box(&cx, ids!(audio_on));
+        let camera = lobby.check_box(&cx, ids!(video_on));
+        assert!(!mic.active(&cx) && !camera.active(&cx));
+        assert!(c.media.mic_request.is_none() && c.media.camera_request.is_none());
+        assert!(!c.media.video_primed);
+        meeting_action(&mut cx, &mut c, MeetUiAction::SetCamera(true));
+        let first = c.media.camera_request.unwrap();
+        meeting_action(&mut cx, &mut c, MeetUiAction::SetCamera(true));
+        assert_eq!(c.media.camera_request, Some(first));
+        assert!(c.media.pending_camera_enable && !camera.active(&cx));
+        permission_event(
+            &mut cx,
+            &mut c,
+            Permission::Camera,
+            PermissionStatus::DeniedPermanent,
+        );
+        assert!(!camera.active(&cx) && !c.media.pending_camera_enable);
+        assert_eq!(
+            lobby.widget(&cx, ids!(toast_text)).text(),
+            access_warning(Permission::Camera, false)
+        );
+        c.media.test_access = Some([AvAccess::Requestable; 2]);
+        meeting_action(&mut cx, &mut c, MeetUiAction::SetCamera(true));
+        permission_event(
+            &mut cx,
+            &mut c,
+            Permission::Camera,
+            PermissionStatus::Granted,
+        );
+        assert!(c.media.video_primed && camera.active(&cx));
+        assert!(c.media.bridge.pop_frame().is_none());
+        c.event(
+            &mut cx,
+            &WidgetRef::empty(),
+            &AppState::default(),
+            &Event::VideoInputs(VideoInputsEvent { descs: Vec::new() }),
+        );
+        assert!(!camera.active(&cx) && !c.media.flags[1]);
+        assert!(c.media.camera_capture.is_none() && c.media.bridge.pop_frame().is_none());
+        meeting_action(&mut cx, &mut c, MeetUiAction::SetMicrophone(true));
+        assert!(c.media.pending_mic_enable && !mic.active(&cx));
+        permission_event(
+            &mut cx,
+            &mut c,
+            Permission::AudioInput,
+            PermissionStatus::Granted,
+        );
+        assert!(mic.active(&cx) && c.media.mic_enabled.load(Ordering::Acquire));
+        c.close(&mut cx, &WidgetRef::empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn late_microphone_grant_respects_host_mute_and_closed_calls() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut c, _rx) = stage_coordinator(&mut cx);
+        c.media.test_access = Some([AvAccess::Requestable; 2]);
+        c.media.open(&mut cx, &WidgetRef::empty());
+        meeting_action(&mut cx, &mut c, MeetUiAction::SetMicrophone(true));
+        c.self_unmute_blocked = true;
+        permission_event(
+            &mut cx,
+            &mut c,
+            Permission::AudioInput,
+            PermissionStatus::Granted,
+        );
+        assert!(!c.media.flags[0] && !c.media.pending_mic_enable);
+        meeting_action(&mut cx, &mut c, MeetUiAction::SetCamera(true));
+        let request_id = c.media.camera_request.unwrap();
+        c.close(&mut cx, &WidgetRef::empty());
+        assert!(!c.media.permission_result(
+            &mut cx,
+            &PermissionResult {
+                permission: Permission::Camera,
+                request_id,
+                status: PermissionStatus::Granted
+            },
+            false
+        ));
+        assert!(!c.media.flags[1] && !c.media.video_primed);
+    }
+
+    fn agenda_meeting(prefix: &str) -> MeetingInfo {
+        let code = MeetingCode::from_prefix8(prefix).unwrap();
+        serde_json::from_value(serde_json::json!({
+            "meeting_id":"quick","meeting_code":code.digits(),"formatted_code":code.formatted(),
+            "title":"Quick","host_display_name":"Lin","status":"live","guest_join_policy":"passcode_direct",
+            "locked":false,"has_passcode":true,"guest_screen_share_allowed":true,
+            "join_url":"https://meet.example.org","deep_link_url":"hagency://meet","participant_count":1
+        })).unwrap()
+    }
+
+    #[test]
+    fn last_quick_peer_ends_and_hides_the_meeting_despite_a_stale_agenda() {
+        for exit in [None, Some(false), Some(true)] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let (mut c, rx) = stage_coordinator(&mut cx);
+            let ui = cx.with_vm(|vm| {
+                let value = script_eval!(vm,{mod.widgets.View {meeting_hub := mod.widgets.MeetingHubView {}}});
+                WidgetRef::script_from_value(vm,value)
+            });
+            let base = "http://127.0.0.1:1";
+            let meeting = agenda_meeting("32145067");
+            let code = &meeting.meeting_code;
+            c.intent = Some(Intent {
+                base: base.into(),
+                code: code.clone(),
+                ..Default::default()
+            });
+            c.meeting = Some(meeting.clone());
+            c.apply_agenda(&mut cx, &ui, base, vec![meeting.clone()]);
+            let empty = ui.widget(&cx, ids!(meeting_hub.empty_card));
+            assert!(!empty.is_empty() && !empty.visible());
+            let actions: ActionsBuf = match exit {
+                None => vec![Box::new(CallWindowAction::HangUp)],
+                Some(end_for_all) => {
+                    vec![Box::new(MeetUiAction::LeaveOrEndMeeting { end_for_all })]
+                }
+            };
+            c.actions(&mut cx, &ui, &AppState::default(), &actions);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Signal::HostControl {
+                    command: Control::EndMeetingForAll
+                })
+            ));
+            assert!(c.agenda_retry.is_some() && c.surface.is_none() && empty.visible());
+            assert_eq!(live_meeting_status(code), Some((MeetingStatus::Ended, 0)));
+            c.apply_agenda(&mut cx, &ui, base, vec![meeting.clone()]);
+            assert!(empty.visible());
+            assert_eq!(live_meeting_status(code), Some((MeetingStatus::Ended, 0)));
+            c.recently_ended
+                .insert(code.clone(), Instant::now() - Duration::from_secs(4));
+            c.apply_agenda(&mut cx, &ui, base, vec![meeting.clone()]);
+            assert!(!empty.visible());
+            let mut ended = meeting;
+            ended.status = MeetingStatus::Ended;
+            c.apply_agenda(&mut cx, &ui, base, vec![ended]);
+            assert!(empty.visible());
+        }
+    }
+
+    #[test]
+    fn leaving_scheduled_personal_and_multi_peer_rooms_does_not_end_them() {
+        for (prefix, scheduled, multiple) in [
+            ("92145067", false, false),
+            ("32145068", true, false),
+            ("32145069", false, true),
+        ] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let (mut c, rx) = stage_coordinator(&mut cx);
+            let mut meeting = agenda_meeting(prefix);
+            if scheduled {
+                meeting.scheduled_start_ms = Some(10);
+            }
+            if multiple {
+                c.peers.push(participant("other"));
+            }
+            c.meeting = Some(meeting.clone());
+            c.agenda.push(meeting);
+            c.leave(&mut cx, &WidgetRef::empty());
+            assert!(rx.try_recv().is_err() && c.recently_ended.is_empty());
+            assert_eq!(c.agenda.len(), 1);
+        }
     }
 
     #[test]

@@ -1,5 +1,8 @@
 {
-  "Camera permission is not granted to this runtime; using live virtual camera preview.": "Camera permission is not granted to this runtime; using live virtual camera preview.",
+  "Camera access is not authorized. Enable Hagency Desktop in macOS System Settings → Privacy & Security → Camera, then try again.": "Camera access is not authorized. Enable Hagency Desktop in macOS System Settings → Privacy & Security → Camera, then try again.",
+  "This unbundled CLI process cannot request macOS camera permission. Launch Hagency Desktop via its .app bundle to authorize the camera.": "This unbundled CLI process cannot request macOS camera permission. Launch Hagency Desktop via its .app bundle to authorize the camera.",
+  "Microphone access is not authorized. Enable Hagency Desktop in macOS System Settings → Privacy & Security → Microphone, then try again.": "Microphone access is not authorized. Enable Hagency Desktop in macOS System Settings → Privacy & Security → Microphone, then try again.",
+  "This unbundled CLI process cannot request macOS microphone permission. Launch Hagency Desktop via its .app bundle to authorize the microphone.": "This unbundled CLI process cannot request macOS microphone permission. Launch Hagency Desktop via its .app bundle to authorize the microphone.",
   "The host allowed you to unmute your microphone.": "The host allowed you to unmute your microphone.",
   "You are now the meeting host.": "You are now the meeting host.",
   "Too many host passcode attempts. Try again later.": "Too many host passcode attempts. Try again later.",
@@ -42,7 +45,6 @@
   "Meeting passcode": "Meeting passcode",
   "Choose a chat to share the invitation": "Choose a chat to share the invitation",
   "Camera": "Camera",
-  "Preview pattern": "Preview pattern",
   "Meeting device unavailable": "Meeting device unavailable",
   "Joining meeting\u2026": "Joining meeting…",
   "Error": "Error",
