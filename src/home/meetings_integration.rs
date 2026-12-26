@@ -168,33 +168,77 @@ async fn openid(client: Option<&Client>, base: &str) -> Option<(String, String)>
     ))
 }
 
+// MeetApiClient reports "HTTP <status> <reason> <code>". Match the
+// status and trailing server code separately, never a substring of a URL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApiFailure {
+    Passcode,
+    Unauthorized,
+    Other,
+}
+
+impl ApiFailure {
+    fn classify(error: &str) -> Self {
+        let Some(status) = error.strip_prefix("HTTP ") else {
+            return Self::Other;
+        };
+        if status.ends_with(" invalid_passcode") {
+            Self::Passcode
+        } else if status.split_ascii_whitespace().next() == Some("401") {
+            Self::Unauthorized
+        } else {
+            Self::Other
+        }
+    }
+}
+
 async fn join(intent: Intent, name: String) -> Result<JoinMeetingOutcome, String> {
     let api = MeetApiClient::new(&intent.base)?;
     let client = get_client();
-    if let Some((token, server)) = openid(client.as_ref(), &intent.base).await {
-        api.join_as_matrix_user(
-            &intent.code,
-            &JoinMeetingRequest {
-                display_name: name,
-                openid_access_token: Some(token),
-                matrix_server_name: Some(server),
-                passcode: intent.pass,
-                pwd_token: intent.token,
-                device_id: client.and_then(|c| c.device_id().map(|d| d.as_str().to_owned())),
-            },
-        )
-        .await
-    } else {
-        api.join_as_guest(
-            &intent.code,
-            &JoinGuestRequest {
-                display_name: name,
-                passcode: intent.pass,
-                pwd_token: intent.token,
-            },
-        )
-        .await
+    let (openid_access_token, matrix_server_name) =
+        openid(client.as_ref(), &intent.base).await.unzip();
+    join_with_credentials(
+        &api,
+        &intent.code,
+        JoinMeetingRequest {
+            display_name: name,
+            openid_access_token,
+            matrix_server_name,
+            passcode: intent.pass,
+            pwd_token: intent.token,
+            device_id: client.and_then(|c| c.device_id().map(|d| d.as_str().to_owned())),
+        },
+    )
+    .await
+}
+
+async fn join_with_credentials(
+    api: &MeetApiClient,
+    code: &str,
+    request: JoinMeetingRequest,
+) -> Result<JoinMeetingOutcome, String> {
+    if request.openid_access_token.is_some() {
+        let result = api.join_as_matrix_user(code, &request).await;
+        let has_invite = [request.passcode.as_deref(), request.pwd_token.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|s| !s.trim().is_empty());
+        if !has_invite
+            || !matches!(&result, Err(e) if ApiFailure::classify(e) == ApiFailure::Unauthorized)
+        {
+            return result;
+        }
     }
+    // Rebuild the guest body so no OpenID token, server or device ID crosses over.
+    api.join_as_guest(
+        code,
+        &JoinGuestRequest {
+            display_name: request.display_name,
+            passcode: request.passcode,
+            pwd_token: request.pwd_token,
+        },
+    )
+    .await
 }
 
 fn invitation(info: &MeetingInfo) -> String {
@@ -347,19 +391,30 @@ impl Create {
             .when
             .map(|(s, m)| (Some(s), s.checked_add(i64::from(m) * 60_000)))
             .unwrap_or_default();
-        let info = api
-            .create_meeting(&CreateMeetingRequest {
-                title: self.title.clone(),
-                use_pmi: self.pmi,
-                passcode: self.pass,
-                guest_join_policy: self.policy,
-                scheduled_start_ms: start,
-                scheduled_end_ms: end,
-                matrix_room_id: self.room.as_ref().map(ToString::to_string),
-                openid_access_token: openid(client.as_ref(), &base).await.map(|v| v.0),
-                host_display_name: Some(display_name()),
-            })
-            .await?;
+        let mut request = CreateMeetingRequest {
+            title: self.title.clone(),
+            use_pmi: self.pmi,
+            passcode: self.pass,
+            guest_join_policy: self.policy,
+            scheduled_start_ms: start,
+            scheduled_end_ms: end,
+            matrix_room_id: self.room.as_ref().map(ToString::to_string),
+            openid_access_token: openid(client.as_ref(), &base).await.map(|v| v.0),
+            host_display_name: Some(display_name()),
+        };
+        // Creation requires a host identity. Retry only an explicit rejection,
+        // once, with fresh credentials. Never replay an ambiguous POST timeout.
+        let info = match api.create_meeting(&request).await {
+            Err(error)
+                if request.openid_access_token.is_some()
+                    && ApiFailure::classify(&error) == ApiFailure::Unauthorized =>
+            {
+                let (fresh, _) = openid(client.as_ref(), &base).await.ok_or(error)?;
+                request.openid_access_token = Some(fresh);
+                api.create_meeting(&request).await?
+            }
+            result => result?,
+        };
         if self.when.is_some() {
             return Ok(Reply::Scheduled(info, self.share, self.room));
         }
@@ -435,6 +490,9 @@ impl Coordinator {
     fn hub(&mut self, cx: &mut Cx, ui: &WidgetRef, state: &AppState) {
         let widget = ui.widget(cx, ids!(meeting_hub));
         if let Some(mut hub) = widget.borrow_mut::<MeetingHubView>() {
+            let initial_base =
+                call_link::override_base().unwrap_or_else(|| DEFAULT_FALLBACK_CALL_BASE.to_owned());
+            hub.set_server_url(cx, &initial_base);
             let room = state.selected_room.as_ref().map(|r| {
                 (
                     r.room_id().to_string(),
@@ -864,11 +922,33 @@ impl Coordinator {
                             Err(_) => failed(),
                         }
                     }
-                    Err(_) => {
-                        if let Some(page) = &self.surface {
+                    Err(error) => {
+                        let failure = ApiFailure::classify(&error);
+                        if let Some(page) = &self.surface
+                            && self.rtc.is_none()
+                        {
                             page.label(cx, ids!(heading)).set_text(cx, &self.title);
+                            if failure == ApiFailure::Passcode {
+                                // A rejected signed link must also allow a PIN retry.
+                                if let Some(intent) = &mut self.intent {
+                                    intent.token = None;
+                                }
+                                page.widget(cx, ids!(passcode)).set_visible(cx, true);
+                                page.text_input(cx, ids!(passcode)).set_text(cx, "");
+                                page.label(cx, ids!(heading))
+                                    .set_text(cx, tr("Incorrect meeting passcode."));
+                            }
                         }
-                        failed();
+                        match failure {
+                            ApiFailure::Passcode => {
+                                notice("Incorrect meeting passcode.", PopupKind::Error)
+                            }
+                            ApiFailure::Unauthorized => notice(
+                                "Your account authorization expired. Sign in again to continue.",
+                                PopupKind::Error,
+                            ),
+                            ApiFailure::Other => failed(),
+                        }
                     }
                 }
             }
@@ -1919,9 +1999,62 @@ mod tests {
         assert!(parse_timeline_invite(&visible.to_string()).is_none());
     }
 
+    #[test]
+    fn first_hub_sync_sets_the_service_without_an_http_reply() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let ui = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value =
+                script_eval!(vm,{mod.widgets.View {meeting_hub := mod.widgets.MeetingHubView {}}});
+            WidgetRef::script_from_value(vm, value)
+        });
+        let mut coordinator = Coordinator::default();
+        coordinator.hub(&mut cx, &ui, &AppState::default());
+        let expected =
+            call_link::override_base().unwrap_or_else(|| DEFAULT_FALLBACK_CALL_BASE.to_owned());
+        assert_eq!(ui.widget(&cx, ids!(meeting_hub.server)).text(), expected);
+        assert!(coordinator.list.is_none());
+    }
+
+    async fn join_reply(
+        listener: &tokio::net::TcpListener,
+        code: &MeetingCode,
+        route: &str,
+        status: &str,
+        reply: serde_json::Value,
+    ) -> serde_json::Value {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let body = loop {
+            let mut block = [0u8; 4096];
+            let n = socket.read(&mut block).await.unwrap();
+            assert!(n > 0 && request.len() < 8192);
+            request.extend_from_slice(&block[..n]);
+            let raw = String::from_utf8_lossy(&request);
+            if let Some((head, body)) = raw.split_once("\r\n\r\n")
+                && let Ok(json) = serde_json::from_str::<serde_json::Value>(body)
+            {
+                assert!(
+                    head.starts_with(&format!("POST /api/v1/meetings/{}/{route} ", code.digits()))
+                );
+                assert!(!head.to_lowercase().contains("authorization:"));
+                break json;
+            }
+        };
+        let reply = reply.to_string();
+        let headers = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            reply.len()
+        );
+        socket.write_all(headers.as_bytes()).await.unwrap();
+        socket.write_all(reply.as_bytes()).await.unwrap();
+        body
+    }
+
     #[tokio::test]
     async fn lan_guest_join_posts_only_the_display_name_and_invitation() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let code = MeetingCode::from_prefix8("12345678").unwrap();
@@ -1932,28 +2065,8 @@ mod tests {
             ..Default::default()
         };
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let body = loop {
-                let mut block = [0u8; 4096];
-                let n = socket.read(&mut block).await.unwrap();
-                assert!(n > 0 && request.len() < 8192);
-                request.extend_from_slice(&block[..n]);
-                let raw = String::from_utf8_lossy(&request);
-                if let Some((head, body)) = raw.split_once("\r\n\r\n")
-                    && let Ok(json) = serde_json::from_str::<serde_json::Value>(body)
-                {
-                    assert!(head.starts_with(&format!(
-                        "POST /api/v1/meetings/{}/join-guest ",
-                        code.digits()
-                    )));
-                    assert!(!head.to_lowercase().contains("authorization:"));
-                    break json;
-                }
-            };
-            let reply=serde_json::json!({"state":"waiting","wait_id":"id","wait_ticket":"ticket","ws_url":"ws://127.0.0.1/ws","meeting_title":"Sample"}).to_string();
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",reply.len(),reply).as_bytes()).await.unwrap();
-            body
+            let reply = serde_json::json!({"state":"waiting","wait_id":"id","wait_ticket":"ticket","ws_url":"ws://127.0.0.1/ws","meeting_title":"Sample"});
+            join_reply(&listener, &code, "join-guest", "200 OK", reply).await
         });
         let response = join(intent, "Guest".into()).await.unwrap();
         assert!(matches!(response, JoinMeetingOutcome::Waiting { .. }));
@@ -1961,6 +2074,95 @@ mod tests {
             server.await.unwrap(),
             serde_json::json!({"display_name":"Guest","pwd_token":"test_token"})
         );
+    }
+
+    #[tokio::test]
+    async fn only_rejected_openid_with_invitation_retries_and_guest_keeps_no_identity() {
+        for (status, code, pass, token, retry) in [
+            (
+                "401 Unauthorized",
+                "invalid_openid",
+                Some("112233"),
+                None,
+                true,
+            ),
+            (
+                "401 Unauthorized",
+                "invalid_openid",
+                None,
+                Some("signed"),
+                true,
+            ),
+            ("401 Unauthorized", "invalid_openid", None, None, false),
+            (
+                "403 Forbidden",
+                "invalid_passcode",
+                Some("112233"),
+                None,
+                false,
+            ),
+            (
+                "503 Unavailable",
+                "unavailable",
+                Some("112233"),
+                None,
+                false,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api =
+                MeetApiClient::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            let meeting = MeetingCode::from_prefix8("12345678").unwrap();
+            let digits = meeting.digits().to_owned();
+            let server = tokio::spawn(async move {
+                let matrix = join_reply(
+                    &listener,
+                    &meeting,
+                    "join",
+                    status,
+                    serde_json::json!({"code":code}),
+                )
+                .await;
+                assert_eq!(matrix["openid_access_token"], "expired");
+                if retry {
+                    let guest = join_reply(
+                        &listener,
+                        &meeting,
+                        "join-guest",
+                        "403 Forbidden",
+                        serde_json::json!({"code":"invalid_passcode"}),
+                    )
+                    .await;
+                    assert_eq!(guest["display_name"], "Guest");
+                    assert_eq!(guest["passcode"].as_str(), pass);
+                    assert_eq!(guest["pwd_token"].as_str(), token);
+                    assert_eq!(guest.as_object().unwrap().len(), 2);
+                }
+            });
+            let error = join_with_credentials(
+                &api,
+                &digits,
+                JoinMeetingRequest {
+                    display_name: "Guest".into(),
+                    openid_access_token: Some("expired".into()),
+                    matrix_server_name: Some("example.org".into()),
+                    device_id: Some("test-device".into()),
+                    passcode: pass.map(str::to_owned),
+                    pwd_token: token.map(str::to_owned),
+                },
+            )
+            .await
+            .unwrap_err();
+            let expected = if retry || code == "invalid_passcode" {
+                ApiFailure::Passcode
+            } else if code == "invalid_openid" {
+                ApiFailure::Unauthorized
+            } else {
+                ApiFailure::Other
+            };
+            assert_eq!(ApiFailure::classify(&error), expected, "{error}");
+            server.await.unwrap();
+        }
     }
 
     #[test]
