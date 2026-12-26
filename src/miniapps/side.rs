@@ -29,14 +29,14 @@ use crate::shared::web_browser::{WebBrowserAction, WebBrowserRef};
 use crate::article_app::ArticleAction;
 use crate::shared::navigation_bar_button::{NavigationBarButtonWidgetExt, NavigationBarButtonWidgetRefExt};
 
-/// The narrowest docked region: about the width at which the release probes
-/// review the Hagency app's narrow layout.
-pub const SIDE_MIN: f64 = 420.0;
+/// With the 76pt rail, default rooms pane and 4pt handle, all three
+/// columns fit in a 960pt desktop window.
+pub const SIDE_MIN: f64 = 300.0;
 /// The docked region's width until the person drags it.
-pub const SIDE_DEFAULT: f64 = 440.0;
+pub const SIDE_DEFAULT: f64 = 380.0;
 /// The chat keeps at least this much beside a docked region. Narrower, the
 /// region shows over the chat instead of squeezing it.
-pub const CHAT_MIN: f64 = 400.0;
+pub const CHAT_MIN: f64 = 280.0;
 /// The draggable strip between the chat and the region.
 pub const HANDLE: f64 = crate::shared::pane_splitter::WIDTH;
 /// Where the rooms list ends, when the dock cannot say.
@@ -559,7 +559,9 @@ impl Widget for MiniAppsSideRegion {
             .map(|mut handle| (handle.drag, std::mem::take(&mut handle.released)))
             .unwrap_or_default();
         if let Some(dx) = drag {
-            let from = *self.drag_from.get_or_insert(self.width);
+            // A narrow window can clamp the saved width. Start at the visible
+            // edge so dragging right shrinks the pane immediately.
+            let from = *self.drag_from.get_or_insert(self.width.min(self.max_width));
             let width = (from - dx).clamp(SIDE_MIN, self.max_width.max(SIDE_MIN));
             if width != self.width {
                 self.width = width;

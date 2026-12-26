@@ -586,6 +586,9 @@ impl Widget for HomeScreen {
                 }
             }
             for action in actions {
+                if Self::opens_side(action) && effective_is_desktop(cx) {
+                    self.restore_chat_tab(cx, app_state);
+                }
                 if let Some(action) = action.downcast_ref::<crate::moments::ui::MomentsAction>()
                     && !matches!(action, crate::moments::ui::MomentsAction::Close)
                     && effective_is_desktop(cx)
@@ -630,14 +633,7 @@ impl Widget for HomeScreen {
                         Some(super::room_context_menu::RoomContextMenuAction::OpenRoomSettings(_))
                     )
                 ) {
-                    if !matches!(app_state.selected_tab, SelectedTab::Home | SelectedTab::Space { .. }) {
-                        let target = if matches!(self.previous_selection, SelectedTab::Home | SelectedTab::Space { .. }) {
-                            self.previous_selection.clone()
-                        } else {
-                            SelectedTab::Home
-                        };
-                        self.switch_to_tab(cx, app_state, target);
-                    }
+                    self.restore_chat_tab(cx, app_state);
                     self.view.mini_apps_side_region(cx, ids!(mini_apps_side)).reveal_chat(cx);
                 }
                 if !effective_is_desktop(cx)
@@ -903,6 +899,13 @@ impl Widget for HomeScreen {
                 && (self.dismiss_mobile_profile(cx)
                     || self.dismiss_mobile_chat_info_subpanel(cx)))
         });
+        // The rail and other children emit opens during dispatch. Restore the
+        // chat now, but let the app shell open (or refocus) the side tab once.
+        if generated.iter().any(Self::opens_side) && effective_is_desktop(cx)
+            && let Some(app_state) = scope.data.get_mut::<AppState>()
+        {
+            self.restore_chat_tab(cx, app_state);
+        }
         cx.extend_actions(generated);
 
         // Now that we've forwarded the event (above) to our children, the AdaptiveView instance
@@ -1381,6 +1384,23 @@ impl HomeScreen {
         app_state.selected_room = Some(sr);
         stack_navigation.push(cx, view_id);
         self.view.redraw(cx);
+    }
+
+    fn opens_side(action: &Action) -> bool {
+        use crate::miniapps::MiniAppsAction;
+        action.downcast_ref::<MiniAppsAction>().is_some_and(|a| !matches!(a, MiniAppsAction::Close))
+            || action.downcast_ref::<HagencyAction>().is_some_and(|a| !matches!(a, HagencyAction::Close | HagencyAction::NewProject))
+    }
+
+    fn restore_chat_tab(&mut self, cx: &mut Cx, app_state: &mut AppState) {
+        if matches!(app_state.selected_tab, SelectedTab::Home | SelectedTab::Space { .. }) {
+            return;
+        }
+        let target = match &self.previous_selection {
+            SelectedTab::Space { .. } => self.previous_selection.clone(),
+            _ => SelectedTab::Home,
+        };
+        self.switch_to_tab(cx, app_state, target);
     }
 
     /// Switches to (selects) the given navigation tab, if it isn't already the selected one.
@@ -2204,9 +2224,87 @@ mod mini_apps_side_tests {
     }
 
     #[test]
+    fn agent_stays_beside_rooms_and_chat_at_laptop_widths() {
+        let (mut cx, mut home, mut state) = home(1000.0);
+        frame(&mut cx, &mut home, &mut state, 1000.0);
+        frame(&mut cx, &mut home, &mut state, 1000.0);
+        let room = open_chat(&mut cx, &mut home, &mut state);
+        let region = side(&mut cx, &home);
+        for width in [1000.0, 1180.0, 960.0, 1120.0, 1280.0, 1440.0] {
+            frame(&mut cx, &mut home, &mut state, width);
+            // The app shell opens the tab and forwards the same action to HomeScreen.
+            region.open(&mut cx, &MiniAppsAction::OpenAgent);
+            let actions = cx.capture_actions(|cx| cx.action(MiniAppsAction::OpenAgent));
+            deliver(&mut cx, &mut home, &mut state, actions);
+            frame(&mut cx, &mut home, &mut state, width);
+            assert_docked_beside_chat(&mut cx, &home, width);
+            assert!(rect(&mut cx, &home, ids!(rooms_list)).size.x > 0.0);
+            assert_eq!(main_tabs_selection(&mut cx, &home), Some(room.tab_id()));
+            assert_eq!(region.tabs().len(), 1);
+        }
+        region.close_all(&mut cx);
+    }
+
+    #[test]
+    fn agent_from_meetings_restores_chat_for_incoming_and_rail_actions() {
+        let width = 1000.0;
+        let (mut cx, mut home, mut state) = home(width);
+        frame(&mut cx, &mut home, &mut state, width);
+        frame(&mut cx, &mut home, &mut state, width);
+        let region = side(&mut cx, &home);
+        for via_rail in [false, true] {
+            let meetings = cx.capture_actions(|cx| cx.action(NavigationBarAction::GoToTab(SelectedTab::Meetings)));
+            deliver(&mut cx, &mut home, &mut state, meetings);
+            frame(&mut cx, &mut home, &mut state, width);
+            assert_eq!(state.selected_tab, SelectedTab::Meetings);
+            let actions = if via_rail {
+                let uid = home.view.widget(&mut cx, ids!(agent_button)).widget_uid();
+                let pressed = cx.capture_actions(|cx| cx.widget_action(uid, NavigationBarButtonAction::Clicked));
+                let emitted = cx.capture_actions(|cx| home.handle_event(cx, &Event::Actions(pressed), &mut Scope::with_data(&mut state)));
+                assert_eq!(state.selected_tab, SelectedTab::Home, "restore before the shell handles the emitted action");
+                emitted
+            } else {
+                cx.capture_actions(|cx| cx.action(MiniAppsAction::OpenAgent))
+            };
+            let open = actions.iter().find_map(|action| action.downcast_ref::<MiniAppsAction>()).unwrap();
+            assert!(matches!(open, MiniAppsAction::OpenAgent));
+            region.open(&mut cx, open);
+            deliver(&mut cx, &mut home, &mut state, actions);
+            frame(&mut cx, &mut home, &mut state, width);
+            assert_eq!(state.selected_tab, SelectedTab::Home);
+            assert_docked_beside_chat(&mut cx, &home, width);
+            region.close_all(&mut cx);
+        }
+    }
+
+    #[test]
+    fn side_actions_preserve_space_and_ignore_close_and_new_project() {
+        let (mut cx, mut home, mut state) = home(1180.0);
+        frame(&mut cx, &mut home, &mut state, 1180.0);
+        let space = SelectedTab::Space {
+            space_name_id: RoomNameId::empty("!space:example.org".try_into().unwrap()),
+        };
+        home.switch_to_tab(&mut cx, &mut state, space.clone());
+        home.switch_to_tab(&mut cx, &mut state, SelectedTab::Contacts);
+        let actions = cx.capture_actions(|cx| {
+            cx.action(MiniAppsAction::Close);
+            cx.action(HagencyAction::Close);
+            cx.action(HagencyAction::NewProject);
+        });
+        deliver(&mut cx, &mut home, &mut state, actions);
+        assert_eq!(state.selected_tab, SelectedTab::Contacts);
+        let actions = cx.capture_actions(|cx| cx.action(HagencyAction::OpenProjects));
+        deliver(&mut cx, &mut home, &mut state, actions);
+        assert_eq!(state.selected_tab, space);
+        let actions = cx.capture_actions(|cx| cx.action(MiniAppsAction::Open));
+        deliver(&mut cx, &mut home, &mut state, actions);
+        assert_eq!(state.selected_tab, space);
+    }
+
+    #[test]
     fn a_window_too_narrow_for_both_shows_the_region_over_the_chat_with_back() {
         // A desktop layout, but too narrow for the rooms list, the chat and the region.
-        let width = 1000.0;
+        let width = 900.0;
         let (mut cx, mut home, mut state) = home(width);
         frame(&mut cx, &mut home, &mut state, width);
         frame(&mut cx, &mut home, &mut state, width);
@@ -2273,7 +2371,7 @@ mod mini_apps_side_tests {
         assert_eq!(region.tabs().len(), 1, "Back keeps the tab");
 
         // In a narrow desktop window, choosing another page in the left bar steps the overlay aside.
-        let width = 1000.0;
+        let width = 900.0;
         frame(&mut cx, &mut home, &mut state, width);
         region.open(&mut cx, &MiniAppsAction::Open);
         frame(&mut cx, &mut home, &mut state, width);
@@ -2363,7 +2461,7 @@ mod mini_apps_side_tests {
         frame(&mut cx, &mut home, &mut state, 1600.0);
         assert!((rect(&mut cx, &home, ids!(mini_apps_side)).size.x - (560.0 + HANDLE)).abs() < 1.0);
         // Narrower, the remembered width gives way so the chat keeps its minimum.
-        let width = 1280.0;
+        let width = 1120.0;
         frame(&mut cx, &mut home, &mut state, width);
         let docked = rect(&mut cx, &home, ids!(mini_apps_side));
         let dock = rect(&mut cx, &home, ids!(dock));
