@@ -173,6 +173,31 @@ struct Cursor {
 }
 
 #[cfg(any(target_os = "macos", test))]
+// One-pixel white keyline around the arrow, including its stem.
+const ARROW: [&[u8]; 20] = [
+    b"W",
+    b"WW",
+    b"WBW",
+    b"WBBW",
+    b"WBBBW",
+    b"WBBBBW",
+    b"WBBBBBW",
+    b"WBBBBBBW",
+    b"WBBBBBBBW",
+    b"WBBBBBBBBW",
+    b"WBBBBBBBBBW",
+    b"WBBBBBBBBBBW",
+    b"WBBBBBBBWWWWW",
+    b"WBBBWBBBW",
+    b"WBBW WBBW",
+    b"WBW  WBBBW",
+    b"WW    WBBW",
+    b"W     WBBBW",
+    b"       WWW",
+    b"       W",
+];
+
+#[cfg(any(target_os = "macos", test))]
 impl Cursor {
     fn at(point: [f64; 2], [left, top, w, h]: [f64; 4], down: bool) -> Option<Self> {
         let x = (point[0] - left) / w;
@@ -200,29 +225,6 @@ impl Cursor {
         let y = top + (py * dh as f64 / h as f64) as usize;
         let scale = (dh as f64 / 720.).clamp(0.75, 2.);
         let k = VideoColor::BT709.rgb_to_yuv_fixed();
-        // One-pixel white keyline around the arrow, including its stem.
-        const ARROW: [&[u8]; 20] = [
-            b"W",
-            b"WW",
-            b"WBW",
-            b"WBBW",
-            b"WBBBW",
-            b"WBBBBW",
-            b"WBBBBBW",
-            b"WBBBBBBW",
-            b"WBBBBBBBW",
-            b"WBBBBBBBBW",
-            b"WBBBBBBBBBW",
-            b"WBBBBBBBBBBW",
-            b"WBBBBBBBWWWWW",
-            b"WBBBWBBBW",
-            b"WBBW WBBW",
-            b"WBW  WBBBW",
-            b"WW    WBBW",
-            b"W     WBBBW",
-            b"       WWW",
-            b"       W",
-        ];
         let color = |i: usize, j: usize| -> Option<[i32; 3]> {
             let dx = (i as f64 - x as f64) / scale;
             let dy = (j as f64 - y as f64) / scale;
@@ -570,9 +572,10 @@ mod os {
         }
     }
 
+    const ON_SCREEN: u32 = 1;
+    const EXCLUDE_DESKTOP: u32 = 1 << 4;
+
     pub(super) fn add_windows(out: &mut Vec<NativeCaptureTarget>) {
-        const ON_SCREEN: u32 = 1;
-        const EXCLUDE_DESKTOP: u32 = 1 << 4;
         // SAFETY: CoreGraphics returns a CFArray of window dictionaries.
         // The array owns each dictionary and all borrowed field values.
         unsafe {
