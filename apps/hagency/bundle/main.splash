@@ -17600,7 +17600,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                                     mod.widgets.HagencyListTitle{text:A.t("Used","已用")}
                                     mod.widgets.HagencyListValue{text:A.local_tokens(o.knownConsumedTokens)+if o.budget.kind=="tokens" {" / "+A.local_tokens(o.budget.tokens)} else {""}+A.t(" tokens"," token")}
                                 }
-                                if o.budget.kind=="tokens" {View{width:Fill height:Fit padding:Inset{left:41} mod.widgets.HagencyProgress{value:A.progress_ratio(o.knownConsumedTokens,o.budget.tokens) draw_bg +: {track_color:#x7f8b9c}}}}
+                                if o.budget.kind=="tokens" {View{width:Fill height:Fit padding:Inset{left:41} mod.widgets.HagencyProgress{value:A.progress_ratio(o.knownConsumedTokens,o.budget.tokens) draw_bg +: {track_color:mod.widgets.RINX_BORDER}}}}
                             }
                             mod.widgets.HagencyListDivider{}
                             mod.widgets.HagencySwitchRow{
@@ -17734,7 +17734,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                         mod.widgets.HagencyList{View{width:Fill height:Fit flow:Down spacing:12 padding:14
                             mod.widgets.HagencySegments{for kind in ["unlimited","tokens"] {if d.kind == kind || (kind=="unlimited" && d.kind=="unset") {mod.widgets.HagencySegmentOn{text:A.local_budget_kind(kind) on_click: || {d.kind=kind A.redraw()}}} else {mod.widgets.HagencySegment{text:A.local_budget_kind(kind) on_click: || {d.kind=kind A.redraw()}}}}}
                             if d.kind == "tokens" {View{width:Fill height:Fit flow:Down spacing:12
-                                View{width:Fill height:Fit personal_tokens := mod.widgets.HagencyNumberInput{slider_mode:false millions:A.t(true,false) wan:A.t(false,true) step:100000 minimum:0 input +: {draw_bg +: {color:mod.widgets.RINX_SURFACE color_hover:mod.widgets.RINX_SURFACE color_focus:mod.widgets.RINX_SURFACE border_size:1.0 border_color:#7f8b9c border_color_2:#7f8b9c}} text:d.tokens empty_text:A.t("Limit in millions","上限（万 token）") on_change: |v| {d.tokens=v}}}
+                                View{width:Fill height:Fit personal_tokens := mod.widgets.HagencyNumberInput{slider_mode:false millions:A.t(true,false) wan:A.t(false,true) step:100000 minimum:0 input +: {draw_bg +: {color:mod.widgets.RINX_SURFACE color_hover:mod.widgets.RINX_SURFACE color_focus:mod.widgets.RINX_SURFACE border_size:1.0 border_color:mod.widgets.RINX_MUTED border_color_2:mod.widgets.RINX_MUTED}} text:d.tokens empty_text:A.t("Limit in millions","上限（万 token）") on_change: |v| {d.tokens=v}}}
                                 mod.widgets.HagencyListSubtitle{text:A.t("Resets","重置周期")}
                                 mod.widgets.HagencySegments{for period in ["lifetime","utc_day","utc_month"] {if d.period == period {mod.widgets.HagencySegmentOn{text:A.local_period(period) on_click: || {d.period=period A.redraw()}}} else {mod.widgets.HagencySegment{text:A.local_period(period) on_click: || {d.period=period A.redraw()}}}}}
                             }}
@@ -19556,7 +19556,7 @@ mod.widgets.HAGENCY_FIVE_TABS = "clamp(20% - 2px, (480px - 100%) * 999, 33.333% 
 mod.widgets.HagencySegment = mod.widgets.RinxKeyButton{width:Fill height:28 padding:Inset{left:4 right:4 top:0 bottom:0} align:Align{x:0.5 y:0.5}
     draw_bg +: {border_size:0.0 border_radius:7.0 color:mod.widgets.RINX_FIELD color_focus:mod.widgets.RINX_FIELD color_hover:mod.widgets.RINX_HOVER color_down:mod.widgets.RINX_PRESSED color_disabled:mod.widgets.RINX_FIELD color_2_disabled:mod.widgets.RINX_FIELD}}
 mod.widgets.HagencySegmentOn = mod.widgets.HagencySegment{
-    draw_bg +: {color:mod.widgets.RINX_SURFACE color_focus:mod.widgets.RINX_SURFACE color_hover:mod.widgets.RINX_SURFACE color_disabled:mod.widgets.RINX_SURFACE color_2_disabled:mod.widgets.RINX_SURFACE border_size:1.0 border_color:#xb3becc}
+    draw_bg +: {color:mod.widgets.RINX_SURFACE color_focus:mod.widgets.RINX_SURFACE color_hover:mod.widgets.RINX_SURFACE color_disabled:mod.widgets.RINX_SURFACE color_2_disabled:mod.widgets.RINX_SURFACE border_size:1.0 border_color:mod.widgets.RINX_BORDER}
     draw_text +: {text_style:theme.font_bold{font_size:mod.widgets.RINX_BODY_SIZE}}}
 mod.widgets.HagencyAvatar = RoundedView{width:72 height:72 align:Align{x:0.5 y:0.5} show_bg:true draw_bg +: {color:mod.widgets.RINX_SELECTED border_radius:36.0}}
 mod.widgets.HagencyAvatarGlyph = Icon{width:36 height:36 icon_walk:Walk{width:36 height:36} draw_icon.svg:mod.rinx_icons.robot draw_icon.color:mod.widgets.RINX_ACCENT}
@@ -19617,8 +19617,8 @@ mod.widgets.HagencyColumn = View{width:Fill{max:720} height:Fit flow:Down spacin
 mod.widgets.HagencyTiles = View{width:Fill height:Fit flow:Right spacing:8 padding:Inset{top:2 bottom:4}}
 // Resource pool pages: count badges, a bar icon button, a wrapping hero name,
 // one-line tile labels, quick-pick amounts and 44pt segments.
-mod.widgets.HagencyCountBadge = RoundedView{width:Fit{min:(14+6*mod.widgets.RINX_TEXT_SCALE)} height:(14+6*mod.widgets.RINX_TEXT_SCALE) padding:Inset{left:(3+2*mod.widgets.RINX_TEXT_SCALE) right:(3+2*mod.widgets.RINX_TEXT_SCALE)} align:Align{x:0.5 y:0.5} show_bg:true draw_bg +: {color:#xff3b30 border_radius:(7+3*mod.widgets.RINX_TEXT_SCALE)}}
-mod.widgets.HagencyCountText = mod.widgets.RinxLabel{width:Fit padding:0 draw_text +: {color:#xffffff text_style:theme.font_bold{font_size:(8*mod.widgets.RINX_TEXT_SCALE)}}}
+mod.widgets.HagencyCountBadge = RoundedView{width:Fit{min:(14+6*mod.widgets.RINX_TEXT_SCALE)} height:(14+6*mod.widgets.RINX_TEXT_SCALE) padding:Inset{left:(3+2*mod.widgets.RINX_TEXT_SCALE) right:(3+2*mod.widgets.RINX_TEXT_SCALE)} align:Align{x:0.5 y:0.5} show_bg:true draw_bg +: {color:mod.widgets.RINX_DANGER_FG border_radius:(7+3*mod.widgets.RINX_TEXT_SCALE)}}
+mod.widgets.HagencyCountText = mod.widgets.RinxLabel{width:Fit padding:0 draw_text +: {color:mod.widgets.RINX_DANGER_BG text_style:theme.font_bold{font_size:(8*mod.widgets.RINX_TEXT_SCALE)}}}
 mod.widgets.HagencyTileBadge = View{width:Fill height:Fill align:Align{x:0.0 y:0.0} padding:Inset{top:(3+2*mod.widgets.RINX_TEXT_SCALE) left:(22+6*mod.widgets.RINX_TEXT_SCALE)}}
 mod.widgets.HagencyTileName = mod.widgets.RinxLabel{width:Fill padding:Inset{left:0 right:4} align:Align{x:0.0} max_lines:1 text_overflow:TextOverflow.Ellipsis draw_text +: {text_style:theme.font_regular{font_size:(9.75*mod.widgets.RINX_TEXT_SCALE)} color:mod.widgets.RINX_ACCENT}}
 mod.widgets.HagencyBarIcon = mod.widgets.HagencyBackLink{width:44 height:44 padding:0 spacing:0 align:Align{x:0.5 y:0.5} text:"" icon_walk:Walk{width:(18+4*mod.widgets.RINX_TEXT_SCALE) height:(18+4*mod.widgets.RINX_TEXT_SCALE)}}

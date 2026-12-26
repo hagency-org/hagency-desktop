@@ -26,9 +26,9 @@ script_mod! {
         draw_bg +: {
             // Subtle inset surface so the field reads clearly on white headers /
             // near-white modals as well as on the canvas.
-            color: (RBX_BG_SURFACE_SUBTLE)
-            border_radius: (RBX_RADIUS_XS)
-            border_color: (RBX_STROKE_SOFT)
+            color: mod.widgets.RINX_FIELD
+            border_radius: mod.widgets.RINX_RADIUS_XS
+            border_color: mod.widgets.RINX_BORDER
             border_size: 1.0
         }
 
@@ -40,7 +40,7 @@ script_mod! {
         Icon {
             draw_icon +: {
                 svg: (ICON_SEARCH),
-                color: (RBX_FG_TERTIARY),
+                color: mod.widgets.RINX_INK_TERTIARY,
             }
             icon_walk: Walk{width: 14, height: 14}
         }
@@ -59,14 +59,14 @@ script_mod! {
             // one inset surface (no white patch over the subtle ring).
             draw_bg +: {
                 border_size: 0.0
-                color: (RBX_BG_SURFACE_SUBTLE)
-                color_hover: (RBX_BG_SURFACE_SUBTLE)
-                color_focus: (RBX_BG_SURFACE_SUBTLE)
-                color_down: (RBX_BG_SURFACE_SUBTLE)
-                color_empty: (RBX_BG_SURFACE_SUBTLE)
+                color: mod.widgets.RINX_FIELD
+                color_hover: mod.widgets.RINX_FIELD
+                color_focus: mod.widgets.RINX_FIELD
+                color_down: mod.widgets.RINX_FIELD
+                color_empty: mod.widgets.RINX_FIELD
             }
             draw_text +: {
-                text_style: REGULAR_TEXT { font_size: (10 * mod.widgets.RINX_TEXT_SCALE) },
+                text_style: REGULAR_TEXT { font_size: mod.widgets.RINX_FONT_SM },
             }
         }
 

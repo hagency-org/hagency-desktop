@@ -24,29 +24,29 @@ script_mod! {
         icon_walk: Walk{width: 18, height: 18}
 
         draw_bg +: {
-            color: (COLOR_PRIMARY)
+            color: mod.widgets.RINX_ELEVATED
             color_hover: mod.widgets.RINX_HOVER
             color_down: mod.widgets.RINX_PRESSED
-            border_radius: 4.0
+            border_radius: mod.widgets.RINX_RADIUS_XS
         }
         draw_icon.color: mod.widgets.RINX_INK
         draw_text +: {
             color: mod.widgets.RINX_INK, color_hover: mod.widgets.RINX_INK, color_down: mod.widgets.RINX_INK
-            text_style: REGULAR_TEXT {font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}
+            text_style: REGULAR_TEXT {font_size: mod.widgets.RINX_FONT_MD}
         }
     }
 
     mod.widgets.ContextMenuDangerButton = mod.widgets.ContextMenuButton {
         draw_bg +: {
-            color: (COLOR_BG_DANGER_RED)
+            color: mod.widgets.RINX_DANGER_BG
             color_hover: mod.widgets.RINX_DANGER_BG
             color_down: mod.widgets.RINX_DANGER_BG
         }
-        draw_icon.color: (COLOR_FG_DANGER_RED)
+        draw_icon.color: mod.widgets.RINX_DANGER_FG
         draw_text +: {
-            color: (COLOR_FG_DANGER_RED)
-            color_hover: (COLOR_FG_DANGER_RED)
-            color_down: (COLOR_FG_DANGER_RED)
+            color: mod.widgets.RINX_DANGER_FG
+            color_hover: mod.widgets.RINX_DANGER_FG
+            color_down: mod.widgets.RINX_DANGER_FG
         }
     }
 
@@ -66,10 +66,10 @@ script_mod! {
 
         show_bg: true
         draw_bg +: {
-            color: (COLOR_PRIMARY)
-            border_radius: 5.0
-            border_size: 0.5
-            border_color: mod.widgets.RINX_MUTED
+            color: mod.widgets.RINX_ELEVATED
+            border_radius: mod.widgets.RINX_RADIUS_SM
+            border_size: 1.0
+            border_color: mod.widgets.RINX_BORDER_OVERLAY
         }
     }
 }

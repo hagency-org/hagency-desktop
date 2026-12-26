@@ -14,23 +14,23 @@ script_mod! {
 
         draw_text +: {
             ink_centered: false
-            color: (MESSAGE_TEXT_COLOR),
-            color_hover: (MESSAGE_TEXT_COLOR),
-            color_active: (COLOR_ACTIVE_PRIMARY_DARKER),
+            color: mod.widgets.RINX_INK,
+            color_hover: mod.widgets.RINX_INK,
+            color_active: mod.widgets.RINX_ACCENT_HOVER,
             text_style: SETTINGS_REGULAR_TEXT_STYLE {},
         }
 
         draw_bg +: {
-            color: (COLOR_PRIMARY),
-            color_hover: (COLOR_BG_PREVIEW),
-            color_active: (COLOR_BG_PREVIEW),
+            color: mod.widgets.RINX_ELEVATED,
+            color_hover: mod.widgets.RINX_SELECTED,
+            color_active: mod.widgets.RINX_SELECTED,
             border_color: vec4(0.0, 0.0, 0.0, 0.0),
             border_color_hover: vec4(0.0, 0.0, 0.0, 0.0),
             border_color_active: vec4(0.0, 0.0, 0.0, 0.0),
             border_size: 0.0,
-            border_radius: 3.0,
+            border_radius: mod.widgets.RINX_RADIUS_XS,
             mark_color: vec4(0.0, 0.0, 0.0, 0.0),
-            mark_color_active: (COLOR_ACTIVE_PRIMARY_DARKER),
+            mark_color_active: mod.widgets.RINX_ACCENT_HOVER,
         }
     }
 
@@ -42,10 +42,10 @@ script_mod! {
         menu_item: mod.widgets.RobrixSettingsPopupMenuItem{}
 
         draw_bg +: {
-            color: (COLOR_PRIMARY),
-            border_color: (COLOR_SECONDARY_DARKER),
+            color: mod.widgets.RINX_ELEVATED,
+            border_color: mod.widgets.RINX_BORDER_OVERLAY,
             border_size: 1.0,
-            border_radius: 4.0,
+            border_radius: mod.widgets.RINX_RADIUS_SM,
         }
     }
 
@@ -59,7 +59,7 @@ script_mod! {
 
     // A DropDown styled to match other Rinx settings controls.
     mod.widgets.RobrixSettingsDropDown = DropDownFlat {
-        width: 218, height: (mod.widgets.SETTINGS_BUTTON_HEIGHT),
+        width: 218, height: mod.widgets.RINX_CTRL_MD,
         flow: Flow.Right{wrap: false, row_align: RowAlign.Top}
         padding: Inset{top: 0, bottom: 0, left: 12, right: 30}
         margin: Inset{left: 5, top: 5, bottom: 5}
@@ -69,25 +69,25 @@ script_mod! {
 
         draw_text +: {
             ink_centered: false
-            color: (MESSAGE_TEXT_COLOR),
-            color_hover: (MESSAGE_TEXT_COLOR),
-            color_focus: (MESSAGE_TEXT_COLOR),
-            color_down: (MESSAGE_TEXT_COLOR),
+            color: mod.widgets.RINX_INK,
+            color_hover: mod.widgets.RINX_INK,
+            color_focus: mod.widgets.RINX_INK,
+            color_down: mod.widgets.RINX_INK,
             text_style: SETTINGS_REGULAR_TEXT_STYLE {},
         }
 
         draw_bg +: {
-            color: (COLOR_PRIMARY),
-            color_hover: (COLOR_PRIMARY),
-            color_down: (COLOR_PRIMARY),
-            color_focus: (COLOR_PRIMARY),
-            border_color: (COLOR_SECONDARY_DARKER),
-            border_color_hover: (COLOR_ACTIVE_PRIMARY),
-            border_color_focus: (COLOR_ACTIVE_PRIMARY_DARKER),
-            border_color_down: (COLOR_ACTIVE_PRIMARY_DARKER),
+            color: mod.widgets.RINX_SURFACE,
+            color_hover: mod.widgets.RINX_SURFACE,
+            color_down: mod.widgets.RINX_SURFACE,
+            color_focus: mod.widgets.RINX_SURFACE,
+            border_color: mod.widgets.RINX_BORDER_STRONG,
+            border_color_hover: mod.widgets.RINX_ACCENT,
+            border_color_focus: mod.widgets.RINX_ACCENT_HOVER,
+            border_color_down: mod.widgets.RINX_ACCENT_HOVER,
             border_size: 1.0,
-            border_radius: 4.0,
-            arrow_color: (MESSAGE_TEXT_COLOR),
+            border_radius: mod.widgets.RINX_RADIUS_XS,
+            arrow_color: mod.widgets.RINX_INK,
             arrow_color_hover: (COLOR_ACTIVE_PRIMARY_DARKER),
             arrow_color_focus: (COLOR_ACTIVE_PRIMARY_DARKER),
             arrow_color_down: (COLOR_ACTIVE_PRIMARY_DARKER),

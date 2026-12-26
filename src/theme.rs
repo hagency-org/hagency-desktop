@@ -468,6 +468,53 @@ pub fn script_mod(vm: &mut ScriptVm) {
     let nav_selected = mix(nav_bg, s.accent, 0.28);
     let nav_border = mix(nav_bg, nav_ink, 0.20);
     let row = s.row_selected();
+    // Elevated surface: one step lighter than cards in dark mode so floating
+    // menus, popovers and modals separate cleanly without heavy borders.
+    let elevated = if dark { mix(s.surface, s.ink, 0.05) } else { s.surface };
+    // Four-step foreground ink hierarchy: primary -> secondary (RINX_MUTED) ->
+    // tertiary (timestamps, placeholders, still >= 4.5:1 AA) -> disabled.
+    let ink_tertiary = ensure_contrast(
+        mix(s.muted, s.page, 0.35),
+        &[s.page, s.surface, elevated, s.field],
+        s.ink,
+        4.6,
+    );
+    // Four-step stroke hierarchy: subtle hairline -> default card border ->
+    // overlay edge -> strong input/control stroke (>= 3.0:1 non-text AA).
+    let border_subtle = mix(s.border, s.surface, 0.40);
+    let border_overlay = mix(s.border, s.ink, 0.16);
+    let border_strong = ensure_contrast(
+        mix(s.border, s.ink, 0.32),
+        &[s.page, s.surface],
+        s.ink,
+        3.05,
+    );
+    // Translucent interaction washes for Overlay hit-covers drawn over text.
+    let wash_hover = vec4(s.ink.x, s.ink.y, s.ink.z, if dark { 0.08 } else { 0.06 });
+    let wash_pressed = vec4(s.ink.x, s.ink.y, s.ink.z, if dark { 0.14 } else { 0.12 });
+    // Six-hue semantic syntax palette, clamped >= 4.65:1 against both the code
+    // block fill and card surface so custom .octotheme backgrounds stay legible.
+    let code_bg = s.role("color.code.background");
+    let code_fg = s.role("color.code.foreground");
+    let syntax = |light_hex: u32, dark_hex: u32| {
+        ensure_contrast(
+            rgb(if dark { dark_hex } else { light_hex }),
+            &[code_bg, s.surface],
+            code_fg,
+            4.65,
+        )
+    };
+    let syn_keyword = syntax(0x6d28d9, 0xc4b5fd);
+    let syn_string = syntax(0x0f653e, 0x6ee7b7);
+    let syn_function = syntax(0x1d4ed8, 0x93c5fd);
+    let syn_number = syntax(0x9a3412, 0xfdba74);
+    let syn_type = syntax(0x095e6c, 0x67e8f9);
+    let syn_comment = ensure_contrast(
+        mix(code_fg, code_bg, 0.36),
+        &[code_bg, s.surface],
+        code_fg,
+        4.65,
+    );
     // TextFlow paints its selection rectangles over glyphs. Keep the highlight
     // translucent so selected text remains legible on both light and dark UI.
     let text_selection_bg = vec4(
@@ -479,8 +526,11 @@ pub fn script_mod(vm: &mut ScriptVm) {
     script_eval!(vm, {
         mod.widgets.RINX_PAGE = #(s.page)
         mod.widgets.RINX_SURFACE = #(s.surface)
+        mod.widgets.RINX_ELEVATED = #(elevated)
         mod.widgets.RINX_FIELD = #(s.field)
         mod.widgets.RINX_INK = #(s.ink)
+        mod.widgets.RINX_INK_SECONDARY = #(s.muted)
+        mod.widgets.RINX_INK_TERTIARY = #(ink_tertiary)
         mod.widgets.RINX_NAV_BG = #(nav_bg)
         mod.widgets.RINX_NAV_INK = #(nav_ink)
         mod.widgets.RINX_NAV_MUTED = #(nav_muted)
@@ -490,9 +540,14 @@ pub fn script_mod(vm: &mut ScriptVm) {
         mod.widgets.RINX_MUTED = #(s.muted)
         mod.widgets.RINX_ACCENT = #(s.accent)
         mod.widgets.RINX_ON_ACCENT = #(s.on_accent)
+        mod.widgets.RINX_BORDER_SUBTLE = #(border_subtle)
         mod.widgets.RINX_BORDER = #(s.border)
+        mod.widgets.RINX_BORDER_OVERLAY = #(border_overlay)
+        mod.widgets.RINX_BORDER_STRONG = #(border_strong)
         mod.widgets.RINX_HOVER = #(s.hover)
         mod.widgets.RINX_PRESSED = #(s.pressed)
+        mod.widgets.RINX_WASH_HOVER = #(wash_hover)
+        mod.widgets.RINX_WASH_PRESSED = #(wash_pressed)
         mod.widgets.RINX_SELECTED = #(s.selected)
         mod.widgets.RINX_ROW_SELECTED = #(row.bg)
         mod.widgets.RINX_ROW_SELECTED_HOVER = #(row.hover)
@@ -501,6 +556,12 @@ pub fn script_mod(vm: &mut ScriptVm) {
         mod.widgets.RINX_TEXT_SELECTION_BG = #(text_selection_bg)
         mod.widgets.RINX_ACCENT_HOVER = #(accent_hover)
         mod.widgets.RINX_ACCENT_DOWN = #(accent_down)
+        mod.widgets.RINX_SYNTAX_KEYWORD = #(syn_keyword)
+        mod.widgets.RINX_SYNTAX_STRING = #(syn_string)
+        mod.widgets.RINX_SYNTAX_FUNCTION = #(syn_function)
+        mod.widgets.RINX_SYNTAX_NUMBER = #(syn_number)
+        mod.widgets.RINX_SYNTAX_TYPE = #(syn_type)
+        mod.widgets.RINX_SYNTAX_COMMENT = #(syn_comment)
         mod.widgets.RINX_DARK = #(dark)
     });
     for (name, role) in [
@@ -525,13 +586,50 @@ pub fn script_mod(vm: &mut ScriptVm) {
             .heap
             .set_value(widgets, LiveId::from_str(name).into(), value, NoTrap);
     }
+    let ctrl_lg = s.control_height.max(24. * s.text_scale + 20.);
+    let ctrl_md = (36. * s.text_scale).max(36.).min(ctrl_lg);
+    let ctrl_sm = (28. * s.text_scale).max(28.).min(ctrl_md);
+    let row_h = (40. * s.text_scale).max(40.);
     script_eval!(vm, {
         mod.widgets.RINX_TEXT_SCALE = #(s.text_scale)
+        mod.widgets.RINX_FONT_2XS = #(8.5 * s.text_scale)
+        mod.widgets.RINX_FONT_XS = #(9.5 * s.text_scale)
+        mod.widgets.RINX_FONT_SM = #(10.5 * s.text_scale)
+        mod.widgets.RINX_FONT_MD = #(11. * s.text_scale)
+        mod.widgets.RINX_FONT_LG = #(13.5 * s.text_scale)
+        mod.widgets.RINX_FONT_XL = #(17. * s.text_scale)
+        mod.widgets.RINX_FONT_2XL = #(22. * s.text_scale)
+        mod.widgets.RINX_FONT_MONO = #(10.5 * s.text_scale)
         mod.widgets.RINX_BODY_SIZE = #(11. * s.text_scale)
         mod.widgets.RINX_META_SIZE = #(9.5 * s.text_scale)
         mod.widgets.RINX_TITLE_SIZE = #(17. * s.text_scale)
+        mod.widgets.RINX_RADIUS_NONE = 0.0
+        mod.widgets.RINX_RADIUS_XS = #(s.radius * (2. / 3.))
+        mod.widgets.RINX_RADIUS_SM = #(s.radius)
+        mod.widgets.RINX_RADIUS_MD = #(s.radius * (4. / 3.))
+        mod.widgets.RINX_RADIUS_LG = #(s.radius * 2.)
+        mod.widgets.RINX_RADIUS_PILL = 999.0
         mod.widgets.RINX_SPACING = #(s.spacing_scale)
-        mod.widgets.RINX_CONTROL_HEIGHT = #(s.control_height.max(24. * s.text_scale + 20.))
+        mod.widgets.RINX_SPACE_1 = #(4. * s.spacing_scale)
+        mod.widgets.RINX_SPACE_2 = #(8. * s.spacing_scale)
+        mod.widgets.RINX_SPACE_3 = #(12. * s.spacing_scale)
+        mod.widgets.RINX_SPACE_4 = #(16. * s.spacing_scale)
+        mod.widgets.RINX_SPACE_5 = #(20. * s.spacing_scale)
+        mod.widgets.RINX_SPACE_6 = #(24. * s.spacing_scale)
+        mod.widgets.RINX_SPACE_8 = #(32. * s.spacing_scale)
+        mod.widgets.RINX_CTRL_SM = #(ctrl_sm)
+        mod.widgets.RINX_CTRL_MD = #(ctrl_md)
+        mod.widgets.RINX_CTRL_LG = #(ctrl_lg)
+        mod.widgets.RINX_CONTROL_HEIGHT = #(ctrl_lg)
+        mod.widgets.RINX_ROW_H = #(row_h)
+        mod.widgets.RINX_ICON_XS = 12.0
+        mod.widgets.RINX_ICON_SM = 16.0
+        mod.widgets.RINX_ICON_MD = 20.0
+        mod.widgets.RINX_ICON_LG = 24.0
+        mod.widgets.RINX_AVATAR_SM = 28.0
+        mod.widgets.RINX_AVATAR_MD = 38.0
+        mod.widgets.RINX_AVATAR_LG = 48.0
+        mod.widgets.RINX_AVATAR_XL = 72.0
         mod.widgets.RINX_READING_WIDTH = #(s.reading_width)
         mod.widgets.RINX_GUTTER = #(s.page_gutter)
         mod.widgets.RINX_MOTION = #(s.motion_ms / 1000.)
@@ -576,6 +674,22 @@ fn luminance(c: Vec4f) -> f32 {
         }
     };
     0.2126 * linear(c.x) + 0.7152 * linear(c.y) + 0.0722 * linear(c.z)
+}
+
+fn contrast_ratio(a: Vec4f, b: Vec4f) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+fn ensure_contrast(fg: Vec4f, bgs: &[Vec4f], toward: Vec4f, min_ratio: f32) -> Vec4f {
+    let mut out = fg;
+    for step in 0..=40 {
+        out = mix(fg, toward, step as f32 / 40.);
+        if bgs.iter().all(|bg| contrast_ratio(out, *bg) >= min_ratio) {
+            break;
+        }
+    }
+    out
 }
 
 mod controls {
@@ -805,6 +919,40 @@ pub(crate) mod tests {
                 assert_ne!(s.surface, s.field);
                 let is_dark = luminance(s.page) < 0.5;
                 assert_eq!(is_dark, appearance == Appearance::Dark);
+            });
+        }
+    }
+
+    #[test]
+    fn control_height_ladder_preserves_canonical_large_target_and_monotonic_order() {
+        for text_scale in [1.0_f64, 1.35, 1.5, 2.0] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.with_vm(|vm| {
+                install(vm, Selection::default());
+                let theme = vm.module(id!(theme));
+                vm.bx.heap.set_value(
+                    theme,
+                    LiveId::from_str("octo_typography_scale").into(),
+                    text_scale.into(),
+                    NoTrap,
+                );
+                vm.with_reload(script_mod);
+                let widgets = vm.module(id!(widgets));
+                let read = |name: &str| {
+                    vm.bx
+                        .heap
+                        .value(widgets, LiveId::from_str(name).into(), NoTrap)
+                        .as_number()
+                        .unwrap_or_else(|| panic!("missing numeric token {name}"))
+                };
+                let sm = read("RINX_CTRL_SM");
+                let md = read("RINX_CTRL_MD");
+                let lg = read("RINX_CTRL_LG");
+                let legacy = read("RINX_CONTROL_HEIGHT");
+                let expected_lg = 44.0_f64.max(24.0 * text_scale + 20.0);
+                assert!((lg - expected_lg).abs() < 1e-6, "scale={text_scale}: lg={lg} != {expected_lg}");
+                assert!((legacy - lg).abs() < 1e-6, "scale={text_scale}: legacy={legacy} != lg={lg}");
+                assert!(sm <= md && md <= lg, "scale={text_scale}: expected {sm} <= {md} <= {lg}");
             });
         }
     }

@@ -240,32 +240,32 @@ script_mod! {
     mod.widgets.COLOR_IMAGE_VIEWER_META_BACKGROUND = mod.widgets.RINX_FIELD
 
     // Layout spacing constants (4px grid)
-    mod.widgets.SPACE_XS  = 4 * mod.widgets.RINX_SPACING
-    mod.widgets.SPACE_SM  = 8 * mod.widgets.RINX_SPACING
-    mod.widgets.SPACE_MD  = 12 * mod.widgets.RINX_SPACING
-    mod.widgets.SPACE_LG  = 16 * mod.widgets.RINX_SPACING
-    mod.widgets.SPACE_XL  = 20 * mod.widgets.RINX_SPACING
-    mod.widgets.SPACE_XXL = 24 * mod.widgets.RINX_SPACING
+    mod.widgets.SPACE_XS  = mod.widgets.RINX_SPACE_1
+    mod.widgets.SPACE_SM  = mod.widgets.RINX_SPACE_2
+    mod.widgets.SPACE_MD  = mod.widgets.RINX_SPACE_3
+    mod.widgets.SPACE_LG  = mod.widgets.RINX_SPACE_4
+    mod.widgets.SPACE_XL  = mod.widgets.RINX_SPACE_5
+    mod.widgets.SPACE_XXL = mod.widgets.RINX_SPACE_6
 
     // Border radius constants
-    mod.widgets.RADIUS_SM = theme.corner_radius * 0.67
-    mod.widgets.RADIUS_MD = theme.corner_radius * 1
-    mod.widgets.RADIUS_LG = theme.corner_radius * 1.33
+    mod.widgets.RADIUS_SM = mod.widgets.RINX_RADIUS_XS
+    mod.widgets.RADIUS_MD = mod.widgets.RINX_RADIUS_SM
+    mod.widgets.RADIUS_LG = mod.widgets.RINX_RADIUS_MD
 
     // Settings screen colors
     mod.widgets.COLOR_DROPDOWN_TEXT = mod.widgets.RINX_INK
     mod.widgets.COLOR_DROPDOWN_BORDER = mod.widgets.RINX_BORDER
-    mod.widgets.COLOR_DROPDOWN_POPUP_BORDER = mod.widgets.RINX_BORDER
-    mod.widgets.COLOR_DROPDOWN_ARROW = mod.widgets.RINX_MUTED
+    mod.widgets.COLOR_DROPDOWN_POPUP_BORDER = mod.widgets.RINX_BORDER_OVERLAY
+    mod.widgets.COLOR_DROPDOWN_ARROW = mod.widgets.RINX_INK_SECONDARY
     mod.widgets.COLOR_INACTIVE_BORDER = mod.widgets.RINX_BORDER
-    mod.widgets.COLOR_DESCRIPTION_TEXT = mod.widgets.RINX_MUTED
-    mod.widgets.COLOR_FIELD_LABEL = mod.widgets.RINX_MUTED
-    mod.widgets.COLOR_DISABLED_TEXT = mod.widgets.RINX_MUTED
+    mod.widgets.COLOR_DESCRIPTION_TEXT = mod.widgets.RINX_INK_SECONDARY
+    mod.widgets.COLOR_FIELD_LABEL = mod.widgets.RINX_INK_SECONDARY
+    mod.widgets.COLOR_DISABLED_TEXT = mod.widgets.RINX_DISABLED
 
     // Settings screen layout
-    mod.widgets.SETTINGS_CONTENT_PADDING = 16
+    mod.widgets.SETTINGS_CONTENT_PADDING = mod.widgets.RINX_SPACE_4
     // Ensure all settings buttons have a consistent height
-    mod.widgets.SETTINGS_BUTTON_HEIGHT = 36
+    mod.widgets.SETTINGS_BUTTON_HEIGHT = mod.widgets.RINX_CTRL_MD
 
     // Text alignment compensation for non-Label widgets (LinkLabel, IconButton)
     // whose internal rendering origin differs from plain Label.
@@ -275,7 +275,7 @@ script_mod! {
     // The font size used for regular (non-title, non-subsection) text
     // within any settings screen (e.g., dropdown labels, radio/toggle
     // labels, inline helper text inside a control).
-    mod.widgets.SETTINGS_REGULAR_FONT_SIZE = 11 * mod.widgets.RINX_TEXT_SCALE
+    mod.widgets.SETTINGS_REGULAR_FONT_SIZE = mod.widgets.RINX_FONT_MD
     mod.widgets.SETTINGS_REGULAR_TEXT_STYLE = theme.font_regular {
         font_size: (mod.widgets.SETTINGS_REGULAR_FONT_SIZE),
     }
@@ -321,49 +321,49 @@ script_mod! {
         }
 
         draw_bg +: {
-            border_radius: 4.0 // was previously 2.0
+            border_radius: mod.widgets.RINX_RADIUS_XS
             border_size: 1.0
 
-            color: (mod.widgets.COLOR_PRIMARY)
-            color_hover: (mod.widgets.COLOR_PRIMARY)
-            color_focus: (mod.widgets.COLOR_PRIMARY)
-            color_down: (mod.widgets.COLOR_PRIMARY)
-            color_empty: (mod.widgets.COLOR_PRIMARY)
-            color_disabled: (mod.widgets.COLOR_BG_DISABLED)
+            color: mod.widgets.RINX_SURFACE
+            color_hover: mod.widgets.RINX_SURFACE
+            color_focus: mod.widgets.RINX_SURFACE
+            color_down: mod.widgets.RINX_SURFACE
+            color_empty: mod.widgets.RINX_SURFACE
+            color_disabled: mod.widgets.RINX_FIELD
 
-            border_color: (mod.widgets.COLOR_SECONDARY_DARKER)
-            border_color_hover: (mod.widgets.COLOR_ACTIVE_PRIMARY)
-            border_color_focus: (mod.widgets.COLOR_ACTIVE_PRIMARY_DARKER)
-            border_color_down: (mod.widgets.COLOR_ACTIVE_PRIMARY_DARKER)
-            border_color_empty: (mod.widgets.COLOR_SECONDARY_DARKER)
-            border_color_disabled: (mod.widgets.COLOR_FG_DISABLED)
+            border_color: mod.widgets.RINX_BORDER_STRONG
+            border_color_hover: mod.widgets.RINX_ACCENT
+            border_color_focus: mod.widgets.RINX_ACCENT_HOVER
+            border_color_down: mod.widgets.RINX_ACCENT_HOVER
+            border_color_empty: mod.widgets.RINX_BORDER
+            border_color_disabled: mod.widgets.RINX_BORDER_SUBTLE
 
             color_2: vec4(-1.0, -1.0, -1.0, -1.0) // don't use color_2*
             border_color_2: vec4(-1.0, -1.0, -1.0, -1.0) // don't use border_color_2*
         }
 
         draw_selection +: {
-            color: mod.widgets.COLOR_SELECT_TEXT
-            color_hover:  (mod.widgets.COLOR_SELECT_TEXT)
-            color_focus:  (mod.widgets.COLOR_SELECT_TEXT)
-            color_down:  (mod.widgets.COLOR_SELECT_TEXT)
-            color_empty:  (mod.widgets.COLOR_SELECT_TEXT)
-            color_disabled: (mod.widgets.COLOR_SELECT_TEXT)
+            color: mod.widgets.RINX_TEXT_SELECTION_BG
+            color_hover: mod.widgets.RINX_TEXT_SELECTION_BG
+            color_focus: mod.widgets.RINX_TEXT_SELECTION_BG
+            color_down: mod.widgets.RINX_TEXT_SELECTION_BG
+            color_empty: mod.widgets.RINX_TEXT_SELECTION_BG
+            color_disabled: mod.widgets.RINX_TEXT_SELECTION_BG
         }
 
         draw_cursor +: {
-            color: (mod.widgets.MESSAGE_TEXT_COLOR)
+            color: mod.widgets.RINX_ACCENT
         }
 
         draw_text +: {
-            color: (mod.widgets.MESSAGE_TEXT_COLOR),
-            color_hover: (mod.widgets.MESSAGE_TEXT_COLOR),
-            color_focus: (mod.widgets.MESSAGE_TEXT_COLOR),
-            color_down: (mod.widgets.MESSAGE_TEXT_COLOR),
-            color_disabled: (mod.widgets.COLOR_FG_DISABLED),
-            color_empty: (mod.widgets.RINX_MUTED),
-            color_empty_hover: (mod.widgets.RINX_MUTED),
-            color_empty_focus: (mod.widgets.RINX_MUTED),
+            color: mod.widgets.RINX_INK,
+            color_hover: mod.widgets.RINX_INK,
+            color_focus: mod.widgets.RINX_INK,
+            color_down: mod.widgets.RINX_INK,
+            color_disabled: mod.widgets.RINX_DISABLED,
+            color_empty: mod.widgets.RINX_INK_TERTIARY,
+            color_empty_hover: mod.widgets.RINX_INK_TERTIARY,
+            color_empty_focus: mod.widgets.RINX_INK_TERTIARY,
 
             text_style: mod.widgets.MESSAGE_TEXT_STYLE {},
         }
@@ -379,26 +379,26 @@ script_mod! {
             }
             draw_bg +: { color: (mod.widgets.COLOR_TRANSPARENT) }
 
-            // The plain-code preview inherits the reader foreground in both modes.
+            // Semantic 6-hue syntax highlighting (WCAG AA >= 4.5:1 in Light & Dark).
             token_colors +: {
-                whitespace: mod.widgets.RINX_CODE_FG,          // Gray for whitespace markers
-                delimiter: mod.widgets.RINX_CODE_FG,           // Dark gray for punctuation
-                delimiter_highlight: mod.widgets.RINX_CODE_FG, // Blue for highlighted delimiters
-                error_decoration: mod.widgets.RINX_CODE_FG,    // Red for errors
-                warning_decoration: mod.widgets.RINX_CODE_FG,  // Dark yellow/amber for warnings
+                whitespace: mod.widgets.RINX_SYNTAX_COMMENT,
+                delimiter: mod.widgets.RINX_CODE_FG,
+                delimiter_highlight: mod.widgets.RINX_ACCENT,
+                error_decoration: mod.widgets.RINX_DANGER_FG,
+                warning_decoration: mod.widgets.RINX_WARNING_FG,
 
-                unknown: mod.widgets.RINX_CODE_FG,             // Default dark text
-                branch_keyword: mod.widgets.RINX_CODE_FG,      // Red/pink for keywords (if, else, match)
-                constant: mod.widgets.RINX_CODE_FG,            // Blue for constants
-                identifier: mod.widgets.RINX_CODE_FG,          // Dark gray for variables
-                loop_keyword: mod.widgets.RINX_CODE_FG,        // Red/pink for loop keywords
-                number: mod.widgets.RINX_CODE_FG,              // Blue for numbers
-                other_keyword: mod.widgets.RINX_CODE_FG,       // Red/pink for other keywords
-                punctuator: mod.widgets.RINX_CODE_FG,          // Dark gray for punctuation
-                string: mod.widgets.RINX_CODE_FG,              // Green for strings
-                function: mod.widgets.RINX_CODE_FG,            // Purple for functions
-                typename: mod.widgets.RINX_CODE_FG,            // Orange for types
-                comment: mod.widgets.RINX_CODE_FG,             // Gray for comments
+                unknown: mod.widgets.RINX_CODE_FG,
+                branch_keyword: mod.widgets.RINX_SYNTAX_KEYWORD,
+                constant: mod.widgets.RINX_SYNTAX_NUMBER,
+                identifier: mod.widgets.RINX_CODE_FG,
+                loop_keyword: mod.widgets.RINX_SYNTAX_KEYWORD,
+                number: mod.widgets.RINX_SYNTAX_NUMBER,
+                other_keyword: mod.widgets.RINX_SYNTAX_KEYWORD,
+                punctuator: mod.widgets.RINX_CODE_FG,
+                string: mod.widgets.RINX_SYNTAX_STRING,
+                function: mod.widgets.RINX_SYNTAX_FUNCTION,
+                typename: mod.widgets.RINX_SYNTAX_TYPE,
+                comment: mod.widgets.RINX_SYNTAX_COMMENT,
             }
         }
     }
@@ -453,7 +453,7 @@ script_mod! {
         }
         SolidView {
             width: 1 height: 16
-            draw_bg.color: mod.widgets.RINX_BORDER
+            draw_bg +: {color: instance(mod.widgets.RINX_BORDER)}
         }
         close := mod.widgets.MiniAppCapsuleButton {
             icon_walk: Walk{width: 17 height: 17 margin: 0}
@@ -603,11 +603,24 @@ mod button_alignment_tests {
         vm.bx.captured_errors = Some(Vec::new());
         crate::app::register_widgets(vm);
         if (text_scale - 1.0).abs() > 1e-3 {
+            let ctrl_lg = 44.0_f32.max(24.0 * text_scale + 20.0);
+            let ctrl_md = 36.0_f32.max(36.0 * text_scale).min(ctrl_lg);
+            let ctrl_sm = 28.0_f32.max(28.0 * text_scale).min(ctrl_md);
             script_eval!(vm, {
                 mod.widgets.RINX_TEXT_SCALE = #(text_scale)
+                mod.widgets.RINX_FONT_2XS = #(8.5 * text_scale)
+                mod.widgets.RINX_FONT_XS = #(9.5 * text_scale)
+                mod.widgets.RINX_FONT_SM = #(10.5 * text_scale)
+                mod.widgets.RINX_FONT_MD = #(11.0 * text_scale)
+                mod.widgets.RINX_FONT_LG = #(13.5 * text_scale)
+                mod.widgets.RINX_FONT_XL = #(17.0 * text_scale)
+                mod.widgets.RINX_FONT_2XL = #(22.0 * text_scale)
                 mod.widgets.RINX_BODY_SIZE = #(14.0 * text_scale)
                 mod.widgets.RINX_META_SIZE = #(12.0 * text_scale)
-                mod.widgets.RINX_CONTROL_HEIGHT = #(44.0_f32.max(24.0 * text_scale + 20.0))
+                mod.widgets.RINX_CTRL_SM = #(ctrl_sm)
+                mod.widgets.RINX_CTRL_MD = #(ctrl_md)
+                mod.widgets.RINX_CTRL_LG = #(ctrl_lg)
+                mod.widgets.RINX_CONTROL_HEIGHT = #(ctrl_lg)
             });
             crate::theme::reapply_controls(vm);
             crate::shared::styles::script_mod(vm);
