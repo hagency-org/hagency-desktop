@@ -36,6 +36,14 @@ use std::time::Duration;
 /// runaway; Splash's per-entry instruction cap still bounds a script loop.
 pub const SYSTEM_APP_TIME_BUDGET: Duration = Duration::from_secs(10);
 
+/// Maximum idle duration a suspended mini-app `ParkedPanel` may retain its
+/// `ScriptVm` isolate (~64 MB) before automatic reclamation.
+pub const PARKED_ISOLATE_IDLE_TTL: Duration = Duration::from_secs(120);
+
+/// Maximum number of suspended mini-app `ScriptVm` isolates retained at once;
+/// parking another isolate evicts the least-recently-parked entry.
+pub const MAX_PARKED_ISOLATES: usize = 2;
+
 /// What Rinx applies to a mini app's Splash isolate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IsolateSettings {
@@ -147,6 +155,15 @@ pub fn apply(splash: &SplashRef, cx: &mut Cx, settings: &IsolateSettings) {
     }
 }
 
+/// Drops a `Splash` widget's `ScriptVm` isolate and strips host tags,
+/// capabilities, and prompt permissions so idle/evicted mini-apps reclaim memory.
+pub fn release_isolate(splash: &SplashRef, cx: &mut Cx) {
+    splash.set_host_tag(cx, None);
+    splash.set_host_caps(cx, Vec::new());
+    splash.set_host_prompts(cx, false);
+    splash.set_text(cx, "");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,5 +261,30 @@ mod tests {
         system.system_app();
         assert_eq!(system.time_budget, Some(SYSTEM_APP_TIME_BUDGET));
         assert_eq!(IsolateSettings { time_budget: None, ..system }, installed);
+    }
+
+    #[test]
+    fn parked_isolate_reclamation_policy_is_bounded_and_releases_heap() {
+        use makepad_widgets::*;
+        assert_eq!(PARKED_ISOLATE_IDLE_TTL, Duration::from_secs(120));
+        assert_eq!(MAX_PARKED_ISOLATES, 2);
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let card = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::i18n::install(vm);
+            let value = vm.eval(script! {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                Splash{}
+            });
+            let widget = WidgetRef::script_from_value(vm, value);
+            widget.register_as_ui_root(vm);
+            widget.as_splash()
+        });
+        card.set_host_tag(&mut cx, Some("tag".to_owned()));
+        card.set_text(&mut cx, r#"value := Label{text:"hi"}"#);
+        assert!(card.isolate_heap_key(&mut cx).is_some());
+        release_isolate(&card, &mut cx);
+        assert!(card.isolate_heap_key(&mut cx).is_none());
     }
 }

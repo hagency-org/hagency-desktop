@@ -69,11 +69,13 @@ pub fn lock_held(path: &Path) -> bool {
     matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
-/// Whether a daemon runs in `home` from another executable file than `exe`:
+/// Whether a daemon runs in `home` from another executable file than `exe`
+/// (resolving any validated sibling `hagency-daemon` installed alongside `exe`):
 /// the app at the service's path was replaced while its daemon kept running.
 /// A daemon that recorded nothing predates the record and counts as earlier.
 pub fn runs_earlier_build(home: &Path, exe: &Path) -> bool {
-    let Some(current) = Fingerprint::of(exe) else { return false };
+    let expected = super::daemon_executable_for(exe);
+    let Some(current) = Fingerprint::of(&expected) else { return false };
     if recorded_daemon_executable(home).as_ref() == Some(&current) {
         return false;
     }
@@ -82,8 +84,9 @@ pub fn runs_earlier_build(home: &Path, exe: &Path) -> bool {
 
 const ISOLATED: &str = "--hagency-isolated-installation-root";
 /// The file names of the programs that run the owner daemon: Desktop's
-/// bundle executable and the command-line build.
-const DAEMON_PROGRAMS: [&str; 2] = ["hagency", "hagency-desktop"];
+/// bundle executable, the standalone headless daemon binary, and the
+/// command-line build.
+const DAEMON_PROGRAMS: [&str; 3] = ["hagency", "hagency-desktop", "hagency-daemon"];
 
 /// Whether one `ps` command line is a headless Hagency owner daemon this
 /// takeover may stop: exactly `<absolute hagency program> daemon run` with no
@@ -250,9 +253,12 @@ mod tests {
         for args in [
             "/Applications/Hagency Desktop.app/Contents/MacOS/hagency daemon run --home /Users/a/Library/Application Support/Hagency/owner-daemon",
             "/Applications/Hagency Desktop.app/Contents/MacOS/hagency-desktop daemon run --home /Users/a/Library/Application Support/Hagency/owner-daemon",
+            "/Applications/Hagency Desktop.app/Contents/MacOS/hagency-daemon daemon run --home /Users/a/Library/Application Support/Hagency/owner-daemon",
             "/Applications/Hagency Hosting.app/Contents/Helpers/hagency daemon run --home /Users/a/h",
             "/Users/a/.local/bin/hagency daemon run --home /tmp/other",
+            "/Users/a/.local/bin/hagency-daemon daemon run --home /tmp/other",
             "/usr/local/bin/hagency daemon run",
+            "/usr/local/bin/hagency-daemon daemon run",
             "/Applications/Hagency.app/Contents/MacOS/Hagency daemon run --home=/x",
         ] {
             assert!(is_stray_daemon(args), "{args}");

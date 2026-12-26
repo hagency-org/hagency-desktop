@@ -219,6 +219,25 @@ pub fn run_if_requested() -> Option<i32> {
     if !requested(&args) {
         return None;
     }
+    init_daemon_process();
+    Some(run_args(args))
+}
+
+/// Entry point for the standalone `hagency-daemon` binary. Accepts both
+/// `hagency-daemon daemon <subcommand> ...` (matching LaunchAgent/systemd
+/// arguments) and direct `hagency-daemon <subcommand> ...` invocations, plus
+/// `--hagency-extract-document`.
+pub fn run_standalone() -> i32 {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    if let Some(status) = crate::documents::worker_if_requested(&args) {
+        return status;
+    }
+    let normalized = normalize_standalone_args(args);
+    init_daemon_process();
+    run_args(normalized)
+}
+
+fn init_daemon_process() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -227,7 +246,32 @@ pub fn run_if_requested() -> Option<i32> {
         .try_init();
     #[cfg(unix)]
     raise_open_file_limit();
-    Some(run_args(args))
+}
+
+fn normalize_standalone_args(args: Vec<OsString>) -> Vec<OsString> {
+    if requested(&args) || args.len() <= 1 {
+        return args;
+    }
+    #[cfg(all(feature = "test-support", feature = "resource-adoption"))]
+    let insert_at = match args.get(1) {
+        Some(flag) if flag == ISOLATED_INSTALLATION => 3.min(args.len()),
+        Some(flag)
+            if flag.to_str().is_some_and(|f| {
+                f.starts_with(ISOLATED_INSTALLATION)
+                    && f[ISOLATED_INSTALLATION.len()..].starts_with('=')
+            }) =>
+        {
+            2
+        }
+        _ => 1,
+    };
+    #[cfg(not(all(feature = "test-support", feature = "resource-adoption")))]
+    let insert_at = 1usize;
+    let mut normalized = Vec::with_capacity(args.len() + 1);
+    normalized.extend_from_slice(&args[..insert_at]);
+    normalized.push(OsString::from(SUBCOMMAND));
+    normalized.extend_from_slice(&args[insert_at..]);
+    normalized
 }
 
 /// Open files the daemon asks for. 10240 is macOS's OPEN_MAX, the most that
@@ -278,7 +322,7 @@ fn run_args(args: Vec<OsString>) -> i32 {
         }
     };
     let Top::Daemon { command } = invocation.top;
-    match runtime.block_on(run(command)) {
+    match runtime.block_on(Box::pin(run(command))) {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("Error: {error}");
@@ -356,9 +400,102 @@ async fn call(
     }
 }
 
-/// Run one daemon subcommand to completion.
+#[cfg(unix)]
+type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>;
+
+#[cfg(unix)]
+fn run_boxed(command: Command) -> BoxFuture<'static, Result<(), Box<dyn std::error::Error>>> {
+    Box::pin(run_inner(command))
+}
+
+#[cfg(unix)]
+fn enroll_command_boxed(
+    home: Option<PathBuf>,
+    server: String,
+    owner: String,
+    display_name: Option<String>,
+    cancel_on_stdin_close: bool,
+    no_open: bool,
+    register_root: bool,
+) -> BoxFuture<'static, Result<(), Box<dyn std::error::Error>>> {
+    Box::pin(async move {
+        let home = daemon_home(home)?;
+        if register_root {
+            crate::owner_roots::resolve(&server, &owner, None).map_err(|e| e.code())?;
+        }
+        let control = std::sync::Arc::new(host::EnrollmentControl::default());
+        let enrollment = Box::pin(host::enroll_controlled(
+            &home,
+            &server,
+            &owner,
+            display_name,
+            control.clone(),
+            |url| async move {
+                println!("Sign in to enroll the Hagency owner daemon: {url}");
+                if !no_open {
+                    crate::service::open_owner_link(&url);
+                }
+                Ok(())
+            },
+        ));
+        let enrollment = Box::pin(observe_enrollment(enrollment, control.clone(), || {
+            use std::io::Write;
+            println!("{ENROLLMENT_REGISTERING_LINE}");
+            let _ = std::io::stdout().flush();
+        }));
+        let report = if cancel_on_stdin_close {
+            let (cancel, cancelled) = tokio::sync::oneshot::channel();
+            // A detached OS reader must not keep the Tokio runtime alive
+            // after successful enrollment while the controller owns stdin.
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut byte = [0];
+                let _ = std::io::stdin().read(&mut byte);
+                let _ = cancel.send(());
+            });
+            // Closing the controller cancels OAuth or detaches remote
+            // enrollment. Once native registration is admitted, keep its
+            // original future until cleanup is acknowledged.
+            let cancel_control = control.clone();
+            let watcher = tokio::spawn(async move {
+                let _ = cancelled.await;
+                cancel_control.cancel();
+            });
+            let report = enrollment.await;
+            watcher.abort();
+            report?
+        } else {
+            enrollment.await?
+        };
+        let executor = if report.existing_executor {
+            "the existing executor"
+        } else {
+            "a new executor"
+        };
+        match report.pending {
+            None => println!(
+                "Enrolled {} with {executor} (owner root {}). Start the daemon with `daemon run` or install it with `daemon install`.",
+                report.owner,
+                report.owner_root.display()
+            ),
+            Some(code) => println!(
+                "Enrolled {} but native registration is pending ({code}). The owner root may still be in use by another process.",
+                report.owner
+            ),
+        }
+        Ok(())
+    })
+}
+
+/// Run one daemon subcommand to completion. Each subcommand arm is type-erased
+/// via `Pin<Box<dyn Future>>` so `cli::run`'s Future stays tiny on the stack.
 #[cfg(unix)]
 pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
+    run_boxed(command).await
+}
+
+#[cfg(unix)]
+async fn run_inner(command: Command) -> Result<(), Box<dyn std::error::Error>> {
     use super::{Command as C, host};
     match command {
         Command::Run { home } => {
@@ -386,71 +523,16 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             no_open,
             register_root,
         } => {
-            let home = daemon_home(home)?;
-            if register_root {
-                crate::owner_roots::resolve(&server, &owner, None)
-                    .map_err(|e| e.code())?;
-            }
-            let control = std::sync::Arc::new(host::EnrollmentControl::default());
-            let enrollment = host::enroll_controlled(
-                &home,
-                &server,
-                &owner,
+            enroll_command_boxed(
+                home,
+                server,
+                owner,
                 display_name,
-                control.clone(),
-                |url| async move {
-                    println!("Sign in to enroll the Hagency owner daemon: {url}");
-                    if !no_open {
-                        crate::service::open_owner_link(&url);
-                    }
-                    Ok(())
-                },
-            );
-            let enrollment = observe_enrollment(enrollment, control.clone(), || {
-                use std::io::Write;
-                println!("{ENROLLMENT_REGISTERING_LINE}");
-                let _ = std::io::stdout().flush();
-            });
-            let report = if cancel_on_stdin_close {
-                let (cancel, cancelled) = tokio::sync::oneshot::channel();
-                // A detached OS reader must not keep the Tokio runtime alive
-                // after successful enrollment while the controller owns stdin.
-                std::thread::spawn(move || {
-                    use std::io::Read;
-                    let mut byte = [0];
-                    let _ = std::io::stdin().read(&mut byte);
-                    let _ = cancel.send(());
-                });
-                // Closing the controller cancels OAuth or detaches remote
-                // enrollment. Once native registration is admitted, keep its
-                // original future until cleanup is acknowledged.
-                let cancel_control = control.clone();
-                let watcher = tokio::spawn(async move {
-                    let _ = cancelled.await;
-                    cancel_control.cancel();
-                });
-                let report = enrollment.await;
-                watcher.abort();
-                report?
-            } else {
-                enrollment.await?
-            };
-            let executor = if report.existing_executor {
-                "the existing executor"
-            } else {
-                "a new executor"
-            };
-            match report.pending {
-                None => println!(
-                    "Enrolled {} with {executor} (owner root {}). Start the daemon with `daemon run` or install it with `daemon install`.",
-                    report.owner,
-                    report.owner_root.display()
-                ),
-                Some(code) => println!(
-                    "Enrolled {} but native registration is pending ({code}). The owner root may still be in use by another process.",
-                    report.owner
-                ),
-            }
+                cancel_on_stdin_close,
+                no_open,
+                register_root,
+            )
+            .await?;
         }
         Command::Status { home, account } => {
             let home = account.select(&daemon_home(home)?)?;
@@ -551,6 +633,57 @@ mod tests {
             .unwrap();
         assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
         assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"), "stack probe must execute");
+    }
+
+    #[test]
+    fn standalone_daemon_normalizes_direct_subcommands() {
+        let direct = normalize_standalone_args(vec![
+            "hagency-daemon".into(),
+            "run".into(),
+            "--home".into(),
+            "/tmp/h".into(),
+        ]);
+        assert!(requested(&direct));
+        assert_eq!(direct[1], "daemon");
+        assert_eq!(direct[2], "run");
+
+        let explicit = normalize_standalone_args(vec![
+            "hagency-daemon".into(),
+            "daemon".into(),
+            "run".into(),
+            "--home".into(),
+            "/tmp/h".into(),
+        ]);
+        assert_eq!(explicit.len(), 5);
+        assert_eq!(explicit[1], "daemon");
+    }
+
+    #[test]
+    fn top_level_daemon_futures_stay_compact_on_stack() {
+        let cli_fut = run(Command::Run { home: None });
+        let host_fut = host::run(
+            Path::new("/tmp/nonexistent-daemon-home"),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let sign_out_fut = host::sign_out(Path::new("/tmp/nonexistent-daemon-home"));
+        let cli_size = std::mem::size_of_val(&cli_fut);
+        let host_size = std::mem::size_of_val(&host_fut);
+        let sign_out_size = std::mem::size_of_val(&sign_out_fut);
+        eprintln!(
+            "[future-sizes] daemon::cli::run={cli_size}B daemon::host::run={host_size}B daemon::host::sign_out={sign_out_size}B"
+        );
+        assert!(
+            cli_size < 2048,
+            "daemon::cli::run Future size {cli_size}B exceeds 2048B budget"
+        );
+        assert!(
+            host_size < 2048,
+            "daemon::host::run Future size {host_size}B exceeds 2048B budget"
+        );
+        assert!(
+            sign_out_size < 2048,
+            "daemon::host::sign_out Future size {sign_out_size}B exceeds 2048B budget"
+        );
     }
 
     fn parse(args: &[&str]) -> Result<Command, clap::Error> {

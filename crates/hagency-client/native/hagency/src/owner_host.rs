@@ -336,8 +336,8 @@ impl OwnerHost {
         let mut serving = Box::pin(server.try_serve(self.clone().router()));
         let result = tokio::select! { result=&mut serving=>result.map_err(|_|Error::Server),_=shutdown.cancelled()=>Ok(())};
         self.console.retire();
-        self.console.stop_owned_runtimes().await;
-        self.console.stop_owner_provider().await;
+        Box::pin(self.console.stop_owned_runtimes()).await;
+        Box::pin(self.console.stop_owner_provider()).await;
         handle.stop_graceful(Some(Duration::from_secs(5)));
         if result.is_ok() {
             serving.await.map_err(|_| Error::Server)?;
@@ -512,6 +512,21 @@ mod tests {
             map_store_lock_error(hagency_store::Error::Private),
             Error::State
         ));
+    }
+
+    #[test]
+    fn owner_host_serve_future_stays_compact_on_stack() {
+        fn assert_compact<'a, F: std::future::Future + 'a>(
+            _: fn(OwnerHost, SocketAddr, &'a tokio_util::sync::CancellationToken) -> F,
+        ) {
+            let size = std::mem::size_of::<F>();
+            eprintln!("[future-sizes] OwnerHost::serve={size}B");
+            assert!(
+                size < 2048,
+                "OwnerHost::serve Future size {size}B exceeds 2048B budget"
+            );
+        }
+        assert_compact(OwnerHost::serve);
     }
 
     #[tokio::test]

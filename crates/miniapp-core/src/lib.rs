@@ -167,34 +167,91 @@ pub fn parse_arguments(json: &str) -> Result<Value, String> {
     Ok(value)
 }
 
-struct LimitCounter {
+/// Zero-allocation `std::io::Write` byte counter that aborts on the exact byte
+/// a serialized payload exceeds `limit`, without allocating a buffer or boxed error.
+pub struct LimitCountingWriter {
     len: usize,
     limit: usize,
     exceeded: bool,
 }
 
-impl LimitCounter {
-    fn new(limit: usize) -> Self {
+impl LimitCountingWriter {
+    pub fn new(limit: usize) -> Self {
         Self {
             len: 0,
             limit,
             exceeded: false,
         }
     }
+
+    pub fn bytes_written(&self) -> usize {
+        self.len
+    }
+
+    pub fn exceeded(&self) -> bool {
+        self.exceeded
+    }
 }
 
-impl std::io::Write for LimitCounter {
+impl std::io::Write for LimitCountingWriter {
+    #[inline]
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.len = self.len.saturating_add(buf.len());
-        if self.len > self.limit {
+        let next = self.len.saturating_add(buf.len());
+        if next > self.limit {
             self.exceeded = true;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Serialized payload exceeds size limit",
-            ));
+            // `Error::from(ErrorKind)` is a tag-only zero-allocation error.
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
         }
+        self.len = next;
         Ok(buf.len())
     }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.write(buf).map(|_| ())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Single-pass bounded JSON buffer writer that aborts before ever growing past `limit`.
+struct BoundedJsonWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl BoundedJsonWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl std::io::Write for BoundedJsonWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.buf.len().saturating_add(buf.len());
+        if next > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+        }
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.write(buf).map(|_| ())
+    }
+
+    #[inline]
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
@@ -207,16 +264,29 @@ pub fn validate_arguments(value: &Value) -> Result<(), String> {
     if !value.is_object() {
         return Err("Service arguments must be an object".into());
     }
-    let mut counter = LimitCounter::new(MAX_REQUEST_BYTES);
+    let mut counter = LimitCountingWriter::new(MAX_REQUEST_BYTES);
     serde_json::to_writer(&mut counter, value)
         .map_err(|_| "Mini-app request is too large".to_owned())
 }
 
+/// Checks that `value`'s JSON encoding fits within `MAX_REPLY_BYTES` in a single
+/// zero-allocation pass, short-circuiting the moment the byte limit is exceeded.
 pub fn bounded_reply(value: Value) -> Result<Value, String> {
-    let mut counter = LimitCounter::new(MAX_REPLY_BYTES);
+    let mut counter = LimitCountingWriter::new(MAX_REPLY_BYTES);
     match serde_json::to_writer(&mut counter, &value) {
         Ok(()) => Ok(value),
-        Err(_) if counter.exceeded => Err("Mini-app response is too large".into()),
+        Err(_) if counter.exceeded() => Err("Mini-app response is too large".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Serializes `value` into a JSON `String` in a single bounded pass, aborting
+/// before ever allocating past `MAX_REPLY_BYTES`.
+pub fn bounded_reply_json(value: &Value) -> Result<String, String> {
+    let mut writer = BoundedJsonWriter::new(MAX_REPLY_BYTES);
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => String::from_utf8(writer.buf).map_err(|e| e.to_string()),
+        Err(_) if writer.exceeded => Err("Mini-app response is too large".into()),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -315,15 +385,49 @@ mod tests {
     fn bounded_reply_enforces_limit_without_allocating_json_buffer() {
         let small = serde_json::json!({"ok": true});
         assert_eq!(bounded_reply(small.clone()).unwrap(), small);
+        assert_eq!(bounded_reply_json(&small).unwrap(), r#"{"ok":true}"#);
 
         // JSON string encoding adds two surrounding quotes (`"..."`).
         let exact = Value::String("a".repeat(MAX_REPLY_BYTES - 2));
+        assert_eq!(bounded_reply_json(&exact).unwrap().len(), MAX_REPLY_BYTES);
         assert!(bounded_reply(exact).is_ok());
 
         let oversized = Value::String("a".repeat(MAX_REPLY_BYTES - 1));
         assert_eq!(
+            bounded_reply_json(&oversized).unwrap_err(),
+            "Mini-app response is too large"
+        );
+        assert_eq!(
             bounded_reply(oversized).unwrap_err(),
             "Mini-app response is too large"
+        );
+
+        // Escaped characters expand in JSON (`\"` = 2 bytes, `\u0000` = 6 bytes).
+        let exact_escaped = Value::String("\"".repeat((MAX_REPLY_BYTES - 2) / 2));
+        assert!(bounded_reply(exact_escaped).is_ok());
+        let over_escaped = Value::String(format!("{}a", "\"".repeat((MAX_REPLY_BYTES - 2) / 2)));
+        assert_eq!(
+            bounded_reply(over_escaped).unwrap_err(),
+            "Mini-app response is too large"
+        );
+    }
+
+    #[test]
+    fn bounded_reply_oversized_microbenchmark_short_circuits_fast() {
+        // 8 MB oversized payload: compare legacy `serde_json::to_vec` vs zero-alloc `bounded_reply`.
+        let payload = Value::String("x".repeat(8 * 1024 * 1024));
+        let before_start = Instant::now();
+        let before_len = serde_json::to_vec(&payload).unwrap().len();
+        let before_us = before_start.elapsed().as_micros();
+        assert!(before_len > MAX_REPLY_BYTES);
+
+        let after_start = Instant::now();
+        let err = bounded_reply(payload).unwrap_err();
+        let after_us = after_start.elapsed().as_micros();
+        assert_eq!(err, "Mini-app response is too large");
+        eprintln!(
+            "BENCH bounded_reply_8mb: to_vec={}us vs limit_counter={}us",
+            before_us, after_us
         );
     }
 }

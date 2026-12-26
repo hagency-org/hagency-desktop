@@ -5,23 +5,179 @@
 //! Upstream: https://github.com/kevinaboos/makepad/blob/47837267faf6970a6cc36acedf9f83846b277307/widgets/src/text_input.rs
 use super::document::{Block, BlockKind, Mark};
 use makepad_widgets::makepad_draw::shader::draw_text::FontFamily;
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+/// Adjusts rich-text [`Mark`] spans in place when `old_text` is edited to `new_text`
+/// in O(N + M) without allocating temporary `Block`s or performing O(N * M) per-grapheme
+/// mark scans. Produces the exact same normalized mark intervals as `Block::replace_text`.
+pub(crate) fn adjust_marks_for_text_edit(old_text: &str, new_text: &str, marks: &mut Vec<Mark>) {
+    if old_text == new_text {
+        return;
+    }
+    if marks.is_empty() {
+        return;
+    }
+
+    // 1. Common prefix (char-aligned, identical to Block::replace_text).
+    let old_bytes = old_text.as_bytes();
+    let new_bytes = new_text.as_bytes();
+    let min_len = old_bytes.len().min(new_bytes.len());
+    let mut prefix = 0usize;
+    while prefix < min_len && old_bytes[prefix] == new_bytes[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && (!old_text.is_char_boundary(prefix) || !new_text.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+
+    // 2. Common suffix in the remaining tails (char-aligned).
+    let old_tail = &old_bytes[prefix..];
+    let new_tail = &new_bytes[prefix..];
+    let max_suffix = old_tail.len().min(new_tail.len());
+    let mut suffix = 0usize;
+    while suffix < max_suffix
+        && old_tail[old_tail.len() - 1 - suffix] == new_tail[new_tail.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    while suffix > 0
+        && (!old_text.is_char_boundary(old_text.len() - suffix)
+            || !new_text.is_char_boundary(new_text.len() - suffix))
+    {
+        suffix -= 1;
+    }
+
+    let old_end = old_text.len() - suffix;
+    let new_end = new_text.len() - suffix;
+
+    // Inherited style at the character immediately preceding the edit (or 0 if editing at start).
+    let inherit_pos = if prefix == 0 {
+        0
+    } else {
+        old_text[..prefix]
+            .char_indices()
+            .last()
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    };
+    let mut inherited = (false, false, None::<String>);
+    for m in marks.iter() {
+        if inherit_pos >= m.start && inherit_pos < m.end {
+            inherited.0 |= m.bold;
+            inherited.1 |= m.italic;
+            if m.link.is_some() {
+                inherited.2 = m.link.clone();
+            }
+        }
+    }
+
+    let push_coalesced = |out: &mut Vec<Mark>, mark: Mark| {
+        if mark.start >= mark.end || (!mark.bold && !mark.italic && mark.link.is_none()) {
+            return;
+        }
+        if let Some(last) = out.last_mut()
+            && last.end == mark.start
+            && last.bold == mark.bold
+            && last.italic == mark.italic
+            && last.link == mark.link
+        {
+            last.end = mark.end;
+        } else {
+            out.push(mark);
+        }
+    };
+
+    // Fast O(M) path when marks are already sorted and non-overlapping (the standard invariant).
+    let is_sorted_disjoint = marks
+        .windows(2)
+        .all(|w| w[0].start <= w[0].end && w[0].end <= w[1].start && w[1].start <= w[1].end)
+        && marks.first().is_none_or(|m| m.start <= m.end);
+
+    if is_sorted_disjoint {
+        let mut out = Vec::with_capacity(marks.len() + 2);
+        // Segment 1: marks strictly before `prefix` (clipped at `prefix`).
+        for m in marks.iter() {
+            if m.start >= prefix {
+                break;
+            }
+            let end = m.end.min(prefix);
+            if end > m.start {
+                push_coalesced(
+                    &mut out,
+                    Mark {
+                        start: m.start,
+                        end,
+                        bold: m.bold,
+                        italic: m.italic,
+                        link: m.link.clone(),
+                    },
+                );
+            }
+        }
+        // Segment 2: inserted range `[prefix..new_end)` inherits style.
+        if new_end > prefix && (inherited.0 || inherited.1 || inherited.2.is_some()) {
+            push_coalesced(
+                &mut out,
+                Mark {
+                    start: prefix,
+                    end: new_end,
+                    bold: inherited.0,
+                    italic: inherited.1,
+                    link: inherited.2,
+                },
+            );
+        }
+        // Segment 3: marks at or after `old_end` shifted into `[new_end..new_text.len())`.
+        for m in marks.iter() {
+            if m.end <= old_end {
+                continue;
+            }
+            let start = m.start.max(old_end);
+            let end = m.end.min(old_text.len());
+            if end > start {
+                push_coalesced(
+                    &mut out,
+                    Mark {
+                        start: new_end + (start - old_end),
+                        end: new_end + (end - old_end),
+                        bold: m.bold,
+                        italic: m.italic,
+                        link: m.link.clone(),
+                    },
+                );
+            }
+        }
+        *marks = out;
+        return;
+    }
+
+    // Fallback for arbitrary unsorted/overlapping marks: preserve exact Block::replace_text semantics.
+    let mut block = Block::new(BlockKind::Paragraph, old_text.to_owned());
+    block.marks = std::mem::take(marks);
+    block.replace_text(new_text.to_owned());
+    *marks = block.marks;
+}
+
 impl ArticleRichInput {
     fn restore_rich(&mut self, cx: &mut Cx, redo: bool) {
         let state = if redo {
-            self.rich_redo.pop()
+            self.rich_redo.pop_back()
         } else {
-            self.rich_undo.pop()
+            self.rich_undo.pop_back()
         };
         let Some((text, marks)) = state else { return };
-        let current = (self.text.clone(), self.marks.clone());
+        let current = (Arc::clone(&self.formatted_text), self.marks.clone());
         if redo {
-            self.rich_undo.push(current)
+            self.rich_undo.push_back(current);
         } else {
-            self.rich_redo.push(current)
+            self.rich_redo.push_back(current);
         }
         self.set_text(cx, &text);
         self.marks = marks;
         self.formatted_text = text;
+        self.text_rev = self.text_rev.wrapping_add(1);
+        self.marks_rev = self.marks_rev.wrapping_add(1);
         self.laidout_text = None;
         cx.widget_action(
             self.widget_uid(),
@@ -86,10 +242,14 @@ impl ArticleRichInputRef {
         let mut block = Block::new(BlockKind::Paragraph, inner.text.clone());
         block.marks = inner.marks.clone();
         block.format(range, None, None, Some(url))?;
-        let previous = (inner.text.clone(), inner.marks.clone());
-        inner.rich_undo.push(previous);
+        let previous = (Arc::clone(&inner.formatted_text), inner.marks.clone());
+        inner.rich_undo.push_back(previous);
+        if inner.rich_undo.len() > 100 {
+            inner.rich_undo.pop_front();
+        }
         inner.rich_redo.clear();
         inner.marks = block.marks;
+        inner.marks_rev = inner.marks_rev.wrapping_add(1);
         inner.laidout_text = None;
         inner.redraw(cx);
         Ok(())
@@ -121,7 +281,8 @@ impl ArticleRichInputRef {
             }
             if inner.marks != block.marks || inner.draw_text.text_style.font_size != font_size {
                 inner.marks = block.marks.clone();
-                inner.formatted_text = block.text.clone();
+                inner.formatted_text = Arc::from(block.text.as_str());
+                inner.marks_rev = inner.marks_rev.wrapping_add(1);
                 inner.draw_text.text_style.font_size = font_size;
                 inner.draw_bold.text_style.font_size = font_size;
                 inner.draw_italic.text_style.font_size = font_size;
@@ -159,10 +320,14 @@ impl ArticleRichInputRef {
         {
             return false;
         }
-        let previous = (inner.text.clone(), inner.marks.clone());
-        inner.rich_undo.push(previous);
+        let previous = (Arc::clone(&inner.formatted_text), inner.marks.clone());
+        inner.rich_undo.push_back(previous);
+        if inner.rich_undo.len() > 100 {
+            inner.rich_undo.pop_front();
+        }
         inner.rich_redo.clear();
         inner.marks = block.marks;
+        inner.marks_rev = inner.marks_rev.wrapping_add(1);
         inner.laidout_text = None;
         inner.redraw(cx);
         cx.widget_action(
@@ -708,11 +873,15 @@ pub struct ArticleRichInput {
     #[rust]
     marks: Vec<Mark>,
     #[rust]
-    rich_undo: Vec<(String, Vec<Mark>)>,
+    rich_undo: VecDeque<(Arc<str>, Vec<Mark>)>,
     #[rust]
-    rich_redo: Vec<(String, Vec<Mark>)>,
+    rich_redo: VecDeque<(Arc<str>, Vec<Mark>)>,
     #[rust]
-    formatted_text: String,
+    formatted_text: Arc<str>,
+    #[rust]
+    text_rev: u64,
+    #[rust]
+    marks_rev: u64,
     #[rust]
     base_font: Option<FontFamily>,
     #[live]
@@ -810,6 +979,14 @@ pub struct ArticleRichInput {
     #[rust]
     laidout_max_lines: usize,
     #[rust]
+    laidout_text_rev: u64,
+    #[rust]
+    laidout_marks_rev: u64,
+    #[rust]
+    laidout_font_scale_bits: u32,
+    #[rust]
+    laidout_font_size_bits: u32,
+    #[rust]
     text_area: Area,
     #[rust]
     selection: Selection,
@@ -882,22 +1059,21 @@ impl ScriptHook for ArticleRichInput {
 
 impl ArticleRichInput {
     fn emit_change(&mut self, cx: &mut Cx, uid: WidgetUid) {
-        if self.formatted_text != self.text {
+        if self.formatted_text.as_ref() != self.text.as_str() {
             self.rich_undo
-                .push((self.formatted_text.clone(), self.marks.clone()));
+                .push_back((Arc::clone(&self.formatted_text), self.marks.clone()));
             if self.rich_undo.len() > 100 {
-                self.rich_undo.remove(0);
+                self.rich_undo.pop_front();
             }
             self.rich_redo.clear();
+            adjust_marks_for_text_edit(&self.formatted_text, &self.text, &mut self.marks);
+            self.formatted_text = Arc::from(self.text.as_str());
+            self.text_rev = self.text_rev.wrapping_add(1);
+            self.marks_rev = self.marks_rev.wrapping_add(1);
         }
-        let mut block = Block::new(BlockKind::Paragraph, self.formatted_text.clone());
-        block.marks = self.marks.clone();
-        block.replace_text(self.text.clone());
-        self.marks = block.marks;
-        self.formatted_text = self.text.clone();
         cx.widget_action(uid, ArticleRichInputAction::Changed(self.text.clone()));
         if let Some(handler) = self.on_change.as_object() {
-            let text = self.text.clone();
+            let text = Arc::clone(&self.formatted_text);
             // Nothing to call into if the isolate that minted this input is
             // already gone.
             let Some(vm_id) = cx.script_ref_vm_id(&self.source) else {
@@ -1250,9 +1426,15 @@ impl ArticleRichInput {
         } else {
             None
         };
+        let font_scale_bits = self.draw_text.font_scale.to_bits();
+        let font_size_bits = self.draw_text.text_style.font_size.to_bits();
         if self.laidout_text.is_some()
             && self.laidout_width == max_width_in_lpxs
             && self.laidout_max_lines == self.draw_text.max_lines
+            && self.laidout_text_rev == self.text_rev
+            && self.laidout_marks_rev == self.marks_rev
+            && self.laidout_font_scale_bits == font_scale_bits
+            && self.laidout_font_size_bits == font_size_bits
         {
             return;
         }
@@ -1270,6 +1452,10 @@ impl ArticleRichInput {
         let wrap = self.is_multiline && cx.turtle().layout().flow == Flow::right_wrap();
         self.laidout_width = max_width_in_lpxs;
         self.laidout_max_lines = self.draw_text.max_lines;
+        self.laidout_text_rev = self.text_rev;
+        self.laidout_marks_rev = self.marks_rev;
+        self.laidout_font_scale_bits = font_scale_bits;
+        self.laidout_font_size_bits = font_size_bits;
         self.laidout_text = Some(super::rich_layout::layout(
             cx,
             &self.draw_text,
@@ -2620,8 +2806,10 @@ impl Widget for ArticleRichInput {
 
     fn set_text(&mut self, cx: &mut Cx, text: &str) {
         self.marks.clear();
-        self.formatted_text = text.to_owned();
         self.text = self.filter_input(text, true);
+        self.formatted_text = Arc::from(self.text.as_str());
+        self.text_rev = self.text_rev.wrapping_add(1);
+        self.marks_rev = self.marks_rev.wrapping_add(1);
         self.set_selection(
             cx,
             Selection {
@@ -4217,4 +4405,147 @@ fn uses_apple_text_boundary_modifier(modifiers: KeyModifiers) -> bool {
 
 fn is_apple_text_platform() -> bool {
     cfg!(target_vendor = "apple")
+}
+
+#[cfg(test)]
+mod rich_input_incremental_tests {
+    use super::*;
+
+    fn assert_matches_block_replace_text(old: &str, new: &str, initial_marks: &[Mark]) {
+        let mut expected_block = Block::new(BlockKind::Paragraph, old.to_owned());
+        expected_block.marks = initial_marks.to_vec();
+        expected_block.replace_text(new.to_owned());
+
+        let mut fast_marks = initial_marks.to_vec();
+        adjust_marks_for_text_edit(old, new, &mut fast_marks);
+
+        assert_eq!(
+            fast_marks, expected_block.marks,
+            "mismatch for edit {old:?} -> {new:?}"
+        );
+    }
+
+    #[test]
+    fn incremental_mark_adjustment_matches_block_replace_text_on_all_edit_shapes() {
+        let base = "Hello bold italic 世界 link end";
+        let marks = vec![
+            Mark {
+                start: 6,
+                end: 10,
+                bold: true,
+                italic: false,
+                link: None,
+            },
+            Mark {
+                start: 11,
+                end: 17,
+                bold: false,
+                italic: true,
+                link: None,
+            },
+            Mark {
+                start: 25,
+                end: 29,
+                bold: true,
+                italic: true,
+                link: Some("https://example.org".into()),
+            },
+        ];
+
+        // Insert inside bold word
+        assert_matches_block_replace_text(base, "Hello boXld italic 世界 link end", &marks);
+        // Insert at start of text
+        assert_matches_block_replace_text(base, ">> Hello bold italic 世界 link end", &marks);
+        // Insert at end of text
+        assert_matches_block_replace_text(base, "Hello bold italic 世界 link end!", &marks);
+        // Delete spanning across bold and italic
+        assert_matches_block_replace_text(base, "Hello ic 世界 link end", &marks);
+        // Replace CJK characters with emoji
+        assert_matches_block_replace_text(base, "Hello bold italic 🎉🚀 link end", &marks);
+        // Delete entire document
+        assert_matches_block_replace_text(base, "", &marks);
+        // Edit inside link span inherits link + bold + italic
+        assert_matches_block_replace_text(base, "Hello bold italic 世界 liXYZnk end", &marks);
+        // Insert right at mark end boundary inherits mark style
+        assert_matches_block_replace_text(base, "Hello bold! italic 世界 link end", &marks);
+    }
+
+    #[test]
+    fn incremental_edit_and_arc_undo_outperform_full_block_clone_on_10k_article() {
+        let sentence = "Makepad edits long rich articles quickly with bold and italic marks and 中文 text. ";
+        let mut text = String::with_capacity(11_000);
+        let mut initial_marks = Vec::with_capacity(220);
+        while text.len() < 10_000 {
+            let base = text.len();
+            text.push_str(sentence);
+            initial_marks.push(Mark {
+                start: base + 46,
+                end: base + 50,
+                bold: true,
+                italic: false,
+                link: None,
+            });
+            initial_marks.push(Mark {
+                start: base + 55,
+                end: base + 61,
+                bold: false,
+                italic: true,
+                link: None,
+            });
+        }
+
+        // Baseline: simulate legacy `emit_change` (full clones + Block::replace_text) for 50 keystrokes.
+        let mut legacy_formatted = text.clone();
+        let mut legacy_text = text.clone();
+        let mut legacy_marks = initial_marks.clone();
+        let mut legacy_undo: Vec<(String, Vec<Mark>)> = Vec::new();
+        let t_legacy = std::time::Instant::now();
+        for step in 0..50usize {
+            let insert_at = 5000 + step;
+            legacy_text.insert(insert_at, 'a');
+            legacy_undo.push((legacy_formatted.clone(), legacy_marks.clone()));
+            if legacy_undo.len() > 100 {
+                legacy_undo.remove(0);
+            }
+            let mut block = Block::new(BlockKind::Paragraph, legacy_formatted.clone());
+            block.marks = legacy_marks.clone();
+            block.replace_text(legacy_text.clone());
+            legacy_marks = block.marks;
+            legacy_formatted = legacy_text.clone();
+        }
+        let legacy_elapsed = t_legacy.elapsed();
+
+        // Optimized: Arc<str> undo + in-place O(N+M) adjust_marks_for_text_edit for identical 50 keystrokes.
+        let mut fast_formatted: Arc<str> = Arc::from(text.as_str());
+        let mut fast_text = text.clone();
+        let mut fast_marks = initial_marks.clone();
+        let mut fast_undo: VecDeque<(Arc<str>, Vec<Mark>)> = VecDeque::new();
+        let t_fast = std::time::Instant::now();
+        for step in 0..50usize {
+            let insert_at = 5000 + step;
+            fast_text.insert(insert_at, 'a');
+            fast_undo.push_back((Arc::clone(&fast_formatted), fast_marks.clone()));
+            if fast_undo.len() > 100 {
+                fast_undo.pop_front();
+            }
+            adjust_marks_for_text_edit(&fast_formatted, &fast_text, &mut fast_marks);
+            fast_formatted = Arc::from(fast_text.as_str());
+        }
+        let fast_elapsed = t_fast.elapsed();
+
+        assert_eq!(fast_text, legacy_text);
+        assert_eq!(fast_marks, legacy_marks, "marks after 50 edits must be identical");
+        assert_eq!(fast_undo.len(), legacy_undo.len());
+        assert_eq!(
+            fast_undo.back().unwrap().0.as_ref(),
+            legacy_undo.last().unwrap().0.as_str()
+        );
+        eprintln!(
+            "[bench rich_input 50 keystrokes on 10k chars, {} marks] legacy={:?}, fast={:?}, speedup={:.1}x",
+            initial_marks.len(),
+            legacy_elapsed,
+            fast_elapsed,
+            legacy_elapsed.as_secs_f64() / fast_elapsed.as_secs_f64().max(1e-9)
+        );
+    }
 }

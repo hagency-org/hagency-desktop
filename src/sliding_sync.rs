@@ -8464,43 +8464,304 @@ pub struct BackwardsPaginateUntilEventRequest {
     pub current_tl_len: usize,
 }
 
-// Queue snapshots immediately so other producers' control messages can
-// never overtake them. Only coalesce the signal that wakes the UI tree.
-#[derive(Default)]
-struct ContentWake {
-    next: Option<Instant>,
-    pending: bool,
-}
-impl ContentWake {
-    const PERIOD: Duration = Duration::from_millis(33);
+/// Display-frame coalescing window (60 Hz = 16 ms) for rapid streaming edits
+/// and bursty sync diffs in a single active timeline subscriber.
+const TIMELINE_FRAME_COALESCE_WINDOW: Duration = Duration::from_millis(16);
 
-    fn request(&mut self, now: Instant, urgent: bool) -> bool {
-        if !urgent && self.next.is_some_and(|next| next > now) {
-            self.pending = true;
-            return false;
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CoalescedRange {
+    changed_indices: std::ops::Range<usize>,
+    clear_cache: bool,
+    is_append: bool,
+}
+
+impl CoalescedRange {
+    fn merge(&mut self, other: Self) {
+        self.changed_indices = if self.changed_indices.is_empty() {
+            other.changed_indices
+        } else if other.changed_indices.is_empty() {
+            self.changed_indices.clone()
+        } else {
+            min(self.changed_indices.start, other.changed_indices.start)
+                ..max(self.changed_indices.end, other.changed_indices.end)
+        };
+        self.clear_cache |= other.clear_cache;
+        self.is_append |= other.is_append;
+    }
+}
+
+/// Leading + trailing 16 ms frame-aligned coalescer for timeline snapshots.
+/// - Leading edge (`0 ms` delay): emits immediately when idle (`>= 16 ms` since
+///   the previous emit) or on urgent/structural transitions (user send local
+///   echo, pagination, resets, index shifts, target-event jumps).
+/// - Trailing edge (`16 ms` window): merges rapid streaming `VectorDiff::Set`
+///   edits or sync bursts without cloning `timeline_items` or waking the UI
+///   between frames, then flushes the single latest snapshot at `next_flush_at`.
+#[derive(Default)]
+struct TimelineFrameCoalescer {
+    next_flush_at: Option<Instant>,
+    pending: Option<CoalescedRange>,
+}
+
+impl TimelineFrameCoalescer {
+    fn on_update(
+        &mut self,
+        now: Instant,
+        range: CoalescedRange,
+        immediate: bool,
+    ) -> Option<CoalescedRange> {
+        match &mut self.pending {
+            Some(existing) => existing.merge(range),
+            None => self.pending = Some(range),
         }
-        self.pending = false;
-        self.next = Some(now + Self::PERIOD);
-        true
+        let window_elapsed = self.next_flush_at.is_none_or(|deadline| now >= deadline);
+        if immediate || window_elapsed {
+            self.next_flush_at = Some(now + TIMELINE_FRAME_COALESCE_WINDOW);
+            return self.pending.take();
+        }
+        None
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn flush_deadline(&self) -> Option<Instant> {
+        self.pending.as_ref().and(self.next_flush_at)
+    }
+
+    fn flush_due(&mut self, now: Instant) -> Option<CoalescedRange> {
+        if self.pending.is_some() && self.next_flush_at.is_none_or(|deadline| now >= deadline) {
+            self.next_flush_at = Some(now + TIMELINE_FRAME_COALESCE_WINDOW);
+            return self.pending.take();
+        }
+        None
+    }
+
+    fn flush_now(&mut self, now: Instant) -> Option<CoalescedRange> {
+        if self.pending.is_some() {
+            self.next_flush_at = Some(now + TIMELINE_FRAME_COALESCE_WINDOW);
+            return self.pending.take();
+        }
+        None
+    }
+
+    fn take_pending(&mut self) -> Option<CoalescedRange> {
+        self.pending.take()
+    }
+
+    fn note_emitted(&mut self, now: Instant) {
+        self.pending = None;
+        self.next_flush_at = Some(now + TIMELINE_FRAME_COALESCE_WINDOW);
     }
 }
 
 #[cfg(test)]
 #[test]
-fn timeline_content_wake_preserves_a_fixed_tail_and_immediate_controls() {
-    let mut wake = ContentWake::default();
+fn timeline_frame_coalescer_preserves_leading_edge_and_16ms_trailing_flush() {
+    let mut coalescer = TimelineFrameCoalescer::default();
     let start = Instant::now();
-    assert!(wake.request(start, false));
-    for i in 1..33 {
-        assert!(!wake.request(start + Duration::from_millis(i), false));
-        assert!(wake.pending);
-        assert_eq!(wake.next, Some(start + ContentWake::PERIOD));
+    // Leading edge: immediate 0ms emit when idle.
+    let first = coalescer.on_update(
+        start,
+        CoalescedRange {
+            changed_indices: 5..6,
+            clear_cache: false,
+            is_append: false,
+        },
+        false,
+    );
+    assert_eq!(
+        first,
+        Some(CoalescedRange {
+            changed_indices: 5..6,
+            clear_cache: false,
+            is_append: false,
+        })
+    );
+    assert!(!coalescer.has_pending());
+
+    // 50 rapid streaming edits inside a 10ms window coalesce with zero intermediate emits.
+    for i in 1..=50u64 {
+        let t = start + Duration::from_micros(i * 200);
+        let emitted = coalescer.on_update(
+            t,
+            CoalescedRange {
+                changed_indices: 5..6,
+                clear_cache: false,
+                is_append: i == 25,
+            },
+            false,
+        );
+        assert!(emitted.is_none(), "edit {i} must coalesce within 16ms frame");
+        assert!(coalescer.has_pending());
+        assert_eq!(
+            coalescer.flush_deadline(),
+            Some(start + TIMELINE_FRAME_COALESCE_WINDOW)
+        );
     }
-    assert!(wake.request(start + ContentWake::PERIOD, false));
-    assert!(!wake.pending);
-    assert!(!wake.request(start + Duration::from_millis(34), false));
-    assert!(wake.request(start + Duration::from_millis(35), true));
-    assert!(!wake.pending);
+    // Trailing edge flushes once at 16ms carrying merged metadata.
+    assert!(coalescer.flush_due(start + Duration::from_millis(15)).is_none());
+    let trailing = coalescer
+        .flush_due(start + TIMELINE_FRAME_COALESCE_WINDOW)
+        .expect("trailing flush must fire at 16ms");
+    assert_eq!(trailing.changed_indices, 5..6);
+    assert!(trailing.is_append);
+    assert!(!coalescer.has_pending());
+
+    // Urgent structural/user update flushes immediately even inside the 16ms window.
+    assert!(
+        coalescer
+            .on_update(
+                start + Duration::from_millis(18),
+                CoalescedRange {
+                    changed_indices: 5..6,
+                    clear_cache: false,
+                    is_append: false,
+                },
+                false,
+            )
+            .is_none()
+    );
+    let urgent = coalescer
+        .on_update(
+            start + Duration::from_millis(20),
+            CoalescedRange {
+                changed_indices: 6..7,
+                clear_cache: true,
+                is_append: true,
+            },
+            true,
+        )
+        .expect("urgent update must flush immediately");
+    assert_eq!(urgent.changed_indices, 5..7);
+    assert!(urgent.clear_cache && urgent.is_append);
+    assert!(!coalescer.has_pending());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn timeline_frame_coalescer_burst_benchmark_collapses_50_edits_with_sub_ms_lead() {
+    use tokio::sync::mpsc;
+
+    async fn run_coalesced_burst(
+        edits: usize,
+        tail_hold: Duration,
+    ) -> (Duration, Duration, usize, Vec<usize>) {
+        let (tx, mut rx) = mpsc::unbounded_channel::<usize>();
+        let mut coalescer = TimelineFrameCoalescer::default();
+        let mut emitted_versions: Vec<usize> = Vec::new();
+
+        let lead_start = Instant::now();
+        tx.send(1).unwrap();
+        let mut latest_version = rx.recv().await.unwrap();
+        if coalescer
+            .on_update(
+                Instant::now(),
+                CoalescedRange {
+                    changed_indices: 0..1,
+                    clear_cache: false,
+                    is_append: false,
+                },
+                false,
+            )
+            .is_some()
+        {
+            emitted_versions.push(latest_version);
+        }
+        let lead_elapsed = lead_start.elapsed();
+
+        let producer = tokio::spawn(async move {
+            for v in 2..=edits {
+                let _ = tx.send(v);
+                if v % 10 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            tokio::time::sleep(tail_hold).await;
+        });
+
+        let burst_start = Instant::now();
+        let mut trailing_flushes = 0usize;
+        loop {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(coalescer.flush_deadline().unwrap_or_else(Instant::now)),
+                    if coalescer.has_pending() =>
+                {
+                    if coalescer.flush_due(Instant::now()).is_some() {
+                        trailing_flushes += 1;
+                        emitted_versions.push(latest_version);
+                    }
+                }
+                maybe_v = rx.recv() => {
+                    match maybe_v {
+                        Some(v) => {
+                            latest_version = v;
+                            if coalescer
+                                .on_update(
+                                    Instant::now(),
+                                    CoalescedRange {
+                                        changed_indices: 0..1,
+                                        clear_cache: false,
+                                        is_append: false,
+                                    },
+                                    false,
+                                )
+                                .is_some()
+                            {
+                                emitted_versions.push(latest_version);
+                            }
+                        }
+                        None => {
+                            if coalescer.flush_now(Instant::now()).is_some() {
+                                emitted_versions.push(latest_version);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        producer.await.unwrap();
+        (lead_elapsed, burst_start.elapsed(), trailing_flushes, emitted_versions)
+    }
+
+    // Warm up lazy JIT codegen for every branch (`yield_now`, `select!`, `sleep_until`, `sleep`).
+    let _ = run_coalesced_burst(12, Duration::from_millis(20)).await;
+
+    // Measured run: 50 edits arriving within < 10ms, stream kept open across the 16ms frame boundary.
+    let (lead_elapsed, burst_elapsed, trailing_flushes, emitted_versions) =
+        run_coalesced_burst(50, Duration::from_millis(25)).await;
+
+    eprintln!(
+        "BENCH timeline_16ms_coalescer: 50 edits -> {} UI updates ({}x reduction, trailing_flushes={}, lead={}us, total={}ms, versions={:?})",
+        emitted_versions.len(),
+        50 / emitted_versions.len().max(1),
+        trailing_flushes,
+        lead_elapsed.as_micros(),
+        burst_elapsed.as_millis(),
+        emitted_versions
+    );
+    assert_eq!(emitted_versions.first().copied(), Some(1));
+    assert!(
+        lead_elapsed < Duration::from_millis(1),
+        "leading edge should emit in < 1 ms without waiting for frame timer: {lead_elapsed:?}"
+    );
+    assert!(
+        emitted_versions.len() <= 2,
+        "50-edit 10ms burst must collapse into <= 2 UI updates, got {:?}",
+        emitted_versions
+    );
+    assert!(
+        trailing_flushes >= 1,
+        "trailing sleep_until timer must deliver the final coalesced state while stream stays open"
+    );
+    assert_eq!(
+        emitted_versions.last().copied(),
+        Some(50),
+        "final trailing edit must never be dropped"
+    );
 }
 
 /// Whether to enable verbose logging of all timeline diff updates.
@@ -8655,7 +8916,7 @@ async fn timeline_subscriber_handler(
     // When to send the pending late-decryption refresh, if one is pending.
     let mut late_decryption_refresh_at: Option<Instant> = None;
     let mut late_decrypted = std::collections::BTreeSet::<OwnedEventId>::new();
-    let mut wake = ContentWake::default();
+    let mut coalescer = TimelineFrameCoalescer::default();
     let mut event_id_tracker = TimelineEventIdTracker::from_items(&timeline_items);
 
     loop { tokio::select! {
@@ -8676,6 +8937,11 @@ async fn timeline_subscriber_handler(
                 (req.is_timeline_open, details)
             };
 
+            // On close, fold any coalesced trailing update into `has_unsent_changes`
+            // so the frame timer stops until the timeline is reopened.
+            if !now_open && is_timeline_open && coalescer.take_pending().is_some() {
+                has_unsent_changes = true;
+            }
             // On reopen, send one catch-up snapshot, but only if something actually
             // changed while closed (otherwise the UI already has the current items).
             if now_open && !is_timeline_open && (has_unsent_changes || deferred_decryption.is_some()) {
@@ -8689,6 +8955,7 @@ async fn timeline_subscriber_handler(
                     clear_cache: has_unsent_changes,
                     is_append: false,
                 }).is_ok() {
+                    coalescer.note_emitted(Instant::now());
                     SignalToUI::set_ui_signal();
                 }
                 has_unsent_changes = false;
@@ -8756,9 +9023,28 @@ async fn timeline_subscriber_handler(
             }
         }
 
-        // Higher priority than a perpetually ready SDK stream.
-        _ = tokio::time::sleep_until(wake.next.unwrap_or_else(Instant::now)), if wake.pending => {
-            if wake.request(Instant::now(), false) { SignalToUI::set_ui_signal(); }
+        // Flush any trailing coalesced streaming/burst update at the end of the 16ms frame.
+        // Higher priority than a perpetually ready SDK stream so bursts never starve the UI.
+        _ = tokio::time::sleep_until(coalescer.flush_deadline().unwrap_or_else(Instant::now)),
+            if coalescer.has_pending() =>
+        {
+            if let Some(coalesced) = coalescer.flush_due(Instant::now()) {
+                if is_timeline_open {
+                    if timeline_update_sender.send(TimelineUpdate::NewItems {
+                        new_items: timeline_items.clone(),
+                        changed_indices: coalesced.changed_indices,
+                        clear_cache: coalesced.clear_cache,
+                        is_append: coalesced.is_append,
+                    }).is_err() {
+                        log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
+                            or recreated; ending this subscriber task.");
+                        return;
+                    }
+                    SignalToUI::set_ui_signal();
+                } else {
+                    has_unsent_changes = true;
+                }
+            }
         }
 
         // Resolve indices at delivery time, after any intervening pagination.
@@ -8787,17 +9073,28 @@ async fn timeline_subscriber_handler(
                 &resolved,
             ) else { continue };
             if is_timeline_open {
-                if timeline_update_sender.send(TimelineUpdate::NewItems {
-                    new_items: timeline_items.clone(),
-                    changed_indices,
-                    clear_cache: false,
-                    is_append: false,
-                }).is_err() {
-                    log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
-                        or recreated; ending this subscriber task.");
-                    return;
+                let merged = coalescer.on_update(
+                    Instant::now(),
+                    CoalescedRange {
+                        changed_indices,
+                        clear_cache: false,
+                        is_append: false,
+                    },
+                    true,
+                );
+                if let Some(coalesced) = merged {
+                    if timeline_update_sender.send(TimelineUpdate::NewItems {
+                        new_items: timeline_items.clone(),
+                        changed_indices: coalesced.changed_indices,
+                        clear_cache: coalesced.clear_cache,
+                        is_append: coalesced.is_append,
+                    }).is_err() {
+                        log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
+                            or recreated; ending this subscriber task.");
+                        return;
+                    }
+                    SignalToUI::set_ui_signal();
                 }
-                SignalToUI::set_ui_signal();
             } else if !has_unsent_changes {
                 // Any actual SDK diff while closed supersedes this stable-index range.
                 deferred_decryption = Some(match deferred_decryption.take() {
@@ -9061,40 +9358,68 @@ async fn timeline_subscriber_handler(
                     let ui_needs_update = !is_progress_only
                         || latest_progress_updates != latest_progress_update;
                     if ui_needs_update {
-                        let update = if is_progress_only {
-                            latest_progress_update = latest_progress_updates;
-                            TimelineUpdate::LocalEchoProgress { new_items: timeline_items.clone() }
-                        } else {
-                            TimelineUpdate::NewItems {
-                                new_items: timeline_items.clone(),
-                                changed_indices,
-                                clear_cache,
-                                is_append,
-                            }
-                        };
-                        if timeline_update_sender.send(update).is_err() {
-                            log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
-                                or recreated; ending this subscriber task.");
-                            return;
-                        }
-
-                        // We must send this update *after* the actual NewItems update,
-                        // otherwise the RoomScreen UI won't be able to correctly locate the target event.
-                        if let Some((index, found_event_id)) = found_target_event_id.take() {
-                            target_event_id = None;
-                            if timeline_update_sender.send(
-                                TimelineUpdate::TargetEventFound {
-                                    target_event_id: found_event_id.clone(),
-                                    index,
+                        let now = Instant::now();
+                        if is_progress_only {
+                            if let Some(coalesced) = coalescer.flush_now(now) {
+                                if timeline_update_sender.send(TimelineUpdate::NewItems {
+                                    new_items: timeline_items.clone(),
+                                    changed_indices: coalesced.changed_indices,
+                                    clear_cache: coalesced.clear_cache,
+                                    is_append: coalesced.is_append,
+                                }).is_err() {
+                                    log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
+                                        or recreated; ending this subscriber task.");
+                                    return;
                                 }
-                            ).is_err() {
+                            }
+                            latest_progress_update = latest_progress_updates;
+                            if timeline_update_sender.send(TimelineUpdate::LocalEchoProgress {
+                                new_items: timeline_items.clone(),
+                            }).is_err() {
                                 log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
                                     or recreated; ending this subscriber task.");
                                 return;
                             }
-                        }
-                        if wake.request(Instant::now(), urgent || is_progress_only) {
                             SignalToUI::set_ui_signal();
+                        } else {
+                            let immediate = urgent || found_target_event_id.is_some();
+                            if let Some(coalesced) = coalescer.on_update(
+                                now,
+                                CoalescedRange {
+                                    changed_indices,
+                                    clear_cache,
+                                    is_append,
+                                },
+                                immediate,
+                            ) {
+                                if timeline_update_sender.send(TimelineUpdate::NewItems {
+                                    new_items: timeline_items.clone(),
+                                    changed_indices: coalesced.changed_indices,
+                                    clear_cache: coalesced.clear_cache,
+                                    is_append: coalesced.is_append,
+                                }).is_err() {
+                                    log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
+                                        or recreated; ending this subscriber task.");
+                                    return;
+                                }
+
+                                // We must send this update *after* the actual NewItems update,
+                                // otherwise the RoomScreen UI won't be able to correctly locate the target event.
+                                if let Some((index, found_event_id)) = found_target_event_id.take() {
+                                    target_event_id = None;
+                                    if timeline_update_sender.send(
+                                        TimelineUpdate::TargetEventFound {
+                                            target_event_id: found_event_id.clone(),
+                                            index,
+                                        }
+                                    ).is_err() {
+                                        log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
+                                            or recreated; ending this subscriber task.");
+                                        return;
+                                    }
+                                }
+                                SignalToUI::set_ui_signal();
+                            }
                         }
                     }
                 } else {
@@ -9108,7 +9433,17 @@ async fn timeline_subscriber_handler(
             break;
         }
     } }
-    if wake.pending { SignalToUI::set_ui_signal(); }
+    if is_timeline_open
+        && let Some(coalesced) = coalescer.flush_now(Instant::now())
+        && timeline_update_sender.send(TimelineUpdate::NewItems {
+            new_items: timeline_items.clone(),
+            changed_indices: coalesced.changed_indices,
+            clear_cache: coalesced.clear_cache,
+            is_append: coalesced.is_append,
+        }).is_ok()
+    {
+        SignalToUI::set_ui_signal();
+    }
 
     error!("Error: unexpectedly ended timeline subscriber for room {room_id}, thread {thread_root_event_id:?}.");
 }

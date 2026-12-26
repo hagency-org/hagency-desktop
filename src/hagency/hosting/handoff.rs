@@ -26,10 +26,13 @@ fn classify(program: &str, args: &str) -> HandoffHolder {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !matches!(
-        name.as_str(),
-        "hagency" | "hagency-desktop" | "hagency desktop" | "rinx" | "hagency hosting"
-    ) {
+    let is_daemon_bin = matches!(name.as_str(), "hagency-daemon" | "hagency-daemon.exe");
+    if !is_daemon_bin
+        && !matches!(
+            name.as_str(),
+            "hagency" | "hagency-desktop" | "hagency desktop" | "rinx" | "hagency hosting"
+        )
+    {
         return HandoffHolder::Unknown;
     }
     let Some(arguments) = args
@@ -44,6 +47,8 @@ fn classify(program: &str, args: &str) -> HandoffHolder {
     let mut words = arguments.split_whitespace();
     match (words.next(), words.next()) {
         (Some("daemon"), Some("run")) => HandoffHolder::LeftoverDaemon,
+        (Some("run"), _) if is_daemon_bin => HandoffHolder::LeftoverDaemon,
+        _ if is_daemon_bin => HandoffHolder::Unknown,
         (Some("daemon"), _) => HandoffHolder::Unknown,
         _ => HandoffHolder::OtherWindow,
     }
@@ -544,6 +549,19 @@ mod tests {
         );
         assert_eq!(
             classify(exe, &format!("{exe} daemon install")),
+            HandoffHolder::Unknown
+        );
+        let daemon_exe = "/Applications/Hagency Desktop.app/Contents/MacOS/hagency-daemon";
+        assert_eq!(
+            classify(daemon_exe, &format!("{daemon_exe} daemon run --home /custom")),
+            HandoffHolder::LeftoverDaemon
+        );
+        assert_eq!(
+            classify(daemon_exe, &format!("{daemon_exe} run --home /custom")),
+            HandoffHolder::LeftoverDaemon
+        );
+        assert_eq!(
+            classify(daemon_exe, daemon_exe),
             HandoffHolder::Unknown
         );
     }

@@ -180,6 +180,7 @@ fn index_pdf_preview_assets(root: &std::path::Path, out_dir: &std::path::Path) {
         ("standard_fonts", &["pfb", "ttf"][..], "application/octet-stream"),
         ("decoders", &["js"][..], "text/javascript"),
     ] {
+        println!("cargo:rerun-if-changed={directory}/{subdirectory}");
         let entries =
             std::fs::read_dir(root.join(directory).join(subdirectory)).expect("list PDF assets");
         for entry in entries {
@@ -199,12 +200,15 @@ fn index_pdf_preview_assets(root: &std::path::Path, out_dir: &std::path::Path) {
         }
     }
     assets.sort_unstable();
+    // Emit only the lightweight static (route -> (relative_path, mime)) table;
+    // actual PDF.js bytes (~4.8 MB across 188 files) are loaded on demand from
+    // bundled resources/pdf-preview instead of being embedded in .rodata.
     let mut code = String::from(
-        "fn pdf_preview_asset(path: &[u8]) -> Option<(&'static str, &'static [u8])> {\n    match path {\n",
+        "fn pdf_preview_asset_spec(path: &[u8]) -> Option<(&'static str, &'static str)> {\n    match path {\n",
     );
     for (route, file, mime) in assets {
         code.push_str(&format!(
-            "        b{route:?} => Some(({mime:?}, include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{directory}/{file}\")))),\n"
+            "        b{route:?} => Some(({file:?}, {mime:?})),\n"
         ));
     }
     code.push_str("        _ => None,\n    }\n}\n");

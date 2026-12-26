@@ -1,6 +1,7 @@
 //! Application-owned chat working sets. These are admission limits, not RSS or
 //! whole-driver VRAM limits (fonts, swapchains and driver bookkeeping are separate).
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
@@ -19,6 +20,11 @@ pub const IMAGE_FILE_BYTES: usize = 32 * 1024 * 1024;
 pub const IMAGE_PIXELS_BYTES: usize = 64 * 1024 * 1024;
 pub const IMAGE_WORKING_BYTES: usize = 384 * 1024 * 1024;
 pub const GPU_TEXTURE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum number of detached GPU textures retained in the cross-room warm grace pool.
+pub const WARM_GPU_TEXTURE_MAX_ENTRIES: usize = 192;
+/// Maximum working-set bytes retained in the cross-room warm grace pool before LRU eviction.
+pub const WARM_GPU_TEXTURE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum pixel dimension for compact timeline thumbnails decoded via `downscale_to_drawn_size`.
 pub const TIMELINE_THUMBNAIL_MAX_SIDE: usize = 512;
@@ -142,6 +148,14 @@ pub fn reserve_viewer(cx: &mut Cx, data: &[u8]) -> Result<ImagePermit, ImageErro
         cached_texture_bytes(cx),
         IMAGE_WORKING.load(Ordering::Acquire),
         bytes,
+    ) || IMAGE_WORKING.load(Ordering::Acquire).saturating_add(bytes) > IMAGE_WORKING_BYTES
+    {
+        trim_warm_for_headroom(cx, bytes);
+    }
+    if !gpu_image_fits(
+        cached_texture_bytes(cx),
+        IMAGE_WORKING.load(Ordering::Acquire),
+        bytes,
     ) {
         return Err(too_large(bytes, IMAGE_WORKING_BYTES));
     }
@@ -230,27 +244,295 @@ impl ImageOwner {
         }
     }
 }
+struct WarmTextureEntry {
+    scope: crate::media_cache::MediaFetchScope,
+    texture: Texture,
+    permit: ImagePermit,
+    gpu_bytes: u64,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct WarmTexturePool {
+    entries: HashMap<PathBuf, WarmTextureEntry>,
+    generation: u64,
+    working_bytes: usize,
+    gpu_bytes: u64,
+}
+
+impl WarmTexturePool {
+    fn insert(
+        &mut self,
+        cx: &mut Cx,
+        key: PathBuf,
+        scope: crate::media_cache::MediaFetchScope,
+        texture: Texture,
+        permit: ImagePermit,
+    ) -> bool {
+        if !scope.is_current() || permit.0 > WARM_GPU_TEXTURE_MAX_BYTES {
+            release_texture_now(cx, texture);
+            return false;
+        }
+        let gpu_bytes = texture_gpu_bytes(cx, &texture);
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        if let Some(old) = self.entries.remove(&key) {
+            self.working_bytes = self.working_bytes.saturating_sub(old.permit.0);
+            self.gpu_bytes = self.gpu_bytes.saturating_sub(old.gpu_bytes);
+            release_texture_now(cx, old.texture);
+        }
+        self.working_bytes = self.working_bytes.saturating_add(permit.0);
+        self.gpu_bytes = self.gpu_bytes.saturating_add(gpu_bytes);
+        self.entries.insert(
+            key,
+            WarmTextureEntry {
+                scope,
+                texture,
+                permit,
+                gpu_bytes,
+                last_used: generation,
+            },
+        );
+        self.trim_to_cap(cx);
+        true
+    }
+
+    fn take(&mut self, key: &Path) -> Option<WarmTextureEntry> {
+        let entry = self.entries.remove(key)?;
+        self.working_bytes = self.working_bytes.saturating_sub(entry.permit.0);
+        self.gpu_bytes = self.gpu_bytes.saturating_sub(entry.gpu_bytes);
+        Some(entry)
+    }
+
+    fn evict_oldest(&mut self, cx: &mut Cx) -> bool {
+        let Some(oldest_key) = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| key.clone())
+        else {
+            return false;
+        };
+        if let Some(entry) = self.take(&oldest_key) {
+            release_texture_now(cx, entry.texture);
+            return true;
+        }
+        false
+    }
+
+    fn trim_to_cap(&mut self, cx: &mut Cx) {
+        while self.entries.len() > WARM_GPU_TEXTURE_MAX_ENTRIES
+            || self.working_bytes > WARM_GPU_TEXTURE_MAX_BYTES
+        {
+            if !self.evict_oldest(cx) {
+                break;
+            }
+        }
+    }
+
+    fn evict_retired(&mut self, cx: &mut Cx) -> u64 {
+        let retired_keys: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| !entry.scope.is_current())
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut evicted = 0u64;
+        for key in retired_keys {
+            if let Some(entry) = self.take(&key) {
+                release_texture_now(cx, entry.texture);
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    fn evict_all(&mut self, cx: &mut Cx) -> u64 {
+        let mut evicted = 0u64;
+        for (_, entry) in self.entries.drain() {
+            release_texture_now(cx, entry.texture);
+            evicted += 1;
+        }
+        self.working_bytes = 0;
+        self.gpu_bytes = 0;
+        evicted
+    }
+}
+
+fn texture_gpu_bytes(cx: &mut Cx, texture: &Texture) -> u64 {
+    let (width, height) = texture
+        .get_format(cx)
+        .vec_width_height()
+        .unwrap_or_default();
+    ImageCache::texture_bytes(width, height) as u64
+}
+
+fn release_texture_now(cx: &mut Cx, texture: Texture) {
+    texture.release(cx);
+    match texture.get_format(cx) {
+        TextureFormat::VecBGRAu8_32 { data, .. }
+        | TextureFormat::VecMipBGRAu8_32 { data, .. } => *data = None,
+        _ => {}
+    }
+}
+
+fn detach_let_go_holders(cx: &mut Cx, let_go: &[WidgetWeakRef], texture: &Texture) {
+    for holder in let_go {
+        let Some(widget) = holder.upgrade() else { continue };
+        let image_ref = widget.as_image();
+        let holds = image_ref
+            .borrow()
+            .is_some_and(|image| image.get_texture(0).as_ref() == Some(texture));
+        if holds {
+            image_ref.set_texture(cx, None);
+            widget.redraw(cx);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ImageBudget {
     images: Vec<ImageLease>,
+    /// O(1) index from canonical scoped key -> index in `images`.
+    by_key: HashMap<PathBuf, usize>,
+    /// O(1) index from live `WidgetUid` -> index in `images`.
+    by_widget: HashMap<WidgetUid, usize>,
+    /// Cross-room grace-window GPU texture retention pool.
+    warm: WarmTexturePool,
     pub refused: u64,
     pub evicted: u64,
 }
 
 impl ImageBudget {
+    /// Rebuilds the O(1) lookup maps if `images` was populated directly (e.g. test fixtures).
+    fn ensure_indexed(&mut self) {
+        if self.by_key.len() == self.images.len() {
+            return;
+        }
+        self.rebuild_indices();
+    }
+
+    fn rebuild_indices(&mut self) {
+        self.by_key.clear();
+        self.by_widget.clear();
+        for (idx, lease) in self.images.iter().enumerate() {
+            self.by_key.insert(lease.key.clone(), idx);
+            for owner in &lease.owners {
+                if let Some(widget) = owner.widget.upgrade() {
+                    let uid = widget.widget_uid();
+                    if uid != WidgetUid(0) {
+                        self.by_widget.insert(uid, idx);
+                    }
+                }
+            }
+        }
+    }
+
+    fn index_of_key(&mut self, key: &Path) -> Option<usize> {
+        self.ensure_indexed();
+        self.by_key.get(key).copied()
+    }
+
+    fn push_lease(&mut self, lease: ImageLease) -> usize {
+        self.ensure_indexed();
+        let idx = self.images.len();
+        self.by_key.insert(lease.key.clone(), idx);
+        for owner in &lease.owners {
+            if let Some(widget) = owner.widget.upgrade() {
+                let uid = widget.widget_uid();
+                if uid != WidgetUid(0) {
+                    self.by_widget.insert(uid, idx);
+                }
+            }
+        }
+        self.images.push(lease);
+        idx
+    }
+
+    fn swap_remove_lease(&mut self, idx: usize) -> ImageLease {
+        self.ensure_indexed();
+        let removed = self.images.swap_remove(idx);
+        self.by_key.remove(&removed.key);
+        for owner in &removed.owners {
+            if let Some(widget) = owner.widget.upgrade() {
+                let uid = widget.widget_uid();
+                if self.by_widget.get(&uid) == Some(&idx) {
+                    self.by_widget.remove(&uid);
+                }
+            }
+        }
+        if let Some(moved) = self.images.get(idx) {
+            self.by_key.insert(moved.key.clone(), idx);
+            for owner in &moved.owners {
+                if let Some(widget) = owner.widget.upgrade() {
+                    let uid = widget.widget_uid();
+                    if uid != WidgetUid(0) {
+                        self.by_widget.insert(uid, idx);
+                    }
+                }
+            }
+        }
+        removed
+    }
+
+    fn register_owner(&mut self, idx: usize, widget: &WidgetRef, owner: ImageOwner) {
+        self.ensure_indexed();
+        let uid = widget.widget_uid();
+        if uid != WidgetUid(0) {
+            self.by_widget.insert(uid, idx);
+        }
+        self.images[idx].owners.push(owner);
+    }
+
     /// A widget changing to another asset releases its old claim. Weak references
     /// do not keep invisible PortalList rows alive.
     fn detach(&mut self, widget: &WidgetRef) -> bool {
-        let mut changed = false;
-        for image in &mut self.images {
+        self.detach_returning_index(widget).is_some()
+    }
+
+    fn detach_returning_index(&mut self, widget: &WidgetRef) -> Option<usize> {
+        self.ensure_indexed();
+        let uid = widget.widget_uid();
+        if uid != WidgetUid(0)
+            && let Some(idx) = self.by_widget.remove(&uid)
+            && let Some(image) = self.images.get_mut(idx)
+        {
             let before = image.owners.len();
             image.owners.retain(|owner| owner.widget != *widget);
-            changed |= before != image.owners.len();
+            if before != image.owners.len() {
+                return Some(idx);
+            }
         }
-        changed
+        let mut found = None;
+        for (idx, image) in self.images.iter_mut().enumerate() {
+            let before = image.owners.len();
+            image.owners.retain(|owner| owner.widget != *widget);
+            if before != image.owners.len() {
+                found = Some(idx);
+            }
+        }
+        found
     }
 
     fn detach_except(&mut self, widget: &WidgetRef, keep_index: usize) -> bool {
+        self.ensure_indexed();
+        let uid = widget.widget_uid();
+        if uid != WidgetUid(0) {
+            match self.by_widget.get(&uid).copied() {
+                Some(idx) if idx == keep_index => return false,
+                Some(idx) => {
+                    self.by_widget.insert(uid, keep_index);
+                    if let Some(image) = self.images.get_mut(idx) {
+                        let before = image.owners.len();
+                        image.owners.retain(|owner| owner.widget != *widget);
+                        if before != image.owners.len() {
+                            return true;
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
         let mut changed = false;
         for (idx, image) in self.images.iter_mut().enumerate() {
             if idx == keep_index {
@@ -262,6 +544,28 @@ impl ImageBudget {
         }
         changed
     }
+}
+
+fn trim_warm_for_headroom(cx: &mut Cx, needed_working: usize) {
+    if !cx.has_global::<ImageBudget>() {
+        return;
+    }
+    let mut budget = std::mem::take(cx.get_global::<ImageBudget>());
+    while !budget.warm.entries.is_empty() {
+        let held = IMAGE_WORKING.load(Ordering::Acquire);
+        let total_gpu = cached_texture_bytes_without_warm(cx).saturating_add(budget.warm.gpu_bytes);
+        if held.saturating_add(needed_working) <= IMAGE_WORKING_BYTES
+            && gpu_image_fits(total_gpu, held, needed_working)
+        {
+            break;
+        }
+        if budget.warm.evict_oldest(cx) {
+            budget.evicted += 1;
+        } else {
+            break;
+        }
+    }
+    *cx.get_global::<ImageBudget>() = budget;
 }
 
 fn is_lease_pending(cx: &mut Cx, key: &Path) -> bool {
@@ -296,6 +600,12 @@ pub(crate) fn collect_images_if_due(cx: &mut Cx) {
     if PRESSURE.swap(false, Ordering::AcqRel) {
         crate::home::room_screen::trim_parked_media();
         crate::avatar_cache::trim_inactive();
+        if cx.has_global::<ImageBudget>() {
+            let mut budget = std::mem::take(cx.get_global::<ImageBudget>());
+            let evicted = budget.warm.evict_all(cx);
+            budget.evicted += evicted;
+            *cx.get_global::<ImageBudget>() = budget;
+        }
     }
     if cx.global::<Sweep>().due(std::time::Instant::now()) {
         collect_images(cx);
@@ -330,6 +640,7 @@ pub fn collect_images(cx: &mut Cx) {
         return;
     }
     let mut budget = std::mem::take(cx.get_global::<ImageBudget>());
+    budget.evicted += budget.warm.evict_retired(cx);
     refresh_textures(cx, &mut budget);
     for image in &mut budget.images {
         if !image.scope.is_current() {
@@ -386,32 +697,18 @@ pub fn collect_images(cx: &mut Cx) {
             index += 1;
             continue;
         }
-        let image = budget.images.swap_remove(index);
+        let image = budget.swap_remove_lease(index);
         if let Some(texture) = image.texture {
             // An image let go while it still held this texture would go on drawing it
             // after the release, as an empty picture. Take the texture back from it,
             // so that it loads the image again the next time it is shown.
-            for holder in &image.let_go {
-                let Some(widget) = holder.upgrade() else { continue };
-                let image_ref = widget.as_image();
-                let holds = image_ref
-                    .borrow()
-                    .is_some_and(|image| image.get_texture(0).as_ref() == Some(&texture));
-                if holds {
-                    image_ref.set_texture(cx, None);
-                    widget.redraw(cx);
-                }
-            }
-            texture.release(cx);
-            match texture.get_format(cx) {
-                TextureFormat::VecBGRAu8_32 { data, .. }
-                | TextureFormat::VecMipBGRAu8_32 { data, .. } => *data = None,
-                _ => {}
-            }
+            detach_let_go_holders(cx, &image.let_go, &texture);
+            release_texture_now(cx, texture);
         }
         image_cache::evict_image_from_cache(cx, &image.key);
         budget.evicted += 1;
     }
+    budget.rebuild_indices();
     *cx.get_global::<ImageBudget>() = budget;
 }
 
@@ -485,9 +782,7 @@ pub fn pin_texture(cx: &mut Cx, image: &ImageRef, texture: &Texture) {
     budget.detach(image);
     cx.global::<Sweep>().dirty = true;
     if let Some(index) = index {
-        budget.images[index]
-            .owners
-            .push(ImageOwner::new(image, drawing_id));
+        budget.register_owner(index, image, ImageOwner::new(image, drawing_id));
     }
     *cx.get_global::<ImageBudget>() = budget;
 }
@@ -585,13 +880,8 @@ where
     let scoped_key = scope.cache_key(key);
     let key = scoped_key.as_path();
     restart_missed_decode(cx, img, key);
-    // Register a reader before collecting: an already decoded image can be
-    // handed to a new widget in this very draw.
-    let existing = cx
-        .get_global::<ImageBudget>()
-        .images
-        .iter()
-        .position(|entry| entry.key == key);
+    // O(1) lookup for active leases first.
+    let existing = cx.get_global::<ImageBudget>().index_of_key(key);
     if let Some(index) = existing {
         let cached =
             cx.has_global::<ImageCache>() && cx.get_global::<ImageCache>().map.contains_key(key);
@@ -613,13 +903,56 @@ where
             owner.avatar |= avatar;
             owner.queued_at_frame = drawing_id;
         } else {
-            owners.push(ImageOwner { avatar, ..ImageOwner::new(img, drawing_id) });
+            budget.register_owner(
+                index,
+                widget,
+                ImageOwner { avatar, ..ImageOwner::new(img, drawing_id) },
+            );
         }
         if detached_other {
             cx.global::<Sweep>().dirty = true;
         }
         return bind_image(img, cx, key, data, avatar);
     }
+
+    // O(1) check against the Cross-Room Warm Grace-Window GPU Texture Pool:
+    // re-binds the already-uploaded GPU Texture directly with ZERO disk read,
+    // ZERO CPU decode, and ZERO GPU upload.
+    if let Some(warm) = cx.get_global::<ImageBudget>().warm.take(key) {
+        if warm.scope.is_current() {
+            if cx.get_global::<ImageBudget>().detach(img) {
+                cx.global::<Sweep>().dirty = true;
+            }
+            if !cx.has_global::<ImageCache>() {
+                cx.set_global(ImageCache::new());
+            }
+            cx.get_global::<ImageCache>()
+                .map
+                .insert(key.to_path_buf(), ImageCacheEntry::Loaded(warm.texture.clone()));
+            let drawing_id = cx.drawing_id();
+            let texture = warm.texture;
+            let lease = ImageLease {
+                scope: warm.scope,
+                key: key.into(),
+                _permit: warm.permit,
+                owners: vec![ImageOwner {
+                    avatar,
+                    bound: true,
+                    bound_at_frame: Some(drawing_id),
+                    ..ImageOwner::new(img, drawing_id)
+                }],
+                texture: Some(texture.clone()),
+                let_go: Vec::new(),
+            };
+            cx.get_global::<ImageBudget>().push_lease(lease);
+            img.set_texture(cx, Some(texture));
+            return Ok(());
+        } else {
+            release_texture_now(cx, warm.texture);
+            cx.get_global::<ImageBudget>().evicted += 1;
+        }
+    }
+
     let bytes = cost_fn(&data, key)?;
     if !admit_encoded(&data) {
         return Err(ImageError::Worker("Image memory is busy".into()));
@@ -627,8 +960,8 @@ where
     if cx.get_global::<ImageBudget>().detach(img) {
         cx.global::<Sweep>().dirty = true;
     }
-    // Only force a full GC sweep when capacity is actually tight; otherwise the
-    // throttled periodic/dirty collector reclaims detached leases between frames.
+    // Only force a warm trim / full GC sweep when capacity is actually tight;
+    // otherwise the throttled periodic/dirty collector reclaims detached leases between frames.
     let over_budget = |cx: &mut Cx| {
         let held = image_budget_bytes(cx);
         held.saturating_add(bytes) > IMAGE_WORKING_BYTES
@@ -636,21 +969,33 @@ where
             || !gpu_image_fits(cached_texture_bytes(cx), held, bytes)
     };
     if over_budget(cx) {
-        collect_images(cx);
+        trim_warm_for_headroom(cx, bytes);
         if over_budget(cx) {
-            cx.get_global::<ImageBudget>().refused += 1;
-            return Err(ImageError::Worker("Image memory is busy".into()));
+            collect_images(cx);
+            if over_budget(cx) {
+                trim_warm_for_headroom(cx, bytes);
+            }
+            if over_budget(cx) {
+                cx.get_global::<ImageBudget>().refused += 1;
+                return Err(ImageError::Worker("Image memory is busy".into()));
+            }
         }
     }
     let drawing_id = cx.drawing_id();
     let permit = match ImagePermit::reserve(bytes) {
         Ok(permit) => permit,
         Err(_) => {
-            collect_images(cx);
-            ImagePermit::reserve(bytes)?
+            trim_warm_for_headroom(cx, bytes);
+            match ImagePermit::reserve(bytes) {
+                Ok(permit) => permit,
+                Err(_) => {
+                    collect_images(cx);
+                    ImagePermit::reserve(bytes)?
+                }
+            }
         }
     };
-    cx.get_global::<ImageBudget>().images.push(ImageLease {
+    cx.get_global::<ImageBudget>().push_lease(ImageLease {
         scope,
         key: key.into(),
         _permit: permit,
@@ -1553,9 +1898,111 @@ mod tests {
         release_image(&mut cx, &img2);
         collect_images(&mut cx);
     }
+
+    #[test]
+    fn release_tree_retains_warm_gpu_textures_for_zero_decode_rebind_and_evicts_by_budget() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (img1, img2) = cx.with_vm(|vm| {
+            makepad_widgets::theme_mod(vm);
+            makepad_widgets::widgets_mod(vm);
+            let v1 = script_eval!(vm, { mod.widgets.Image {} });
+            let v2 = script_eval!(vm, { mod.widgets.Image {} });
+            (
+                WidgetRef::new_with_inner(Box::new(Image::script_from_value(vm, v1))).as_image(),
+                WidgetRef::new_with_inner(Box::new(Image::script_from_value(vm, v2))).as_image(),
+            )
+        });
+
+        let scope = crate::media_cache::MediaFetchScope::capture();
+        let raw_key = Path::new("/room-a/avatar.png");
+        let scoped_key = scope.cache_key(raw_key);
+        let texture = Texture::new_with_format(
+            &mut cx,
+            TextureFormat::VecBGRAu8_32 {
+                width: 64,
+                height: 64,
+                data: Some(vec![0xff112233; 64 * 64]),
+                updated: TextureUpdated::Full,
+            },
+        );
+        let mut cache = ImageCache::new();
+        cache
+            .map
+            .insert(scoped_key.clone(), ImageCacheEntry::Loaded(texture.clone()));
+        cx.set_global(cache);
+        let mut budget = ImageBudget::default();
+        budget.push_lease(ImageLease {
+            scope,
+            key: scoped_key.clone(),
+            _permit: ImagePermit::reserve(64 * 64 * 4 * 6).unwrap(),
+            owners: vec![ImageOwner::new(&img1, cx.drawing_id())],
+            texture: Some(texture.clone()),
+            let_go: Vec::new(),
+        });
+        cx.set_global(budget);
+        img1.set_texture(&mut cx, Some(texture.clone()));
+
+        // Simulate switching away from Room A via `release_tree`.
+        release_tree(&mut cx, &img1);
+        assert!(img1.borrow().unwrap().get_texture(0).is_none());
+        assert!(cx.get_global::<ImageBudget>().images.is_empty());
+        assert_eq!(cx.get_global::<ImageBudget>().warm.entries.len(), 1);
+
+        // Switching back to Room A: pass deliberately unparseable bytes to prove
+        // the warm GPU texture is rebound in O(1) with ZERO CPU decode / header parse / upload.
+        let invalid_bytes: Arc<[u8]> = Arc::from(b"not-a-png-proves-zero-decode".as_slice());
+        load_image(&img2, &mut cx, raw_key, invalid_bytes)
+            .expect("warm GPU texture hit must re-bind without decoding");
+        assert_eq!(img2.borrow().unwrap().get_texture(0).as_ref(), Some(&texture));
+        assert_eq!(cx.get_global::<ImageBudget>().images.len(), 1);
+        assert!(cx.get_global::<ImageBudget>().warm.entries.is_empty());
+
+        // Verify warm pool enforces its byte budget cap (64 MiB) via LRU eviction.
+        let mut pool = WarmTexturePool::default();
+        let big_cost = WARM_GPU_TEXTURE_MAX_BYTES / 2 + 1024;
+        let t1 = Texture::new_with_format(
+            &mut cx,
+            TextureFormat::VecBGRAu8_32 {
+                width: 1,
+                height: 1,
+                data: None,
+                updated: TextureUpdated::Empty,
+            },
+        );
+        let t2 = Texture::new_with_format(
+            &mut cx,
+            TextureFormat::VecBGRAu8_32 {
+                width: 1,
+                height: 1,
+                data: None,
+                updated: TextureUpdated::Empty,
+            },
+        );
+        assert!(pool.insert(
+            &mut cx,
+            PathBuf::from("warm-1"),
+            scope,
+            t1,
+            ImagePermit::reserve(big_cost).unwrap(),
+        ));
+        assert!(pool.insert(
+            &mut cx,
+            PathBuf::from("warm-2"),
+            scope,
+            t2,
+            ImagePermit::reserve(big_cost).unwrap(),
+        ));
+        assert_eq!(pool.entries.len(), 1, "older warm entry must be LRU-evicted over cap");
+        assert!(pool.entries.contains_key(Path::new("warm-2")));
+        assert!(pool.working_bytes <= WARM_GPU_TEXTURE_MAX_BYTES);
+        pool.evict_all(&mut cx);
+
+        release_image(&mut cx, &img2);
+        collect_images(&mut cx);
+    }
 }
 
-fn cached_texture_bytes(cx: &mut Cx) -> u64 {
+fn cached_texture_bytes_without_warm(cx: &mut Cx) -> u64 {
     if !cx.has_global::<ImageCache>() {
         return 0;
     }
@@ -1570,27 +2017,84 @@ fn cached_texture_bytes(cx: &mut Cx) -> u64 {
         .collect();
     textures
         .into_iter()
-        .map(|texture| {
-            let (width, height) = texture
-                .get_format(cx)
-                .vec_width_height()
-                .unwrap_or_default();
-            ImageCache::texture_bytes(width, height) as u64
-        })
+        .map(|texture| texture_gpu_bytes(cx, &texture))
         .sum()
 }
 
-/// Explicit hide/reuse detaches currently instantiated rows; stale pooled rows
-/// also lose their lease after their draw area expires in the frame collector.
-pub fn release_tree(cx: &mut Cx, root: &WidgetRef) {
-    let mut children = Vec::new();
-    root.children(&mut |_, child| children.push(child));
+fn cached_texture_bytes(cx: &mut Cx) -> u64 {
+    let warm_gpu = if cx.has_global::<ImageBudget>() {
+        cx.get_global::<ImageBudget>().warm.gpu_bytes
+    } else {
+        0
+    };
+    cached_texture_bytes_without_warm(cx).saturating_add(warm_gpu)
+}
+
+fn collect_tree_images(root: &WidgetRef, out: &mut Vec<ImageRef>) {
     let image = root.as_image();
     if image.borrow().is_some() {
-        release_image(cx, &image);
+        out.push(image);
     }
+    let mut children = Vec::new();
+    root.children(&mut |_, child| children.push(child));
     for child in children {
-        release_tree(cx, &child);
+        collect_tree_images(&child, out);
+    }
+}
+
+/// Explicit hide/reuse detaches currently instantiated rows; live decoded textures
+/// whose last owner is detached here (e.g. room switch) are parked in the bounded
+/// warm grace-window GPU pool so switching back re-binds in O(1) without re-decode.
+pub fn release_tree(cx: &mut Cx, root: &WidgetRef) {
+    let mut images = Vec::new();
+    collect_tree_images(root, &mut images);
+    if images.is_empty() {
+        return;
+    }
+    if cx.has_global::<ImageBudget>() {
+        let mut budget = std::mem::take(cx.get_global::<ImageBudget>());
+        refresh_textures(cx, &mut budget);
+        let mut touched_indices = Vec::new();
+        for image in &images {
+            if let Some(idx) = budget.detach_returning_index(image) {
+                touched_indices.push(idx);
+            }
+            image.set_texture(cx, None);
+        }
+        touched_indices.sort_unstable();
+        touched_indices.dedup();
+        let mut dirty = false;
+        for idx in touched_indices.into_iter().rev() {
+            if idx >= budget.images.len() {
+                continue;
+            }
+            let lease = &budget.images[idx];
+            if !lease.owners.is_empty() || is_lease_pending(cx, &lease.key) {
+                dirty = true;
+                continue;
+            }
+            let lease = budget.swap_remove_lease(idx);
+            image_cache::evict_image_from_cache(cx, &lease.key);
+            if let Some(texture) = lease.texture {
+                detach_let_go_holders(cx, &lease.let_go, &texture);
+                if !budget
+                    .warm
+                    .insert(cx, lease.key, lease.scope, texture, lease._permit)
+                {
+                    budget.evicted += 1;
+                }
+            } else {
+                budget.evicted += 1;
+            }
+        }
+        *cx.get_global::<ImageBudget>() = budget;
+        if dirty {
+            cx.global::<Sweep>().dirty = true;
+        }
+    } else {
+        for image in &images {
+            image.set_texture(cx, None);
+        }
     }
 }
 
@@ -1603,9 +2107,8 @@ pub fn process_completed_decodes(cx: &mut Cx, actions: &Actions) {
                 let retired = cx.has_global::<ImageBudget>()
                     && cx
                         .get_global::<ImageBudget>()
-                        .images
-                        .iter()
-                        .any(|image| &image.key == image_path && !image.scope.is_current());
+                        .index_of_key(image_path)
+                        .is_some_and(|idx| !cx.get_global::<ImageBudget>().images[idx].scope.is_current());
                 let result = if retired {
                     drop(result);
                     Err(ImageError::UnsupportedFormat)
@@ -1618,8 +2121,9 @@ pub fn process_completed_decodes(cx: &mut Cx, actions: &Actions) {
                 // texture. Recycled rows detach before their next binding.
                 if !retired && cx.has_global::<ImageBudget>()
                     && let Some(texture) = image_cache::load_image_from_cache(cx, image_path)
-                    && let Some(lease) = cx.get_global::<ImageBudget>().images.iter().find(|lease| &lease.key == image_path)
+                    && let Some(idx) = cx.get_global::<ImageBudget>().index_of_key(image_path)
                 {
+                    let lease = &cx.get_global::<ImageBudget>().images[idx];
                     let targets: Vec<_> = lease.owners.iter().filter(|owner| owner.avatar)
                         .filter_map(|owner| owner.widget.upgrade()).collect();
                     // Opt in before the next draw submits this upload, even

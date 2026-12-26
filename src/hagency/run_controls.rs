@@ -6,10 +6,12 @@ use makepad_widgets::Cx;
 use matrix_sdk::ruma::{OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId};
 use serde_json::Value;
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     ops::{Deref, DerefMut},
     sync::{
-        LazyLock, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicUsize, Ordering},
+        Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -92,29 +94,119 @@ struct Store {
 static ENTRY_COUNT: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_ENTRY_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// Immutable lock-free read projection published on every `STORE` mutation.
+#[derive(Default)]
+struct ReadSnapshot {
+    entries: Vec<Entry>,
+    /// `entry.key` -> index into `entries` (O(1), zero-alloc lookup).
+    by_key: HashMap<String, usize>,
+    /// `room_id` -> indices into `entries`.
+    by_room: HashMap<String, Vec<usize>>,
+    /// `room_id` -> `event_id` -> indices into `entries`.
+    by_event: HashMap<String, HashMap<String, Vec<usize>>>,
+    /// `room_id` -> `thread_root` (when `thread_root != event_id`) -> indices into `entries`.
+    by_thread_root: HashMap<String, HashMap<String, Vec<usize>>>,
+}
+
+impl ReadSnapshot {
+    fn from_store(store: &Store) -> Self {
+        let mut by_key = HashMap::with_capacity(store.entries.len());
+        let mut by_room: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_event: HashMap<String, HashMap<String, Vec<usize>>> = HashMap::new();
+        let mut by_thread_root: HashMap<String, HashMap<String, Vec<usize>>> = HashMap::new();
+        for (idx, entry) in store.entries.iter().enumerate() {
+            by_key.insert(entry.key.clone(), idx);
+            by_room
+                .entry(entry.card.room_id.clone())
+                .or_default()
+                .push(idx);
+            by_event
+                .entry(entry.card.room_id.clone())
+                .or_default()
+                .entry(entry.card.event_id.clone())
+                .or_default()
+                .push(idx);
+            if !entry.card.thread_root.is_empty() && entry.card.thread_root != entry.card.event_id {
+                by_thread_root
+                    .entry(entry.card.room_id.clone())
+                    .or_default()
+                    .entry(entry.card.thread_root.clone())
+                    .or_default()
+                    .push(idx);
+            }
+        }
+        Self {
+            entries: store.entries.clone(),
+            by_key,
+            by_room,
+            by_event,
+            by_thread_root,
+        }
+    }
+}
+
+static SNAPSHOT_VERSION: AtomicU64 = AtomicU64::new(0);
+static SNAPSHOT_LATEST: LazyLock<RwLock<Arc<ReadSnapshot>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(ReadSnapshot::default())));
+
+thread_local! {
+    static LOCAL_SNAPSHOT: RefCell<(u64, Arc<ReadSnapshot>)> =
+        RefCell::new((0, Arc::new(ReadSnapshot::default())));
+}
+
+fn publish_snapshot(store: &Store) {
+    let snapshot = Arc::new(ReadSnapshot::from_store(store));
+    *SNAPSHOT_LATEST.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+    SNAPSHOT_VERSION.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+fn with_snapshot<R>(f: impl FnOnce(&ReadSnapshot) -> R) -> R {
+    let version = SNAPSHOT_VERSION.load(Ordering::Acquire);
+    LOCAL_SNAPSHOT.with_borrow_mut(|(cached_ver, cached)| {
+        if *cached_ver != version {
+            *cached = Arc::clone(&*SNAPSHOT_LATEST.read().unwrap_or_else(|e| e.into_inner()));
+            *cached_ver = version;
+        }
+        f(cached)
+    })
+}
+
 struct TrackedStore(Mutex<Store>);
-struct StoreGuard<'a>(MutexGuard<'a, Store>);
+struct StoreGuard<'a> {
+    guard: MutexGuard<'a, Store>,
+    mutated: bool,
+}
 impl Deref for StoreGuard<'_> {
     type Target = Store;
-    fn deref(&self) -> &Store { &self.0 }
+    fn deref(&self) -> &Store { &self.guard }
 }
 impl DerefMut for StoreGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Store { &mut self.0 }
+    fn deref_mut(&mut self) -> &mut Store {
+        self.mutated = true;
+        &mut self.guard
+    }
 }
 impl Drop for StoreGuard<'_> {
     fn drop(&mut self) {
-        ENTRY_COUNT.store(self.0.entries.len(), Ordering::Release);
-        ACTIVE_ENTRY_COUNT.store(
-            self.0.entries.iter().filter(|e| e.card.state.active()).count(),
-            Ordering::Release,
-        );
+        if self.mutated {
+            ENTRY_COUNT.store(self.guard.entries.len(), Ordering::Release);
+            ACTIVE_ENTRY_COUNT.store(
+                self.guard.entries.iter().filter(|e| e.card.state.active()).count(),
+                Ordering::Release,
+            );
+            publish_snapshot(&self.guard);
+        }
     }
 }
 impl TrackedStore {
     fn lock(&self) -> Result<StoreGuard<'_>, PoisonError<StoreGuard<'_>>> {
         match self.0.lock() {
-            Ok(guard) => Ok(StoreGuard(guard)),
-            Err(poisoned) => Err(PoisonError::new(StoreGuard(poisoned.into_inner()))),
+            Ok(guard) => Ok(StoreGuard { guard, mutated: false }),
+            Err(poisoned) => Err(PoisonError::new(StoreGuard {
+                guard: poisoned.into_inner(),
+                mutated: false,
+            })),
         }
     }
 }
@@ -322,30 +414,101 @@ pub fn shown_for_event(
     if ENTRY_COUNT.load(Ordering::Acquire) == 0 {
         return Vec::new();
     }
-    let shows = |e: &Entry| {
-        e.card.room_id == room.as_str()
-            && (e.card.event_id == event || (include_thread && e.card.thread_root == event))
-    };
-    tell(&shows, rows_of);
-    let store = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut entries = Vec::new();
-    for entry in store.entries.iter().filter(|e| shows(e)) {
-        let mut shown = entry.clone();
-        shown.card.state = shown_state(entry);
-        if !shown.card.state.active() && entry.card.state.active()
-            && entry.sent_event.is_some() && !acknowledged(entry)
-        {
-            shown.hint = ended_unconfirmed().into();
+    let room_str = room.as_str();
+    let (has_match, active_events) = with_snapshot(|snap| {
+        let direct = snap.by_event.get(room_str).and_then(|m| m.get(event));
+        let threaded = if include_thread {
+            snap.by_thread_root.get(room_str).and_then(|m| m.get(event))
+        } else {
+            None
+        };
+        if direct.is_none() && threaded.is_none() {
+            return (false, Vec::new());
         }
-        if !shown.completed_without_instructions()
-            || shown.card.progress.as_ref().is_some_and(|p| !p.activity.is_empty())
-        {
-            entries.push(shown);
+        let mut active = Vec::new();
+        if ACTIVE_ENTRY_COUNT.load(Ordering::Acquire) != 0 {
+            for &idx in direct.into_iter().flatten().chain(threaded.into_iter().flatten()) {
+                let entry = &snap.entries[idx];
+                if entry.may_append
+                    && entry.card.state.active()
+                    && !active.iter().any(|ev: &String| ev == &entry.card.event_id)
+                {
+                    active.push(entry.card.event_id.clone());
+                }
+            }
+        }
+        (true, active)
+    });
+    if !has_match {
+        return Vec::new();
+    }
+    if !active_events.is_empty() {
+        let rows: HashMap<String, Vec<Value>> = active_events
+            .into_iter()
+            .map(|ev| {
+                let r = rows_of(ev.as_str());
+                (ev, r)
+            })
+            .collect();
+        let needs_write = with_snapshot(|snap| {
+            let direct = snap.by_event.get(room_str).and_then(|m| m.get(event));
+            let threaded = if include_thread {
+                snap.by_thread_root.get(room_str).and_then(|m| m.get(event))
+            } else {
+                None
+            };
+            direct
+                .into_iter()
+                .flatten()
+                .chain(threaded.into_iter().flatten())
+                .any(|&idx| {
+                    let entry = &snap.entries[idx];
+                    rows.get(&entry.card.event_id)
+                        .and_then(|r| told_end(entry, r))
+                        .is_some_and(|end| entry.told != Some(end))
+                })
+        });
+        if needs_write {
+            let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in store.entries.iter_mut().filter(|e| {
+                e.card.room_id == room_str
+                    && (e.card.event_id == event || (include_thread && e.card.thread_root == event))
+            }) {
+                if let Some(end) = rows.get(&entry.card.event_id).and_then(|r| told_end(entry, r)) {
+                    entry.told = Some(end);
+                }
+            }
         }
     }
-    entries.sort_by_key(|e| (!e.card.state.active(), e.completed_without_instructions()));
-    entries.truncate(3);
-    entries
+    with_snapshot(|snap| {
+        let direct = snap.by_event.get(room_str).and_then(|m| m.get(event));
+        let threaded = if include_thread {
+            snap.by_thread_root.get(room_str).and_then(|m| m.get(event))
+        } else {
+            None
+        };
+        let mut entries = Vec::new();
+        for &idx in direct.into_iter().flatten().chain(threaded.into_iter().flatten()) {
+            let entry = &snap.entries[idx];
+            let mut shown = entry.clone();
+            shown.card.state = shown_state(entry);
+            if !shown.card.state.active()
+                && entry.card.state.active()
+                && entry.sent_event.is_some()
+                && !acknowledged(entry)
+            {
+                shown.hint = ended_unconfirmed().into();
+            }
+            if !shown.completed_without_instructions()
+                || shown.card.progress.as_ref().is_some_and(|p| !p.activity.is_empty())
+            {
+                entries.push(shown);
+            }
+        }
+        entries.sort_by_key(|e| (!e.card.state.active(), e.completed_without_instructions()));
+        entries.truncate(3);
+        entries
+    })
 }
 /// Keep how the status says each run of the reader's own messages in `room`
 /// ended (`told_end`) while its card says it goes on, as the newest read
@@ -353,37 +516,46 @@ pub fn shown_for_event(
 /// a read of the room's status is merged, so that a card that is not on
 /// screen then keeps it too, also once no read lists its message any more.
 pub fn read_merged(room: &str) {
-    tell(
-        |e| e.card.room_id == room,
-        |event| crate::hagency::resend_offers::shown_rows(room, event),
-    );
-}
-/// Keep how the rows that `rows_of` gives for the message that started each
-/// run of the cards that `cards` picks say the run ended (`told_end`), for
-/// the runs of the reader's own messages whose cards say they go on
-/// (`Entry::told`). The rows are read without the store's lock: the store's
-/// lock is never held while another is taken.
-fn tell(cards: impl Fn(&Entry) -> bool, rows_of: impl Fn(&str) -> Vec<Value>) {
     if ACTIVE_ENTRY_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let events = {
-        let store = STORE.lock().unwrap_or_else(|e| e.into_inner());
-        store.entries.iter()
-            .filter(|e| cards(e) && e.may_append && e.card.state.active())
+    let events = with_snapshot(|snap| {
+        let Some(indices) = snap.by_room.get(room) else {
+            return std::collections::BTreeSet::new();
+        };
+        indices
+            .iter()
+            .map(|&idx| &snap.entries[idx])
+            .filter(|e| e.may_append && e.card.state.active())
             .map(|e| e.card.event_id.clone())
             .collect::<std::collections::BTreeSet<_>>()
-    };
+    });
     if events.is_empty() {
         return;
     }
-    let rows = events.into_iter().map(|event| {
-        let rows = rows_of(event.as_str());
-        (event, rows)
-    }).collect::<std::collections::HashMap<_, _>>();
+    let rows = events
+        .into_iter()
+        .map(|event| {
+            let rows = crate::hagency::resend_offers::shown_rows(room, event.as_str());
+            (event, rows)
+        })
+        .collect::<HashMap<_, _>>();
+    let needs_write = with_snapshot(|snap| {
+        snap.by_room.get(room).is_some_and(|indices| {
+            indices.iter().any(|&idx| {
+                let entry = &snap.entries[idx];
+                rows.get(&entry.card.event_id)
+                    .and_then(|r| told_end(entry, r))
+                    .is_some_and(|end| entry.told != Some(end))
+            })
+        })
+    });
+    if !needs_write {
+        return;
+    }
     let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    for entry in store.entries.iter_mut().filter(|e| cards(e)) {
-        if let Some(end) = rows.get(&entry.card.event_id).and_then(|rows| told_end(entry, rows)) {
+    for entry in store.entries.iter_mut().filter(|e| e.card.room_id == room) {
+        if let Some(end) = rows.get(&entry.card.event_id).and_then(|r| told_end(entry, r)) {
             entry.told = Some(end);
         }
     }
@@ -438,12 +610,22 @@ pub(crate) fn typing(room: &str, thread: &str) -> Vec<crate::home::agent_typing:
         return Vec::new();
     }
     use crate::home::agent_typing::{Run, in_scope};
-    STORE.lock().unwrap_or_else(|e| e.into_inner()).entries.iter()
-        .filter(|e| e.card.room_id == room && in_scope(room, thread, &e.card.thread_root, &e.card.event_id))
-        .map(|e| Run {
-            event: e.card.event_id.clone(), agent: e.agent.clone(),
-            name: e.name.clone(), active: shown_state(e).active(),
-        }).collect()
+    with_snapshot(|snap| {
+        let Some(indices) = snap.by_room.get(room) else {
+            return Vec::new();
+        };
+        indices
+            .iter()
+            .map(|&idx| &snap.entries[idx])
+            .filter(|e| in_scope(room, thread, &e.card.thread_root, &e.card.event_id))
+            .map(|e| Run {
+                event: e.card.event_id.clone(),
+                agent: e.agent.clone(),
+                name: e.name.clone(),
+                active: shown_state(e).active(),
+            })
+            .collect()
+    })
 }
 
 /// Whether this room's run for the message `event` ended because it was
@@ -455,13 +637,19 @@ pub fn stopped(room: &str, event: &str) -> bool {
     if ENTRY_COUNT.load(Ordering::Acquire) == 0 {
         return false;
     }
-    STORE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entries
-        .iter()
-        .any(|e| e.card.room_id == room && e.card.event_id == event
-            && matches!(e.card.state, RunState::Interrupted | RunState::Stopping))
+    with_snapshot(|snap| {
+        snap.by_event
+            .get(room)
+            .and_then(|events| events.get(event))
+            .is_some_and(|indices| {
+                indices.iter().any(|&idx| {
+                    matches!(
+                        snap.entries[idx].card.state,
+                        RunState::Interrupted | RunState::Stopping
+                    )
+                })
+            })
+    })
 }
 /// Run cards in the store for a test elsewhere, one for each room, message
 /// and state of `cards`, until the guard is dropped. The guard holds the
@@ -517,10 +705,21 @@ pub fn changed(key: &str) -> super::pending_questions::PendingQuestionsChanged {
     if ENTRY_COUNT.load(Ordering::Acquire) == 0 {
         return super::pending_questions::PendingQuestionsChanged(Default::default());
     }
-    let store = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    super::pending_questions::PendingQuestionsChanged(store.entries.iter().find(|e| e.key == key)
-        .map(|e| crate::hagency::CardChange::message(&e.card.room_id, &e.card.event_id, &e.card.thread_root))
-        .unwrap_or_default())
+    with_snapshot(|snap| {
+        super::pending_questions::PendingQuestionsChanged(
+            snap.by_key
+                .get(key)
+                .map(|&idx| {
+                    let e = &snap.entries[idx];
+                    crate::hagency::CardChange::message(
+                        &e.card.room_id,
+                        &e.card.event_id,
+                        &e.card.thread_root,
+                    )
+                })
+                .unwrap_or_default(),
+        )
+    })
 }
 
 pub fn draft(key: &str, value: String) {
@@ -1214,5 +1413,57 @@ mod tests {
             assert_eq!(e.draft, "also check the tests", "{runtime}");
             assert!(e.pending_drafts.is_empty());
         }
+    }
+
+    #[test]
+    fn lock_free_snapshot_reads_do_not_block_on_store_mutex_and_bench_100k() {
+        let room = matrix_sdk::ruma::room_id!("!bench-run:test");
+        let specs: Vec<(&str, String, RunState)> = (0..16)
+            .map(|i| (room.as_str(), format!("$run_{i}"), RunState::Running))
+            .collect();
+        let borrowed: Vec<(&str, &str, RunState)> = specs
+            .iter()
+            .map(|(r, e, s)| (*r, e.as_str(), *s))
+            .collect();
+        let guard = test_cards(&borrowed);
+
+        // Hold `STORE` write lock while calling all UI read APIs: would deadlock if any read locked `STORE`.
+        let _held = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(for_event(room, "$run_3", false).len(), 1);
+        assert!(for_event(room, "$miss", true).is_empty());
+        assert_eq!(typing(room.as_str(), "").len(), 16);
+        assert!(!stopped(room.as_str(), "$run_3"));
+        assert!(changed(&guard.keys[0]).0.room.is_some());
+
+        let start = std::time::Instant::now();
+        let mut hits = 0usize;
+        for i in 0..100_000usize {
+            if !for_event(room, if i % 10 == 0 { "$run_3" } else { "$miss" }, true).is_empty() {
+                hits += 1;
+            }
+        }
+        let lock_free_elapsed = start.elapsed();
+        assert_eq!(hits, 10_000);
+        drop(_held);
+
+        let baseline_start = std::time::Instant::now();
+        let mut baseline_hits = 0usize;
+        for i in 0..100_000usize {
+            let ev = if i % 10 == 0 { "$run_3" } else { "$miss" };
+            let store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+            let found = store
+                .entries
+                .iter()
+                .any(|e| e.card.room_id == room.as_str() && (e.card.event_id == ev || e.card.thread_root == ev));
+            if found {
+                baseline_hits += 1;
+            }
+        }
+        let baseline_elapsed = baseline_start.elapsed();
+        assert_eq!(baseline_hits, 10_000);
+        eprintln!(
+            "run_controls 100k lookups (16 active runs): before(Mutex+linear)={baseline_elapsed:?} after(lock-free+O(1))={lock_free_elapsed:?}"
+        );
+        drop(guard);
     }
 }

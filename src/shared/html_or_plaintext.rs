@@ -146,15 +146,15 @@ script_mod! {
         }
 
         quote_layout: Layout{ flow: Flow.Right{wrap: true, row_align: RowAlign.Center}, spacing: 0, padding: Inset{left: 15, top: 10.0, bottom: 10.0}, }
-        quote_walk: Walk{ margin: Inset{ top: 5, bottom: 5, left: 0 } }
+        quote_walk: Walk{ width: Fill, height: Fit, margin: Inset{ top: 5, bottom: 5, left: 0 } }
 
-        sep_walk: Walk{ margin: Inset{ top: 10, bottom: 10 } }
+        sep_walk: Walk{ width: Fill, height: 4., margin: Inset{ top: 10, bottom: 10 } }
 
         list_item_layout: Layout{ flow: Flow.Right{wrap: true, row_align: RowAlign.Center}, padding: Inset{left: 5.0, top: 1.0, bottom: 1.0}, }
         list_item_marker_pad: 8.0
-        list_item_walk: Walk{ margin: Inset{ left: 0, right: 0, top: 1, bottom: 3 } }
-        code_layout: Layout{ padding: Inset{top: 15.0, bottom: 15.0, left: 15, right: 5 } }
-        code_walk: Walk{ margin: Inset{ top: 10, bottom: 10, left: 0, right: 0 } }
+        list_item_walk: Walk{ width: Fill, height: Fit, margin: Inset{ left: 0, right: 0, top: 1, bottom: 3 } }
+        code_layout: Layout{ flow: Flow.Right{wrap: true}, padding: Inset{top: 15.0, bottom: 15.0, left: 15, right: 5 } }
+        code_walk: Walk{ width: Fill, height: Fit, margin: Inset{ top: 10, bottom: 10, left: 0, right: 0 } }
 
         heading_margin: Inset{ top: 1.0, bottom: 0.1 }
         paragraph_margin: Inset{ top: 0.33, bottom: 0.33 }
@@ -226,6 +226,35 @@ script_mod! {
             visible: false,
             width: Fill, height: Fit, // see above comment
             html := mod.widgets.MessageHtml {}
+        }
+    }
+
+    // Lightweight plaintext-only variant of `HtmlOrPlaintext` used by `Plain*`
+    // message fast-path templates: omits `html_view` / `MessageHtml` (and its
+    // TextFlow, link pills, diagrams, and 5 rich font styles) while exposing the
+    // exact same `HtmlOrPlaintext` widget API, selection, and typography.
+    mod.widgets.PlaintextOnly = #(HtmlOrPlaintext::register_widget(vm)) {
+        width: Fill, height: Fit,
+        flow: Overlay
+
+        plaintext_view := View {
+            visible: true,
+            width: Fill, height: Fit,
+            flow: Overlay
+            pt_label := Label {
+                width: Fill, height: Fit,
+                flow: Flow.Right{wrap: true},
+                padding: 0,
+                draw_text +: {
+                    color: (MESSAGE_TEXT_COLOR),
+                    text_style: mod.widgets.MESSAGE_TEXT_STYLE { font_size: (MESSAGE_FONT_SIZE) },
+                }
+            }
+            selection_view := View {
+                visible: false
+                width: Fill height: Fit
+                text := mod.widgets.MessagePlaintext {}
+            }
         }
     }
 }
@@ -871,11 +900,16 @@ impl Widget for ChatDiagram {
         if article_makepad::content::unhex(language).as_deref() != Some("mermaid") { return; }
         let Some(source) = article_makepad::content::unhex(source) else { return };
         self.plain = source;
-        if let Some(image) = super::chat_mermaid::preview(&self.plain)
-            && self.image.load_png_from_data(cx, &image.png, 0).is_ok()
-        {
-            self.dimensions = Some((image.width as f64, image.height as f64));
+        if let Some(raster) = super::chat_mermaid::raster_cached_or_blocking(&self.plain) {
+            let texture = super::chat_mermaid::upload_texture(cx, &raster);
+            makepad_widgets::image_cache::ImageCacheImpl::set_texture(
+                &mut self.image,
+                Some(texture),
+                0,
+            );
+            self.dimensions = Some((raster.preview.width as f64, raster.preview.height as f64));
         } else {
+            makepad_widgets::image_cache::ImageCacheImpl::set_texture(&mut self.image, None, 0);
             self.fallback.set_text(cx, &self.plain);
         }
     }
@@ -945,7 +979,7 @@ impl Widget for ChatDiagram {
     }
 }
 
-#[derive(ScriptHook, Script, Widget)]
+#[derive(Script, Widget)]
 pub struct HtmlOrPlaintext {
     #[source] source: ScriptObjectRef,
     #[deref] view: View,
@@ -953,6 +987,14 @@ pub struct HtmlOrPlaintext {
     #[live] selectable: bool,
     #[rust] mouse_selection: Option<MessageSelection>,
     #[rust] scanned_doc: std::rc::Weak<makepad_html::HtmlDoc>,
+}
+
+impl ScriptHook for HtmlOrPlaintext {
+    fn on_after_reload(&mut self, vm: &mut ScriptVm) {
+        vm.with_cx_mut(|cx| {
+            self.reset_for_recycle(cx);
+        });
+    }
 }
 
 struct MessageSelection {
@@ -1042,7 +1084,7 @@ impl Widget for HtmlOrPlaintext {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        if self.view(cx, ids!(html_view)).visible() {
+        if self.html_view_visible(cx) {
             if let Some(mut html) = self.html(cx, ids!(html_view.html)).borrow_mut() {
                 if super::chat_mermaid::promote_once(&mut self.scanned_doc, &mut html.doc).is_some_and(|n| n > 0) {
                     html.text_flow.clear_items();
@@ -1066,6 +1108,12 @@ impl Widget for HtmlOrPlaintext {
 }
 
 impl HtmlOrPlaintext {
+    #[inline]
+    fn html_view_visible(&self, cx: &mut Cx) -> bool {
+        let view = self.view(cx, ids!(html_view));
+        !view.is_empty() && view.visible()
+    }
+
     fn update_mouse_selection(&mut self, cx: &mut Cx, position: DVec2) {
         let Some(mut selection) = self.mouse_selection.take() else { return };
         let moved = (position - selection.origin).length() >= 4.0;
@@ -1087,34 +1135,94 @@ impl HtmlOrPlaintext {
         self.mouse_selection = Some(selection);
     }
 
+    /// Resets all transient text, HTML/TextFlow layout stacks, selection, and
+    /// visibility flags so a recycled widget never leaks list indentation,
+    /// cached areas, or stale content from a previous message.
+    pub fn reset_for_recycle(&mut self, cx: &mut Cx) {
+        self.mouse_selection = None;
+        self.scanned_doc = std::rc::Weak::new();
+
+        let pt_label = self.label(cx, ids!(plaintext_view.pt_label));
+        pt_label.set_text(cx, "");
+        pt_label.set_visible(cx, !self.selectable);
+
+        let selection_text = self.widget(cx, ids!(plaintext_view.selection_view.text));
+        if let Some(mut pt) = selection_text.borrow_mut::<MessagePlaintext>() {
+            pt.flow.clear_selection();
+            pt.flow.clear_stacks();
+            pt.flow.clear_items();
+            pt.text.as_mut_empty();
+        }
+
+        let html_view = self.view(cx, ids!(html_view));
+        if !html_view.is_empty() {
+            let mut html_ref = self.html(cx, ids!(html_view.html));
+            if let Some(mut html) = html_ref.borrow_mut() {
+                html.text_flow.clear_selection();
+                html.text_flow.clear_stacks();
+                html.text_flow.clear_items();
+            }
+            html_ref.set_text(cx, "");
+            html_view.set_visible(cx, false);
+        }
+
+        self.view(cx, ids!(plaintext_view)).set_visible(cx, true);
+        self.view(cx, ids!(plaintext_view.selection_view)).set_visible(cx, self.selectable);
+    }
+
     /// Sets the plaintext content and makes it visible, hiding the rich HTML content.
     pub fn show_plaintext<T: AsRef<str>>(&mut self, cx: &mut Cx, text: T) {
-        if self.view(cx, ids!(html_view)).visible()
-            || self.label(cx, ids!(plaintext_view.pt_label)).text() != text.as_ref()
-        {
+        let text_str = text.as_ref();
+        let was_html = self.html_view_visible(cx);
+        let pt_label = self.label(cx, ids!(plaintext_view.pt_label));
+        if was_html || pt_label.text() != text_str {
             self.clear_selection(cx);
+            if was_html {
+                self.scanned_doc = std::rc::Weak::new();
+                let html = self.html(cx, ids!(html_view.html));
+                if let Some(mut inner) = html.borrow_mut() {
+                    inner.text_flow.clear_selection();
+                    inner.text_flow.clear_stacks();
+                }
+            }
         }
-        self.view(cx, ids!(html_view)).set_visible(cx, false);
+        let html_view = self.view(cx, ids!(html_view));
+        if !html_view.is_empty() {
+            html_view.set_visible(cx, false);
+        }
         self.view(cx, ids!(plaintext_view)).set_visible(cx, true);
-        self.label(cx, ids!(plaintext_view.pt_label)).set_text(cx, text.as_ref());
-        self.label(cx, ids!(plaintext_view.pt_label)).set_visible(cx, !self.selectable);
+        pt_label.set_text(cx, text_str);
+        pt_label.set_visible(cx, !self.selectable);
         self.view(cx, ids!(plaintext_view.selection_view)).set_visible(cx, self.selectable);
-        self.widget(cx, ids!(plaintext_view.selection_view.text)).set_text(cx, text.as_ref());
+        self.widget(cx, ids!(plaintext_view.selection_view.text)).set_text(cx, text_str);
     }
 
     /// Sets the HTML content, making the HTML visible and the plaintext invisible.
     pub fn show_html<T: AsRef<str>>(&mut self, cx: &mut Cx, html_body: T) {
-        if self.view(cx, ids!(plaintext_view)).visible()
-            || self.html(cx, ids!(html_view.html)).text() != html_body.as_ref()
-        {
-            self.clear_selection(cx);
+        let html_str = html_body.as_ref();
+        let html_view = self.view(cx, ids!(html_view));
+        if html_view.is_empty() {
+            self.show_plaintext(cx, html_str);
+            return;
         }
+        let was_plaintext = self.view(cx, ids!(plaintext_view)).visible();
         let mut html = self.html(cx, ids!(html_view.html));
+        let body_changed = html
+            .borrow()
+            .is_none_or(|inner| inner.body.as_ref() != html_str);
+        if was_plaintext || body_changed {
+            self.clear_selection(cx);
+            self.scanned_doc = std::rc::Weak::new();
+        }
         if let Some(mut inner) = html.borrow_mut() {
             inner.text_flow.selectable = self.selectable;
+            if was_plaintext || body_changed {
+                inner.text_flow.clear_selection();
+                inner.text_flow.clear_stacks();
+            }
         }
-        html.set_text(cx, html_body.as_ref());
-        self.view(cx, ids!(html_view)).set_visible(cx, true);
+        html.set_text(cx, html_str);
+        html_view.set_visible(cx, true);
         self.view(cx, ids!(plaintext_view)).set_visible(cx, false);
     }
 
@@ -1183,6 +1291,13 @@ impl HtmlOrPlaintextRef {
 
     pub fn clear_selection(&self, cx: &mut Cx) {
         if let Some(mut inner) = self.borrow_mut() { inner.clear_selection(cx); }
+    }
+
+    /// See [`HtmlOrPlaintext::reset_for_recycle()`].
+    pub fn reset_for_recycle(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.reset_for_recycle(cx);
+        }
     }
     /// See [`HtmlOrPlaintext::show_plaintext()`].
     pub fn show_plaintext<T: AsRef<str>>(&self, cx: &mut Cx, text: T) {
@@ -1301,5 +1416,120 @@ mod tests {
             assert_eq!(node.name, "verify-plaintext-a11y-12345");
             assert!(!inner.is_interactive());
         });
+    }
+
+    #[test]
+    fn html_list_to_plaintext_to_html_list_recycling_resets_state_without_whitespace_leak() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (template_value, baseline, mut recycled) = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, {
+                mod.widgets.HtmlOrPlaintext { selectable: true }
+            });
+            let template_obj = value.as_object().expect("HtmlOrPlaintext template object");
+            let template_ref = vm.new_object_ref(template_obj);
+            let baseline = WidgetRef::script_from_value(vm, value);
+            let recycled = WidgetRef::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "script errors: {errors:?}");
+            (template_ref, baseline, recycled)
+        });
+
+        let draw_widget = |cx: &mut Cx, widget: &WidgetRef, width: f64| -> Rect {
+            let size = dvec2(width, 800.0);
+            cx.redraw_all();
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, size);
+            let mut list = DrawList2d::new(cx);
+            let event = std::mem::take(&mut cx.new_draw_event);
+            {
+                let mut draw = CxDraw::new(cx, &event);
+                let mut cx2d = Cx2d::new(&mut draw);
+                cx2d.begin_pass(&pass, None);
+                list.begin_always(&mut cx2d);
+                cx2d.begin_root_turtle(size, Layout::flow_down());
+                widget.draw_walk_all(
+                    &mut cx2d,
+                    &mut Scope::empty(),
+                    Walk::new(Size::Fixed(width), Size::fit()),
+                );
+                cx2d.end_pass_sized_turtle();
+                list.end(&mut cx2d);
+                cx2d.end_pass(&pass);
+            }
+            widget.area().rect(cx)
+        };
+
+        let list_html = "<ul><li>First bullet item</li><li>Second bullet item</li><li>Third bullet item</li></ul>";
+
+        // Measure fresh baseline height for the HTML <ul><li> list.
+        baseline.as_html_or_plaintext().show_html(&mut cx, list_html);
+        let baseline_rect = draw_widget(&mut cx, &baseline, 420.0);
+        assert!(
+            baseline_rect.size.y > 20.0 && baseline_rect.size.y < 200.0,
+            "baseline list height should be compact, got {:?}",
+            baseline_rect
+        );
+
+        // Cycle 1: render HTML <ul><li> on the recycled widget and seed selection state.
+        recycled.as_html_or_plaintext().show_html(&mut cx, list_html);
+        let first_rect = draw_widget(&mut cx, &recycled, 420.0);
+        assert!((first_rect.size.y - baseline_rect.size.y).abs() <= 1.0);
+        if let Some(mut html) = recycled.html(&cx, ids!(html_view.html)).borrow_mut() {
+            html.text_flow.set_selection(0, 5);
+            assert!(html.text_flow.has_selection());
+        }
+
+        // Simulate PortalList reuse_items=true reload cycle -> plaintext message.
+        cx.with_vm(|vm| {
+            let template_val: ScriptValue = template_value.as_object().into();
+            recycled.script_apply(vm, &Apply::Reload, &mut Scope::empty(), template_val);
+        });
+        assert!(!recycled.view(&cx, ids!(html_view)).visible());
+        assert!(recycled.view(&cx, ids!(plaintext_view)).visible());
+        assert!(recycled.view(&cx, ids!(plaintext_view.selection_view)).visible());
+        assert!(recycled.as_html_or_plaintext().selected_text(&mut cx).is_empty());
+
+        recycled
+            .as_html_or_plaintext()
+            .show_plaintext(&mut cx, "Plain text message between HTML lists");
+        let plain_rect = draw_widget(&mut cx, &recycled, 420.0);
+        assert!(
+            plain_rect.size.y > 10.0 && plain_rect.size.y < baseline_rect.size.y,
+            "plain text height should be single-line compact, got {:?}",
+            plain_rect
+        );
+
+        // Simulate another PortalList reload cycle -> back to HTML <ul><li> list.
+        cx.with_vm(|vm| {
+            let template_val: ScriptValue = template_value.as_object().into();
+            recycled.script_apply(vm, &Apply::Reload, &mut Scope::empty(), template_val);
+        });
+        recycled.as_html_or_plaintext().show_html(&mut cx, list_html);
+        let after_reload_rect = draw_widget(&mut cx, &recycled, 420.0);
+        assert!(
+            (after_reload_rect.size.y - baseline_rect.size.y).abs() <= 1.0,
+            "HTML <ul><li> height leaked whitespace after Reload recycling: baseline={:?}, after_reload={:?}",
+            baseline_rect,
+            after_reload_rect
+        );
+
+        // Also test direct in-place transition (HTML -> plaintext -> HTML) without Reload.
+        recycled
+            .as_html_or_plaintext()
+            .show_plaintext(&mut cx, "In-place plain text");
+        let _ = draw_widget(&mut cx, &recycled, 420.0);
+        recycled.as_html_or_plaintext().show_html(&mut cx, list_html);
+        let after_inplace_rect = draw_widget(&mut cx, &recycled, 420.0);
+        assert!(
+            (after_inplace_rect.size.y - baseline_rect.size.y).abs() <= 1.0,
+            "HTML <ul><li> height leaked whitespace after in-place reuse: baseline={:?}, after_inplace={:?}",
+            baseline_rect,
+            after_inplace_rect
+        );
     }
 }

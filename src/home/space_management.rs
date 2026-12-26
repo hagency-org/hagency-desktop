@@ -94,7 +94,6 @@ pub(super) struct FreshState {
     name: RoomNameId,
     topic: String,
     pub(super) levels: matrix_sdk::ruma::events::room::power_levels::RoomPowerLevels,
-    children: HashSet<OwnedRoomId>,
 }
 
 #[derive(Clone, Copy)]
@@ -102,6 +101,7 @@ struct TargetedState {
     name_topic: bool,
     viewer_member: bool,
     service_member: bool,
+    prefer_local: bool,
 }
 
 impl TargetedState {
@@ -109,21 +109,25 @@ impl TargetedState {
         name_topic: false,
         viewer_member: false,
         service_member: false,
+        prefer_local: false,
     };
     const ENCRYPT: Self = Self {
         name_topic: false,
         viewer_member: true,
         service_member: false,
+        prefer_local: false,
     };
     const SERVICE_ACCESS: Self = Self {
         name_topic: false,
         viewer_member: true,
         service_member: true,
+        prefer_local: false,
     };
     const SPACE_SUMMARY: Self = Self {
         name_topic: true,
         viewer_member: false,
         service_member: false,
+        prefer_local: true,
     };
 }
 
@@ -162,20 +166,93 @@ fn room_create_needs_sender(content: &serde_json::Value) -> bool {
     .is_some_and(|rules| rules.authorization.use_room_create_sender)
 }
 
-async fn fetch_room_create(client: &Client, room: &Room) -> Result<serde_json::Value> {
+async fn local_room_create_event(room: &Room) -> Option<serde_json::Value> {
     use matrix_sdk::{
         deserialized_responses::SyncOrStrippedState,
-        ruma::{
-            api::{
-                client::state::get_state_event_for_key::{self, v3::StateEventFormat},
-                error::ErrorKind,
-            },
-            events::{SyncStateEvent, room::create::RoomCreateEventContent},
+        ruma::events::{SyncStateEvent, room::create::RoomCreateEventContent},
+    };
+    let local = room
+        .get_state_event_static::<RoomCreateEventContent>()
+        .await
+        .ok()
+        .flatten()?;
+    let parsed = local.deserialize().ok()?;
+    let (sender, content) = match parsed {
+        SyncOrStrippedState::Sync(SyncStateEvent::Original(ev)) => {
+            (ev.sender, serde_json::to_value(ev.content).ok()?)
+        }
+        SyncOrStrippedState::Stripped(ev) => (ev.sender, serde_json::to_value(ev.content).ok()?),
+        SyncOrStrippedState::Sync(SyncStateEvent::Redacted(_)) => return None,
+    };
+    Some(serde_json::json!({
+        "type": "m.room.create",
+        "state_key": "",
+        "sender": sender.as_str(),
+        "content": content,
+    }))
+}
+
+async fn local_power_levels_content(room: &Room) -> Option<serde_json::Value> {
+    use matrix_sdk::{
+        deserialized_responses::SyncOrStrippedState,
+        ruma::events::{SyncStateEvent, room::power_levels::RoomPowerLevelsEventContent},
+    };
+    let local = room
+        .get_state_event_static::<RoomPowerLevelsEventContent>()
+        .await
+        .ok()
+        .flatten()?;
+    let content = match local.deserialize().ok()? {
+        SyncOrStrippedState::Sync(SyncStateEvent::Original(ev)) => ev.content,
+        SyncOrStrippedState::Stripped(ev) => ev.content,
+        SyncOrStrippedState::Sync(SyncStateEvent::Redacted(_)) => return None,
+    };
+    serde_json::to_value(content).ok()
+}
+
+/// Fetches only the single `m.room.create` event via a filtered forward `/messages` query
+/// (`limit=1`, `types=["m.room.create"]`) so v11/v12 rooms on older homeservers that ignore
+/// `?format=event` can recover `sender` without ever downloading a full-room `/state` dump.
+async fn fetch_room_create_via_messages(
+    client: &Client,
+    room_id: &RoomId,
+) -> Result<Option<serde_json::Value>> {
+    use matrix_sdk::ruma::{
+        api::{
+            Direction,
+            client::{filter::RoomEventFilter, message::get_message_events},
         },
+        uint,
+    };
+    matrix_context::ensure_current(client)?;
+    let mut request = get_message_events::v3::Request::new(room_id.to_owned(), Direction::Forward);
+    request.limit = uint!(1);
+    let mut filter = RoomEventFilter::default();
+    filter.types = Some(vec!["m.room.create".to_owned()]);
+    request.filter = filter;
+    let Ok(response) = client.send(request).await else {
+        return Ok(None);
+    };
+    matrix_context::ensure_current(client)?;
+    for raw in response.chunk {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw.json().get())
+            && value.get("type").and_then(serde_json::Value::as_str) == Some("m.room.create")
+            && value.get("content").is_some_and(serde_json::Value::is_object)
+        {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
+async fn fetch_room_create_by_id(client: &Client, room_id: &RoomId) -> Result<serde_json::Value> {
+    use matrix_sdk::ruma::api::{
+        client::state::get_state_event_for_key::{self, v3::StateEventFormat},
+        error::ErrorKind,
     };
     matrix_context::ensure_current(client)?;
     let mut request = get_state_event_for_key::v3::Request::new(
-        room.room_id().to_owned(),
+        room_id.to_owned(),
         StateEventType::RoomCreate,
         String::new(),
     );
@@ -189,7 +266,7 @@ async fn fetch_room_create(client: &Client, room: &Room) -> Result<serde_json::V
         {
             matrix_context::ensure_current(client)?;
             let fallback = get_state_event_for_key::v3::Request::new(
-                room.room_id().to_owned(),
+                room_id.to_owned(),
                 StateEventType::RoomCreate,
                 String::new(),
             );
@@ -215,27 +292,46 @@ async fn fetch_room_create(client: &Client, room: &Room) -> Result<serde_json::V
         return Ok(raw_value);
     }
     // Older homeservers ignore `format` and return only the `content` object.
-    // `m.room.create` is immutable, so recover `sender` from local SDK state when available.
-    let mut event = serde_json::json!({
+    // For v11/v12 rooms that need `sender`, fetch only the single `m.room.create` event
+    // via filtered `/messages` (limit=1) rather than downloading a full-room `/state` dump.
+    if room_create_needs_sender(&raw_value)
+        && let Some(full) = fetch_room_create_via_messages(client, room_id).await?
+    {
+        return Ok(full);
+    }
+    Ok(serde_json::json!({
         "type": "m.room.create",
         "state_key": "",
         "content": raw_value,
-    });
-    if let Ok(Some(local)) = room
-        .get_state_event_static::<RoomCreateEventContent>()
-        .await
-        && let Ok(parsed) = local.deserialize()
-    {
-        let sender = match parsed {
-            SyncOrStrippedState::Sync(SyncStateEvent::Original(ev)) => Some(ev.sender),
-            SyncOrStrippedState::Sync(SyncStateEvent::Redacted(ev)) => Some(ev.sender),
-            SyncOrStrippedState::Stripped(ev) => Some(ev.sender),
-        };
-        if let Some(sender) = sender {
-            event["sender"] = serde_json::Value::String(sender.to_string());
-        }
+    }))
+}
+
+async fn fetch_room_create(client: &Client, room: &Room) -> Result<serde_json::Value> {
+    // `m.room.create` is immutable in Matrix: reuse the synced local SDK state when present.
+    if let Some(local) = local_room_create_event(room).await {
+        return Ok(local);
     }
-    Ok(event)
+    fetch_room_create_by_id(client, room.room_id()).await
+}
+
+/// Authoritative single-request state snapshot used exclusively by one-time
+/// project-room creation/recovery adoption (`project_service::ensure_invited`),
+/// which requires `m.room.create` (`sender`), membership, encryption, and power
+/// levels from a single atomic `/state` snapshot before the newly created room
+/// is necessarily present in local Sliding Sync state. Hot UI/sync paths use
+/// [`targeted_state`] and [`space_children`] instead.
+async fn state_events(client: &Client, room: &RoomId) -> Result<Vec<serde_json::Value>> {
+    use matrix_sdk::ruma::api::client::state::get_state_events;
+    matrix_context::ensure_current(client)?;
+    let response = client
+        .send(get_state_events::v3::Request::new(room.to_owned()))
+        .await?;
+    matrix_context::ensure_current(client)?;
+    Ok(response
+        .room_state
+        .iter()
+        .map(|raw| serde_json::from_str(raw.json().get()))
+        .collect::<serde_json::Result<_>>()?)
 }
 
 async fn targeted_state(
@@ -252,30 +348,58 @@ async fn targeted_state(
         .flatten();
 
     let create_fut = fetch_room_create(client, room);
-    let power_fut = state_event_content(client, room_id, StateEventType::RoomPowerLevels, "");
-    let name_fut = async {
-        if opts.name_topic {
-            state_event_content(client, room_id, StateEventType::RoomName, "").await
-        } else {
-            Ok(None)
+    let power_fut = async {
+        if opts.prefer_local
+            && let Some(local) = local_power_levels_content(room).await
+        {
+            return Ok(Some(local));
         }
+        state_event_content(client, room_id, StateEventType::RoomPowerLevels, "").await
+    };
+    let name_fut = async {
+        if !opts.name_topic {
+            return Ok(None);
+        }
+        if opts.prefer_local
+            && let Some(name) = room.name()
+        {
+            return Ok(Some(serde_json::json!({ "name": name })));
+        }
+        state_event_content(client, room_id, StateEventType::RoomName, "").await
     };
     let topic_fut = async {
-        if opts.name_topic {
-            state_event_content(client, room_id, StateEventType::RoomTopic, "").await
-        } else {
-            Ok(None)
+        if !opts.name_topic {
+            return Ok(None);
         }
+        if opts.prefer_local
+            && let Some(topic) = room.topic()
+        {
+            return Ok(Some(serde_json::json!({ "topic": topic })));
+        }
+        state_event_content(client, room_id, StateEventType::RoomTopic, "").await
     };
     let viewer_fut = async {
-        if opts.viewer_member {
-            state_event_content(client, room_id, StateEventType::RoomMember, viewer.as_str()).await
-        } else {
-            Ok(None)
+        if !opts.viewer_member {
+            return Ok(None);
         }
+        if opts.prefer_local
+            && let Ok(Some(member)) = room.get_member_no_sync(viewer).await
+        {
+            return Ok(Some(serde_json::json!({
+                "membership": member.membership().as_str()
+            })));
+        }
+        state_event_content(client, room_id, StateEventType::RoomMember, viewer.as_str()).await
     };
     let service_fut = async {
         if let Some(ref service_id) = service {
+            if opts.prefer_local
+                && let Ok(Some(member)) = room.get_member_no_sync(service_id).await
+            {
+                return Ok(Some(serde_json::json!({
+                    "membership": member.membership().as_str()
+                })));
+            }
             state_event_content(
                 client,
                 room_id,
@@ -296,13 +420,6 @@ async fn targeted_state(
         viewer_fut,
         service_fut,
     )?;
-
-    // Rare fallback: a v11/v12 room whose create event is not yet in the local SDK store
-    // on an older homeserver that ignored `?format=event`.
-    if create.get("sender").is_none() && room_create_needs_sender(&create["content"]) {
-        let events = state_events(client, room_id).await?;
-        return parse_state(room_id, &events, viewer);
-    }
 
     let mut events = Vec::with_capacity(6);
     events.push(create);
@@ -349,7 +466,7 @@ async fn space_children(client: &Client, room: &Room) -> Result<HashSet<OwnedRoo
         deserialized_responses::SyncOrStrippedState,
         ruma::{
             api::client::space::get_hierarchy,
-            events::{SyncStateEvent, room::create::RoomCreateEventContent},
+            events::SyncStateEvent,
             uint,
         },
     };
@@ -384,47 +501,27 @@ async fn space_children(client: &Client, room: &Room) -> Result<HashSet<OwnedRoo
         }
     }
     matrix_context::ensure_current(client)?;
-    // Fallback when `/hierarchy` is unavailable: use synced local `m.space.child`
-    // state if the room is already in the SDK store, otherwise fall back to `/state`.
-    if room
-        .get_state_event_static::<RoomCreateEventContent>()
-        .await
-        .ok()
-        .flatten()
-        .is_some()
-        && let Ok(local_events) = room
-            .get_state_events_static::<SpaceChildEventContent>()
-            .await
-    {
-        let children = local_events
-            .into_iter()
-            .filter_map(|raw| match raw.deserialize().ok()? {
-                SyncOrStrippedState::Sync(SyncStateEvent::Original(ev))
-                    if !ev.content.via.is_empty() =>
-                {
-                    Some(ev.state_key)
-                }
-                _ => None,
-            })
-            .collect();
-        return Ok(children);
-    }
-    let events = state_events(client, room.room_id()).await?;
-    Ok(parse_state(room.room_id(), &events, room.own_user_id())?.children)
+    // Fallback when `/hierarchy` is unavailable: read synced local `m.space.child`
+    // state directly from the SDK store without ever downloading a full-room `/state` dump.
+    let local_events = room
+        .get_state_events_static::<SpaceChildEventContent>()
+        .await?;
+    let children = local_events
+        .into_iter()
+        .filter_map(|raw| match raw.deserialize().ok()? {
+            SyncOrStrippedState::Sync(SyncStateEvent::Original(ev))
+                if !ev.content.via.is_empty() =>
+            {
+                Some(ev.state_key)
+            }
+            _ => None,
+        })
+        .collect();
+    Ok(children)
 }
 
 pub(super) async fn fresh_state(client: &Client, room: &Room) -> Result<FreshState> {
     targeted_state(client, room, TargetedState::SERVICE_ACCESS).await
-}
-
-async fn state_events(client: &Client, room: &RoomId) -> Result<Vec<serde_json::Value>> {
-    use matrix_sdk::ruma::api::client::state::get_state_events;
-    matrix_context::ensure_current(client)?;
-    let response = client.send(get_state_events::v3::Request::new(room.to_owned())).await?;
-    matrix_context::ensure_current(client)?;
-    Ok(response.room_state.iter()
-        .map(|raw| serde_json::from_str(raw.json().get()))
-        .collect::<serde_json::Result<_>>()?)
 }
 
 pub(super) fn parse_state(
@@ -476,20 +573,6 @@ pub(super) fn parse_state(
         .and_then(|e| e["content"]["topic"].as_str())
         .unwrap_or_default()
         .to_owned();
-    let children = events
-        .iter()
-        .filter(|e| {
-            e["type"] == "m.space.child"
-                && e["content"]["via"]
-                    .as_array()
-                    .is_some_and(|v| !v.is_empty())
-        })
-        .filter_map(|e| {
-            e["state_key"]
-                .as_str()
-                .and_then(|id| OwnedRoomId::try_from(id).ok())
-        })
-        .collect();
     let membership = |id: &matrix_sdk::ruma::UserId| events.iter()
         .find(|e| e["type"] == "m.room.member" && e["state_key"] == id.as_str())
         .and_then(|e| e["content"]["membership"].as_str()).unwrap_or("").to_owned();
@@ -506,7 +589,6 @@ pub(super) fn parse_state(
         ),
         topic,
         levels,
-        children,
     })
 }
 
@@ -3252,12 +3334,19 @@ mod tests {
         );
     }
 
+    static TEST_CLIENT_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+
     #[tokio::test]
     async fn targeted_state_avoids_full_room_state_fetch_over_http() {
         use wiremock::{
             Mock, MockServer, ResponseTemplate,
             matchers::{method, path_regex},
         };
+        let _client_guard = TEST_CLIENT_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
         struct ResetClient;
         impl Drop for ResetClient {
             fn drop(&mut self) {
@@ -3439,6 +3528,111 @@ mod tests {
         assert!(
             !paths.iter().any(|p| p.ends_with("/state")),
             "must never call full-room /state: {paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn space_summary_uses_local_sdk_state_with_zero_http_and_space_children_falls_back_locally() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path_regex},
+        };
+        let _client_guard = TEST_CLIENT_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        struct ResetClient;
+        impl Drop for ResetClient {
+            fn drop(&mut self) {
+                crate::sliding_sync::test_set_current_client(None);
+            }
+        }
+        let _reset = ResetClient;
+        let server = MockServer::start().await;
+        let client = Client::builder()
+            .homeserver_url(server.uri())
+            .server_versions([matrix_sdk::ruma::api::MatrixVersion::V1_11])
+            .build()
+            .await
+            .unwrap();
+        let owner = "@alice:example.org";
+        let space_id: OwnedRoomId = "!localspace:example.org".try_into().unwrap();
+        let child_id: OwnedRoomId = "!localchild:example.org".try_into().unwrap();
+        client
+            .matrix_auth()
+            .restore_session(
+                serde_json::from_value(serde_json::json!({
+                    "access_token": "fixture",
+                    "user_id": owner,
+                    "device_id": "LOCALSTATE"
+                }))
+                .unwrap(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        Mock::given(method("GET"))
+            .and(path_regex(".*/sync$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "next_batch": "b1",
+                "rooms": {
+                    "join": {
+                        "!localspace:example.org": {
+                            "state": {"events": [
+                                {"type":"m.room.create","state_key":"","sender":owner,"event_id":"$c1","origin_server_ts":1,"content":{"room_version":"12","type":"m.space"}},
+                                {"type":"m.room.power_levels","state_key":"","sender":owner,"event_id":"$p1","origin_server_ts":2,"content":{"state_default":50,"users":{(owner):100}}},
+                                {"type":"m.room.name","state_key":"","sender":owner,"event_id":"$n1","origin_server_ts":3,"content":{"name":"Local Space"}},
+                                {"type":"m.room.topic","state_key":"","sender":owner,"event_id":"$t1","origin_server_ts":4,"content":{"topic":"Fast local topic"}},
+                                {"type":"m.space.child","state_key":"!localchild:example.org","sender":owner,"event_id":"$ch1","origin_server_ts":5,"content":{"via":["example.org"]}}
+                            ]},
+                            "timeline": {"events": []}
+                        }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+        client
+            .sync_once(matrix_sdk::config::SyncSettings::default())
+            .await
+            .unwrap();
+        crate::sliding_sync::test_set_current_client(Some(client.clone()));
+        server.reset().await;
+
+        let space = client.get_room(&space_id).unwrap();
+        // SPACE_SUMMARY must resolve completely from local SDK state with ZERO HTTP requests!
+        let summary = targeted_state(&client, &space, TargetedState::SPACE_SUMMARY)
+            .await
+            .unwrap();
+        assert!(summary.space);
+        assert_eq!(summary.topic, "Fast local topic");
+        assert!(summary.levels.user_can_send_state(space.own_user_id(), StateEventType::SpaceChild));
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "SPACE_SUMMARY on synced space must issue 0 HTTP requests"
+        );
+
+        // When /hierarchy fails (404), space_children must fall back to local SDK state and NEVER call /state.
+        Mock::given(method("GET"))
+            .and(path_regex(".*/hierarchy$"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "errcode": "M_UNRECOGNIZED",
+                "error": "not supported"
+            })))
+            .mount(&server)
+            .await;
+        let children = space_children(&client, &space).await.unwrap();
+        assert_eq!(children, HashSet::from([child_id]));
+        let paths: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.url.path().to_owned())
+            .collect();
+        assert!(
+            !paths.iter().any(|p| p.ends_with("/state")),
+            "space_children fallback must never call full-room /state: {paths:?}"
         );
     }
 }

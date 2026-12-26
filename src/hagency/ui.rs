@@ -1195,6 +1195,49 @@ script_mod! {
     }
 }
 
+/// Compact, allocation-free snapshot of all scalar/global inputs read by
+/// [`HagencyPanel::sync_navigation`]. Checked in O(1) inside `draw_walk` so
+/// steady-state redraws skip redundant widget mutations completely.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HagencyNavSyncKey {
+    narrow: bool,
+    standalone_tabs: bool,
+    local_hosting: bool,
+    theme_rev: u64,
+    lang: crate::i18n::Language,
+    page: Page,
+    busy: bool,
+    display_blocked: bool,
+    view_flags: u32,
+    dropdown_selections: [usize; 7],
+    agents_len: usize,
+    projects_len: usize,
+    rooms_len: usize,
+    members_len: usize,
+    bindings_len: usize,
+    approvals_len: usize,
+    provider_models_len: usize,
+    runtime_efforts_len: usize,
+    execution_devices_len: usize,
+    direct_encrypted_len: usize,
+    agents_loaded: bool,
+    agents_loading: bool,
+    devices_loaded: bool,
+    agent_journal_loaded: bool,
+    runtime_room_active: bool,
+    runtime_pending_action: Option<bool>,
+    runtime_resources_loading: bool,
+    runtime_resources_checked: bool,
+    provider_authenticated: bool,
+    approval_checked: bool,
+    approval_blocked_len: usize,
+    pending_approvals_total: u64,
+    pending_admissions_total: u64,
+    agent_pending_commands_len: usize,
+    agent_device_filter: usize,
+    local_host_key: u8,
+}
+
 #[derive(Script, ScriptHook, Widget)]
 pub struct HagencyPanel {
     #[source]
@@ -1209,6 +1252,18 @@ pub struct HagencyPanel {
     force_no_local_hosting: bool,
     #[rust]
     narrow_layout: bool,
+    #[rust]
+    last_narrow_layout: Option<bool>,
+    #[rust]
+    last_synced_nav_state: Option<HagencyNavSyncKey>,
+    #[rust(true)]
+    nav_dirty: bool,
+    #[cfg(test)]
+    #[rust]
+    sync_navigation_count: u64,
+    #[cfg(test)]
+    #[rust]
+    apply_narrow_layout_count: u64,
     #[rust]
     applied_mobile_page_tab: Option<(u64, Page)>,
     #[rust]
@@ -2259,7 +2314,7 @@ impl HagencyPanel {
         );
         self.view
             .view(cx, ids!(project_list_holder))
-            .set_visible(cx, true);
+            .set_visible(cx, self.page == Page::Projects);
         self.view
             .view(cx, ids!(project_detail))
             .set_visible(cx, false);
@@ -2268,7 +2323,7 @@ impl HagencyPanel {
             .set_visible(cx, false);
         self.view
             .view(cx, ids!(agent_list_holder))
-            .set_visible(cx, true);
+            .set_visible(cx, self.page == Page::Agents);
         self.view
             .view(cx, ids!(agent_detail))
             .set_visible(cx, false);
@@ -2542,6 +2597,127 @@ impl HagencyPanel {
         }
         no_local_host_text(self.local_host?)
     }
+    fn nav_sync_key(&self, cx: &mut Cx, narrow: bool) -> HagencyNavSyncKey {
+        let local_host_key = match self.local_host {
+            None => 0,
+            Some(host) => match no_local_host_text(host) {
+                None => 1,
+                Some(_) => 2,
+            },
+        };
+        let mut view_flags = 0u32;
+        for (bit, flag) in [
+            self.view.view(cx, ids!(project_detail)).visible(),
+            self.view.view(cx, ids!(project_form)).visible(),
+            self.view.view(cx, ids!(agent_detail)).visible(),
+            self.view.view(cx, ids!(agent_create)).visible(),
+            self.view.view(cx, ids!(project_list_holder)).visible(),
+            self.view.view(cx, ids!(agent_list_holder)).visible(),
+            self.view.view(cx, ids!(lists_pane)).visible(),
+            self.view.view(cx, ids!(details_scroll)).visible(),
+            self.view.view(cx, ids!(members_section)).visible(),
+            self.view.view(cx, ids!(setup_section)).visible(),
+            self.view.view(cx, ids!(model_section)).visible(),
+            self.view.view(cx, ids!(policy_section)).visible(),
+            self.view.view(cx, ids!(runtime_section)).visible(),
+            self.view.button(cx, ids!(bind_agent)).visible(),
+            self.view.check_box(cx, ids!(assignment_confirm)).active(cx),
+            self.view.check_box(cx, ids!(retire_confirm)).active(cx),
+            self.view.check_box(cx, ids!(leave_confirm)).active(cx),
+            self.agent_service_state.is_object(),
+            !self.execution_agent_record.is_null(),
+            self.direct_encrypting.is_some(),
+            self.direct_state["state"] == "active",
+            self.configuration_online(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if flag {
+                view_flags |= 1u32 << bit;
+            }
+        }
+        let dropdown_selections = [
+            self.view.drop_down(cx, ids!(agents)).selected_item(),
+            self.view.drop_down(cx, ids!(rooms)).selected_item(),
+            self.view.drop_down(cx, ids!(bindings)).selected_item(),
+            self.view.drop_down(cx, ids!(approvals)).selected_item(),
+            self.view.drop_down(cx, ids!(runtime_kind)).selected_item(),
+            self.view.drop_down(cx, ids!(policy_layer)).selected_item(),
+            self.view.drop_down(cx, ids!(model)).selected_item(),
+        ];
+        HagencyNavSyncKey {
+            narrow,
+            standalone_tabs: self.standalone_tabs,
+            local_hosting: self.supports_local_hosting(),
+            theme_rev: crate::theme::revision(cx),
+            lang: crate::i18n::language(),
+            page: self.page,
+            busy: self.busy,
+            display_blocked: self.display_blocked,
+            view_flags,
+            dropdown_selections,
+            agents_len: self.agents.len(),
+            projects_len: self.projects.len(),
+            rooms_len: self.rooms.len(),
+            members_len: self.members.len(),
+            bindings_len: self.bindings.len(),
+            approvals_len: self.approvals.len(),
+            provider_models_len: self.provider_models.len(),
+            runtime_efforts_len: self.runtime_efforts.len(),
+            execution_devices_len: self.execution_devices.len(),
+            direct_encrypted_len: self.direct_encrypted.len(),
+            agents_loaded: self.agents_loaded,
+            agents_loading: self.agents_loading,
+            devices_loaded: self.devices_loaded,
+            agent_journal_loaded: self.agent_journal_loaded,
+            runtime_room_active: self.runtime_room_active,
+            runtime_pending_action: self.runtime_pending_action,
+            runtime_resources_loading: self.runtime_resources_loading,
+            runtime_resources_checked: self.runtime_resources_checked,
+            provider_authenticated: self.provider_authenticated,
+            approval_checked: self.approval_checked,
+            approval_blocked_len: self.approval_blocked.len(),
+            pending_approvals_total: crate::hagency::pending_approvals::total(),
+            pending_admissions_total: crate::hagency::pending_admissions::total(),
+            agent_pending_commands_len: self.agent_pending_commands.len(),
+            agent_device_filter: self.agent_device_filter,
+            local_host_key,
+        }
+    }
+
+    fn apply_narrow_layout(&mut self, cx: &mut Cx, narrow: bool) {
+        let side_pad = if narrow { 12.0 } else { 20.0 };
+        self.view.layout.padding = Inset {
+            top: if narrow { 12.0 } else { 16.0 },
+            left: side_pad,
+            right: 0.0,
+            bottom: 0.0,
+        };
+        self.view.layout.spacing = if narrow { 10.0 } else { 12.0 };
+        for id in [ids!(header_bar), ids!(mobile_section_bar), ids!(mobile_primary_bar)] {
+            if let Some(mut bar) = self.view.view(cx, id).borrow_mut() {
+                bar.walk.margin.right = side_pad;
+            }
+        }
+        if let Some(mut lists_pane) = self.view.view(cx, ids!(lists_pane)).borrow_mut() {
+            lists_pane.walk.margin.right = side_pad;
+            lists_pane.walk.margin.bottom = if narrow { 12.0 } else { 16.0 };
+        }
+        if let Some(mut filter_bar) = self.view.view(cx, ids!(agent_filter_bar)).borrow_mut() {
+            filter_bar.layout.flow = if narrow { Flow::Down } else { Flow::right() };
+            filter_bar.layout.align = Align { x: 0.0, y: if narrow { 0.0 } else { 0.5 } };
+        }
+        if let Some(mut details_scroll) = self.view.view(cx, ids!(details_scroll)).borrow_mut() {
+            details_scroll.layout.padding.right = side_pad;
+            details_scroll.layout.padding.bottom = 16.0;
+        }
+        #[cfg(test)]
+        {
+            self.apply_narrow_layout_count += 1;
+        }
+    }
+
     fn sync_navigation(&mut self, cx: &mut Cx) {
         let local_hosting = self.supports_local_hosting();
         self.render_owner_direct(cx);
@@ -2869,6 +3045,12 @@ impl HagencyPanel {
                 .label(cx, ids!(agent_creation_heading))
                 .set_text(cx, crate::i18n::tr(title));
             self.view.label(cx, ids!(heading)).set_text(cx, crate::i18n::tr(title));
+        }
+        self.last_synced_nav_state = Some(self.nav_sync_key(cx, self.narrow_layout));
+        self.nav_dirty = false;
+        #[cfg(test)]
+        {
+            self.sync_navigation_count += 1;
         }
     }
     fn open_card(&mut self, cx: &mut Cx, actions: &Actions) -> bool {
@@ -4369,6 +4551,20 @@ impl HagencyPanel {
 impl Widget for HagencyPanel {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
+        if matches!(event, Event::ScriptReapply) {
+            self.nav_dirty = true;
+            self.last_narrow_layout = None;
+        }
+        if let Event::Actions(actions) = event {
+            if self.view.check_box(cx, ids!(assignment_confirm)).changed(actions).is_some()
+                || self.view.check_box(cx, ids!(retire_confirm)).changed(actions).is_some()
+                || self.view.check_box(cx, ids!(leave_confirm)).changed(actions).is_some()
+                || self.view.text_input(cx, ids!(requester)).changed(actions).is_some()
+                || self.view.text_input(cx, ids!(workspace)).changed(actions).is_some()
+            {
+                self.nav_dirty = true;
+            }
+        }
         if !self.active || matches!(event, Event::MouseMove(_) | Event::NextFrame(_)) {
             return;
         }
@@ -5696,33 +5892,16 @@ impl Widget for HagencyPanel {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         let available_width = cx.peek_walk_turtle(walk).size.x;
         let narrow = available_width > 0.0 && available_width < 520.0;
-        self.narrow_layout = narrow;
-        let side_pad = if narrow { 12.0 } else { 20.0 };
-        self.view.layout.padding = Inset {
-            top: if narrow { 12.0 } else { 16.0 },
-            left: side_pad,
-            right: 0.0,
-            bottom: 0.0,
-        };
-        self.view.layout.spacing = if narrow { 10.0 } else { 12.0 };
-        for id in [ids!(header_bar), ids!(mobile_section_bar), ids!(mobile_primary_bar)] {
-            if let Some(mut bar) = self.view.view(cx, id).borrow_mut() {
-                bar.walk.margin.right = side_pad;
-            }
+        if self.last_narrow_layout != Some(narrow) {
+            self.last_narrow_layout = Some(narrow);
+            self.narrow_layout = narrow;
+            self.apply_narrow_layout(cx, narrow);
+            self.nav_dirty = true;
         }
-        if let Some(mut lists_pane) = self.view.view(cx, ids!(lists_pane)).borrow_mut() {
-            lists_pane.walk.margin.right = side_pad;
-            lists_pane.walk.margin.bottom = if narrow { 12.0 } else { 16.0 };
+        let nav_key = self.nav_sync_key(cx, narrow);
+        if self.nav_dirty || self.last_synced_nav_state != Some(nav_key) {
+            self.sync_navigation(cx);
         }
-        if let Some(mut filter_bar) = self.view.view(cx, ids!(agent_filter_bar)).borrow_mut() {
-            filter_bar.layout.flow = if narrow { Flow::Down } else { Flow::right() };
-            filter_bar.layout.align = Align { x: 0.0, y: if narrow { 0.0 } else { 0.5 } };
-        }
-        if let Some(mut details_scroll) = self.view.view(cx, ids!(details_scroll)).borrow_mut() {
-            details_scroll.layout.padding.right = side_pad;
-            details_scroll.layout.padding.bottom = 16.0;
-        }
-        self.sync_navigation(cx);
         let local_hosting = self.supports_local_hosting();
         let apply_card_layout = |row: &WidgetRef| {
             if let Some(mut card) = row.borrow_mut::<View>() {
@@ -8546,5 +8725,75 @@ mod tests {
             cta_rect.size.x > 300.0 && cta_rect.pos.x + cta_rect.size.x <= 360.5,
             "mobile primary CTA must span narrow width without overflow: {cta_rect:?}"
         );
+    }
+
+    #[test]
+    fn steady_state_draw_walk_skips_redundant_sync_navigation_and_layout_mutations() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut panel = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.HagencyPanel {standalone_tabs: true} });
+            HagencyPanel::script_from_value(vm, value)
+        });
+        panel.force_no_local_hosting = true;
+        panel.agents_loaded = true;
+        panel.devices_loaded = true;
+        panel.set_page(&mut cx, Page::Agents);
+        panel.list_page(&mut cx);
+
+        let draw_panel = |cx: &mut Cx, panel: &mut HagencyPanel, width: f64, height: f64| {
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, dvec2(width, height));
+            let mut list = DrawList2d::new(cx);
+            let event = std::mem::take(&mut cx.new_draw_event);
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(dvec2(width, height), Layout::flow_down());
+            let _ = panel.draw_walk(&mut cx2d, &mut Scope::empty(), Walk::fixed(width, height));
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        };
+
+        // First draw initializes narrow layout + navigation state once.
+        draw_panel(&mut cx, &mut panel, 390.0, 760.0);
+        let syncs_after_first = panel.sync_navigation_count;
+        let layouts_after_first = panel.apply_narrow_layout_count;
+        assert_eq!(layouts_after_first, 1);
+
+        // 20 steady-state redraws at the same width must NOT re-run sync_navigation or layout mutations.
+        for _ in 0..20 {
+            draw_panel(&mut cx, &mut panel, 390.0, 760.0);
+        }
+        assert_eq!(
+            panel.sync_navigation_count, syncs_after_first,
+            "steady-state draw_walk must skip redundant sync_navigation"
+        );
+        assert_eq!(
+            panel.apply_narrow_layout_count, layouts_after_first,
+            "steady-state draw_walk must skip redundant layout mutations"
+        );
+
+        // Resizing across the 520px threshold triggers exactly 1 layout + 1 navigation sync.
+        draw_panel(&mut cx, &mut panel, 900.0, 760.0);
+        assert_eq!(panel.apply_narrow_layout_count, layouts_after_first + 1);
+        assert_eq!(panel.sync_navigation_count, syncs_after_first + 1);
+
+        // Subsequent wide redraws stay quiet again.
+        for _ in 0..10 {
+            draw_panel(&mut cx, &mut panel, 900.0, 760.0);
+        }
+        assert_eq!(panel.apply_narrow_layout_count, layouts_after_first + 1);
+        assert_eq!(panel.sync_navigation_count, syncs_after_first + 1);
+
+        // Changing a panel state field triggers exactly 1 sync on next draw without re-applying narrow layout.
+        panel.busy = true;
+        draw_panel(&mut cx, &mut panel, 900.0, 760.0);
+        assert_eq!(panel.apply_narrow_layout_count, layouts_after_first + 1);
+        assert_eq!(panel.sync_navigation_count, syncs_after_first + 2);
     }
 }

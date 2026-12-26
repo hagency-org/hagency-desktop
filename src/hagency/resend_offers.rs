@@ -5,11 +5,12 @@
 //! its offer when a newer one arrives.
 
 use serde_json::Value;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::{
-    LazyLock, Mutex, MutexGuard, PoisonError,
-    atomic::{AtomicUsize, Ordering},
+    Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -174,28 +175,99 @@ static READS_COUNT: AtomicUsize = AtomicUsize::new(0);
 static ROOM_READS_COUNT: AtomicUsize = AtomicUsize::new(0);
 static REFUSED_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// Immutable lock-free read projection published on every `STATE` mutation.
+#[derive(Default)]
+struct ReadSnapshot {
+    /// `room_id` -> `event_id` -> newest rows (O(1), zero-alloc lookup).
+    by_event: HashMap<String, HashMap<String, Vec<Value>>>,
+    /// `room_id` -> refused `event_id`s (O(1), zero-alloc lookup).
+    refused: HashMap<String, HashSet<String>>,
+}
+
+impl ReadSnapshot {
+    fn from_state(state: &State) -> Self {
+        let mut by_event: HashMap<String, HashMap<String, Vec<Value>>> = HashMap::new();
+        for ((room, _), messages) in &state.reads {
+            if messages.is_empty() {
+                continue;
+            }
+            let room_map = by_event.entry(room.clone()).or_default();
+            for message in messages {
+                room_map.insert(message.event.clone(), message.rows.clone());
+            }
+        }
+        let mut refused: HashMap<String, HashSet<String>> = HashMap::new();
+        for (room, event) in &state.refused {
+            refused
+                .entry(room.clone())
+                .or_default()
+                .insert(event.clone());
+        }
+        Self { by_event, refused }
+    }
+}
+
+static SNAPSHOT_VERSION: AtomicU64 = AtomicU64::new(0);
+static SNAPSHOT_LATEST: LazyLock<RwLock<Arc<ReadSnapshot>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(ReadSnapshot::default())));
+
+thread_local! {
+    static LOCAL_SNAPSHOT: RefCell<(u64, Arc<ReadSnapshot>)> =
+        RefCell::new((0, Arc::new(ReadSnapshot::default())));
+}
+
+fn publish_snapshot(state: &State) {
+    let snapshot = Arc::new(ReadSnapshot::from_state(state));
+    *SNAPSHOT_LATEST.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+    SNAPSHOT_VERSION.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+fn with_snapshot<R>(f: impl FnOnce(&ReadSnapshot) -> R) -> R {
+    let version = SNAPSHOT_VERSION.load(Ordering::Acquire);
+    LOCAL_SNAPSHOT.with_borrow_mut(|(cached_ver, cached)| {
+        if *cached_ver != version {
+            *cached = Arc::clone(&*SNAPSHOT_LATEST.read().unwrap_or_else(|e| e.into_inner()));
+            *cached_ver = version;
+        }
+        f(cached)
+    })
+}
+
 struct TrackedState(Mutex<State>);
-struct StateGuard<'a>(MutexGuard<'a, State>);
+struct StateGuard<'a> {
+    guard: MutexGuard<'a, State>,
+    mutated: bool,
+}
 impl Deref for StateGuard<'_> {
     type Target = State;
-    fn deref(&self) -> &State { &self.0 }
+    fn deref(&self) -> &State { &self.guard }
 }
 impl DerefMut for StateGuard<'_> {
-    fn deref_mut(&mut self) -> &mut State { &mut self.0 }
+    fn deref_mut(&mut self) -> &mut State {
+        self.mutated = true;
+        &mut self.guard
+    }
 }
 impl Drop for StateGuard<'_> {
     fn drop(&mut self) {
-        let total_listed: usize = self.0.reads.values().map(Vec::len).sum();
-        READS_COUNT.store(total_listed, Ordering::Release);
-        ROOM_READS_COUNT.store(self.0.room_reads.len(), Ordering::Release);
-        REFUSED_COUNT.store(self.0.refused.len(), Ordering::Release);
+        if self.mutated {
+            let total_listed: usize = self.guard.reads.values().map(Vec::len).sum();
+            READS_COUNT.store(total_listed, Ordering::Release);
+            ROOM_READS_COUNT.store(self.guard.room_reads.len(), Ordering::Release);
+            REFUSED_COUNT.store(self.guard.refused.len(), Ordering::Release);
+            publish_snapshot(&self.guard);
+        }
     }
 }
 impl TrackedState {
     fn lock(&self) -> Result<StateGuard<'_>, PoisonError<StateGuard<'_>>> {
         match self.0.lock() {
-            Ok(guard) => Ok(StateGuard(guard)),
-            Err(poisoned) => Err(PoisonError::new(StateGuard(poisoned.into_inner()))),
+            Ok(guard) => Ok(StateGuard { guard, mutated: false }),
+            Err(poisoned) => Err(PoisonError::new(StateGuard {
+                guard: poisoned.into_inner(),
+                mutated: false,
+            })),
         }
     }
 }
@@ -468,12 +540,12 @@ pub fn newest_rows(room: &str, event: &str) -> Option<Vec<Value>> {
     if READS_COUNT.load(Ordering::Acquire) == 0 {
         return None;
     }
-    let state = STATE.lock().unwrap();
-    state.reads.iter()
-        .filter(|((r, _), _)| r == room)
-        .flat_map(|(_, messages)| messages)
-        .find(|message| message.event == event)
-        .map(|message| message.rows.clone())
+    with_snapshot(|snap| {
+        snap.by_event
+            .get(room)
+            .and_then(|events| events.get(event))
+            .cloned()
+    })
 }
 
 /// The rows of `event` of `room` in the newest read of the status that lists
@@ -551,7 +623,11 @@ pub fn sent_again(room: &str, event: &str, agent: &str) -> bool {
         (Ok(room), Ok(event), Ok(agent)) if crate::sliding_sync::sent_again(room, event, agent)
     );
     sent || (REFUSED_COUNT.load(Ordering::Acquire) != 0
-        && STATE.lock().unwrap().refused.iter().any(|(r, e)| r == room && e == event))
+        && with_snapshot(|snap| {
+            snap.refused
+                .get(room)
+                .is_some_and(|events| events.contains(event))
+        }))
 }
 
 /// Send `offer`, a message of `room`, again as a new message to the Agents it
@@ -1096,5 +1172,62 @@ mod tests {
         assert!(for_event("!gated:x", "$gated_main").is_none());
         crate::sliding_sync::test_read_copies("!gated:x", None);
         assert!(for_event("!gated:x", "$gated_main").is_some());
+    }
+
+    #[test]
+    fn lock_free_snapshot_reads_do_not_block_on_state_mutex_and_bench_100k() {
+        let _turn = test_turn();
+        let room = "!bench-resend:x";
+        crate::sliding_sync::test_read_copies(room, None);
+        let executions: Vec<Value> = (0..32)
+            .map(|i| {
+                json!({
+                    "roomId": room,
+                    "threadRoot": format!("$ev_{i}"),
+                    "eventId": format!("$ev_{i}"),
+                    "agentMxid": "@first:x",
+                    "canSendAgain": true
+                })
+            })
+            .collect();
+        assert!(merge_read(READER, room, "", &json!({ "executions": executions })));
+        // Hold `STATE` lock while running UI read queries: would deadlock if any read took `STATE.lock()`.
+        let _held = STATE.lock().unwrap();
+        assert!(newest_rows(room, "$ev_5").is_some());
+        assert!(newest_rows(room, "$miss").is_none());
+        assert!(!shown_rows(room, "$ev_5").is_empty());
+        assert!(for_event(room, "$ev_5").is_some());
+        assert!(for_event(room, "$miss").is_none());
+
+        let start = Instant::now();
+        let mut hits = 0usize;
+        for i in 0..100_000usize {
+            if newest_rows(room, if i % 10 == 0 { "$ev_5" } else { "$miss" }).is_some() {
+                hits += 1;
+            }
+        }
+        let lock_free_elapsed = start.elapsed();
+        assert_eq!(hits, 10_000);
+        drop(_held);
+
+        let baseline_start = Instant::now();
+        let mut baseline_hits = 0usize;
+        for i in 0..100_000usize {
+            let ev = if i % 10 == 0 { "$ev_5" } else { "$miss" };
+            let state = STATE.lock().unwrap();
+            let found = state.reads.iter()
+                .filter(|((r, _), _)| r == room)
+                .flat_map(|(_, messages)| messages)
+                .find(|message| message.event == ev)
+                .map(|message| message.rows.clone());
+            if found.is_some() {
+                baseline_hits += 1;
+            }
+        }
+        let baseline_elapsed = baseline_start.elapsed();
+        assert_eq!(baseline_hits, 10_000);
+        eprintln!(
+            "resend_offers 100k lookups (32 listed rows): before(Mutex+linear)={baseline_elapsed:?} after(lock-free+O(1))={lock_free_elapsed:?}"
+        );
     }
 }
