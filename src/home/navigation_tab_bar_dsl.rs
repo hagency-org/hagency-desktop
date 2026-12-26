@@ -21,7 +21,7 @@ script_mod! {
         // Icon-only rail items stay compact (44pt) so the Spaces list above
         // them has generous breathing room in standard 800pt desktop windows.
         height: Fill{weight: 0.0 basis: FitBound.Abs(44.0) shrink: 1.0},
-        min_height: FitBound.Abs(40.0),
+        min_height: FitBound.Abs(44.0),
         padding: (SPACE_XS),
         margin: Inset{top: 2, bottom: 2, left: (SPACE_XS), right: (SPACE_XS)},
         align: Align{x: 0.5, y: 0.5}
@@ -113,7 +113,7 @@ script_mod! {
     // A rail button with a short caption under its icon (Chats, Agents, More).
     mod.widgets.RailLabeledButton = mod.widgets.NavigationTabButton {
         height: Fill{weight: 0.0 basis: FitBound.Abs((NAVIGATION_TAB_BAR_SIZE - 12)) shrink: 1.0}
-        min_height: FitBound.Abs(48.0)
+        min_height: FitBound.Abs(44.0)
         spacing: 2
         label := Label {
             draw_text +: {color: RBX_NAV_FG text_style: theme.font_regular{font_size: (9 * mod.widgets.RINX_TEXT_SCALE)}}
