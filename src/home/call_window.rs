@@ -178,7 +178,32 @@ script_mod! {
         }
     }
 
+    mod.widgets.MeetDialogs = View {
+        width: Fill height: Fill flow: Overlay
+        join_dialog := JoinMeetingDialogView {}
+        schedule_dialog := ScheduleMeetingDialogView {visible: false}
+    }
+    mod.widgets.MeetDialogWindow = Window {
+        window.inner_size: vec2(408, 536)
+        window.title: #(crate::i18n::tr("Join Meeting"))
+        pass +: {clear_color: #xFFFFFF} // theme-content: match the meeting dialog canvas
+        body +: { dialogs := mod.widgets.MeetDialogs {} }
+    }
+    mod.widgets.PipWindow = Window {
+        show_caption_bar: false
+        chrome: WindowChrome.None
+        drag: WindowDrag.Window
+        window.inner_size: vec2(320, 180)
+        window.topmost: true
+        window.title: #(crate::i18n::tr("Meetings"))
+        pass +: {clear_color: #x101722} // theme-content: match Hagency dark video stage canvas
+        body +: { meeting_pip := MeetingMiniPipView {} }
+    }
     mod.widgets.CallWindow = Window {
+        caption_bar +: {
+            draw_bg +: {color: #x101722} // theme-content: match Hagency dark video stage canvas
+            caption_label +: {label +: {draw_text +: {color: #x94A3B8}}} // theme-content: video stage caption
+        }
         window.inner_size: vec2(1180, 760)
         window.title: #(crate::i18n::tr("Meetings"))
         pass +: {clear_color: #x101722} // theme-content: match Hagency dark video stage canvas
@@ -198,9 +223,15 @@ pub struct CallWindowHost {
     #[rust]
     window: Option<WidgetRef>,
     #[rust]
-    closing: bool,
+    dialog: Option<WidgetRef>,
     #[rust]
-    focused: bool,
+    pip: Option<WidgetRef>,
+    #[rust]
+    finalizing: Option<WidgetRef>,
+    #[rust]
+    focused: Option<WindowId>,
+    #[rust]
+    closing: Vec<WidgetRef>,
 }
 
 impl ScriptHook for CallWindowHost {
@@ -231,100 +262,221 @@ impl WidgetNode for CallWindowHost {
         Walk::default()
     }
     fn redraw(&mut self, cx: &mut Cx) {
-        if let Some(window) = self.window.as_ref() {
-            window.redraw(cx);
+        for w in [&self.window, &self.dialog, &self.pip]
+            .into_iter()
+            .flatten()
+        {
+            w.redraw(cx);
         }
     }
     fn children(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) {
-        if let Some(window) = self.window.as_ref() {
-            visit(id!(call_window), window.clone());
+        for (id, w) in [
+            (id!(call_window), &self.window),
+            (id!(meet_dialog), &self.dialog),
+            (id!(pip_window), &self.pip),
+        ] {
+            if let Some(w) = w {
+                visit(id, w.clone());
+            }
+        }
+    }
+}
+
+impl CallWindowHost {
+    // Closing is asynchronous. Retain the native window ID until the OS
+    // confirms closure so a new stage cannot reuse its dialog's ID.
+    fn retire(&mut self, cx: &mut Cx, window: WidgetRef) {
+        let handle = window.as_window();
+        let created = handle
+            .window_id()
+            .is_some_and(|id| cx.windows[id].is_created);
+        handle.close(cx);
+        if created {
+            self.closing.push(window);
         }
     }
 }
 
 impl Widget for CallWindowHost {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        let Some(window) = self.window.clone() else {
+        if let Event::WindowClosed(e) = event
+            && let Some(index) = self
+                .closing
+                .iter()
+                .position(|w| w.as_window().window_id() == Some(e.window_id))
+        {
+            let w = self.closing.swap_remove(index);
+            crate::shared::secondary_window::handle_event(cx, &w, event, scope, Some(e.window_id));
             return;
-        };
-        let window_id = window.as_window().window_id();
-        match event {
-            Event::WindowGotFocus(id) if Some(*id) == window_id => self.focused = true,
-            Event::WindowLostFocus(id) if Some(*id) == window_id => self.focused = false,
-            Event::KeyDown(_)
-            | Event::KeyUp(_)
-            | Event::TextInput(_)
-            | Event::BackPressed { .. }
-                if !self.focused =>
-            {
-                return;
-            }
-            _ => {}
         }
-        let closed = matches!(event, Event::WindowClosed(e) if Some(e.window_id) == window_id);
-        crate::shared::secondary_window::handle_event(cx, &window, event, scope, window_id);
-        if closed {
-            if !self.closing {
-                cx.action(CallWindowAction::HangUp);
+        for (index, slot) in [
+            &mut self.window,
+            &mut self.dialog,
+            &mut self.pip,
+            &mut self.finalizing,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Some(window) = slot.as_ref() else {
+                continue;
+            };
+            let id = window.as_window().window_id();
+            match event {
+                Event::WindowGotFocus(w) if Some(*w) == id => self.focused = id,
+                Event::WindowLostFocus(w) if Some(*w) == self.focused => self.focused = None,
+                Event::KeyDown(_)
+                | Event::KeyUp(_)
+                | Event::TextInput(_)
+                | Event::BackPressed { .. }
+                    if self.focused != id =>
+                {
+                    continue;
+                }
+                Event::WindowCloseRequested(e) if Some(e.window_id) == id => {
+                    e.accept_close.set(false);
+                    match index {
+                        0 => cx.action(CallWindowAction::HangUp),
+                        1 => cx.action(hagency_meet_ui::MeetUiAction::CloseModalDialog),
+                        2 => cx.action(hagency_meet_ui::MeetUiAction::RestoreFromPiP),
+                        _ => {}
+                    }
+                    continue;
+                }
+                _ => {}
             }
-            self.window = None;
-            self.closing = false;
-            self.focused = false;
-            cx.widget_tree_mark_dirty(self.uid);
+            crate::shared::secondary_window::handle_event(cx, window, event, scope, id);
+            if matches!(event, Event::WindowClosed(e) if Some(e.window_id)==id) {
+                *slot = None;
+                if index == 0 {
+                    cx.action(CallWindowAction::HangUp);
+                }
+                if index == 1 {
+                    cx.action(hagency_meet_ui::MeetUiAction::CloseModalDialog);
+                }
+                cx.widget_tree_mark_dirty(self.uid);
+            }
         }
     }
-
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, _walk: Walk) -> DrawStep {
-        if let Some(window) = self.window.as_ref() {
-            crate::shared::secondary_window::draw(cx, window, scope)?;
+        for w in [&self.window, &self.dialog, &self.pip]
+            .into_iter()
+            .flatten()
+        {
+            crate::shared::secondary_window::draw(cx, w, scope)?;
         }
         DrawStep::done()
     }
 }
 
 impl CallWindowHostRef {
+    pub(crate) fn window_widget(&self) -> Option<WidgetRef> {
+        self.borrow()?.window.clone()
+    }
     pub(crate) fn open(&self, cx: &mut Cx) -> Option<WidgetRef> {
         let mut host = self.borrow_mut()?;
-        if host.window.is_none() || host.closing {
-            let window = cx.with_vm(|vm| {
-                let value = script_eval!(vm, {mod.widgets.CallWindow {}});
+        if host.window.is_none() {
+            host.window = Some(cx.with_vm(|vm| {
+                let value = script_eval!(vm,{mod.widgets.CallWindow {}});
                 WidgetRef::script_from_value(vm, value)
-            });
-            host.window = Some(window);
-            host.closing = false;
-            host.focused = true;
+            }));
+            host.focused = host.window.as_ref()?.as_window().window_id();
             cx.widget_tree_mark_dirty(host.uid);
         }
         let window = host.window.as_ref()?;
         window.redraw(cx);
         Some(window.widget(cx, ids!(meeting_surface)))
     }
-
-    pub(crate) fn compact(&self, cx: &mut Cx, compact: bool) {
-        if let Some(host) = self.borrow()
-            && let Some(window) = host.window.as_ref()
-            && let Some(id) = window.as_window().window_id()
+    pub(crate) fn open_dialog(&self, cx: &mut Cx) -> Option<WidgetRef> {
+        let mut host = self.borrow_mut()?;
+        let w = host
+            .dialog
+            .get_or_insert_with(|| {
+                cx.with_vm(|vm| {
+                    let v = script_eval!(vm,{mod.widgets.MeetDialogWindow {}});
+                    WidgetRef::script_from_value(vm, v)
+                })
+            })
+            .clone();
+        host.focused = w.as_window().window_id();
+        cx.widget_tree_mark_dirty(host.uid);
+        w.as_window().set_visible(cx, true);
+        w.redraw(cx);
+        Some(w.widget(cx, ids!(dialogs)))
+    }
+    pub(crate) fn close_dialog(&self, cx: &mut Cx) {
+        if let Some(mut h) = self.borrow_mut()
+            && let Some(w) = h.dialog.take()
         {
-            let size = if compact {
-                dvec2(320., 200.)
-            } else {
-                dvec2(1180., 760.)
-            };
-            cx.push_unique_platform_op(CxOsOp::RestoreWindow(id));
-            cx.push_unique_platform_op(CxOsOp::ResizeWindow(id, size));
-            cx.push_unique_platform_op(CxOsOp::SetTopmost(id, compact));
-            window.redraw(cx);
+            h.retire(cx, w);
+            cx.widget_tree_mark_dirty(h.uid);
         }
     }
-
-    pub(crate) fn close(&self, cx: &mut Cx) {
-        if let Some(mut host) = self.borrow_mut()
-            && !host.closing
-            && let Some(window) = host.window.as_ref()
-            && let Some(id) = window.as_window().window_id()
+    pub(crate) fn compact(&self, cx: &mut Cx, compact: bool) -> Option<WidgetRef> {
+        let mut h = self.borrow_mut()?;
+        let window = h.window.clone()?;
+        if compact && h.pip.is_none() {
+            let pip = cx.with_vm(|vm| {
+                let value = script_eval!(vm,{mod.widgets.PipWindow {}});
+                WidgetRef::script_from_value(vm, value)
+            });
+            #[cfg(target_os = "macos")]
+            {
+                use makepad_widgets::makepad_platform::{
+                    MacosWindowConfig, MacosWindowKind, MacosWindowChrome, MacosWindowLevel,
+                };
+                pip.as_window().configure_macos_window(
+                    cx,
+                    MacosWindowConfig {
+                        kind: MacosWindowKind::FloatingPanel,
+                        chrome: MacosWindowChrome::Borderless,
+                        level: MacosWindowLevel::Floating,
+                        closable: false,
+                        miniaturizable: false,
+                        resizable: false,
+                        join_all_spaces: true,
+                        full_screen_auxiliary: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            h.pip = Some(pip);
+            cx.widget_tree_mark_dirty(h.uid);
+        }
+        window.as_window().set_visible(cx, !compact);
+        if !compact {
+            window.redraw(cx);
+        }
+        let pip = h.pip.as_ref()?;
+        pip.as_window().set_visible(cx, compact);
+        if compact {
+            pip.redraw(cx);
+        }
+        Some(pip.widget(cx, ids!(meeting_pip)))
+    }
+    pub(crate) fn finish_recording(&self, cx: &mut Cx) {
+        if let Some(mut h) = self.borrow_mut()
+            && let Some(w) = h.finalizing.take()
         {
-            cx.push_unique_platform_op(CxOsOp::CloseWindow(id));
-            host.closing = true;
+            h.retire(cx, w);
+        }
+    }
+    pub(crate) fn park_recording(&self, cx: &mut Cx) {
+        if let Some(mut h) = self.borrow_mut()
+            && let Some(w) = h.window.take()
+        {
+            w.as_window().set_visible(cx, false);
+            h.finalizing = Some(w);
+            cx.widget_tree_mark_dirty(h.uid);
+        }
+    }
+    pub(crate) fn close(&self, cx: &mut Cx) {
+        if let Some(mut h) = self.borrow_mut() {
+            for w in [h.window.take(), h.pip.take()].into_iter().flatten() {
+                h.retire(cx, w);
+            }
+            h.focused = None;
+            cx.widget_tree_mark_dirty(h.uid);
         }
     }
 }
