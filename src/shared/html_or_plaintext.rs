@@ -1596,11 +1596,14 @@ mod tests {
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut signal_triggered_redraw = false;
-        while let Some(since_gen) = widget
-            .borrow::<HtmlOrPlaintext>()
-            .unwrap()
-            .pending_mermaid_gen
-        {
+        loop {
+            let Some(since_gen) = widget
+                .borrow::<HtmlOrPlaintext>()
+                .unwrap()
+                .pending_mermaid_gen
+            else {
+                break;
+            };
             assert!(
                 std::time::Instant::now() < deadline,
                 "timed out waiting for async Mermaid raster worker"
