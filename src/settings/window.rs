@@ -106,8 +106,9 @@ impl Widget for SettingsWindowHost {
         };
         let window_id = window.as_window().window_id();
         match event {
-            Event::WindowGotFocus(id) if Some(*id) == window_id => self.focused = true,
+            Event::WindowGotFocus(id) => self.focused = Some(*id) == window_id,
             Event::WindowLostFocus(id) if Some(*id) == window_id => self.focused = false,
+            Event::MouseDown(e) => self.focused = Some(e.window_id) == window_id,
             Event::KeyDown(_)
             | Event::KeyUp(_)
             | Event::TextInput(_)
@@ -155,6 +156,8 @@ impl SettingsWindowHost {
             self.closing = false;
             self.focused = true;
             cx.widget_tree_mark_dirty(self.uid);
+        } else if let Some(window) = self.window.as_ref() {
+            window.as_window().set_visible(cx, true);
         }
         let window = self.window.clone().unwrap();
         let settings = window.settings_screen(cx, ids!(settings_screen));

@@ -5,7 +5,7 @@
 //! rendering a live call status bar with overlapping participant avatars and
 //! one-click "Join Voice", "Join Video", "Call Window", and "Hang up" controls.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use makepad_widgets::*;
 use matrix_sdk::{
@@ -26,6 +26,9 @@ use crate::{
 };
 
 pub const DEFAULT_FALLBACK_CALL_BASE: &str = "https://call.element.io";
+/// How long to optimistically exclude our own user after a local hangup while
+/// the async MSC3401 leave state PUT propagates back through sync.
+const OPTIMISTIC_LEAVE_GRACE: Duration = Duration::from_secs(20);
 
 /// Parsed summary of active MSC3401 / MatrixRTC call memberships in a room.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -146,15 +149,25 @@ fn is_membership_expired(
     created.saturating_add(expires_delta) <= now_ms
 }
 
+/// Validates a peer-advertised Element Call base URL from untrusted room state:
+/// requires HTTPS (never loopback HTTP), rejects credentials/queries/fragments via
+/// [`crate::home::room_screen::call_link::call_base_from`], and refuses arbitrary
+/// non-root peer paths.
+fn validated_advertised_call_base(raw: Option<&str>) -> Option<String> {
+    let base = crate::home::room_screen::call_link::call_base_from(raw)?;
+    let parsed = url::Url::parse(&base).ok()?;
+    let clean_path = parsed.path().is_empty() || parsed.path() == "/";
+    (parsed.scheme() == "https" && clean_path).then_some(base)
+}
+
 fn extract_focus_url(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
     if let Some(foci) = obj.get("foci_preferred").and_then(|v| v.as_array()) {
         for f in foci {
-            for key in ["element_call_url", "widget_url", "url", "livekit_service_url"] {
-                if let Some(raw) = f.get(key).and_then(|v| v.as_str())
-                    && let Ok(parsed) = url::Url::parse(raw.trim())
-                    && parsed.scheme() == "https"
+            for key in ["element_call_url", "widget_url", "call_url"] {
+                if let Some(valid) =
+                    validated_advertised_call_base(f.get(key).and_then(|v| v.as_str()))
                 {
-                    return Some(raw.trim().trim_end_matches('/').to_owned());
+                    return Some(valid);
                 }
             }
         }
@@ -313,6 +326,10 @@ pub struct RoomCallBanner {
     poll_timer: Timer,
     #[rust]
     resolved_call_url: Option<String>,
+    #[rust]
+    was_locally_joined: bool,
+    #[rust]
+    optimistic_left_user: Option<(OwnedUserId, Instant)>,
 }
 
 impl Widget for RoomCallBanner {
@@ -335,10 +352,26 @@ impl Widget for RoomCallBanner {
                     .as_ref()
                     .is_some_and(|r| r.room_id() == &loaded.room_id)
             {
-                self.remote_state = loaded.state.clone();
+                let mut state = loaded.state.clone();
+                self.apply_optimistic_leave_filter(&mut state.participants);
+                self.remote_state = state;
                 self.sync_banner_ui(cx);
             }
             if action.downcast_ref::<CallSessionChanged>().is_some() {
+                let joined_now = self
+                    .room_name_id
+                    .as_ref()
+                    .is_some_and(|r| active_local_call_for_room(r.room_id()).is_some());
+                if joined_now {
+                    self.was_locally_joined = true;
+                    self.optimistic_left_user = None;
+                } else if self.was_locally_joined {
+                    self.was_locally_joined = false;
+                    if let Some(me) = crate::sliding_sync::current_user_id() {
+                        self.optimistic_left_user = Some((me.clone(), Instant::now()));
+                        self.remote_state.participants.retain(|u| u != &me);
+                    }
+                }
                 self.refresh_remote_state();
                 self.sync_banner_ui(cx);
             }
@@ -375,6 +408,8 @@ impl RoomCallBanner {
     }
 
     pub fn load_for_room(&mut self, cx: &mut Cx, room_name_id: RoomNameId, call_url: Option<String>) {
+        self.was_locally_joined = active_local_call_for_room(room_name_id.room_id()).is_some();
+        self.optimistic_left_user = None;
         self.room_name_id = Some(room_name_id);
         self.resolved_call_url = call_url;
         self.remote_state = Msc3401RoomCallState::default();
@@ -389,6 +424,8 @@ impl RoomCallBanner {
         self.room_name_id = None;
         self.remote_state = Msc3401RoomCallState::default();
         self.resolved_call_url = None;
+        self.was_locally_joined = false;
+        self.optimistic_left_user = None;
         if !self.poll_timer.is_empty() {
             cx.stop_timer(self.poll_timer);
             self.poll_timer = Timer::empty();
@@ -396,6 +433,17 @@ impl RoomCallBanner {
         self.visible = false;
         self.view.set_visible(cx, false);
         self.view.redraw(cx);
+    }
+
+    fn apply_optimistic_leave_filter(&mut self, participants: &mut Vec<OwnedUserId>) {
+        let Some((ref left_user, left_at)) = self.optimistic_left_user else {
+            return;
+        };
+        if !participants.contains(left_user) || left_at.elapsed() >= OPTIMISTIC_LEAVE_GRACE {
+            self.optimistic_left_user = None;
+            return;
+        }
+        participants.retain(|u| u != left_user);
     }
 
     fn refresh_remote_state(&self) {
@@ -421,20 +469,15 @@ impl RoomCallBanner {
         if let Some(local) = active_local_call_for_room(room_id) {
             return local.call_url;
         }
+        if let Some(url) = crate::home::room_screen::call_link::room_call_url(Some(room_id)) {
+            return url;
+        }
         if let Some(ref url) = self.resolved_call_url {
             return url.clone();
         }
-        let base = self
-            .remote_state
-            .advertised_focus_url
-            .as_deref()
-            .unwrap_or(DEFAULT_FALLBACK_CALL_BASE);
-        let mut query = url::form_urlencoded::Serializer::new(String::new());
-        query.append_pair("roomId", room_id.as_str());
-        if let Some(server) = room_id.server_name() {
-            query.append_pair("viaServers", server.as_str());
-        }
-        format!("{}/room/#?{}", base.trim_end_matches('/'), query.finish())
+        let base = validated_advertised_call_base(self.remote_state.advertised_focus_url.as_deref())
+            .unwrap_or_else(|| DEFAULT_FALLBACK_CALL_BASE.to_owned());
+        crate::home::room_screen::call_link::element_call_room_url(&base, room_id)
     }
 
     fn emit_join(&self, cx: &mut Cx, room: &RoomNameId, with_video: bool) {
@@ -455,6 +498,10 @@ impl RoomCallBanner {
         };
         let room_id = room.room_id().clone();
         let local_call = active_local_call_for_room(&room_id);
+        if local_call.is_some() {
+            self.was_locally_joined = true;
+            self.optimistic_left_user = None;
+        }
         let mut participants = self.remote_state.participants.clone();
         if local_call.is_some()
             && let Some(me) = crate::sliding_sync::current_user_id()
@@ -589,5 +636,33 @@ mod tests {
         assert_eq!(parsed.participants[0].as_str(), "@alice:example.org");
         assert_eq!(parsed.participants[1].as_str(), "@bob:example.org");
         assert_eq!(parsed.advertised_focus_url.as_deref(), Some("https://rtc.example.org"));
+    }
+
+    #[test]
+    fn advertised_peer_focus_url_rejects_paths_queries_fragments_and_non_https() {
+        assert_eq!(
+            validated_advertised_call_base(Some("https://rtc.example.org/")).as_deref(),
+            Some("https://rtc.example.org")
+        );
+        assert_eq!(
+            validated_advertised_call_base(Some("https://evil.example.org/phish/path")),
+            None
+        );
+        assert_eq!(
+            validated_advertised_call_base(Some("https://evil.example.org/?redirect=1")),
+            None
+        );
+        assert_eq!(
+            validated_advertised_call_base(Some("https://evil.example.org/#frag")),
+            None
+        );
+        assert_eq!(
+            validated_advertised_call_base(Some("https://user:pw@evil.example.org")),
+            None
+        );
+        assert_eq!(
+            validated_advertised_call_base(Some("http://127.0.0.1:8080")),
+            None
+        );
     }
 }

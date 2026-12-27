@@ -52,21 +52,20 @@ Copyright: 2019-2021 Antonis Tsolomitis
 License: GUST-Font-License
 Comment: New Computer Modern Math 4.0.
 
-Files: usr/lib/rinx/rinx/resources/icons/*
-       usr/lib/rinx/rinx/resources/*.svg
-       usr/lib/rinx/makepad_widgets/resources/icons/*
-Copyright: various, see the upstream icon sources
-License: SVG-Repo-terms
-Comment: Nearly all icons are obtained from SVG Repo and used in accordance with
- their licensing terms. SVG Repo aggregates icons under a mix of upstream licences,
- so no single licence applies and no grant is claimed here beyond those terms.
- See licenses/ATTRIBUTIONS.md in the upstream source.
+Files: usr/lib/rinx/rinx/resources/icons/*.svg
+       usr/lib/rinx/rinx/resources/icon_jump_to_bottom.svg
+Copyright: 2020-2026 Lucide Contributors
+           2013-2023 Cole Bemis (Feather Icons)
+License: ISC
+Comment: UI icons derived from Lucide (<https://lucide.dev>,
+ <https://github.com/lucide-icons/lucide>), licensed under the ISC License
+ (with portions derived from Feather Icons under MIT). See
+ licenses/ATTRIBUTIONS.md in the upstream source.
 
-Files: usr/lib/rinx/rinx/resources/icons/add_wallet.svg
-Copyright: Creative Stall
-License: CC-BY-3.0
-Comment: "Add Wallet" by Creative Stall from Noun Project.
- <https://thenounproject.com/browse/icons/term/add-wallet/>
+Files: usr/lib/rinx/makepad_widgets/resources/icons/*
+Copyright: Makepad Authors
+License: MIT
+Comment: Bundled icons from the makepad-widgets dependency.
 
 Files: usr/lib/rinx/rinx/resources/img/apple.png
        usr/lib/rinx/rinx/resources/img/facebook.png
@@ -293,15 +292,14 @@ License: GUST-Font-License
  % http://www.latex-project.org/lppl.txt and version 1.3c or later
  % is part of all distributions of LaTeX version 2006/05/20 or later.
 
-License: SVG-Repo-terms
- Icons obtained from SVG Repo <https://www.svgrepo.com/> and used in accordance
- with the licensing terms published at <https://www.svgrepo.com/page/licensing/>.
- Individual icons carry their own upstream licences, which SVG Repo records per
- icon; consult that site for the licence of a specific icon.
-
-License: CC-BY-3.0
- Licensed under the Creative Commons Attribution 3.0 Unported licence. The full
- text is available at <https://creativecommons.org/licenses/by/3.0/legalcode>.
+License: ISC
+ Permission to use, copy, modify, and/or distribute this software for any
+ purpose with or without fee is hereby granted, provided that the above
+ copyright notice and this permission notice appear in all copies.
+ .
+ See <https://opensource.org/licenses/ISC> and
+ <https://github.com/lucide-icons/lucide/blob/main/LICENSE> for the standard
+ ISC warranty disclaimer and upstream Lucide notice.
 
 License: brand-logo-no-grant
  These files are third-party brand logos and are the trademarks of their

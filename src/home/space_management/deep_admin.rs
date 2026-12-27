@@ -10,7 +10,8 @@ use matrix_sdk::{
     Client, Room, RoomMemberships,
     deserialized_responses::SyncOrStrippedState,
     ruma::{
-        OwnedMxcUri, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, UserId,
+        OwnedMxcUri, OwnedRoomId, OwnedServerName, OwnedSpaceChildOrder, OwnedUserId, RoomId,
+        UserId,
         events::{
             SyncStateEvent,
             room::{
@@ -38,6 +39,9 @@ pub enum SpaceAccessPreset {
     InviteOnly,
     Public,
     Knock,
+    /// Preserves an existing `restricted` / `knock_restricted` (or custom) join rule
+    /// with its `allow` conditions intact so clicking "Apply access" never silently strips them.
+    PreservedRestricted,
 }
 
 impl SpaceAccessPreset {
@@ -45,6 +49,7 @@ impl SpaceAccessPreset {
         match index {
             1 => Self::Public,
             2 => Self::Knock,
+            3 => Self::PreservedRestricted,
             _ => Self::InviteOnly,
         }
     }
@@ -54,23 +59,30 @@ impl SpaceAccessPreset {
             Self::InviteOnly => 0,
             Self::Public => 1,
             Self::Knock => 2,
+            Self::PreservedRestricted => 3,
         }
     }
 
     pub fn from_join_rule(rule: &JoinRule) -> Self {
         match rule {
+            JoinRule::Invite => Self::InviteOnly,
             JoinRule::Public => Self::Public,
-            JoinRule::Knock | JoinRule::KnockRestricted(_) => Self::Knock,
-            _ => Self::InviteOnly,
+            JoinRule::Knock => Self::Knock,
+            JoinRule::Restricted(_) | JoinRule::KnockRestricted(_) => Self::PreservedRestricted,
+            _ => Self::PreservedRestricted,
         }
     }
 
-    pub fn dropdown_labels() -> Vec<String> {
-        vec![
+    pub fn dropdown_labels(include_preserved: bool) -> Vec<String> {
+        let mut labels = vec![
             crate::i18n::tr("Invite only (Private Space)").to_owned(),
             crate::i18n::tr("Public Space (Anyone can join)").to_owned(),
             crate::i18n::tr("Ask to join (Knock)").to_owned(),
-        ]
+        ];
+        if include_preserved {
+            labels.push(crate::i18n::tr("Restricted (keep existing rules)").to_owned());
+        }
+        labels
     }
 }
 
@@ -78,7 +90,7 @@ impl SpaceAccessPreset {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpaceChildMeta {
     pub suggested: bool,
-    pub order: Option<String>,
+    pub order: Option<OwnedSpaceChildOrder>,
     pub via: Vec<OwnedServerName>,
 }
 
@@ -160,7 +172,7 @@ pub async fn read_space_child_meta(room: &Room) -> HashMap<OwnedRoomId, SpaceChi
             ev.state_key,
             SpaceChildMeta {
                 suggested: ev.content.suggested,
-                order: ev.content.order.map(|o| o.to_string()),
+                order: ev.content.order,
                 via: ev.content.via,
             },
         );
@@ -306,6 +318,9 @@ pub async fn apply_space_access_preset(
     preset: SpaceAccessPreset,
 ) -> Result<String> {
     matrix_context::ensure_current(client)?;
+    if preset == SpaceAccessPreset::PreservedRestricted {
+        return Ok("Existing restricted access rules preserved.".into());
+    }
     let room = client
         .get_room(space_id)
         .ok_or_else(|| anyhow!("The selected space is unavailable."))?;
@@ -313,12 +328,15 @@ pub async fn apply_space_access_preset(
         SpaceAccessPreset::InviteOnly => JoinRule::Invite,
         SpaceAccessPreset::Public => JoinRule::Public,
         SpaceAccessPreset::Knock => JoinRule::Knock,
+        SpaceAccessPreset::PreservedRestricted => unreachable!(),
     };
     room.send_state_event(RoomJoinRulesEventContent::new(join_rule))
         .await?;
     let history = match preset {
         SpaceAccessPreset::Public => HistoryVisibility::WorldReadable,
-        SpaceAccessPreset::InviteOnly | SpaceAccessPreset::Knock => HistoryVisibility::Shared,
+        SpaceAccessPreset::InviteOnly
+        | SpaceAccessPreset::Knock
+        | SpaceAccessPreset::PreservedRestricted => HistoryVisibility::Shared,
     };
     let _ = room
         .send_state_event(RoomHistoryVisibilityEventContent::new(history))
@@ -326,13 +344,26 @@ pub async fn apply_space_access_preset(
     Ok("Space access rules updated.".into())
 }
 
-/// Toggles `m.space.child` `suggested` on an existing child room or subspace.
+fn build_space_child_suggested_content(
+    via: Vec<OwnedServerName>,
+    suggested: bool,
+    existing_order: Option<OwnedSpaceChildOrder>,
+) -> SpaceChildEventContent {
+    let mut content = SpaceChildEventContent::new(via);
+    content.suggested = suggested;
+    content.order = existing_order;
+    content
+}
+
+/// Toggles `m.space.child` `suggested` on an existing child room or subspace,
+/// preserving its `via` routing servers and `order` sort key.
 pub async fn set_space_child_suggested(
     client: &Client,
     parent_id: &RoomId,
     child_id: &RoomId,
     suggested: bool,
     existing_via: Vec<OwnedServerName>,
+    existing_order: Option<OwnedSpaceChildOrder>,
 ) -> Result<String> {
     matrix_context::ensure_current(client)?;
     let parent = client
@@ -349,8 +380,7 @@ pub async fn set_space_child_suggested(
                 .ok_or_else(|| anyhow!("Missing routing server name for space link."))?,
         );
     }
-    let mut content = SpaceChildEventContent::new(via);
-    content.suggested = suggested;
+    let content = build_space_child_suggested_content(via, suggested, existing_order);
     parent
         .send_state_event_for_key(child_id, content)
         .await?;
@@ -551,10 +581,13 @@ mod tests {
 
     #[test]
     fn access_preset_roundtrips_indices_and_join_rules() {
+        use matrix_sdk::ruma::events::room::join_rules::Restricted;
+
         for (idx, preset) in [
             (0, SpaceAccessPreset::InviteOnly),
             (1, SpaceAccessPreset::Public),
             (2, SpaceAccessPreset::Knock),
+            (3, SpaceAccessPreset::PreservedRestricted),
         ] {
             assert_eq!(SpaceAccessPreset::from_index(idx), preset);
             assert_eq!(preset.to_index(), idx);
@@ -562,6 +595,27 @@ mod tests {
         assert_eq!(SpaceAccessPreset::from_join_rule(&JoinRule::Public), SpaceAccessPreset::Public);
         assert_eq!(SpaceAccessPreset::from_join_rule(&JoinRule::Knock), SpaceAccessPreset::Knock);
         assert_eq!(SpaceAccessPreset::from_join_rule(&JoinRule::Invite), SpaceAccessPreset::InviteOnly);
+        assert_eq!(
+            SpaceAccessPreset::from_join_rule(&JoinRule::Restricted(Restricted::new(vec![]))),
+            SpaceAccessPreset::PreservedRestricted
+        );
+        assert_eq!(
+            SpaceAccessPreset::from_join_rule(&JoinRule::KnockRestricted(Restricted::new(vec![]))),
+            SpaceAccessPreset::PreservedRestricted
+        );
+        assert_eq!(SpaceAccessPreset::dropdown_labels(false).len(), 3);
+        assert_eq!(SpaceAccessPreset::dropdown_labels(true).len(), 4);
+    }
+
+    #[test]
+    fn suggested_child_content_preserves_order_and_via() {
+        let server: OwnedServerName = "example.org".try_into().unwrap();
+        let order = matrix_sdk::ruma::SpaceChildOrder::parse("001").unwrap();
+        let content =
+            build_space_child_suggested_content(vec![server.clone()], true, Some(order.clone()));
+        assert!(content.suggested);
+        assert_eq!(content.via, vec![server]);
+        assert_eq!(content.order, Some(order));
     }
 
     #[test]
