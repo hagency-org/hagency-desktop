@@ -9955,7 +9955,7 @@ bitflags! {
         // const RoomPowerLevels = 1 << 49;
         // const RoomServerAcl = 1 << 50;
         // const RoomThirdPartyInvite = 1 << 51;
-        // const RoomTombstone = 1 << 52;
+        const RoomTombstone = 1 << 52;
         // const RoomTopic = 1 << 53;
         // const SpaceChild = 1 << 54;
         // const SpaceParent = 1 << 55;
@@ -9987,6 +9987,7 @@ impl UserPowerLevels {
         retval.set(UserPowerLevels::RoomRedaction, user_power >= power_levels.for_message(MessageLikeEventType::RoomRedaction));
         retval.set(UserPowerLevels::Sticker, user_power >= power_levels.for_message(MessageLikeEventType::Sticker));
         retval.set(UserPowerLevels::RoomPinnedEvents, user_power >= power_levels.for_state(StateEventType::RoomPinnedEvents));
+        retval.set(UserPowerLevels::RoomTombstone, user_power >= power_levels.for_state(StateEventType::RoomTombstone));
         retval
     }
 
@@ -9996,7 +9997,7 @@ impl UserPowerLevels {
     }
 
     pub fn assumed_until_fetched() -> Self {
-        Self::all() - (Self::ServicePowered | Self::ServiceRepairable | Self::Ban | Self::Invite | Self::Kick | Self::Redact | Self::ModOrAdmin)
+        Self::all() - (Self::ServicePowered | Self::ServiceRepairable | Self::Ban | Self::Invite | Self::Kick | Self::Redact | Self::ModOrAdmin | Self::RoomTombstone)
     }
 
     pub fn is_mod_or_admin(self) -> bool { self.contains(Self::ModOrAdmin) }
@@ -10060,6 +10061,10 @@ impl UserPowerLevels {
     #[doc(alias("unpin"))]
     pub fn can_pin(self) -> bool {
         self.contains(UserPowerLevels::RoomPinnedEvents)
+    }
+
+    pub fn can_upgrade_room(self) -> bool {
+        self.contains(UserPowerLevels::RoomTombstone)
     }
 }
 

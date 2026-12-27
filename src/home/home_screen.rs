@@ -886,13 +886,14 @@ impl Widget for HomeScreen {
             }
         }
 
-        // Consume a contact-page Back before the StackNavigation widget sees
-        // its generated Pop on the next event turn (it otherwise pops to root).
+        // Consume a contact-page or Chat Info subpanel Back before StackNavigation sees
+        // its generated Pop on the next event turn (it otherwise pops past the subpanel/room).
         // Keep every unrelated widget/backend action in the same batch.
         let mut generated = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
         generated.retain(|action| {
             !(matches!(action.as_widget_action().cast(), StackNavigationAction::Pop)
-                && self.dismiss_mobile_profile(cx))
+                && (self.dismiss_mobile_profile(cx)
+                    || self.dismiss_mobile_chat_info_subpanel(cx)))
         });
         cx.extend_actions(generated);
 
@@ -1065,6 +1066,16 @@ impl HomeScreen {
         self.view.redraw(cx);
         true
     }
+
+    fn dismiss_mobile_chat_info_subpanel(&mut self, cx: &mut Cx) -> bool {
+        if effective_is_desktop(cx) { return false; }
+        let Some(info_id) = self.mobile_chat_info else { return false; };
+        let stack = self.view.stack_navigation(cx, ids!(view_stack));
+        stack
+            .view_by_id(cx, info_id)
+            .mobile_chat_info(cx, ids!(chat_info))
+            .step_back_subpanel(cx)
+    }
     /// Installs a variant selector on the main `AdaptiveView` that honors the
     /// current [`ViewModeOverride`] preference, and publishes each choice so
     /// that `effective_is_desktop()` always matches that same view mode.
@@ -1226,6 +1237,9 @@ impl HomeScreen {
         if stack_navigation.stack_view_ids().contains(&view_id) {
             return;
         }
+        if self.mobile_chat_info == Some(view_id) {
+            self.mobile_chat_info = None;
+        }
         let stack_navigation_view = stack_navigation.view_by_id(cx, view_id);
         Self::hide_displayed_stack_screen(cx, &stack_navigation_view);
     }
@@ -1322,20 +1336,35 @@ impl HomeScreen {
         }
         let has_current_mobile_screen = stack_navigation.current_view().is_some();
         // If it has the same room ID and the same screen type (invite, joined, etc),
-        // then we actually don't need to do anything. Otherwise we need to change it
-        // to a new screen, e.g., a joined RoomScreen or a joined SpaceLobbyScreen.
+        // then we actually don't need to do anything — unless Chat Info is covering it.
         let is_same_screen = app_state.selected_room.as_ref().is_some_and(|c|
             c == &sr && std::mem::discriminant(c) == std::mem::discriminant(&sr)
         );
-        if has_current_mobile_screen && is_same_screen {
+        if has_current_mobile_screen && is_same_screen && self.mobile_chat_info.is_none() {
             return;
         }
+        // Capture any active Chat Info view before `populate_mobile_stack_view` allocates a
+        // dynamic stack slot (which could otherwise reuse `info_id` if not currently visible).
+        let prev_chat_info = self
+            .mobile_chat_info
+            .map(|info_id| stack_navigation.view_by_id(cx, info_id));
         let Some(view_id) = self.populate_mobile_stack_view(cx, &stack_navigation, &sr) else {
             return;
         };
 
+        // Leaving Chat Info (e.g., opening a thread from RoomThreadsPanel) must clear
+        // `mobile_chat_info` and clean up the covered ChatInfo view so Back, profile
+        // dismissal, and subsequent Chat Info taps behave normally on the new screen.
+        if self.mobile_chat_info.take().is_some()
+            && let Some(info_view) = prev_chat_info
+        {
+            info_view.mobile_chat_info(cx, ids!(chat_info)).close_picker(cx);
+            info_view.mobile_chat_info(cx, ids!(chat_info)).clear();
+        }
+
         // Save the current selected_room onto the navigation stack before replacing it.
-        if has_current_mobile_screen {
+        // When returning from Chat Info to the same room, avoid duplicating it in history.
+        if has_current_mobile_screen && !is_same_screen {
             if let Some(prev) = app_state.selected_room.take() {
                 self.mobile_screen_history.push(prev);
             }
@@ -1396,17 +1425,29 @@ impl HomeScreen {
         if stack_nav.is_transitioning() {
             return;
         }
-        if self.dismiss_mobile_profile(cx) { return; }
-        if self.mobile_chat_info.is_some() {
+        if self.dismiss_mobile_profile(cx) || self.dismiss_mobile_chat_info_subpanel(cx) {
+            return;
+        }
+        if let Some(info_id) = self.mobile_chat_info {
             // StackNavigation releases the covered room. Rehydrate it through
             // the regular timeline/draft restore path before revealing it.
             // Keeping a released room live retains stale cached draw areas.
             if let Some(selected) = app_state.selected_room.as_ref() {
                 if let Some(view_id) = self.populate_mobile_stack_view(cx, &stack_nav, selected) {
+                    let info_view = stack_nav.view_by_id(cx, info_id);
+                    info_view.mobile_chat_info(cx, ids!(chat_info)).close_picker(cx);
+                    info_view.mobile_chat_info(cx, ids!(chat_info)).clear();
                     self.mobile_chat_info = None;
                     stack_nav.pop_to_view(cx, view_id);
                     self.view.redraw(cx);
                 }
+            } else {
+                let info_view = stack_nav.view_by_id(cx, info_id);
+                info_view.mobile_chat_info(cx, ids!(chat_info)).close_picker(cx);
+                info_view.mobile_chat_info(cx, ids!(chat_info)).clear();
+                self.mobile_chat_info = None;
+                stack_nav.pop_to_root(cx);
+                self.view.redraw(cx);
             }
             return;
         }
@@ -1546,6 +1587,78 @@ pub(crate) mod responsive_layout_tests {
             assert_eq!(padding.bottom, bottom, "{template}");
         }
         cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    }
+
+    #[test]
+    fn opening_thread_from_mobile_chat_info_clears_chat_info_and_restores_back_stack() {
+        let (mut cx, mut home1, mut state) = home();
+        draw_pane(&mut cx, &mut home1, &mut state, 390.0);
+        let room_name_id = RoomNameId::new(
+            matrix_sdk::RoomDisplayName::Named("General".into()),
+            ruma::owned_room_id!("!threads-stack:example.org"),
+        );
+        let joined = SelectedRoom::JoinedRoom {
+            room_name_id: room_name_id.clone(),
+        };
+        let thread = SelectedRoom::Thread {
+            room_name_id: room_name_id.clone(),
+            thread_root_event_id: ruma::owned_event_id!("$root_thread_1"),
+        };
+
+        // Simulate Chat Info open over the current joined room (not mid-transition).
+        let stack = home1.view.stack_navigation(&cx, ids!(view_stack));
+        let (info_id, info) = stack
+            .create_view_from_template(&mut cx, id!(ChatInfoStackNavigationView))
+            .unwrap();
+        info.mobile_chat_info(&mut cx, ids!(chat_info))
+            .show(&mut cx, room_name_id.clone());
+        state.selected_room = Some(joined.clone());
+        home1.mobile_chat_info = Some(info_id);
+        assert!(!home1.dismiss_mobile_chat_info_subpanel(&mut cx));
+
+        // Opening a thread from RoomThreadsPanel inside Chat Info must clear `mobile_chat_info`
+        // and clean up the Chat Info view so Back, profile dismissal, and Chat Info taps work.
+        home1.push_selected_screen_view(&mut cx, &mut state, thread.clone());
+        assert!(
+            home1.mobile_chat_info.is_none(),
+            "opening a thread from Chat Info must clear mobile_chat_info"
+        );
+        assert!(
+            info.mobile_chat_info(&cx, ids!(chat_info))
+                .displayed_room_id()
+                .is_none(),
+            "leaving Chat Info for a thread must clear the covered ChatInfo widget"
+        );
+        assert_eq!(state.selected_room, Some(thread.clone()));
+
+        // Pressing Back from the thread (with `mobile_chat_info == None` and parent room in history)
+        // must return to the parent room rather than re-opening the thread.
+        let (mut cx2, mut home2, mut state2) = home();
+        draw_pane(&mut cx2, &mut home2, &mut state2, 390.0);
+        home2.mobile_screen_history.push(joined.clone());
+        state2.selected_room = Some(thread);
+        home2.mobile_chat_info = None;
+        home2.pop_selected_screen_view(&mut cx2, &mut state2);
+        assert_eq!(state2.selected_room, Some(joined.clone()));
+        assert!(home2.mobile_screen_history.is_empty());
+        assert!(home2.mobile_chat_info.is_none());
+
+        // Re-entering the same room from Chat Info must clear `mobile_chat_info` without duplicating history.
+        let (mut cx3, mut home3, mut state3) = home();
+        draw_pane(&mut cx3, &mut home3, &mut state3, 390.0);
+        let stack3 = home3.view.stack_navigation(&cx3, ids!(view_stack));
+        let (info_id3, info3) = stack3
+            .create_view_from_template(&mut cx3, id!(ChatInfoStackNavigationView))
+            .unwrap();
+        info3
+            .mobile_chat_info(&mut cx3, ids!(chat_info))
+            .show(&mut cx3, room_name_id);
+        state3.selected_room = Some(joined.clone());
+        home3.mobile_chat_info = Some(info_id3);
+        home3.push_selected_screen_view(&mut cx3, &mut state3, joined.clone());
+        assert!(home3.mobile_chat_info.is_none());
+        assert_eq!(state3.selected_room, Some(joined));
+        assert!(home3.mobile_screen_history.is_empty());
     }
 
     fn draw_pane(cx: &mut Cx, home: &mut HomeScreen, state: &mut AppState, width: f64) {

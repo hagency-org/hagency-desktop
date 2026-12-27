@@ -36,6 +36,7 @@ pub const VOICE_MAX_BYTES: usize = 50 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VoiceMessageError {
     EmptyAudio,
+    NoAudioCaptured,
     InvalidFormat(&'static str),
     TooShort { duration_ms: u128 },
     TooLong { duration_secs: u64 },
@@ -48,6 +49,10 @@ impl fmt::Display for VoiceMessageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyAudio => write!(f, "Voice recording is empty."),
+            Self::NoAudioCaptured => write!(
+                f,
+                "No microphone audio was captured. Voice message recording requires native audio capture."
+            ),
             Self::InvalidFormat(reason) => write!(f, "Invalid audio data: {reason}"),
             Self::TooShort { duration_ms } => {
                 write!(f, "Voice recording is too short ({duration_ms} ms).")
@@ -279,32 +284,6 @@ pub fn format_duration(duration: Duration) -> String {
     format!("{mins}:{secs:02}")
 }
 
-/// Builds a valid mono PCM16 buffer of exact `duration` modulated by recorded microphone
-/// amplitude `levels`, used when a platform speech session reports level telemetry without
-/// exposing raw PCM frames.
-pub fn synthesize_envelope_pcm(
-    levels: &[f32],
-    duration: Duration,
-    sample_rate: u32,
-) -> Vec<i16> {
-    let sample_rate = sample_rate.max(8_000);
-    let clamped_duration = duration.clamp(VOICE_MIN_DURATION, VOICE_MAX_DURATION);
-    let total_samples = ((clamped_duration.as_millis() * u128::from(sample_rate)) / 1000)
-        .max(1) as usize;
-    let bars = resample_waveform(levels, VOICE_DEFAULT_WAVEFORM_BARS);
-    let mut out = Vec::with_capacity(total_samples);
-    let freq = 220.0f32;
-    let two_pi_over_sr = std::f32::consts::TAU / sample_rate as f32;
-    for i in 0..total_samples {
-        let bar_idx = (i * bars.len()) / total_samples;
-        let amp = bars[bar_idx].clamp(0.0, 1.0);
-        let carrier = (i as f32 * freq * two_pi_over_sr).sin();
-        let sample = (carrier * amp * 16_000.0).round().clamp(-32767.0, 32767.0) as i16;
-        out.push(sample);
-    }
-    out
-}
-
 /// A validated or draft MSC3245 voice message ready for upload and room delivery.
 #[derive(Clone, Debug)]
 pub struct VoiceMessageDraft {
@@ -339,43 +318,6 @@ impl VoiceMessageDraft {
                 .expect("audio/wav is a valid MIME type"),
             filename: "voice-message.wav".to_owned(),
             duration: wav.duration,
-            waveform,
-            transcript,
-        };
-        draft.validate()?;
-        Ok(draft)
-    }
-
-    /// Creates a WAV-encoded MSC3245 voice message draft from a recorded microphone
-    /// level stream and elapsed duration.
-    pub fn from_level_envelope(
-        levels: &[f32],
-        duration: Duration,
-        transcript: Option<String>,
-    ) -> Result<Self, VoiceMessageError> {
-        if duration < VOICE_MIN_DURATION {
-            return Err(VoiceMessageError::TooShort {
-                duration_ms: duration.as_millis(),
-            });
-        }
-        if duration > VOICE_MAX_DURATION {
-            return Err(VoiceMessageError::TooLong {
-                duration_secs: duration.as_secs(),
-            });
-        }
-        let pcm = synthesize_envelope_pcm(levels, duration, VOICE_SAMPLE_RATE_HZ);
-        let audio_bytes = encode_pcm16_wav(&pcm, VOICE_SAMPLE_RATE_HZ, 1)?;
-        let waveform = resample_waveform(levels, VOICE_DEFAULT_WAVEFORM_BARS);
-        let transcript = transcript
-            .map(|t| t.trim().to_owned())
-            .filter(|t| !t.is_empty());
-        let draft = Self {
-            audio_bytes,
-            mime_type: "audio/wav"
-                .parse()
-                .expect("audio/wav is a valid MIME type"),
-            filename: "voice-message.wav".to_owned(),
-            duration,
             waveform,
             transcript,
         };
@@ -576,7 +518,20 @@ impl VoiceRecorderState {
     pub fn preview_bars(&self, width: usize) -> String {
         match self {
             Self::Idle => String::new(),
-            Self::Recording { levels, .. } => waveform_preview_bars(levels, width),
+            Self::Recording {
+                levels,
+                pcm_samples,
+                ..
+            } => {
+                if !levels.is_empty() {
+                    waveform_preview_bars(levels, width)
+                } else if !pcm_samples.is_empty() {
+                    let rms = rms_levels_from_pcm(pcm_samples, width.max(VOICE_MIN_WAVEFORM_BARS));
+                    waveform_preview_bars(&rms, width)
+                } else {
+                    waveform_preview_bars(levels, width)
+                }
+            }
             Self::Ready(draft) | Self::Sending { draft, .. } => {
                 waveform_preview_bars(&draft.waveform, width)
             }
@@ -592,15 +547,15 @@ impl VoiceRecorderState {
         self.stop_with_duration(elapsed)
     }
 
-    /// Stops recording with an explicit `duration` (used directly by tests and deterministic timers)
-    /// and transitions to [`Self::Ready`].
+    /// Stops recording and transitions to [`Self::Ready`] when real PCM samples were captured.
+    ///
+    /// Never fabricates synthetic waveforms or silence when `pcm_samples` is empty.
     pub fn stop_with_duration(
         &mut self,
-        duration: Duration,
+        _duration: Duration,
     ) -> Result<&VoiceMessageDraft, VoiceMessageError> {
         let state = std::mem::replace(self, Self::Idle);
         let Self::Recording {
-            levels,
             pcm_samples,
             sample_rate,
             transcript,
@@ -611,12 +566,11 @@ impl VoiceRecorderState {
             return Err(VoiceMessageError::NotRecording);
         };
 
+        if pcm_samples.is_empty() {
+            return Err(VoiceMessageError::NoAudioCaptured);
+        }
         let transcript = (!transcript.trim().is_empty()).then_some(transcript);
-        let draft = if !pcm_samples.is_empty() {
-            VoiceMessageDraft::from_pcm16(&pcm_samples, sample_rate, 1, transcript)?
-        } else {
-            VoiceMessageDraft::from_level_envelope(&levels, duration, transcript)?
-        };
+        let draft = VoiceMessageDraft::from_pcm16(&pcm_samples, sample_rate, 1, transcript)?;
         *self = Self::Ready(draft);
         match self {
             Self::Ready(draft) => Ok(draft),
@@ -768,23 +722,57 @@ mod tests {
         assert!(quantized.iter().any(|&v| v > 0));
     }
 
+    fn sample_pcm16(duration_ms: u64) -> Vec<i16> {
+        let count = ((u128::from(duration_ms) * u128::from(VOICE_SAMPLE_RATE_HZ)) / 1000) as usize;
+        (0..count)
+            .map(|i| {
+                let t = i as f32 / VOICE_SAMPLE_RATE_HZ as f32;
+                ((t * 440.0 * std::f32::consts::TAU).sin() * 12_000.0) as i16
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recorder_refuses_to_fabricate_audio_without_captured_pcm_samples() {
+        let mut recorder = VoiceRecorderState::default();
+        recorder.start();
+        for level in [0.2, 0.7, 0.9] {
+            recorder.push_level(level);
+        }
+        recorder.set_transcript("Only level telemetry, no PCM");
+        assert_eq!(
+            recorder
+                .stop_with_duration(Duration::from_secs(2))
+                .unwrap_err(),
+            VoiceMessageError::NoAudioCaptured
+        );
+        assert!(recorder.is_idle());
+    }
+
     #[test]
     fn recorder_state_machine_handles_levels_pcm_retry_and_msc3245_payload() {
         let mut recorder = VoiceRecorderState::default();
         assert!(recorder.is_idle());
-        assert!(recorder.stop_with_duration(Duration::from_secs(1)).is_err());
+        assert_eq!(
+            recorder
+                .stop_with_duration(Duration::from_secs(1))
+                .unwrap_err(),
+            VoiceMessageError::NotRecording
+        );
 
         recorder.start();
         assert!(recorder.is_recording());
         for level in [0.1, 0.4, 0.9, 0.6, 0.2, 0.8] {
             recorder.push_level(level);
         }
+        let pcm = sample_pcm16(1850);
+        recorder.push_pcm_samples(&pcm);
         recorder.set_transcript("Hello from voice note");
         assert_eq!(recorder.preview_bars(12).chars().count(), 12);
 
         let draft = recorder
             .stop_with_duration(Duration::from_millis(1850))
-            .expect("valid voice draft")
+            .expect("valid voice draft from real PCM samples")
             .clone();
         assert!(recorder.is_ready());
         assert_eq!(draft.duration, Duration::from_millis(1850));
@@ -951,9 +939,11 @@ mod tests {
                 .get_room(room_id!("!voice:example.org"))
                 .expect("joined voice room");
 
-            let draft = VoiceMessageDraft::from_level_envelope(
-                &[0.2, 0.7, 0.9, 0.5, 0.3],
-                Duration::from_millis(1200),
+            let pcm = sample_pcm16(1200);
+            let draft = VoiceMessageDraft::from_pcm16(
+                &pcm,
+                VOICE_SAMPLE_RATE_HZ,
+                1,
                 Some("Voice note test".to_owned()),
             )
             .unwrap();

@@ -675,8 +675,9 @@ pub struct RoomInputBar {
     #[rust] voice_recorder: VoiceRecorderState,
     /// Optional native speech capture feeding live microphone levels and transcript during voice recording.
     #[rust] voice_speech_capture: Option<SpeechInput>,
-    /// Monotonic correlation ID for in-flight async voice message uploads.
-    #[rust] next_voice_request_id: u64,
+    /// Correlation IDs of in-flight async voice message uploads started by this composer,
+    /// retained across room switches so upload failures are still surfaced to the user.
+    #[rust] in_flight_voice_requests: std::collections::HashSet<u64>,
 }
 
 struct PendingPaste {
@@ -771,16 +772,20 @@ impl Widget for RoomInputBar {
             // the room's lock badge after the VM has finished that apply walk.
             self.update_encryption_state(cx, self.is_encrypted);
         }
-        // Pressing `Escape` will stop speech recording/recognition regardless of key focus.
-        let should_end_speech = matches!(event, Event::KeyDown(KeyEvent { key_code: KeyCode::Escape, .. }))
-            && matches!(self.speech_phase(), Some(SpeechPhase::Listening) | Some(SpeechPhase::Starting));
-        if should_end_speech {
-            match self.speech.as_mut() {
-                Some(speech) if speech.phase == SpeechPhase::Listening => speech.stop(),
-                _ => self.cancel_dictation(cx),
+        // Pressing `Escape` cancels active voice recording or stops speech recognition regardless of key focus.
+        if matches!(event, Event::KeyDown(KeyEvent { key_code: KeyCode::Escape, .. })) {
+            if self.voice_recorder.is_recording() {
+                self.cancel_voice_recording(cx);
+                return;
             }
-            self.update_speech_controls(cx);
-            return;
+            if matches!(self.speech_phase(), Some(SpeechPhase::Listening) | Some(SpeechPhase::Starting)) {
+                match self.speech.as_mut() {
+                    Some(speech) if speech.phase == SpeechPhase::Listening => speech.stop(),
+                    _ => self.cancel_dictation(cx),
+                }
+                self.update_speech_controls(cx);
+                return;
+            }
         }
 
         if matches!(event, Event::Signal) { self.poll_pending_sends(cx); }
@@ -1272,14 +1277,21 @@ impl RoomInputBar {
                 text_input.set_submit_on_enter(*v);
                 continue;
             }
-            if let Some(voice_res) = action.downcast_ref::<VoiceMessageSendResult>()
-                && self.timeline_kind.as_ref().map(|k| k.room_id()) == Some(&voice_res.room_id)
-            {
+            if let Some(voice_res) = action.downcast_ref::<VoiceMessageSendResult>() {
+                let owned = self.in_flight_voice_requests.remove(&voice_res.request_id);
+                let same_room =
+                    self.timeline_kind.as_ref().map(|k| k.room_id()) == Some(&voice_res.room_id);
                 let succeeded = voice_res.result.is_ok();
-                if self.voice_recorder.finish_send(voice_res.request_id, succeeded) {
+                let matched_active = same_room
+                    && self
+                        .voice_recorder
+                        .finish_send(voice_res.request_id, succeeded);
+                if matched_active || owned {
                     match &voice_res.result {
                         Ok(_) => {
-                            self.clear_replying_to(cx);
+                            if matched_active {
+                                self.clear_replying_to(cx);
+                            }
                             enqueue_popup_notification(
                                 crate::i18n::tr("Voice message sent."),
                                 PopupKind::Info,
@@ -1290,7 +1302,9 @@ impl RoomInputBar {
                             enqueue_popup_notification(err.clone(), PopupKind::Error, Some(6.0));
                         }
                     }
-                    self.sync_voice_recorder_bar(cx);
+                    if matched_active {
+                        self.sync_voice_recorder_bar(cx);
+                    }
                 }
                 continue;
             }
@@ -1407,7 +1421,7 @@ impl RoomInputBar {
             if self.voice_recorder.is_recording() {
                 self.stop_voice_recording(cx);
             } else if !self.voice_recorder.is_sending() {
-                self.start_voice_recording(cx, &text_input);
+                self.start_voice_recording();
             }
         }
         if self.button(cx, ids!(voice_stop_button)).clicked(actions)
@@ -1438,9 +1452,11 @@ impl RoomInputBar {
         if self.button(cx, ids!(voice_send_button)).clicked(actions)
             && self.voice_recorder.is_ready()
         {
-            self.next_voice_request_id = self.next_voice_request_id.wrapping_add(1).max(1);
-            let req_id = self.next_voice_request_id;
+            static NEXT_VOICE_REQUEST_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let req_id = NEXT_VOICE_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Some(draft) = self.voice_recorder.begin_send(req_id) {
+                self.in_flight_voice_requests.insert(req_id);
                 let reply = self.build_reply_metadata(&timeline_kind);
                 self.sync_voice_recorder_bar(cx);
                 spawn_send_voice_message(timeline_kind.room_id().clone(), req_id, draft, reply);
@@ -1919,19 +1935,21 @@ impl RoomInputBar {
         }
     }
 
-    fn start_voice_recording(&mut self, cx: &mut Cx, text_input: &TextInputRef) {
-        self.cancel_dictation(cx);
-        self.voice_recorder.start();
-        if NativeSpeechSession::is_supported() {
-            if let Ok(capture) = SpeechInput::start(text_input) {
-                self.voice_speech_capture = Some(capture);
-            }
-        }
-        self.sync_voice_recorder_bar(cx);
+    fn start_voice_recording(&mut self) {
+        // Raw microphone PCM capture is not yet wired in this build. Refuse to enter a fake
+        // Recording state that cannot capture real audio, and point users to working alternatives.
+        enqueue_popup_notification(
+            crate::i18n::tr(
+                "Voice message recording requires native microphone audio capture, which is not yet available in this build. Use dictation or attach an audio file instead.",
+            ),
+            PopupKind::Info,
+            Some(5.0),
+        );
     }
 
     fn poll_voice_capture(&mut self, cx: &mut Cx) {
         let mut changed = false;
+        let mut abort_error: Option<String> = None;
         if let Some(capture) = self.voice_speech_capture.as_mut() {
             let events = capture.poll();
             let level = capture.latest_level();
@@ -1945,8 +1963,17 @@ impl RoomInputBar {
                         self.voice_recorder.set_transcript(text);
                         changed = true;
                     }
-                    NativeSpeechEvent::Stopped | NativeSpeechEvent::Error(_) => {
+                    NativeSpeechEvent::Error(error) => {
                         capture.ended = true;
+                        abort_error = Some(format!("Voice recording failed: {error}"));
+                        break;
+                    }
+                    NativeSpeechEvent::Stopped => {
+                        capture.ended = true;
+                        abort_error = Some(
+                            crate::i18n::tr("Voice recording stopped unexpectedly.").to_owned(),
+                        );
+                        break;
                     }
                     _ => {}
                 }
@@ -1954,6 +1981,11 @@ impl RoomInputBar {
             if capture.ended {
                 self.voice_speech_capture = None;
             }
+        }
+        if let Some(error) = abort_error {
+            self.cancel_voice_recording(cx);
+            enqueue_popup_notification(error, PopupKind::Error, Some(6.0));
+            return;
         }
         if changed {
             self.sync_voice_recorder_bar(cx);
@@ -3854,19 +3886,60 @@ mod composer_send_tests {
 
     #[test]
     fn voice_recorder_bar_records_stops_transfers_transcript_and_discards() {
+        use super::super::voice_message::VOICE_SAMPLE_RATE_HZ;
+
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let (bar, _room) = new_test_input_bar(&mut cx);
+
+        // Clicking voice_message_button without native PCM capture must stay Idle (never fake-record).
+        let voice_btn_uid = bar
+            .borrow()
+            .unwrap()
+            .view
+            .button(&cx, ids!(voice_message_button))
+            .widget_uid();
+        let click_voice = cx.capture_actions(|cx| {
+            cx.widget_action(voice_btn_uid, ButtonAction::Clicked(KeyModifiers::default()));
+        });
+        {
+            let mut composer = bar.borrow_mut().unwrap();
+            composer.handle_actions(&mut cx, &click_voice);
+            assert!(composer.voice_recorder.is_idle());
+            assert!(!composer.view.view(&mut cx, ids!(voice_recorder_bar)).visible());
+        }
+
+        // Escape cancels an active voice recording cleanly.
+        {
+            let mut composer = bar.borrow_mut().unwrap();
+            composer.voice_recorder.start();
+            composer.sync_voice_recorder_bar(&mut cx);
+            assert!(composer.voice_recorder.is_recording());
+            composer.handle_event(
+                &mut cx,
+                &Event::KeyDown(KeyEvent {
+                    key_code: KeyCode::Escape,
+                    is_repeat: false,
+                    modifiers: KeyModifiers::default(),
+                    time: 0.0,
+                }),
+                &mut Scope::empty(),
+            );
+            assert!(composer.voice_recorder.is_idle());
+            assert!(!composer.view.view(&mut cx, ids!(voice_recorder_bar)).visible());
+        }
 
         {
             let mut composer = bar.borrow_mut().unwrap();
             assert!(composer.voice_recorder.is_idle());
             assert!(!composer.view.view(&mut cx, ids!(voice_recorder_bar)).visible());
 
-            // Simulate recording with level telemetry and transcript (hardware-free).
+            // Simulate recording with real PCM16 samples, level telemetry, and transcript.
             composer.voice_recorder.start();
             for lvl in [0.15, 0.55, 0.9, 0.4] {
                 composer.voice_recorder.push_level(lvl);
             }
+            let pcm = vec![4_000i16; (VOICE_SAMPLE_RATE_HZ as usize) * 2];
+            composer.voice_recorder.push_pcm_samples(&pcm);
             composer.voice_recorder.set_transcript("Meeting starts in 5 minutes");
             composer.sync_voice_recorder_bar(&mut cx);
             assert!(composer.view.view(&mut cx, ids!(voice_recorder_bar)).visible());
@@ -3876,8 +3949,8 @@ mod composer_send_tests {
             // Finalize recording into Ready state.
             composer
                 .voice_recorder
-                .stop_with_duration(std::time::Duration::from_millis(2400))
-                .expect("voice clip should finalize");
+                .stop_with_duration(std::time::Duration::from_millis(2000))
+                .expect("voice clip with real PCM should finalize");
             composer.sync_voice_recorder_bar(&mut cx);
             assert!(composer.voice_recorder.is_ready());
             assert!(composer.view.button(&mut cx, ids!(voice_send_button)).visible());
@@ -3903,6 +3976,21 @@ mod composer_send_tests {
             assert_eq!(refs.mentionable_text_input.text(), "Meeting starts in 5 minutes");
             assert!(composer.voice_recorder.is_idle());
             assert!(!composer.view.view(&mut cx, ids!(voice_recorder_bar)).visible());
+        }
+
+        // Switching rooms while an upload is in flight must still track and consume its result.
+        {
+            let mut composer = bar.borrow_mut().unwrap();
+            composer.in_flight_voice_requests.insert(9001);
+            let failed = cx.capture_actions(|cx| {
+                cx.action(VoiceMessageSendResult {
+                    request_id: 9001,
+                    room_id: ruma::room_id!("!other-room:example.org").to_owned(),
+                    result: Err("Upload failed".to_owned()),
+                });
+            });
+            composer.handle_actions(&mut cx, &failed);
+            assert!(!composer.in_flight_voice_requests.contains(&9001));
         }
     }
 
