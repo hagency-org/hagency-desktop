@@ -666,35 +666,53 @@ pub(crate) fn sync_live_card(cx: &mut Cx, card: &WidgetRef, code: &str, rebound:
     }
 }
 
-// TimelineMeetingCard::set_live_status requests a redraw. Cache by widget
-// as two invite events for a single meeting can be visible at once.
+struct CardBinding {
+    card: makepad_widgets::widget::WidgetWeakRef,
+    code: String,
+    status: Option<LiveStatus>,
+    cached_pin: bool,
+}
+
+// Several cards can show the same meeting. Only undo PINs we supplied,
+// never a PIN embedded in the invite that set_invite just bound.
 fn sync_card_status(cx: &mut Cx, card: &WidgetRef, code: &str, rebound: bool) {
     thread_local! {
-        static LAST: std::cell::RefCell<HashMap<WidgetUid,(String, LiveStatus)>> = Default::default();
+        static LAST: std::cell::RefCell<HashMap<WidgetUid, CardBinding>> = Default::default();
     }
-    if let Some(pin) = known_passcode(code)
-        && let Some(mut view) = card.borrow_mut::<hagency_meet_ui::TimelineMeetingCard>()
-    {
-        view.set_known_passcode(cx, Some(&pin));
-    }
-    let Some(status) = live_meeting_status(code) else {
-        return;
-    };
+    let pin = known_passcode(code);
+    let status = live_meeting_status(code);
     LAST.with_borrow_mut(|cache| {
         let uid = card.widget_uid();
-        if !rebound
-            && cache
-                .get(&uid)
-                .is_some_and(|(id, prev)| id == code && *prev == status)
-        {
-            return;
+        if cache.len() > 2048 && !cache.contains_key(&uid) {
+            cache.retain(|_, binding| binding.card.upgrade().is_some());
         }
+        if rebound {
+            cache.remove(&uid);
+        }
+        let binding = cache.entry(uid).or_insert_with(|| CardBinding {
+            card: card.downgrade(),
+            code: code.to_owned(),
+            status: None,
+            cached_pin: false,
+        });
+        if binding.code != code {
+            binding.code = code.to_owned();
+            binding.status = None;
+        }
+        let sync_pin =
+            binding.cached_pin || (pin.is_some() && !card.widget(cx, ids!(passcode_row)).visible());
         if let Some(mut view) = card.borrow_mut::<hagency_meet_ui::TimelineMeetingCard>() {
-            if cache.len() > 2048 {
-                cache.clear();
+            if sync_pin {
+                view.set_known_passcode(cx, pin.as_deref());
+                binding.cached_pin = pin.is_some();
             }
-            view.set_live_status(cx, status.0, status.1);
-            cache.insert(uid, (code.to_owned(), status));
+            // set_live_status requests a redraw even for unchanged values.
+            if let Some(status) = status
+                && binding.status != Some(status)
+            {
+                view.set_live_status(cx, status.0, status.1);
+                binding.status = Some(status);
+            }
         }
     });
 }
@@ -794,6 +812,39 @@ struct Intent {
     created: Option<MeetingInfo>,
 }
 impl Intent {
+    // Hosts and token holders can be admitted without proving the typed PIN.
+    // Replace the submission before building any reusable invite or stage state.
+    fn admit(&mut self, meeting: &MeetingInfo, role: ParticipantRole) {
+        self.requires_passcode = meeting.has_passcode;
+        if !meeting.has_passcode {
+            forget_passcode(&self.code);
+            self.pass = None;
+        } else {
+            let verified = meeting
+                .passcode
+                .as_deref()
+                .or_else(|| self.created.as_ref()?.passcode.as_deref())
+                .or_else(|| {
+                    if role != ParticipantRole::Host && self.token.is_none() {
+                        self.pass.as_deref()
+                    } else {
+                        None
+                    }
+                })
+                .filter(|pin| validate_passcode(pin));
+            if let Some(pin) = verified {
+                remember_passcode(&self.code, Some(pin));
+            }
+            self.pass = verified
+                .map(str::to_owned)
+                .or_else(|| known_passcode(&self.code));
+        }
+        if let Some(created) = &mut self.created {
+            created.has_passcode = meeting.has_passcode;
+            created.passcode = self.pass.clone();
+        }
+    }
+
     fn parse(raw: &str) -> Option<Self> {
         let parsed = parse_invite_from_text(raw.trim());
         let code = parsed
@@ -1126,6 +1177,7 @@ async fn preview(mut intent: Intent) -> Result<Reply, String> {
         .await?;
     intent.requires_passcode = preview.has_passcode;
     if !intent.requires_passcode {
+        forget_passcode(&intent.code);
         intent.pass = None;
     } else if intent.pass.is_none() {
         intent.pass = known_passcode(&intent.code);
@@ -1944,10 +1996,9 @@ impl Coordinator {
                 intent
             };
         let page = self.mount_surface(cx, ui);
-        if let Some(info) = &intent.created {
+        if !direct_stage && let Some(info) = &intent.created {
             self.remember_meeting(info);
         }
-        self.entered_passcode = intent.pass.clone();
         self.title = title;
         if direct_stage {
             self.enter_stage(cx, ui);
@@ -3000,7 +3051,6 @@ impl Coordinator {
                     let pass = passcode
                         .filter(|pin| validate_passcode(pin))
                         .or_else(|| known_passcode(&meeting_code));
-                    self.entered_passcode = pass.clone();
                     self.media.connect_audio = true;
                     let service = self.service();
                     let name = display_name();
@@ -3032,7 +3082,6 @@ impl Coordinator {
                     let passcode = passcode
                         .filter(|pin| !pin.trim().is_empty())
                         .or_else(|| known_passcode(&meeting_code));
-                    self.entered_passcode = passcode.clone();
                     let service = self.service();
                     self.job = Some(Job::spawn(async move {
                         let base = service.await;
@@ -3166,7 +3215,9 @@ impl Coordinator {
                         let pass = field.text();
                         intent.pass = (!pass.trim().is_empty()).then(|| pass.trim().to_owned());
                     }
-                    self.entered_passcode = intent.pass.clone();
+                    if let Some(pending) = &mut self.intent {
+                        pending.pass = intent.pass.clone();
+                    }
                     self.media.update(cx, microphone, camera, false);
                     self.set_busy(cx, ui, Some(&intent.code));
                     self.media_state(cx);
@@ -3443,29 +3494,18 @@ impl Coordinator {
                         self.refresh(cx, ui, state);
                     }
                     Ok(Reply::List(base, meetings)) => self.apply_agenda(cx, ui, &base, meetings),
-                    Ok(Reply::Joined(join, quick)) => {
-                        if let Some(intent) = quick.as_ref().or(self.intent.as_ref()) {
-                            let pin = quick
-                                .as_ref()
-                                .and_then(|i| i.pass.as_deref())
-                                .or(self.entered_passcode.as_deref());
-                            match &join {
-                                JoinMeetingOutcome::Joined { meeting, .. }
-                                    if !meeting.has_passcode =>
-                                {
-                                    forget_passcode(&intent.code);
-                                    self.entered_passcode = None;
-                                }
-                                JoinMeetingOutcome::Joined { meeting, .. } => {
-                                    remember_passcode(
-                                        &intent.code,
-                                        meeting.passcode.as_deref().or(pin),
-                                    );
-                                }
-                                JoinMeetingOutcome::Waiting { .. } => {
-                                    remember_passcode(&intent.code, pin)
-                                }
-                            }
+                    Ok(Reply::Joined(join, mut quick)) => {
+                        // Waiting has no authoritative role or passcode requirement.
+                        // Defer its verification until the admission event.
+                        if let JoinMeetingOutcome::Joined {
+                            meeting,
+                            self_participant,
+                            ..
+                        } = &join
+                            && let Some(intent) = quick.as_mut().or(self.intent.as_mut())
+                        {
+                            intent.admit(meeting, self_participant.role);
+                            self.entered_passcode = intent.pass.clone();
                         }
                         if let Some(mut intent) = quick {
                             // Only narrow the submitted consent. A toggle may have
@@ -3478,8 +3518,10 @@ impl Coordinator {
                                     && join.check_box(cx, ids!(mic_on)).active(cx);
                                 intent.video &= join.check_box(cx, ids!(camera_on)).active(cx);
                             }
-                            if let Some(info) = intent.created.as_ref() {
-                                self.remember_meeting(info);
+                            if let Some(info) = intent.created.as_ref()
+                                && let Some(pin) = info.host_passcode.as_deref()
+                            {
+                                self.remember_host_passcode(&info.meeting_code, pin);
                             }
                             if let JoinMeetingOutcome::Joined { meeting, .. } = &join {
                                 intent.created =
@@ -3839,6 +3881,12 @@ impl Coordinator {
         self.connected = true;
         self.finish_join(cx, ui);
         self.recently_ended.remove(&meeting.meeting_code);
+        if self.meeting.is_none()
+            && let Some(intent) = &mut self.intent
+        {
+            intent.admit(&meeting, me.role);
+            self.entered_passcode = intent.pass.clone();
+        }
         let meeting = self.joined_meeting(meeting);
         self.connected_controls(&meeting, &me);
         if me.unmute_blocked {
@@ -7529,6 +7577,105 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn bypassed_or_passwordless_admissions_never_publish_the_submitted_pin() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let ui = join_test_ui(&mut cx);
+        let state = AppState::default();
+        for (prefix, role, token, protected, saved) in [
+            (
+                "67893511",
+                ParticipantRole::Host,
+                None,
+                true,
+                Some("035792"),
+            ),
+            (
+                "67893512",
+                ParticipantRole::Member,
+                Some("valid"),
+                true,
+                Some("035792"),
+            ),
+            ("67893513", ParticipantRole::Host, None, true, None),
+            (
+                "67893514",
+                ParticipantRole::Guest,
+                None,
+                false,
+                Some("035792"),
+            ),
+        ] {
+            let mut meeting = agenda_meeting(prefix);
+            meeting.has_passcode = protected;
+            let code = MeetingCode::parse(&meeting.meeting_code).unwrap();
+            remember_passcode(code.digits(), saved);
+            let expected = saved.filter(|_| protected);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut c = Coordinator {
+                test_service: Some(format!("http://{}", listener.local_addr().unwrap())),
+                agenda_account: Some((account_session::epoch(), state.logged_in)),
+                ..Default::default()
+            };
+            let actions: ActionsBuf = vec![Box::new(MeetUiAction::JoinFromTimelineCard {
+                meeting_code: code.digits().into(),
+                passcode: Some("999999".into()),
+                pwd_token: token.map(str::to_owned),
+            })];
+            c.actions(&mut cx, &ui, &state, &actions);
+            assert!(c.entered_passcode.is_none());
+            let mut me = participant("me");
+            me.role = role;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let body = join_reply(
+                    &listener,
+                    &code,
+                    "join-guest",
+                    "200 OK",
+                    serde_json::json!({
+                        "state":"joined","session_ticket":"ticket","ws_url":"ws://127.0.0.1:1/ws",
+                        "ice_servers":[],"meeting":meeting,"self_participant":me
+                    }),
+                )
+                .await;
+                assert_eq!(body["passcode"], "999999");
+                assert_eq!(body["pwd_token"].as_str(), token);
+                (&mut c.job.as_mut().unwrap().task).await.unwrap();
+            })
+            .await
+            .unwrap();
+            c.event(&mut cx, &ui, &state, &Event::Signal);
+            let intent = c.intent.as_ref().unwrap();
+            assert_eq!(intent.pass.as_deref(), expected);
+            assert_eq!(
+                intent.created.as_ref().unwrap().passcode.as_deref(),
+                expected
+            );
+            assert_eq!(known_passcode(code.digits()).as_deref(), expected);
+            assert_eq!(c.entered_passcode.as_deref(), expected);
+            assert_eq!(c.meeting.as_ref().unwrap().passcode.as_deref(), expected);
+            assert!(!invitation(c.meeting.as_ref().unwrap()).contains("999999"));
+            c.close(&mut cx, &ui);
+            forget_passcode(code.digits());
+        }
+    }
+
+    #[test]
+    fn creation_pin_survives_host_bypass_and_passwordless_lobby_drops_stale_pin() {
+        let mut meeting = agenda_meeting("67893515");
+        let mut created = meeting.clone();
+        created.passcode = Some("123456".into());
+        let mut intent = Intent::from_info(created);
+        intent.pass = Some("999999".into());
+        intent.admit(&meeting, ParticipantRole::Host);
+        assert_eq!(known_passcode(&intent.code).as_deref(), Some("123456"));
+        assert_eq!(intent.pass.as_deref(), Some("123456"));
+        meeting.has_passcode = false;
+        intent.admit(&meeting, ParticipantRole::Guest);
+        assert!(intent.pass.is_none() && known_passcode(&intent.code).is_none());
+        assert!(intent.created.unwrap().passcode.is_none());
+    }
+
     #[test]
     fn known_pins_validate_credentials_and_fill_cards_without_live_status() {
         let code = MeetingCode::from_prefix8("99884411").unwrap();
@@ -7552,6 +7699,17 @@ mod tests {
         assert!(live_meeting_status(code.digits()).is_none());
         sync_live_card(&mut cx, &card, code.digits(), true);
         assert_eq!(card.widget(&cx, ids!(passcode_value)).text(), "012345");
+        // A recycled card must retain its own embedded PIN after cache eviction.
+        let mut info = agenda_meeting("99884411");
+        info.passcode = Some("135790".into());
+        let invite = MatrixMeetingInviteContent::from_meeting(&info).unwrap();
+        card.borrow_mut::<hagency_meet_ui::TimelineMeetingCard>()
+            .unwrap()
+            .set_invite(&mut cx, &invite);
+        sync_live_card(&mut cx, &card, code.digits(), true);
+        forget_passcode(code.digits());
+        sync_live_card(&mut cx, &card, code.digits(), false);
+        assert_eq!(card.widget(&cx, ids!(passcode_value)).text(), "135790");
     }
 
     fn join_test_ui(cx: &mut Cx) -> WidgetRef {
@@ -7646,7 +7804,7 @@ mod tests {
             let (status, reply) = if accepted {
                 (
                     "200 OK",
-                    serde_json::json!({"state":"joined","session_ticket":"ticket","ws_url":"ws://127.0.0.1:1/ws","ice_servers":[],"meeting":agenda_meeting("60143578"),"self_participant":participant("me")}),
+                    serde_json::json!({"state":"joined","session_ticket":"ticket","ws_url":"ws://127.0.0.1:1/ws","ice_servers":[],"meeting":agenda_meeting("60143578"),"self_participant":(ParticipantSummary {role:ParticipantRole::Guest, ..participant("me")})}),
                 )
             } else {
                 (
@@ -7713,6 +7871,12 @@ mod tests {
                     &mut cx,
                     &MatrixMeetingInviteContent::from_meeting(&info).unwrap(),
                 );
+            // The preceding successful admission primed the cache. Bind before
+            // launching the rejection so eviction cannot race the initial draw.
+            sync_live_card(&mut cx, &card, &digits, true);
+            if reject {
+                assert_eq!(card.widget(&cx, ids!(passcode_value)).text(), "015678");
+            }
             let mock = tokio::spawn(async move {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let info = serde_json::json!({
@@ -7729,7 +7893,7 @@ mod tests {
                 } else {
                     (
                         "200 OK",
-                        serde_json::json!({"state":"joined","session_ticket":"ticket","ws_url":"ws://127.0.0.1:1/ws","ice_servers":[],"meeting":info,"self_participant":participant("me")}),
+                        serde_json::json!({"state":"joined","session_ticket":"ticket","ws_url":"ws://127.0.0.1:1/ws","ice_servers":[],"meeting":info,"self_participant":(ParticipantSummary {role:ParticipantRole::Guest, ..participant("me")})}),
                     )
                 };
                 let body = join_reply(&listener, &code, "join-guest", status, reply).await;
@@ -7758,7 +7922,7 @@ mod tests {
                 pwd_token: None,
             })];
             c.actions(&mut cx, &ui, &state, &actions);
-            sync_live_card(&mut cx, &card, &digits, true);
+            sync_live_card(&mut cx, &card, &digits, false);
             assert_eq!(card.widget(&cx, ids!(join)).text(), "正在加入…");
             assert_eq!(hub.widget(&cx, ids!(join_now)).text(), "正在入会…");
             assert!(c.surface.is_none() && windows.window_widget().is_none());
@@ -7792,6 +7956,24 @@ mod tests {
             assert!(c.joining_code.is_none());
             assert!(!stage.widget(&cx, ids!(connecting_layer)).visible());
             assert_eq!(card.widget(&cx, ids!(join)).text(), "立即加入");
+            if reject {
+                assert!(!card.widget(&cx, ids!(passcode_row)).visible());
+                assert!(card.widget(&cx, ids!(passcode_value)).text().is_empty());
+                // Copy and join both read TimelineMeetingCard's stored PIN.
+                let clicks = cx.capture_actions(|cx| {
+                    for id in [id!(copy), id!(join)] {
+                        let uid = card.button(cx, &[id]).widget_uid();
+                        cx.widget_action(uid, ButtonAction::Clicked(KeyModifiers::default()));
+                    }
+                });
+                let actions = cx.capture_actions(|cx| {
+                    card.handle_event(cx, &Event::Actions(clicks), &mut Scope::empty())
+                });
+                assert!(actions.iter().any(|a| matches!(
+                    a.downcast_ref::<MeetUiAction>(),
+                    Some(MeetUiAction::JoinFromTimelineCard { passcode: None, .. })
+                )));
+            }
             assert_eq!(hub.widget(&cx, ids!(join_now)).text(), "立即加入");
             c.close(&mut cx, &ui);
         }
@@ -9038,7 +9220,7 @@ mod tests {
             join.widget(&cx, ids!(submit)).text(),
             tr("Joining meeting…")
         );
-        assert_eq!(c.entered_passcode.as_deref(), Some("916623"));
+        assert!(c.entered_passcode.is_none());
         tokio::time::timeout(Duration::from_secs(5), &mut c.job.as_mut().unwrap().task)
             .await
             .unwrap()

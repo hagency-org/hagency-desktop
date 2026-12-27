@@ -387,13 +387,27 @@ impl CallWindowHost {
         }
     }
 
+    // AppKit activation orders every live window front, even a retiring
+    // panel still awaiting its first geometry event. Re-park after each show.
+    fn show_window(&self, cx: &mut Cx, window: &WidgetRef) {
+        set_window_visibility(cx, window, true);
+        if self.is_compact
+            && let Some(main) = &self.window
+        {
+            set_window_visibility(cx, main, false);
+        }
+        for closing in &self.closing {
+            set_window_visibility(cx, &closing.widget, false);
+        }
+    }
+
     // Closing is asynchronous. Retain the native window ID until the OS
     // confirms closure so a new stage cannot reuse its dialog's ID.
     fn retire(&mut self, cx: &mut Cx, window: WidgetRef) {
         let handle = window.as_window();
         // Even a queued CreateWindow can still be followed by CloseWindow
         // in this frame. Keep its ID alive across a rapid PiP round trip.
-        handle.set_visible(cx, false);
+        set_window_visibility(cx, &window, false);
         handle.close(cx);
         if let Some(id) = handle.window_id() {
             self.closing.push(ClosingWindow {
@@ -402,6 +416,22 @@ impl CallWindowHost {
                 close_retried_after_geom: false,
             });
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    // Cx::platform_ops is private to Makepad. Observe the actual calls
+    // that append ShowWindow/HideWindow at the platform boundary.
+    static VISIBILITY_OPS: std::cell::RefCell<Vec<(WindowId, bool)>> = Default::default();
+}
+
+fn set_window_visibility(cx: &mut Cx, window: &WidgetRef, visible: bool) {
+    let handle = window.as_window();
+    handle.set_visible(cx, visible);
+    #[cfg(test)]
+    if let Some(id) = handle.window_id() {
+        VISIBILITY_OPS.with_borrow_mut(|ops| ops.push((id, visible)));
     }
 }
 
@@ -638,12 +668,7 @@ impl CallWindowHostRef {
             .clone();
         host.focused = w.as_window().window_id();
         cx.widget_tree_mark_dirty(host.uid);
-        w.as_window().set_visible(cx, true);
-        if host.is_compact
-            && let Some(main) = &host.window
-        {
-            main.as_window().set_visible(cx, false);
-        }
+        host.show_window(cx, &w);
         w.redraw(cx);
         Some(w.widget(cx, ids!(dialogs)))
     }
@@ -661,9 +686,7 @@ impl CallWindowHostRef {
         h.is_compact = compact;
         if !compact {
             h.hide_main_when_created = false;
-            // AppKit activation orders every live window front. The hide
-            // of the retiring panel must therefore follow the show.
-            window.as_window().set_visible(cx, true);
+            h.show_window(cx, &window);
             if let Some(pip) = h.pip.take() {
                 h.retire(cx, pip);
                 cx.widget_tree_mark_dirty(h.uid);
@@ -709,10 +732,11 @@ impl CallWindowHostRef {
         h.focused = pip.as_window().window_id();
         // Creation already orders the panel front. ShowWindow also
         // activates the app, so always park the main window last.
-        if !created_pip {
-            pip.as_window().set_visible(cx, true);
+        if created_pip {
+            set_window_visibility(cx, &window, false);
+        } else {
+            h.show_window(cx, &pip);
         }
-        window.as_window().set_visible(cx, false);
         pip.redraw(cx);
         Some(pip.widget(cx, ids!(meeting_pip)))
     }
@@ -942,6 +966,48 @@ mod tests {
             query(&mut cx, bare),
             WindowDragQueryResponse::Client
         ));
+    }
+
+    #[test]
+    fn repeated_restore_and_dialog_activation_park_a_panel_before_first_geometry() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let ui = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value =
+                script_eval!(vm, {mod.widgets.View { host := mod.widgets.CallWindowHost {} }});
+            WidgetRef::script_from_value(vm, value)
+        });
+        let host = ui.call_window_host(&cx, ids!(host));
+        host.open(&mut cx).unwrap();
+        let main = host
+            .window_widget()
+            .unwrap()
+            .as_window()
+            .window_id()
+            .unwrap();
+        host.compact(&mut cx, true).unwrap();
+        let panel = host.borrow().unwrap().focused.unwrap();
+        assert!(!cx.windows[panel].is_created);
+        VISIBILITY_OPS.with_borrow_mut(Vec::clear);
+        host.compact(&mut cx, false);
+        host.compact(&mut cx, false);
+        host.open_dialog(&mut cx).unwrap();
+        let dialog = host.borrow().unwrap().focused.unwrap();
+        assert_eq!(host.borrow().unwrap().closing[0].id, panel);
+        VISIBILITY_OPS.with_borrow(|ops| {
+            assert_eq!(
+                ops.as_slice(),
+                &[
+                    (main, true),
+                    (panel, false),
+                    (main, true),
+                    (panel, false),
+                    (dialog, true),
+                    (panel, false)
+                ]
+            )
+        });
     }
 
     #[test]
