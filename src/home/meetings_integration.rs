@@ -1676,16 +1676,12 @@ impl Coordinator {
         } else {
             tr("Join Meeting")
         };
-        if let Some(dialog) = &self.dialog {
-            let join = dialog.widget(cx, ids!(join_dialog));
-            if action.is_some()
-                && let Some(mut view) = join.borrow_mut::<JoinMeetingDialogView>()
-            {
-                view.set_error(cx, "");
-            }
-            let button = join.button(cx, ids!(submit));
-            button.set_text(cx, label);
-            button.set_enabled(cx, action.is_none());
+        if let Some(mut dialog) = self
+            .dialog
+            .as_ref()
+            .and_then(|d| d.borrow_mut::<call_window::MeetDialogs>())
+        {
+            dialog.set_join_pending(cx, action.is_some(), label);
         }
         if let Some(page) = &self.surface
             && !self.direct_stage
@@ -3259,6 +3255,16 @@ impl Coordinator {
                     Ok(Reply::List(base, meetings)) => self.apply_agenda(cx, ui, &base, meetings),
                     Ok(Reply::Joined(join, quick)) => {
                         if let Some(mut intent) = quick {
+                            // Only narrow the submitted consent. A toggle may have
+                            // changed between the original click and the form lock.
+                            if let Some(dialog) = &self.dialog {
+                                let join = dialog.widget(cx, ids!(join_dialog));
+                                self.media.connect_audio &=
+                                    join.check_box(cx, ids!(connect_audio)).active(cx);
+                                intent.microphone &= self.media.connect_audio
+                                    && join.check_box(cx, ids!(mic_on)).active(cx);
+                                intent.video &= join.check_box(cx, ids!(camera_on)).active(cx);
+                            }
                             if let Some(info) = intent.created.as_ref() {
                                 self.remember_meeting(info);
                             }
@@ -8509,6 +8515,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn join_dialog_locks_after_dispatch_and_honors_late_device_opt_out() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let ui = join_test_ui(&mut cx);
+        let state = AppState::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let code = MeetingCode::from_prefix8("60143578").unwrap();
+        let mut c = Coordinator {
+            test_service: Some(format!("http://{}", listener.local_addr().unwrap())),
+            agenda_account: Some((account_session::epoch(), state.logged_in)),
+            ..Default::default()
+        };
+        c.open_dialog(&mut cx, &ui, &state, false, false);
+        let dialog = c.dialog.clone().unwrap();
+        let join = dialog.widget(&cx, ids!(join_dialog));
+        join.widget(&cx, ids!(code))
+            .set_text(&mut cx, code.digits());
+        join.widget(&cx, ids!(display_name))
+            .set_text(&mut cx, "Alice");
+        join.check_box(&cx, ids!(camera_on))
+            .set_active(&mut cx, true, Animate::No);
+        let submit = join.button(&cx, ids!(submit));
+        let buttons = cx.capture_actions(|cx| {
+            cx.widget_action(
+                submit.widget_uid(),
+                ButtonAction::Clicked(KeyModifiers::default()),
+            )
+        });
+        let actions = cx.capture_actions(|cx| {
+            dialog.handle_event(cx, &Event::Actions(buttons), &mut Scope::empty())
+        });
+        assert!(actions.iter().any(|a| matches!(
+            a.downcast_ref::<MeetUiAction>(),
+            Some(MeetUiAction::JoinDirect {
+                microphone: true,
+                camera: true,
+                connect_audio: true,
+                ..
+            })
+        )));
+        // The original event is already queued, but the user opted out before dispatch.
+        for id in [id!(camera_on), id!(connect_audio)] {
+            join.check_box(&cx, &[id])
+                .set_active(&mut cx, false, Animate::No);
+        }
+        c.actions(&mut cx, &ui, &state, &actions);
+        for round in [actions, ActionsBuf::new()] {
+            dialog.handle_event(&mut cx, &Event::Actions(round), &mut Scope::empty());
+            assert!(!submit.borrow().unwrap().enabled());
+            assert!(join.button(&cx, ids!(cancel)).borrow().unwrap().enabled());
+            assert!(
+                !join
+                    .button(&cx, ids!(fill_code))
+                    .borrow()
+                    .unwrap()
+                    .enabled()
+            );
+            for id in [id!(connect_audio), id!(mic_on), id!(camera_on)] {
+                assert!(join.widget(&cx, &[id]).disabled(&cx));
+            }
+            for id in [id!(code), id!(passcode), id!(display_name)] {
+                assert!(join.widget(&cx, &[id]).disabled(&cx));
+                assert!(join.text_input(&cx, &[id]).is_read_only());
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            join_reply(&listener, &code, "join-guest", "200 OK", serde_json::json!({
+                "state":"joined","session_ticket":"ticket","ws_url":"ws://127.0.0.1:1/ws",
+                "ice_servers":[],"meeting":agenda_meeting("60143578"),"self_participant":participant("me")
+            })).await;
+            (&mut c.job.as_mut().unwrap().task).await.unwrap();
+        }).await.unwrap();
+        c.event(&mut cx, &ui, &state, &Event::Signal);
+        assert!(c.dialog.is_none() && c.direct_stage);
+        let intent = c.intent.as_ref().unwrap();
+        assert!(!intent.microphone && !intent.video && !c.media.connect_audio);
+        assert!(!c.media.flags[0] && !c.media.flags[1]);
+        c.close(&mut cx, &ui);
+    }
+
+    #[tokio::test]
     async fn standalone_join_and_schedule_dialog_replace_an_unjoined_lobby() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let ui=cx.with_vm(|vm|{
@@ -8578,10 +8664,38 @@ mod tests {
         );
         assert!(host(&ui, &mut cx).window_widget().is_none());
         assert_eq!(join.widget(&cx, ids!(submit)).text(), tr("Join Meeting"));
+        let submit = join.button(&cx, ids!(submit));
+        // The simulated request had no valid code in the live form.
+        assert!(!submit.borrow().unwrap().enabled());
+        assert!(!join.text_input(&cx, ids!(code)).is_read_only());
+        assert!(!join.widget(&cx, ids!(mic_on)).disabled(&cx));
+        let dialog = c.dialog.as_ref().unwrap();
+        join.widget(&cx, ids!(code)).set_text(
+            &mut cx,
+            &MeetingCode::from_prefix8("12345678").unwrap().formatted(),
+        );
+        for (name, valid) in [("   ", false), ("Alice", true)] {
+            join.widget(&cx, ids!(display_name)).set_text(&mut cx, name);
+            dialog.handle_event(
+                &mut cx,
+                &Event::Actions(ActionsBuf::new()),
+                &mut Scope::empty(),
+            );
+            assert_eq!(submit.borrow().unwrap().enabled(), valid);
+        }
         c.actions(&mut cx, &ui, &state, &actions);
         assert!(c.job.is_some() && c.joining_code.is_some());
-        let cancel: ActionsBuf = vec![Box::new(MeetUiAction::CloseModalDialog)];
-        c.actions(&mut cx, &ui, &state, &cancel);
+        let cancel = join.button(&cx, ids!(cancel)).widget_uid();
+        let click = cx.capture_actions(|cx| {
+            cx.widget_action(cancel, ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        let actions = cx.capture_actions(|cx| {
+            c.dialog
+                .as_ref()
+                .unwrap()
+                .handle_event(cx, &Event::Actions(click), &mut Scope::empty())
+        });
+        c.actions(&mut cx, &ui, &state, &actions);
         assert!(c.job.is_none() && c.dialog.is_none() && c.joining_code.is_none());
         assert!(JOINING_CODE.with_borrow(Option::is_none));
         assert!(host(&ui, &mut cx).window_widget().is_none());

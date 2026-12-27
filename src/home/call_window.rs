@@ -164,7 +164,7 @@ script_mod! {
         width: Fill height: Fill flow: Overlay
         preparation := SolidView {
             width: Fill height: Fill
-            draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
+            draw_bg +: {color: instance(#xEEF2F7)} // theme-content: match fixed PreJoinLobbyView canvas
             lobby := PreJoinLobbyView {}
         }
         stage_container := SolidView {
@@ -178,7 +178,8 @@ script_mod! {
         }
     }
 
-    mod.widgets.MeetDialogs = View {
+    mod.widgets.MeetDialogs = set_type_default() do #(MeetDialogs::register_widget(vm)) {
+        ..mod.widgets.View
         width: Fill height: Fill flow: Overlay
         join_dialog := JoinMeetingDialogView {}
         schedule_dialog := ScheduleMeetingDialogView {visible: false}
@@ -201,15 +202,85 @@ script_mod! {
     }
     mod.widgets.CallWindow = Window {
         caption_bar +: {
-            draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
-            caption_label +: {label +: {draw_text +: {color: mod.widgets.RINX_INK_SECONDARY}}}
+            draw_bg +: {color: instance(#xEEF2F7)} // theme-content: match fixed PreJoinLobbyView canvas
+            caption_label +: {label +: {draw_text +: {color: #x334155}}} // theme-content: contrasting caption on PreJoinLobbyView canvas
         }
         window.inner_size: vec2(1180, 760)
         window.title: #(crate::i18n::tr("Meetings"))
-        pass +: {clear_color: mod.widgets.RINX_PAGE}
+        pass +: {clear_color: #xEEF2F7} // theme-content: match fixed PreJoinLobbyView canvas
         body +: { meeting_surface := mod.widgets.MeetSurface {} }
     }
     mod.widgets.CallWindowHost = #(CallWindowHost::register_widget(vm)) {}
+}
+
+// Desktop windows and mobile overlays dispatch through the same form guard.
+#[derive(Script, ScriptHook, Widget)]
+pub struct MeetDialogs {
+    #[deref]
+    view: View,
+    #[rust]
+    join_pending: bool,
+}
+
+impl MeetDialogs {
+    pub(super) fn set_join_pending(&mut self, cx: &mut Cx, pending: bool, label: &str) {
+        let join = self.view.widget(cx, ids!(join_dialog));
+        if !join.visible() {
+            return;
+        }
+        self.join_pending = pending;
+        if pending
+            && let Some(mut form) = join.borrow_mut::<hagency_meet_ui::JoinMeetingDialogView>()
+        {
+            form.set_error(cx, "");
+        }
+        for id in [id!(connect_audio), id!(mic_on), id!(camera_on)] {
+            join.widget(cx, &[id]).set_disabled(cx, pending);
+        }
+        for id in [id!(code), id!(display_name), id!(passcode)] {
+            join.widget(cx, &[id]).set_disabled(cx, pending);
+            join.text_input(cx, &[id]).set_is_read_only(cx, pending);
+        }
+        join.button(cx, ids!(fill_code)).set_enabled(cx, !pending);
+        let submit = join.button(cx, ids!(submit));
+        submit.set_text(cx, label);
+        submit.set_enabled(
+            cx,
+            !pending
+                && hagency_meet_proto::MeetingCode::parse(&join.widget(cx, ids!(code)).text())
+                    .is_ok()
+                && !join.widget(cx, ids!(display_name)).text().trim().is_empty(),
+        );
+    }
+}
+
+impl Widget for MeetDialogs {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        // Disabled checkbox styling alone does not block pointer or keyboard hits.
+        if self.join_pending
+            && !matches!(
+                event,
+                Event::Actions(_) | Event::NextFrame(_) | Event::Timer(_)
+            )
+        {
+            self.view
+                .widget(cx, ids!(join_dialog.cancel))
+                .handle_event(cx, event, scope);
+            return;
+        }
+        self.view.handle_event(cx, event, scope);
+        if self.join_pending && matches!(event, Event::Actions(_)) {
+            // JoinMeetingDialogView validates (and may enable submit) after
+            // Coordinator::actions. Keep cancel live but veto re-submission.
+            self.view
+                .button(cx, ids!(join_dialog.submit))
+                .set_enabled(cx, false);
+        }
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        self.view.draw_walk(cx, scope, walk)
+    }
 }
 
 struct ClosingWindow {
@@ -459,8 +530,15 @@ impl CallWindowHostRef {
         if let Some(mut window) = self.window_widget() {
             script_apply_eval!(cx, window, {
                 pass.clear_color: #x101722 // theme-content: match Hagency dark video stage canvas
-                caption_bar.draw_bg.color: #x101722 // theme-content: match Hagency dark video stage canvas
-                caption_bar.caption_label.label.draw_text.color: #x94A3B8 // theme-content: video stage caption
+            });
+            // The stock caption and its label are child widgets, not Window fields.
+            let mut caption = window.widget(cx, ids!(caption_bar));
+            script_apply_eval!(cx, caption, {
+                draw_bg.color: #x101722 // theme-content: match Hagency dark video stage canvas
+            });
+            let mut label = caption.widget(cx, ids!(caption_label.label));
+            script_apply_eval!(cx, label, {
+                draw_text.color: #x94A3B8 // theme-content: video stage caption
             });
             window.redraw(cx);
         }
@@ -585,9 +663,35 @@ impl CallWindowHostRef {
         let expected = if stage {
             0xff101722 // theme-content: match Hagency dark video stage canvas
         } else {
-            crate::theme::argb(crate::theme::snapshot(cx).page)
+            0xffeef2f7 // theme-content: match fixed PreJoinLobbyView canvas
         };
         assert_eq!(crate::theme::argb(cx.passes[pass].clear_color), expected);
+        let mut bg = [0.; 4];
+        let caption = window.view(cx, ids!(caption_bar));
+        caption
+            .borrow()
+            .unwrap()
+            .draw_bg
+            .draw_vars
+            .get_instance(cx, id!(color), &mut bg);
+        assert_eq!(
+            crate::theme::argb(vec4(bg[0], bg[1], bg[2], bg[3])),
+            expected
+        );
+        let ink = window
+            .label(cx, ids!(caption_bar.caption_label.label))
+            .borrow()
+            .unwrap()
+            .draw_text
+            .color;
+        assert_eq!(
+            crate::theme::argb(ink),
+            if stage {
+                0xff94a3b8 // theme-content: video stage caption
+            } else {
+                0xff334155 // theme-content: contrasting caption on PreJoinLobbyView canvas
+            }
+        );
         assert_eq!(window.widget(cx, ids!(preparation)).visible(), !stage);
         assert_eq!(window.widget(cx, ids!(stage_container)).visible(), stage);
     }
@@ -596,6 +700,36 @@ impl CallWindowHostRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lobby_and_stage_canvas_match_their_content_in_both_appearances() {
+        use crate::theme::{Appearance, Selection};
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let ui = cx.with_vm(|vm| {
+                crate::theme::tests::install(
+                    vm,
+                    Selection {
+                        appearance,
+                        ..Default::default()
+                    },
+                );
+                crate::app::register_widgets(vm);
+                let v =
+                    script_eval!(vm, {mod.widgets.View { host := mod.widgets.CallWindowHost {} }});
+                WidgetRef::script_from_value(vm, v)
+            });
+            let host = ui.call_window_host(&cx, ids!(host));
+            let page = host.open(&mut cx).unwrap();
+            host.assert_canvas(&mut cx, false);
+            host.use_stage_canvas(&mut cx);
+            page.widget(&cx, ids!(preparation))
+                .set_visible(&mut cx, false);
+            page.widget(&cx, ids!(stage_container))
+                .set_visible(&mut cx, true);
+            host.assert_canvas(&mut cx, true);
+        }
+    }
 
     #[test]
     fn compact_before_native_creation_hides_main_and_retires_panel_on_restore() {
