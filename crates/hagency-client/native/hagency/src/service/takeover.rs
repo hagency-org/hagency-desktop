@@ -164,12 +164,14 @@ fn parse_ps_line(line: &str) -> Option<(i32, u32, &str)> {
 /// isolated test installation, never a Desktop window (which has no `daemon
 /// run` arguments), and never a shell or agent whose own arguments only
 /// mention such a command.
+#[cfg(test)]
 pub(crate) fn is_stray_daemon(args: &str) -> bool {
     stray_daemon_trailing_args(args).is_some()
 }
 
 /// Process IDs of stray daemons in `ps -A -ww -o pid=,uid=,args=` output
 /// that belong to `uid`, other than `own`.
+#[cfg(test)]
 pub(crate) fn stray_daemons(ps: &str, uid: u32, own: u32) -> Vec<i32> {
     ps.lines()
         .filter_map(|line| {
