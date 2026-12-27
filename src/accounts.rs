@@ -101,7 +101,14 @@ pub(crate) fn refresh() -> anyhow::Result<()> {
 
 pub(crate) async fn remove_session(root: &Path, user: &UserId) -> anyhow::Result<()> {
     let path = account_dir(root, user).join("persistent_state/session");
-    crate::persistence::credential_state::remove_account(path, user.to_owned()).await
+    crate::persistence::credential_state::remove_account(path, user.to_owned()).await?;
+    let root = root.to_path_buf();
+    let user = user.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::persistence::startup_hydration::remove_snapshot_from_dir(&root, &user);
+    })
+    .await;
+    Ok(())
 }
 
 /// Preserve encrypted stores across logout or SSO reauthentication without

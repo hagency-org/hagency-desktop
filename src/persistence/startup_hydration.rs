@@ -10,20 +10,25 @@
 //! Security & account-isolation invariants:
 //! - Encrypted at rest with `matrix_sdk_store_encryption::StoreCipher`
 //!   (XChaCha20-Poly1305) wrapped by a per-account 32-byte key stored via
-//!   `hagency_store::private` and domain-bound to the exact `OwnedUserId`
-//!   using BLAKE3 KDF (`blake3::derive_key`).
-//! - Wrong key, wrong account, truncated file, tampered ciphertext, bad magic,
-//!   or schema version mismatch always fails closed and returns `None`.
+//!   `hagency_store::private` and domain-bound to `KEY_DOMAIN`,
+//!   `SCHEMA_VERSION`, and the exact `OwnedUserId` using BLAKE3 KDF
+//!   (`blake3::derive_key`).
+//! - Wrong key, wrong account, truncated file, trailing bytes, tampered
+//!   ciphertext, bad magic, schema version mismatch, or non-private / symlinked
+//!   file always fails closed and returns `None`.
 //! - Writes happen atomically (`hagency_store::private::replace` — temp file +
 //!   owner-only permissions + atomic rename) on a single coalesced background
-//!   writer thread so UI event handling never blocks on disk I/O.
+//!   writer thread fenced by a monotonic session generation counter and
+//!   serialized against logout deletion so in-flight writes can never recreate
+//!   files after sign-out.
 
 use std::{
     collections::HashMap,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -254,8 +259,9 @@ impl StartupHydrationSnapshot {
             selected_room: &self.selected_room,
             rooms: &self.rooms,
         };
-        let encoded = rmp_serde::to_vec(&view).unwrap_or_default();
-        *blake3::hash(&encoded).as_bytes()
+        let mut hasher = blake3::Hasher::new();
+        let _ = rmp_serde::encode::write(&mut hasher, &view);
+        *hasher.finalize().as_bytes()
     }
 }
 
@@ -281,25 +287,38 @@ fn key_path(app_data_root: &Path, user_id: &UserId) -> PathBuf {
 }
 
 fn derive_account_wrapping_key(raw_secret: &[u8; 32], user_id: &UserId) -> Zeroizing<[u8; 32]> {
-    let mut material = Zeroizing::new(Vec::with_capacity(32 + 1 + user_id.as_str().len()));
+    let mut material = Zeroizing::new(Vec::with_capacity(32 + 2 + 1 + user_id.as_str().len()));
     material.extend_from_slice(raw_secret);
+    material.extend_from_slice(&SCHEMA_VERSION.to_le_bytes());
     material.push(0);
     material.extend_from_slice(user_id.as_str().as_bytes());
     Zeroizing::new(blake3::derive_key(KEY_DOMAIN, &material))
 }
 
-fn read_account_key_if_present(
-    app_data_root: &Path,
-    user_id: &UserId,
-) -> Option<Zeroizing<[u8; 32]>> {
+enum KeyRead {
+    Present(Zeroizing<[u8; 32]>),
+    Missing,
+    InvalidLength,
+}
+
+fn read_account_key(app_data_root: &Path, user_id: &UserId) -> Result<KeyRead> {
     let path = key_path(app_data_root, user_id);
-    let bytes = Zeroizing::new(hagency_store::private::read_secret(&path).ok()?);
-    if bytes.len() != 32 {
-        return None;
+    match hagency_store::private::read_secret(&path) {
+        Ok(bytes) => {
+            let bytes = Zeroizing::new(bytes);
+            if bytes.len() != 32 {
+                return Ok(KeyRead::InvalidLength);
+            }
+            let mut raw = Zeroizing::new([0u8; 32]);
+            raw.copy_from_slice(&bytes);
+            Ok(KeyRead::Present(derive_account_wrapping_key(&raw, user_id)))
+        }
+        Err(hagency_store::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(KeyRead::Missing)
+        }
+        Err(hagency_store::Error::NotFound) => Ok(KeyRead::Missing),
+        Err(err) => Err(anyhow!("failed to read startup hydration key: {err}")),
     }
-    let mut raw = Zeroizing::new([0u8; 32]);
-    raw.copy_from_slice(&bytes);
-    Some(derive_account_wrapping_key(&raw, user_id))
 }
 
 fn load_or_create_account_key(
@@ -310,22 +329,38 @@ fn load_or_create_account_key(
     std::fs::create_dir_all(app_data_root)?;
     hagency_store::private::directory(&account_dir)
         .map_err(|e| anyhow!("failed to secure startup hydration directory: {e}"))?;
-    if let Some(existing) = read_account_key_if_present(app_data_root, user_id) {
+
+    let key_state = read_account_key(app_data_root, user_id)?;
+    if let KeyRead::Present(existing) = key_state {
         return Ok(existing);
     }
 
     let path = key_path(app_data_root, user_id);
     let mut fresh = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(fresh.as_mut());
+
+    if matches!(key_state, KeyRead::InvalidLength) {
+        // Only replace an existing key file that already passed `private::read_secret`
+        // (regular owner-private file, not a symlink or policy violation).
+        hagency_store::private::replace(&path, fresh.as_slice())
+            .map_err(|e| anyhow!("failed to replace invalid startup hydration key: {e}"))?;
+        return Ok(derive_account_wrapping_key(&fresh, user_id));
+    }
+
     match hagency_store::private::write_new(&path, fresh.as_slice()) {
         Ok(()) => Ok(derive_account_wrapping_key(&fresh, user_id)),
         Err(hagency_store::Error::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            if let Some(existing) = read_account_key_if_present(app_data_root, user_id) {
-                Ok(existing)
-            } else {
-                hagency_store::private::replace(&path, fresh.as_slice())
-                    .map_err(|e| anyhow!("failed to replace invalid startup hydration key: {e}"))?;
-                Ok(derive_account_wrapping_key(&fresh, user_id))
+            match read_account_key(app_data_root, user_id)? {
+                KeyRead::Present(existing) => Ok(existing),
+                KeyRead::InvalidLength => {
+                    hagency_store::private::replace(&path, fresh.as_slice()).map_err(|e| {
+                        anyhow!("failed to replace invalid startup hydration key: {e}")
+                    })?;
+                    Ok(derive_account_wrapping_key(&fresh, user_id))
+                }
+                KeyRead::Missing => {
+                    Err(anyhow!("startup hydration key disappeared during creation"))
+                }
             }
         }
         Err(err) => Err(anyhow!("failed to create startup hydration key: {err}")),
@@ -342,9 +377,9 @@ pub fn encode_encrypted_snapshot(
     let cipher_export = cipher
         .export_with_key(wrapping_key.as_slice())
         .map_err(|e| anyhow!("failed to export StoreCipher: {e}"))?;
-    let plaintext = Zeroizing::new(rmp_serde::to_vec(snapshot)?);
+    let mut plaintext = Zeroizing::new(rmp_serde::to_vec(snapshot)?);
     let encrypted = cipher
-        .encrypt_value_data(plaintext.to_vec())
+        .encrypt_value_data(std::mem::take(&mut *plaintext))
         .map_err(|e| anyhow!("failed to encrypt startup hydration snapshot: {e}"))?;
     let encrypted_bytes = rmp_serde::to_vec(&encrypted)?;
 
@@ -364,8 +399,8 @@ pub fn encode_encrypted_snapshot(
 /// Decrypts and decodes an AEAD-encrypted startup hydration blob.
 ///
 /// Always fails closed (returning `None`) on bad magic, schema mismatch,
-/// truncation, wrong key, tampered ciphertext, deserialization failure, or
-/// mismatched `expected_user_id`.
+/// truncation, trailing bytes, wrong key, tampered ciphertext, deserialization
+/// failure, or mismatched `expected_user_id`.
 pub fn decode_encrypted_snapshot(
     wrapping_key: &[u8; 32],
     expected_user_id: &UserId,
@@ -390,17 +425,31 @@ pub fn decode_encrypted_snapshot(
     let cipher_export = &blob[HEADER_LEN..payload_offset];
     let encrypted_bytes = &blob[payload_offset..];
     let cipher = StoreCipher::import_with_key(wrapping_key.as_slice(), cipher_export).ok()?;
-    let encrypted: EncryptedValue = rmp_serde::from_slice(encrypted_bytes).ok()?;
+    let mut encrypted_de = rmp_serde::Deserializer::new(std::io::Cursor::new(encrypted_bytes));
+    let encrypted: EncryptedValue = Deserialize::deserialize(&mut encrypted_de).ok()?;
+    if encrypted_de.position() != encrypted_bytes.len() as u64 {
+        return None;
+    }
     let plaintext = Zeroizing::new(cipher.decrypt_value_data(encrypted).ok()?);
-    let snapshot: StartupHydrationSnapshot = rmp_serde::from_slice(&plaintext).ok()?;
+    let mut plaintext_de = rmp_serde::Deserializer::new(std::io::Cursor::new(plaintext.as_slice()));
+    let snapshot: StartupHydrationSnapshot = Deserialize::deserialize(&mut plaintext_de).ok()?;
+    if plaintext_de.position() != plaintext.len() as u64 {
+        return None;
+    }
     if snapshot.user_id.as_str() != expected_user_id.as_str() {
         return None;
     }
     Some(snapshot)
 }
 
-/// Encrypts and atomically saves `snapshot` to `app_data_root` for `snapshot.user_id`.
-pub fn save_snapshot_to_dir(
+static SESSION_GEN: AtomicU64 = AtomicU64::new(1);
+static SNAPSHOT_IO_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+fn current_session_gen() -> u64 {
+    SESSION_GEN.load(Ordering::Acquire)
+}
+
+fn save_snapshot_to_dir_unlocked(
     app_data_root: &Path,
     snapshot: &StartupHydrationSnapshot,
 ) -> Result<()> {
@@ -412,6 +461,17 @@ pub fn save_snapshot_to_dir(
     Ok(())
 }
 
+/// Encrypts and atomically saves `snapshot` to `app_data_root` for `snapshot.user_id`.
+pub fn save_snapshot_to_dir(
+    app_data_root: &Path,
+    snapshot: &StartupHydrationSnapshot,
+) -> Result<()> {
+    let _io_guard = SNAPSHOT_IO_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    save_snapshot_to_dir_unlocked(app_data_root, snapshot)
+}
+
 /// Synchronously loads and decrypts the startup snapshot for `user_id` under `app_data_root`.
 /// Returns `None` if no snapshot exists or if validation/decryption fails.
 pub fn load_snapshot_from_dir(
@@ -419,12 +479,21 @@ pub fn load_snapshot_from_dir(
     user_id: &UserId,
 ) -> Option<StartupHydrationSnapshot> {
     let path = snapshot_path(app_data_root, user_id);
-    let meta = std::fs::metadata(&path).ok()?;
+    let file = hagency_store::private::open(&path, false).ok()?;
+    let meta = file.metadata().ok()?;
     if meta.len() == 0 || meta.len() > MAX_SNAPSHOT_FILE_BYTES {
         return None;
     }
-    let key = read_account_key_if_present(app_data_root, user_id)?;
-    let blob = std::fs::read(&path).ok()?;
+    let KeyRead::Present(key) = read_account_key(app_data_root, user_id).ok()? else {
+        return None;
+    };
+    let mut blob = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_SNAPSHOT_FILE_BYTES + 1)
+        .read_to_end(&mut blob)
+        .ok()?;
+    if blob.is_empty() || blob.len() as u64 > MAX_SNAPSHOT_FILE_BYTES {
+        return None;
+    }
     decode_encrypted_snapshot(&key, user_id, &blob)
 }
 
@@ -433,9 +502,44 @@ pub fn load_snapshot(user_id: &UserId) -> Option<StartupHydrationSnapshot> {
     load_snapshot_from_dir(crate::app_data_dir(), user_id)
 }
 
-/// Removes the persisted startup snapshot for `user_id` (e.g., on explicit logout).
+/// Removes the persisted startup snapshot and its wrapping key for `user_id`
+/// (e.g., on explicit logout), serialized against any in-flight background write.
 pub fn remove_snapshot_from_dir(app_data_root: &Path, user_id: &UserId) {
+    SESSION_GEN.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut cache) = PREVIEW_CACHE.lock() {
+        if cache
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.as_str() == user_id.as_str())
+        {
+            cache.owner = None;
+            cache.by_room.clear();
+        }
+    }
+    {
+        let mut state = WRITER_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.snapshot.user_id.as_str() == user_id.as_str())
+        {
+            state.pending = None;
+        }
+        if state
+            .last_written
+            .as_ref()
+            .is_some_and(|(owner, _)| owner.as_str() == user_id.as_str())
+        {
+            state.last_written = None;
+        }
+    }
+    let _io_guard = SNAPSHOT_IO_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let _ = std::fs::remove_file(snapshot_path(app_data_root, user_id));
+    let _ = std::fs::remove_file(key_path(app_data_root, user_id));
 }
 
 /// Converts a hydrated room summary back into a [`JoinedRoomInfo`] suitable for
@@ -584,17 +688,20 @@ static PREVIEW_CACHE: LazyLock<Mutex<PreviewCacheState>> = LazyLock::new(|| {
     })
 });
 
-/// Clears all in-memory snapshot preview & deduplication caches (called on
-/// logout / account switch to prevent any cross-account state reuse).
+/// Clears all in-memory snapshot preview & deduplication caches and advances
+/// the session generation fence (called on logout / account switch to prevent
+/// cross-account state reuse and fence out in-flight background writes).
 pub fn clear_runtime_cache() {
+    SESSION_GEN.fetch_add(1, Ordering::AcqRel);
     if let Ok(mut cache) = PREVIEW_CACHE.lock() {
         cache.owner = None;
         cache.by_room.clear();
     }
-    if let Ok(mut state) = WRITER_STATE.lock() {
-        state.pending = None;
-        state.last_written = None;
-    }
+    let mut state = WRITER_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.pending = None;
+    state.last_written = None;
 }
 
 /// Captures a lightweight snapshot synchronously from the UI-side `RoomsListRef`,
@@ -755,9 +862,10 @@ pub fn schedule_enriched_background_save(
     mut snapshot: StartupHydrationSnapshot,
     client: Option<matrix_sdk::Client>,
 ) {
+    let session_gen = current_session_gen();
     let app_data_root = crate::app_data_dir().to_path_buf();
     let Some(client) = client else {
-        schedule_background_save(app_data_root, snapshot);
+        schedule_background_save_for_gen(app_data_root, snapshot, session_gen);
         return;
     };
 
@@ -768,7 +876,7 @@ pub fn schedule_enriched_background_save(
         .take(MAX_ASYNC_PREVIEW_ROOMS)
         .any(|r| r.latest_preview_text.is_none());
     if !needs_enrichment {
-        schedule_background_save(app_data_root, snapshot);
+        schedule_background_save_for_gen(app_data_root, snapshot, session_gen);
         return;
     }
 
@@ -777,7 +885,7 @@ pub fn schedule_enriched_background_save(
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        schedule_background_save(app_data_root, snapshot);
+        schedule_background_save_for_gen(app_data_root, snapshot, session_gen);
         return;
     }
 
@@ -792,6 +900,9 @@ pub fn schedule_enriched_background_save(
 
         let mut new_previews: Vec<(OwnedRoomId, CachedPreview)> = Vec::new();
         for room_summary in snapshot.rooms.iter_mut().take(MAX_ASYNC_PREVIEW_ROOMS) {
+            if current_session_gen() != session_gen {
+                return;
+            }
             if room_summary.latest_preview_text.is_some() {
                 continue;
             }
@@ -799,6 +910,9 @@ pub fn schedule_enriched_background_save(
                 continue;
             };
             let latest = RoomExt::latest_event(&room).await;
+            if current_session_gen() != session_gen {
+                return;
+            }
             if let Some(preview) = extract_latest_preview(&latest) {
                 room_summary.latest_event_ts_ms = Some(preview.ts_ms);
                 room_summary.latest_preview_text = Some(preview.text.clone());
@@ -808,9 +922,16 @@ pub fn schedule_enriched_background_save(
             }
         }
 
+        if current_session_gen() != session_gen {
+            return;
+        }
+
         if !new_previews.is_empty()
             && let Ok(mut cache) = PREVIEW_CACHE.lock()
         {
+            if current_session_gen() != session_gen {
+                return;
+            }
             if cache.owner.as_ref() != Some(&snapshot.user_id) {
                 cache.owner = Some(snapshot.user_id.clone());
                 cache.by_room.clear();
@@ -820,7 +941,7 @@ pub fn schedule_enriched_background_save(
             }
         }
 
-        schedule_background_save(app_data_root, snapshot);
+        schedule_background_save_for_gen(app_data_root, snapshot, session_gen);
     });
 }
 
@@ -867,6 +988,7 @@ struct PendingSave {
     app_data_root: PathBuf,
     snapshot: StartupHydrationSnapshot,
     digest: [u8; 32],
+    session_gen: u64,
 }
 
 struct WriterState {
@@ -889,11 +1011,25 @@ static WRITER_WAKE: LazyLock<Condvar> = LazyLock::new(Condvar::new);
 /// Never blocks the UI thread on disk I/O; identical snapshots are deduplicated
 /// by content digest.
 pub fn schedule_background_save(app_data_root: PathBuf, snapshot: StartupHydrationSnapshot) {
+    schedule_background_save_for_gen(app_data_root, snapshot, current_session_gen());
+}
+
+fn schedule_background_save_for_gen(
+    app_data_root: PathBuf,
+    snapshot: StartupHydrationSnapshot,
+    session_gen: u64,
+) {
+    if current_session_gen() != session_gen {
+        return;
+    }
     let digest = snapshot.content_digest();
     let mut state = match WRITER_STATE.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
+    if current_session_gen() != session_gen {
+        return;
+    }
     if state
         .last_written
         .as_ref()
@@ -906,6 +1042,7 @@ pub fn schedule_background_save(app_data_root: PathBuf, snapshot: StartupHydrati
         app_data_root,
         snapshot,
         digest,
+        session_gen,
     });
     if !state.thread_started {
         state.thread_started = true;
@@ -919,6 +1056,39 @@ pub fn schedule_background_save(app_data_root: PathBuf, snapshot: StartupHydrati
         }
     }
     WRITER_WAKE.notify_one();
+}
+
+fn write_job_if_current(job: PendingSave) -> bool {
+    let write_result = {
+        let _io_guard = SNAPSHOT_IO_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if current_session_gen() != job.session_gen {
+            return false;
+        }
+        save_snapshot_to_dir_unlocked(&job.app_data_root, &job.snapshot)
+    };
+
+    match write_result {
+        Ok(()) => {
+            let mut state = match WRITER_STATE.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if current_session_gen() == job.session_gen {
+                state.last_written = Some((job.snapshot.user_id, job.digest));
+            }
+            log!(
+                "Saved encrypted startup hydration snapshot ({} rooms).",
+                job.snapshot.rooms.len()
+            );
+            true
+        }
+        Err(err) => {
+            error!("Failed to persist startup hydration snapshot: {err}");
+            false
+        }
+    }
 }
 
 fn background_writer_loop() {
@@ -938,20 +1108,7 @@ fn background_writer_loop() {
         };
 
         let Some(job) = next else { continue };
-        match save_snapshot_to_dir(&job.app_data_root, &job.snapshot) {
-            Ok(()) => {
-                if let Ok(mut state) = WRITER_STATE.lock() {
-                    state.last_written = Some((job.snapshot.user_id, job.digest));
-                }
-                log!(
-                    "Saved encrypted startup hydration snapshot ({} rooms).",
-                    job.snapshot.rooms.len()
-                );
-            }
-            Err(err) => {
-                error!("Failed to persist startup hydration snapshot: {err}");
-            }
-        }
+        let _ = write_job_if_current(job);
     }
 }
 
@@ -1052,7 +1209,9 @@ mod tests {
         // Phase breakdown for diagnostics.
         let path = snapshot_path(tmp.path(), &alice);
         let t0 = Instant::now();
-        let key = read_account_key_if_present(tmp.path(), &alice).unwrap();
+        let KeyRead::Present(key) = read_account_key(tmp.path(), &alice).unwrap() else {
+            panic!("expected startup hydration key");
+        };
         let blob = std::fs::read(&path).unwrap();
         let t_io = t0.elapsed();
         let export_len = u32::from_le_bytes([blob[6], blob[7], blob[8], blob[9]]) as usize;
@@ -1131,9 +1290,137 @@ mod tests {
         assert!(decode_encrypted_snapshot(&key_alice, &alice, &blob[..8]).is_none());
         assert!(decode_encrypted_snapshot(&key_alice, &alice, &[]).is_none());
 
-        // 8. Account isolation on disk: Bob cannot read Alice's snapshot.
+        // 8. Trailing bytes after MessagePack payload return None.
+        let mut trailing = blob.clone();
+        trailing.push(0x00);
+        assert!(decode_encrypted_snapshot(&key_alice, &alice, &trailing).is_none());
+        trailing.extend_from_slice(b"extra");
+        assert!(decode_encrypted_snapshot(&key_alice, &alice, &trailing).is_none());
+
+        // 9. Account isolation on disk: Bob cannot read Alice's snapshot.
         save_snapshot_to_dir(tmp.path(), &snapshot).unwrap();
         assert!(load_snapshot_from_dir(tmp.path(), &bob).is_none());
+    }
+
+    #[test]
+    fn remove_snapshot_deletes_snapshot_and_key_for_target_account_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let alice = owned_user_id!("@alice:example.org");
+        let bob = owned_user_id!("@bob:example.org");
+        let snap_alice = make_synthetic_snapshot(&alice, 3);
+        let snap_bob = make_synthetic_snapshot(&bob, 2);
+
+        save_snapshot_to_dir(tmp.path(), &snap_alice).unwrap();
+        save_snapshot_to_dir(tmp.path(), &snap_bob).unwrap();
+        assert!(snapshot_path(tmp.path(), &alice).exists());
+        assert!(key_path(tmp.path(), &alice).exists());
+        assert!(snapshot_path(tmp.path(), &bob).exists());
+        assert!(key_path(tmp.path(), &bob).exists());
+
+        remove_snapshot_from_dir(tmp.path(), &alice);
+
+        assert!(!snapshot_path(tmp.path(), &alice).exists());
+        assert!(!key_path(tmp.path(), &alice).exists());
+        assert!(load_snapshot_from_dir(tmp.path(), &alice).is_none());
+
+        // Bob's snapshot and key remain completely untouched and readable.
+        assert!(snapshot_path(tmp.path(), &bob).exists());
+        assert!(key_path(tmp.path(), &bob).exists());
+        assert_eq!(
+            load_snapshot_from_dir(tmp.path(), &bob).as_ref(),
+            Some(&snap_bob)
+        );
+    }
+
+    #[test]
+    fn generation_fence_blocks_stale_background_writes_after_logout_or_clear() {
+        let tmp = tempfile::tempdir().unwrap();
+        let alice = owned_user_id!("@alice:example.org");
+        let snapshot = make_synthetic_snapshot(&alice, 2);
+
+        let stale_gen = current_session_gen();
+        clear_runtime_cache();
+        assert!(current_session_gen() > stale_gen);
+
+        // Stale enqueue is rejected without touching disk.
+        schedule_background_save_for_gen(tmp.path().to_path_buf(), snapshot.clone(), stale_gen);
+        assert!(!snapshot_path(tmp.path(), &alice).exists());
+        assert!(!key_path(tmp.path(), &alice).exists());
+
+        // Even a job already popped by the writer loop is dropped under SNAPSHOT_IO_LOCK.
+        let stale_job = PendingSave {
+            app_data_root: tmp.path().to_path_buf(),
+            digest: snapshot.content_digest(),
+            snapshot: snapshot.clone(),
+            session_gen: stale_gen,
+        };
+        assert!(!write_job_if_current(stale_job));
+        assert!(!snapshot_path(tmp.path(), &alice).exists());
+        assert!(!key_path(tmp.path(), &alice).exists());
+
+        // Verify content_digest ignores saved_at_unix_ms.
+        let mut later = snapshot.clone();
+        later.saved_at_unix_ms += 99_999;
+        assert_eq!(snapshot.content_digest(), later.content_digest());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_insecure_permissions_fail_closed_on_load_and_key_write() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let alice = owned_user_id!("@alice:example.org");
+        let snapshot = make_synthetic_snapshot(&alice, 2);
+        save_snapshot_to_dir(tmp.path(), &snapshot).unwrap();
+
+        // 1. Replace snapshot file with a symlink pointing to the valid snapshot: must fail closed.
+        let snap_file = snapshot_path(tmp.path(), &alice);
+        let relocated = tmp.path().join("relocated.rsh1");
+        std::fs::rename(&snap_file, &relocated).unwrap();
+        symlink(&relocated, &snap_file).unwrap();
+        assert!(load_snapshot_from_dir(tmp.path(), &alice).is_none());
+
+        // Restore regular snapshot, then widen permissions to 0o644: must fail closed.
+        std::fs::remove_file(&snap_file).unwrap();
+        std::fs::rename(&relocated, &snap_file).unwrap();
+        std::fs::set_permissions(&snap_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_snapshot_from_dir(tmp.path(), &alice).is_none());
+        std::fs::set_permissions(&snap_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            load_snapshot_from_dir(tmp.path(), &alice).as_ref(),
+            Some(&snapshot)
+        );
+
+        // 2. Policy-violating key file (0o644 or symlink) must fail closed and NEVER be overwritten.
+        let key_file = key_path(tmp.path(), &alice);
+        let original_key = std::fs::read(&key_file).unwrap();
+        std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_or_create_account_key(tmp.path(), &alice).is_err());
+        assert!(save_snapshot_to_dir(tmp.path(), &snapshot).is_err());
+        assert_eq!(std::fs::read(&key_file).unwrap(), original_key);
+        assert_eq!(
+            std::fs::symlink_metadata(&key_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+
+        let key_target = tmp.path().join("external.key");
+        std::fs::write(&key_target, &original_key).unwrap();
+        std::fs::set_permissions(&key_target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(&key_file).unwrap();
+        symlink(&key_target, &key_file).unwrap();
+        assert!(load_or_create_account_key(tmp.path(), &alice).is_err());
+        assert!(save_snapshot_to_dir(tmp.path(), &snapshot).is_err());
+        assert!(
+            std::fs::symlink_metadata(&key_file)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[test]

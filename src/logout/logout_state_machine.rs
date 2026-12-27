@@ -374,6 +374,12 @@ impl LogoutStateMachine {
         }
 
         // From here on, all failures are unrecoverable
+        let owner = pin.owner().clone();
+        let app_data = crate::app_data_dir().to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::persistence::startup_hydration::remove_snapshot_from_dir(&app_data, &owner);
+        })
+        .await;
 
         // Close tabs (desktop only)
         if self.config.is_desktop {
@@ -638,7 +644,11 @@ fn set_logout_point_of_no_return(value: bool) {
 fn set_logout_in_progress(value: bool) {
     // Block replacement services before synchronously retiring native authority.
     let prev = LOGOUT_IN_PROGRESS.swap(value, Ordering::AcqRel);
-    if value { crate::article_app::invalidate_sessions(); crate::assistant::invalidate(); }
+    if value {
+        crate::article_app::invalidate_sessions();
+        crate::assistant::invalidate();
+        crate::persistence::startup_hydration::clear_runtime_cache();
+    }
     if prev != value {
         // Emit the action here (only when the value has changed)
         Cx::post_action(LogoutAction::InProgress(value));

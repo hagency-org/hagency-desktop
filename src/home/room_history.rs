@@ -346,6 +346,7 @@ impl RoomHistoryPanel {
         self.exhausted = false;
         self.error = None;
         self.media = None;
+        self.inbox.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.back_swipe = Default::default();
     }
 

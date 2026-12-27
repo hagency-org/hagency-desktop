@@ -10080,6 +10080,8 @@ pub async fn clear_app_state(config: &LogoutConfig) -> Result<()> {
     set_blocked_users(HashSet::default());
     ALL_JOINED_ROOMS.lock().unwrap().clear();
     OWN_DISPLAY_NAME.lock().unwrap().take();
+    crate::persistence::startup_hydration::clear_runtime_cache();
+    crate::persistence::message_search_index::evict_if_owner_mismatch(None);
     LOGOUT_NOTIFY.notify_one();
 
     let on_clear_appstate = Arc::new(Notify::new());
@@ -10146,6 +10148,8 @@ async fn change_account_ui() -> Result<()> {
     set_blocked_users(HashSet::default());
     ALL_JOINED_ROOMS.lock().unwrap().clear();
     OWN_DISPLAY_NAME.lock().unwrap().take();
+    crate::persistence::startup_hydration::clear_runtime_cache();
+    crate::persistence::message_search_index::evict_if_owner_mismatch(None);
     let on_clear_appstate = Arc::new(Notify::new());
     Cx::post_action(LogoutAction::ClearAppState { on_clear_appstate: on_clear_appstate.clone() });
     tokio::time::timeout(Duration::from_secs(15), on_clear_appstate.notified()).await

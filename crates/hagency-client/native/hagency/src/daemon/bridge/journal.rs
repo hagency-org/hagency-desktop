@@ -85,7 +85,7 @@ impl Journal {
         }
         // Only a file created by this call gets initialized. Existing files
         // must already carry the complete current recovery contract.
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(|_| error(503, "daemon_bridge_journal_unavailable"))?;
         if created {
             let tx = db.unchecked_transaction().map_err(|_| error(503, "daemon_bridge_journal_unavailable"))?;
@@ -320,6 +320,17 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("journal.sqlite3");
         let journal = Journal::open(&path).unwrap();
+        {
+            let db = journal.0.lock().unwrap();
+            let journal_mode: String = db
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert!(journal_mode.eq_ignore_ascii_case("wal"));
+            let synchronous: i64 = db
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(synchronous, 2, "bridge journal must enforce synchronous=FULL");
+        }
         let id = journal.pending("owner-package-command").unwrap();
         assert!(matches!(
             journal.admit(&id, "fingerprint").unwrap(),

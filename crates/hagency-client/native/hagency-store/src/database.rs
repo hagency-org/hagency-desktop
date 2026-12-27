@@ -249,11 +249,10 @@ pub(crate) fn open(directory: &Path, definition: Schema) -> Result<Database, Err
     // the PASSIVE checkpoint at close and leaves both the -wal and the -shm in
     // place instead of unlinking them; committed frames stay in the WAL and
     // are replayed by the next open, which already admits leftover -wal, -shm
-    // and -journal files above. Under WAL mode, synchronous=NORMAL preserves
-    // database integrity and process-crash durability while avoiding per-commit
-    // F_FULLFSYNC stalls on macOS.
+    // and -journal files above. Every commit is synced under synchronous=FULL,
+    // so no committed data depends on the close-time checkpoint.
     db.pragma_update(None, "journal_mode", "WAL")?;
-    db.pragma_update(None, "synchronous", "NORMAL")?;
+    db.pragma_update(None, "synchronous", "FULL")?;
     db.pragma_update(None, "foreign_keys", "ON")?;
     Ok(Database {
         connection: db,
@@ -579,5 +578,22 @@ mod tests {
             open(&state, definition(3, &[FIRST, SECOND])),
             Err(Error::MigrationMadeByAnotherBuild { version: 3, .. })
         ));
+    }
+
+    #[test]
+    fn open_enforces_wal_and_full_synchronous_durability() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let db = open(&state, definition(1, &[])).unwrap();
+        let journal_mode: String = db
+            .connection
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert!(journal_mode.eq_ignore_ascii_case("wal"));
+        let synchronous: i64 = db
+            .connection
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 2, "store must enforce PRAGMA synchronous = FULL");
     }
 }
