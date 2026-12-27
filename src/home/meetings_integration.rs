@@ -1,6 +1,9 @@
 //! Account-scoped meeting workflow. Native callbacks and HTTP tasks never
 //! borrow widgets. Only the UI event loop changes the meeting surface.
-pub use super::desktop_screen_capture::{NativeCaptureTarget, TargetKind, screen_share_sources};
+pub use super::desktop_screen_capture::{
+    NativeCaptureTarget, TargetKind, screen_share_sources, screen_share_sources_with_thumbnails,
+};
+use super::desktop_screen_capture::{CaptureTier, ScreenCaptureProfile};
 use super::{
     desktop_screen_capture,
     call_window::{self, CallWindowAction, CallWindowHostRef, CallWindowHostWidgetRefExt},
@@ -24,7 +27,8 @@ use hagency_meet_proto::{
 };
 use hagency_meet_ui::{
     DeviceKind, MeetUiAction, MeetingHubView, MeetingMiniPipView, MeetingSecurity,
-    MeetingStageView, PreJoinLobbyView, JoinMeetingDialogView, ScheduleMeetingDialogView,
+    ScreenShareQualityMode, ScreenShareQualityTier, ScreenShareSource, MeetingStageView,
+    PreJoinLobbyView, JoinMeetingDialogView, ScheduleMeetingDialogView,
 };
 use hagency_rtc::{
     DecodedVideoFrame, MeetApiClient, PlatformMediaBackend, RtcClientEvent, RtcSessionController,
@@ -1102,6 +1106,116 @@ fn save_recording(tmp: &Path, dir: &Path, code: &str) -> std::io::Result<PathBuf
     Ok(path)
 }
 
+struct SourcePreviews {
+    ticket: u64,
+    receiver: oneshot::Receiver<Vec<NativeCaptureTarget>>,
+}
+
+#[derive(Default)]
+struct ScreenQualityController {
+    mode: ScreenShareQualityMode,
+    profile: ScreenCaptureProfile,
+    candidate: Option<ScreenShareQualityTier>,
+    consecutive: u8,
+    switched: Option<Instant>,
+}
+
+impl ScreenQualityController {
+    fn set_mode(&mut self, mode: ScreenShareQualityMode) {
+        self.mode = mode;
+        self.candidate = None;
+        self.consecutive = 0;
+        self.switched = None;
+        self.profile.set(match mode {
+            ScreenShareQualityMode::Auto | ScreenShareQualityMode::Fhd1080p60 => {
+                ScreenShareQualityTier::Fhd1080p60
+            }
+            ScreenShareQualityMode::Ultra2K => ScreenShareQualityTier::Ultra2K,
+            ScreenShareQualityMode::Hd720p30 => ScreenShareQualityTier::Hd720p30,
+        });
+    }
+
+    fn reset_share(&mut self) {
+        // Detach an old worker before clearing its hardware ceiling.
+        self.profile = ScreenCaptureProfile::default();
+        self.set_mode(self.mode);
+    }
+
+    fn sample(
+        &mut self,
+        now: Instant,
+        q: &hagency_meet_ui::UiNetworkQuality,
+        uplink_bps: Option<u64>,
+    ) {
+        use ScreenShareQualityTier::*;
+        if self.mode != ScreenShareQualityMode::Auto {
+            return;
+        }
+        let tier = self.profile.tier();
+        let rtt = q.rtt_ms;
+        let loss = q.loss_up_pct.max(q.loss_down_pct);
+        // Static slides may send very little. Only an actual RTC bandwidth
+        // estimate can impose a capacity ceiling, never the traffic counter.
+        let severe = matches!(q.bars, 1..=2)
+            || rtt.is_some_and(|ms| ms > 180)
+            || loss > 3.
+            || uplink_bps.is_some_and(|bps| bps < 3_000_000);
+        let moderate = q.bars == 3
+            || rtt.is_some_and(|ms| ms > 95)
+            || loss > 1.2
+            || uplink_bps.is_some_and(|bps| bps < 8_500_000);
+        let initial = self.switched.is_none();
+        let (target, samples, cooldown) = if tier != Hd720p30 && severe {
+            (Hd720p30, 2, 3)
+        } else if tier == Ultra2K && moderate {
+            (Fhd1080p60, 2, 3)
+        } else if tier == Hd720p30
+            && !severe
+            && q.bars >= 3
+            && rtt.is_some_and(|ms| ms <= 140)
+            && loss < 2.
+        {
+            (Fhd1080p60, 6, 6)
+        } else if tier == Fhd1080p60
+            && !moderate
+            && q.bars == 4
+            && initial
+            && rtt.is_some_and(|ms| ms <= 80)
+            && loss < 1.
+        {
+            (Ultra2K, 5, 0)
+        } else if tier == Fhd1080p60
+            && !moderate
+            && q.bars == 4
+            && rtt.is_some_and(|ms| ms <= 75)
+            && loss < 0.8
+        {
+            (Ultra2K, 6, 6)
+        } else {
+            self.candidate = None;
+            self.consecutive = 0;
+            return;
+        };
+        if self.candidate != Some(target) {
+            self.candidate = Some(target);
+            self.consecutive = 0;
+        }
+        self.consecutive = self.consecutive.saturating_add(1);
+        if self.consecutive >= samples
+            && self.switched.is_none_or(|last| {
+                now.saturating_duration_since(last) >= Duration::from_secs(cooldown)
+            })
+        {
+            self.profile.set(target);
+            if self.profile.tier() != tier {
+                self.switched = Some(now);
+            }
+            self.candidate = None;
+            self.consecutive = 0;
+        }
+    }
+}
+
 #[derive(Default)]
 struct RenderStats {
     sampled_at: Option<Instant>,
@@ -1183,6 +1297,8 @@ pub(crate) struct Coordinator {
     pending_share_source: Option<Option<String>>,
     share_request: Option<(String, String)>,
     auto_share: bool,
+    auto_pip_for_share: bool,
+    active_share_target: Option<TargetKind>,
     local_recording: bool,
     room_recording_active: bool,
     recorder_name: Option<String>,
@@ -1213,6 +1329,12 @@ pub(crate) struct Coordinator {
     // retains the role from Welcome/PeerJoined even after promotion.
     role_changes: std::collections::HashMap<String, ParticipantRole>,
     sources_refreshed: Option<Instant>,
+    picker_open: bool,
+    source_previews: Option<SourcePreviews>,
+    #[cfg(test)]
+    test_preview_queue: Option<std::sync::mpsc::Sender<oneshot::Sender<Vec<NativeCaptureTarget>>>>,
+    displayed_quality: Option<(ScreenShareQualityMode, ScreenShareQualityTier)>,
+    preview_generation: Arc<AtomicU64>,
     source_count: usize,
     meeting: Option<MeetingInfo>,
     peers: Vec<ParticipantSummary>,
@@ -1673,14 +1795,44 @@ impl Coordinator {
         cx.redraw_all();
     }
 
+    fn sync_share_window(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        if !self.desktop {
+            return;
+        }
+        // Use the actual stream after permission fallback, never the requested ID.
+        let target = self
+            .media
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.stream.as_ref())
+            .filter(|_| self.media.flags[2])
+            .map(|stream| stream.target);
+        self.share_target_changed(cx, ui, target);
+    }
+
+    fn share_target_changed(&mut self, cx: &mut Cx, ui: &WidgetRef, target: Option<TargetKind>) {
+        let was_display = matches!(self.active_share_target, Some(TargetKind::Display(_)));
+        self.active_share_target = target;
+        if matches!(target, Some(TargetKind::Display(_))) {
+            if !was_display && !self.pip {
+                self.compact(cx, ui, true);
+                self.auto_pip_for_share = self.pip;
+            }
+        } else if std::mem::take(&mut self.auto_pip_for_share) && self.pip {
+            self.compact(cx, ui, false);
+        }
+    }
+
     fn compact(&mut self, cx: &mut Cx, ui: &WidgetRef, pip: bool) {
+        // Explicit focus, minimize and restore take precedence over auto-PiP.
+        self.auto_pip_for_share = false;
         let Some(page) = self.surface.as_ref() else {
             return;
         };
-        self.pip = pip;
         if self.desktop {
             self.pip_view = host(ui, cx).compact(cx, pip);
         }
+        self.pip = pip && (!self.desktop || self.pip_view.is_some());
         let show_stage = self.connected || self.direct_stage;
         page.widget(cx, ids!(preparation))
             .set_visible(cx, !show_stage);
@@ -1690,7 +1842,10 @@ impl Coordinator {
             .set_visible(cx, show_stage && !self.desktop && pip);
         if let Some(mut mini) = self.mini(cx).borrow_mut::<MeetingMiniPipView>() {
             mini.set_overlay(cx, !self.desktop);
-            mini.set_muted(cx, !self.media.flags[0]);
+            mini.set_muted(
+                cx,
+                !self.media.flags[0] || self.media.bridge.audio.is_whisper_mode(),
+            );
             mini.set_screen_sharing(cx, self.media.flags[2]);
             mini.set_screen_share_request(cx, self.share_request.clone());
             if let Some(speaker) = self.speaker() {
@@ -1698,17 +1853,18 @@ impl Coordinator {
             }
         }
         self.media.roster_dirty = true;
-        page.redraw(cx);
+        if !self.desktop || !self.pip {
+            page.redraw(cx);
+        }
     }
 
     fn mini(&self, cx: &Cx) -> WidgetRef {
-        self.pip_view
-            .clone()
-            .or_else(|| {
-                self.surface
-                    .as_ref()
-                    .map(|p| p.widget(cx, ids!(meeting_pip)))
-            })
+        if self.desktop {
+            return self.pip_view.clone().unwrap_or_default();
+        }
+        self.surface
+            .as_ref()
+            .map(|p| p.widget(cx, ids!(meeting_pip)))
             .unwrap_or_default()
     }
 
@@ -1883,6 +2039,12 @@ impl Coordinator {
 
     fn reset_controls(&mut self) {
         self.stats = RenderStats::default();
+        self.auto_pip_for_share = false;
+        self.active_share_target = None;
+        self.cancel_source_previews();
+        self.picker_open = false;
+        self.displayed_quality = None;
+        self.set_screen_share_quality(ScreenShareQualityMode::Auto);
         self.advisor = None;
         self.entered_host_passcode = None;
         self.elapsed = None;
@@ -2141,27 +2303,102 @@ impl Coordinator {
         }
     }
 
-    fn refresh_share_sources(&mut self, cx: &mut Cx, stage_ref: &WidgetRef) {
-        if !self.connected
-            || !DESKTOP
-            || self
-                .sources_refreshed
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
-        {
+    fn cancel_source_previews(&mut self) {
+        self.preview_generation.fetch_add(1, Ordering::AcqRel);
+        self.source_previews = None;
+    }
+
+    fn request_source_previews(&mut self) {
+        let (tx, receiver) = oneshot::channel();
+        let generation = self.preview_generation.clone();
+        let ticket = generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.source_previews = Some(SourcePreviews { ticket, receiver });
+        #[cfg(test)]
+        if let Some(queue) = &self.test_preview_queue {
+            queue.send(tx).unwrap();
             return;
         }
-        if let Some(mut stage) = stage_ref.borrow_mut::<MeetingStageView>() {
+        if std::thread::Builder::new()
+            .name("meeting-previews".into())
+            .spawn(move || {
+                let cancelled = || generation.load(Ordering::Acquire) != ticket || tx.is_closed();
+                let sources = desktop_screen_capture::picker_sources(cancelled);
+                if !cancelled() && tx.send(sources).is_ok() {
+                    SignalToUI::set_ui_signal();
+                }
+            })
+            .is_err()
+        {
+            self.source_previews = None;
+        }
+    }
+
+    // A click can change the drawer without emitting a MeetUiAction.
+    // Check after UI actions and on the timer, and consume results on Signal.
+    fn refresh_share_sources(&mut self, cx: &mut Cx, stage_ref: &WidgetRef, force: bool) {
+        if !self.connected || !DESKTOP {
+            return;
+        }
+        let open = !self.pip
+            && stage_ref
+                .borrow::<MeetingStageView>()
+                .is_some_and(|stage| stage.is_source_picker_open());
+        if self.picker_open != open || (force && open) {
+            self.cancel_source_previews();
+            self.picker_open = open;
+            self.sources_refreshed = None;
+        }
+
+        let sources = if let Some(batch) = self.source_previews.as_mut() {
+            let ticket = batch.ticket;
+            let result = batch.receiver.try_recv();
+            if matches!(result, Err(oneshot::error::TryRecvError::Empty)) {
+                return;
+            }
+            self.source_previews = None;
+            if !open || ticket != self.preview_generation.load(Ordering::Acquire) {
+                return;
+            }
+            let Ok(sources) = result else { return };
+            sources
+        } else {
+            if self
+                .sources_refreshed
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+            {
+                return;
+            }
             self.sources_refreshed = Some(Instant::now());
-            let sources = screen_share_sources();
+            if open {
+                self.request_source_previews();
+                if self.source_previews.is_some() {
+                    return;
+                }
+            }
+            screen_share_sources()
+        };
+        if let Some(mut stage) = stage_ref.borrow_mut::<MeetingStageView>() {
+            if open && !stage.is_source_picker_open() {
+                self.cancel_source_previews();
+                return;
+            }
             self.source_count = sources.len();
             stage.set_screen_share_sources(
                 cx,
                 sources
                     .into_iter()
-                    .map(|s| hagency_meet_ui::ScreenShareSource {
-                        id: s.id,
-                        title: s.title,
-                        is_display: matches!(s.kind, TargetKind::Display(_)),
+                    .map(|s| {
+                        let source = ScreenShareSource::new(
+                            s.id,
+                            s.title,
+                            matches!(s.kind, TargetKind::Display(_)),
+                        );
+                        match s.thumbnail_rgba {
+                            Some(rgba) if open => {
+                                source.with_thumbnail(s.thumbnail_width, s.thumbnail_height, rgba)
+                            }
+                            _ => source,
+                        }
                     })
                     .collect(),
             );
@@ -2493,6 +2730,7 @@ impl Coordinator {
         {
             lobby.set_display_name(cx, name.trim());
         }
+        let mut refresh_picker = false;
         let active_room = || state.selected_room.as_ref().map(|r| r.room_id().clone());
         for action in actions {
             if let Some(notification) = action.downcast_ref::<MeetingNotice>() {
@@ -2866,6 +3104,11 @@ impl Coordinator {
                     notice("The host has disabled self-unmute.", PopupKind::Warning);
                     self.media_state(cx);
                 }
+                RefreshScreenShareSources if self.connected && DESKTOP => refresh_picker = true,
+                SetScreenShareQuality(mode) if self.connected && DESKTOP => {
+                    self.set_screen_share_quality(mode);
+                    self.sync_share_quality(cx);
+                }
                 StartScreenShareWithSource { source_id } if self.connected && DESKTOP => {
                     self.request_share(cx, Some(source_id))
                 }
@@ -2888,6 +3131,18 @@ impl Coordinator {
                     self.media_state(cx);
                 }
                 _ => {}
+            }
+            self.sync_share_window(cx, ui);
+        }
+        if self.connected && DESKTOP {
+            let stage = self.stage(cx);
+            if refresh_picker
+                || self.picker_open
+                || stage
+                    .borrow::<MeetingStageView>()
+                    .is_some_and(|s| s.is_source_picker_open())
+            {
+                self.refresh_share_sources(cx, &stage, refresh_picker);
             }
         }
     }
@@ -3119,6 +3374,9 @@ impl Coordinator {
                 self.pump(cx, ui);
                 self.drain_frames(cx);
             } else if matches!(event, Event::Signal) {
+                if self.source_previews.is_some() {
+                    self.refresh_share_sources(cx, &self.stage(cx), false);
+                }
                 self.drain_frames(cx);
             }
         }
@@ -3298,8 +3556,12 @@ impl Coordinator {
             }
             return;
         }
-        let stage_ref = self.stage(cx);
-        let mini_ref = self.mini(cx);
+        let stage_ref = (!self.desktop || !self.pip).then(|| self.stage(cx));
+        let mini_ref = (!self.desktop || self.pip).then(|| self.mini(cx));
+        if self.desktop && self.pip {
+            self.stats
+                .select(self.speaker().map(|p| (p.peer_id.clone(), false)));
+        }
         // Snapshot the coalesced queue before GPU uploads. Frames arriving
         // during conversion belong to the next signal, not an unbounded draw.
         for mut frame in self.media.take_frames() {
@@ -3309,25 +3571,57 @@ impl Coordinator {
                 }
                 frame.peer_id = self.local.clone();
             }
-            if let Some(mut stage) = stage_ref.borrow_mut::<MeetingStageView>()
+            if let Some(stage_ref) = &stage_ref
+                && let Some(mut stage) = stage_ref.borrow_mut::<MeetingStageView>()
                 && stage.set_frame(cx, &frame).is_ok()
             {
                 self.stats.select(stage.visible_tracks().into_iter().next());
                 self.stats.rendered(&frame);
             }
-            if let Some(mut mini) = mini_ref.borrow_mut::<MeetingMiniPipView>() {
-                let _ = mini.set_frame(cx, &frame);
+            if let Some(mini_ref) = &mini_ref
+                && let Some(mut mini) = mini_ref.borrow_mut::<MeetingMiniPipView>()
+                && mini.set_frame(cx, &frame).is_ok()
+                && self.desktop
+            {
+                self.stats.rendered(&frame);
             }
+        }
+    }
+
+    fn set_screen_share_quality(&mut self, mode: ScreenShareQualityMode) {
+        self.media.quality.set_mode(mode);
+    }
+
+    fn sync_share_quality(&mut self, cx: &mut Cx) {
+        let quality = &self.media.quality;
+        let current = (quality.mode, quality.profile.tier());
+        if self.displayed_quality != Some(current)
+            && let Some(mut stage) = self.stage(cx).borrow_mut::<MeetingStageView>()
+        {
+            stage.set_screen_share_quality(cx, current.0, current.1);
+            self.displayed_quality = Some(current);
         }
     }
 
     fn network_hud(&mut self, cx: &mut Cx) {
         let Some(rtc) = &self.rtc else { return };
+        let now = Instant::now();
         if let Some(mut stage) = self.stage(cx).borrow_mut::<MeetingStageView>() {
-            self.stats.select(stage.visible_tracks().into_iter().next());
-            if let Some(quality) = self.stats.sample(Instant::now(), || rtc.network_quality()) {
+            if !self.desktop || !self.pip {
+                self.stats.select(stage.visible_tracks().into_iter().next());
+            }
+            if let Some(quality) = self.stats.sample(now, || rtc.network_quality()) {
+                if self.desktop && self.media.flags[2] {
+                    self.media
+                        .quality
+                        .sample(now, &quality, rtc.estimated_uplink_bps());
+                }
                 stage.set_network_quality(cx, quality);
             }
+        }
+        // Also observe hardware fallback between the one-second HUD samples.
+        if self.desktop {
+            self.sync_share_quality(cx);
         }
     }
 
@@ -3418,15 +3712,38 @@ impl Coordinator {
         self.network_hud(cx);
     }
 
+    fn check_capture_failures(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        if self.media.capture.as_ref().is_some_and(Capture::failed) {
+            self.stop_share(cx);
+            self.sync_share_window(cx, ui);
+            self.toast(
+                cx,
+                tr("Screen sharing stopped. Check the selected source."),
+                PopupKind::Warning,
+            );
+        }
+        if self
+            .media
+            .camera_capture
+            .as_ref()
+            .is_some_and(Capture::failed)
+        {
+            self.media.action(cx, &MeetUiAction::SetCamera(false));
+            self.media_state(cx);
+            self.toast(cx, tr("Meeting device unavailable"), PopupKind::Warning);
+        }
+    }
+
     fn pump(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         let Some(page) = self.surface.clone() else {
             return;
         };
+        self.check_capture_failures(cx, ui);
         let stage_ref = page.widget(cx, ids!(stage));
         let mini_ref = self.mini(cx);
-        let stream = self.media.capture.as_ref().and_then(|c| c.stream.as_ref());
+        let stream = self.media.capture.as_mut().and_then(|c| c.stream.as_mut());
         #[cfg(target_os = "macos")]
-        if let Some(stream) = stream.filter(|s| s.is_app_window())
+        if let Some(stream) = stream.as_deref().filter(|s| s.is_app_window())
             && let Some(id) = ui.window(cx, ids!(main_window)).window_id()
         {
             let window = &cx.windows[id];
@@ -3436,15 +3753,6 @@ impl Coordinator {
         }
         if stream.is_some_and(|s| s.needs_redraw()) {
             cx.redraw_all();
-        }
-        if stream.is_some_and(|s| s.failed()) {
-            self.media
-                .action(cx, &MeetUiAction::SetScreenSharing(false));
-            self.media_state(cx);
-            notice(
-                "Screen sharing stopped. Check the selected source.",
-                PopupKind::Warning,
-            );
         }
         if self.media.bridge.audio.is_whisper_mode()
             && let Some(mut stage) = stage_ref.borrow_mut::<MeetingStageView>()
@@ -3540,8 +3848,9 @@ impl Coordinator {
             return;
         }
         self.start_requested_share(cx);
+        self.sync_share_window(cx, ui);
         self.clock(cx);
-        self.refresh_share_sources(cx, &stage_ref);
+        self.refresh_share_sources(cx, &stage_ref, false);
         self.network_hud(cx);
         let Some(rtc) = &self.rtc else {
             return;
@@ -3670,7 +3979,96 @@ impl FrameMailbox {
     }
 }
 
+const MAX_ENCODE_FAILURES: u8 = 8;
+
+// An encoder and its applied options are one transaction. Failed changes
+// leave both intact so the next compatible frame can use the old session.
+struct EncoderSession<E> {
+    active: Option<(VideoStreamEncoderOptions, E)>,
+    failures: u8,
+    failed: Arc<AtomicBool>,
+}
+
+impl<E> EncoderSession<E> {
+    fn new(failed: Arc<AtomicBool>) -> Self {
+        Self {
+            active: None,
+            failures: 0,
+            failed,
+        }
+    }
+
+    fn failure(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= MAX_ENCODE_FAILURES {
+            self.failed.store(true, Ordering::Release);
+            SignalToUI::set_ui_signal();
+        }
+    }
+
+    fn configure(
+        &mut self,
+        width: u32,
+        height: u32,
+        profile: Option<&ScreenCaptureProfile>,
+        create: impl FnOnce(VideoStreamEncoderOptions) -> Option<E>,
+        set_bitrate: impl FnOnce(&mut E, u32),
+    ) -> bool {
+        let tier = profile.map(ScreenCaptureProfile::tier);
+        let (fps, bitrate_kbps) = if let Some(tier) = tier {
+            let (max_w, max_h) = tier.limits();
+            if width as usize > max_w || height as usize > max_h {
+                return false; // Previous tier's frame was already in flight.
+            }
+            (tier.fps(), tier.bitrate_kbps())
+        } else {
+            (30, 2000)
+        };
+        if let Some((applied, encoder)) = &mut self.active
+            && (width, height, fps) == (applied.width, applied.height, applied.fps)
+        {
+            if applied.bitrate_kbps != bitrate_kbps {
+                set_bitrate(encoder, bitrate_kbps);
+                applied.bitrate_kbps = bitrate_kbps;
+            }
+            return true;
+        }
+        let options = VideoStreamEncoderOptions {
+            codec: StreamVideoCodec::H264,
+            width,
+            height,
+            fps,
+            keyint: fps * 2,
+            low_latency: true,
+            bitrate_kbps,
+            ..Default::default()
+        };
+        if let Some(encoder) = create(options) {
+            self.active = Some((options, encoder));
+            return true;
+        }
+        if !profile
+            .zip(tier)
+            .is_some_and(|(profile, tier)| profile.reject(tier))
+        {
+            self.failure();
+        }
+        false
+    }
+
+    fn submit<T>(&mut self, push: impl FnOnce(&mut E) -> Option<T>) -> Option<T> {
+        let result = push(&mut self.active.as_mut()?.1);
+        if result.is_some() {
+            self.failures = 0;
+        } else {
+            self.failure();
+        }
+        result
+    }
+}
+
 struct Capture {
+    encode_failed: Arc<AtomicBool>,
     mailbox: Arc<FrameMailbox>,
     active: Arc<AtomicBool>,
     stream: Option<desktop_screen_capture::Stream>,
@@ -3684,20 +4082,27 @@ impl Drop for Capture {
     }
 }
 impl Capture {
+    fn failed(&self) -> bool {
+        self.encode_failed.load(Ordering::Acquire)
+            || self.stream.as_ref().is_some_and(|stream| stream.failed())
+    }
+
     fn start(
         bridge: Arc<MediaBridge>,
         publishing: Arc<AtomicBool>,
-        screen: bool,
+        profile: Option<ScreenCaptureProfile>,
     ) -> Option<(Self, Arc<FrameMailbox>)> {
+        let screen = profile.is_some();
         let tx = Arc::new(FrameMailbox::default());
         let rx = tx.clone();
         let active = Arc::new(AtomicBool::new(true));
         let running = active.clone();
+        let encode_failed = Arc::new(AtomicBool::new(false));
+        let failed = encode_failed.clone();
         std::thread::Builder::new()
             .name("meeting-encode".into())
             .spawn(move || {
-                let mut encoder = None;
-                let mut size = (0, 0);
+                let mut session = EncoderSession::new(failed.clone());
                 let mut pixels = Vec::new();
                 while let Some((frame, was_live)) = rx.take(&running) {
                     if !running.load(Ordering::Acquire) {
@@ -3705,41 +4110,38 @@ impl Capture {
                     }
                     let pts = frame.pts_us;
                     let live = was_live && publishing.load(Ordering::Acquire);
-                    if live {
-                        pixels.clear();
-                        pixels.extend_from_slice(&frame.y_plane);
-                        pixels.extend_from_slice(&frame.uv_plane);
-                        if size != (frame.width, frame.height) {
-                            size = (frame.width, frame.height);
-                            encoder = VideoStreamEncoder::new(VideoStreamEncoderOptions {
-                                codec: StreamVideoCodec::H264,
-                                width: frame.width,
-                                height: frame.height,
-                                fps: if screen { 60 } else { 30 },
-                                keyint: if screen { 120 } else { 60 },
-                                low_latency: true,
-                                bitrate_kbps: if screen { 6000 } else { 2000 },
-                                ..Default::default()
-                            })
-                            .ok();
-                            if encoder.is_none() {
-                                notice("Meeting device unavailable", PopupKind::Warning);
-                            }
-                        }
-                    }
-                    bridge.push_decoded(frame);
                     if !live {
+                        bridge.push_decoded(frame);
                         continue;
                     }
-                    let Some(encoder) = encoder.as_mut() else {
+                    if !session.configure(
+                        frame.width,
+                        frame.height,
+                        profile.as_ref(),
+                        |options| {
+                            let mut encoder = VideoStreamEncoder::new(options).ok()?;
+                            encoder.request_keyframe();
+                            Some(encoder)
+                        },
+                        VideoStreamEncoder::set_bitrate_kbps,
+                    ) {
+                        if failed.load(Ordering::Acquire) {
+                            break;
+                        }
                         continue;
-                    };
-                    if bridge.take_keyframe_request(screen) {
-                        encoder.request_keyframe();
                     }
-                    if let Ok(packets) =
-                        encoder.push_frame_nv12(&pixels, pts.saturating_mul(10) as i64)
-                    {
+                    pixels.clear();
+                    pixels.extend_from_slice(&frame.y_plane);
+                    pixels.extend_from_slice(&frame.uv_plane);
+                    bridge.push_decoded(frame);
+                    if let Some(packets) = session.submit(|encoder| {
+                        if bridge.take_keyframe_request(screen) {
+                            encoder.request_keyframe();
+                        }
+                        encoder
+                            .push_frame_nv12(&pixels, pts.saturating_mul(10) as i64)
+                            .ok()
+                    }) {
                         for packet in packets {
                             if running.load(Ordering::Acquire) && publishing.load(Ordering::Acquire)
                             {
@@ -3752,12 +4154,16 @@ impl Capture {
                             }
                         }
                     }
+                    if failed.load(Ordering::Acquire) {
+                        break;
+                    }
                 }
             })
             .ok()?;
         Some((
             Self {
                 active,
+                encode_failed,
                 mailbox: tx.clone(),
                 stream: None,
             },
@@ -3770,12 +4176,14 @@ impl Capture {
         window_id: Option<usize>,
         bridge: Arc<MediaBridge>,
         publishing: Arc<AtomicBool>,
+        profile: ScreenCaptureProfile,
     ) -> Option<Self> {
-        let (mut capture, tx) = Self::start(bridge, publishing.clone(), true)?;
+        let (mut capture, tx) = Self::start(bridge, publishing.clone(), Some(profile.clone()))?;
         capture.stream = Some(desktop_screen_capture::Stream::start(
             target,
             window_id,
             capture.active.clone(),
+            profile,
             move |frame| {
                 if publishing.load(Ordering::Acquire) {
                     tx.publish(frame, true);
@@ -4400,6 +4808,7 @@ struct Devices {
     publishing: Arc<AtomicBool>,
     window_id: Option<usize>,
     selected_source: Option<TargetKind>,
+    quality: ScreenQualityController,
     camera_capture: Option<Capture>,
     capture: Option<Capture>,
     decode: Option<DecoderWorker>,
@@ -4449,6 +4858,7 @@ impl Default for Devices {
             publishing: Default::default(),
             window_id: Default::default(),
             selected_source: Default::default(),
+            quality: Default::default(),
             camera_capture: Default::default(),
             capture: Default::default(),
             decode: Default::default(),
@@ -4975,7 +5385,7 @@ impl Devices {
         };
         let (input_id, format_id) = (camera.input_id, format.format_id);
         let publishing = self.publishing.clone();
-        let Some((capture, tx)) = Capture::start(self.bridge.clone(), publishing.clone(), false)
+        let Some((capture, tx)) = Capture::start(self.bridge.clone(), publishing.clone(), None)
         else {
             self.camera_unavailable(tr("Meeting device unavailable"));
             return;
@@ -5028,6 +5438,7 @@ impl Devices {
             }
         }
         if DESKTOP && prev[2] != flags[2] {
+            self.quality.reset_share();
             self.capture = if flags[2] {
                 let target = self
                     .selected_source
@@ -5038,6 +5449,7 @@ impl Devices {
                     self.window_id,
                     self.bridge.clone(),
                     self.publishing.clone(),
+                    self.quality.profile.clone(),
                 ) {
                     cx.redraw_all();
                     Some(capture)
@@ -5285,6 +5697,22 @@ impl Devices {
     }
 }
 
+// Baseline bitstreams with Exp-Golomb IDs 0 and 1.
+#[cfg(test)]
+const SPS0: &[u8] = &[0x67, 0x42, 0xe0, 0x2a, 0xda, 0x79];
+#[cfg(test)]
+const SPS0_NEW: &[u8] = &[0x67, 0x42, 0xe0, 0x2a, 0xda, 0x7b];
+#[cfg(test)]
+const SPS1: &[u8] = &[0x67, 0x42, 0xe0, 0x2a, 0x5a, 0x79];
+#[cfg(test)]
+const PPS0: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
+#[cfg(test)]
+const PPS1: &[u8] = &[0x68, 0x4a, 0x3c, 0x80];
+#[cfg(test)]
+const IDR0: &[u8] = &[0x65, 0x88, 0x84, 0x21];
+#[cfg(test)]
+const IDR1: &[u8] = &[0x65, 0x88, 0x44, 0x21];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5439,15 +5867,6 @@ mod tests {
         active.store(false, Ordering::Release);
         assert!(mailbox.take(&active).is_none());
     }
-
-    // Baseline bitstreams with Exp-Golomb IDs 0 and 1.
-    const SPS0: &[u8] = &[0x67, 0x42, 0xe0, 0x2a, 0xda, 0x79];
-    const SPS0_NEW: &[u8] = &[0x67, 0x42, 0xe0, 0x2a, 0xda, 0x7b];
-    const SPS1: &[u8] = &[0x67, 0x42, 0xe0, 0x2a, 0x5a, 0x79];
-    const PPS0: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
-    const PPS1: &[u8] = &[0x68, 0x4a, 0x3c, 0x80];
-    const IDR0: &[u8] = &[0x65, 0x88, 0x84, 0x21];
-    const IDR1: &[u8] = &[0x65, 0x88, 0x44, 0x21];
 
     fn annex(units: &[&[u8]]) -> Vec<u8> {
         let mut packet = Vec::new();
@@ -7455,6 +7874,360 @@ mod tests {
     }
 
     #[test]
+    fn quality_actions_and_estimated_uplink_keep_the_stage_and_encoder_in_sync() {
+        use ScreenShareQualityMode as Mode;
+        use ScreenShareQualityTier as Tier;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut c, _rx) = stage_coordinator(&mut cx);
+        c.desktop = true;
+        let stage = c.stage(&cx);
+        let profile = c.media.quality.profile.clone();
+        for (mode, tier) in [
+            (Mode::Ultra2K, Tier::Ultra2K),
+            (Mode::Hd720p30, Tier::Hd720p30),
+            (Mode::Fhd1080p60, Tier::Fhd1080p60),
+            (Mode::Auto, Tier::Fhd1080p60),
+        ] {
+            meeting_action(&mut cx, &mut c, MeetUiAction::SetScreenShareQuality(mode));
+            assert_eq!(
+                stage
+                    .borrow::<MeetingStageView>()
+                    .unwrap()
+                    .screen_share_quality_mode(),
+                mode
+            );
+            assert_eq!(profile.tier(), tier);
+        }
+        let now = Instant::now();
+        let excellent = hagency_meet_ui::UiNetworkQuality {
+            bars: 4,
+            rtt_ms: Some(10),
+            ..Default::default()
+        };
+        for (range, bps, expected, label) in [
+            (0..6, 2_000_000, Tier::Hd720p30, "720p"),
+            (6..18, 6_000_000, Tier::Fhd1080p60, "1080p60"),
+            (18..24, 15_000_000, Tier::Ultra2K, "2K"),
+        ] {
+            for i in range {
+                c.media
+                    .quality
+                    .sample(now + Duration::from_secs(i), &excellent, Some(bps));
+                c.sync_share_quality(&mut cx);
+            }
+            assert_eq!(profile.tier(), expected);
+            assert!(
+                stage
+                    .widget(&cx, ids!(share_quality_btn))
+                    .text()
+                    .contains(label)
+            );
+        }
+        assert!(profile.reject(Tier::Ultra2K));
+        c.sync_share_quality(&mut cx);
+        assert!(
+            stage
+                .widget(&cx, ids!(share_quality_btn))
+                .text()
+                .contains("1080p60")
+        );
+    }
+
+    #[test]
+    fn picker_open_and_refresh_deliver_only_current_previews_and_cancel_on_close() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut c, _rx) = stage_coordinator(&mut cx);
+        c.desktop = true;
+        let (queue, jobs) = std::sync::mpsc::channel();
+        c.test_preview_queue = Some(queue);
+        let stage = c.stage(&cx);
+        stage
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_screen_share_sources(
+                &mut cx,
+                vec![
+                    ScreenShareSource::new("a", "One", true),
+                    ScreenShareSource::new("b", "Two", false),
+                ],
+            );
+        let click = |cx: &mut Cx, c: &mut Coordinator, id: LiveId| {
+            let uid = stage.button(cx, &[id]).widget_uid();
+            let buttons = cx.capture_actions(|cx| {
+                cx.widget_action(uid, ButtonAction::Clicked(KeyModifiers::default()))
+            });
+            let actions = cx.capture_actions(|cx| {
+                stage.handle_event(cx, &Event::Actions(buttons), &mut Scope::empty())
+            });
+            c.actions(cx, &WidgetRef::empty(), &AppState::default(), &actions);
+        };
+        click(&mut cx, &mut c, id!(share));
+        assert!(c.picker_open);
+        let first = jobs.try_recv().unwrap();
+        click(&mut cx, &mut c, id!(refresh_sources));
+        let second = jobs.try_recv().unwrap();
+        assert!(first.is_closed());
+        let pixels: Arc<[u8]> = vec![255, 0, 0, 255].into();
+        let weak = Arc::downgrade(&pixels);
+        second
+            .send(vec![NativeCaptureTarget {
+                id: "a".into(),
+                title: "Live".into(),
+                kind: TargetKind::Display(1),
+                thumbnail_width: 1,
+                thumbnail_height: 1,
+                thumbnail_rgba: Some(pixels),
+            }])
+            .unwrap();
+        c.refresh_share_sources(&mut cx, &stage, false);
+        assert!(weak.upgrade().is_some());
+        let row = stage.view(&cx, ids!(displays)).borrow().unwrap().children[0]
+            .1
+            .clone();
+        assert!(!row.widget(&cx, ids!(display_icon)).visible());
+        assert_eq!(row.widget(&cx, ids!(source_title)).text(), "Live");
+        meeting_action(&mut cx, &mut c, MeetUiAction::RefreshScreenShareSources);
+        let pending = jobs.try_recv().unwrap();
+        click(&mut cx, &mut c, id!(close_sources));
+        assert!(!c.picker_open && pending.is_closed());
+        assert!(c.source_previews.is_none() && weak.upgrade().is_none());
+        meeting_action(&mut cx, &mut c, MeetUiAction::RefreshScreenShareSources);
+        assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn rejected_encoder_upgrade_preserves_session_and_caps_automatic_retries() {
+        use ScreenShareQualityTier::*;
+        let mut controller = ScreenQualityController::default();
+        let profile = controller.profile.clone();
+        let failed = Arc::new(AtomicBool::new(false));
+        let mut session = EncoderSession::new(failed.clone());
+        assert!(session.configure(1920, 1080, Some(&profile), |_| Some(17), |_, _| {}));
+        profile.set(Ultra2K);
+        assert!(!session.configure(
+            2560,
+            1440,
+            Some(&profile),
+            |opts| {
+                assert_eq!(
+                    (opts.width, opts.height, opts.bitrate_kbps),
+                    (2560, 1440, 12000)
+                );
+                None
+            },
+            |_, _| {}
+        ));
+        let (old, id) = session.active.as_ref().unwrap();
+        assert_eq!(
+            (old.width, old.height, old.fps, old.bitrate_kbps, *id),
+            (1920, 1080, 60, 6000, 17)
+        );
+        assert_eq!(profile.tier(), Fhd1080p60);
+        assert!(session.configure(
+            1920,
+            1080,
+            Some(&profile),
+            |_| panic!("replaced working encoder"),
+            |_, _| {}
+        ));
+        assert_eq!(session.submit(|id| Some(*id)), Some(17));
+        let now = Instant::now();
+        for i in 0..12 {
+            controller.sample(
+                now + Duration::from_secs(i),
+                &hagency_meet_ui::UiNetworkQuality {
+                    bars: 4,
+                    rtt_ms: Some(20),
+                    ..Default::default()
+                },
+                None,
+            );
+        }
+        assert_eq!(profile.tier(), Fhd1080p60);
+        assert!(!session.configure(1440, 900, Some(&profile), |_| None, |_, _| {}));
+        assert_eq!(profile.tier(), Hd720p30);
+        assert!(session.configure(
+            1280,
+            720,
+            Some(&profile),
+            |opts| {
+                assert_eq!((opts.fps, opts.bitrate_kbps), (30, 2200));
+                Some(18)
+            },
+            |_, _| {}
+        ));
+        assert_eq!(session.submit(|id| Some(*id)), Some(18));
+        assert!(!failed.load(Ordering::Acquire));
+        controller.reset_share();
+        controller.profile.set(Ultra2K);
+        assert_eq!(controller.profile.tier(), Ultra2K);
+    }
+
+    #[test]
+    fn persistent_encoder_errors_stop_share_and_restore_automatic_pip() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let ui = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, {mod.widgets.View { call_window_host := mod.widgets.CallWindowHost {} }});
+            WidgetRef::script_from_value(vm, value)
+        });
+        let mut c = Coordinator {
+            surface: host(&ui, &mut cx).open(&mut cx),
+            desktop: true,
+            connected: true,
+            ..Default::default()
+        };
+        for initial_failure in [false, true] {
+            let failed = Arc::new(AtomicBool::new(false));
+            let mut session = EncoderSession::new(failed.clone());
+            c.media.quality.set_mode(ScreenShareQualityMode::Hd720p30);
+            let profile = c.media.quality.profile.clone();
+            c.media.flags[2] = true;
+            c.media.capture = Some(Capture {
+                encode_failed: failed.clone(),
+                mailbox: Default::default(),
+                active: Arc::new(AtomicBool::new(true)),
+                stream: None,
+            });
+            c.share_target_changed(&mut cx, &ui, Some(TargetKind::Display(1)));
+            assert!(c.auto_pip_for_share && c.pip);
+            for _ in 0..MAX_ENCODE_FAILURES {
+                assert!(!failed.load(Ordering::Acquire));
+                let ready = session.configure(
+                    1280,
+                    720,
+                    Some(&profile),
+                    |_| (!initial_failure).then_some(()),
+                    |_, _| {},
+                );
+                assert_eq!(ready, !initial_failure);
+                if ready {
+                    assert!(session.submit(|_| None::<()>).is_none());
+                }
+            }
+            assert!(failed.load(Ordering::Acquire));
+            c.check_capture_failures(&mut cx, &ui);
+            assert!(!c.media.flags[2] && c.media.capture.is_none());
+            assert!(!c.pip && !c.auto_pip_for_share && c.pip_view.is_none());
+        }
+        host(&ui, &mut cx).close(&mut cx);
+    }
+
+    #[test]
+    fn promotion_requires_measured_rtt_and_uninterrupted_share_history() {
+        let mut controller = ScreenQualityController::default();
+        let now = Instant::now();
+        let mut reading = hagency_meet_ui::UiNetworkQuality {
+            bars: 4,
+            ..Default::default()
+        };
+        for i in 0..10 {
+            controller.sample(now + Duration::from_secs(i), &reading, None);
+        }
+        assert_eq!(controller.consecutive, 0);
+        reading.rtt_ms = Some(20);
+        for i in 10..14 {
+            controller.sample(now + Duration::from_secs(i), &reading, None);
+        }
+        assert_eq!(controller.consecutive, 4);
+        controller.reset_share();
+        controller.sample(now + Duration::from_secs(14), &reading, None);
+        assert_eq!(controller.consecutive, 1);
+        assert_eq!(
+            controller.profile.tier(),
+            ScreenShareQualityTier::Fhd1080p60
+        );
+    }
+
+    #[test]
+    fn closing_picker_and_resetting_meeting_cancel_old_thumbnail_tickets() {
+        let mut c = Coordinator::default();
+        let tickets = c.preview_generation.clone();
+        let old = tickets.load(Ordering::Acquire);
+        c.cancel_source_previews();
+        let next = tickets.load(Ordering::Acquire);
+        assert!(next > old);
+        assert!(
+            desktop_screen_capture::picker_sources(|| tickets.load(Ordering::Acquire) != old)
+                .is_empty()
+        );
+        c.reset_controls();
+        assert!(tickets.load(Ordering::Acquire) > next);
+    }
+
+    #[test]
+    fn screen_quality_hysteresis_downgrades_fast_and_recovers_one_step_at_a_time() {
+        use ScreenShareQualityTier::*;
+        let mut controller = ScreenQualityController::default();
+        let handle = controller.profile.clone();
+        let start = Instant::now();
+        let mut second = 0;
+        let mut feed = |bars, rtt, up, down, count| {
+            for _ in 0..count {
+                second += 1;
+                controller.sample(
+                    start + Duration::from_secs(second),
+                    &hagency_meet_ui::UiNetworkQuality {
+                        bars,
+                        rtt_ms: Some(rtt),
+                        loss_up_pct: up,
+                        loss_down_pct: down,
+                        ..Default::default()
+                    },
+                    None,
+                );
+            }
+            handle.tier()
+        };
+        assert_eq!(feed(4, 80, 0.9, 0., 4), Fhd1080p60);
+        assert_eq!(feed(4, 80, 0.9, 0., 1), Ultra2K);
+        // Two bad samples cannot bypass the three-second switch cooldown.
+        assert_eq!(feed(2, 220, 4., 0., 2), Ultra2K);
+        assert_eq!(feed(2, 220, 4., 0., 1), Hd720p30);
+        assert_eq!(feed(3, 140, 0., 1.9, 5), Hd720p30);
+        assert_eq!(feed(3, 140, 0., 2., 1), Hd720p30);
+        assert_eq!(feed(3, 140, 0., 1.9, 5), Hd720p30);
+        assert_eq!(feed(3, 140, 0., 1.9, 1), Fhd1080p60);
+        assert_eq!(feed(4, 80, 0.9, 0., 6), Fhd1080p60);
+        assert_eq!(feed(4, 75, 0.7, 0., 5), Fhd1080p60);
+        assert_eq!(feed(4, 75, 0.7, 0., 1), Ultra2K);
+        assert_eq!(feed(3, 100, 0., 0., 3), Fhd1080p60);
+        assert_eq!(feed(4, 60, 0., 4., 3), Hd720p30);
+        assert_eq!(feed(0, 0, 0., 0., 8), Hd720p30);
+        assert_eq!(feed(4, 35, 0., 0., 6), Fhd1080p60);
+        assert_eq!(feed(4, 220, 0., 0., 3), Hd720p30);
+    }
+
+    #[test]
+    fn screen_quality_manual_presets_hold_until_auto_is_selected() {
+        use ScreenShareQualityTier::*;
+        let mut c = Coordinator::default();
+        let handle = c.media.quality.profile.clone();
+        let now = Instant::now();
+        for (mode, expected) in [
+            (ScreenShareQualityMode::Ultra2K, Ultra2K),
+            (ScreenShareQualityMode::Fhd1080p60, Fhd1080p60),
+            (ScreenShareQualityMode::Hd720p30, Hd720p30),
+        ] {
+            c.set_screen_share_quality(mode);
+            for i in 0..16 {
+                c.media.quality.sample(
+                    now + Duration::from_secs(i),
+                    &hagency_meet_ui::UiNetworkQuality {
+                        bars: if i < 8 { 1 } else { 4 },
+                        ..Default::default()
+                    },
+                    None,
+                );
+                assert_eq!(handle.tier(), expected);
+            }
+        }
+        c.set_screen_share_quality(ScreenShareQualityMode::Auto);
+        assert_eq!(handle.tier(), Fhd1080p60);
+    }
+
+    #[test]
     fn native_window_reuses_the_stage_when_toggling_pip() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let ui = cx.with_vm(|vm|{
@@ -7472,8 +8245,21 @@ mod tests {
             connected: true,
             ..Default::default()
         };
-        for pip in [true, false] {
+        for pip in [true, false, true, false] {
             session.compact(&mut cx, &ui, pip);
+            assert_eq!(session.pip, pip);
+            assert_eq!(session.pip_view.is_some(), pip);
+            assert_eq!(
+                ui.widget(&cx, ids!(pip_window))
+                    .as_window()
+                    .window_id()
+                    .is_some(),
+                pip
+            );
+            if !pip {
+                assert_eq!(session.stage(&cx).widget_uid(), stage.widget_uid());
+                continue;
+            }
             assert!(page.widget(&cx, ids!(stage_container)).visible());
             assert!(!page.widget(&cx, ids!(pip_container)).visible());
             let mini = session.pip_view.as_ref().unwrap();
@@ -7513,6 +8299,22 @@ mod tests {
                     .widget_uid()
             );
         }
+        let display = Some(TargetKind::Display(1));
+        for target in [TargetKind::OsWindow(7), TargetKind::AppWindow] {
+            session.share_target_changed(&mut cx, &ui, Some(target));
+            assert!(!session.pip);
+        }
+        session.share_target_changed(&mut cx, &ui, display);
+        assert!(session.pip && session.auto_pip_for_share);
+        session.share_target_changed(&mut cx, &ui, None);
+        assert!(!session.pip && session.pip_view.is_none());
+        session.share_target_changed(&mut cx, &ui, display);
+        session.compact(&mut cx, &ui, false);
+        session.share_target_changed(&mut cx, &ui, display);
+        assert!(!session.pip && !session.auto_pip_for_share);
+        session.compact(&mut cx, &ui, true);
+        session.share_target_changed(&mut cx, &ui, None);
+        assert!(session.pip && !session.auto_pip_for_share);
         host(&ui, &mut cx).close(&mut cx);
     }
 

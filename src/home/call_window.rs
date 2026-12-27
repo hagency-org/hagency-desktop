@@ -212,6 +212,12 @@ script_mod! {
     mod.widgets.CallWindowHost = #(CallWindowHost::register_widget(vm)) {}
 }
 
+struct ClosingWindow {
+    widget: WidgetRef,
+    id: WindowId,
+    close_retried_after_geom: bool,
+}
+
 #[derive(Script, WidgetRef, WidgetRegister)]
 pub struct CallWindowHost {
     #[uid]
@@ -227,11 +233,15 @@ pub struct CallWindowHost {
     #[rust]
     pip: Option<WidgetRef>,
     #[rust]
+    is_compact: bool,
+    #[rust]
+    hide_main_when_created: bool,
+    #[rust]
     finalizing: Option<WidgetRef>,
     #[rust]
     focused: Option<WindowId>,
     #[rust]
-    closing: Vec<WidgetRef>,
+    closing: Vec<ClosingWindow>,
 }
 
 impl ScriptHook for CallWindowHost {
@@ -262,10 +272,7 @@ impl WidgetNode for CallWindowHost {
         Walk::default()
     }
     fn redraw(&mut self, cx: &mut Cx) {
-        for w in [&self.window, &self.dialog, &self.pip]
-            .into_iter()
-            .flatten()
-        {
+        for w in [self.visible_call(), &self.dialog].into_iter().flatten() {
             w.redraw(cx);
         }
     }
@@ -283,30 +290,76 @@ impl WidgetNode for CallWindowHost {
 }
 
 impl CallWindowHost {
+    fn visible_call(&self) -> &Option<WidgetRef> {
+        if self.is_compact {
+            &self.pip
+        } else {
+            &self.window
+        }
+    }
+
+    fn finish_pending_hide(&mut self, cx: &mut Cx) {
+        if self.hide_main_when_created
+            && self.is_compact
+            && let Some(main) = &self.window
+            && let Some(id) = main.as_window().window_id()
+            && cx.windows[id].is_created
+        {
+            main.as_window().set_visible(cx, false);
+            self.hide_main_when_created = false;
+        }
+    }
+
     // Closing is asynchronous. Retain the native window ID until the OS
     // confirms closure so a new stage cannot reuse its dialog's ID.
     fn retire(&mut self, cx: &mut Cx, window: WidgetRef) {
         let handle = window.as_window();
-        let created = handle
-            .window_id()
-            .is_some_and(|id| cx.windows[id].is_created);
+        // Even a queued CreateWindow can still be followed by CloseWindow
+        // in this frame. Keep its ID alive across a rapid PiP round trip.
+        handle.set_visible(cx, false);
         handle.close(cx);
-        if created {
-            self.closing.push(window);
+        if let Some(id) = handle.window_id() {
+            self.closing.push(ClosingWindow {
+                widget: window,
+                id,
+                close_retried_after_geom: false,
+            });
         }
     }
 }
 
 impl Widget for CallWindowHost {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        if let Event::WindowClosed(e) = event
-            && let Some(index) = self
-                .closing
-                .iter()
-                .position(|w| w.as_window().window_id() == Some(e.window_id))
+        self.finish_pending_hide(cx);
+        let retiring_id = match event {
+            Event::WindowGeomChange(e) => Some(e.window_id),
+            Event::WindowGotFocus(id) => Some(*id),
+            Event::WindowClosed(e) => Some(e.window_id),
+            _ => None,
+        };
+        if let Some(id) = retiring_id
+            && let Some(index) = self.closing.iter().position(|w| w.id == id)
         {
-            let w = self.closing.swap_remove(index);
-            crate::shared::secondary_window::handle_event(cx, &w, event, scope, Some(e.window_id));
+            if matches!(event, Event::WindowClosed(_)) {
+                let w = self.closing.swap_remove(index);
+                crate::shared::secondary_window::handle_event(
+                    cx,
+                    &w.widget,
+                    event,
+                    scope,
+                    Some(id),
+                );
+            } else {
+                let w = &mut self.closing[index];
+                let handle = w.widget.as_window();
+                handle.set_visible(cx, false);
+                // HAL can drop a close between CreateWindow and the first
+                // geometry confirmation, even when is_created is already true.
+                if matches!(event, Event::WindowGeomChange(_)) && !w.close_retried_after_geom {
+                    handle.close(cx);
+                    w.close_retried_after_geom = true;
+                }
+            }
             return;
         }
         for (index, slot) in [
@@ -323,6 +376,10 @@ impl Widget for CallWindowHost {
             };
             let id = window.as_window().window_id();
             match event {
+                Event::WindowGotFocus(w) if Some(*w) == id && index == 0 && self.is_compact => {
+                    window.as_window().set_visible(cx, false);
+                    continue;
+                }
                 Event::WindowGotFocus(w) if Some(*w) == id => self.focused = id,
                 Event::WindowLostFocus(w) if Some(*w) == self.focused => self.focused = None,
                 Event::KeyDown(_)
@@ -354,15 +411,16 @@ impl Widget for CallWindowHost {
                 if index == 1 {
                     cx.action(hagency_meet_ui::MeetUiAction::CloseModalDialog);
                 }
+                if index == 2 && self.is_compact {
+                    cx.action(hagency_meet_ui::MeetUiAction::RestoreFromPiP);
+                }
                 cx.widget_tree_mark_dirty(self.uid);
             }
         }
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, _walk: Walk) -> DrawStep {
-        for w in [&self.window, &self.dialog, &self.pip]
-            .into_iter()
-            .flatten()
-        {
+        self.finish_pending_hide(cx);
+        for w in [self.visible_call(), &self.dialog].into_iter().flatten() {
             crate::shared::secondary_window::draw(cx, w, scope)?;
         }
         DrawStep::done()
@@ -375,6 +433,14 @@ impl CallWindowHostRef {
     }
     pub(crate) fn open(&self, cx: &mut Cx) -> Option<WidgetRef> {
         let mut host = self.borrow_mut()?;
+        // Lookup while compact must not reactivate the parked window.
+        // Explicit Focus goes through compact(false) on the coordinator.
+        if host.is_compact {
+            let pip = host.pip.as_ref()?;
+            pip.as_window().set_visible(cx, true);
+            pip.redraw(cx);
+            return Some(host.window.as_ref()?.widget(cx, ids!(meeting_surface)));
+        }
         if host.window.is_none() {
             host.window = Some(cx.with_vm(|vm| {
                 let value = script_eval!(vm,{mod.widgets.CallWindow {}});
@@ -415,7 +481,24 @@ impl CallWindowHostRef {
     pub(crate) fn compact(&self, cx: &mut Cx, compact: bool) -> Option<WidgetRef> {
         let mut h = self.borrow_mut()?;
         let window = h.window.clone()?;
-        if compact && h.pip.is_none() {
+        h.is_compact = compact;
+        if !compact {
+            h.hide_main_when_created = false;
+            if let Some(pip) = h.pip.take() {
+                h.retire(cx, pip);
+                cx.widget_tree_mark_dirty(h.uid);
+            }
+            window.as_window().set_visible(cx, true);
+            h.focused = window.as_window().window_id();
+            window.redraw(cx);
+            return None;
+        }
+        h.hide_main_when_created = window
+            .as_window()
+            .window_id()
+            .is_some_and(|id| !cx.windows[id].is_created);
+        window.as_window().set_visible(cx, false);
+        if h.pip.is_none() {
             let pip = cx.with_vm(|vm| {
                 let value = script_eval!(vm,{mod.widgets.PipWindow {}});
                 WidgetRef::script_from_value(vm, value)
@@ -443,15 +526,10 @@ impl CallWindowHostRef {
             h.pip = Some(pip);
             cx.widget_tree_mark_dirty(h.uid);
         }
-        window.as_window().set_visible(cx, !compact);
-        if !compact {
-            window.redraw(cx);
-        }
-        let pip = h.pip.as_ref()?;
-        pip.as_window().set_visible(cx, compact);
-        if compact {
-            pip.redraw(cx);
-        }
+        let pip = h.pip.clone()?;
+        h.focused = pip.as_window().window_id();
+        pip.as_window().set_visible(cx, true);
+        pip.redraw(cx);
         Some(pip.widget(cx, ids!(meeting_pip)))
     }
     pub(crate) fn finish_recording(&self, cx: &mut Cx) {
@@ -475,8 +553,97 @@ impl CallWindowHostRef {
             for w in [h.window.take(), h.pip.take()].into_iter().flatten() {
                 h.retire(cx, w);
             }
+            h.is_compact = false;
+            h.hide_main_when_created = false;
             h.focused = None;
             cx.widget_tree_mark_dirty(h.uid);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_before_native_creation_hides_main_and_retires_panel_on_restore() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let ui = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value =
+                script_eval!(vm, {mod.widgets.View { host := mod.widgets.CallWindowHost {} }});
+            WidgetRef::script_from_value(vm, value)
+        });
+        let host = ui.call_window_host(&cx, ids!(host));
+        let surface = host.open(&mut cx).unwrap();
+        let main = host
+            .window_widget()
+            .unwrap()
+            .as_window()
+            .window_id()
+            .unwrap();
+        assert!(!cx.windows[main].is_created);
+        host.compact(&mut cx, true).unwrap();
+        assert_eq!(
+            host.open(&mut cx).unwrap().widget_uid(),
+            surface.widget_uid()
+        );
+        {
+            let mut h = host.borrow_mut().unwrap();
+            assert!(h.is_compact && h.hide_main_when_created);
+            let panel = h.pip.as_ref().unwrap().as_window().window_id();
+            assert_ne!(panel, Some(main));
+            assert_eq!(h.focused, panel);
+            assert_eq!(
+                h.visible_call().as_ref().unwrap().as_window().window_id(),
+                panel
+            );
+            cx.windows[main].is_created = true;
+            h.finish_pending_hide(&mut cx);
+            assert!(!h.hide_main_when_created);
+        }
+        assert!(host.compact(&mut cx, false).is_none());
+        {
+            let h = host.borrow().unwrap();
+            assert!(!h.is_compact && h.pip.is_none());
+            assert_eq!(h.focused, Some(main));
+            assert_eq!(
+                h.visible_call().as_ref().unwrap().as_window().window_id(),
+                Some(main)
+            );
+        }
+        let actions = cx.capture_actions(|cx| {
+            let mut h = host.borrow_mut().unwrap();
+            assert_eq!(h.closing.len(), 1);
+            let id = h.closing[0].id;
+            cx.windows[id].is_created = true;
+            let mut scope = Scope::empty();
+            h.handle_event(cx, &Event::WindowGotFocus(id), &mut scope);
+            assert_eq!(h.focused, Some(main));
+            assert!(!h.closing[0].close_retried_after_geom);
+            let geom = Event::WindowGeomChange(WindowGeomChangeEvent {
+                window_id: id,
+                old_geom: WindowGeom::default(),
+                new_geom: WindowGeom::default(),
+            });
+            h.handle_event(cx, &geom, &mut scope);
+            assert!(h.closing[0].close_retried_after_geom);
+            h.handle_event(cx, &geom, &mut scope);
+            assert_eq!(h.closing.len(), 1);
+            cx.windows[id].is_created = false;
+            h.handle_event(
+                cx,
+                &Event::WindowClosed(WindowClosedEvent { window_id: id }),
+                &mut scope,
+            );
+            assert!(h.closing.is_empty());
+        });
+        assert!(!actions.iter().any(|a| matches!(
+            a.downcast_ref::<CallWindowAction>(),
+            Some(CallWindowAction::HangUp)
+        )));
+        cx.windows[main].is_created = false;
+        host.close(&mut cx);
     }
 }

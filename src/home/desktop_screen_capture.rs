@@ -3,6 +3,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use crate::i18n::tr;
+use hagency_meet_ui::ScreenShareQualityTier;
 use hagency_rtc::DecodedVideoFrame;
 use makepad_widgets::makepad_platform::{
     screen_capture::{ScreenCaptureOptions, add_screen_capture, remove_screen_capture},
@@ -11,7 +12,7 @@ use makepad_widgets::makepad_platform::{
 use std::{
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -28,6 +29,9 @@ pub struct NativeCaptureTarget {
     pub id: String,
     pub title: String,
     pub kind: TargetKind,
+    pub thumbnail_rgba: Option<Arc<[u8]>>,
+    pub thumbnail_width: u16,
+    pub thumbnail_height: u16,
 }
 
 /// No permission prompt during discovery. The default is always the primary
@@ -41,6 +45,9 @@ pub fn screen_share_sources() -> Vec<NativeCaptureTarget> {
             id: format!("display:{id}"),
             title: format!("{} {}{primary}", tr("Desktop"), i + 1),
             kind: TargetKind::Display(id),
+            thumbnail_rgba: None,
+            thumbnail_width: 0,
+            thumbnail_height: 0,
         });
     }
     #[cfg(target_os = "macos")]
@@ -51,7 +58,30 @@ pub fn screen_share_sources() -> Vec<NativeCaptureTarget> {
         id: "app".into(),
         title: tr("Hagency main window").into(),
         kind: TargetKind::AppWindow,
+        thumbnail_rgba: None,
+        thumbnail_width: 0,
+        thumbnail_height: 0,
     });
+    sources
+}
+
+/// Picker-only snapshot. Call on a background thread, never for counts.
+/// Missing permission leaves the thumbnails empty without a prompt.
+pub fn screen_share_sources_with_thumbnails() -> Vec<NativeCaptureTarget> {
+    picker_sources(|| false)
+}
+
+pub(super) fn picker_sources(cancelled: impl Fn() -> bool) -> Vec<NativeCaptureTarget> {
+    if cancelled() {
+        return Vec::new();
+    }
+    let sources = screen_share_sources();
+    #[cfg(target_os = "macos")]
+    if !cancelled() && os::has_access() {
+        let mut sources = sources;
+        os::add_thumbnails(&mut sources, cancelled);
+        return sources;
+    }
     sources
 }
 
@@ -63,31 +93,122 @@ pub(super) fn default_target() -> TargetKind {
     TargetKind::AppWindow
 }
 
-const PERIOD: Duration = Duration::from_nanos(16_666_667);
+pub(super) trait CaptureTier {
+    fn limits(self) -> (usize, usize);
+    fn fps(self) -> u32;
+    fn bitrate_kbps(self) -> u32;
+    fn period(self) -> Duration;
+}
+
+impl CaptureTier for ScreenShareQualityTier {
+    fn limits(self) -> (usize, usize) {
+        match self {
+            Self::Ultra2K => (2560, 1440),
+            Self::Fhd1080p60 => (1920, 1080),
+            Self::Hd720p30 => (1280, 720),
+        }
+    }
+
+    fn fps(self) -> u32 {
+        if self == Self::Hd720p30 { 30 } else { 60 }
+    }
+
+    fn bitrate_kbps(self) -> u32 {
+        match self {
+            Self::Ultra2K => 12_000,
+            Self::Fhd1080p60 => 6_000,
+            Self::Hd720p30 => 2_200,
+        }
+    }
+
+    fn period(self) -> Duration {
+        Duration::from_nanos(if self.fps() == 30 {
+            33_333_333
+        } else {
+            16_666_667
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ScreenCaptureProfile(Arc<ProfileState>);
+
+struct ProfileState {
+    requested: AtomicU8,
+    // Only the encoder writes this for the lifetime of a single share.
+    // A concurrent network upgrade cannot override a rejected hardware tier.
+    fallback_steps: AtomicU8,
+}
+
+impl Default for ProfileState {
+    fn default() -> Self {
+        Self {
+            requested: AtomicU8::new(ScreenShareQualityTier::Fhd1080p60 as u8),
+            fallback_steps: AtomicU8::new(0),
+        }
+    }
+}
+
+impl ScreenCaptureProfile {
+    pub(super) fn set(&self, tier: ScreenShareQualityTier) {
+        self.0.requested.store(tier as u8, Ordering::Release);
+    }
+
+    pub(super) fn tier(&self) -> ScreenShareQualityTier {
+        use ScreenShareQualityTier::*;
+        let requested = self.0.requested.load(Ordering::Acquire);
+        let steps = self.0.fallback_steps.load(Ordering::Acquire);
+        if steps >= 2 || requested == Hd720p30 as u8 {
+            Hd720p30
+        } else if steps == 0 && requested == Ultra2K as u8 {
+            Ultra2K
+        } else {
+            Fhd1080p60
+        }
+    }
+
+    pub(super) fn reject(&self, tier: ScreenShareQualityTier) -> bool {
+        let steps = match tier {
+            ScreenShareQualityTier::Ultra2K => 1,
+            ScreenShareQualityTier::Fhd1080p60 => 2,
+            ScreenShareQualityTier::Hd720p30 => return false,
+        };
+        self.0.fallback_steps.fetch_max(steps, Ordering::AcqRel);
+        true
+    }
+}
+
 const KEEPALIVE: Duration = Duration::from_millis(500);
-const MAX_W: usize = 1920;
-const MAX_H: usize = 1080;
+#[cfg(target_os = "macos")]
+const THUMB_W: usize = 320;
+#[cfg(target_os = "macos")]
+const THUMB_H: usize = 180;
+#[cfg(target_os = "macos")]
+const ON_SCREEN: u32 = 1;
+#[cfg(target_os = "macos")]
+const EXCLUDE_DESKTOP: u32 = 1 << 4;
 // Match the stage's limited-range NV12 shader, including cursor pixels.
 const SCREEN_COLOR: VideoColor = VideoColor {
     matrix: VideoMatrix::Bt601,
     ..VideoColor::BT709
 };
 
-fn canvas(w: usize, h: usize) -> (usize, usize, usize, usize) {
-    if w <= MAX_W && h <= MAX_H {
+fn canvas_for(w: usize, h: usize, max_w: usize, max_h: usize) -> (usize, usize, usize, usize) {
+    if w <= max_w && h <= max_h {
         return (w, h, w, h);
     }
     // Preserve the full desktop, including menu bars on 16:10 displays.
-    let (scaled_w, scaled_h) = if w * MAX_H > h * MAX_W {
-        (MAX_W, (h * MAX_W / w) & !1)
+    let (scaled_w, scaled_h) = if w * max_h > h * max_w {
+        (max_w, (h * max_w / w) & !1)
     } else {
-        ((w * MAX_H / h) & !1, MAX_H)
+        ((w * max_h / h) & !1, max_h)
     };
-    (MAX_W, MAX_H, scaled_w, scaled_h)
+    (max_w, max_h, scaled_w, scaled_h)
 }
 
 /// Input is top-down, four bytes per pixel. Channel offsets describe the
 /// actual memory order, independently of the platform's integer endianness.
+#[cfg(test)]
 pub(super) fn to_nv12(
     bytes: &[u8],
     width: usize,
@@ -95,6 +216,18 @@ pub(super) fn to_nv12(
     stride: usize,
     rgb: [usize; 3],
     pts_us: u64,
+) -> Option<DecodedVideoFrame> {
+    convert_nv12(bytes, width, height, stride, rgb, pts_us, (1920, 1080))
+}
+
+fn convert_nv12(
+    bytes: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    rgb: [usize; 3],
+    pts_us: u64,
+    limits: (usize, usize),
 ) -> Option<DecodedVideoFrame> {
     if !(2..=32768).contains(&width)
         || !(2..=32768).contains(&height)
@@ -105,7 +238,7 @@ pub(super) fn to_nv12(
         return None;
     }
     let (w, h) = (width & !1, height & !1);
-    let (ow, oh, dw, dh) = canvas(w, h);
+    let (ow, oh, dw, dh) = canvas_for(w, h, limits.0, limits.1);
     if dw == 0 || dh == 0 {
         return None;
     }
@@ -259,7 +392,7 @@ impl Cursor {
     fn draw(self, frame: &mut DecodedVideoFrame, width: usize, height: usize) {
         let (px, py) = self.pixels(width, height);
         let (w, h) = (width & !1, height & !1);
-        let (ow, oh, dw, dh) = canvas(w, h);
+        let (ow, oh, dw, dh) = canvas_for(w, h, frame.width as usize, frame.height as usize);
         if px >= w as f64 || py >= h as f64 || dw == 0 || dh == 0 {
             return;
         }
@@ -324,6 +457,9 @@ struct Readback {
 }
 
 pub(super) struct Stream {
+    pub(super) target: TargetKind,
+    profile: ScreenCaptureProfile,
+    readback_tier: ScreenShareQualityTier,
     readback: Arc<Readback>,
     sink: Option<u64>,
     waiting_for_redraw: Arc<AtomicBool>,
@@ -361,8 +497,14 @@ impl Stream {
         }
     }
 
-    pub(super) fn needs_redraw(&self) -> bool {
-        self.waiting_for_redraw.swap(false, Ordering::AcqRel)
+    pub(super) fn needs_redraw(&mut self) -> bool {
+        let requested = self.waiting_for_redraw.swap(false, Ordering::AcqRel);
+        // A still application has no next frame until we invalidate the
+        // main window. Do not wait for the 500 ms cached-frame heartbeat.
+        let tier = self.profile.tier();
+        let changed = self.readback_tier != tier;
+        self.readback_tier = tier;
+        requested || (self.sink.is_some() && changed)
     }
 
     pub(super) fn failed(&self) -> bool {
@@ -375,6 +517,7 @@ impl Stream {
         target: TargetKind,
         window_id: Option<usize>,
         running: Arc<AtomicBool>,
+        profile: ScreenCaptureProfile,
         mut publish: impl FnMut(DecodedVideoFrame) + Send + 'static,
     ) -> Option<Self> {
         #[cfg(target_os = "macos")]
@@ -389,6 +532,9 @@ impl Stream {
         let failed = Arc::new(AtomicBool::new(false));
         let waiting_for_redraw = Arc::new(AtomicBool::new(false));
         let mut stream = Self {
+            target,
+            profile: profile.clone(),
+            readback_tier: profile.tier(),
             readback: latest.clone(),
             waiting_for_redraw: waiting_for_redraw.clone(),
             sink: None,
@@ -419,11 +565,13 @@ impl Stream {
             .spawn(move || {
                 let clock = Instant::now();
                 let mut cached = None;
+                let mut cached_tier = profile.tier();
                 let mut misses = 0;
                 #[cfg(target_os = "macos")]
                 let mut scaler = os::Scaler::default();
                 while running.load(Ordering::Acquire) {
                     let tick = Instant::now();
+                    let mut tier = profile.tier();
                     let pts = clock.elapsed().as_micros() as u64;
                     let frame = match target {
                         TargetKind::AppWindow => {
@@ -449,14 +597,21 @@ impl Stream {
                             #[cfg(target_os = "macos")]
                             let cursor = slot.cursor;
                             drop(slot);
+                            // The tier can change while waiting for a redraw.
+                            tier = profile.tier();
+                            if cached_tier != tier {
+                                cached = None;
+                                cached_tier = tier;
+                            }
                             if let Some(frame) = new {
-                                cached = to_nv12(
+                                cached = convert_nv12(
                                     &frame.rgba,
                                     frame.width as usize,
                                     frame.height as usize,
                                     (frame.width as usize).saturating_mul(4),
                                     [0, 1, 2],
                                     pts,
+                                    tier.limits(),
                                 )
                                 .map(|image| (image, frame.width as usize, frame.height as usize));
                             }
@@ -473,9 +628,9 @@ impl Stream {
                             })
                         }
                         #[cfg(target_os = "macos")]
-                        _ => scaler.capture(target, pts),
+                        _ => scaler.capture(target, pts, tier),
                         #[cfg(target_os = "windows")]
-                        _ => os::capture(target, pts),
+                        _ => os::capture(target, pts, tier),
                         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                         _ => None,
                     };
@@ -496,10 +651,8 @@ impl Stream {
                             break;
                         }
                     }
-                    // AppWindow is already throttled by Makepad's 60 fps readback.
-                    if target != TargetKind::AppWindow {
-                        std::thread::sleep(PERIOD.saturating_sub(tick.elapsed()));
-                    }
+                    // Never queue excess 60 Hz AppWindow readbacks in the 30 Hz tier.
+                    std::thread::sleep(tier.period().saturating_sub(tick.elapsed()));
                 }
             })
             .ok()?;
@@ -545,6 +698,7 @@ mod os {
         static kCGWindowNumber: Ref;
         static kCGWindowLayer: Ref;
         static kCGWindowOwnerName: Ref;
+        static kCGWindowOwnerPID: Ref;
         static kCGWindowName: Ref;
         static CGRectNull: Rect;
         fn CGDisplayCreateImage(display: u32) -> Ref;
@@ -576,9 +730,7 @@ mod os {
         fn CGContextDrawImage(context: Ref, rect: Rect, image: Ref);
         #[cfg(test)]
         fn CGBitmapContextCreateImage(context: Ref) -> Ref;
-        #[cfg(test)]
         fn CGContextSetRGBFillColor(context: Ref, r: f64, g: f64, b: f64, a: f64);
-        #[cfg(test)]
         fn CGContextFillRect(context: Ref, rect: Rect);
     }
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -634,9 +786,6 @@ mod os {
         }
     }
 
-    const ON_SCREEN: u32 = 1;
-    const EXCLUDE_DESKTOP: u32 = 1 << 4;
-
     pub(super) fn add_windows(out: &mut Vec<NativeCaptureTarget>) {
         // SAFETY: CoreGraphics returns a CFArray of window dictionaries.
         // The array owns each dictionary and all borrowed field values.
@@ -661,6 +810,18 @@ mod os {
                         .then_some(n)
                 };
                 if number(kCGWindowLayer) != Some(0) {
+                    continue;
+                }
+                let bounds = CFDictionaryGetValue(dict, kCGWindowBounds);
+                let mut rect = CGRectNull;
+                if bounds.is_null()
+                    || !CGRectMakeWithDictionaryRepresentation(bounds, &mut rect)
+                    || rect.w < 48.
+                    || rect.h < 48.
+                    || (number(kCGWindowOwnerPID) == Some(i64::from(std::process::id()))
+                        && (rect.w - 320.).abs() < 1.
+                        && (rect.h - 180.).abs() < 1.)
+                {
                     continue;
                 }
                 let Some(id) = number(kCGWindowNumber)
@@ -701,6 +862,9 @@ mod os {
                     id: format!("window:{id}"),
                     title: format!("{} · {title}", tr("Window")),
                     kind: TargetKind::OsWindow(id),
+                    thumbnail_rgba: None,
+                    thumbnail_width: 0,
+                    thumbnail_height: 0,
                 });
             }
         }
@@ -783,6 +947,150 @@ mod os {
             permutation: *const u8,
             flags: u32,
         ) -> isize;
+    }
+
+    struct Thumbnail(Ref);
+
+    impl Drop for Thumbnail {
+        fn drop(&mut self) {
+            unsafe { CGContextRelease(self.0) }
+        }
+    }
+
+    impl Thumbnail {
+        fn new() -> Option<Self> {
+            // SAFETY: Quartz owns the 8-bit premultiplied-last RGBA raster.
+            unsafe {
+                let space = CGColorSpaceCreateDeviceRGB();
+                if space.is_null() {
+                    return None;
+                }
+                let ctx = CGBitmapContextCreate(
+                    std::ptr::null_mut(),
+                    THUMB_W,
+                    THUMB_H,
+                    8,
+                    THUMB_W * 4,
+                    space,
+                    0x4000 | 1,
+                );
+                CGColorSpaceRelease(space);
+                if ctx.is_null() {
+                    return None;
+                }
+                CGContextSetInterpolationQuality(ctx, 4);
+                Some(Self(ctx))
+            }
+        }
+
+        fn render(&mut self, image: &Image) -> Option<Arc<[u8]>> {
+            // SAFETY: the context has a fixed stride, is used serially and
+            // is copied before the next source can overwrite its pixels.
+            unsafe {
+                let (w, h) = (
+                    CGImageGetWidth(image.0) as f64,
+                    CGImageGetHeight(image.0) as f64,
+                );
+                if w == 0. || h == 0. {
+                    return None;
+                }
+                let (tw, th) = (THUMB_W as f64, THUMB_H as f64);
+                let scale = (tw / w).min(th / h);
+                CGContextSetRGBFillColor(self.0, 7. / 255., 11. / 255., 20. / 255., 1.);
+                CGContextFillRect(
+                    self.0,
+                    Rect {
+                        x: 0.,
+                        y: 0.,
+                        w: tw,
+                        h: th,
+                    },
+                );
+                let rect = Rect {
+                    x: (tw - w * scale) * 0.5,
+                    y: (th - h * scale) * 0.5,
+                    w: w * scale,
+                    h: h * scale,
+                };
+                CGContextDrawImage(self.0, rect, image.0);
+                let data = CGBitmapContextGetData(self.0);
+                if data.is_null() {
+                    return None;
+                }
+                Some(Arc::from(std::slice::from_raw_parts(
+                    data,
+                    THUMB_W * THUMB_H * 4,
+                )))
+            }
+        }
+    }
+
+    pub(super) fn add_thumbnails(
+        sources: &mut [NativeCaptureTarget],
+        cancelled: impl Fn() -> bool,
+    ) {
+        let Some(mut thumbnail) = Thumbnail::new() else {
+            return;
+        };
+        for source in sources {
+            if cancelled() {
+                break;
+            }
+            // SAFETY: image creation may fail when a window disappears.
+            // Never substitute a whole display for a missing window.
+            let raw = unsafe {
+                match source.kind {
+                    TargetKind::Display(id) => CGDisplayCreateImage(id),
+                    TargetKind::OsWindow(id) => {
+                        CGWindowListCreateImage(CGRectNull, 1 << 3, id, 1 | (1 << 4))
+                    }
+                    TargetKind::AppWindow => continue,
+                }
+            };
+            if !raw.is_null()
+                && let Some(bytes) = thumbnail.render(&Image(raw))
+            {
+                source.thumbnail_rgba = Some(bytes);
+                source.thumbnail_width = THUMB_W as u16;
+                source.thumbnail_height = THUMB_H as u16;
+            }
+        }
+    }
+
+    #[test]
+    fn thumbnail_reuses_rgba_context_and_fits_retina_and_portrait_windows() {
+        let mut thumb = Thumbnail::new().unwrap();
+        for (w, h, left) in [(3456, 2234, 21), (600, 900, 100)] {
+            let source = Bitmap::new(w, h).unwrap();
+            let image = unsafe {
+                CGContextSetRGBFillColor(source.context, 1., 0., 0., 1.);
+                CGContextFillRect(
+                    source.context,
+                    Rect {
+                        x: 0.,
+                        y: 0.,
+                        w: w as f64,
+                        h: h as f64,
+                    },
+                );
+                let raw = CGBitmapContextCreateImage(source.context);
+                assert!(!raw.is_null());
+                Image(raw)
+            };
+            let bytes = thumb.render(&image).unwrap();
+            assert_eq!(bytes.len(), 230_400);
+            for y in [1, 90, 178] {
+                for x in [left - 2, left + 2, 160, 319 - left - 2, 319 - left + 2] {
+                    let at = (y * THUMB_W + x) * 4;
+                    let expected = if x < left || x >= THUMB_W - left {
+                        [7, 11, 20, 255]
+                    } else {
+                        [255, 0, 0, 255]
+                    };
+                    assert_eq!(&bytes[at..at + 4], &expected);
+                }
+            }
+        }
     }
 
     struct Bitmap {
@@ -925,13 +1233,14 @@ mod os {
                     }
                     self.conversion = None;
                 }
-                to_nv12(
+                convert_nv12(
                     std::slice::from_raw_parts(data, w * h * 4),
                     w,
                     h,
                     w * 4,
                     [2, 1, 0],
                     pts,
+                    (w, h),
                 )
             }
         }
@@ -941,12 +1250,18 @@ mod os {
     pub(super) struct Scaler(Option<Bitmap>);
 
     impl Scaler {
-        fn scale(&mut self, image: &Image, pts: u64) -> Option<DecodedVideoFrame> {
+        fn scale(
+            &mut self,
+            image: &Image,
+            pts: u64,
+            tier: ScreenShareQualityTier,
+        ) -> Option<DecodedVideoFrame> {
             let (w, h) = unsafe { (CGImageGetWidth(image.0), CGImageGetHeight(image.0)) };
             if !(2..=32768).contains(&w) || !(2..=32768).contains(&h) {
                 return None;
             }
-            let (ow, oh, dw, dh) = canvas(w & !1, h & !1);
+            let (max_w, max_h) = tier.limits();
+            let (ow, oh, dw, dh) = canvas_for(w & !1, h & !1, max_w, max_h);
             if dw == 0 || dh == 0 {
                 return None;
             }
@@ -960,6 +1275,7 @@ mod os {
             &mut self,
             target: TargetKind,
             pts: u64,
+            tier: ScreenShareQualityTier,
         ) -> Option<DecodedVideoFrame> {
             let raw = unsafe {
                 match target {
@@ -973,7 +1289,7 @@ mod os {
             }
             let image = Image(raw);
             let pointer = bounds(target).and_then(cursor);
-            let mut frame = self.scale(&image, pts)?;
+            let mut frame = self.scale(&image, pts, tier)?;
             if let Some(pointer) = pointer {
                 let (w, h) = unsafe { (CGImageGetWidth(image.0), CGImageGetHeight(image.0)) };
                 pointer.draw(&mut frame, w, h);
@@ -1012,7 +1328,9 @@ mod os {
             assert!(!raw.is_null());
             Image(raw)
         };
-        let frame = scaler.scale(&image, 3).unwrap();
+        let frame = scaler
+            .scale(&image, 3, ScreenShareQualityTier::Fhd1080p60)
+            .unwrap();
         assert!(frame.valid_nv12());
         assert_eq!((frame.width, frame.height), (1920, 1080));
         assert_eq!(frame.y_plane[0], 16);
@@ -1021,8 +1339,25 @@ mod os {
         let bitmap = scaler.0.as_ref().unwrap();
         assert!(bitmap.conversion.is_some());
         let context = bitmap.context;
-        assert_eq!(scaler.scale(&image, 4).unwrap().pts_us, 4);
+        assert_eq!(
+            scaler
+                .scale(&image, 4, ScreenShareQualityTier::Fhd1080p60)
+                .unwrap()
+                .pts_us,
+            4
+        );
         assert_eq!(scaler.0.as_ref().unwrap().context, context);
+        // Reuse the same live scaler across tier changes, including a
+        // smaller-than-2K source which should stay at its native size.
+        for (tier, expected) in [
+            (ScreenShareQualityTier::Hd720p30, (1280, 720)),
+            (ScreenShareQualityTier::Ultra2K, (1920, 1200)),
+            (ScreenShareQualityTier::Fhd1080p60, (1920, 1080)),
+        ] {
+            let frame = scaler.scale(&image, 5, tier).unwrap();
+            assert_eq!((frame.width, frame.height), expected);
+            assert!(frame.valid_nv12());
+        }
     }
 }
 
@@ -1115,7 +1450,11 @@ mod os {
     pub(super) fn displays() -> Vec<u32> {
         vec![0]
     }
-    pub(super) fn capture(target: TargetKind, pts: u64) -> Option<DecodedVideoFrame> {
+    pub(super) fn capture(
+        target: TargetKind,
+        pts: u64,
+        tier: ScreenShareQualityTier,
+    ) -> Option<DecodedVideoFrame> {
         use std::ptr::null_mut;
         if target != TargetKind::Display(0) {
             return None;
@@ -1127,7 +1466,8 @@ mod os {
             if !(2..=32768).contains(&w) || !(2..=32768).contains(&h) {
                 return None;
             }
-            let (ow, oh, dw, dh) = canvas(w as usize & !1, h as usize & !1);
+            let (max_w, max_h) = tier.limits();
+            let (ow, oh, dw, dh) = canvas_for(w as usize & !1, h as usize & !1, max_w, max_h);
             if dw == 0 || dh == 0 {
                 return None;
             }
@@ -1178,13 +1518,14 @@ mod os {
             {
                 return None;
             }
-            to_nv12(
+            convert_nv12(
                 std::slice::from_raw_parts(bits.cast::<u8>(), ow * oh * 4),
                 ow,
                 oh,
                 ow * 4,
                 [2, 1, 0],
                 pts,
+                (ow, oh),
             )
         }
     }
@@ -1330,14 +1671,42 @@ mod tests {
     }
 
     #[test]
+    fn tiers_preserve_aspect_and_never_upscale_small_sources() {
+        use ScreenShareQualityTier::*;
+        assert_eq!(canvas_for(3456, 2234, 2560, 1440), (2560, 1440, 2226, 1440));
+        assert_eq!(canvas_for(1440, 900, 2560, 1440), (1440, 900, 1440, 900));
+        let handle = ScreenCaptureProfile::default();
+        let reader = handle.clone();
+        assert_eq!(reader.tier(), Fhd1080p60);
+        for (tier, w, h, fps, kbps, ns) in [
+            (Ultra2K, 2560, 1440, 60, 12_000, 16_666_667),
+            (Fhd1080p60, 1920, 1080, 60, 6_000, 16_666_667),
+            (Hd720p30, 1280, 720, 30, 2_200, 33_333_333),
+        ] {
+            handle.set(tier);
+            let active = reader.tier();
+            assert_eq!(active.limits(), (w, h));
+            assert_eq!((active.fps(), active.bitrate_kbps()), (fps, kbps));
+            assert_eq!(active.period(), Duration::from_nanos(ns));
+        }
+    }
+
+    #[test]
     fn idle_application_republishes_last_frame_until_stopped() {
         use makepad_widgets::makepad_platform::screen_capture::deliver_capture_frame;
         let id = Some(789123);
         let running = Arc::new(AtomicBool::new(true));
         let (send, recv) = std::sync::mpsc::channel();
-        let stream = Stream::start(TargetKind::AppWindow, id, running.clone(), move |frame| {
-            let _ = send.send(frame);
-        })
+        let profile = ScreenCaptureProfile::default();
+        let mut stream = Stream::start(
+            TargetKind::AppWindow,
+            id,
+            running.clone(),
+            profile.clone(),
+            move |frame| {
+                let _ = send.send(frame);
+            },
+        )
         .unwrap();
         deliver_capture_frame(id, 2, 2, &[255; 16]);
         let first = recv.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -1345,6 +1714,11 @@ mod tests {
         assert!(second.pts_us >= first.pts_us + 490_000);
         assert_eq!(first.y_plane, second.y_plane);
         assert!(second.valid_nv12() && second.is_screen_share);
+        profile.set(ScreenShareQualityTier::Hd720p30);
+        assert!(stream.needs_redraw());
+        deliver_capture_frame(id, 1440, 900, &vec![128; 1440 * 900 * 4]);
+        let resized = recv.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!((resized.width, resized.height), (1280, 720));
         drop(stream);
         assert!(!running.load(Ordering::Acquire));
     }
@@ -1361,6 +1735,7 @@ mod tests {
             .unwrap_or(TargetKind::AppWindow);
         assert_eq!(default_target(), first);
         let sources = screen_share_sources();
+        assert!(sources.iter().all(|s| s.thumbnail_rgba.is_none()));
         assert!(sources.iter().any(|s| s.kind == first));
         assert_eq!(sources.last().unwrap().kind, TargetKind::AppWindow);
     }
