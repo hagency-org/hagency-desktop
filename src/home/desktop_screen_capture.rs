@@ -6,7 +6,7 @@ use crate::i18n::tr;
 use hagency_rtc::DecodedVideoFrame;
 use makepad_widgets::makepad_platform::{
     screen_capture::{ScreenCaptureOptions, add_screen_capture, remove_screen_capture},
-    video_file::VideoColor,
+    video_file::{VideoColor, VideoMatrix},
 };
 use std::{
     sync::{
@@ -63,10 +63,15 @@ pub(super) fn default_target() -> TargetKind {
     TargetKind::AppWindow
 }
 
-const PERIOD: Duration = Duration::from_millis(33);
+const PERIOD: Duration = Duration::from_nanos(16_666_667);
 const KEEPALIVE: Duration = Duration::from_millis(500);
-const MAX_W: usize = 1280;
-const MAX_H: usize = 720;
+const MAX_W: usize = 1920;
+const MAX_H: usize = 1080;
+// Match the stage's limited-range NV12 shader, including cursor pixels.
+const SCREEN_COLOR: VideoColor = VideoColor {
+    matrix: VideoMatrix::Bt601,
+    ..VideoColor::BT709
+};
 
 fn canvas(w: usize, h: usize) -> (usize, usize, usize, usize) {
     if w <= MAX_W && h <= MAX_H {
@@ -106,48 +111,86 @@ pub(super) fn to_nv12(
     }
     // Keep both the letterbox and the scaled image aligned to chroma pairs.
     let (left, top) = (((ow - dw) / 2) & !1, ((oh - dh) / 2) & !1);
-    let k = VideoColor::BT709.rgb_to_yuv_fixed();
+    let k = SCREEN_COLOR.rgb_to_yuv_fixed();
     let mut y_plane = vec![k.y_offset as u8; ow * oh];
     let mut uv_plane = vec![128; ow * oh / 2];
 
-    // Sample a 2x2 box around each output pixel's centre when shrinking.
-    // Fuse sampling and BT.709 conversion to avoid a full-size RGBA scratch
-    // plane. Source offsets always use the original pitch, even for odd edges.
-    let dx = if w > dw { 4 } else { 0 };
-    let dy = if h > dh { stride } else { 0 };
-    let columns: Vec<usize> = (0..dw)
-        .map(|x| ((2 * x + 1) * w / (2 * dw)).saturating_sub(dx / 4) * 4)
-        .collect();
-    let row = |y: usize| (((2 * y + 1) * h / (2 * dh)) * stride).saturating_sub(dy);
-    let sample = |i: usize| -> i32 {
-        if dx == 0 && dy == 0 {
-            return bytes[i] as i32;
-        }
-        (bytes[i] as i32
-            + bytes[i + dx] as i32
-            + bytes[i + dy] as i32
-            + bytes[i + dx + dy] as i32
-            + 2)
-            / 4
-    };
-    for y in (0..dh).step_by(2) {
-        let rows = [row(y), row(y + 1)];
-        let uv = ((y + top) / 2) * ow + left;
-        for x in (0..dw).step_by(2) {
-            let (mut u, mut v) = (0, 0);
-            for (j, &src) in rows.iter().enumerate() {
-                let dst = (y + j + top) * ow + left;
-                for i in x..x + 2 {
-                    let p = src + columns[i];
-                    let (r, g, b) = (sample(p + rgb[0]), sample(p + rgb[1]), sample(p + rgb[2]));
+    if (w, h) == (ow, oh) {
+        // Already at output size. Read adjacent row pairs without an offset
+        // table. Preserve Makepad's signed truncation for negative chroma.
+        let [r, g, b] = rgb;
+        let chroma = |sum: i32| {
+            let n = sum + 2;
+            (128 + ((n + ((n >> 31) & 3)) >> 2)).clamp(0, 255) as u8
+        };
+        for y in (0..h).step_by(2) {
+            let row0 = &bytes[y * stride..y * stride + w * 4];
+            let row1 = &bytes[(y + 1) * stride..(y + 1) * stride + w * 4];
+            let (y0, y1) = y_plane[y * w..(y + 2) * w].split_at_mut(w);
+            let uv = &mut uv_plane[(y >> 1) * w..((y >> 1) + 1) * w];
+            for x in (0..w).step_by(2) {
+                let (mut u, mut v) = (0, 0);
+                let mut pixel = |row: &[u8], p: usize| {
+                    let (r, g, b) = (row[p + r] as i32, row[p + g] as i32, row[p + b] as i32);
                     let dot = |c: [i32; 3]| (c[0] * r + c[1] * g + c[2] * b) >> 8;
-                    y_plane[dst + i] = (dot(k.ky) + k.y_offset).clamp(0, 255) as u8;
                     u += dot(k.ku);
                     v += dot(k.kv);
-                }
+                    (dot(k.ky) + k.y_offset).clamp(0, 255) as u8
+                };
+                let p = x * 4;
+                y0[x] = pixel(row0, p);
+                y0[x + 1] = pixel(row0, p + 4);
+                y1[x] = pixel(row1, p);
+                y1[x + 1] = pixel(row1, p + 4);
+                uv[x] = chroma(u);
+                uv[x + 1] = chroma(v);
             }
-            uv_plane[uv + x] = ((u + 2) / 4 + 128).clamp(0, 255) as u8;
-            uv_plane[uv + x + 1] = ((v + 2) / 4 + 128).clamp(0, 255) as u8;
+        }
+    } else {
+        // Sample a 2x2 box around each output pixel's centre when shrinking.
+        // Fuse sampling and BT.601 conversion to avoid a full-size RGBA scratch
+        // plane. Source offsets always use the original pitch, even for odd edges.
+        let dx = if w > dw { 4 } else { 0 };
+        let dy = if h > dh { stride } else { 0 };
+        // A two-pixel box is centered on a pixel boundary. Round the
+        // mapped center to the nearest boundary before selecting its pair.
+        let start = |i: usize, src: usize, dst: usize| {
+            if src == dst {
+                i
+            } else {
+                ((2 * i + 1) * src + dst) / (2 * dst) - 1
+            }
+        };
+        let columns: Vec<usize> = (0..dw).map(|x| start(x, w, dw) * 4).collect();
+        let row = |y: usize| start(y, h, dh) * stride;
+        let sample = |i: usize| -> i32 {
+            (bytes[i] as i32
+                + bytes[i + dx] as i32
+                + bytes[i + dy] as i32
+                + bytes[i + dx + dy] as i32
+                + 2)
+                / 4
+        };
+        for y in (0..dh).step_by(2) {
+            let rows = [row(y), row(y + 1)];
+            let uv = ((y + top) / 2) * ow + left;
+            for x in (0..dw).step_by(2) {
+                let (mut u, mut v) = (0, 0);
+                for (j, &src) in rows.iter().enumerate() {
+                    let dst = (y + j + top) * ow + left;
+                    for i in x..x + 2 {
+                        let p = src + columns[i];
+                        let (r, g, b) =
+                            (sample(p + rgb[0]), sample(p + rgb[1]), sample(p + rgb[2]));
+                        let dot = |c: [i32; 3]| (c[0] * r + c[1] * g + c[2] * b) >> 8;
+                        y_plane[dst + i] = (dot(k.ky) + k.y_offset).clamp(0, 255) as u8;
+                        u += dot(k.ku);
+                        v += dot(k.kv);
+                    }
+                }
+                uv_plane[uv + x] = ((u + 2) / 4 + 128).clamp(0, 255) as u8;
+                uv_plane[uv + x + 1] = ((v + 2) / 4 + 128).clamp(0, 255) as u8;
+            }
         }
     }
     Some(DecodedVideoFrame {
@@ -224,7 +267,7 @@ impl Cursor {
         let x = left + (px * dw as f64 / w as f64) as usize;
         let y = top + (py * dh as f64 / h as f64) as usize;
         let scale = (dh as f64 / 720.).clamp(0.75, 2.);
-        let k = VideoColor::BT709.rgb_to_yuv_fixed();
+        let k = SCREEN_COLOR.rgb_to_yuv_fixed();
         let color = |i: usize, j: usize| -> Option<[i32; 3]> {
             let dx = (i as f64 - x as f64) / scale;
             let dy = (j as f64 - y as f64) / scale;
@@ -357,7 +400,7 @@ impl Stream {
             let slot = latest.clone();
             let opts = ScreenCaptureOptions {
                 window_id: Some(id),
-                max_fps: 30.,
+                max_fps: 60.,
             };
             stream.sink = Some(add_screen_capture(opts, move |frame| {
                 if frame.window_id == Some(id) {
@@ -377,6 +420,8 @@ impl Stream {
                 let clock = Instant::now();
                 let mut cached = None;
                 let mut misses = 0;
+                #[cfg(target_os = "macos")]
+                let mut scaler = os::Scaler::default();
                 while running.load(Ordering::Acquire) {
                     let tick = Instant::now();
                     let pts = clock.elapsed().as_micros() as u64;
@@ -427,7 +472,9 @@ impl Stream {
                                 image.clone()
                             })
                         }
-                        #[cfg(any(target_os = "macos", target_os = "windows"))]
+                        #[cfg(target_os = "macos")]
+                        _ => scaler.capture(target, pts),
+                        #[cfg(target_os = "windows")]
                         _ => os::capture(target, pts),
                         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                         _ => None,
@@ -449,7 +496,7 @@ impl Stream {
                             break;
                         }
                     }
-                    // AppWindow is already throttled by Makepad's 30 fps readback.
+                    // AppWindow is already throttled by Makepad's 60 fps readback.
                     if target != TargetKind::AppWindow {
                         std::thread::sleep(PERIOD.saturating_sub(tick.elapsed()));
                     }
@@ -510,12 +557,29 @@ mod os {
         fn CGImageRelease(image: Ref);
         fn CGImageGetWidth(image: Ref) -> usize;
         fn CGImageGetHeight(image: Ref) -> usize;
-        fn CGImageGetBitsPerPixel(image: Ref) -> usize;
-        fn CGImageGetBitsPerComponent(image: Ref) -> usize;
-        fn CGImageGetBytesPerRow(image: Ref) -> usize;
-        fn CGImageGetBitmapInfo(image: Ref) -> u32;
-        fn CGImageGetDataProvider(image: Ref) -> Ref;
-        fn CGDataProviderCopyData(provider: Ref) -> Ref;
+        fn CGColorSpaceCreateDeviceRGB() -> Ref;
+        fn CGColorSpaceRelease(space: Ref);
+        fn CGBitmapContextCreate(
+            data: *mut u8,
+            width: usize,
+            height: usize,
+            bits: usize,
+            stride: usize,
+            space: Ref,
+            info: u32,
+        ) -> Ref;
+        fn CGBitmapContextGetData(context: Ref) -> *mut u8;
+        fn CGContextRelease(context: Ref);
+        fn CGContextSetInterpolationQuality(context: Ref, quality: i32);
+        fn CGContextSetBlendMode(context: Ref, mode: i32);
+        fn CGContextClearRect(context: Ref, rect: Rect);
+        fn CGContextDrawImage(context: Ref, rect: Rect, image: Ref);
+        #[cfg(test)]
+        fn CGBitmapContextCreateImage(context: Ref) -> Ref;
+        #[cfg(test)]
+        fn CGContextSetRGBFillColor(context: Ref, r: f64, g: f64, b: f64, a: f64);
+        #[cfg(test)]
+        fn CGContextFillRect(context: Ref, rect: Rect);
     }
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -528,8 +592,6 @@ mod os {
         fn CFStringGetCString(string: Ref, buffer: *mut c_char, len: isize, encoding: u32) -> u8;
         fn CFNumberGetTypeID() -> usize;
         fn CFNumberGetValue(number: Ref, kind: isize, out: *mut i64) -> u8;
-        fn CFDataGetLength(data: Ref) -> isize;
-        fn CFDataGetBytePtr(data: Ref) -> *const u8;
     }
 
     // Construct these guards only for non-null Create/Copy results. All
@@ -644,22 +706,6 @@ mod os {
         }
     }
 
-    fn channels(info: u32) -> Option<[usize; 3]> {
-        // The alpha position describes the integer, not its order in memory.
-        let first = match info & 0x1f {
-            2 | 4 | 6 => true,
-            1 | 3 | 5 => false,
-            _ => return None,
-        };
-        match (info & 0x7000, first) {
-            (0x2000, true) => Some([2, 1, 0]),      // BGRA
-            (0x2000, false) => Some([3, 2, 1]),     // ABGR
-            (0 | 0x4000, true) => Some([1, 2, 3]),  // ARGB
-            (0 | 0x4000, false) => Some([0, 1, 2]), // RGBA
-            _ => None,
-        }
-    }
-
     pub(super) fn cursor(bounds: [f64; 4]) -> Option<Cursor> {
         // SAFETY: CGEventCreate accepts a null source for the current state.
         // Owned releases the event after the point has been copied.
@@ -706,49 +752,277 @@ mod os {
         }
     }
 
-    pub(super) fn capture(target: TargetKind, pts: u64) -> Option<DecodedVideoFrame> {
-        // SAFETY: the provider is borrowed from image. The data copy owns
-        // the read-only bytes through conversion, even on early returns.
-        unsafe {
-            let raw = match target {
-                TargetKind::Display(id) => CGDisplayCreateImage(id),
-                TargetKind::OsWindow(id) => CGWindowListCreateImage(CGRectNull, 1 << 3, id, 1),
-                TargetKind::AppWindow => return None,
+    // Accelerate's vImage_Buffer and opaque vImage_ARGBToYpCbCr.
+    #[repr(C)]
+    struct Plane {
+        data: *mut u8,
+        height: usize,
+        width: usize,
+        row_bytes: usize,
+    }
+
+    #[repr(C, align(16))]
+    struct Conversion([u8; 128]);
+
+    #[link(name = "Accelerate", kind = "framework")]
+    unsafe extern "C" {
+        static kvImage_ARGBToYpCbCrMatrix_ITU_R_601_4: Ref;
+        fn vImageConvert_ARGBToYpCbCr_GenerateConversion(
+            matrix: Ref,
+            range: *const i32,
+            info: *mut Conversion,
+            input: u32,
+            output: u32,
+            flags: u32,
+        ) -> isize;
+        fn vImageConvert_ARGB8888To420Yp8_CbCr8(
+            source: *const Plane,
+            y: *const Plane,
+            uv: *const Plane,
+            info: *const Conversion,
+            permutation: *const u8,
+            flags: u32,
+        ) -> isize;
+    }
+
+    struct Bitmap {
+        context: Ref,
+        size: (usize, usize),
+        content: (usize, usize),
+        conversion: Option<Conversion>,
+    }
+
+    impl Drop for Bitmap {
+        fn drop(&mut self) {
+            unsafe { CGContextRelease(self.context) }
+        }
+    }
+
+    impl Bitmap {
+        fn new(width: usize, height: usize) -> Option<Self> {
+            // SAFETY: dimensions are bounded by canvas. A null data pointer
+            // makes CoreGraphics own the reusable little-endian BGRA storage.
+            unsafe {
+                let space = CGColorSpaceCreateDeviceRGB();
+                if space.is_null() {
+                    return None;
+                }
+                let context = CGBitmapContextCreate(
+                    std::ptr::null_mut(),
+                    width,
+                    height,
+                    8,
+                    width * 4,
+                    space,
+                    0x2000 | 2,
+                );
+                CGColorSpaceRelease(space);
+                if context.is_null() {
+                    return None;
+                }
+                CGContextSetInterpolationQuality(context, 2); // kCGInterpolationLow
+                CGContextSetBlendMode(context, 17); // kCGBlendModeCopy, including alpha
+                let mut info = Conversion([0; 128]);
+                // BT.601 video range, ARGB8888 (0) to bi-planar 420 (4).
+                let range = [16, 128, 235, 240, 235, 16, 240, 16];
+                let status = vImageConvert_ARGBToYpCbCr_GenerateConversion(
+                    kvImage_ARGBToYpCbCrMatrix_ITU_R_601_4,
+                    range.as_ptr(),
+                    &mut info,
+                    0,
+                    4,
+                    0,
+                );
+                Some(Self {
+                    context,
+                    size: (width, height),
+                    content: (0, 0),
+                    conversion: (status == 0).then_some(info),
+                })
+            }
+        }
+
+        fn draw(
+            &mut self,
+            image: &Image,
+            dw: usize,
+            dh: usize,
+            pts: u64,
+        ) -> Option<DecodedVideoFrame> {
+            let (w, h) = self.size;
+            let left = ((w - dw) / 2) & !1;
+            let top = ((h - dh) / 2) & !1;
+            // Quartz draws from the bottom left. The output raster and
+            // Cursor::draw use the same even top-left chroma origin.
+            let rect = Rect {
+                x: left as f64,
+                y: (h - top - dh) as f64,
+                w: dw as f64,
+                h: dh as f64,
+            };
+            // SAFETY: this thread exclusively owns the context. No pointer
+            // into its storage survives this synchronous conversion.
+            unsafe {
+                if self.content != (dw, dh) {
+                    CGContextClearRect(
+                        self.context,
+                        Rect {
+                            x: 0.,
+                            y: 0.,
+                            w: w as f64,
+                            h: h as f64,
+                        },
+                    );
+                    self.content = (dw, dh);
+                }
+                CGContextDrawImage(self.context, rect, image.0);
+                let data = CGBitmapContextGetData(self.context);
+                if data.is_null() {
+                    return None;
+                }
+                if let Some(info) = &self.conversion {
+                    // Only the output planes leave the capture thread. vImage
+                    // writes directly into them, avoiding a scalar JIT pass.
+                    let mut y_plane = vec![0u8; w * h];
+                    let mut uv_plane = vec![0u8; w * h / 2];
+                    let source = Plane {
+                        data,
+                        height: h,
+                        width: w,
+                        row_bytes: w * 4,
+                    };
+                    let y = Plane {
+                        data: y_plane.as_mut_ptr(),
+                        height: h,
+                        width: w,
+                        row_bytes: w,
+                    };
+                    let uv = Plane {
+                        data: uv_plane.as_mut_ptr(),
+                        height: h / 2,
+                        width: w / 2,
+                        row_bytes: w,
+                    };
+                    if vImageConvert_ARGB8888To420Yp8_CbCr8(
+                        &source,
+                        &y,
+                        &uv,
+                        info,
+                        [3, 2, 1, 0].as_ptr(),
+                        0,
+                    ) == 0
+                    {
+                        return Some(DecodedVideoFrame {
+                            width: w as u32,
+                            height: h as u32,
+                            pts_us: pts,
+                            peer_id: String::new(),
+                            is_screen_share: true,
+                            y_plane,
+                            uv_plane,
+                            rotation_deg: 0,
+                        });
+                    }
+                    self.conversion = None;
+                }
+                to_nv12(
+                    std::slice::from_raw_parts(data, w * h * 4),
+                    w,
+                    h,
+                    w * 4,
+                    [2, 1, 0],
+                    pts,
+                )
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct Scaler(Option<Bitmap>);
+
+    impl Scaler {
+        fn scale(&mut self, image: &Image, pts: u64) -> Option<DecodedVideoFrame> {
+            let (w, h) = unsafe { (CGImageGetWidth(image.0), CGImageGetHeight(image.0)) };
+            if !(2..=32768).contains(&w) || !(2..=32768).contains(&h) {
+                return None;
+            }
+            let (ow, oh, dw, dh) = canvas(w & !1, h & !1);
+            if dw == 0 || dh == 0 {
+                return None;
+            }
+            if self.0.as_ref().map(|b| b.size) != Some((ow, oh)) {
+                self.0 = Bitmap::new(ow, oh);
+            }
+            self.0.as_mut()?.draw(image, dw, dh, pts)
+        }
+
+        pub(super) fn capture(
+            &mut self,
+            target: TargetKind,
+            pts: u64,
+        ) -> Option<DecodedVideoFrame> {
+            let raw = unsafe {
+                match target {
+                    TargetKind::Display(id) => CGDisplayCreateImage(id),
+                    TargetKind::OsWindow(id) => CGWindowListCreateImage(CGRectNull, 1 << 3, id, 1),
+                    TargetKind::AppWindow => return None,
+                }
             };
             if raw.is_null() {
                 return None;
             }
             let image = Image(raw);
-            if CGImageGetBitsPerPixel(image.0) != 32 || CGImageGetBitsPerComponent(image.0) != 8 {
-                return None;
-            }
-            let (w, h, stride) = (
-                CGImageGetWidth(image.0),
-                CGImageGetHeight(image.0),
-                CGImageGetBytesPerRow(image.0),
-            );
-            let rgb = channels(CGImageGetBitmapInfo(image.0))?;
-            let provider = CGImageGetDataProvider(image.0);
-            if provider.is_null() {
-                return None;
-            }
-            let copy = CGDataProviderCopyData(provider);
-            if copy.is_null() {
-                return None;
-            }
-            let data = Owned(copy);
-            let len = usize::try_from(CFDataGetLength(data.0)).ok()?;
-            let ptr = CFDataGetBytePtr(data.0);
-            if ptr.is_null() || len == 0 || len < stride.checked_mul(h)? {
-                return None;
-            }
             let pointer = bounds(target).and_then(cursor);
-            let mut frame = to_nv12(std::slice::from_raw_parts(ptr, len), w, h, stride, rgb, pts)?;
+            let mut frame = self.scale(&image, pts)?;
             if let Some(pointer) = pointer {
+                let (w, h) = unsafe { (CGImageGetWidth(image.0), CGImageGetHeight(image.0)) };
                 pointer.draw(&mut frame, w, h);
             }
             Some(frame)
         }
+    }
+
+    #[test]
+    fn quartz_scales_and_reuses_bgra_without_screen_permission() {
+        let source = Bitmap::new(1920, 1200).unwrap();
+        let mut scaler = Scaler::default();
+        // Opaque red on top, black below. This also checks Quartz orientation
+        // and channel order independently of capture authorization.
+        let image = unsafe {
+            CGContextClearRect(
+                source.context,
+                Rect {
+                    x: 0.,
+                    y: 0.,
+                    w: 1920.,
+                    h: 1200.,
+                },
+            );
+            CGContextSetRGBFillColor(source.context, 1., 0., 0., 1.);
+            CGContextFillRect(
+                source.context,
+                Rect {
+                    x: 0.,
+                    y: 600.,
+                    w: 1920.,
+                    h: 600.,
+                },
+            );
+            let raw = CGBitmapContextCreateImage(source.context);
+            assert!(!raw.is_null());
+            Image(raw)
+        };
+        let frame = scaler.scale(&image, 3).unwrap();
+        assert!(frame.valid_nv12());
+        assert_eq!((frame.width, frame.height), (1920, 1080));
+        assert_eq!(frame.y_plane[0], 16);
+        assert!((80..=83).contains(&frame.y_plane[960]));
+        assert!(frame.uv_plane[961] > 230 && frame.y_plane[1079 * 1920 + 960] == 16);
+        let bitmap = scaler.0.as_ref().unwrap();
+        assert!(bitmap.conversion.is_some());
+        let context = bitmap.context;
+        assert_eq!(scaler.scale(&image, 4).unwrap().pts_us, 4);
+        assert_eq!(scaler.0.as_ref().unwrap().context, context);
     }
 }
 
@@ -924,11 +1198,12 @@ mod tests {
     fn cursor_maps_negative_origins_and_retina_to_letterboxed_pixels() {
         let cursor = Cursor::at([-1080., 225.], [-1440., 0., 1440., 900.], false).unwrap();
         assert_eq!(cursor.pixels(2880, 1800), (720., 450.));
-        let mut image = to_nv12(&vec![128; 1280 * 720 * 4], 1280, 720, 5120, [0, 1, 2], 0).unwrap();
+        let mut image =
+            to_nv12(&vec![128; 1920 * 1080 * 4], 1920, 1080, 7680, [0, 1, 2], 0).unwrap();
         cursor.draw(&mut image, 2880, 1800);
-        let tip = 180 * 1280 + 64 + 288;
+        let tip = 270 * 1920 + 96 + 432;
         assert!(image.y_plane[tip] > 230);
-        assert!(image.y_plane[tip + 1280 * 4 + 1] < 50);
+        assert!(image.y_plane[tip + 1920 * 6 + 2] < 50);
         assert_eq!(image.y_plane[tip - 1], image.y_plane[0]);
     }
 
@@ -992,7 +1267,7 @@ mod tests {
             &tight,
             2,
             2,
-            VideoColor::BT709,
+            SCREEN_COLOR,
             &mut expected,
         );
         assert!(frame.is_screen_share && frame.valid_nv12());
@@ -1001,6 +1276,22 @@ mod tests {
         assert_eq!(frame.uv_plane, expected[4..]);
         assert_ne!(frame.y_plane[0], frame.y_plane[2]);
         assert!(frame.uv_plane[0] < frame.uv_plane[1]);
+    }
+
+    #[test]
+    fn unscaled_1080p_uses_the_original_stride_and_last_chroma_pair() {
+        let stride = 1920 * 4 + 32;
+        let mut bytes = vec![0; stride * 1080];
+        for row in bytes.chunks_exact_mut(stride) {
+            row[1920 * 4 - 8..].fill(255);
+        }
+        let frame = to_nv12(&bytes, 1920, 1080, stride, [2, 1, 0], 42).unwrap();
+        assert_eq!((frame.width, frame.height, frame.pts_us), (1920, 1080, 42));
+        assert!(frame.valid_nv12());
+        for row in frame.y_plane.chunks_exact(1920) {
+            assert!(row[0] < 20 && row[1917] < 20 && row[1918] > 230 && row[1919] > 230);
+        }
+        assert_eq!(&frame.uv_plane[1920 * 540 - 2..], &[128, 128]);
     }
 
     #[test]
@@ -1018,22 +1309,22 @@ mod tests {
     }
 
     #[test]
-    fn retina_fits_padded_rows_in_720p_without_stretching() {
+    fn retina_fits_padded_rows_in_1080p_without_stretching() {
         let stride = 2880 * 4 + 16;
         let mut buf = vec![0; stride * 1800];
         for y in 900..1800 {
             buf[y * stride..y * stride + 2880 * 4].fill(255);
         }
         let f = to_nv12(&buf, 2880, 1800, stride, [2, 1, 0], 1).unwrap();
-        assert_eq!((f.width, f.height), (1280, 720));
+        assert_eq!((f.width, f.height), (1920, 1080));
         assert!(f.valid_nv12());
-        for y in [0, 359, 360, 719] {
-            let row = &f.y_plane[y * 1280..(y + 1) * 1280];
-            assert!(row[..64].iter().chain(&row[1216..]).all(|&v| v < 20));
+        for y in [0, 539, 540, 1079] {
+            let row = &f.y_plane[y * 1920..(y + 1) * 1920];
+            assert!(row[..96].iter().chain(&row[1824..]).all(|&v| v < 20));
             assert!(
-                row[64..1216]
+                row[96..1824]
                     .iter()
-                    .all(|&v| if y < 360 { v < 20 } else { v > 230 })
+                    .all(|&v| if y < 540 { v < 20 } else { v > 230 })
             );
         }
     }

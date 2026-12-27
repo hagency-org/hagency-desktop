@@ -29,6 +29,7 @@ use hagency_meet_ui::{
 use hagency_rtc::{
     DecodedVideoFrame, MeetApiClient, PlatformMediaBackend, RtcClientEvent, RtcSessionController,
     media::{MediaBridge, VideoAccessUnit},
+    rtp_h264::{parse_idr_pps_id, parse_pps_ids, parse_sps_id},
 };
 use makepad_widgets::{*, screen_cap::ScreenCapAction};
 #[cfg(any(
@@ -40,7 +41,7 @@ use makepad_widgets::{*, screen_cap::ScreenCapAction};
 use makepad_widgets::makepad_platform::audio::{AudioInfo, AudioBuffer};
 use matrix_sdk::{Client, ruma::OwnedRoomId};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
@@ -55,40 +56,63 @@ use hagency_meet_agent::{
 use hagency_meet_ui::{UiAgentTaskProposal, UiPersonalAgentOption};
 
 impl Coordinator {
-    fn load_personal_agents(&mut self, state: &AppState) {
-        if !self.personal_agents.is_empty() {
+    fn load_personal_agents(&mut self, cx: &mut Cx, state: &AppState) {
+        // The registry is ordered by Matrix ID. Compare borrowed names on the
+        // common event path so an unchanged roster costs no allocations.
+        let registry = &state.agent_access.agent_registry;
+        let entries = || {
+            registry.agents().map(|(id, entry)| {
+                let name = entry
+                    .display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| id.localpart());
+                (id.as_str(), name)
+            })
+        };
+        if registry.len() == self.personal_agents.len()
+            && entries().eq(self
+                .personal_agents
+                .iter()
+                .map(|a| (a.id.as_str(), a.name.as_str())))
+        {
             return;
         }
-        let mut names = ["Claude", "WorkBuddy", "Muse", "Grok Bot"]
-            .map(str::to_owned)
-            .to_vec();
-        names.extend(
-            state
-                .agent_access
-                .agent_registry
-                .agents()
-                .filter_map(|(_, agent)| agent.display_name.clone()),
-        );
-        self.personal_agents = hagency_meet_proto::sanitize_personal_agents(&names)
-            .into_iter()
-            .map(|name| UiPersonalAgentOption {
-                id: name.to_lowercase(),
-                name,
-                active: false,
+        let previous = self.active_agents();
+        self.personal_agents = entries()
+            .map(|(id, name)| UiPersonalAgentOption {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                active: self.personal_agents.iter().any(|a| a.active && a.id == id),
             })
             .collect();
+        if self.active_agents() != previous {
+            self.publish_agents(cx);
+        } else {
+            self.refresh_controls(cx);
+        }
     }
 
     fn active_agents(&self) -> Vec<String> {
-        self.personal_agents
+        let names: Vec<_> = self
+            .personal_agents
             .iter()
             .filter(|a| a.active)
             .map(|a| a.name.clone())
-            .collect()
+            .collect();
+        hagency_meet_proto::sanitize_personal_agents(&names)
     }
 
     fn publish_agents(&mut self, cx: &mut Cx) {
         let agents = self.active_agents();
+        if agents.is_empty() && self.media.bridge.audio.is_whisper_mode() {
+            // Losing the final recipient is a cancellation. Mute before
+            // changing routes so even a previously live mic stays private.
+            self.media.action(cx, &MeetUiAction::SetMicrophone(false));
+            self.set_private_whisper(cx, false);
+            self.toast(cx, tr("Select an agent"), PopupKind::Warning);
+        }
         if let Some(me) = self.peers.iter_mut().find(|p| p.peer_id == self.local) {
             me.personal_agent_count = agents.len() as u8;
             me.personal_agents.clone_from(&agents);
@@ -110,6 +134,16 @@ impl Coordinator {
     }
 
     fn set_private_whisper(&mut self, cx: &mut Cx, on: bool) {
+        if on && self.active_agents().is_empty() {
+            let message = if self.personal_agents.is_empty() {
+                tr("No active Agents owned by you are available.")
+            } else {
+                tr("Select an agent")
+            };
+            self.toast(cx, message, PopupKind::Warning);
+            self.refresh_controls(cx);
+            return;
+        }
         if self.media.bridge.audio.is_whisper_mode() == on {
             return;
         }
@@ -146,7 +180,9 @@ impl Coordinator {
         self.media_state(cx);
         if !on {
             let pcm = self.media.bridge.audio.take_whisper_pcm_16k();
-            self.private_insight(cx, &pcm);
+            if !self.active_agents().is_empty() {
+                self.private_insight(cx, &pcm);
+            }
         }
     }
 
@@ -1733,6 +1769,8 @@ impl Coordinator {
     }
 
     pub(crate) fn close(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        // Drop the entire decoder generation even if the surface is already gone.
+        self.media.decode = None;
         if self.media.bridge.audio.is_whisper_mode() {
             self.media.publishing.store(false, Ordering::Release);
             self.set_private_whisper(cx, false);
@@ -1893,6 +1931,22 @@ impl Coordinator {
     }
 
     fn update_roster(&mut self, mut peers: Vec<ParticipantSummary>) {
+        // The RTC controller delivers remote PeerLeft and PeerMediaUpdated
+        // as roster snapshots. Level-only updates must preserve references.
+        if let Some(worker) = &self.media.decode {
+            let mut ended = HashSet::new();
+            ended_sources(&self.peers, &peers, |peer, share| {
+                ended.insert((peer.to_owned(), share));
+            });
+            if !ended.is_empty() {
+                worker
+                    .fence
+                    .lock()
+                    .unwrap()
+                    .reset(&ended, self.media.bridge.as_ref());
+                worker.thread.unpark();
+            }
+        }
         self.role_changes
             .retain(|id, _| peers.iter().any(|p| &p.peer_id == id));
         for peer in &mut peers {
@@ -2764,14 +2818,17 @@ impl Coordinator {
                     self.send(Signal::HostControl { command });
                 }
                 TogglePersonalAgent { agent_id, active } => {
-                    self.load_personal_agents(state);
+                    self.load_personal_agents(cx, state);
                     if let Some(agent) = self.personal_agents.iter_mut().find(|a| a.id == agent_id)
                     {
                         agent.active = active;
                         self.publish_agents(cx);
                     }
                 }
-                SetPrivateWhisper(on) if self.connected => self.set_private_whisper(cx, on),
+                SetPrivateWhisper(on) if self.connected => {
+                    self.load_personal_agents(cx, state);
+                    self.set_private_whisper(cx, on);
+                }
                 SetAdvisorListening(_)
                 | AskMeetingAdvisor { .. }
                 | RequestAdvisorCatchUp
@@ -2841,7 +2898,7 @@ impl Coordinator {
             return;
         }
         if self.surface.is_some() {
-            self.load_personal_agents(state);
+            self.load_personal_agents(cx, state);
         }
         let account = (account_session::epoch(), state.logged_in);
         if self.agenda_account != Some(account) && !account_session::is_closing() {
@@ -3233,7 +3290,7 @@ impl Coordinator {
                     .widget(cx, ids!(lobby))
                     .borrow_mut::<PreJoinLobbyView>()
             {
-                while let Some(frame) = self.media.bridge.pop_frame() {
+                for frame in self.media.take_frames() {
                     if self.media.flags[1] && !frame.is_screen_share && frame.peer_id.is_empty() {
                         let _ = lobby.set_frame(cx, &frame);
                     }
@@ -3245,10 +3302,7 @@ impl Coordinator {
         let mini_ref = self.mini(cx);
         // Snapshot the coalesced queue before GPU uploads. Frames arriving
         // during conversion belong to the next signal, not an unbounded draw.
-        let frames: Vec<_> = std::iter::from_fn(|| self.media.bridge.pop_frame())
-            .take(66)
-            .collect();
-        for mut frame in frames {
+        for mut frame in self.media.take_frames() {
             if frame.peer_id.is_empty() {
                 if !self.media.flags[if frame.is_screen_share { 2 } else { 1 }] {
                     continue;
@@ -3661,10 +3715,10 @@ impl Capture {
                                 codec: StreamVideoCodec::H264,
                                 width: frame.width,
                                 height: frame.height,
-                                fps: 30,
-                                keyint: 60,
+                                fps: if screen { 60 } else { 30 },
+                                keyint: if screen { 120 } else { 60 },
                                 low_latency: true,
-                                bitrate_kbps: if screen { 3000 } else { 1500 },
+                                bitrate_kbps: if screen { 6000 } else { 2000 },
                                 ..Default::default()
                             })
                             .ok();
@@ -3732,51 +3786,385 @@ impl Capture {
     }
 }
 
-// Each decoder owns an independent reference chain. Parameter sets can be
-// delivered separately from the first IDR, including after a PLI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Binding {
+    sps: u8,
+    pps: u8,
+    generation: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Prepare {
+    Metadata,
+    Decode,
+    RequestPli,
+}
+
+// One chain per source. An ID reused for new bytes cannot resurrect a PPS
+// from a previous generation, even if the old SPS later reappears.
 #[derive(Default)]
 struct References {
-    synchronized: bool,
-    sps: Vec<u8>,
-    pps: Vec<u8>,
+    generation: u64,
+    sequences: HashMap<u8, (u64, Vec<u8>)>,
+    pictures: HashMap<u8, (Binding, Vec<u8>)>,
+    active: Option<Binding>,
 }
 
 impl References {
-    fn prepare(&mut self, packet: &mut Vec<u8>) -> bool {
-        let (mut idr, mut sps, mut pps) = (false, false, false);
-        for nal in hagency_rtc::rtp_h264::split_annex_b(packet) {
+    fn sequence(&mut self, nal: &[u8]) -> Option<u8> {
+        let Some(id) = parse_sps_id(nal) else {
+            // A broken header may not even identify which ID was replaced.
+            self.sequences.clear();
+            self.pictures.clear();
+            self.active = None;
+            return None;
+        };
+        if !self
+            .sequences
+            .get(&id)
+            .is_some_and(|(_, bytes)| bytes == nal)
+        {
+            self.generation += 1;
+            self.sequences.insert(id, (self.generation, nal.to_vec()));
+            self.pictures.retain(|_, (binding, _)| binding.sps != id);
+            if self.active.is_some_and(|b| b.sps == id) {
+                self.active = None;
+            }
+        }
+        Some(id)
+    }
+
+    fn picture(&mut self, nal: &[u8]) -> Option<Binding> {
+        let Some((pps, sps)) = parse_pps_ids(nal) else {
+            self.pictures.clear();
+            self.active = None;
+            return None;
+        };
+        if let Some((binding, bytes)) = self.pictures.get(&pps)
+            && bytes == nal
+        {
+            return Some(*binding);
+        }
+        // A remap to a missing SPS must remove the old mapping too.
+        self.pictures.remove(&pps);
+        if self.active.is_some_and(|b| b.pps == pps) {
+            self.active = None;
+        }
+        let generation = self.sequences.get(&sps)?.0;
+        let binding = Binding {
+            sps,
+            pps,
+            generation,
+        };
+        self.pictures.insert(pps, (binding, nal.to_vec()));
+        Some(binding)
+    }
+
+    fn prepare(&mut self, packet: &mut Vec<u8>) -> Prepare {
+        let units = hagency_rtc::rtp_h264::split_annex_b(packet);
+        let (mut sequence, mut picture, mut slice) = (None, None, None);
+        let (mut vcl, mut invalid, mut strip) = (false, false, false);
+        for &nal in &units {
             match nal[0] & 31 {
-                5 => idr = true,
-                7 | 8 if nal.len() <= 65535 => {
-                    let dst = if nal[0] & 31 == 7 {
-                        sps = true;
-                        &mut self.sps
-                    } else {
-                        pps = true;
-                        &mut self.pps
-                    };
-                    dst.clear();
-                    dst.extend_from_slice(&[0, 0, 0, 1]);
-                    dst.extend_from_slice(nal);
+                7 => {
+                    let id = self.sequence(nal);
+                    invalid |= vcl || id.is_none() || (sequence.is_some() && sequence != id);
+                    sequence = id;
                 }
+                8 => {
+                    let binding = self.picture(nal);
+                    invalid |=
+                        vcl || binding.is_none() || (picture.is_some() && picture != binding);
+                    picture = binding;
+                }
+                1..=5 => {
+                    vcl = true;
+                    let idr = nal[0] & 31 == 5;
+                    // Only an IDR can install a binding. Delta slices need
+                    // an already synchronized decoder and cannot change it.
+                    let pps = if idr {
+                        parse_idr_pps_id(nal)
+                    } else if nal.len() >= 2 && nal[0] & 0x80 == 0 && matches!(nal[0] & 31, 1 | 2) {
+                        self.active.map(|binding| binding.pps)
+                    } else {
+                        None
+                    };
+                    let header = pps.map(|pps| (idr, pps));
+                    invalid |= header.is_none() || (slice.is_some() && slice != header);
+                    slice = header;
+                }
+                9 | 12 => strip = true,
                 _ => {}
             }
         }
-        if self.synchronized {
-            return true;
+        if !vcl {
+            return Prepare::Metadata;
         }
-        if !idr || self.sps.is_empty() || self.pps.is_empty() {
-            return false;
+        let selected = slice.and_then(|(idr, id)| {
+            let (binding, pps) = self.pictures.get(&id)?;
+            let (generation, sps) = self.sequences.get(&binding.sps)?;
+            let bare = sequence.is_none() && picture.is_none();
+            let complete = sequence == Some(binding.sps) && picture == Some(*binding);
+            let install = self.active != Some(*binding);
+            if invalid
+                || binding.generation != *generation
+                || (!bare && !complete)
+                || (install && !idr)
+            {
+                return None;
+            }
+            Some((*binding, sps, pps, install, !bare))
+        });
+        let Some((binding, sps, pps, install, inline)) = selected else {
+            self.active = None;
+            return Prepare::RequestPli;
+        };
+        if strip || inline || install {
+            let mut out = Vec::with_capacity(packet.len() + sps.len() + pps.len() + 8);
+            if install {
+                for set in [sps, pps] {
+                    out.extend_from_slice(&[0, 0, 0, 1]);
+                    out.extend_from_slice(set);
+                }
+            }
+            for nal in units {
+                if !matches!(nal[0] & 31, 7..=9 | 12) {
+                    out.extend_from_slice(&[0, 0, 0, 1]);
+                    out.extend_from_slice(nal);
+                }
+            }
+            *packet = out;
         }
-        if !sps || !pps {
-            *packet = [self.sps.as_slice(), self.pps.as_slice(), packet.as_slice()].concat();
+        self.active = Some(binding);
+        Prepare::Decode
+    }
+}
+
+fn ended_sources(
+    previous: &[ParticipantSummary],
+    next: &[ParticipantSummary],
+    mut reset: impl FnMut(&str, bool),
+) {
+    for (i, peer) in previous.iter().enumerate() {
+        let same_id = |p: &&ParticipantSummary| p.peer_id == peer.peer_id;
+        let current = next
+            .get(i)
+            .filter(same_id)
+            .or_else(|| next.iter().find(same_id));
+        if current.is_none_or(|p| !peer.video_muted && p.video_muted) {
+            reset(&peer.peer_id, false);
         }
-        self.synchronized = true;
-        true
+        if current.is_none_or(|p| peer.screen_sharing && !p.screen_sharing) {
+            reset(&peer.peer_id, true);
+        }
+    }
+}
+
+type DecoderTrack = (String, bool);
+
+// Only the RTC engine can enqueue incoming units or consume recovery requests.
+// Keep these endpoints separate from the local encoder's outgoing queue.
+trait DecoderBridge {
+    fn media(&self) -> &MediaBridge;
+    fn incoming(&self) -> Option<VideoAccessUnit> {
+        self.media().pop_encoded()
+    }
+    fn request_pli(&self, track: &DecoderTrack) {
+        self.media().request_remote_pli(&track.0, track.1);
+    }
+}
+
+impl DecoderBridge for MediaBridge {
+    fn media(&self) -> &MediaBridge {
+        self
+    }
+}
+
+struct DecodeJob {
+    track: DecoderTrack,
+    epoch: u64,
+    pts_us: u64,
+    annex_b: Vec<u8>,
+}
+
+#[derive(Default)]
+struct DecoderState {
+    refs: References,
+    decoder: Option<VideoStreamDecoder>,
+}
+
+type DecoderCache = VecDeque<(DecoderTrack, DecoderState)>;
+
+const MAX_STAGED_JOBS: usize = 128;
+const MAX_STAGED_BYTES: usize = 16 * 1024 * 1024;
+
+// The UI resets sources and snapshots pixels under the same lock used to
+// dequeue encoded input and commit decoded output. No codec or GPU work runs
+// under this lock. A new meeting gets a fresh fence with its own bridge.
+#[derive(Default)]
+struct TrackFence {
+    epochs: HashMap<DecoderTrack, u64>,
+    dirty_resets: HashSet<DecoderTrack>,
+    staged_encoded: VecDeque<DecodeJob>,
+    staged_bytes: usize,
+    overflow_pli: HashSet<DecoderTrack>,
+    staged_frames: VecDeque<DecodedVideoFrame>,
+}
+
+impl TrackFence {
+    fn epoch(&self, track: &DecoderTrack) -> u64 {
+        self.epochs.get(track).copied().unwrap_or(0)
+    }
+
+    fn tag(&self, unit: VideoAccessUnit) -> DecodeJob {
+        let track = (unit.peer_id, unit.is_screen_share);
+        DecodeJob {
+            epoch: self.epoch(&track),
+            track,
+            pts_us: unit.pts_us,
+            annex_b: unit.annex_b,
+        }
+    }
+
+    fn invalidate(&mut self, track: &DecoderTrack) {
+        *self.epochs.entry(track.clone()).or_default() += 1;
+        self.dirty_resets.insert(track.clone());
+        // No later predictions from this chain can survive a missing AU.
+        self.staged_encoded.retain(|job| {
+            if &job.track == track {
+                self.staged_bytes -= job.annex_b.capacity();
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn overflow(&mut self, track: DecoderTrack, bridge: &impl DecoderBridge) {
+        self.invalidate(&track);
+        // Coalesce repeated overflows while the worker is stalled. RTC
+        // handles retransmission until a refresh reaches the decoder.
+        if self.overflow_pli.insert(track.clone()) {
+            bridge.request_pli(&track);
+        }
+    }
+
+    fn stage(&mut self, mut job: DecodeJob, bridge: &impl DecoderBridge) {
+        // Account for the allocation retained by Vec, including spare capacity.
+        let bytes = job.annex_b.capacity();
+        if bytes > MAX_STAGED_BYTES {
+            self.overflow(job.track, bridge);
+            return;
+        }
+        while self.staged_encoded.len() >= MAX_STAGED_JOBS
+            || self.staged_bytes > MAX_STAGED_BYTES - bytes
+        {
+            let oldest = self.staged_encoded.front().unwrap().track.clone();
+            self.overflow(oldest, bridge);
+        }
+        // The incoming job may belong to the chain evicted above. It must
+        // start with empty references even if a decode is still in flight.
+        job.epoch = self.epoch(&job.track);
+        self.staged_bytes += bytes;
+        self.staged_encoded.push_back(job);
+    }
+
+    fn reset(&mut self, ended: &HashSet<DecoderTrack>, bridge: &impl DecoderBridge) {
+        for track in ended {
+            self.invalidate(track);
+            self.overflow_pli.remove(track);
+        }
+        // Snapshot at most the capacity of each bridge mailbox. A hot producer
+        // cannot keep the UI here indefinitely, and all pre-reset input is gone.
+        for unit in std::iter::from_fn(|| bridge.incoming()).take(64) {
+            let job = self.tag(unit);
+            if !ended.contains(&job.track) {
+                self.stage(job, bridge);
+            }
+        }
+        let keep = |frame: &DecodedVideoFrame| {
+            !ended.contains(&(frame.peer_id.clone(), frame.is_screen_share))
+        };
+        self.staged_frames.retain(keep);
+        for frame in std::iter::from_fn(|| bridge.media().pop_frame())
+            .take(66)
+            .filter(keep)
+        {
+            // Preserve MediaBridge's latest-frame coalescing across resets.
+            if let Some(slot) = self.staged_frames.iter_mut().find(|old| {
+                old.peer_id == frame.peer_id && old.is_screen_share == frame.is_screen_share
+            }) {
+                *slot = frame;
+            } else {
+                self.staged_frames.push_back(frame);
+            }
+        }
+    }
+
+    fn take_frames(&mut self, bridge: &MediaBridge) -> Vec<DecodedVideoFrame> {
+        self.staged_frames
+            .drain(..self.staged_frames.len().min(66))
+            .chain(std::iter::from_fn(|| bridge.pop_frame()))
+            .take(66)
+            .collect()
+    }
+
+    fn next(
+        &mut self,
+        bridge: &impl DecoderBridge,
+        cache: &mut DecoderCache,
+        retired: &mut Vec<DecoderState>,
+    ) -> Option<DecodeJob> {
+        for track in self.dirty_resets.drain() {
+            if let Some(i) = cache.iter().position(|(key, _)| *key == track) {
+                retired.push(cache.remove(i).unwrap().1);
+            }
+        }
+        while let Some(job) = self.staged_encoded.pop_front() {
+            self.staged_bytes -= job.annex_b.capacity();
+            if job.epoch == self.epoch(&job.track) {
+                return Some(job);
+            }
+        }
+        bridge.incoming().map(|unit| self.tag(unit))
+    }
+
+    fn commit(
+        &mut self,
+        bridge: &impl DecoderBridge,
+        cache: &mut DecoderCache,
+        job: DecodeJob,
+        mut state: DecoderState,
+        outcome: Prepare,
+        frame: Option<DecodedVideoFrame>,
+    ) -> Option<VideoStreamDecoder> {
+        if job.epoch != self.epoch(&job.track) {
+            // Return the stale session for destruction on the worker after
+            // releasing the fence. Never publish its pixels, refs or PLI.
+            return state.decoder;
+        }
+        if let Some(frame) = frame
+            && !bridge.media().push_decoded(frame)
+        {
+            state.refs.active = None;
+        }
+        let mut retired = None;
+        if outcome == Prepare::Decode {
+            self.overflow_pli.remove(&job.track);
+        }
+        if outcome != Prepare::Metadata && state.refs.active.is_none() {
+            retired = state.decoder.take();
+            if !self.overflow_pli.contains(&job.track) {
+                bridge.request_pli(&job.track);
+            }
+        }
+        cache.push_front((job.track, state));
+        retired
     }
 }
 
 struct DecoderWorker {
+    fence: Arc<Mutex<TrackFence>>,
     active: Arc<AtomicBool>,
     thread: std::thread::Thread,
 }
@@ -3792,76 +4180,89 @@ fn decoder_worker(bridge: &Arc<MediaBridge>) -> Option<DecoderWorker> {
     let active = Arc::new(AtomicBool::new(true));
     let running = active.clone();
     let weak = Arc::downgrade(bridge);
+    let fence = Arc::new(Mutex::new(TrackFence::default()));
+    let shared = fence.clone();
     let worker = std::thread::Builder::new()
         .name("meeting-decode".into())
         .spawn(move || {
-            let mut decoders = std::collections::VecDeque::new();
+            let mut decoders = DecoderCache::new();
+            let mut retired = Vec::new();
             let mut warned = false;
             while running.load(Ordering::Acquire) {
                 let Some(bridge) = weak.upgrade() else { break };
-                let Some(mut unit) = bridge.pop_encoded() else {
+                let job = shared
+                    .lock()
+                    .unwrap()
+                    .next(bridge.as_ref(), &mut decoders, &mut retired);
+                retired.clear();
+                let Some(mut job) = job else {
                     drop(bridge);
                     // unpark stores a permit even if receive races this park.
                     std::thread::park();
                     continue;
                 };
-                let track = (unit.peer_id, unit.is_screen_share);
-                let (_, mut refs, mut decoder) =
-                    if let Some(i) = decoders.iter().position(|(key, _, _)| key == &track) {
-                        decoders.remove(i).unwrap()
+                let mut state =
+                    if let Some(i) = decoders.iter().position(|(key, _)| key == &job.track) {
+                        decoders.remove(i).unwrap().1
                     } else {
                         if decoders.len() >= 16 {
                             decoders.pop_back();
                         }
-                        (
-                            track.clone(),
-                            References::default(),
-                            None::<VideoStreamDecoder>,
-                        )
+                        DecoderState::default()
                     };
-                if refs.prepare(&mut unit.annex_b) {
-                    if decoder.is_none() {
-                        decoder = VideoStreamDecoder::new(StreamVideoCodec::H264).ok();
-                        if decoder.is_none() && !warned {
+                // Retiring a native session can take time. Recheck the tag
+                // before parsing, then validate again at the commit boundary.
+                if shared.lock().unwrap().epoch(&job.track) != job.epoch {
+                    continue;
+                }
+                let outcome = state.refs.prepare(&mut job.annex_b);
+                let mut latest = None;
+                if outcome == Prepare::Decode {
+                    if state.decoder.is_none() {
+                        state.decoder = VideoStreamDecoder::new(StreamVideoCodec::H264).ok();
+                        if state.decoder.is_none() && !warned {
                             notice("Meeting device unavailable", PopupKind::Warning);
                             warned = true;
                         }
                     }
-                    let frames = decoder.as_mut().and_then(|d| {
-                        d.push_packet(&unit.annex_b, unit.pts_us.saturating_mul(10) as i64)
+                    let frames = state.decoder.as_mut().and_then(|d| {
+                        d.push_packet(&job.annex_b, job.pts_us.saturating_mul(10) as i64)
                             .ok()
                     });
-                    if let Some(frames) = frames {
-                        for mut frame in frames {
+                    if let Some(mut frames) = frames {
+                        // The bridge coalesces per track, so split only the
+                        // newest output plane and do it outside the fence.
+                        if let Some(mut frame) = frames.pop() {
                             let pixels = frame.width as usize * frame.height as usize;
                             if pixels > frame.nv12.len() {
-                                refs.synchronized = false;
-                                break;
-                            }
-                            let uv_plane = frame.nv12.split_off(pixels);
-                            if !bridge.push_decoded(DecodedVideoFrame {
-                                peer_id: track.0.clone(),
-                                is_screen_share: track.1,
-                                width: frame.width,
-                                height: frame.height,
-                                pts_us: frame.pts_100ns.max(0) as u64 / 10,
-                                rotation_deg: 0,
-                                y_plane: frame.nv12,
-                                uv_plane,
-                            }) {
-                                refs.synchronized = false;
-                                break;
+                                state.refs.active = None;
+                            } else {
+                                let uv_plane = frame.nv12.split_off(pixels);
+                                latest = Some(DecodedVideoFrame {
+                                    peer_id: job.track.0.clone(),
+                                    is_screen_share: job.track.1,
+                                    width: frame.width,
+                                    height: frame.height,
+                                    pts_us: frame.pts_100ns.max(0) as u64 / 10,
+                                    rotation_deg: 0,
+                                    y_plane: frame.nv12,
+                                    uv_plane,
+                                });
                             }
                         }
                     } else {
-                        refs.synchronized = false;
+                        state.refs.active = None;
                     }
                 }
-                if !refs.synchronized {
-                    decoder = None;
-                    bridge.request_remote_pli(&track.0, track.1);
-                }
-                decoders.push_front((track, refs, decoder));
+                let old_decoder = shared.lock().unwrap().commit(
+                    bridge.as_ref(),
+                    &mut decoders,
+                    job,
+                    state,
+                    outcome,
+                    latest,
+                );
+                drop(old_decoder);
             }
         })
         .ok()?;
@@ -3869,7 +4270,11 @@ fn decoder_worker(bridge: &Arc<MediaBridge>) -> Option<DecoderWorker> {
     let wake = thread.clone();
     // The bridge owns only a thread handle, never a strong reference to itself.
     bridge.set_encoded_wake(Arc::new(move || wake.unpark()));
-    Some(DecoderWorker { active, thread })
+    Some(DecoderWorker {
+        active,
+        thread,
+        fence,
+    })
 }
 
 fn mic_clock_ms() -> u64 {
@@ -4128,6 +4533,16 @@ impl Devices {
 }
 
 impl Devices {
+    fn take_frames(&self) -> Vec<DecodedVideoFrame> {
+        if let Some(worker) = &self.decode {
+            worker.fence.lock().unwrap().take_frames(&self.bridge)
+        } else {
+            std::iter::from_fn(|| self.bridge.pop_frame())
+                .take(66)
+                .collect()
+        }
+    }
+
     fn backend(&self) -> &dyn PlatformMediaBackend {
         #[cfg(any(
             target_os = "macos",
@@ -4969,21 +5384,352 @@ mod tests {
         assert!(mailbox.take(&active).is_none());
     }
 
+    // Baseline bitstreams with Exp-Golomb IDs 0 and 1.
+    const SPS0: &[u8] = &[0x67, 0x42, 0xe0, 0x2a, 0xda, 0x79];
+    const SPS0_NEW: &[u8] = &[0x67, 0x42, 0xe0, 0x2a, 0xda, 0x7b];
+    const SPS1: &[u8] = &[0x67, 0x42, 0xe0, 0x2a, 0x5a, 0x79];
+    const PPS0: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
+    const PPS1: &[u8] = &[0x68, 0x4a, 0x3c, 0x80];
+    const IDR0: &[u8] = &[0x65, 0x88, 0x84, 0x21];
+    const IDR1: &[u8] = &[0x65, 0x88, 0x44, 0x21];
+
+    fn annex(units: &[&[u8]]) -> Vec<u8> {
+        let mut packet = Vec::new();
+        for nal in units {
+            packet.extend_from_slice(&[0, 0, 0, 1]);
+            packet.extend_from_slice(nal);
+        }
+        packet
+    }
+
+    #[test]
+    fn decoder_only_installs_changed_parameter_pairs_on_idr() {
+        let mut refs = References::default();
+        let mut first = annex(&[&[9, 1], SPS0, PPS0, IDR0, &[12, 0xff]]);
+        assert_eq!(refs.prepare(&mut first), Prepare::Decode);
+        assert_eq!(first, annex(&[SPS0, PPS0, IDR0]));
+        let mut duplicate = annex(&[SPS0, PPS0, IDR0, IDR0]);
+        assert_eq!(refs.prepare(&mut duplicate), Prepare::Decode);
+        assert_eq!(duplicate, annex(&[IDR0, IDR0]));
+        let prior = refs.active;
+        assert_eq!(
+            refs.prepare(&mut annex(&[&[6, 2], PPS0])),
+            Prepare::Metadata
+        );
+        assert_eq!(refs.active, prior);
+
+        // A replacement using the same SPS ID invalidates the old PPS.
+        assert_eq!(refs.prepare(&mut annex(&[SPS0_NEW])), Prepare::Metadata);
+        assert!(refs.pictures.is_empty());
+        assert_eq!(refs.prepare(&mut annex(&[IDR0])), Prepare::RequestPli);
+        assert_eq!(refs.prepare(&mut annex(&[PPS0])), Prepare::Metadata);
+        let mut recovery = annex(&[IDR0]);
+        assert_eq!(refs.prepare(&mut recovery), Prepare::Decode);
+        assert_eq!(recovery, annex(&[SPS0_NEW, PPS0, IDR0]));
+        assert_ne!(refs.active, prior);
+
+        // Same IDs, changed PPS bytes also require installation exactly once.
+        let changed = &[0x68, 0xce, 0x3c, 0x81];
+        let mut updated = annex(&[SPS0_NEW, changed, IDR0]);
+        assert_eq!(refs.prepare(&mut updated), Prepare::Decode);
+        assert_eq!(updated, annex(&[SPS0_NEW, changed, IDR0]));
+        assert_eq!(refs.prepare(&mut updated), Prepare::Decode);
+        assert_eq!(updated, annex(&[IDR0]));
+    }
+
+    #[test]
+    fn decoder_rejects_partial_switch_bad_second_slice_and_unknown_remap() {
+        let mut refs = References::default();
+        for invalid in [
+            annex(&[SPS1, IDR1]),
+            annex(&[SPS1, IDR0]),
+            annex(&[PPS0, IDR0]),
+            annex(&[SPS0, PPS0, IDR1]),
+            annex(&[SPS0, PPS0, IDR0, IDR1]),
+            annex(&[IDR0, &[0x65, 1]]),
+            annex(&[&[0x65, 0xe0, 2, 3]]), // IDR carrying a P slice
+            annex(&[SPS0, PPS0, SPS0_NEW, IDR0]),
+        ] {
+            assert_eq!(
+                refs.prepare(&mut annex(&[SPS0, PPS0, IDR0])),
+                Prepare::Decode
+            );
+            let mut packet = invalid.clone();
+            assert_eq!(refs.prepare(&mut packet), Prepare::RequestPli);
+            assert_eq!(packet, invalid);
+            assert!(refs.active.is_none());
+        }
+        let mut switch = annex(&[SPS1, PPS1, IDR1]);
+        assert_eq!(refs.prepare(&mut switch), Prepare::Decode);
+        assert_eq!(switch, annex(&[SPS1, PPS1, IDR1]));
+        assert_eq!(refs.prepare(&mut switch), Prepare::Decode);
+        assert_eq!(switch, annex(&[IDR1]));
+
+        let mut refs = References::default();
+        assert_eq!(
+            refs.prepare(&mut annex(&[SPS0, PPS0, IDR0])),
+            Prepare::Decode
+        );
+        let remap = &[0x68, 0xa4, 0x3c, 0x80]; // PPS 0 now refers to absent SPS 1
+        assert_eq!(refs.prepare(&mut annex(&[remap])), Prepare::Metadata);
+        assert_eq!(refs.prepare(&mut annex(&[IDR0])), Prepare::RequestPli);
+    }
+
+    #[test]
+    fn decoder_bounds_rbsp_ids_and_forgets_corrupt_sets() {
+        assert_eq!(parse_sps_id(&[0x67, 0, 0, 3, 1, 0xc0]), Some(0));
+        assert_eq!(parse_sps_id(&[0x67, 0, 0, 3, 4, 0xc0]), None);
+        assert_eq!(parse_sps_id(&[0x67, 66, 0, 42, 0x04, 0x10]), Some(31));
+        assert_eq!(parse_sps_id(&[0x67, 66, 0, 42, 0x04, 0x30]), None); // id 32
+        assert_eq!(parse_sps_id(&[0x67, 66, 0, 42, 0x8e, 0x10]), None); // log2 minus 4 = 13
+        assert_eq!(parse_pps_ids(&[0x68, 0, 0x80, 0xc0, 0x80]), None); // id 256
+        assert_eq!(parse_idr_pps_id(&[0x65, 0xb0, 0x08, 0x0c]), None);
+        let mut big_sps = SPS0.to_vec();
+        let mut big_pps = PPS0.to_vec();
+        big_sps.resize(4097, 42);
+        big_pps.resize(4097, 42);
+        for bad in [&[0x67, 66, 1][..], &[0x68, 1], &big_sps, &big_pps] {
+            let mut refs = References::default();
+            assert_eq!(
+                refs.prepare(&mut annex(&[SPS0, PPS0, IDR0])),
+                Prepare::Decode
+            );
+            assert_eq!(refs.prepare(&mut annex(&[bad])), Prepare::Metadata);
+            assert!(refs.pictures.is_empty());
+            assert_eq!(refs.prepare(&mut annex(&[IDR0])), Prepare::RequestPli);
+        }
+    }
+
+    #[test]
+    fn decoder_resets_only_ended_sources_across_roster_changes() {
+        let mut presenter = participant("a");
+        presenter.screen_sharing = true;
+        let mut muted = presenter.clone();
+        muted.video_muted = true;
+        let mut stopped = participant("b");
+        let mut sharing = stopped.clone();
+        sharing.screen_sharing = true;
+        stopped.speaking_level = 0.9;
+        let previous = vec![presenter, sharing, participant("left")];
+        let next = vec![stopped, muted];
+        let mut resets = Vec::new();
+        ended_sources(&previous, &next, |id, screen| {
+            resets.push((id.to_owned(), screen))
+        });
+        assert_eq!(
+            resets,
+            vec![
+                ("a".into(), false),
+                ("b".into(), true),
+                ("left".into(), false),
+                ("left".into(), true)
+            ]
+        );
+        ended_sources(&next, &next, |_, _| panic!("stable roster reset"));
+    }
+
+    // MediaBridge::receive and next_recovery are private to hagency-rtc.
+    // Model those two RTC endpoints, using the real decoded-frame mailbox.
+    #[derive(Default)]
+    struct TestDecoderBridge {
+        media: MediaBridge,
+        input: std::cell::RefCell<VecDeque<VideoAccessUnit>>,
+        requests: std::cell::RefCell<Vec<DecoderTrack>>,
+    }
+
+    impl DecoderBridge for TestDecoderBridge {
+        fn media(&self) -> &MediaBridge {
+            &self.media
+        }
+
+        fn incoming(&self) -> Option<VideoAccessUnit> {
+            self.input.borrow_mut().pop_front()
+        }
+
+        fn request_pli(&self, track: &DecoderTrack) {
+            self.requests.borrow_mut().push(track.clone());
+            self.media.request_remote_pli(&track.0, track.1);
+        }
+    }
+
+    impl TestDecoderBridge {
+        fn enqueue(&self, screen: bool, pts_us: u64, units: &[&[u8]]) {
+            self.input.borrow_mut().push_back(VideoAccessUnit {
+                peer_id: "peer".into(),
+                is_screen_share: screen,
+                pts_us,
+                annex_b: annex(units),
+            });
+        }
+    }
+
+    #[test]
+    fn mute_fences_queued_and_in_flight_idr_and_keeps_other_tracks_ordered() {
+        let bridge = TestDecoderBridge::default();
+        let mut fence = TrackFence::default();
+        let mut cache = DecoderCache::new();
+        let mut retired = Vec::new();
+        let camera = ("peer".to_owned(), false);
+        let mut old = DecoderState::default();
+        // Pause after prepare, exactly where a VT decode could straddle mute.
+        bridge.enqueue(false, 1, &[SPS0, PPS0, IDR0]);
+        let mut inflight = fence.next(&bridge, &mut cache, &mut retired).unwrap();
+        assert_eq!(old.refs.prepare(&mut inflight.annex_b), Prepare::Decode);
+        let mut pixels = small_frame(1);
+        pixels.is_screen_share = false;
+        assert!(bridge.media.push_decoded(pixels.clone()));
+        assert!(bridge.media.push_decoded(small_frame(2)));
+        bridge.enqueue(true, 2, &[SPS1, PPS1, IDR1]);
+        bridge.enqueue(false, 3, &[SPS0, PPS0, IDR0]);
+        bridge.enqueue(true, 4, &[IDR1]);
+
+        fence.reset(&HashSet::from([camera.clone()]), &bridge);
+        assert_eq!(fence.epoch(&camera), 1);
+        bridge.enqueue(false, 5, &[IDR0]);
+        drop(fence.commit(
+            &bridge,
+            &mut cache,
+            inflight,
+            old,
+            Prepare::Decode,
+            Some(pixels),
+        ));
+        assert!(cache.is_empty());
+        assert!(bridge.media.pop_frame().is_none());
+        let frames = fence.take_frames(&bridge.media);
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].is_screen_share && frames[0].pts_us == 2);
+
+        for pts in [2, 4] {
+            let job = fence.next(&bridge, &mut cache, &mut retired).unwrap();
+            assert!(job.track.1 && job.epoch == 0 && job.pts_us == pts);
+        }
+        let mut fresh = fence.next(&bridge, &mut cache, &mut retired).unwrap();
+        assert_eq!((fresh.epoch, fresh.pts_us), (1, 5));
+        assert_eq!(fresh.track, camera);
+        assert!(bridge.requests.borrow().is_empty());
+        let mut state = DecoderState::default();
+        let outcome = state.refs.prepare(&mut fresh.annex_b);
+        assert_eq!(outcome, Prepare::RequestPli);
+        drop(fence.commit(&bridge, &mut cache, fresh, state, outcome, None));
+        assert_eq!(bridge.requests.borrow().as_slice(), &[camera]);
+        assert!(fence.next(&bridge, &mut cache, &mut retired).is_none());
+    }
+
+    #[test]
+    fn paused_decoder_caps_backlog_and_requests_one_refresh_per_overflow() {
+        let bridge = TestDecoderBridge::default();
+        let mut fence = TrackFence::default();
+        let mut cache = DecoderCache::new();
+        let mut retired = Vec::new();
+        let camera = HashSet::from([("peer".to_owned(), false)]);
+        let screen = ("peer".to_owned(), true);
+        let mut old = DecoderState::default();
+        assert_eq!(
+            old.refs.prepare(&mut annex(&[SPS0, PPS0, IDR0])),
+            Prepare::Decode
+        );
+        cache.push_back((screen.clone(), old));
+        // The worker never runs between the unrelated roster changes.
+        for batch in 0..5 {
+            for i in 0..64 {
+                bridge.enqueue(true, batch * 64 + i, &[IDR0]);
+            }
+            fence.reset(&camera, &bridge);
+            assert!(fence.staged_encoded.len() <= MAX_STAGED_JOBS);
+            assert!(fence.staged_bytes <= MAX_STAGED_BYTES);
+            if batch == 1 {
+                assert_eq!(fence.staged_encoded.len(), MAX_STAGED_JOBS);
+                assert!(bridge.requests.borrow().is_empty());
+            }
+        }
+        assert_eq!(bridge.requests.borrow().as_slice(), &[screen.clone()]);
+        let mut job = fence.next(&bridge, &mut cache, &mut retired).unwrap();
+        assert!(cache.is_empty() && retired.len() == 1);
+        assert!(job.epoch > 0 && job.epoch == fence.epoch(&screen));
+        let mut fresh = DecoderState::default();
+        let outcome = fresh.refs.prepare(&mut job.annex_b);
+        assert_eq!(outcome, Prepare::RequestPli);
+        drop(fence.commit(&bridge, &mut cache, job, fresh, outcome, None));
+        assert_eq!(bridge.requests.borrow().len(), 1);
+        while fence.next(&bridge, &mut cache, &mut retired).is_some() {}
+        assert_eq!(fence.staged_bytes, 0);
+
+        bridge.enqueue(true, 321, &[SPS0, PPS0, IDR0]);
+        let mut job = fence.next(&bridge, &mut cache, &mut retired).unwrap();
+        let mut recovered = cache.pop_front().unwrap().1;
+        let outcome = recovered.refs.prepare(&mut job.annex_b);
+        assert_eq!(outcome, Prepare::Decode);
+        drop(fence.commit(&bridge, &mut cache, job, recovered, outcome, None));
+        assert!(!fence.overflow_pli.contains(&screen));
+
+        // A full byte budget overflows at two jobs, well below the count limit.
+        let mut big = fence.tag(VideoAccessUnit {
+            peer_id: screen.0.clone(),
+            is_screen_share: true,
+            pts_us: 322,
+            annex_b: Vec::with_capacity(MAX_STAGED_BYTES),
+        });
+        big.annex_b.extend_from_slice(IDR0);
+        fence.stage(big, &bridge);
+        assert_eq!(fence.staged_bytes, MAX_STAGED_BYTES);
+        bridge.enqueue(true, 323, &[IDR0]);
+        fence.reset(&camera, &bridge);
+        assert_eq!(bridge.requests.borrow().len(), 2);
+        assert_eq!(fence.staged_encoded.len(), 1);
+        assert!(fence.staged_bytes < MAX_STAGED_BYTES);
+        assert_eq!(
+            fence
+                .next(&bridge, &mut cache, &mut retired)
+                .unwrap()
+                .pts_us,
+            323
+        );
+        assert!(cache.is_empty());
+        assert_eq!(fence.staged_bytes, 0);
+    }
+
+    #[test]
+    fn repeated_resets_purge_staging_and_prior_decoder_before_next_wake() {
+        let bridge = TestDecoderBridge::default();
+        let mut fence = TrackFence::default();
+        let mut cache = DecoderCache::new();
+        let mut retired = Vec::new();
+        let screen = ("peer".to_owned(), true);
+        let mut state = DecoderState::default();
+        assert_eq!(
+            state.refs.prepare(&mut annex(&[SPS0, PPS0, IDR0])),
+            Prepare::Decode
+        );
+        cache.push_back((screen.clone(), state));
+        bridge.enqueue(true, 1, &[SPS0, PPS0, IDR0]);
+        assert!(bridge.media.push_decoded(small_frame(1)));
+        fence.reset(&HashSet::from([("peer".to_owned(), false)]), &bridge);
+        assert_eq!(fence.staged_encoded.len(), 1);
+        assert_eq!(fence.staged_frames.len(), 1);
+        fence.reset(&HashSet::from([screen.clone()]), &bridge);
+        fence.reset(&HashSet::from([screen.clone()]), &bridge);
+        assert_eq!(fence.epoch(&screen), 2);
+        assert!(fence.next(&bridge, &mut cache, &mut retired).is_none());
+        assert!(cache.is_empty() && retired.len() == 1);
+        assert!(fence.take_frames(&bridge.media).is_empty());
+    }
+
     #[test]
     fn decoder_waits_for_parameter_sets_and_idr_after_reference_loss() {
         let mut refs = References::default();
-        let mut delta = vec![0, 0, 1, 0x41, 9];
-        assert!(!refs.prepare(&mut delta));
-        assert!(!refs.prepare(&mut vec![0, 0, 1, 0x65, 7]));
-        assert!(!refs.prepare(&mut vec![0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2]));
-        assert!(!refs.prepare(&mut delta));
-        let mut idr = vec![0, 0, 0, 1, 0x65, 7];
-        assert!(refs.prepare(&mut idr));
-        assert_eq!(hagency_rtc::rtp_h264::split_annex_b(&idr).len(), 3);
-        assert!(refs.prepare(&mut delta));
-        refs.synchronized = false;
-        assert!(!refs.prepare(&mut delta));
-        assert!(refs.prepare(&mut idr));
+        let mut delta = annex(&[&[0x41, 0xe0, 9]]);
+        assert_eq!(refs.prepare(&mut delta), Prepare::RequestPli);
+        assert_eq!(refs.prepare(&mut annex(&[IDR0])), Prepare::RequestPli);
+        assert_eq!(refs.prepare(&mut annex(&[SPS0, PPS0])), Prepare::Metadata);
+        assert_eq!(refs.prepare(&mut delta), Prepare::RequestPli);
+        let mut idr = annex(&[IDR0]);
+        assert_eq!(refs.prepare(&mut idr), Prepare::Decode);
+        assert_eq!(idr, annex(&[SPS0, PPS0, IDR0]));
+        assert_eq!(refs.prepare(&mut delta), Prepare::Decode);
+        refs.active = None;
+        assert_eq!(refs.prepare(&mut delta), Prepare::RequestPli);
+        assert_eq!(refs.prepare(&mut idr), Prepare::Decode);
         let bridge = Arc::new(MediaBridge::default());
         let weak = Arc::downgrade(&bridge);
         let worker = decoder_worker(&bridge).unwrap();
@@ -5112,16 +5858,64 @@ mod tests {
         c.actions(cx, &WidgetRef::empty(), &AppState::default(), &actions);
     }
 
+    fn agent_state(name: &str) -> AppState {
+        let mut state = AppState::default();
+        state.agent_access.agent_registry.register(
+            matrix_sdk::ruma::UserId::parse("@bound:example.org").unwrap(),
+            crate::agent_access::model::AgentEntry {
+                display_name: Some(name.into()),
+                ..Default::default()
+            },
+        );
+        state
+    }
+
+    fn select_agent(cx: &mut Cx, c: &mut Coordinator, active: bool) {
+        agent_action(
+            cx,
+            c,
+            MeetUiAction::TogglePersonalAgent {
+                agent_id: "@bound:example.org".into(),
+                active,
+            },
+        );
+    }
+
+    fn agent_action(cx: &mut Cx, c: &mut Coordinator, action: MeetUiAction) {
+        let actions: ActionsBuf = vec![Box::new(action)];
+        c.actions(cx, &WidgetRef::empty(), &agent_state("Muse"), &actions);
+    }
+
+    #[test]
+    fn registry_refresh_preserves_selection_by_id_and_retracts_removed_agents() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut c, rx) = stage_coordinator(&mut cx);
+        meeting_action(&mut cx, &mut c, MeetUiAction::SetPrivateWhisper(true));
+        assert!(c.personal_agents.is_empty() && !c.media.bridge.audio.is_whisper_mode());
+        assert!(rx.try_recv().is_err());
+        c.load_personal_agents(&mut cx, &agent_state(" "));
+        assert_eq!(c.personal_agents[0].name, "bound");
+        c.personal_agents[0].active = true;
+        c.load_personal_agents(&mut cx, &agent_state("New name"));
+        assert!(c.personal_agents[0].active);
+        assert!(
+            matches!(rx.try_recv(), Ok(Signal::UpdatePersonalAgents { agents }) if agents == ["New name"])
+        );
+        c.load_personal_agents(&mut cx, &agent_state("New name"));
+        assert!(rx.try_recv().is_err());
+        c.load_personal_agents(&mut cx, &AppState::default());
+        assert!(c.personal_agents.is_empty());
+        assert!(
+            matches!(rx.try_recv(), Ok(Signal::UpdatePersonalAgents { agents }) if agents.is_empty())
+        );
+    }
+
     #[test]
     fn personal_agents_publish_the_tile_badge_and_accept_remote_rosters() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let (mut c, rx) = stage_coordinator(&mut cx);
         let stage = c.stage(&cx);
-        let toggle = |active| MeetUiAction::TogglePersonalAgent {
-            agent_id: "muse".into(),
-            active,
-        };
-        meeting_action(&mut cx, &mut c, toggle(true));
+        select_agent(&mut cx, &mut c, true);
         assert!(
             matches!(rx.try_recv(), Ok(Signal::UpdatePersonalAgents {agents}) if agents == ["Muse"])
         );
@@ -5163,7 +5957,7 @@ mod tests {
         );
         assert_eq!(c.peers[1].personal_agent_count, 2);
         assert_eq!(c.peers[1].personal_agents, ["Claude", "WorkBuddy"]);
-        meeting_action(&mut cx, &mut c, toggle(false));
+        select_agent(&mut cx, &mut c, false);
         assert_eq!(c.peers[0].personal_agent_count, 0);
         assert!(
             matches!(rx.try_recv(),Ok(Signal::UpdatePersonalAgents {agents}) if agents.is_empty())
@@ -5171,9 +5965,67 @@ mod tests {
     }
 
     #[test]
+    fn whisper_requires_selection_and_discards_audio_when_last_recipient_disappears() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        for removed in [false, true] {
+            let (mut c, rx) = stage_coordinator(&mut cx);
+            let bridge = c.media.bridge.clone();
+            agent_action(&mut cx, &mut c, MeetUiAction::SetPrivateWhisper(true));
+            assert!(!c.personal_agents.is_empty() && !bridge.audio.is_whisper_mode());
+            assert!(rx.try_recv().is_err());
+            select_agent(&mut cx, &mut c, true);
+            c.begin_advisor(&mut cx, "room");
+            c.media.flags[0] = true;
+            c.media.mic_enabled.store(true, Ordering::Release);
+            c.media.publishing.store(true, Ordering::Release);
+            agent_action(&mut cx, &mut c, MeetUiAction::SetPrivateWhisper(true));
+            assert!(bridge.audio.is_whisper_mode());
+            bridge.audio.push_mic_pcm_f32(&vec![0.25; 16000]);
+            if removed {
+                c.load_personal_agents(&mut cx, &AppState::default());
+            } else {
+                select_agent(&mut cx, &mut c, false);
+            }
+            assert!(!bridge.audio.is_whisper_mode());
+            assert!(bridge.audio.take_whisper_pcm_16k().is_empty());
+            assert!(!c.media.flags[0] && !c.media.mic_enabled.load(Ordering::Acquire));
+            assert!(c.peers[0].audio_muted && c.peers[0].personal_agent_count == 0);
+            assert!(rx.try_iter().all(|msg| matches!(
+                msg,
+                Signal::UpdatePersonalAgents { .. }
+                    | Signal::UpdateMediaState {
+                        audio_muted: true,
+                        ..
+                    }
+            )));
+            bridge.audio.push_mic_pcm_f32(&[0.25; 7200]);
+            assert!(
+                !bridge
+                    .audio
+                    .read_mic(&mut [0.; hagency_rtc::audio::SAMPLES])
+            );
+            let stage = c.stage(&cx);
+            assert!(!stage.widget(&cx, ids!(whisper_banner)).visible());
+            assert!(
+                stage
+                    .view(&cx, ids!(advisor_feed))
+                    .borrow()
+                    .unwrap()
+                    .children
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
     fn whisper_never_publishes_audio_or_private_advice_and_guards_the_tail() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let (mut c, rx) = stage_coordinator(&mut cx);
+        select_agent(&mut cx, &mut c, true);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Signal::UpdatePersonalAgents { .. })
+        ));
         c.begin_advisor(&mut cx, "room");
         let stage = c.stage(&cx);
         let bridge = c.media.bridge.clone();
@@ -5192,7 +6044,7 @@ mod tests {
         c.media.mic_enabled.store(true, Ordering::Release);
         c.media.publishing.store(true, Ordering::Release);
         input(info, &chunk);
-        meeting_action(&mut cx, &mut c, MeetUiAction::SetPrivateWhisper(true));
+        agent_action(&mut cx, &mut c, MeetUiAction::SetPrivateWhisper(true));
         assert!(bridge.audio.is_whisper_mode() && c.peers[0].audio_muted);
         assert!(stage.widget(&cx, ids!(whisper_banner)).visible());
         assert!(matches!(
@@ -5206,7 +6058,7 @@ mod tests {
             input(info, &chunk);
         }
         assert!(bridge.audio.whisper_rms() > 0.1 && !bridge.audio.read_mic(&mut block));
-        meeting_action(&mut cx, &mut c, MeetUiAction::SetPrivateWhisper(false));
+        agent_action(&mut cx, &mut c, MeetUiAction::SetPrivateWhisper(false));
         assert!(!bridge.audio.is_whisper_mode() && !c.peers[0].audio_muted);
         assert!(!stage.widget(&cx, ids!(whisper_banner)).visible());
         assert!(matches!(
@@ -5241,7 +6093,7 @@ mod tests {
         bridge.audio.push_mic_pcm_f32(&[0.4; 960]);
         assert!(bridge.audio.read_mic(&mut block) && block.iter().all(|s| *s == 0.4));
         c.media.flags[0] = false;
-        meeting_action(&mut cx, &mut c, MeetUiAction::SetPrivateWhisper(true));
+        agent_action(&mut cx, &mut c, MeetUiAction::SetPrivateWhisper(true));
         c.media.mic_enabled.store(false, Ordering::Release);
         c.media.publishing.store(false, Ordering::Release);
         input(info, &chunk);
@@ -5257,8 +6109,13 @@ mod tests {
     fn requesting_whisper_permission_never_arms_public_unmute() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let (mut c, rx) = stage_coordinator(&mut cx);
+        select_agent(&mut cx, &mut c, true);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Signal::UpdatePersonalAgents { .. })
+        ));
         c.media.test_access = Some([AvAccess::Requestable; 2]);
-        meeting_action(&mut cx, &mut c, MeetUiAction::SetPrivateWhisper(true));
+        agent_action(&mut cx, &mut c, MeetUiAction::SetPrivateWhisper(true));
         assert!(c.media.mic_request.is_some() && !c.media.pending_mic_enable);
         assert!(!c.media.bridge.audio.is_whisper_mode() && !c.media.flags[0]);
         assert!(rx.try_recv().is_err());
