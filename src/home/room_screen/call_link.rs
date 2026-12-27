@@ -312,6 +312,7 @@ async fn fetch_well_known_call_base_outcome(client: &matrix_sdk::Client) -> Well
 
 /// Fetches `/.well-known/matrix/client` from the signed-in client's homeserver
 /// (with bounded body size and timeout) and extracts a validated Element Call base URL.
+#[cfg(test)]
 pub async fn fetch_well_known_call_base(client: &matrix_sdk::Client) -> Option<String> {
     match fetch_well_known_call_base_outcome(client).await {
         WellKnownFetchOutcome::Found(base) => Some(base),
