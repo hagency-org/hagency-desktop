@@ -139,6 +139,10 @@ impl Pipe {
             }
         }
     }
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn has_partial_frame(&self) -> bool {
+        self.header_read > 0 || self.started.is_some()
+    }
     pub(super) fn required<T: DeserializeOwned>(
         &mut self,
         until: Instant,
@@ -196,5 +200,49 @@ mod tests {
                 .kind(),
             io::ErrorKind::UnexpectedEof
         );
+    }
+    #[test]
+    fn native_guardian_partial_frame_state_tracks_buffered_bytes() {
+        let (owner, mut peer) = UnixStream::pair().unwrap();
+        let mut pipe = Pipe::new(owner).unwrap();
+        assert!(!pipe.has_partial_frame());
+        // Spurious idle poll with no bytes read leaves no partial frame latched.
+        assert_eq!(
+            pipe.receive::<serde_json::Value>(Instant::now() + Duration::from_millis(5), 1024)
+                .unwrap(),
+            None
+        );
+        assert!(!pipe.has_partial_frame());
+
+        let value = serde_json::json!({"kind":"stop"});
+        let body = serde_json::to_vec(&value).unwrap();
+        let header = (body.len() as u32).to_be_bytes();
+        // Partial header sets has_partial_frame().
+        peer.write_all(&header[..2]).unwrap();
+        assert_eq!(
+            pipe.receive::<serde_json::Value>(Instant::now() + Duration::from_millis(20), 1024)
+                .unwrap(),
+            None
+        );
+        assert!(pipe.has_partial_frame());
+
+        // Remaining header + partial body keeps has_partial_frame() true.
+        peer.write_all(&header[2..]).unwrap();
+        peer.write_all(&body[..2]).unwrap();
+        assert_eq!(
+            pipe.receive::<serde_json::Value>(Instant::now() + Duration::from_millis(20), 1024)
+                .unwrap(),
+            None
+        );
+        assert!(pipe.has_partial_frame());
+
+        // Completing the frame clears has_partial_frame().
+        peer.write_all(&body[2..]).unwrap();
+        assert_eq!(
+            pipe.receive::<serde_json::Value>(Instant::now() + Duration::from_secs(1), 1024)
+                .unwrap(),
+            Some(value)
+        );
+        assert!(!pipe.has_partial_frame());
     }
 }

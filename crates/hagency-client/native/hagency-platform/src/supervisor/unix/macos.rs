@@ -11,7 +11,7 @@ mod native;
 #[path = "macos/tracking.rs"]
 mod tracking;
 use native::{ProcEvents, ProcWatcher, Root, Snapshot};
-use tracking::{Refusal, Tracking};
+use tracking::{ObserveOutcome, Refusal, Tracking};
 
 /// Low-frequency safety heartbeat for idle `kevent` waits. While the supervised
 /// tree produces no `fork`/`exec`/`exit` events, the guardian blocks in the
@@ -209,23 +209,26 @@ impl Scope {
         for child_pid in events.children {
             match native::observe_settled(child_pid) {
                 Ok(Some(snapshot)) => {
-                    let adopted = {
+                    let outcome = {
                         let tracking = self
                             .tracking
                             .as_mut()
                             .ok_or_else(|| io::Error::other("no original process tracking"))?;
                         tracking.observe_descendant(snapshot)?
                     };
-                    if adopted {
-                        if let Some(watcher) = self.watcher.as_mut() {
-                            if watcher.watch_pid(snapshot.pid).is_err() {
+                    match outcome {
+                        ObserveOutcome::NewlyAdopted | ObserveOutcome::AlreadyOwned => {
+                            if let Some(watcher) = self.watcher.as_mut()
+                                && !matches!(watcher.watch_pid(snapshot.pid), Ok(true))
+                            {
                                 need_census = true;
                             }
                         }
-                    } else {
-                        // Parent birth wasn't in `known` yet (e.g., short-lived middle
-                        // process): fall back to full census for session/group proof.
-                        need_census = true;
+                        ObserveOutcome::ForeignOrUnplaced => {
+                            // Parent birth wasn't in `known` yet (e.g., short-lived middle
+                            // process): fall back to full census for session/group proof.
+                            need_census = true;
+                        }
                     }
                 }
                 Ok(None) => {
@@ -241,27 +244,28 @@ impl Scope {
         // 2. When `NOTE_FORK` fires on modern macOS (where unprivileged `NOTE_TRACK`
         // returns `ENOTSUP`), discover and arm direct children via targeted
         // `proc_listchildpids(ppid)` BFS (O(children) instead of O(all system PIDs)),
-        // falling back to a single full census only if a fork race vanished before
-        // we could observe it (e.g., double-fork daemonize).
+        // falling back to a single full census whenever any fork cannot be matched
+        // to a newly adopted child or a child exits before its knote is armed.
         if !events.forks.is_empty() && !note_track {
             let mut visited = std::collections::BTreeSet::new();
             let mut queue = std::collections::VecDeque::new();
             for parent_pid in events.forks {
                 if visited.insert(parent_pid) {
-                    queue.push_back(parent_pid);
+                    queue.push_back((parent_pid, None));
                 }
             }
             let mut discovered_any = false;
-            while let Some(ppid) = queue.pop_front() {
+            while let Some((ppid, expected_birth)) = queue.pop_front() {
+                let mut discovered_for_parent = false;
                 match native::list_child_pids(ppid) {
-                    Ok(child_pids) => {
+                    Ok(Some(child_pids)) => {
                         for child_pid in child_pids {
                             if !visited.insert(child_pid) {
                                 continue;
                             }
                             match native::observe_settled(child_pid) {
                                 Ok(Some(snapshot)) => {
-                                    let adopted = {
+                                    let outcome = {
                                         let tracking = self
                                             .tracking
                                             .as_mut()
@@ -270,38 +274,60 @@ impl Scope {
                                             })?;
                                         tracking.observe_descendant(snapshot)?
                                     };
-                                    if adopted {
-                                        discovered_any = true;
-                                        if let Some(watcher) = self.watcher.as_mut() {
-                                            if watcher.watch_pid(snapshot.pid).is_err() {
+                                    match outcome {
+                                        ObserveOutcome::NewlyAdopted => {
+                                            discovered_any = true;
+                                            discovered_for_parent = true;
+                                            if snapshot.status == 5
+                                                || self.watcher.as_mut().is_some_and(|watcher| {
+                                                    !matches!(
+                                                        watcher.watch_pid(snapshot.pid),
+                                                        Ok(true)
+                                                    )
+                                                })
+                                            {
                                                 need_census = true;
                                             }
+                                            // Also inspect this child's children in case it
+                                            // forked before we armed its EVFILT_PROC knote.
+                                            queue.push_back((snapshot.pid, Some(snapshot.birth)));
                                         }
-                                        // Also inspect this child's children in case it
-                                        // forked before we armed its EVFILT_PROC knote.
-                                        queue.push_back(snapshot.pid);
-                                    } else {
-                                        need_census = true;
+                                        ObserveOutcome::AlreadyOwned => {}
+                                        ObserveOutcome::ForeignOrUnplaced => {
+                                            need_census = true;
+                                        }
                                     }
                                 }
-                                Ok(None) => {
-                                    // Child already exited; could have orphaned a grandchild.
+                                // Child already exited (may have orphaned a grandchild) or could
+                                // not be observed.
+                                Ok(None) | Err(_) => {
                                     need_census = true;
                                 }
-                                Err(_) => {
+                            }
+                        }
+                        if let Some(birth) = expected_birth {
+                            // `proc_listchildpids` can return empty instead of ESRCH
+                            // once a newly adopted child exits and reparents its children.
+                            match native::observe_settled(ppid) {
+                                Ok(Some(current))
+                                    if current.birth == birth && current.status != 5 => {}
+                                _ => {
                                     need_census = true;
                                 }
                             }
                         }
                     }
-                    Err(_) => {
+                    Ok(None) | Err(_) => {
                         need_census = true;
                     }
                 }
+                if expected_birth.is_none() && !discovered_for_parent {
+                    // Forked child vanished before `proc_listchildpids` saw it (classic
+                    // short-lived helper or double-fork daemonize): reconcile once.
+                    need_census = true;
+                }
             }
             if !discovered_any {
-                // Forked child vanished before `proc_listchildpids` saw it (classic
-                // short-lived helper or double-fork daemonize): reconcile once.
                 need_census = true;
             }
         }
@@ -317,6 +343,34 @@ impl Scope {
             }
         }
 
+        // 4. Mark exited owned PIDs so idle heartbeats stop re-probing dead
+        // historical descendants while keeping `known[birth] = true` for
+        // ancestry proof.
+        for exit_pid in events.exits {
+            match native::observe_settled(exit_pid) {
+                Ok(None) => {
+                    let tracking = self
+                        .tracking
+                        .as_mut()
+                        .ok_or_else(|| io::Error::other("no original process tracking"))?;
+                    tracking.mark_pid_exited(exit_pid, None);
+                }
+                Ok(Some(current)) => {
+                    let tracking = self
+                        .tracking
+                        .as_mut()
+                        .ok_or_else(|| io::Error::other("no original process tracking"))?;
+                    if current.status == 5 {
+                        tracking.refresh_owned_snapshot(current)?;
+                        tracking.mark_pid_exited(exit_pid, None);
+                    } else {
+                        tracking.mark_pid_exited(exit_pid, Some(current.birth));
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+
         if need_census {
             self.reconcile_full_census()?;
         }
@@ -327,27 +381,26 @@ impl Scope {
             .tracking
             .as_ref()
             .ok_or_else(|| io::Error::other("no original process tracking"))?
-            .owned();
+            .live_owned();
         let mut need_census = false;
         for row in known {
-            if row.status == 5 {
-                continue;
-            }
             match native::observe_settled(row.pid) {
                 Ok(Some(current)) if current.birth == row.birth => {
                     if let Some(tracking) = self.tracking.as_mut() {
                         tracking.refresh_owned_snapshot(current)?;
                     }
-                    if current.status != 5 {
-                        if let Some(watcher) = self.watcher.as_mut() {
-                            if watcher.watch_pid(current.pid).is_err() {
-                                need_census = true;
-                            }
-                        }
+                    if current.status != 5
+                        && let Some(watcher) = self.watcher.as_mut()
+                        && !matches!(watcher.watch_pid(current.pid), Ok(true))
+                    {
+                        need_census = true;
                     }
                 }
                 Ok(_) => {
                     // Owned process exited or PID was reused by a foreign process.
+                    if let Some(tracking) = self.tracking.as_mut() {
+                        tracking.mark_exited(row.birth);
+                    }
                 }
                 Err(_) => {
                     need_census = true;
@@ -368,7 +421,7 @@ impl Scope {
         self.needs_reconcile = false;
         if let Some(watcher) = self.watcher.as_mut() {
             for row in &live {
-                if watcher.watch_pid(row.pid).is_err() {
+                if !matches!(watcher.watch_pid(row.pid), Ok(true)) {
                     self.needs_reconcile = true;
                 }
             }
@@ -687,6 +740,137 @@ mod tests {
         assert!(exited, "kqueue should report leader NOTE_EXIT promptly");
         assert!(started.elapsed() < Duration::from_secs(1));
         let report = quick.stop(Duration::from_secs(2)).unwrap();
+        assert!(report.leader_exited);
+        assert!(report.whole_tree_stopped);
+    }
+    #[test]
+    fn native_macos_note_fork_already_owned_child_does_not_suppress_census_fallback() {
+        use std::{os::fd::AsRawFd, os::unix::net::UnixStream};
+        let mut scope = Scope::prepare().unwrap();
+        let launch = Launch {
+            executable: "/bin/sh".into(),
+            arguments: vec!["-c".into(), "/bin/sleep 30 & wait".into()],
+            directory: std::env::temp_dir(),
+            environment: Default::default(),
+            require_crash_containment: false,
+        };
+        scope.start(&launch, None).unwrap();
+        scope.watcher.as_mut().unwrap().disable_note_track_for_test();
+        let (control, _peer) = UnixStream::pair().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let _ = scope
+                .wait_and_observe(control.as_raw_fd(), Duration::from_millis(50))
+                .unwrap();
+            if scope.tracking.as_ref().unwrap().live_owned().len() >= 2 {
+                break;
+            }
+        }
+        assert!(
+            scope.tracking.as_ref().unwrap().live_owned().len() >= 2,
+            "expected shell root plus already-owned sleep child"
+        );
+
+        // Simulate a subsequent NOTE_FORK on root whose newly forked child
+        // vanished before `proc_listchildpids`, leaving only the AlreadyOwned
+        // child visible: full census fallback must still fire.
+        let before = scope.observe_census_count;
+        let root_pid = scope.identity.unwrap().pid;
+        scope
+            .apply_proc_events(ProcEvents {
+                control_ready: false,
+                children: Vec::new(),
+                forks: vec![root_pid],
+                execs: Vec::new(),
+                exits: Vec::new(),
+                needs_full_census: false,
+                leader_exited: false,
+                timed_out: false,
+            })
+            .unwrap();
+        assert_eq!(
+            scope.observe_census_count,
+            before + 1,
+            "AlreadyOwned sibling must not suppress NOTE_FORK census fallback"
+        );
+
+        let report = scope.stop(Duration::from_secs(2)).unwrap();
+        assert!(report.leader_exited);
+        assert!(report.whole_tree_stopped);
+    }
+    #[test]
+    fn native_macos_heartbeat_marks_dead_descendant_exited_and_preserves_ancestry() {
+        let mut scope = Scope::prepare().unwrap();
+        let launch = Launch {
+            executable: "/bin/sleep".into(),
+            arguments: vec!["10".into()],
+            directory: std::env::temp_dir(),
+            environment: Default::default(),
+            require_crash_containment: false,
+        };
+        scope.start(&launch, None).unwrap();
+        let root = scope.identity.unwrap();
+        let dead_child = Snapshot {
+            pid: i32::MAX - 1,
+            parent_pid: root.pid,
+            session: root.session,
+            group: root.group,
+            coalition: root.coalition,
+            birth: root.birth.saturating_add(999_999),
+            parent_birth: root.birth,
+            version: 1,
+            original_parent_version: root.version,
+            status: 2,
+        };
+        assert_eq!(
+            scope
+                .tracking
+                .as_mut()
+                .unwrap()
+                .observe_descendant(dead_child)
+                .unwrap(),
+            ObserveOutcome::NewlyAdopted
+        );
+        assert_eq!(scope.tracking.as_ref().unwrap().live_owned().len(), 2);
+
+        scope.heartbeat_owned().unwrap();
+        assert_eq!(scope.observe_census_count, 0);
+        assert_eq!(
+            scope
+                .tracking
+                .as_ref()
+                .unwrap()
+                .live_owned()
+                .iter()
+                .map(|s| s.birth)
+                .collect::<Vec<_>>(),
+            vec![root.birth]
+        );
+
+        // Ancestry through the exited descendant stays provable via `known`.
+        let grandchild = Snapshot {
+            pid: i32::MAX - 2,
+            parent_pid: dead_child.pid,
+            session: root.session,
+            group: root.group,
+            coalition: root.coalition,
+            birth: dead_child.birth.saturating_add(1),
+            parent_birth: dead_child.birth,
+            version: 1,
+            original_parent_version: dead_child.version,
+            status: 2,
+        };
+        assert_eq!(
+            scope
+                .tracking
+                .as_mut()
+                .unwrap()
+                .observe_descendant(grandchild)
+                .unwrap(),
+            ObserveOutcome::NewlyAdopted
+        );
+
+        let report = scope.stop(Duration::from_secs(2)).unwrap();
         assert!(report.leader_exited);
         assert!(report.whole_tree_stopped);
     }

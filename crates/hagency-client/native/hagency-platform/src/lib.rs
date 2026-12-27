@@ -89,8 +89,10 @@ pub fn guardian_executable() -> std::io::Result<std::path::PathBuf> {
 /// Validates a sibling executable next to `host` without following symlinks.
 /// Rejects symlinks, non-regular files, untrusted owners, or group/world-writable
 /// permissions, and confirms the resolved path matches the opened `FileIdentity`.
+#[cfg(unix)]
 fn trusted_sibling_executable(host: &std::path::Path, binary_name: &str) -> Option<PathBuf> {
     use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     if !host.is_absolute()
         || binary_name.is_empty()
         || binary_name.contains(['/', '\\'])
@@ -104,30 +106,19 @@ fn trusted_sibling_executable(host: &std::path::Path, binary_name: &str) -> Opti
     options.read(true).follow(FollowSymlinks::No);
     let file = dir.open_with(binary_name, &options).ok()?.into_std();
     let candidate_identity = file_identity(&file).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let meta = file.metadata().ok()?;
-        let mode = meta.permissions().mode();
-        if !meta.is_file() || mode & 0o111 == 0 || mode & 0o022 != 0 {
-            return None;
-        }
-        let host_uid = std::fs::metadata(host).ok()?.uid();
-        let effective_uid = rustix::process::geteuid().as_raw();
-        if meta.uid() != host_uid && meta.uid() != effective_uid {
-            return None;
-        }
-        let link_meta = std::fs::symlink_metadata(&candidate).ok()?;
-        if link_meta.file_type().is_symlink() {
-            return None;
-        }
+    let meta = file.metadata().ok()?;
+    let mode = meta.permissions().mode();
+    if !meta.is_file() || mode & 0o111 == 0 || mode & 0o022 != 0 {
+        return None;
     }
-    #[cfg(windows)]
-    {
-        let link_meta = std::fs::symlink_metadata(&candidate).ok()?;
-        if !link_meta.is_file() || link_meta.file_type().is_symlink() {
-            return None;
-        }
+    let host_uid = std::fs::metadata(host).ok()?.uid();
+    let effective_uid = rustix::process::geteuid().as_raw();
+    if meta.uid() != host_uid && meta.uid() != effective_uid {
+        return None;
+    }
+    let link_meta = std::fs::symlink_metadata(&candidate).ok()?;
+    if link_meta.file_type().is_symlink() {
+        return None;
     }
     let reopened = std::fs::File::open(&candidate).ok()?;
     if file_identity(&reopened).ok()? != candidate_identity {
@@ -151,7 +142,9 @@ fn named_helper(path: std::path::PathBuf) -> std::io::Result<std::path::PathBuf>
 
 #[cfg(test)]
 mod helper_tests {
-    use super::{GUARDIAN_BINARY_NAME, named_helper, trusted_sibling_executable};
+    use super::named_helper;
+    #[cfg(unix)]
+    use super::{GUARDIAN_BINARY_NAME, trusted_sibling_executable};
 
     #[test]
     fn a_named_helper_is_an_absolute_path_to_an_existing_file() {

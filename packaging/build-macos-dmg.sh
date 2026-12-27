@@ -138,9 +138,11 @@ echo "==> Notarize:         $APPLE_NOTARIZE"
 
 # --- Codesign helper with timestamp-failure retry -----------------------------
 #
-# kind=app : adds --entitlements + --options runtime (for .app bundles
-#            and Mach-O binaries). Required for hardened runtime.
-# kind=dmg : timestamp-only (codesigning a DMG file).
+# kind=app    : adds --entitlements + --options runtime (for the GUI .app bundle
+#               and GUI Mach-O binaries that need app entitlements).
+# kind=helper : adds --options runtime without GUI entitlements (for headless
+#               Mach-O helpers such as hagency-guardian and hagency-daemon).
+# kind=dmg    : timestamp-only (codesigning a DMG file).
 
 codesign_with_retry() {
     local target="$1"
@@ -159,9 +161,20 @@ codesign_with_retry() {
     fi
 
     cs_args+=(--timestamp)
-    if [[ "$kind" == "app" ]]; then
-        cs_args+=(--entitlements "$ENTITLEMENTS" --options runtime)
-    fi
+    case "$kind" in
+        app)
+            cs_args+=(--entitlements "$ENTITLEMENTS" --options runtime)
+            ;;
+        helper)
+            cs_args+=(--options runtime)
+            ;;
+        dmg)
+            ;;
+        *)
+            echo "Error: unknown codesign kind '$kind'" >&2
+            return 1
+            ;;
+    esac
 
     local max_attempts=5
     local attempt=1
@@ -274,8 +287,8 @@ echo "==> Found unsigned DMG: $DMG_FILE"
 echo "==> Codesigning $APP_PATH..."
 xattr -cr "$APP_PATH"
 codesign_with_retry "$APP_PATH/Contents/MacOS/octos" app
-codesign_with_retry "$APP_PATH/Contents/MacOS/hagency-guardian" app
-codesign_with_retry "$APP_PATH/Contents/MacOS/hagency-daemon" app
+codesign_with_retry "$APP_PATH/Contents/MacOS/hagency-guardian" helper
+codesign_with_retry "$APP_PATH/Contents/MacOS/hagency-daemon" helper
 codesign_with_retry "$APP_PATH/Contents/MacOS/hagency" app
 codesign_with_retry "$APP_PATH" app
 codesign --verify --deep --strict --verbose=2 "$APP_PATH"

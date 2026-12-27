@@ -395,7 +395,9 @@ async fn call(
     // An uncertain reply is retried once with the same request ID.
     match client.call(&request).await {
         Ok(reply) => Ok(reply),
-        Err(IpcError::Uncertain) => Ok(DaemonClient::connect(home).await?.call(&request).await?),
+        Err(IpcError::Uncertain) => {
+            Ok(DaemonClient::connect_fresh(home).await?.call(&request).await?)
+        }
         Err(e) => Err(e.into()),
     }
 }
