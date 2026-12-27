@@ -25,6 +25,7 @@ use crate::{
 const THREADS_TIMEOUT: Duration = Duration::from_secs(20);
 const THREADS_PAGE_LIMIT: u32 = 30;
 const MAX_THREAD_SNIPPET_CHARS: usize = 120;
+const MAX_CONCURRENT_LATEST_DECRYPTS: usize = 6;
 
 #[inline]
 fn bilingual(en: &'static str, zh: &'static str) -> &'static str {
@@ -195,7 +196,8 @@ pub struct RoomThreadSummary {
     pub latest_reply_sender: Option<String>,
     pub latest_reply_body: Option<String>,
     pub latest_ts_ms: i64,
-    pub participated: bool,
+    /// Server-reported `current_user_participated` flag (`None` when omitted by the homeserver).
+    pub participated: Option<bool>,
 }
 
 impl RoomThreadSummary {
@@ -263,6 +265,31 @@ fn clip_thread_text(raw: &str) -> String {
 /// Parses a [`RoomThreadSummary`] from a raw Matrix thread root event JSON payload
 /// (including server-bundled `unsigned.m.relations.m.thread` aggregations).
 pub fn parse_thread_summary_from_json(raw_json: &str) -> Option<RoomThreadSummary> {
+    parse_thread_summary_and_encrypted_latest(raw_json).map(|(summary, _)| summary)
+}
+
+fn extract_reply_preview_from_event_json(raw_json: &str) -> (Option<String>, Option<String>) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return (None, None);
+    };
+    let sender = value["sender"]
+        .as_str()
+        .and_then(|s| OwnedUserId::try_from(s).ok())
+        .map(|id| id.localpart().to_owned());
+    let content = &value["content"];
+    let body = content["org.matrix.msc3381.poll.start"]["question"]["org.matrix.msc1767.text"]
+        .as_str()
+        .or_else(|| content["m.poll.start"]["question"]["m.text"].as_str())
+        .or_else(|| content["body"].as_str())
+        .or_else(|| content["org.matrix.msc1767.text"].as_str())
+        .or_else(|| content["m.text"].as_str())
+        .map(clip_thread_text);
+    (sender, body)
+}
+
+fn parse_thread_summary_and_encrypted_latest(
+    raw_json: &str,
+) -> Option<(RoomThreadSummary, Option<OwnedEventId>)> {
     let value: serde_json::Value = serde_json::from_str(raw_json).ok()?;
     let root_event_id = OwnedEventId::try_from(value["event_id"].as_str()?).ok()?;
     let sender_str = value["sender"].as_str().unwrap_or("");
@@ -279,9 +306,7 @@ pub fn parse_thread_summary_from_json(raw_json: &str) -> Option<RoomThreadSummar
 
     let thread_meta = &value["unsigned"]["m.relations"]["m.thread"];
     let reply_count = thread_meta["count"].as_u64().unwrap_or(0);
-    let participated = thread_meta["current_user_participated"]
-        .as_bool()
-        .unwrap_or(false);
+    let participated = thread_meta["current_user_participated"].as_bool();
     let latest_ev = &thread_meta["latest_event"];
     let latest_ts_ms = latest_ev["origin_server_ts"]
         .as_i64()
@@ -293,18 +318,30 @@ pub fn parse_thread_summary_from_json(raw_json: &str) -> Option<RoomThreadSummar
     let latest_reply_body = latest_ev["content"]["body"]
         .as_str()
         .map(clip_thread_text);
+    let encrypted_latest_event_id = if latest_reply_body.is_none()
+        && latest_ev["type"].as_str() == Some("m.room.encrypted")
+    {
+        latest_ev["event_id"]
+            .as_str()
+            .and_then(|s| OwnedEventId::try_from(s).ok())
+    } else {
+        None
+    };
 
-    Some(RoomThreadSummary {
-        root_event_id,
-        root_sender_id,
-        root_sender_name,
-        root_body,
-        reply_count,
-        latest_reply_sender,
-        latest_reply_body,
-        latest_ts_ms,
-        participated,
-    })
+    Some((
+        RoomThreadSummary {
+            root_event_id,
+            root_sender_id,
+            root_sender_name,
+            root_body,
+            reply_count,
+            latest_reply_sender,
+            latest_reply_body,
+            latest_ts_ms,
+            participated,
+        },
+        encrypted_latest_event_id,
+    ))
 }
 
 /// Actions emitted by [`RoomThreadsPanel`].
@@ -321,6 +358,7 @@ struct ThreadsLoaded {
     room_id: OwnedRoomId,
     request: u64,
     append: bool,
+    filter: ThreadFilter,
     result: Result<(Vec<RoomThreadSummary>, Option<String>), String>,
 }
 
@@ -338,6 +376,9 @@ pub struct RoomThreadsPanel {
     request: u64,
     #[rust]
     filter: ThreadFilter,
+    /// Server filter that produced the currently cached `threads` list, if fetched online.
+    #[rust]
+    fetched_filter: Option<ThreadFilter>,
     #[rust]
     threads: Vec<RoomThreadSummary>,
     #[rust]
@@ -356,7 +397,22 @@ impl RoomThreadsPanel {
     pub fn visible_threads(&self) -> Vec<&RoomThreadSummary> {
         match self.filter {
             ThreadFilter::All => self.threads.iter().collect(),
-            ThreadFilter::Participated => self.threads.iter().filter(|t| t.participated).collect(),
+            ThreadFilter::Participated => match self.fetched_filter {
+                // Threads were fetched with `IncludeThreads::All` (new `Participated` page still
+                // loading): only show explicitly confirmed participated threads until it arrives.
+                Some(ThreadFilter::All) => self
+                    .threads
+                    .iter()
+                    .filter(|t| t.participated == Some(true))
+                    .collect(),
+                // Threads were fetched with `IncludeThreads::Participated` (or set directly):
+                // keep threads whose `current_user_participated` field was omitted (`None`).
+                Some(ThreadFilter::Participated) | None => self
+                    .threads
+                    .iter()
+                    .filter(|t| t.participated != Some(false))
+                    .collect(),
+            },
         }
     }
 
@@ -369,6 +425,7 @@ impl RoomThreadsPanel {
     ) {
         self.room = Some(room);
         self.threads = threads;
+        self.fetched_filter = None;
         self.prev_batch_token = prev_batch_token;
         self.loading = false;
         self.status.clear();
@@ -379,6 +436,7 @@ impl RoomThreadsPanel {
         self.room = None;
         self.pin = None;
         self.request = 0;
+        self.fetched_filter = None;
         self.threads.clear();
         self.prev_batch_token = None;
         self.loading = false;
@@ -395,6 +453,7 @@ impl RoomThreadsPanel {
         self.room = Some(room);
         if !same_room {
             self.threads.clear();
+            self.fetched_filter = None;
             self.prev_batch_token = None;
         }
         self.fetch_page(cx, None, false);
@@ -439,7 +498,8 @@ impl RoomThreadsPanel {
             self.status = bilingual("Loading threads…", "正在加载话题线程…").to_owned();
         }
         let room_id = room_name_id.room_id().clone();
-        let include_threads = self.filter.to_include_threads();
+        let filter = self.filter;
+        let include_threads = filter.to_include_threads();
 
         spawn_async_task(async move {
             let result = tokio::time::timeout(THREADS_TIMEOUT, async {
@@ -451,11 +511,51 @@ impl RoomThreadsPanel {
                 opts.from = from;
                 opts.limit = Some(UInt::from(THREADS_PAGE_LIMIT));
                 let roots = room.list_threads(opts).await.map_err(|e| e.to_string())?;
-                let summaries = roots
+                let mut parsed = roots
                     .chunk
                     .iter()
-                    .filter_map(|ev| parse_thread_summary_from_json(ev.raw().json().get()))
+                    .filter_map(|ev| parse_thread_summary_and_encrypted_latest(ev.raw().json().get()))
                     .collect::<Vec<_>>();
+
+                let encrypted_latest: Vec<(usize, OwnedEventId)> = parsed
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, (summary, enc_id))| {
+                        if summary.latest_reply_body.is_none() {
+                            enc_id.clone().map(|id| (idx, id))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !encrypted_latest.is_empty() {
+                    use futures_util::stream::{self, StreamExt};
+                    let room_ref = &room;
+                    let decrypted: Vec<(usize, Option<String>, Option<String>)> =
+                        stream::iter(encrypted_latest)
+                            .map(|(idx, event_id)| async move {
+                                let preview = match room_ref.load_or_fetch_event(&event_id, None).await {
+                                    Ok(ev) => extract_reply_preview_from_event_json(ev.raw().json().get()),
+                                    Err(_) => (None, None),
+                                };
+                                (idx, preview.0, preview.1)
+                            })
+                            .buffer_unordered(MAX_CONCURRENT_LATEST_DECRYPTS)
+                            .collect()
+                            .await;
+                    for (idx, sender, body) in decrypted {
+                        if let Some((summary, _)) = parsed.get_mut(idx) {
+                            if summary.latest_reply_sender.is_none() {
+                                summary.latest_reply_sender = sender;
+                            }
+                            if summary.latest_reply_body.is_none() {
+                                summary.latest_reply_body = body;
+                            }
+                        }
+                    }
+                }
+
+                let summaries = parsed.into_iter().map(|(s, _)| s).collect::<Vec<_>>();
                 Ok((summaries, roots.prev_batch_token))
             })
             .await
@@ -468,6 +568,7 @@ impl RoomThreadsPanel {
                 room_id,
                 request,
                 append,
+                filter,
                 result,
             });
         });
@@ -520,6 +621,7 @@ impl Widget for RoomThreadsPanel {
                             } else {
                                 self.threads = items.clone();
                             }
+                            self.fetched_filter = Some(loaded.filter);
                             self.prev_batch_token = next_token.clone();
                             self.status.clear();
                         }
@@ -780,10 +882,45 @@ mod tests {
         assert_eq!(summary.root_sender_name, "alice");
         assert_eq!(summary.root_body, "Let's discuss Q4 roadmap");
         assert_eq!(summary.reply_count, 4);
-        assert!(summary.participated);
+        assert_eq!(summary.participated, Some(true));
         assert_eq!(summary.latest_ts_ms, 1700000500000);
         assert_eq!(summary.latest_reply_line(), "bob: Sounds good to me!");
         assert_eq!(summary.formatted_reply_count(), "4 replies");
+
+        // Encrypted bundled latest_event carries its event_id for decryption and preserves None when current_user_participated is omitted.
+        let encrypted_json = r#"{
+            "event_id": "$root_enc:example.org",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 1700000000000,
+            "content": { "msgtype": "m.text", "body": "Encrypted thread root" },
+            "unsigned": {
+                "m.relations": {
+                    "m.thread": {
+                        "count": 2,
+                        "latest_event": {
+                            "type": "m.room.encrypted",
+                            "event_id": "$enc_reply:example.org",
+                            "sender": "@bob:example.org",
+                            "origin_server_ts": 1700000600000,
+                            "content": { "algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "..." }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let (enc_summary, enc_id) =
+            parse_thread_summary_and_encrypted_latest(encrypted_json).expect("valid e2ee summary");
+        assert_eq!(enc_summary.participated, None);
+        assert_eq!(enc_summary.latest_reply_body, None);
+        assert_eq!(
+            enc_id.as_deref().map(|id| id.as_str()),
+            Some("$enc_reply:example.org")
+        );
+        let (sender, body) = extract_reply_preview_from_event_json(
+            r#"{"sender":"@bob:example.org","content":{"body":"Decrypted reply text"}}"#,
+        );
+        assert_eq!(sender.as_deref(), Some("bob"));
+        assert_eq!(body.as_deref(), Some("Decrypted reply text"));
     }
 
     #[test]
@@ -796,6 +933,7 @@ mod tests {
         );
         let root_a = owned_event_id!("$threadA");
         let root_b = owned_event_id!("$threadB");
+        let root_c = owned_event_id!("$threadC");
         panel.set_threads(
             &mut cx,
             room.clone(),
@@ -809,7 +947,7 @@ mod tests {
                     latest_reply_sender: Some("bob".into()),
                     latest_reply_body: Some("LGTM".into()),
                     latest_ts_ms: 1700000500000,
-                    participated: true,
+                    participated: Some(true),
                 },
                 RoomThreadSummary {
                     root_event_id: root_b.clone(),
@@ -820,18 +958,34 @@ mod tests {
                     latest_reply_sender: None,
                     latest_reply_body: None,
                     latest_ts_ms: 1700000100000,
-                    participated: false,
+                    participated: Some(false),
+                },
+                RoomThreadSummary {
+                    root_event_id: root_c.clone(),
+                    root_sender_id: None,
+                    root_sender_name: "dave".into(),
+                    root_body: "Server omitted flag".into(),
+                    reply_count: 2,
+                    latest_reply_sender: None,
+                    latest_reply_body: None,
+                    latest_ts_ms: 1700000200000,
+                    participated: None,
                 },
             ],
             Some("tok-next".into()),
         );
-        assert_eq!(panel.visible_threads().len(), 2);
+        assert_eq!(panel.visible_threads().len(), 3);
         draw_panel(&mut panel, &mut cx);
 
+        panel.fetched_filter = Some(ThreadFilter::Participated);
         panel.set_filter(&mut cx, ThreadFilter::Participated);
         assert_eq!(panel.filter(), ThreadFilter::Participated);
-        assert_eq!(panel.visible_threads().len(), 1);
-        assert_eq!(panel.visible_threads()[0].root_event_id, root_a);
+        let visible_ids: Vec<_> = panel
+            .visible_threads()
+            .into_iter()
+            .map(|t| t.root_event_id.clone())
+            .collect();
+        assert_eq!(visible_ids, vec![root_a.clone(), root_c]);
         draw_panel(&mut panel, &mut cx);
 
         let emitted = cx.capture_actions(|cx| panel.open_thread(cx, root_a.clone()));

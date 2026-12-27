@@ -2488,11 +2488,6 @@ impl Widget for RoomScreen {
             if let Some(action) = room_input_popup_menu.selected(actions) {
                 self.handle_room_input_popup_menu_action(cx, action);
             }
-            if room_input_popup_menu.create_poll_selected(actions) {
-                if let Some(room_id) = self.room_id().cloned() {
-                    cx.action(CreatePollModalAction::Open(room_id));
-                }
-            }
 
             for (index, wr) in portal_list.items_with_actions(actions) {
                 // Handle a hover-in action on the reaction list: show a reaction summary.
@@ -2576,6 +2571,7 @@ impl Widget for RoomScreen {
                             mxc_uri,
                             texture,
                             index,
+                            &portal_list,
                         );
                         continue;
                     }
@@ -4274,14 +4270,41 @@ impl RoomScreen {
         portal_list.redraw(cx);
     }
 
-    /// Handles image clicks in message content by opening the image viewer.
+    /// Handles image clicks in message content by opening the image viewer,
+    /// or starting the video Save-and-play flow when the clicked preview is a video thumbnail.
     fn handle_image_click(
         &mut self,
         cx: &mut Cx,
         mxc_uri: Option<MediaSource>,
         texture: Option<Texture>,
         item_id: usize,
+        portal_list: &PortalListRef,
     ) {
+        let video_attachment = self
+            .tl_state
+            .as_ref()
+            .and_then(|tl| tl.items.get(item_id))
+            .and_then(|item| item.as_event())
+            .and_then(|ev| ev.content().as_message())
+            .and_then(|msg| match msg.msgtype() {
+                MessageType::Video(video) => Some(DownloadableAttachment {
+                    media_source: video.source.clone(),
+                    filename: video.filename().to_owned(),
+                    size: video.info.as_ref().and_then(|i| i.size).map(u64::from),
+                    kind: DownloadKind::Video,
+                }),
+                _ => None,
+            });
+        if let Some(info) = video_attachment {
+            self.begin_media_transfer(
+                cx,
+                portal_list,
+                &info,
+                TransferKind::Preview,
+                crate::shared::attachment_download::start_media_playback,
+            );
+            return;
+        }
         let Some(media_source) = mxc_uri else {
             return;
         };
@@ -5403,7 +5426,9 @@ impl RoomScreen {
         }
         if self.chat_info_inline || !self.chat_info_requested { return; }
         let dismiss = match event {
-            Event::KeyDown(KeyEvent {key_code: KeyCode::Escape, ..}) => true,
+            Event::KeyDown(KeyEvent {key_code: KeyCode::Escape, ..}) => {
+                !self.view.mobile_chat_info(cx, ids!(compact_chat_info)).step_back_subpanel(cx)
+            }
             Event::MouseDown(e) if !self.view.user_profile_sliding_pane(cx, ids!(user_profile_sliding_pane)).is_currently_shown(cx) => {
                 let card = self.view.view(cx, ids!(compact_chat_info_card)).area().rect(cx);
                 let button = self.view.navigation_bar_button(cx, ids!(desktop_chat_info_button)).area().rect(cx);

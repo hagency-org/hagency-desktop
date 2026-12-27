@@ -918,6 +918,17 @@ struct MemberRoleUpdated {
     result: Result<i64, String>,
 }
 
+#[derive(Clone, Debug)]
+struct ConfirmedSelfDemotion {
+    panel_uid: WidgetUid,
+    owner: OwnedUserId,
+    origin: String,
+    epoch: u64,
+    room_id: OwnedRoomId,
+    target_user_id: OwnedUserId,
+    new_level: i64,
+}
+
 #[derive(Debug)]
 struct KnockDecisionCompleted {
     owner: OwnedUserId,
@@ -1421,6 +1432,32 @@ impl MobileChatInfo {
             || self.threads_open
     }
 
+    fn step_back_subpanel(&mut self, cx: &mut Cx) -> bool {
+        if !self.any_subpanel_open() {
+            return false;
+        }
+        if self.editing_access {
+            if let Some(mut dd) = self.view.drop_down(cx, ids!(join_rule_dropdown)).borrow_mut() {
+                dd.set_closed(cx);
+            }
+            if let Some(mut dd) = self
+                .view
+                .drop_down(cx, ids!(history_visibility_dropdown))
+                .borrow_mut()
+            {
+                dd.set_closed(cx);
+            }
+        }
+        if self.services_open {
+            if let Some(mut dd) = self.view.drop_down(cx, ids!(room_services)).borrow_mut() {
+                dd.set_closed(cx);
+            }
+        }
+        self.close_subpanels();
+        self.view.redraw(cx);
+        true
+    }
+
     fn current_cache_pin(&self) -> Option<AccountCachePin> {
         Some(AccountCachePin {
             owner: self.owner.clone()?,
@@ -1810,6 +1847,7 @@ impl MobileChatInfo {
 
     fn open_access_panel(&mut self, cx: &mut Cx) {
         let Some(admin) = self.admin_data.as_ref() else { return };
+        let join_labels = admin.join_rule.dropdown_labels_for();
         let join_idx = admin.join_rule.dropdown_index();
         let hist_idx = admin.history_visibility.dropdown_index();
         let read_only = !admin.permissions.can_edit_access_or_history();
@@ -1819,7 +1857,7 @@ impl MobileChatInfo {
         self.adding = false;
         self.removing = false;
         let jr = self.view.drop_down(cx, ids!(join_rule_dropdown));
-        jr.set_labels(cx, room_admin::RoomJoinRuleOption::dropdown_labels());
+        jr.set_labels(cx, join_labels);
         jr.set_selected_item(cx, join_idx);
         let hv = self.view.drop_down(cx, ids!(history_visibility_dropdown));
         hv.set_labels(cx, room_admin::RoomHistoryVisibilityOption::dropdown_labels());
@@ -1842,14 +1880,42 @@ impl MobileChatInfo {
     fn save_join_rule(&mut self, cx: &mut Cx) {
         if self.access_busy
             || !self.admin_data.as_ref().is_some_and(|a| a.permissions.can_edit_join_rules)
-            || !self.pin_is_current()
         {
             return;
         }
         let idx = self.view.drop_down(cx, ids!(join_rule_dropdown)).selected_item();
         let Some(option) = room_admin::RoomJoinRuleOption::from_dropdown_index(idx) else {
+            // Preserved 4th entry ("Current (<raw>)") for restricted / knock_restricted rules:
+            // never overwrite the room's join rule unless the admin explicitly picks a new option.
+            let mut status = self.view.label(cx, ids!(access_status));
+            status.set_text(
+                cx,
+                room_admin::bilingual(
+                    "Current join rule preserved. Select Invite, Knock, or Public to change it.",
+                    "已保留当前加入规则。如需更改，请选择仅邀请、敲门或公开。",
+                ),
+            );
+            script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_MUTED}});
+            self.view.redraw(cx);
             return;
         };
+        if self
+            .admin_data
+            .as_ref()
+            .is_some_and(|a| a.join_rule == option)
+        {
+            let mut status = self.view.label(cx, ids!(access_status));
+            status.set_text(
+                cx,
+                room_admin::bilingual("Join rule is unchanged.", "加入规则未变更。"),
+            );
+            script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_MUTED}});
+            self.view.redraw(cx);
+            return;
+        }
+        if !self.pin_is_current() {
+            return;
+        }
         let (Some(owner), Some(room), Some(client)) =
             (self.owner.clone(), self.room.clone(), get_client())
         else {
@@ -1954,6 +2020,9 @@ impl MobileChatInfo {
                 if let Some(admin) = self.admin_data.as_mut() {
                     admin.join_rule = rule.clone();
                 }
+                let jr = self.view.drop_down(cx, ids!(join_rule_dropdown));
+                jr.set_labels(cx, rule.dropdown_labels_for());
+                jr.set_selected_item(cx, rule.dropdown_index());
                 self.cache_current_snapshot();
                 let mut status = self.view.label(cx, ids!(access_status));
                 status.set_text(
@@ -2056,7 +2125,76 @@ impl MobileChatInfo {
             self.view.redraw(cx);
             return;
         }
-        if !self.pin_is_current() {
+        let (Some(owner), Some(room)) = (self.owner.clone(), self.room.clone()) else {
+            return;
+        };
+        let is_self_demotion = target_user_id == owner
+            && match admin.permissions.viewer_power_level {
+                room_admin::ViewerPowerLevel::Int(current) => new_level < current,
+                room_admin::ViewerPowerLevel::Infinite => false,
+            };
+        if is_self_demotion {
+            let sole_admin = !room_admin::has_other_admin(&admin.member_roles, &owner);
+            let body_text = if sole_admin {
+                if crate::i18n::language() == crate::i18n::Language::Chinese {
+                    format!(
+                        "你即将把自己的权限等级降为 {new_level}。当前房间没有其他管理员，降权后你将永久失去管理权限且无法恢复。"
+                    )
+                } else {
+                    format!(
+                        "You are about to lower your own power level to {new_level}. No other administrator remains in this room — you will permanently lose admin control and may not be able to undo this."
+                    )
+                }
+            } else if crate::i18n::language() == crate::i18n::Language::Chinese {
+                format!(
+                    "你即将把自己的权限等级降为 {new_level}。降权后你可能失去管理房间设置或恢复自身角色的权限。"
+                )
+            } else {
+                format!(
+                    "You are about to lower your own power level to {new_level}. You may lose permission to manage room settings or restore your role."
+                )
+            };
+            let panel_uid = self.widget_uid();
+            let confirm_owner = owner;
+            let confirm_origin = self.origin.clone();
+            let confirm_epoch = self.epoch;
+            let confirm_room_id = room.room_id().clone();
+            let confirm_target = target_user_id;
+            crate::shared::confirmation_modal::confirm_removal(
+                cx,
+                crate::shared::confirmation_modal::ConfirmationModalContent {
+                    title_text: room_admin::bilingual("Demote yourself?", "确认降低自身权限？")
+                        .into(),
+                    body_text: body_text.into(),
+                    accept_button_text: Some(
+                        room_admin::bilingual("Demote myself", "确认降权").into(),
+                    ),
+                    on_accept_clicked: Some(Box::new(move |cx| {
+                        cx.action(ConfirmedSelfDemotion {
+                            panel_uid,
+                            owner: confirm_owner,
+                            origin: confirm_origin,
+                            epoch: confirm_epoch,
+                            room_id: confirm_room_id,
+                            target_user_id: confirm_target,
+                            new_level,
+                        });
+                    })),
+                    ..Default::default()
+                },
+            );
+            return;
+        }
+        self.execute_role_level_update(cx, target_user_id, new_level);
+    }
+
+    fn execute_role_level_update(
+        &mut self,
+        cx: &mut Cx,
+        target_user_id: OwnedUserId,
+        new_level: i64,
+    ) {
+        if self.roles_busy || !self.pin_is_current() {
             return;
         }
         let (Some(owner), Some(room), Some(client)) =
@@ -2108,12 +2246,40 @@ impl MobileChatInfo {
         match &updated.result {
             Ok(level) => {
                 if let Some(admin) = self.admin_data.as_mut() {
-                    if let Some(entry) = admin
-                        .member_roles
-                        .iter_mut()
-                        .find(|r| r.user_id == updated.target_user_id)
-                    {
-                        entry.power_level = room_admin::ViewerPowerLevel::Int(*level);
+                    admin.apply_role_update(&updated.owner, &updated.target_user_id, *level);
+                    if let Some(data) = self.data.as_mut() {
+                        let can_kick = admin.permissions.can_kick;
+                        let viewer_pl = admin.permissions.viewer_power_level;
+                        if !can_kick {
+                            data.removable.clear();
+                        } else if updated.target_user_id == updated.owner {
+                            data.removable.retain(|uid| {
+                                admin
+                                    .member_roles
+                                    .iter()
+                                    .find(|e| &e.user_id == uid)
+                                    .is_some_and(|e| viewer_pl.strictly_exceeds(e.power_level))
+                            });
+                        } else if !viewer_pl
+                            .strictly_exceeds(room_admin::ViewerPowerLevel::Int(*level))
+                        {
+                            data.removable.remove(&updated.target_user_id);
+                        } else if !is_hagency_service(&updated.target_user_id, &updated.owner)
+                            && !data.banned_members.contains(&updated.target_user_id)
+                        {
+                            data.removable.insert(updated.target_user_id.clone());
+                        }
+                        self.removing &= !data.removable.is_empty();
+                    }
+                    if let Some(selected) = self.selected_role_user.as_ref() {
+                        let still_editable = admin
+                            .member_roles
+                            .iter()
+                            .find(|e| &e.user_id == selected)
+                            .is_some_and(|e| e.can_edit);
+                        if !still_editable {
+                            self.selected_role_user = None;
+                        }
                     }
                 }
                 self.cache_current_snapshot();
@@ -2123,6 +2289,9 @@ impl MobileChatInfo {
                     room_admin::bilingual("Member role updated.", "成员角色等级已更新。"),
                 );
                 script_apply_eval!(cx, status, {draw_text +: {color: mod.widgets.RINX_SUCCESS_FG}});
+                if let Some(room) = self.room.clone() {
+                    self.fetch_info(cx, room);
+                }
             }
             Err(err) => {
                 let mut status = self.view.label(cx, ids!(roles_status));
@@ -2725,6 +2894,19 @@ impl Widget for MobileChatInfo {
             crate::shared::dropdown::fit_agent_menu(cx, picker, &mut self.agent_menu_width);
             self.view.modal(cx, ids!(agent_picker_modal)).handle_event(cx, event, scope);
         } else {
+            if self.any_subpanel_open()
+                && (event.back_pressed()
+                    || matches!(
+                        event,
+                        Event::KeyDown(KeyEvent {
+                            key_code: KeyCode::Escape,
+                            ..
+                        })
+                    ))
+            {
+                self.step_back_subpanel(cx);
+                return;
+            }
             self.view.handle_event(cx, event, scope);
         }
         if let Event::Actions(actions) = event {
@@ -2889,6 +3071,20 @@ impl Widget for MobileChatInfo {
                 if let Some(updated) = action.downcast_ref::<MemberRoleUpdated>()
                     && self.pin_is_current()
                 { self.finish_role(cx, updated); }
+                if let Some(confirmed) = action.downcast_ref::<ConfirmedSelfDemotion>()
+                    && confirmed.panel_uid == self.widget_uid()
+                    && self.pin_is_current()
+                    && self.owner.as_ref() == Some(&confirmed.owner)
+                    && self.origin == confirmed.origin
+                    && self.epoch == confirmed.epoch
+                    && self.room.as_ref().is_some_and(|r| r.room_id() == &confirmed.room_id)
+                {
+                    self.execute_role_level_update(
+                        cx,
+                        confirmed.target_user_id.clone(),
+                        confirmed.new_level,
+                    );
+                }
                 if let Some(done) = action.downcast_ref::<KnockDecisionCompleted>()
                     && self.pin_is_current()
                 { self.finish_knock(cx, done); }
@@ -3491,6 +3687,12 @@ impl MobileChatInfoRef {
         if let Some(mut inner) = self.borrow_mut() {
             inner.close_agent_picker(cx);
         }
+    }
+    /// If a Chat Info subpanel (topic, avatar, access, roles, knocks, threads, etc.) is open,
+    /// steps back to the Chat Info overview and returns `true`.
+    pub fn step_back_subpanel(&self, cx: &mut Cx) -> bool {
+        self.borrow_mut()
+            .is_some_and(|mut inner| inner.step_back_subpanel(cx))
     }
     pub fn show(&self, cx: &mut Cx, room: RoomNameId) {
         if let Some(mut inner) = self.borrow_mut() {
@@ -4573,6 +4775,143 @@ mod information_target_tests {
         info.managing_knocks = true;
         draw_information(&mut info, &mut cx);
         cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    }
+
+    #[test]
+    fn self_demotion_requires_confirmation_and_subpanel_escape_steps_back() {
+        use matrix_sdk::ruma::{
+            events::room::{
+                history_visibility::HistoryVisibility,
+                join_rules::{JoinRule, Restricted},
+                power_levels::RoomPowerLevelsEventContent,
+            },
+            int, user_id,
+        };
+        use ruma::room_version_rules::AuthorizationRules;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut info = new_panel(&mut cx);
+        let room_id = matrix_sdk::ruma::room_id!("!guard:server").to_owned();
+        let room = RoomNameId::new(
+            matrix_sdk::RoomDisplayName::Named("Guard Room".into()),
+            room_id.clone(),
+        );
+        let owner = user("@admin:server");
+        let members = vec![
+            member("@admin:server", "Admin"),
+            member("@bob:server", "Bob"),
+        ];
+        let mut pl = RoomPowerLevelsEventContent::new(&AuthorizationRules::V10);
+        pl.users.insert(user_id!("@admin:server").to_owned(), int!(100));
+        pl.users.insert(user_id!("@bob:server").to_owned(), int!(0));
+        let levels = RoomPowerLevels::new(pl.into(), &AuthorizationRules::V10, []);
+        let admin_data = room_admin::RoomAdminData::build(
+            None,
+            Some(JoinRule::Restricted(Restricted::new(vec![]))),
+            HistoryVisibility::Shared,
+            Some(&levels),
+            user_id!("@admin:server"),
+            &members,
+            &HashSet::new(),
+            &HashSet::new(),
+            &[],
+        );
+
+        // Keep `owner: None` while testing offline UI event routing (`handle_event` clears the
+        // panel whenever `owner.is_some() && !self.pin_is_current()` and no live client is active).
+        info.origin = "https://server/".into();
+        info.epoch = 9;
+        info.room = Some(room.clone());
+        info.data = Some(ChatInfoData {
+            can_add_agent: true,
+            can_invite: true,
+            room,
+            topic: String::new(),
+            members,
+            banned_members: HashSet::new(),
+            removable: HashSet::from([user("@bob:server")]),
+            can_rename: true,
+            invited: HashSet::new(),
+            mode: None,
+        });
+        info.admin_data = Some(admin_data);
+
+        // Restricted join rule maps to index 3 and is preserved on Save.
+        info.open_access_panel(&mut cx);
+        assert_eq!(
+            info.view.drop_down(&cx, ids!(join_rule_dropdown)).selected_item(),
+            3
+        );
+        info.save_join_rule(&mut cx);
+        assert!(!info.access_busy, "saving preserved restricted rule must not overwrite it");
+        let access_status = info.view.label(&cx, ids!(access_status)).text();
+        assert!(
+            access_status.contains("preserved") || access_status.contains("已保留"),
+            "unexpected access_status: {access_status}"
+        );
+
+        // Escape / BackPressed from an open subpanel returns to overview instead of closing the drawer.
+        let back = Event::BackPressed {
+            handled: std::cell::Cell::new(false),
+        };
+        info.handle_event(&mut cx, &back, &mut Scope::empty());
+        assert!(!info.editing_access);
+        assert!(matches!(back, Event::BackPressed { handled } if handled.get()));
+
+        info.open_roles_panel(&mut cx);
+        assert!(info.editing_roles);
+        info.handle_event(
+            &mut cx,
+            &Event::KeyDown(KeyEvent {
+                key_code: KeyCode::Escape,
+                is_repeat: false,
+                modifiers: KeyModifiers::default(),
+                time: 0.0,
+            }),
+            &mut Scope::empty(),
+        );
+        assert!(!info.editing_roles);
+
+        // Self-demotion triggers a confirmation dialog with sole-admin warning rather than applying immediately.
+        info.owner = Some(owner.clone());
+        info.open_roles_panel(&mut cx);
+        info.selected_role_user = Some(owner.clone());
+        let emitted = cx.capture_actions(|cx| info.apply_role_level(cx, 50));
+        assert!(!info.roles_busy);
+        let confirm = emitted
+            .iter()
+            .find_map(|a| match a.downcast_ref::<crate::app::ConfirmDeleteAction>() {
+                Some(crate::app::ConfirmDeleteAction::Show(cell)) => cell.borrow_mut().take(),
+                None => None,
+            })
+            .expect("self-demotion must request confirmation");
+        assert!(
+            confirm.body_text.contains("No other administrator")
+                || confirm.body_text.contains("没有其他管理员"),
+            "expected sole-admin warning in confirmation body: {}",
+            confirm.body_text
+        );
+
+        // Completing self-demotion immediately updates permissions, clears removable/can_edit, and re-sorts.
+        info.roles_request = 11;
+        info.roles_busy = true;
+        info.finish_role(
+            &mut cx,
+            &MemberRoleUpdated {
+                owner: owner.clone(),
+                origin: "https://server/".into(),
+                epoch: 9,
+                room_id,
+                request: 11,
+                target_user_id: owner,
+                result: Ok(0),
+            },
+        );
+        let admin = info.admin_data.as_ref().unwrap();
+        assert!(!admin.permissions.can_edit_power_levels);
+        assert!(admin.member_roles.iter().all(|r| !r.can_edit));
+        assert!(info.data.as_ref().unwrap().removable.is_empty());
+        assert!(info.selected_role_user.is_none());
     }
 
     #[test]

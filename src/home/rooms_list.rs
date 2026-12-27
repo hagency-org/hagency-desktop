@@ -1998,9 +1998,17 @@ impl Widget for RoomsList {
                     error!("BUG: couldn't find right-clicked room details for room {room_id}");
                     continue;
                 };
+                let room_version = crate::sliding_sync::get_client()
+                    .and_then(|c| c.get_room(jr.room_name_id.room_id()))
+                    .and_then(|r| r.create_content())
+                    .map(|c| c.room_version);
                 let details = RoomContextMenuDetails {
                     notification_mode: jr.notification_mode,
                     can_invite: jr.user_power_levels.is_some_and(UserPowerLevels::can_invite),
+                    can_upgrade: jr
+                        .user_power_levels
+                        .is_some_and(UserPowerLevels::can_upgrade_room),
+                    room_version,
                     room_name_id: jr.room_name_id.clone(),
                     is_favorite: jr.tags.contains_key(&TagName::Favorite),
                     is_low_priority: jr.tags.contains_key(&TagName::LowPriority),
@@ -2564,9 +2572,17 @@ impl RoomsListRef {
     pub(crate) fn room_context_details(&self, room_id: &OwnedRoomId) -> Option<RoomContextMenuDetails> {
         let inner = self.borrow()?;
         let room = inner.all_joined_rooms.get(room_id)?;
+        let room_version = crate::sliding_sync::get_client()
+            .and_then(|c| c.get_room(room.room_name_id.room_id()))
+            .and_then(|r| r.create_content())
+            .map(|c| c.room_version);
         Some(RoomContextMenuDetails {
             notification_mode: room.notification_mode,
             can_invite: room.user_power_levels.is_some_and(UserPowerLevels::can_invite),
+            can_upgrade: room
+                .user_power_levels
+                .is_some_and(UserPowerLevels::can_upgrade_room),
+            room_version,
             room_name_id: room.room_name_id.clone(),
             is_favorite: room.tags.contains_key(&TagName::Favorite),
             is_low_priority: room.tags.contains_key(&TagName::LowPriority),

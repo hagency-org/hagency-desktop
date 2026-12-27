@@ -737,6 +737,9 @@ impl CreatePollModal {
 
     /// Resets every input and option row to a clean two-option single-choice disclosed poll.
     pub fn reset_form(&mut self, cx: &mut Cx) {
+        // Advance the request token so any in-flight CreatePollResultAction from a
+        // previously dismissed submission cannot collide with a reopened modal for the same room.
+        self.request = self.request.wrapping_add(1);
         self.multi_choice = false;
         self.max_selections = 1;
         self.kind = PollKind::Disclosed;
@@ -1242,6 +1245,31 @@ mod tests {
         assert!(!modal.busy);
         assert_eq!(modal.error_text, "Enter a poll question.");
         assert!(modal.view.widget(&cx, ids!(error_label)).visible());
+
+        // Reopening the modal for the same room while a previous request is in flight
+        // advances `request` so the stale result is ignored and does not close or inject errors.
+        let room_id = room_id!("!poll:example.org").to_owned();
+        modal.busy = true;
+        let stale_request = modal.request;
+        modal.open_for_room(&mut cx, room_id.clone());
+        assert!(!modal.busy);
+        assert_ne!(modal.request, stale_request);
+        let stale_actions = cx.capture_actions(|cx| {
+            cx.action(CreatePollResultAction {
+                request: stale_request,
+                room_id,
+                result: Err("stale network failure".to_owned()),
+            });
+        });
+        let emitted = cx.capture_actions(|cx| {
+            modal.handle_event(cx, &Event::Actions(stale_actions), &mut Scope::empty());
+        });
+        assert!(modal.error_text.is_empty());
+        assert!(
+            !emitted
+                .iter()
+                .any(|a| matches!(a.downcast_ref::<CreatePollModalAction>(), Some(CreatePollModalAction::Close)))
+        );
     }
 
     #[test]

@@ -11,7 +11,7 @@ use ruma::{
     MatrixToUri, MatrixUri, OwnedRoomId, OwnedUserId, RoomVersionId, UserId,
     api::client::room::upgrade_room,
     events::{
-        SyncStateEvent,
+        StateEventType, SyncStateEvent,
         room::{
             member::{MembershipState, RoomMemberEventContent},
             message::RoomMessageEventContent,
@@ -321,6 +321,27 @@ impl RoomSlashCommand {
     }
 }
 
+/// Returns `true` when upgrading from `current` to `target` is strictly newer
+/// (rejecting equal versions and downgrades such as v12 -> v11).
+pub fn is_valid_room_version_upgrade(
+    current: Option<&RoomVersionId>,
+    target: &RoomVersionId,
+) -> bool {
+    let Some(current) = current else {
+        return true;
+    };
+    if current == target {
+        return false;
+    }
+    match (
+        current.as_str().parse::<u32>().ok(),
+        target.as_str().parse::<u32>().ok(),
+    ) {
+        (Some(curr_num), Some(target_num)) => curr_num < target_num,
+        _ => true,
+    }
+}
+
 /// Formats a readable reference of every command in [`SLASH_COMMANDS`].
 pub fn format_help_text() -> String {
     let mut out = String::from("Available slash commands:\n");
@@ -492,6 +513,18 @@ pub async fn execute_room_slash_command_on_room(
             Ok(format!("Unbanned {user_id} from this room."))
         }
         RoomSlashCommand::UpgradeRoom(new_version) => {
+            if let Ok(levels) = room.power_levels().await
+                && !levels.user_can_send_state(room.own_user_id(), StateEventType::RoomTombstone)
+            {
+                return Err("You do not have permission to upgrade this room.".to_owned());
+            }
+            if let Some(current) = room.create_content().map(|c| c.room_version)
+                && !is_valid_room_version_upgrade(Some(&current), &new_version)
+            {
+                return Err(format!(
+                    "Room is already at version {current}; cannot upgrade to version {new_version}."
+                ));
+            }
             let request = upgrade_room::v3::Request::new(
                 room.room_id().to_owned(),
                 new_version.clone(),
@@ -1617,6 +1650,20 @@ mod tests_slash_commands {
             .await
             .unwrap();
             assert!(upgrade_msg.contains("!upgraded:example.org"));
+
+            // Downgrades and same-version upgrades are rejected before sending any request.
+            assert!(is_valid_room_version_upgrade(Some(&RoomVersionId::V10), &RoomVersionId::V11));
+            assert!(is_valid_room_version_upgrade(Some(&RoomVersionId::V11), &RoomVersionId::V12));
+            assert!(!is_valid_room_version_upgrade(Some(&RoomVersionId::V11), &RoomVersionId::V11));
+            assert!(!is_valid_room_version_upgrade(Some(&RoomVersionId::V12), &RoomVersionId::V11));
+            assert!(!is_valid_room_version_upgrade(Some(&RoomVersionId::V12), &RoomVersionId::V12));
+            let downgrade_err = execute_room_slash_command_on_room(
+                &room,
+                RoomSlashCommand::UpgradeRoom(RoomVersionId::V9),
+            )
+            .await
+            .unwrap_err();
+            assert!(downgrade_err.contains("already at version 10"));
 
             execute_room_slash_command_on_room(&room, RoomSlashCommand::ConvertToDm)
                 .await

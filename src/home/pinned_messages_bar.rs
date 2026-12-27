@@ -20,6 +20,7 @@ use crate::{
 
 const PIN_LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_PIN_SNIPPET_CHARS: usize = 120;
+const MAX_CONCURRENT_PIN_FETCHES: usize = 6;
 
 #[inline]
 fn bilingual(en: &'static str, zh: &'static str) -> &'static str {
@@ -208,8 +209,19 @@ pub fn extract_pinned_summary_from_json(
             .as_ref()
             .map(|id| id.localpart().to_owned())
             .unwrap_or_default();
-        let body = value["content"]["body"]
+        let content = &value["content"];
+        let poll_question = content["org.matrix.msc3381.poll.start"]["question"]
+            ["org.matrix.msc1767.text"]
             .as_str()
+            .or_else(|| content["org.matrix.msc3381.poll.start"]["question"]["m.text"].as_str())
+            .or_else(|| content["org.matrix.msc3381.poll.start"]["question"]["body"].as_str())
+            .or_else(|| content["m.poll.start"]["question"]["m.text"].as_str())
+            .or_else(|| content["m.poll.start"]["question"]["org.matrix.msc1767.text"].as_str())
+            .or_else(|| content["m.poll.start"]["question"]["body"].as_str());
+        let body = poll_question
+            .or_else(|| content["body"].as_str())
+            .or_else(|| content["org.matrix.msc1767.text"].as_str())
+            .or_else(|| content["m.text"].as_str())
             .map(summarize_pinned_body)
             .unwrap_or_else(|| bilingual("(Message)", "（消息）").to_owned());
         return PinnedMessageSummary {
@@ -347,43 +359,54 @@ impl PinnedMessagesBar {
                     .ok();
                 let cache_ref = cache.as_ref().map(|(c, _)| c);
                 let room_ref = &room;
-                let fetched = futures_util::future::join_all(pinned_ids.iter().map(|eid| async move {
-                    let event = if let Some(c) = cache_ref {
-                        if let Ok(Some(ev)) = c.find_event(eid).await {
-                            Some(ev)
-                        } else {
-                            room_ref.event(eid, None).await.ok()
-                        }
-                    } else {
-                        room_ref.event(eid, None).await.ok()
-                    };
-                    match event {
-                        Some(ev) => {
-                            if let Ok(AnySyncTimelineEvent::MessageLike(
-                                AnySyncMessageLikeEvent::RoomMessage(
-                                    SyncMessageLikeEvent::Original(msg),
-                                ),
-                            )) = ev.raw().deserialize()
-                            {
-                                PinnedMessageSummary {
-                                    event_id: msg.event_id,
-                                    sender_name: msg.sender.localpart().to_owned(),
-                                    sender_id: Some(msg.sender),
-                                    body: summarize_pinned_body(msg.content.body()),
+                use futures_util::stream::{self, StreamExt};
+                let mut indexed: Vec<(usize, PinnedMessageSummary)> =
+                    stream::iter(pinned_ids.into_iter().enumerate())
+                        .map(|(idx, eid)| async move {
+                            let event = if let Some(c) = cache_ref {
+                                if let Ok(Some(ev)) = c.find_event(&eid).await {
+                                    Some(ev)
+                                } else {
+                                    room_ref.event(&eid, None).await.ok()
                                 }
                             } else {
-                                extract_pinned_summary_from_json(eid.clone(), ev.raw().json().get())
-                            }
-                        }
-                        None => PinnedMessageSummary {
-                            event_id: eid.clone(),
-                            sender_id: None,
-                            sender_name: String::new(),
-                            body: bilingual("Pinned message", "置顶消息").to_owned(),
-                        },
-                    }
-                }))
-                .await;
+                                room_ref.event(&eid, None).await.ok()
+                            };
+                            let summary = match event {
+                                Some(ev) => {
+                                    if let Ok(AnySyncTimelineEvent::MessageLike(
+                                        AnySyncMessageLikeEvent::RoomMessage(
+                                            SyncMessageLikeEvent::Original(msg),
+                                        ),
+                                    )) = ev.raw().deserialize()
+                                    {
+                                        PinnedMessageSummary {
+                                            event_id: msg.event_id,
+                                            sender_name: msg.sender.localpart().to_owned(),
+                                            sender_id: Some(msg.sender),
+                                            body: summarize_pinned_body(msg.content.body()),
+                                        }
+                                    } else {
+                                        extract_pinned_summary_from_json(
+                                            eid.clone(),
+                                            ev.raw().json().get(),
+                                        )
+                                    }
+                                }
+                                None => PinnedMessageSummary {
+                                    event_id: eid.clone(),
+                                    sender_id: None,
+                                    sender_name: String::new(),
+                                    body: bilingual("Pinned message", "置顶消息").to_owned(),
+                                },
+                            };
+                            (idx, summary)
+                        })
+                        .buffer_unordered(MAX_CONCURRENT_PIN_FETCHES)
+                        .collect()
+                        .await;
+                indexed.sort_by_key(|(idx, _)| *idx);
+                let fetched = indexed.into_iter().map(|(_, s)| s).collect();
                 (fetched, can_unpin)
             })
             .await;
@@ -752,7 +775,23 @@ mod tests {
         assert!(clipped.ends_with('…'));
         assert_eq!(clipped.chars().count(), MAX_PIN_SNIPPET_CHARS + 1);
 
-        let fallback = extract_pinned_summary_from_json(ev, "not-json");
+        let fallback = extract_pinned_summary_from_json(ev.clone(), "not-json");
         assert_eq!(fallback.body, "Pinned message");
+
+        // MSC3381 unstable poll start extracts the poll question instead of "(Message)".
+        let unstable_poll = extract_pinned_summary_from_json(
+            ev.clone(),
+            r#"{"sender":"@alice:s","type":"org.matrix.msc3381.poll.start","content":{"org.matrix.msc3381.poll.start":{"question":{"org.matrix.msc1767.text":"Where should we eat?"}},"org.matrix.msc1767.text":"Where should we eat?\n1. Ramen\n2. Tacos"}}"#,
+        );
+        assert_eq!(unstable_poll.sender_name, "alice");
+        assert_eq!(unstable_poll.body, "Where should we eat?");
+
+        // Stable m.poll.start extracts the poll question as well.
+        let stable_poll = extract_pinned_summary_from_json(
+            ev,
+            r#"{"sender":"@bob:s","type":"m.poll.start","content":{"m.poll.start":{"question":{"m.text":"Next release date?"}}}}"#,
+        );
+        assert_eq!(stable_poll.sender_name, "bob");
+        assert_eq!(stable_poll.body, "Next release date?");
     }
 }

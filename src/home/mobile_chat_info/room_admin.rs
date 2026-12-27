@@ -160,7 +160,7 @@ impl RoomJoinRuleOption {
             Self::Invite => 0,
             Self::Knock => 1,
             Self::Public => 2,
-            Self::Other(_) => 0,
+            Self::Other(_) => 3,
         }
     }
 
@@ -170,6 +170,17 @@ impl RoomJoinRuleOption {
             bilingual("Knock (request to join)", "允许敲门申请").to_owned(),
             bilingual("Public", "公开加入").to_owned(),
         ]
+    }
+
+    /// Returns dropdown labels for the current room join rule, appending a 4th preserved
+    /// entry for non-editable Matrix join rules such as `restricted` or `knock_restricted`
+    /// so opening Access & History never maps them to "Invite only".
+    pub fn dropdown_labels_for(&self) -> Vec<String> {
+        let mut labels = Self::dropdown_labels();
+        if let Self::Other(raw) = self {
+            labels.push(format!("{} ({raw})", bilingual("Current", "当前规则")));
+        }
+        labels
     }
 
     pub fn short_label(&self) -> String {
@@ -417,6 +428,39 @@ pub struct KnockRequest {
     pub can_reject: bool,
 }
 
+/// Returns `true` when at least one member other than `viewer` holds administrator-level
+/// power (`Infinite` or `>= ROLE_ADMIN_LEVEL`), used to warn sole admins before self-demotion.
+pub fn has_other_admin(member_roles: &[MemberRoleEntry], viewer: &UserId) -> bool {
+    member_roles.iter().any(|entry| {
+        entry.user_id != viewer
+            && match entry.power_level {
+                ViewerPowerLevel::Infinite => true,
+                ViewerPowerLevel::Int(pl) => pl >= ROLE_ADMIN_LEVEL,
+            }
+    })
+}
+
+fn sort_member_roles(entries: &mut Vec<MemberRoleEntry>) {
+    let mut role_keys: Vec<(u8, i64, String, MemberRoleEntry)> = entries
+        .drain(..)
+        .map(|entry| {
+            let sort_name = entry.display_name.to_lowercase();
+            let (tier, numeric_pl) = match entry.power_level {
+                ViewerPowerLevel::Infinite => (0u8, i64::MAX),
+                ViewerPowerLevel::Int(pl) => (1u8, pl),
+            };
+            (tier, numeric_pl, sort_name, entry)
+        })
+        .collect();
+    role_keys.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.user_id.as_str().cmp(b.3.user_id.as_str()))
+    });
+    entries.extend(role_keys.into_iter().map(|(_, _, _, entry)| entry));
+}
+
 /// Complete room administration snapshot kept alongside `ChatInfoData` and cached for SWR.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoomAdminData {
@@ -445,7 +489,7 @@ impl RoomAdminData {
             .unwrap_or_default();
 
         // Build joined member roles list sorted by power level descending, then name ascending.
-        let mut role_keys: Vec<(u8, i64, String, MemberRoleEntry)> = members
+        let mut member_roles: Vec<MemberRoleEntry> = members
             .iter()
             .filter(|m| !banned.contains(&m.user_id) && !invited.contains(&m.user_id))
             .map(|m| {
@@ -457,31 +501,15 @@ impl RoomAdminData {
                         && can_modify_member_power_level(l, viewer, &m.user_id)
                 });
                 let display_name = m.displayable_name().to_owned();
-                let sort_name = display_name.to_lowercase();
-                let (tier, numeric_pl) = match power_level {
-                    ViewerPowerLevel::Infinite => (0u8, i64::MAX),
-                    ViewerPowerLevel::Int(pl) => (1u8, pl),
-                };
-                (
-                    tier,
-                    numeric_pl,
-                    sort_name,
-                    MemberRoleEntry {
-                        user_id: m.user_id.clone(),
-                        display_name,
-                        power_level,
-                        can_edit,
-                    },
-                )
+                MemberRoleEntry {
+                    user_id: m.user_id.clone(),
+                    display_name,
+                    power_level,
+                    can_edit,
+                }
             })
             .collect();
-        role_keys.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| a.2.cmp(&b.2))
-                .then_with(|| a.3.user_id.as_str().cmp(b.3.user_id.as_str()))
-        });
-        let member_roles = role_keys.into_iter().map(|(_, _, _, entry)| entry).collect();
+        sort_member_roles(&mut member_roles);
 
         let mut knock_requests: Vec<KnockRequest> = knock_members
             .iter()
@@ -504,6 +532,41 @@ impl RoomAdminData {
             member_roles,
             knock_requests,
         }
+    }
+
+    /// Immediately updates `target`'s power level, recomputes viewer capabilities and
+    /// per-member `can_edit` flags, and re-sorts `member_roles` so cached UI state stays
+    /// consistent while background revalidation confirms exact room thresholds.
+    pub fn apply_role_update(&mut self, viewer: &UserId, target: &UserId, new_level: i64) {
+        if let Some(entry) = self.member_roles.iter_mut().find(|r| r.user_id == target) {
+            entry.power_level = ViewerPowerLevel::Int(new_level);
+        }
+        if target == viewer {
+            let prev = self.permissions.viewer_power_level;
+            self.permissions.viewer_power_level = ViewerPowerLevel::Int(new_level);
+            if matches!(prev, ViewerPowerLevel::Int(old) if new_level < old) {
+                if new_level < ROLE_ADMIN_LEVEL {
+                    self.permissions.can_edit_power_levels = false;
+                    self.permissions.can_edit_join_rules = false;
+                    self.permissions.can_edit_history_visibility = false;
+                }
+                if new_level < ROLE_MODERATOR_LEVEL {
+                    self.permissions.can_edit_topic = false;
+                    self.permissions.can_edit_avatar = false;
+                    self.permissions.can_invite = false;
+                    self.permissions.can_kick = false;
+                }
+            }
+        }
+        let viewer_pl = self.permissions.viewer_power_level;
+        let can_edit_pl = self.permissions.can_edit_power_levels;
+        for entry in &mut self.member_roles {
+            entry.can_edit = can_edit_pl
+                && !super::is_hagency_service(&entry.user_id, viewer)
+                && entry.power_level != ViewerPowerLevel::Infinite
+                && (entry.user_id == viewer || viewer_pl.strictly_exceeds(entry.power_level));
+        }
+        sort_member_roles(&mut self.member_roles);
     }
 
     pub fn access_summary(&self) -> String {
@@ -609,6 +672,15 @@ pub fn validate_room_avatar_bytes(
     mime_type.parse::<Mime>().map_err(|e| e.to_string())
 }
 
+/// Reads image dimensions from headers only without decoding full pixel buffers.
+pub fn read_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
 /// Uploads an avatar image via `client.media().upload(...)` and sends `m.room.avatar`.
 pub async fn upload_and_set_room_avatar(
     room: &Room,
@@ -616,9 +688,7 @@ pub async fn upload_and_set_room_avatar(
     bytes: Vec<u8>,
 ) -> Result<OwnedMxcUri, String> {
     let size = bytes.len() as u64;
-    let dims = image::load_from_memory(&bytes)
-        .ok()
-        .map(|img| (img.width(), img.height()));
+    let dims = read_image_dimensions(&bytes);
     let upload = room
         .client()
         .media()
@@ -999,5 +1069,107 @@ mod tests {
             admin_data.history_visibility,
             RoomHistoryVisibilityOption::Joined
         );
+    }
+
+    #[test]
+    fn restricted_and_knock_restricted_join_rules_preserve_fourth_dropdown_entry() {
+        use matrix_sdk::ruma::events::room::join_rules::Restricted;
+
+        let restricted = RoomJoinRuleOption::from_join_rule(Some(&JoinRule::Restricted(
+            Restricted::new(vec![]),
+        )));
+        assert_eq!(restricted, RoomJoinRuleOption::Other("restricted".into()));
+        assert_eq!(restricted.dropdown_index(), 3);
+        let labels = restricted.dropdown_labels_for();
+        assert_eq!(labels.len(), 4);
+        assert!(labels[3].contains("restricted"));
+        assert_eq!(RoomJoinRuleOption::from_dropdown_index(3), None);
+        assert!(restricted.to_state_event_content().is_none());
+
+        let knock_restricted = RoomJoinRuleOption::from_join_rule(Some(
+            &JoinRule::KnockRestricted(Restricted::new(vec![])),
+        ));
+        assert_eq!(
+            knock_restricted,
+            RoomJoinRuleOption::Other("knock_restricted".into())
+        );
+        assert_eq!(knock_restricted.dropdown_index(), 3);
+        let kr_labels = knock_restricted.dropdown_labels_for();
+        assert_eq!(kr_labels.len(), 4);
+        assert!(kr_labels[3].contains("knock_restricted"));
+
+        // Standard join rules keep 3 dropdown items.
+        assert_eq!(RoomJoinRuleOption::Invite.dropdown_labels_for().len(), 3);
+        assert_eq!(RoomJoinRuleOption::Invite.dropdown_index(), 0);
+    }
+
+    #[test]
+    fn apply_role_update_recomputes_permissions_editability_and_order() {
+        let levels = sample_power_levels();
+        let make = |id: &str, name: &str| UserProfile {
+            user_id: OwnedUserId::try_from(id).unwrap(),
+            username: Some(name.into()),
+            avatar_state: crate::shared::avatar::AvatarState::Known(None),
+        };
+        let members = vec![
+            make("@admin:s", "Admin"),
+            make("@mod:s", "Mod"),
+            make("@member:s", "Member"),
+        ];
+        let mut admin_data = RoomAdminData::build(
+            None,
+            Some(JoinRule::Invite),
+            HistoryVisibility::Shared,
+            Some(&levels),
+            user_id!("@admin:s"),
+            &members,
+            &HashSet::new(),
+            &HashSet::new(),
+            &[],
+        );
+        assert!(!has_other_admin(&admin_data.member_roles, user_id!("@admin:s")));
+
+        // Promoting @member:s to 100 makes them non-editable by peer @admin:s and re-sorts above @mod:s.
+        admin_data.apply_role_update(user_id!("@admin:s"), user_id!("@member:s"), 100);
+        assert!(has_other_admin(&admin_data.member_roles, user_id!("@admin:s")));
+        let ids: Vec<_> = admin_data
+            .member_roles
+            .iter()
+            .map(|r| r.user_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["@admin:s", "@member:s", "@mod:s"]);
+        assert!(!admin_data.member_roles[1].can_edit);
+
+        // Self-demoting @admin:s to 0 immediately drops admin capabilities, disables all edits, and re-sorts to bottom.
+        admin_data.apply_role_update(user_id!("@admin:s"), user_id!("@admin:s"), 0);
+        assert_eq!(
+            admin_data.permissions.viewer_power_level,
+            ViewerPowerLevel::Int(0)
+        );
+        assert!(!admin_data.permissions.can_edit_power_levels);
+        assert!(!admin_data.permissions.can_kick);
+        assert!(admin_data.member_roles.iter().all(|r| !r.can_edit));
+        let ids_after: Vec<_> = admin_data
+            .member_roles
+            .iter()
+            .map(|r| r.user_id.as_str())
+            .collect();
+        assert_eq!(ids_after, vec!["@member:s", "@mod:s", "@admin:s"]);
+    }
+
+    #[test]
+    fn read_image_dimensions_reads_png_header_without_full_decode() {
+        // Complete valid 1x1 RGB PNG (IHDR + IDAT + IEND) so `image::ImageReader::into_dimensions`
+        // can parse header metadata cleanly without allocating full decoded image buffers.
+        const TINY_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+            0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00,
+            0x0C, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60, 0x60, 0x60, 0x00,
+            0x00, 0x00, 0x04, 0x00, 0x01, 0xF6, 0x17, 0x38, 0x55, 0x00, 0x00, 0x00,
+            0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        assert_eq!(read_image_dimensions(TINY_PNG), Some((1, 1)));
+        assert_eq!(read_image_dimensions(b"not-an-image"), None);
     }
 }

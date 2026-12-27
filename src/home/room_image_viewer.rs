@@ -49,6 +49,15 @@ pub fn get_image_name_and_filesize(event_tl_item: &EventTimelineItem) -> (String
                     .map_or(0, u64::from);
                 return (name, size);
             }
+            MessageType::Video(video_content) => {
+                let name = video_content.filename().to_string();
+                let size = video_content
+                    .info
+                    .as_ref()
+                    .and_then(|info| info.size)
+                    .map_or(0, u64::from);
+                return (name, size);
+            }
             _ => {}
         }
     }

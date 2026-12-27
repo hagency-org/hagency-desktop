@@ -390,7 +390,8 @@ fn tighten_exported_key_file_permissions(path: &Path) -> Result<()> {
 }
 
 /// Exports all locally known Megolm room keys encrypted with `passphrase` into `path`
-/// and enforces owner-only (`0o600` on Unix) permissions on the output file.
+/// via an atomically replaced, owner-private temporary file so overwritten destinations
+/// never expose a world-readable window on Unix or stay unsealed on Windows.
 pub(super) async fn export_room_keys_to_path(
     client: &Client,
     path: &Path,
@@ -408,9 +409,13 @@ pub(super) async fn export_room_keys_to_path(
         );
     }
 
-    // Pre-create with private permissions before `export_room_keys` writes any bytes,
-    // so the file is never momentarily world-readable.
-    let mut created_fresh = false;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temp_path = parent.join(format!(".hagency-room-keys-{}.tmp", uuid::Uuid::new_v4()));
+
+    // Create and seal the temporary file with owner-only mode/ACL BEFORE writing any key bytes.
     {
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create_new(true);
@@ -428,33 +433,50 @@ pub(super) async fn export_room_keys_to_path(
             };
             options.access_mode(GENERIC_READ.0 | GENERIC_WRITE.0 | WRITE_DAC.0 | WRITE_OWNER.0);
         }
-        match options.open(path) {
-            Ok(file) => {
-                created_fresh = true;
-                if let Err(err) = hagency_store::private::seal_created_file_handle(&file) {
-                    drop(file);
-                    let _ = std::fs::remove_file(path);
-                    return Err(err.into());
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
+        let file = options.open(&temp_path)?;
+        if let Err(err) = hagency_store::private::seal_created_file_handle(&file) {
+            drop(file);
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err.into());
         }
     }
 
-    let result = client
-        .encryption()
-        .export_room_keys(path.to_path_buf(), &passphrase, |_| true)
-        .await;
-    if let Err(error) = result {
-        if created_fresh {
-            let _ = std::fs::remove_file(path);
+    let export_result: Result<()> = async {
+        client
+            .encryption()
+            .export_room_keys(temp_path.clone(), &passphrase, |_| true)
+            .await?;
+        tighten_exported_key_file_permissions(&temp_path)?;
+        #[cfg(any(unix, windows))]
+        {
+            let handle = std::fs::File::open(&temp_path)?;
+            hagency_store::private::check_handle(&handle)?;
         }
-        return Err(error.into());
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            ensure!(
+                !meta.file_type().is_symlink(),
+                "Refusing to export room keys through a symbolic link"
+            );
+            ensure!(
+                meta.is_file(),
+                "Choose a regular file destination for room keys"
+            );
+        }
+        std::fs::rename(&temp_path, path)?;
+        tighten_exported_key_file_permissions(path)?;
+        #[cfg(any(unix, windows))]
+        {
+            let handle = std::fs::File::open(path)?;
+            hagency_store::private::check_handle(&handle)?;
+        }
+        Ok(())
     }
+    .await;
 
-    tighten_exported_key_file_permissions(path)?;
-    Ok(())
+    if export_result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    export_result
 }
 
 async fn recover(client: &Client, key: &str) -> Result<()> {
@@ -951,6 +973,45 @@ mod export_tests {
                     .await
                     .is_err()
             );
+
+            // Overwriting an existing permissive file atomically replaces it with a freshly sealed file.
+            let overwrite_path = dir.path().join("existing-export.txt");
+            std::fs::write(&overwrite_path, "legacy unsealed content").unwrap();
+            #[cfg(unix)]
+            let old_ino = {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                std::fs::set_permissions(&overwrite_path, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                std::fs::metadata(&overwrite_path).unwrap().ino()
+            };
+            export_room_keys_to_path(&client, &overwrite_path, passphrase.clone())
+                .await
+                .expect("overwriting existing export path should succeed");
+            let overwritten_text = std::fs::read_to_string(&overwrite_path).unwrap();
+            assert!(overwritten_text.contains("-----BEGIN MEGOLM SESSION DATA-----"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let meta = std::fs::metadata(&overwrite_path).unwrap();
+                assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+                assert_ne!(
+                    meta.ino(),
+                    old_ino,
+                    "overwrite must atomically replace with a newly sealed temp file"
+                );
+            }
+            #[cfg(any(unix, windows))]
+            {
+                let handle = std::fs::File::open(&overwrite_path).unwrap();
+                hagency_store::private::check_handle(&handle)
+                    .expect("overwritten key export must pass private handle check");
+            }
+            let lingering_temps = std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .count();
+            assert_eq!(lingering_temps, 0, "no temporary export files should remain");
 
             // Symlink targets must be rejected.
             #[cfg(unix)]
