@@ -341,9 +341,13 @@ pub fn call_base_from_room_url(raw_url: &str) -> Option<String> {
     let mut parsed = url::Url::parse(raw_url.trim()).ok()?;
     parsed.set_query(None);
     parsed.set_fragment(None);
-    let trimmed_path = parsed.path().trim_end_matches('/');
-    if let Some(stripped) = trimmed_path.strip_suffix("/room") {
-        parsed.set_path(stripped);
+    let stripped = parsed
+        .path()
+        .trim_end_matches('/')
+        .strip_suffix("/room")
+        .map(str::to_owned);
+    if let Some(stripped) = stripped {
+        parsed.set_path(&stripped);
     }
     call_base_from(Some(parsed.as_str()))
 }
