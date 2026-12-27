@@ -201,12 +201,12 @@ script_mod! {
     }
     mod.widgets.CallWindow = Window {
         caption_bar +: {
-            draw_bg +: {color: #x101722} // theme-content: match Hagency dark video stage canvas
-            caption_label +: {label +: {draw_text +: {color: #x94A3B8}}} // theme-content: video stage caption
+            draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
+            caption_label +: {label +: {draw_text +: {color: mod.widgets.RINX_INK_SECONDARY}}}
         }
         window.inner_size: vec2(1180, 760)
         window.title: #(crate::i18n::tr("Meetings"))
-        pass +: {clear_color: #x101722} // theme-content: match Hagency dark video stage canvas
+        pass +: {clear_color: mod.widgets.RINX_PAGE}
         body +: { meeting_surface := mod.widgets.MeetSurface {} }
     }
     mod.widgets.CallWindowHost = #(CallWindowHost::register_widget(vm)) {}
@@ -453,6 +453,19 @@ impl CallWindowHostRef {
         window.redraw(cx);
         Some(window.widget(cx, ids!(meeting_surface)))
     }
+    // A new CallWindow starts on the lobby canvas. Apply the stage colors
+    // before the first draw, including when promoting an existing lobby.
+    pub(crate) fn use_stage_canvas(&self, cx: &mut Cx) {
+        if let Some(mut window) = self.window_widget() {
+            script_apply_eval!(cx, window, {
+                pass.clear_color: #x101722 // theme-content: match Hagency dark video stage canvas
+                caption_bar.draw_bg.color: #x101722 // theme-content: match Hagency dark video stage canvas
+                caption_bar.caption_label.label.draw_text.color: #x94A3B8 // theme-content: video stage caption
+            });
+            window.redraw(cx);
+        }
+    }
+
     pub(crate) fn open_dialog(&self, cx: &mut Cx) -> Option<WidgetRef> {
         let mut host = self.borrow_mut()?;
         let w = host
@@ -558,6 +571,25 @@ impl CallWindowHostRef {
             h.focused = None;
             cx.widget_tree_mark_dirty(h.uid);
         }
+    }
+}
+
+#[cfg(test)]
+impl CallWindowHostRef {
+    pub(crate) fn assert_canvas(&self, cx: &mut Cx, stage: bool) {
+        let window = self.window_widget().unwrap();
+        let id = window.as_window().window_id().unwrap();
+        // Attach the real render pass without waiting for a draw.
+        window.handle_event(cx, &Event::Signal, &mut Scope::empty());
+        let pass = cx.windows[id].main_pass_id.unwrap();
+        let expected = if stage {
+            0xff101722 // theme-content: match Hagency dark video stage canvas
+        } else {
+            crate::theme::argb(crate::theme::snapshot(cx).page)
+        };
+        assert_eq!(crate::theme::argb(cx.passes[pass].clear_color), expected);
+        assert_eq!(window.widget(cx, ids!(preparation)).visible(), !stage);
+        assert_eq!(window.widget(cx, ids!(stage_container)).visible(), stage);
     }
 }
 

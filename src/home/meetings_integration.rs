@@ -1669,6 +1669,31 @@ impl Coordinator {
         if self.joining_code.as_deref() == action {
             return;
         }
+        // During HTTP admission keep feedback on the initiating surface.
+        // Do not create a native window or change the lobby canvas here.
+        let label = if action.is_some() {
+            tr("Joining meeting…")
+        } else {
+            tr("Join Meeting")
+        };
+        if let Some(dialog) = &self.dialog {
+            let join = dialog.widget(cx, ids!(join_dialog));
+            if action.is_some()
+                && let Some(mut view) = join.borrow_mut::<JoinMeetingDialogView>()
+            {
+                view.set_error(cx, "");
+            }
+            let button = join.button(cx, ids!(submit));
+            button.set_text(cx, label);
+            button.set_enabled(cx, action.is_none());
+        }
+        if let Some(page) = &self.surface
+            && !self.direct_stage
+        {
+            let button = page.button(cx, ids!(lobby.enter));
+            button.set_text(cx, label);
+            button.set_enabled(cx, action.is_none());
+        }
         self.joining_code = action.map(str::to_owned);
         JOINING_CODE.set(
             action
@@ -1690,53 +1715,20 @@ impl Coordinator {
         }
     }
 
-    fn begin_join(&mut self, cx: &mut Cx, ui: &WidgetRef, action: &str) {
-        self.set_busy(cx, ui, Some(action));
-        // Mount once before awaiting HTTP. Open hardware only after admission,
-        // or keep the existing preview devices when joining from the lobby.
-        let page = self.mount_surface(cx, ui);
+    fn enter_stage(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        let Some(page) = &self.surface else { return };
         self.direct_stage = true;
+        if self.desktop {
+            host(ui, cx).use_stage_canvas(cx);
+        }
         page.widget(cx, ids!(preparation)).set_visible(cx, false);
         page.widget(cx, ids!(stage_container)).set_visible(cx, true);
-        self.connecting(
-            cx,
-            Some(tr("Connecting to low-latency encrypted media channel…")),
-        );
+        page.redraw(cx);
     }
 
     fn finish_join(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         self.set_busy(cx, ui, None);
         self.connecting(cx, None);
-    }
-
-    fn restore_after_error(&mut self, cx: &mut Cx, ui: &WidgetRef) {
-        self.finish_join(cx, ui);
-        if !self.direct_stage {
-            return;
-        }
-        self.direct_stage = false;
-        if self.intent.is_some() {
-            // Preserve the pre-join name, PIN field and preview on retry.
-            self.compact(cx, ui, false);
-            return;
-        }
-        self.surface = None;
-        if self.desktop {
-            host(ui, cx).close(cx);
-            if self.dialog.is_some() {
-                let _ = host(ui, cx).open_dialog(cx);
-            }
-        } else {
-            let overlay = ui.view(cx, ids!(meeting_overlay));
-            if let Some(mut v) = overlay.borrow_mut() {
-                v.children.clear();
-                if let Some(dialog) = &self.dialog {
-                    v.children.push((id!(dialogs), dialog.clone()));
-                }
-                cx.widget_tree_mark_dirty(v.widget_uid());
-            }
-            overlay.set_visible(cx, self.dialog.is_some());
-        }
     }
 
     fn open(
@@ -1764,24 +1756,8 @@ impl Coordinator {
         }
         self.entered_passcode = intent.pass.clone();
         self.title = title;
-        self.direct_stage = direct_stage;
-        page.widget(cx, ids!(preparation))
-            .set_visible(cx, !direct_stage);
-        page.widget(cx, ids!(stage_container))
-            .set_visible(cx, direct_stage);
-        page.widget(cx, ids!(pip_container)).set_visible(cx, false);
         if direct_stage {
-            if let Some(info) = &intent.created
-                && let Some(mut stage) = page
-                    .widget(cx, ids!(stage))
-                    .borrow_mut::<MeetingStageView>()
-            {
-                stage.set_meeting(
-                    cx,
-                    clean_meeting(info.clone(), self.entered_passcode.as_deref()),
-                );
-                stage.set_media(cx, intent.microphone, intent.video, false);
-            }
+            self.enter_stage(cx, ui);
         } else {
             configure_lobby(cx, &page, &intent, &self.title);
         }
@@ -2829,7 +2805,7 @@ impl Coordinator {
                     passcode,
                     pwd_token,
                 } => {
-                    self.begin_join(cx, ui, &meeting_code);
+                    self.set_busy(cx, ui, Some(&meeting_code));
                     remember_passcode(&meeting_code, passcode.as_deref());
                     let pass = passcode
                         .filter(|pin| validate_passcode(pin))
@@ -2872,8 +2848,8 @@ impl Coordinator {
                     microphone,
                     camera,
                     share_screen_immediately,
-                } if self.job.is_none() && !self.connected => {
-                    self.begin_join(cx, ui, &meeting_code);
+                } if self.job.is_none() && self.joining_code.is_none() && !self.connected => {
+                    self.set_busy(cx, ui, Some(&meeting_code));
                     self.media.connect_audio = connect_audio;
                     self.entered_passcode = passcode.clone();
                     let service = self.service();
@@ -2916,7 +2892,7 @@ impl Coordinator {
                     use_pmi,
                     with_video,
                 } => {
-                    self.begin_join(cx, ui, "quick");
+                    self.set_busy(cx, ui, Some("quick"));
                     let request = Create::quick(&display_name(), use_pmi, with_video);
                     let service = self.service();
                     self.job = Some(Job::spawn(async move {
@@ -3004,7 +2980,7 @@ impl Coordinator {
                     }
                     self.entered_passcode = intent.pass.clone();
                     self.media.update(cx, microphone, camera, false);
-                    self.begin_join(cx, ui, &intent.code);
+                    self.set_busy(cx, ui, Some(&intent.code));
                     self.media_state(cx);
                     self.job = Some(Job::spawn(async move {
                         join(intent, name)
@@ -3282,7 +3258,6 @@ impl Coordinator {
                     }
                     Ok(Reply::List(base, meetings)) => self.apply_agenda(cx, ui, &base, meetings),
                     Ok(Reply::Joined(join, quick)) => {
-                        self.close_dialog(cx, ui);
                         if let Some(mut intent) = quick {
                             if let Some(info) = intent.created.as_ref() {
                                 self.remember_meeting(info);
@@ -3298,6 +3273,9 @@ impl Coordinator {
                                 .map(|info| info.title.clone())
                                 .unwrap_or_default();
                             self.open(cx, ui, intent, title, true);
+                        } else {
+                            // The admitted lobby already owns the preview devices.
+                            self.enter_stage(cx, ui);
                         }
                         let detail = if matches!(join, JoinMeetingOutcome::Waiting { .. }) {
                             tr("Waiting for the host to admit you")
@@ -3307,7 +3285,12 @@ impl Coordinator {
                         self.connecting(cx, Some(detail));
                         if let JoinMeetingOutcome::Joined { meeting, .. } = &join {
                             self.received_ms = now_unix_ms();
-                            self.meeting = Some(self.joined_meeting(meeting.clone()));
+                            let info = self.joined_meeting(meeting.clone());
+                            if let Some(mut stage) = self.stage(cx).borrow_mut::<MeetingStageView>()
+                            {
+                                stage.set_meeting(cx, info.clone());
+                            }
+                            self.meeting = Some(info);
                             self.clock(cx);
                         }
                         self.secure_signaling = match &join {
@@ -3325,21 +3308,8 @@ impl Coordinator {
                         }
                     }
                     Err(error) => {
-                        self.restore_after_error(cx, ui);
+                        self.finish_join(cx, ui);
                         let failure = ApiFailure::classify(&error);
-                        if self.dialog.is_some() {
-                            let text = match failure {
-                                ApiFailure::Passcode => tr("Incorrect meeting passcode."),
-                                ApiFailure::Unauthorized => tr(
-                                    "Your account authorization expired. Sign in again to continue.",
-                                ),
-                                _ => tr(
-                                    "Meeting unavailable. Check the meeting number and connection.",
-                                ),
-                            };
-                            self.toast(cx, text, PopupKind::Error);
-                            continue;
-                        }
                         if let Some(page) = &self.surface
                             && self.rtc.is_none()
                         {
@@ -3355,16 +3325,16 @@ impl Coordinator {
                                     .set_text(cx, tr("Incorrect meeting passcode."));
                             }
                         }
-                        match failure {
-                            ApiFailure::Passcode => {
-                                notice("Incorrect meeting passcode.", PopupKind::Error)
+                        let text = match failure {
+                            ApiFailure::Passcode => tr("Incorrect meeting passcode."),
+                            ApiFailure::Unauthorized => {
+                                tr("Your account authorization expired. Sign in again to continue.")
                             }
-                            ApiFailure::Unauthorized => notice(
-                                "Your account authorization expired. Sign in again to continue.",
-                                PopupKind::Error,
-                            ),
-                            ApiFailure::Other => failed(),
-                        }
+                            ApiFailure::Other => {
+                                tr("Meeting unavailable. Check the meeting number and connection.")
+                            }
+                        };
+                        self.toast(cx, text, PopupKind::Error);
                     }
                 }
             }
@@ -7208,16 +7178,138 @@ mod tests {
         assert_eq!(card.widget(&cx, ids!(passcode_value)).text(), "012345");
     }
 
+    fn join_test_ui(cx: &mut Cx) -> WidgetRef {
+        cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let v=script_eval!(vm,{mod.widgets.View {call_window_host := mod.widgets.CallWindowHost{} meeting_hub := mod.widgets.MeetingHubView{} invite := mod.widgets.TimelineMeetingCard{}}});
+            WidgetRef::script_from_value(vm,v)
+        })
+    }
+
+    #[tokio::test]
+    async fn missing_timeline_meeting_retries_without_ever_opening_a_window() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let ui = join_test_ui(&mut cx);
+        let windows = host(&ui, &mut cx);
+        let state = AppState::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut c = Coordinator {
+            test_service: Some(format!("http://{}", listener.local_addr().unwrap())),
+            agenda_account: Some((account_session::epoch(), state.logged_in)),
+            ..Default::default()
+        };
+        let code = MeetingCode::from_prefix8("61143578").unwrap();
+        let actions: ActionsBuf = vec![Box::new(MeetUiAction::JoinFromTimelineCard {
+            meeting_code: code.digits().to_owned(),
+            passcode: Some("015678".into()),
+            pwd_token: None,
+        })];
+        for _ in 0..2 {
+            c.actions(&mut cx, &ui, &state, &actions);
+            assert!(JOINING_CODE.with_borrow(|id| id.as_deref() == Some(code.digits())));
+            assert!(c.surface.is_none() && windows.window_widget().is_none());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                join_reply(
+                    &listener,
+                    &code,
+                    "join-guest",
+                    "404 Not Found",
+                    serde_json::json!({"code":"meeting_not_found"}),
+                )
+                .await;
+                (&mut c.job.as_mut().unwrap().task).await.unwrap();
+            })
+            .await
+            .unwrap();
+            c.event(&mut cx, &ui, &state, &Event::Signal);
+            assert!(JOINING_CODE.with_borrow(Option::is_none));
+            assert!(c.job.is_none() && c.joining_code.is_none());
+            assert!(c.surface.is_none() && windows.window_widget().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn lobby_rejects_bad_pin_in_place_and_promotes_same_window_on_success() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let ui = join_test_ui(&mut cx);
+        let windows = host(&ui, &mut cx);
+        let state = AppState::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let code = MeetingCode::from_prefix8("60143578").unwrap();
+        let mut c = Coordinator {
+            agenda_account: Some((account_session::epoch(), state.logged_in)),
+            ..Default::default()
+        };
+        c.open(
+            &mut cx,
+            &ui,
+            Intent {
+                base: format!("http://{}", listener.local_addr().unwrap()),
+                code: code.digits().to_owned(),
+                ..Default::default()
+            },
+            "Quick".into(),
+            false,
+        );
+        let window = windows.window_widget().unwrap().widget_uid();
+        let page = c.surface.clone().unwrap();
+        let actions: ActionsBuf = vec![Box::new(MeetUiAction::Join {
+            microphone: false,
+            camera: false,
+        })];
+        for (pin, accepted) in [("123456", false), ("015678", true)] {
+            page.text_input(&cx, ids!(passcode)).set_text(&mut cx, pin);
+            c.actions(&mut cx, &ui, &state, &actions);
+            windows.assert_canvas(&mut cx, false);
+            assert_eq!(
+                page.widget(&cx, ids!(lobby.enter)).text(),
+                tr("Joining meeting…")
+            );
+            let (status, reply) = if accepted {
+                (
+                    "200 OK",
+                    serde_json::json!({"state":"joined","session_ticket":"ticket","ws_url":"ws://127.0.0.1:1/ws","ice_servers":[],"meeting":agenda_meeting("60143578"),"self_participant":participant("me")}),
+                )
+            } else {
+                (
+                    "403 Forbidden",
+                    serde_json::json!({"code":"invalid_passcode"}),
+                )
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let request = join_reply(&listener, &code, "join-guest", status, reply).await;
+                assert_eq!(request["passcode"], pin);
+                (&mut c.job.as_mut().unwrap().task).await.unwrap();
+            })
+            .await
+            .unwrap();
+            c.event(&mut cx, &ui, &state, &Event::Signal);
+            assert_eq!(windows.window_widget().unwrap().widget_uid(), window);
+            windows.assert_canvas(&mut cx, accepted);
+            assert_eq!(page.widget(&cx, ids!(connecting_layer)).visible(), accepted);
+            assert_eq!(c.direct_stage, accepted);
+            if !accepted {
+                assert!(c.joining_code.is_none());
+                assert_eq!(
+                    page.widget(&cx, ids!(heading)).text(),
+                    tr("Incorrect meeting passcode.")
+                );
+                assert_eq!(
+                    page.widget(&cx, ids!(lobby.enter)).text(),
+                    tr("Join Meeting")
+                );
+            }
+        }
+        c.close(&mut cx, &ui);
+    }
+
     #[tokio::test]
     async fn timeline_card_joins_the_stage_or_reopens_an_empty_pin_lobby_after_403() {
         for reject in [false, true] {
             let mut cx = Cx::new(Box::new(|_, _| {}));
-            let ui = cx.with_vm(|vm| {
-                makepad_widgets::script_mod(vm);
-                crate::app::register_widgets(vm);
-                let v=script_eval!(vm,{mod.widgets.View {call_window_host := mod.widgets.CallWindowHost{} meeting_hub := mod.widgets.MeetingHubView{} invite := mod.widgets.TimelineMeetingCard{}}});
-                WidgetRef::script_from_value(vm,v)
-            });
+            let ui = join_test_ui(&mut cx);
+            let windows = host(&ui, &mut cx);
             let state = AppState::default();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
@@ -7288,24 +7380,17 @@ mod tests {
             sync_live_card(&mut cx, &card, &digits, true);
             assert_eq!(card.widget(&cx, ids!(join)).text(), "正在加入…");
             assert_eq!(hub.widget(&cx, ids!(join_now)).text(), "正在入会…");
-            let stage = c.stage(&cx);
-            assert!(stage.widget(&cx, ids!(connecting_layer)).visible());
-            assert!(
-                !c.surface
-                    .as_ref()
-                    .unwrap()
-                    .widget(&cx, ids!(preparation))
-                    .visible()
-            );
+            assert!(c.surface.is_none() && windows.window_widget().is_none());
             tokio::time::timeout(Duration::from_secs(5), &mut c.job.as_mut().unwrap().task)
                 .await
                 .unwrap()
                 .unwrap();
             mock.await.unwrap();
             c.event(&mut cx, &ui, &state, &Event::Signal);
+            windows.assert_canvas(&mut cx, !reject);
             let page = c.surface.as_ref().unwrap();
-            assert_eq!(page.widget(&cx, ids!(preparation)).visible(), reject);
-            assert_eq!(page.widget(&cx, ids!(stage_container)).visible(), !reject);
+            let stage = c.stage(&cx);
+            assert_eq!(stage.widget(&cx, ids!(connecting_layer)).visible(), !reject);
             assert!(c.media.flags[0] && !c.media.flags[1]);
             if reject {
                 assert!(
@@ -7584,7 +7669,7 @@ mod tests {
         });
         c.actions(&mut cx, &ui, &AppState::default(), &actions);
         assert_eq!(ui.widget(&cx, ids!(meeting_hub.quick)).text(), "正在创建…");
-        assert!(c.stage(&cx).widget(&cx, ids!(connecting_layer)).visible());
+        assert!(c.surface.is_none());
         assert_eq!(c.joining_code.as_deref(), Some("quick"));
         let reply = tokio::time::timeout(Duration::from_secs(5), &mut c.job.as_mut().unwrap().rx)
             .await
@@ -8474,6 +8559,11 @@ mod tests {
         })];
         c.actions(&mut cx, &ui, &state, &actions);
         assert!(!c.media.connect_audio);
+        assert!(host(&ui, &mut cx).window_widget().is_none());
+        assert_eq!(
+            join.widget(&cx, ids!(submit)).text(),
+            tr("Joining meeting…")
+        );
         assert_eq!(c.entered_passcode.as_deref(), Some("916623"));
         tokio::time::timeout(Duration::from_secs(5), &mut c.job.as_mut().unwrap().task)
             .await
@@ -8486,6 +8576,15 @@ mod tests {
             join.widget(&cx, ids!(error_note)).text(),
             tr("Incorrect meeting passcode.")
         );
+        assert!(host(&ui, &mut cx).window_widget().is_none());
+        assert_eq!(join.widget(&cx, ids!(submit)).text(), tr("Join Meeting"));
+        c.actions(&mut cx, &ui, &state, &actions);
+        assert!(c.job.is_some() && c.joining_code.is_some());
+        let cancel: ActionsBuf = vec![Box::new(MeetUiAction::CloseModalDialog)];
+        c.actions(&mut cx, &ui, &state, &cancel);
+        assert!(c.job.is_none() && c.dialog.is_none() && c.joining_code.is_none());
+        assert!(JOINING_CODE.with_borrow(Option::is_none));
+        assert!(host(&ui, &mut cx).window_widget().is_none());
         let actions: ActionsBuf = vec![Box::new(MeetUiAction::ScheduleMeetingRequested)];
         c.actions(&mut cx, &ui, &state, &actions);
         assert!(
