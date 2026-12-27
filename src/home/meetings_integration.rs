@@ -3800,6 +3800,58 @@ enum Prepare {
     RequestPli,
 }
 
+// NAL types 1 and 2 carry the same three unsigned Exp-Golomb fields at
+// the start of the slice header. Read only that prefix, skipping emulation
+// prevention bytes on demand, with the same 16-zero bound as the IDR reader.
+fn parse_delta_pps_id(nal: &[u8]) -> Option<u8> {
+    let (&header, body) = nal.split_first()?;
+    if header & 0x80 != 0 || !matches!(header & 31, 1 | 2) {
+        return None;
+    }
+    let mut bytes = body.iter().copied();
+    let (mut zeros, mut byte, mut bits) = (0, 0u8, 0);
+    let mut bit = || {
+        if bits == 0 {
+            byte = bytes.next()?;
+            if zeros == 2 {
+                if byte < 3 {
+                    return None;
+                }
+                if byte == 3 {
+                    byte = bytes.next()?;
+                    if byte > 3 {
+                        return None;
+                    }
+                }
+                zeros = 0;
+            }
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+            bits = 8;
+        }
+        bits -= 1;
+        Some(u32::from((byte >> bits) & 1))
+    };
+    let mut ue = || {
+        let mut prefix = 0;
+        while bit()? == 0 {
+            prefix += 1;
+            if prefix > 16 {
+                return None;
+            }
+        }
+        let mut value = 1;
+        for _ in 0..prefix {
+            value = (value << 1) | bit()?;
+        }
+        Some(value - 1)
+    };
+    let _first_mb = ue()?;
+    if ue()? > 9 {
+        return None;
+    }
+    u8::try_from(ue()?).ok()
+}
+
 // One chain per source. An ID reused for new bytes cannot resurrect a PPS
 // from a previous generation, even if the old SPS later reappears.
 #[derive(Default)]
@@ -3884,10 +3936,8 @@ impl References {
                     // an already synchronized decoder and cannot change it.
                     let pps = if idr {
                         parse_idr_pps_id(nal)
-                    } else if nal.len() >= 2 && nal[0] & 0x80 == 0 && matches!(nal[0] & 31, 1 | 2) {
-                        self.active.map(|binding| binding.pps)
                     } else {
-                        None
+                        parse_delta_pps_id(nal)
                     };
                     let header = pps.map(|pps| (idr, pps));
                     invalid |= header.is_none() || (slice.is_some() && slice != header);
@@ -4007,7 +4057,7 @@ struct TrackFence {
     dirty_resets: HashSet<DecoderTrack>,
     staged_encoded: VecDeque<DecodeJob>,
     staged_bytes: usize,
-    overflow_pli: HashSet<DecoderTrack>,
+    last_pli: HashMap<DecoderTrack, Instant>,
     staged_frames: VecDeque<DecodedVideoFrame>,
 }
 
@@ -4042,11 +4092,10 @@ impl TrackFence {
 
     fn overflow(&mut self, track: DecoderTrack, bridge: &impl DecoderBridge) {
         self.invalidate(&track);
-        // Coalesce repeated overflows while the worker is stalled. RTC
-        // handles retransmission until a refresh reaches the decoder.
-        if self.overflow_pli.insert(track.clone()) {
-            bridge.request_pli(&track);
-        }
+        // RTC stops retrying on reassembly. This eviction may have lost
+        // that refresh, so request once for the new epoch even mid-cooldown.
+        bridge.request_pli(&track);
+        self.last_pli.insert(track, Instant::now());
     }
 
     fn stage(&mut self, mut job: DecodeJob, bridge: &impl DecoderBridge) {
@@ -4072,7 +4121,7 @@ impl TrackFence {
     fn reset(&mut self, ended: &HashSet<DecoderTrack>, bridge: &impl DecoderBridge) {
         for track in ended {
             self.invalidate(track);
-            self.overflow_pli.remove(track);
+            self.last_pli.remove(track);
         }
         // Snapshot at most the capacity of each bridge mailbox. A hot producer
         // cannot keep the UI here indefinitely, and all pre-reset input is gone.
@@ -4149,13 +4198,20 @@ impl TrackFence {
             state.refs.active = None;
         }
         let mut retired = None;
-        if outcome == Prepare::Decode {
-            self.overflow_pli.remove(&job.track);
-        }
-        if outcome != Prepare::Metadata && state.refs.active.is_none() {
+        if outcome == Prepare::Decode && state.refs.active.is_some() {
+            self.last_pli.remove(&job.track);
+        } else if outcome != Prepare::Metadata {
             retired = state.decoder.take();
-            if !self.overflow_pli.contains(&job.track) {
+            // Coalesce deltas within an epoch, but never permanently suppress
+            // retries if the decoder remains unsynchronized.
+            let now = Instant::now();
+            if self
+                .last_pli
+                .get(&job.track)
+                .is_none_or(|last| now.duration_since(*last) >= Duration::from_millis(250))
+            {
                 bridge.request_pli(&job.track);
+                self.last_pli.insert(job.track.clone(), now);
             }
         }
         cache.push_front((job.track, state));
@@ -5643,7 +5699,11 @@ mod tests {
                 assert!(bridge.requests.borrow().is_empty());
             }
         }
-        assert_eq!(bridge.requests.borrow().as_slice(), &[screen.clone()]);
+        // 320 staged jobs cross the 128-job limit twice.
+        assert_eq!(
+            bridge.requests.borrow().as_slice(),
+            &[screen.clone(), screen.clone()]
+        );
         let mut job = fence.next(&bridge, &mut cache, &mut retired).unwrap();
         assert!(cache.is_empty() && retired.len() == 1);
         assert!(job.epoch > 0 && job.epoch == fence.epoch(&screen));
@@ -5651,7 +5711,7 @@ mod tests {
         let outcome = fresh.refs.prepare(&mut job.annex_b);
         assert_eq!(outcome, Prepare::RequestPli);
         drop(fence.commit(&bridge, &mut cache, job, fresh, outcome, None));
-        assert_eq!(bridge.requests.borrow().len(), 1);
+        assert_eq!(bridge.requests.borrow().len(), 2);
         while fence.next(&bridge, &mut cache, &mut retired).is_some() {}
         assert_eq!(fence.staged_bytes, 0);
 
@@ -5661,7 +5721,7 @@ mod tests {
         let outcome = recovered.refs.prepare(&mut job.annex_b);
         assert_eq!(outcome, Prepare::Decode);
         drop(fence.commit(&bridge, &mut cache, job, recovered, outcome, None));
-        assert!(!fence.overflow_pli.contains(&screen));
+        assert!(!fence.last_pli.contains_key(&screen));
 
         // A full byte budget overflows at two jobs, well below the count limit.
         let mut big = fence.tag(VideoAccessUnit {
@@ -5675,7 +5735,7 @@ mod tests {
         assert_eq!(fence.staged_bytes, MAX_STAGED_BYTES);
         bridge.enqueue(true, 323, &[IDR0]);
         fence.reset(&camera, &bridge);
-        assert_eq!(bridge.requests.borrow().len(), 2);
+        assert_eq!(bridge.requests.borrow().len(), 3);
         assert_eq!(fence.staged_encoded.len(), 1);
         assert!(fence.staged_bytes < MAX_STAGED_BYTES);
         assert_eq!(
@@ -5713,6 +5773,102 @@ mod tests {
         assert!(fence.next(&bridge, &mut cache, &mut retired).is_none());
         assert!(cache.is_empty() && retired.len() == 1);
         assert!(fence.take_frames(&bridge.media).is_empty());
+    }
+
+    #[test]
+    fn evicting_the_staged_refresh_rearms_pli_and_coalesces_following_deltas() {
+        let bridge = TestDecoderBridge::default();
+        let mut fence = TrackFence::default();
+        let camera = HashSet::from([("peer".to_owned(), false)]);
+        let screen = ("peer".to_owned(), true);
+        let delta = &[0x41, 0xe0, 9];
+        // The decoder is paused. Unrelated camera resets move screen AUs
+        // into staging in batches of at most 64.
+        for pts in 0..=128 {
+            bridge.enqueue(true, pts, &[delta]);
+        }
+        for _ in 0..3 {
+            fence.reset(&camera, &bridge);
+        }
+        assert_eq!(bridge.requests.borrow().as_slice(), &[screen.clone()]);
+
+        // RTC has now fulfilled the first PLI, but the refresh is still
+        // behind the fence when the next chain is evicted.
+        bridge.enqueue(true, 129, &[SPS0, PPS0, IDR0]);
+        for pts in 130..256 {
+            bridge.enqueue(true, pts, &[delta]);
+        }
+        fence.reset(&camera, &bridge);
+        fence.reset(&camera, &bridge);
+        assert_eq!(fence.staged_encoded.len(), MAX_STAGED_JOBS);
+        assert_eq!(fence.staged_encoded[1].annex_b, annex(&[SPS0, PPS0, IDR0]));
+        assert_eq!(bridge.requests.borrow().len(), 1);
+        for pts in 256..260 {
+            bridge.enqueue(true, pts, &[delta]);
+        }
+        fence.reset(&camera, &bridge);
+        assert_eq!(fence.epoch(&screen), 2);
+        assert_eq!(fence.staged_encoded.len(), 4);
+
+        let mut cache = DecoderCache::new();
+        let mut retired = Vec::new();
+        let mut drain = |fence: &mut TrackFence| {
+            while let Some(mut job) = fence.next(&bridge, &mut cache, &mut retired) {
+                assert!(job.pts_us >= 256);
+                let mut state = cache.pop_front().unwrap_or_default().1;
+                let outcome = state.refs.prepare(&mut job.annex_b);
+                assert_eq!(outcome, Prepare::RequestPli);
+                drop(fence.commit(&bridge, &mut cache, job, state, outcome, None));
+            }
+        };
+        drain(&mut fence);
+        assert_eq!(
+            bridge.requests.borrow().as_slice(),
+            &[screen.clone(), screen.clone()]
+        );
+        // Advance past the cooldown without sleeping. Continued deltas
+        // must be able to retry even if no further overflow occurs.
+        fence
+            .last_pli
+            .insert(screen, Instant::now() - Duration::from_millis(251));
+        bridge.enqueue(true, 260, &[delta]);
+        bridge.enqueue(true, 261, &[delta]);
+        drain(&mut fence);
+        assert_eq!(bridge.requests.borrow().len(), 3);
+    }
+
+    #[test]
+    fn decoder_validates_each_delta_slice_against_the_active_pps() {
+        let mut refs = References::default();
+        let delta0 = &[0x41, 0xe0, 9];
+        let delta1 = &[0x41, 0xd4, 9];
+        // Both bindings are cached. Only PPS0 is active for these deltas.
+        assert_eq!(
+            refs.prepare(&mut annex(&[SPS1, PPS1, IDR1])),
+            Prepare::Decode
+        );
+        for mut bad in [
+            annex(&[delta1]),
+            annex(&[delta0, delta1]),
+            annex(&[delta1, delta0]),
+            annex(&[delta0, &[0x42, 0xd4, 9]]),
+            annex(&[&[0x41, 0x8b, 0xc0]]),       // slice_type 10
+            annex(&[&[0x41, 0xc0, 0x20, 0x30]]), // PPS 256
+            annex(&[&[0x41, 0xc0]]),             // truncated PPS
+            annex(&[&[0x41, 0, 0, 3, 4]]),       // invalid emulation prevention
+        ] {
+            assert_eq!(
+                refs.prepare(&mut annex(&[SPS0, PPS0, IDR0])),
+                Prepare::Decode
+            );
+            assert_eq!(refs.prepare(&mut annex(&[delta0, delta0])), Prepare::Decode);
+            assert_eq!(refs.prepare(&mut bad), Prepare::RequestPli);
+            assert!(refs.active.is_none());
+        }
+        assert_eq!(refs.prepare(&mut annex(&[IDR1])), Prepare::Decode);
+        assert_eq!(refs.prepare(&mut annex(&[delta1])), Prepare::Decode);
+        assert_eq!(parse_delta_pps_id(&[0x42, 0x8a, 0xc0]), Some(0));
+        assert_eq!(parse_delta_pps_id(&[0x41, 0xc0, 0x20, 0x10]), Some(255));
     }
 
     #[test]
