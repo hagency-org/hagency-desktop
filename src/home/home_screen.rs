@@ -1343,6 +1343,11 @@ impl HomeScreen {
         if has_current_mobile_screen && is_same_screen && self.mobile_chat_info.is_none() {
             return;
         }
+        // Capture any active Chat Info view before `populate_mobile_stack_view` allocates a
+        // dynamic stack slot (which could otherwise reuse `info_id` if not currently visible).
+        let prev_chat_info = self
+            .mobile_chat_info
+            .map(|info_id| stack_navigation.view_by_id(cx, info_id));
         let Some(view_id) = self.populate_mobile_stack_view(cx, &stack_navigation, &sr) else {
             return;
         };
@@ -1350,8 +1355,9 @@ impl HomeScreen {
         // Leaving Chat Info (e.g., opening a thread from RoomThreadsPanel) must clear
         // `mobile_chat_info` and clean up the covered ChatInfo view so Back, profile
         // dismissal, and subsequent Chat Info taps behave normally on the new screen.
-        if let Some(info_id) = self.mobile_chat_info.take() {
-            let info_view = stack_navigation.view_by_id(cx, info_id);
+        if self.mobile_chat_info.take().is_some()
+            && let Some(info_view) = prev_chat_info
+        {
             info_view.mobile_chat_info(cx, ids!(chat_info)).close_picker(cx);
             info_view.mobile_chat_info(cx, ids!(chat_info)).clear();
         }
