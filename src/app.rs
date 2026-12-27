@@ -2299,6 +2299,9 @@ impl App {
     }
 
     fn schedule_startup_hydration_save(&mut self, cx: &mut Cx, allow_async_enrich: bool) {
+        if crate::logout::logout_state_machine::is_logout_in_progress() {
+            return;
+        }
         let Some(user_id) = self.persistence_owner() else {
             return;
         };
@@ -2337,6 +2340,7 @@ impl App {
             ));
         }
         persistence::startup_hydration::clear_runtime_cache();
+        persistence::message_search_index::evict_if_owner_mismatch(None);
         if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(work_review_modal)) {
             self.ui.work_review(cx, ids!(work_review_modal.content)).clear(cx);
             modal.close(cx);
@@ -2377,7 +2381,9 @@ impl App {
             }
         }
         if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(room_history_modal)) {
-            modal.close(cx);
+            self.ui
+                .room_history_panel(cx, ids!(room_history_modal.content))
+                .action(cx, modal, &RoomHistoryAction::Close);
         }
         if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(create_poll_modal)) {
             use crate::home::create_poll_modal::CreatePollModalWidgetRefExt;
@@ -3097,6 +3103,7 @@ impl App {
             self.close_hosted_window(cx, window, true);
         }
         self.persist_runtime_state(cx, "module close");
+        persistence::space_graph::flush_space_graph_writes();
     }
 
     fn apply_ui_zoom(&mut self, cx: &mut Cx, new_zoom: UiZoom) {
@@ -3341,26 +3348,31 @@ impl App {
         if cx.has_global::<RoomsListRef>() {
             cx.get_global::<RoomsListRef>().clone().save_space_graph(&user_id);
         }
-        if reason == "shutdown" {
-            if cx.has_global::<RoomsListRef>() {
-                let rooms_list = cx.get_global::<RoomsListRef>().clone();
-                let client = crate::sliding_sync::get_client();
-                if let Some(snapshot) = persistence::startup_hydration::capture_snapshot_from_ui(
-                    user_id.clone(),
-                    &rooms_list,
-                    self.app_state.selected_room.as_ref(),
-                    client.as_ref(),
-                ) {
-                    if let Err(e) = persistence::startup_hydration::save_snapshot_to_dir(
-                        crate::app_data_dir(),
-                        &snapshot,
+        if matches!(reason, "shutdown" | "module close") {
+            persistence::space_graph::flush_space_graph_writes();
+        }
+        if !crate::logout::logout_state_machine::is_logout_in_progress() {
+            if reason == "shutdown" {
+                if cx.has_global::<RoomsListRef>() {
+                    let rooms_list = cx.get_global::<RoomsListRef>().clone();
+                    let client = crate::sliding_sync::get_client();
+                    if let Some(snapshot) = persistence::startup_hydration::capture_snapshot_from_ui(
+                        user_id.clone(),
+                        &rooms_list,
+                        self.app_state.selected_room.as_ref(),
+                        client.as_ref(),
                     ) {
-                        error!("Failed to save startup hydration snapshot during {reason}. Error: {e}");
+                        if let Err(e) = persistence::startup_hydration::save_snapshot_to_dir(
+                            crate::app_data_dir(),
+                            &snapshot,
+                        ) {
+                            error!("Failed to save startup hydration snapshot during {reason}. Error: {e}");
+                        }
                     }
                 }
+            } else {
+                self.schedule_startup_hydration_save(cx, false);
             }
-        } else {
-            self.schedule_startup_hydration_save(cx, false);
         }
 
         self.app_state.recent_emojis = crate::shared::recent_emojis::save_recent_emojis(cx, &user_id);
@@ -3424,6 +3436,7 @@ impl App {
         }
 
         self.persist_runtime_state(cx, "shutdown");
+        persistence::space_graph::flush_space_graph_writes();
 
         // Drain the owned Agent subprocesses, preserving the signed-in owner's
         // exact native enrollment for a freshly verified restart.

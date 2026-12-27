@@ -207,8 +207,10 @@ struct RawRelatesTo<'a> {
 
 /// Single-pass, zero-`serde_json::Value` event parser.
 ///
-/// Calls `already_seen(&event_id, locked)` before parsing `content` so duplicate
-/// events on incremental sync or EventCache rescans incur near-zero overhead.
+/// Checks `unsigned.redacted_because` before `already_seen(&event_id, locked)`
+/// so an already-indexed event that is later seen with an in-place redaction
+/// still transitions to [`ParsedEvent::RedactedSelf`]. Duplicate non-redacted
+/// events skip `content` parsing for near-zero rescan overhead.
 pub fn parse_raw_event_json(
     raw_json: &str,
     locked: bool,
@@ -216,18 +218,19 @@ pub fn parse_raw_event_json(
 ) -> Option<ParsedEvent> {
     let envelope: RawTimelineEnvelope<'_> = serde_json::from_str(raw_json).ok()?;
     let event_id = OwnedEventId::try_from(envelope.event_id?.as_ref()).ok()?;
+    if envelope
+        .unsigned
+        .as_ref()
+        .and_then(|u| u.redacted_because)
+        .is_some()
+    {
+        return Some(ParsedEvent::RedactedSelf { event_id });
+    }
     if already_seen(&event_id, locked) {
         return None;
     }
     if locked {
         return Some(ParsedEvent::Locked { event_id });
-    }
-    if envelope
-        .unsigned
-        .and_then(|u| u.redacted_because)
-        .is_some()
-    {
-        return Some(ParsedEvent::RedactedSelf { event_id });
     }
     match envelope.event_type.as_deref() {
         Some("m.room.redaction") => {
@@ -563,6 +566,12 @@ impl AccountSearchIndex {
         self.rooms.get(room_id).map_or(0, |b| b.seen.len())
     }
 
+    pub fn is_event_redacted(&self, room_id: &RoomId, event_id: &EventId) -> bool {
+        self.redacted
+            .get(room_id)
+            .is_some_and(|set| set.contains(event_id))
+    }
+
     pub fn is_event_seen(&self, room_id: &RoomId, event_id: &EventId, locked: bool) -> bool {
         let Some(bucket) = self.rooms.get(room_id) else {
             return false;
@@ -612,6 +621,16 @@ impl AccountSearchIndex {
         let Some(parsed) = parsed else {
             return false;
         };
+        if let ParsedEvent::RedactedSelf { ref event_id } = parsed {
+            if self.is_event_redacted(room_id, event_id)
+                && self
+                    .rooms
+                    .get(room_id)
+                    .is_some_and(|b| b.seen.contains(event_id))
+            {
+                return false;
+            }
+        }
         self.apply_parsed_event(room_id, room_name, parsed, names, delta);
         true
     }
@@ -733,10 +752,6 @@ impl AccountSearchIndex {
                     bucket.seen.insert(event_id.clone());
                     bucket.locked_events.remove(&event_id);
                 }
-                let sender_name = names
-                    .get(&sender)
-                    .cloned()
-                    .unwrap_or_else(|| sender.to_string());
                 let is_edit_redacted = self
                     .redacted
                     .get(room_id)
@@ -745,8 +760,12 @@ impl AccountSearchIndex {
                     .redacted
                     .get(room_id)
                     .is_some_and(|set| set.contains(&target));
-                if let Some(delta) = delta.as_deref_mut() {
-                    if !is_edit_redacted && !is_target_redacted {
+                if !is_edit_redacted && !is_target_redacted {
+                    if let Some(delta) = delta.as_deref_mut() {
+                        let sender_name = names
+                            .get(&sender)
+                            .cloned()
+                            .unwrap_or_else(|| sender.to_string());
                         if let Ok(content_json) = serde_json::to_string(&content) {
                             delta.records.push(PersistedRecord::Edit {
                                 room_id: room_id.clone(),
@@ -759,19 +778,19 @@ impl AccountSearchIndex {
                             });
                         }
                     }
-                }
-                let edit = StoredEdit {
-                    id: event_id,
-                    sender,
-                    timestamp,
-                    content,
-                };
-                self.edits
-                    .entry((room_id.clone(), target.clone()))
-                    .or_default()
-                    .push(edit);
-                if let Some(&doc_id) = self.doc_by_key.get(&(room_id.clone(), target)) {
-                    self.recompute_effective(doc_id, delta.as_deref_mut());
+                    let edit = StoredEdit {
+                        id: event_id,
+                        sender,
+                        timestamp,
+                        content,
+                    };
+                    self.edits
+                        .entry((room_id.clone(), target.clone()))
+                        .or_default()
+                        .push(edit);
+                    if let Some(&doc_id) = self.doc_by_key.get(&(room_id.clone(), target)) {
+                        self.recompute_effective(doc_id, delta.as_deref_mut());
+                    }
                 }
             }
         }
@@ -843,20 +862,35 @@ impl AccountSearchIndex {
                 .push((room_id.clone(), target.clone()));
         }
 
+        // Remove any child edits targeting this redacted message and schedule
+        // their physical erasure from SQLite so edited text cannot survive.
+        if let Some(child_edits) = self.edits.remove(&(room_id.clone(), target.clone())) {
+            let room_redacted = self.redacted.entry(room_id.clone()).or_default();
+            for edit in child_edits {
+                room_redacted.insert(edit.id.clone());
+                if let Some(delta) = delta.as_deref_mut() {
+                    delta.redacted_targets.push((room_id.clone(), edit.id));
+                }
+            }
+        }
+
         // Case 1: target is an original message.
         if let Some(&doc_id) = self.doc_by_key.get(&(room_id.clone(), target.clone())) {
             self.recompute_effective(doc_id, delta.as_deref_mut());
             return;
         }
 
-        // Case 2: target may be an edit event; find affected parent message(s) and revert/recompute.
-        let affected: Vec<OwnedEventId> = self
-            .edits
-            .iter()
-            .filter_map(|((r, parent), edits)| {
-                (r == room_id && edits.iter().any(|e| &e.id == target)).then(|| parent.clone())
-            })
-            .collect();
+        // Case 2: target may be an edit event; drop it from RAM and revert/recompute parent(s).
+        let mut affected: Vec<OwnedEventId> = Vec::new();
+        for ((r, parent), edits) in &mut self.edits {
+            if r == room_id {
+                let before = edits.len();
+                edits.retain(|e| &e.id != target);
+                if edits.len() != before {
+                    affected.push(parent.clone());
+                }
+            }
+        }
         for parent in affected {
             if let Some(&doc_id) = self.doc_by_key.get(&(room_id.clone(), parent)) {
                 self.recompute_effective(doc_id, delta.as_deref_mut());
@@ -876,6 +910,9 @@ impl AccountSearchIndex {
         if is_redacted {
             let doc = &mut self.docs[doc_id as usize];
             doc.redacted = true;
+            doc.original_content = MessageType::text_plain(String::new());
+            doc.effective_content = MessageType::text_plain(String::new());
+            doc.effective_kind = MessageKind::Other;
             doc.haystack_lower.clear();
             if let Some(delta) = delta {
                 delta.redacted_targets.push((room_id, event_id));
@@ -1358,6 +1395,7 @@ impl EncryptedSearchDb {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA secure_delete = ON;
              PRAGMA temp_store = MEMORY;
              PRAGMA foreign_keys = OFF;",
         )?;
@@ -1484,6 +1522,11 @@ impl EncryptedSearchDb {
             return Ok(());
         }
         let now = now_unix_ms();
+        let redacted_set: FxHashSet<(&RoomId, &EventId)> = delta
+            .redacted_targets
+            .iter()
+            .map(|(room_id, event_id)| (&**room_id, &**event_id))
+            .collect();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1499,12 +1542,45 @@ impl EncryptedSearchDb {
             }
         }
 
+        // Physical erasure of redacted message & child-edit ciphertext and blinded FTS tokens.
+        // Run before inserting fresh records so `PersistedRecord::RedactedSelf` tombstones
+        // written in the same delta are preserved while stale ciphertext is erased.
+        if !redacted_set.is_empty() {
+            let mut del_record = tx.prepare_cached(
+                "DELETE FROM records WHERE room_hash = ?1 AND event_hash = ?2",
+            )?;
+            let mut del_fts = if self.has_fts5 {
+                Some(tx.prepare_cached(
+                    "DELETE FROM blinded_fts WHERE room_hex = ?1 AND event_hex = ?2",
+                )?)
+            } else {
+                None
+            };
+            for (room_id, target_id) in &redacted_set {
+                let room_hash = self.cipher.hash_key("rooms", room_id.as_str().as_bytes());
+                let event_hash = self.cipher.hash_key("events", target_id.as_str().as_bytes());
+                del_record.execute(params![room_hash.as_slice(), event_hash.as_slice()])?;
+                if let Some(del_fts) = del_fts.as_mut() {
+                    let room_hex = hex_encode(&room_hash);
+                    let event_hex = hex_encode(&event_hash);
+                    del_fts.execute(params![room_hex, event_hex])?;
+                }
+            }
+        }
+
         if !delta.records.is_empty() {
             let mut stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO records (room_hash, event_hash, kind, ts, payload)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
             for record in &delta.records {
+                let is_tombstone = matches!(
+                    record,
+                    PersistedRecord::Redaction { .. } | PersistedRecord::RedactedSelf { .. }
+                );
+                if !is_tombstone && redacted_set.contains(&(record.room_id(), record.event_id())) {
+                    continue;
+                }
                 let room_hash = self
                     .cipher
                     .hash_key("rooms", record.room_id().as_str().as_bytes());
@@ -1522,26 +1598,6 @@ impl EncryptedSearchDb {
             }
         }
 
-        // Physical erasure of redacted message ciphertext & blinded FTS tokens.
-        if !delta.redacted_targets.is_empty() {
-            let mut del_record = tx.prepare_cached(
-                "DELETE FROM records WHERE room_hash = ?1 AND event_hash = ?2",
-            )?;
-            for (room_id, target_id) in &delta.redacted_targets {
-                let room_hash = self.cipher.hash_key("rooms", room_id.as_str().as_bytes());
-                let event_hash = self.cipher.hash_key("events", target_id.as_str().as_bytes());
-                del_record.execute(params![room_hash.as_slice(), event_hash.as_slice()])?;
-                if self.has_fts5 {
-                    let room_hex = hex_encode(&room_hash);
-                    let event_hex = hex_encode(&event_hash);
-                    tx.execute(
-                        "DELETE FROM blinded_fts WHERE room_hex = ?1 AND event_hex = ?2",
-                        params![room_hex, event_hex],
-                    )?;
-                }
-            }
-        }
-
         if self.has_fts5 && !delta.fts_updates.is_empty() {
             let mut del_fts = tx.prepare_cached(
                 "DELETE FROM blinded_fts WHERE room_hex = ?1 AND event_hex = ?2",
@@ -1550,6 +1606,9 @@ impl EncryptedSearchDb {
                 "INSERT INTO blinded_fts (room_hex, event_hex, tokens) VALUES (?1, ?2, ?3)",
             )?;
             for (room_id, event_id, haystack_lower) in &delta.fts_updates {
+                if redacted_set.contains(&(&**room_id, &**event_id)) {
+                    continue;
+                }
                 let room_hash = self.cipher.hash_key("rooms", room_id.as_str().as_bytes());
                 let event_hash = self.cipher.hash_key("events", event_id.as_str().as_bytes());
                 let room_hex = hex_encode(&room_hash);
@@ -1821,16 +1880,25 @@ impl AccountSearchSession {
                         "Could not open encrypted message search DB for {}: {err}",
                         self.owner
                     );
-                    self.hydrated.store(true, Ordering::Release);
                     return false;
                 }
             }
         }
-        let loaded = if let Some(db) = db_guard.as_ref() {
+        let Some(db) = db_guard.as_ref() else {
+            return false;
+        };
+        let loaded = {
             let mut idx = self.index.write().unwrap_or_else(|e| e.into_inner());
-            db.hydrate_into(&mut idx).unwrap_or(0)
-        } else {
-            0
+            match db.hydrate_into(&mut idx) {
+                Ok(count) => count,
+                Err(err) => {
+                    makepad_widgets::warning!(
+                        "Could not hydrate encrypted message search DB for {}: {err}",
+                        self.owner
+                    );
+                    return false;
+                }
+            }
         };
         self.hydrated.store(true, Ordering::Release);
         loaded > 0
@@ -2451,5 +2519,312 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id.as_str(), "$msg_777");
         assert_eq!(hits[0].room_id, rooms[777 % rooms.len()]);
+    }
+
+    #[test]
+    fn same_batch_message_and_redaction_erases_fts_and_preserves_redacted_self_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("same_batch.sqlite3");
+        let user = owned_user_id!("@alice:example.org");
+        let key = derive_account_index_key(&[0x33u8; 32], &user);
+        let room = owned_room_id!("!batch:example.org");
+        let names = BTreeMap::new();
+
+        {
+            let mut db = EncryptedSearchDb::open_at(&db_path, &user, &key).unwrap();
+            let secure_delete: i64 = db
+                .conn
+                .pragma_query_value(None, "secure_delete", |r| r.get(0))
+                .unwrap();
+            assert_eq!(secure_delete, 1, "PRAGMA secure_delete must be ON");
+
+            let mut index = AccountSearchIndex::new();
+            let mut delta = PersistDelta::default();
+            index.insert_raw_json(
+                &room,
+                "Batch Room",
+                &make_text_json("$m1", "@alice:example.org", "SAME_BATCH_SECRET_ALPHA", 100),
+                false,
+                &names,
+                Some(&mut delta),
+            );
+            index.insert_raw_json(
+                &room,
+                "Batch Room",
+                &make_redaction_json("$r1", "$m1", true),
+                false,
+                &names,
+                Some(&mut delta),
+            );
+            let self_redacted = serde_json::json!({
+                "type": "m.room.message",
+                "event_id": "$self_red",
+                "sender": "@alice:example.org",
+                "origin_server_ts": 105,
+                "content": {},
+                "unsigned": { "redacted_because": { "event_id": "$r_self" } }
+            })
+            .to_string();
+            index.insert_raw_json(
+                &room,
+                "Batch Room",
+                &self_redacted,
+                false,
+                &names,
+                Some(&mut delta),
+            );
+            db.persist_delta(&delta).unwrap();
+
+            // Redacted message must NEVER be re-inserted into blinded_fts in the same delta.
+            assert!(
+                db.query_blinded_fts("same_batch_secret_alpha", None)
+                    .unwrap()
+                    .is_empty()
+            );
+            let msg_rows: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM records WHERE kind = ?1",
+                    [RECORD_KIND_MESSAGE],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(msg_rows, 0);
+            let tombstone_rows: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM records WHERE kind = ?1",
+                    [RECORD_KIND_REDACTED_SELF],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(tombstone_rows, 1);
+            db.checkpoint().unwrap();
+        }
+
+        // Reopen and hydrate: redacted message stays gone and RedactedSelf tombstone survived.
+        let db = EncryptedSearchDb::open_at(&db_path, &user, &key).unwrap();
+        let mut restored = AccountSearchIndex::new();
+        db.hydrate_into(&mut restored).unwrap();
+        assert!(
+            restored
+                .search(
+                    SearchScope::AllRooms,
+                    None,
+                    "same_batch_secret_alpha",
+                    HistoryFilter::Messages,
+                    |_| None,
+                )
+                .is_empty()
+        );
+        assert!(restored.is_event_redacted(&room, &OwnedEventId::try_from("$self_red").unwrap()));
+    }
+
+    #[test]
+    fn redacting_edited_message_erases_child_edits_from_ram_and_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("child_edits.sqlite3");
+        let user = owned_user_id!("@alice:example.org");
+        let key = derive_account_index_key(&[0x55u8; 32], &user);
+        let room = owned_room_id!("!edits:example.org");
+        let names = BTreeMap::new();
+
+        {
+            let mut db = EncryptedSearchDb::open_at(&db_path, &user, &key).unwrap();
+            let mut index = AccountSearchIndex::new();
+
+            let mut delta1 = PersistDelta::default();
+            index.insert_raw_json(
+                &room,
+                "Edits Room",
+                &make_text_json("$parent", "@alice:example.org", "ORIGINAL_SECRET_111", 100),
+                false,
+                &names,
+                Some(&mut delta1),
+            );
+            index.insert_raw_json(
+                &room,
+                "Edits Room",
+                &make_edit_json("$edit_child", "$parent", "@alice:example.org", "EDITED_SECRET_222", 150),
+                false,
+                &names,
+                Some(&mut delta1),
+            );
+            db.persist_delta(&delta1).unwrap();
+            assert_eq!(db.query_blinded_fts("edited_secret_222", None).unwrap().len(), 1);
+
+            let mut delta2 = PersistDelta::default();
+            index.insert_raw_json(
+                &room,
+                "Edits Room",
+                &make_redaction_json("$r_parent", "$parent", true),
+                false,
+                &names,
+                Some(&mut delta2),
+            );
+            db.persist_delta(&delta2).unwrap();
+
+            // Verify RAM erasure of parent content and child edits.
+            assert!(index.edits.is_empty());
+            let doc_id = index.doc_by_key[&(room.clone(), OwnedEventId::try_from("$parent").unwrap())];
+            let doc = &index.docs[doc_id as usize];
+            assert!(doc.redacted);
+            assert!(doc.original_content.body().is_empty());
+            assert!(doc.effective_content.body().is_empty());
+            assert!(doc.haystack_lower.is_empty());
+
+            // Verify SQLite erasure of both parent message and child edit ciphertext + FTS.
+            assert!(db.query_blinded_fts("original_secret_111", None).unwrap().is_empty());
+            assert!(db.query_blinded_fts("edited_secret_222", None).unwrap().is_empty());
+            let remaining_content_rows: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM records WHERE kind IN (?1, ?2)",
+                    params![RECORD_KIND_MESSAGE, RECORD_KIND_EDIT],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(remaining_content_rows, 0);
+            db.checkpoint().unwrap();
+        }
+
+        let raw = std::fs::read(&db_path).unwrap();
+        assert!(!raw.windows(b"ORIGINAL_SECRET_111".len()).any(|w| w == b"ORIGINAL_SECRET_111"));
+        assert!(!raw.windows(b"EDITED_SECRET_222".len()).any(|w| w == b"EDITED_SECRET_222"));
+
+        let db = EncryptedSearchDb::open_at(&db_path, &user, &key).unwrap();
+        let mut restored = AccountSearchIndex::new();
+        db.hydrate_into(&mut restored).unwrap();
+        assert!(
+            restored
+                .search(SearchScope::AllRooms, None, "edited_secret_222", HistoryFilter::Messages, |_| None)
+                .is_empty()
+        );
+        assert!(
+            restored
+                .search(SearchScope::AllRooms, None, "original_secret_111", HistoryFilter::Messages, |_| None)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn in_place_redacted_self_on_already_indexed_event_erases_ram_and_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("inplace.sqlite3");
+        let user = owned_user_id!("@alice:example.org");
+        let key = derive_account_index_key(&[0x77u8; 32], &user);
+        let room = owned_room_id!("!inplace:example.org");
+        let names = BTreeMap::new();
+
+        let mut db = EncryptedSearchDb::open_at(&db_path, &user, &key).unwrap();
+        let mut index = AccountSearchIndex::new();
+
+        let mut delta1 = PersistDelta::default();
+        assert!(index.insert_raw_json(
+            &room,
+            "InPlace Room",
+            &make_text_json("$m_inplace", "@alice:example.org", "INPLACE_SECRET_999", 100),
+            false,
+            &names,
+            Some(&mut delta1),
+        ));
+        assert!(index.insert_raw_json(
+            &room,
+            "InPlace Room",
+            &make_edit_json("$e_inplace", "$m_inplace", "@alice:example.org", "INPLACE_EDIT_888", 120),
+            false,
+            &names,
+            Some(&mut delta1),
+        ));
+        db.persist_delta(&delta1).unwrap();
+        assert_eq!(
+            index
+                .search(SearchScope::AllRooms, None, "inplace_edit_888", HistoryFilter::Messages, |_| None)
+                .len(),
+            1
+        );
+        assert_eq!(db.query_blinded_fts("inplace_edit_888", None).unwrap().len(), 1);
+
+        // Same event_id arrives again later with unsigned.redacted_because populated.
+        let redacted_in_place = serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$m_inplace",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 100,
+            "content": {},
+            "unsigned": {
+                "redacted_because": {
+                    "type": "m.room.redaction",
+                    "event_id": "$r_because",
+                    "redacts": "$m_inplace"
+                }
+            }
+        })
+        .to_string();
+        let mut delta2 = PersistDelta::default();
+        assert!(index.insert_raw_json(
+            &room,
+            "InPlace Room",
+            &redacted_in_place,
+            false,
+            &names,
+            Some(&mut delta2),
+        ));
+        db.persist_delta(&delta2).unwrap();
+
+        // RAM and SQLite are erased, while the RedactedSelf tombstone is persisted.
+        assert!(
+            index
+                .search(SearchScope::AllRooms, None, "inplace_edit_888", HistoryFilter::Messages, |_| None)
+                .is_empty()
+        );
+        assert!(index.edits.is_empty());
+        let doc_id = index.doc_by_key[&(room.clone(), OwnedEventId::try_from("$m_inplace").unwrap())];
+        let doc = &index.docs[doc_id as usize];
+        assert!(doc.redacted);
+        assert!(doc.original_content.body().is_empty());
+        assert!(doc.effective_content.body().is_empty());
+        assert!(db.query_blinded_fts("inplace_secret_999", None).unwrap().is_empty());
+        assert!(db.query_blinded_fts("inplace_edit_888", None).unwrap().is_empty());
+        let content_rows: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM records WHERE kind IN (?1, ?2)",
+                params![RECORD_KIND_MESSAGE, RECORD_KIND_EDIT],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(content_rows, 0);
+        let tombstone_rows: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM records WHERE kind = ?1",
+                [RECORD_KIND_REDACTED_SELF],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tombstone_rows, 1);
+
+        // Rescanning the already-redacted event again is a no-op.
+        let mut delta3 = PersistDelta::default();
+        assert!(!index.insert_raw_json(
+            &room,
+            "InPlace Room",
+            &redacted_in_place,
+            false,
+            &names,
+            Some(&mut delta3),
+        ));
+        assert!(delta3.is_empty());
+
+        // Hydrating into a fresh index keeps the event redacted and unsearchable.
+        let mut restored = AccountSearchIndex::new();
+        db.hydrate_into(&mut restored).unwrap();
+        assert!(restored.is_event_redacted(&room, &OwnedEventId::try_from("$m_inplace").unwrap()));
+        assert!(
+            restored
+                .search(SearchScope::AllRooms, None, "inplace", HistoryFilter::Messages, |_| None)
+                .is_empty()
+        );
     }
 }
