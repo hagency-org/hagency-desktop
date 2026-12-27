@@ -192,10 +192,16 @@ const OPTIONS: [LiveId; ::hagency::agent_questions::MAX_CARD_OPTIONS] = [
 
 /// Blocks are instantiated only for a visible card, not under every chat
 /// message. A recycled block keeps its text input and keyboard focus.
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct AgentQuestionBlock {
     #[deref] view: View,
     #[rust] data: Option<(String, QuestionRow, bool)>,
+}
+
+impl ScriptHook for AgentQuestionBlock {
+    fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
+        self.data = None;
+    }
 }
 #[derive(Clone, Debug)]
 struct QuestionDraftChanged(String);
@@ -256,11 +262,18 @@ impl AgentQuestionBlock {
 }
 
 /// A card for one native question request and its final Send action.
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct AgentQuestionCard {
     #[deref] view: View,
     #[rust] card_id: Option<String>,
     #[rust] content: Option<QuestionView>,
+}
+
+impl ScriptHook for AgentQuestionCard {
+    fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
+        self.card_id = None;
+        self.content = None;
+    }
 }
 
 impl Widget for AgentQuestionCard {

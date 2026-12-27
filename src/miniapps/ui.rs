@@ -3514,6 +3514,23 @@ impl MiniAppsPanelRef {
     pub(super) fn parked_for_reopen(&self) -> bool {
         self.borrow().is_some_and(|panel| panel.parked.as_ref().is_some_and(ParkedPanel::current))
     }
+
+    /// Whether this closed panel still owns a parked isolate or active reclaim
+    /// timer and therefore needs `Event::Timer` / `Event::Signal` delivery even
+    /// when its enclosing overlay modal is closed.
+    pub fn needs_background_events(&self) -> bool {
+        self.borrow()
+            .is_some_and(|inner| inner.parked.is_some() || !inner.parked_reclaim_timer.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_parked_reclaim_timer_for_test(&self, cx: &mut Cx) -> Timer {
+        let timer = cx.start_timeout(60.0);
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.parked_reclaim_timer = timer;
+        }
+        timer
+    }
     /// Whether the panel is open: closing it stops its app and revokes its lease.
     pub fn is_open(&self) -> bool {
         self.borrow().is_some_and(|inner| inner.open)

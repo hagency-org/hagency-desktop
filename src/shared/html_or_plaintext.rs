@@ -987,6 +987,10 @@ pub struct HtmlOrPlaintext {
     #[live] selectable: bool,
     #[rust] mouse_selection: Option<MessageSelection>,
     #[rust] scanned_doc: std::rc::Weak<makepad_html::HtmlDoc>,
+    /// `chat_mermaid::raster_generation()` captured while this widget has an
+    /// unpromoted Mermaid block rasterizing off-thread; triggers a redraw once
+    /// `Event::Signal` arrives after the worker finishes.
+    #[rust] pending_mermaid_gen: Option<u64>,
 }
 
 impl ScriptHook for HtmlOrPlaintext {
@@ -1007,6 +1011,13 @@ struct MessageSelection {
 
 impl Widget for HtmlOrPlaintext {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if matches!(event, Event::Signal)
+            && let Some(since_gen) = self.pending_mermaid_gen
+            && super::chat_mermaid::raster_generation() != since_gen
+        {
+            self.pending_mermaid_gen = None;
+            self.redraw(cx);
+        }
         let claim_before = event.pointer_claimed_area();
         if let Event::MouseUp(e) = event {
             if e.button.is_primary() {
@@ -1086,10 +1097,18 @@ impl Widget for HtmlOrPlaintext {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         if self.html_view_visible(cx) {
             if let Some(mut html) = self.html(cx, ids!(html_view.html)).borrow_mut() {
-                if super::chat_mermaid::promote_once(&mut self.scanned_doc, &mut html.doc).is_some_and(|n| n > 0) {
+                let gen_before = super::chat_mermaid::raster_generation();
+                if super::chat_mermaid::promote_once(&mut self.scanned_doc, &mut html.doc)
+                    .is_some_and(|n| n > 0)
+                {
                     html.text_flow.clear_items();
                 }
+                self.pending_mermaid_gen = (self.scanned_doc.as_ptr()
+                    != std::rc::Rc::as_ptr(&html.doc))
+                .then_some(gen_before);
             }
+        } else {
+            self.pending_mermaid_gen = None;
         }
         // Keep all existing per-message font overrides, including mobile bubble
         // size and notice italics, in sync with the selectable plain-text draw.
@@ -1141,6 +1160,7 @@ impl HtmlOrPlaintext {
     pub fn reset_for_recycle(&mut self, cx: &mut Cx) {
         self.mouse_selection = None;
         self.scanned_doc = std::rc::Weak::new();
+        self.pending_mermaid_gen = None;
 
         let pt_label = self.label(cx, ids!(plaintext_view.pt_label));
         pt_label.set_text(cx, "");
@@ -1179,6 +1199,7 @@ impl HtmlOrPlaintext {
             self.clear_selection(cx);
             if was_html {
                 self.scanned_doc = std::rc::Weak::new();
+                self.pending_mermaid_gen = None;
                 let html = self.html(cx, ids!(html_view.html));
                 if let Some(mut inner) = html.borrow_mut() {
                     inner.text_flow.clear_selection();
@@ -1213,6 +1234,7 @@ impl HtmlOrPlaintext {
         if was_plaintext || body_changed {
             self.clear_selection(cx);
             self.scanned_doc = std::rc::Weak::new();
+            self.pending_mermaid_gen = None;
         }
         if let Some(mut inner) = html.borrow_mut() {
             inner.text_flow.selectable = self.selectable;
@@ -1530,6 +1552,98 @@ mod tests {
             "HTML <ul><li> height leaked whitespace after in-place reuse: baseline={:?}, after_inplace={:?}",
             baseline_rect,
             after_inplace_rect
+        );
+    }
+
+    #[test]
+    fn mermaid_async_completion_signal_triggers_redraw_and_promotion() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let widget = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, {
+                mod.widgets.HtmlOrPlaintext { selectable: true }
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let draw_widget = |cx: &mut Cx, widget: &WidgetRef| {
+            let size = dvec2(420.0, 800.0);
+            cx.redraw_all();
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, size);
+            let mut list = DrawList2d::new(cx);
+            let event = std::mem::take(&mut cx.new_draw_event);
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_down());
+            widget.draw_walk_all(
+                &mut cx2d,
+                &mut Scope::empty(),
+                Walk::new(Size::Fixed(420.0), Size::fit()),
+            );
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        };
+
+        let html_body = "<pre><code class=\"language-mermaid\">flowchart LR\n  SignalStart[Pending] --&gt; SignalDone[Promoted]\n</code></pre>";
+        widget.as_html_or_plaintext().show_html(&mut cx, html_body);
+        draw_widget(&mut cx, &widget);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut signal_triggered_redraw = false;
+        loop {
+            let Some(since_gen) = widget
+                .borrow::<HtmlOrPlaintext>()
+                .unwrap()
+                .pending_mermaid_gen
+            else {
+                break;
+            };
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async Mermaid raster worker"
+            );
+            if super::super::chat_mermaid::raster_generation() == since_gen {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            }
+            cx.new_draw_event = DrawEvent::default();
+            widget.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
+            assert!(
+                cx.new_draw_event.will_redraw(),
+                "Event::Signal after async Mermaid raster must schedule redraw"
+            );
+            assert!(
+                widget
+                    .borrow::<HtmlOrPlaintext>()
+                    .unwrap()
+                    .pending_mermaid_gen
+                    .is_none()
+            );
+            signal_triggered_redraw = true;
+            draw_widget(&mut cx, &widget);
+        }
+        assert!(
+            signal_triggered_redraw,
+            "cold Mermaid diagram must trigger redraw via Event::Signal"
+        );
+
+        let html = widget.html(&cx, ids!(html_view.html));
+        assert!(
+            !super::super::chat_mermaid::has_mermaid_block(&html.borrow().unwrap().doc),
+            "Mermaid block must be promoted after Signal-driven redraw"
+        );
+        assert!(
+            widget
+                .borrow::<HtmlOrPlaintext>()
+                .unwrap()
+                .pending_mermaid_gen
+                .is_none()
         );
     }
 }

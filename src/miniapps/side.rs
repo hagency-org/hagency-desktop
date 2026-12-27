@@ -535,8 +535,15 @@ impl ScriptHook for MiniAppsSideRegion {
 
 impl Widget for MiniAppsSideRegion {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        if self.parked.as_ref().is_some_and(|surface| !surface.as_mini_apps_surface().panel(cx).parked_for_reopen()) {
-            self.parked = None;
+        if let Some(surface) = self.parked.clone() {
+            if matches!(event, Event::Signal | Event::Timer(_))
+                && surface.as_mini_apps_surface().needs_background_events(cx)
+            {
+                surface.handle_event(cx, event, scope);
+            }
+            if !surface.as_mini_apps_surface().panel(cx).parked_for_reopen() {
+                self.parked = None;
+            }
         }
         self.view.handle_event(cx, event, scope);
         match event {

@@ -121,7 +121,7 @@ fn may_have_gitfab_card(sender: &matrix_sdk::ruma::UserId, raw_json: &str) -> bo
     sender.localpart() == "_hagency_service" && raw_json.contains(META_KEY)
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct GitfabStageCard {
     #[source]
     source: ScriptObjectRef,
@@ -129,6 +129,12 @@ pub struct GitfabStageCard {
     view: View,
     #[rust]
     applied_line: Option<String>,
+}
+
+impl ScriptHook for GitfabStageCard {
+    fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
+        self.applied_line = None;
+    }
 }
 impl Widget for GitfabStageCard {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {

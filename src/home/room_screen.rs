@@ -5583,6 +5583,15 @@ impl RoomScreen {
             self.chat_info_inline = true;
             self.view.mobile_chat_info(cx, ids!(desktop_chat_info)).clear();
             self.view.mobile_chat_info(cx, ids!(compact_chat_info)).clear();
+            self.pinned_events.clear();
+            self.notice_selected = None;
+            self.agent_status_drawn = false;
+            self.agent_status
+                .agent_runtime_notice(cx, ids!(agent_runtime_notice))
+                .set_active(cx, false);
+            self.agent_status
+                .shared_permission_notice(cx, ids!(shared_permission_notice))
+                .set_active(cx, false);
         }
         // Reset the the state of the inner loading pane.
         self.loading_pane(cx, ids!(loading_pane)).hide(cx);

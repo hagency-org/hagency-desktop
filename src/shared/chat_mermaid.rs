@@ -34,7 +34,11 @@ use makepad_widgets::{
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     rc::{Rc, Weak},
-    sync::{Arc, Mutex, OnceLock, mpsc},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
 };
 
 /// Computed viewport and content dimensions for a rendered chat diagram.
@@ -237,6 +241,14 @@ struct MermaidWorker {
     tx: mpsc::SyncSender<String>,
 }
 
+/// Monotonic counter bumped whenever the background Mermaid raster worker
+/// finishes a job and inserts its result into the cache.
+static RASTER_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn raster_generation() -> u64 {
+    RASTER_GENERATION.load(Ordering::Acquire)
+}
+
 fn mermaid_worker() -> &'static MermaidWorker {
     static WORKER: OnceLock<MermaidWorker> = OnceLock::new();
     WORKER.get_or_init(|| {
@@ -251,6 +263,7 @@ fn mermaid_worker() -> &'static MermaidWorker {
                     if let Ok(mut guard) = worker_cache.lock() {
                         guard.insert(source, rendered);
                     }
+                    RASTER_GENERATION.fetch_add(1, Ordering::Release);
                     SignalToUI::set_ui_signal();
                 }
             });

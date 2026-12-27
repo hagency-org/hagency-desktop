@@ -245,7 +245,7 @@ script_mod! {
     }
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct ForwardCard {
     #[source]
     source: ScriptObjectRef,
@@ -253,6 +253,12 @@ pub struct ForwardCard {
     view: View,
     #[rust]
     bundle: Option<std::sync::Arc<ForwardBundle>>,
+}
+
+impl ScriptHook for ForwardCard {
+    fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
+        self.bundle = None;
+    }
 }
 impl Widget for ForwardCard {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {

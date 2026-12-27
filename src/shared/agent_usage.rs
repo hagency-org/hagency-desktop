@@ -164,7 +164,7 @@ script_mod! {
         }
     }
 }
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct AgentUsage {
     #[deref]
     view: View,
@@ -176,6 +176,13 @@ pub struct AgentUsage {
     identity: String,
     #[rust]
     present: bool,
+}
+
+impl ScriptHook for AgentUsage {
+    fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
+        self.identity.clear();
+        self.present = false;
+    }
 }
 impl AgentUsage {
     fn toggle(&mut self, cx: &mut Cx) {

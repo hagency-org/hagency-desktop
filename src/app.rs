@@ -93,6 +93,7 @@ mod embedded_content {
 
 mod account_overlay {
     use makepad_widgets::*;
+    use crate::octoscript_apps::MiniAppsPanelWidgetRefExt;
     use crate::{LivePtr, widget_ref_from_live_ptr};
 
     const MODAL_CAPTION_PADDING: f64 = if cfg!(target_os = "macos") { 32.0 } else { 0.0 };
@@ -344,6 +345,18 @@ mod account_overlay {
                     OverlayChildKind::Other => self.view.children[idx].1.visible(),
                 };
                 if !should_dispatch {
+                    // A closed `octoscript_apps_modal` can hold a parked ~64 MB Splash
+                    // isolate with an idle-TTL reclaim timer; deliver Timer/Signal
+                    // directly to its `MiniAppsPanel` content so it reclaims on expiry.
+                    if self.view.children[idx].0 == id!(octoscript_apps_modal) {
+                        let panel = self.view.children[idx]
+                            .1
+                            .mini_apps_panel(cx, ids!(content));
+                        if panel.needs_background_events() {
+                            panel.handle_event(cx, event, scope);
+                            continue;
+                        }
+                    }
                     #[cfg(test)]
                     {
                         self.pruned_modal_dispatches += 1;
@@ -5101,6 +5114,28 @@ mod back_navigation_tests {
         assert_eq!(
             app.agent_access_publish_count, publishes_after_two,
             "unchanged epoch & settings must not re-lock CLIENT/SETTINGS"
+        );
+
+        // When the closed `octoscript_apps_modal` has an armed parked-isolate reclaim timer,
+        // `AccountOverlay` must still deliver `Event::Timer` to its `MiniAppsPanel` so the
+        // timer clears and the parked isolate can reclaim on TTL expiry.
+        let mini_apps_panel = app
+            .ui
+            .mini_apps_panel(&cx, ids!(octoscript_apps_modal.content));
+        assert!(!mini_apps_panel.needs_background_events());
+        let reclaim_timer = mini_apps_panel.arm_parked_reclaim_timer_for_test(&mut cx);
+        assert!(mini_apps_panel.needs_background_events());
+        AppMain::handle_event(
+            &mut app,
+            &mut cx,
+            &Event::Timer(TimerEvent {
+                timer_id: reclaim_timer.0,
+                time: Some(2.0),
+            }),
+        );
+        assert!(
+            !mini_apps_panel.needs_background_events(),
+            "closed octoscript_apps_modal must receive its parked reclaim Timer event"
         );
     }
 

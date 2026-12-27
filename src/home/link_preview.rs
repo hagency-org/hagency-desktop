@@ -223,6 +223,32 @@ impl ScriptHook for LinkPreview {
             self.update_button_and_visibility(vm.cx_mut());
         }
     }
+
+    fn on_after_reload(&mut self, vm: &mut ScriptVm) {
+        let old_children = std::mem::take(&mut self.children);
+        self.last_populated_links.clear();
+        self.is_expanded = false;
+        self.columns = 0;
+        self.card_width = 0.0;
+        self.card_height = 0.0;
+        self.hovered_card = None;
+        self.cleared = true;
+        vm.with_cx_mut(|cx| {
+            for child in &old_children {
+                child.text_or_image(cx, ids!(image)).clear(cx);
+            }
+            if let Some(mut previews) = self.view.view(cx, ids!(previews)).borrow_mut() {
+                if !previews.children.is_empty() {
+                    previews.children.clear();
+                    cx.widget_tree_mark_dirty(previews.widget_uid());
+                }
+            }
+            let collapsible = self.view.lazy_view(cx, ids!(collapsible_buttons));
+            if collapsible.visible() {
+                collapsible.set_visible(cx, false);
+            }
+        });
+    }
 }
 
 impl Widget for LinkPreview {
@@ -413,6 +439,8 @@ impl LinkPreviewRef {
             inner.is_expanded = false;
             inner.columns = 0;
             inner.card_width = 0.0;
+            inner.card_height = 0.0;
+            inner.hovered_card = None;
             inner.update_button_and_visibility(cx);
             inner.redraw(cx);
             inner.cleared = true;
@@ -892,5 +920,70 @@ mod tests {
         assert_eq!(data.image_size.map(u64::from), Some(1234));
         let empty: LinkPreviewData = serde_json::from_str("{}").unwrap();
         assert!(empty.title.is_none() && empty.image.is_none());
+    }
+
+    #[test]
+    fn reload_clears_preview_children_links_and_collapsible_buttons() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (template_ref, mut widget) = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.LinkPreview {} });
+            let template_obj = value.as_object().expect("LinkPreview template object");
+            let template_ref = vm.new_object_ref(template_obj);
+            let widget = WidgetRef::script_from_value(vm, value);
+            (template_ref, widget)
+        });
+        let mut preview_ref = widget.as_link_preview();
+        let links: Vec<Url> = (0..4)
+            .map(|i| format!("https://example.org/{i}").parse().unwrap())
+            .collect();
+        let mut cache = LinkPreviewCache::new(None);
+        for (i, link) in links.iter().enumerate() {
+            cache.insert(
+                link,
+                LinkPreviewData {
+                    title: Some(format!("Link {i}")),
+                    ..Default::default()
+                },
+            );
+        }
+        preview_ref.populate_below_message(
+            &mut cx,
+            &links,
+            &mut MediaCache::new(None),
+            &mut cache,
+            &|_, _, _, _, _, _| true,
+        );
+        {
+            let mut preview = preview_ref.borrow_mut().unwrap();
+            preview.is_expanded = true;
+            preview.hovered_card = Some(0);
+            draw_preview(&mut cx, &mut preview, 500.0);
+            assert_eq!(preview.children.len(), 4);
+            assert!(preview.view.lazy_view(&cx, ids!(collapsible_buttons)).visible());
+        }
+
+        // Simulate PortalList `reuse_items: true` reload cycle.
+        cx.with_vm(|vm| {
+            let val: ScriptValue = template_ref.as_object().into();
+            widget.script_apply(vm, &Apply::Reload, &mut Scope::empty(), val);
+        });
+        let preview = preview_ref.borrow().unwrap();
+        assert!(preview.children.is_empty());
+        assert!(preview.last_populated_links.is_empty());
+        assert!(!preview.is_expanded);
+        assert_eq!(preview.columns, 0);
+        assert_eq!(preview.card_width, 0.0);
+        assert_eq!(preview.card_height, 0.0);
+        assert!(preview.hovered_card.is_none());
+        assert!(
+            preview
+                .view
+                .view(&cx, ids!(previews))
+                .borrow()
+                .is_none_or(|v| v.children.is_empty())
+        );
+        assert!(!preview.view.lazy_view(&cx, ids!(collapsible_buttons)).visible());
     }
 }
