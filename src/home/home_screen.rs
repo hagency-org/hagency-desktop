@@ -1585,8 +1585,8 @@ pub(crate) mod responsive_layout_tests {
 
     #[test]
     fn opening_thread_from_mobile_chat_info_clears_chat_info_and_restores_back_stack() {
-        let (mut cx, mut home, mut state) = home();
-        draw_pane(&mut cx, &mut home, &mut state, 390.0);
+        let (mut cx, mut home1, mut state) = home();
+        draw_pane(&mut cx, &mut home1, &mut state, 390.0);
         let room_name_id = RoomNameId::new(
             matrix_sdk::RoomDisplayName::Named("General".into()),
             ruma::owned_room_id!("!threads-stack:example.org"),
@@ -1600,21 +1600,21 @@ pub(crate) mod responsive_layout_tests {
         };
 
         // Simulate Chat Info open over the current joined room (not mid-transition).
-        let stack = home.view.stack_navigation(&cx, ids!(view_stack));
+        let stack = home1.view.stack_navigation(&cx, ids!(view_stack));
         let (info_id, info) = stack
             .create_view_from_template(&mut cx, id!(ChatInfoStackNavigationView))
             .unwrap();
         info.mobile_chat_info(&mut cx, ids!(chat_info))
             .show(&mut cx, room_name_id.clone());
         state.selected_room = Some(joined.clone());
-        home.mobile_chat_info = Some(info_id);
-        assert!(!home.dismiss_mobile_chat_info_subpanel(&mut cx));
+        home1.mobile_chat_info = Some(info_id);
+        assert!(!home1.dismiss_mobile_chat_info_subpanel(&mut cx));
 
         // Opening a thread from RoomThreadsPanel inside Chat Info must clear `mobile_chat_info`
         // and clean up the Chat Info view so Back, profile dismissal, and Chat Info taps work.
-        home.push_selected_screen_view(&mut cx, &mut state, thread.clone());
+        home1.push_selected_screen_view(&mut cx, &mut state, thread.clone());
         assert!(
-            home.mobile_chat_info.is_none(),
+            home1.mobile_chat_info.is_none(),
             "opening a thread from Chat Info must clear mobile_chat_info"
         );
         assert!(
