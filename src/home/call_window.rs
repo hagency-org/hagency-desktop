@@ -196,8 +196,9 @@ script_mod! {
         drag: WindowDrag.Window
         window.inner_size: vec2(320, 180)
         window.topmost: true
+        window.transparent: true
         window.title: #(crate::i18n::tr("Meetings"))
-        pass +: {clear_color: #x101722} // theme-content: match Hagency dark video stage canvas
+        pass +: {clear_color: #x00000000} // theme-content: transparent pass around rounded floating PiP card
         body +: { meeting_pip := MeetingMiniPipView {} }
     }
     mod.widgets.CallWindow = Window {
@@ -269,12 +270,15 @@ impl Widget for MeetDialogs {
             return;
         }
         self.view.handle_event(cx, event, scope);
-        if self.join_pending && matches!(event, Event::Actions(_)) {
-            // JoinMeetingDialogView validates (and may enable submit) after
-            // Coordinator::actions. Keep cancel live but veto re-submission.
-            self.view
-                .button(cx, ids!(join_dialog.submit))
-                .set_enabled(cx, false);
+        if matches!(event, Event::Actions(_)) {
+            let join = self.view.widget(cx, ids!(join_dialog));
+            if self.join_pending {
+                // Validation can re-enable submit after Coordinator::actions.
+                join.button(cx, ids!(submit)).set_enabled(cx, false);
+            } else if join.visible() {
+                // Let the form clear the previous meeting's PIN before lookup.
+                super::meetings_integration::fill_remembered_passcode(cx, &join);
+            }
         }
     }
 
@@ -305,6 +309,8 @@ pub struct CallWindowHost {
     pip: Option<WidgetRef>,
     #[rust]
     is_compact: bool,
+    #[rust]
+    stage_canvas: bool,
     #[rust]
     hide_main_when_created: bool,
     #[rust]
@@ -399,6 +405,20 @@ impl CallWindowHost {
     }
 }
 
+fn sync_titlebar(cx: &mut Cx, window: &WidgetRef, insets: Option<(f64, f64)>) {
+    if let Some(mut stage) = window
+        .widget(cx, ids!(stage))
+        .borrow_mut::<hagency_meet_ui::MeetingStageView>()
+    {
+        let (left, right) = insets.unwrap_or_default();
+        stage.set_integrated_titlebar(cx, insets.is_some(), left, right);
+    }
+}
+
+fn stage_insets(cx: &Cx, fullscreen: bool) -> (f64, f64) {
+    (if fullscreen { 0.0 } else { 70.0 }, cx.caption_badge_room())
+}
+
 impl Widget for CallWindowHost {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.finish_pending_hide(cx);
@@ -433,6 +453,32 @@ impl Widget for CallWindowHost {
             }
             return;
         }
+        if let Event::WindowDragQuery(dq) = event
+            && self.stage_canvas
+            && let Some(window) = &self.window
+            && window.as_window().window_id() == Some(dq.window_id)
+        {
+            let stage = window.widget(cx, ids!(stage));
+            let hit = stage
+                .borrow::<hagency_meet_ui::MeetingStageView>()
+                .and_then(|view| view.is_header_drag_point(cx, dq.abs));
+            let drag = hit == Some(true)
+                && !window.as_window().is_fullscreen(cx)
+                && !cx
+                    .fingers
+                    .is_mouse_held_outside(&[window.area(), stage.widget(cx, ids!(header)).area()]);
+            dq.response.set(if drag {
+                WindowDragQueryResponse::Caption
+            } else {
+                WindowDragQueryResponse::Client
+            });
+            if hit.is_some() {
+                cx.set_cursor(MouseCursor::Default);
+            }
+            // Window's stock handler assumes there is no draggable area
+            // once the caption bar is hidden.
+            return;
+        }
         for (index, slot) in [
             &mut self.window,
             &mut self.dialog,
@@ -447,6 +493,12 @@ impl Widget for CallWindowHost {
             };
             let id = window.as_window().window_id();
             match event {
+                Event::WindowGeomChange(e)
+                    if index == 0 && Some(e.window_id) == id && self.stage_canvas =>
+                {
+                    let insets = stage_insets(cx, e.new_geom.is_fullscreen);
+                    sync_titlebar(cx, window, Some(insets));
+                }
                 Event::WindowGotFocus(w) if Some(*w) == id && index == 0 && self.is_compact => {
                     window.as_window().set_visible(cx, false);
                     continue;
@@ -508,11 +560,11 @@ impl CallWindowHostRef {
         // Explicit Focus goes through compact(false) on the coordinator.
         if host.is_compact {
             let pip = host.pip.as_ref()?;
-            pip.as_window().set_visible(cx, true);
             pip.redraw(cx);
             return Some(host.window.as_ref()?.widget(cx, ids!(meeting_surface)));
         }
         if host.window.is_none() {
+            host.stage_canvas = false;
             host.window = Some(cx.with_vm(|vm| {
                 let value = script_eval!(vm,{mod.widgets.CallWindow {}});
                 WidgetRef::script_from_value(vm, value)
@@ -527,7 +579,27 @@ impl CallWindowHostRef {
     // A new CallWindow starts on the lobby canvas. Apply the stage colors
     // before the first draw, including when promoting an existing lobby.
     pub(crate) fn use_stage_canvas(&self, cx: &mut Cx) {
+        self.apply_stage_canvas(cx, matches!(cx.os_type(), OsType::Macos));
+    }
+
+    fn apply_stage_canvas(&self, cx: &mut Cx, integrated: bool) {
         if let Some(mut window) = self.window_widget() {
+            if let Some(mut host) = self.borrow_mut() {
+                host.stage_canvas = integrated;
+            }
+            sync_titlebar(cx, &window, self.titlebar_insets(cx));
+            if integrated {
+                script_apply_eval!(cx, window, {
+                    show_caption_bar: false
+                    window.caption_bar_height_override: 44.0
+                });
+                window.widget(cx, ids!(caption_bar)).set_visible(cx, false);
+                if let Some(id) = window.as_window().window_id()
+                    && cx.windows[id].is_created
+                {
+                    cx.push_unique_platform_op(CxOsOp::CenterWindowButtons(id, 22.0));
+                }
+            }
             script_apply_eval!(cx, window, {
                 pass.clear_color: #x101722 // theme-content: match Hagency dark video stage canvas
             });
@@ -544,6 +616,15 @@ impl CallWindowHostRef {
         }
     }
 
+    pub(crate) fn titlebar_insets(&self, cx: &Cx) -> Option<(f64, f64)> {
+        let host = self.borrow()?;
+        if !host.stage_canvas {
+            return None;
+        }
+        let fullscreen = host.window.as_ref()?.as_window().is_fullscreen(cx);
+        Some(stage_insets(cx, fullscreen))
+    }
+
     pub(crate) fn open_dialog(&self, cx: &mut Cx) -> Option<WidgetRef> {
         let mut host = self.borrow_mut()?;
         let w = host
@@ -558,6 +639,11 @@ impl CallWindowHostRef {
         host.focused = w.as_window().window_id();
         cx.widget_tree_mark_dirty(host.uid);
         w.as_window().set_visible(cx, true);
+        if host.is_compact
+            && let Some(main) = &host.window
+        {
+            main.as_window().set_visible(cx, false);
+        }
         w.redraw(cx);
         Some(w.widget(cx, ids!(dialogs)))
     }
@@ -575,11 +661,13 @@ impl CallWindowHostRef {
         h.is_compact = compact;
         if !compact {
             h.hide_main_when_created = false;
+            // AppKit activation orders every live window front. The hide
+            // of the retiring panel must therefore follow the show.
+            window.as_window().set_visible(cx, true);
             if let Some(pip) = h.pip.take() {
                 h.retire(cx, pip);
                 cx.widget_tree_mark_dirty(h.uid);
             }
-            window.as_window().set_visible(cx, true);
             h.focused = window.as_window().window_id();
             window.redraw(cx);
             return None;
@@ -588,8 +676,8 @@ impl CallWindowHostRef {
             .as_window()
             .window_id()
             .is_some_and(|id| !cx.windows[id].is_created);
-        window.as_window().set_visible(cx, false);
-        if h.pip.is_none() {
+        let created_pip = h.pip.is_none();
+        if created_pip {
             let pip = cx.with_vm(|vm| {
                 let value = script_eval!(vm,{mod.widgets.PipWindow {}});
                 WidgetRef::script_from_value(vm, value)
@@ -619,7 +707,12 @@ impl CallWindowHostRef {
         }
         let pip = h.pip.clone()?;
         h.focused = pip.as_window().window_id();
-        pip.as_window().set_visible(cx, true);
+        // Creation already orders the panel front. ShowWindow also
+        // activates the app, so always park the main window last.
+        if !created_pip {
+            pip.as_window().set_visible(cx, true);
+        }
+        window.as_window().set_visible(cx, false);
         pip.redraw(cx);
         Some(pip.widget(cx, ids!(meeting_pip)))
     }
@@ -668,6 +761,9 @@ impl CallWindowHostRef {
         assert_eq!(crate::theme::argb(cx.passes[pass].clear_color), expected);
         let mut bg = [0.; 4];
         let caption = window.view(cx, ids!(caption_bar));
+        if matches!(cx.os_type(), OsType::Macos) || self.titlebar_insets(cx).is_some() {
+            assert_eq!(caption.visible(), !stage);
+        }
         caption
             .borrow()
             .unwrap()
@@ -722,13 +818,130 @@ mod tests {
             let host = ui.call_window_host(&cx, ids!(host));
             let page = host.open(&mut cx).unwrap();
             host.assert_canvas(&mut cx, false);
-            host.use_stage_canvas(&mut cx);
+            assert!(host.titlebar_insets(&cx).is_none());
+            host.apply_stage_canvas(&mut cx, true);
             page.widget(&cx, ids!(preparation))
                 .set_visible(&mut cx, false);
             page.widget(&cx, ids!(stage_container))
                 .set_visible(&mut cx, true);
             host.assert_canvas(&mut cx, true);
         }
+    }
+
+    #[test]
+    fn integrated_titlebar_drags_only_on_unclaimed_header_content() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let ui = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let v = script_eval!(vm, {mod.widgets.View { host := mod.widgets.CallWindowHost {} }});
+            WidgetRef::script_from_value(vm, v)
+        });
+        let host = ui.call_window_host(&cx, ids!(host));
+        let page = host.open(&mut cx).unwrap();
+        let id = host
+            .window_widget()
+            .unwrap()
+            .as_window()
+            .window_id()
+            .unwrap();
+        host.apply_stage_canvas(&mut cx, true);
+        page.widget(&cx, ids!(preparation))
+            .set_visible(&mut cx, false);
+        page.widget(&cx, ids!(stage_container))
+            .set_visible(&mut cx, true);
+        assert_eq!(
+            host.titlebar_insets(&cx),
+            Some((70., cx.caption_badge_room()))
+        );
+        let mut target = makepad_widgets::ui_checks::UiCheckTarget::new(&mut cx);
+        for _ in 0..2 {
+            let _ = target.draw(&mut cx, &page, dvec2(1180., 760.));
+        }
+        let query = |cx: &mut Cx, abs: DVec2| {
+            let response =
+                std::rc::Rc::new(std::cell::Cell::new(WindowDragQueryResponse::NoAnswer));
+            let event = Event::WindowDragQuery(WindowDragQueryEvent {
+                window_id: id,
+                abs,
+                response: response.clone(),
+            });
+            host.borrow_mut()
+                .unwrap()
+                .handle_event(cx, &event, &mut Scope::empty());
+            response.get()
+        };
+        let header = page.widget(&cx, ids!(stage)).widget(&cx, ids!(header));
+        let rect = header.area().rect(&cx);
+        let bare = rect.pos + dvec2(4., 22.);
+        assert!(matches!(
+            query(&mut cx, bare),
+            WindowDragQueryResponse::Caption
+        ));
+        for control in [id!(subject), id!(copy), id!(mode), id!(mini)] {
+            let area = header.widget(&cx, &[control]).area();
+            assert!(area.is_valid(&cx));
+            let r = area.rect(&cx);
+            let result = query(&mut cx, r.pos + r.size * 0.5);
+            if control == id!(subject) {
+                assert!(matches!(result, WindowDragQueryResponse::Caption));
+            } else {
+                assert!(matches!(result, WindowDragQueryResponse::Client));
+            }
+        }
+        assert!(matches!(
+            query(&mut cx, rect.pos + dvec2(8., rect.size.y + 1.)),
+            WindowDragQueryResponse::Client
+        ));
+        let stage = page.widget(&cx, ids!(stage));
+        stage
+            .borrow_mut::<hagency_meet_ui::MeetingStageView>()
+            .unwrap()
+            .set_screen_share_sources(
+                &mut cx,
+                vec![
+                    hagency_meet_ui::ScreenShareSource::new("display", "Desktop", true),
+                    hagency_meet_ui::ScreenShareSource::new("window", "Editor", false),
+                ],
+            );
+        let click = |cx: &mut Cx, id: LiveId| {
+            let uid = stage.button(cx, &[id]).widget_uid();
+            let actions = cx.capture_actions(|cx| {
+                cx.widget_action(uid, ButtonAction::Clicked(KeyModifiers::default()))
+            });
+            stage.handle_event(cx, &Event::Actions(actions), &mut Scope::empty());
+        };
+        let narrow = dvec2(680., 600.);
+        for _ in 0..2 {
+            let _ = target.draw(&mut cx, &page, narrow);
+        }
+        let bare = dvec2(675., 5.);
+        assert!(matches!(
+            query(&mut cx, bare),
+            WindowDragQueryResponse::Caption
+        ));
+        click(&mut cx, id!(share));
+        let _ = target.draw(&mut cx, &page, narrow);
+        assert!(stage.widget(&cx, ids!(sources_backdrop)).visible());
+        assert!(matches!(
+            query(&mut cx, bare),
+            WindowDragQueryResponse::Client
+        ));
+        click(&mut cx, id!(close_sources));
+        assert!(matches!(
+            query(&mut cx, bare),
+            WindowDragQueryResponse::Caption
+        ));
+        cx.windows[id].window_geom.is_fullscreen = true;
+        assert_eq!(
+            host.titlebar_insets(&cx),
+            Some((0., cx.caption_badge_room()))
+        );
+        assert!(matches!(
+            query(&mut cx, bare),
+            WindowDragQueryResponse::Client
+        ));
     }
 
     #[test]
@@ -758,7 +971,12 @@ mod tests {
         {
             let mut h = host.borrow_mut().unwrap();
             assert!(h.is_compact && h.hide_main_when_created);
-            let panel = h.pip.as_ref().unwrap().as_window().window_id();
+            let pip = h.pip.as_ref().unwrap();
+            let panel = pip.as_window().window_id();
+            pip.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
+            let native = &cx.windows[panel.unwrap()];
+            assert!(native.transparent);
+            assert_eq!(cx.passes[native.main_pass_id.unwrap()].clear_color.w, 0.0);
             assert_ne!(panel, Some(main));
             assert_eq!(h.focused, panel);
             assert_eq!(
@@ -769,6 +987,14 @@ mod tests {
             h.finish_pending_hide(&mut cx);
             assert!(!h.hide_main_when_created);
         }
+        let panel = host.borrow().unwrap().focused.unwrap();
+        host.compact(&mut cx, true).unwrap();
+        assert_eq!(host.borrow().unwrap().focused, Some(panel));
+        assert_eq!(
+            host.open(&mut cx).unwrap().widget_uid(),
+            surface.widget_uid()
+        );
+        assert_eq!(host.borrow().unwrap().focused, Some(panel));
         assert!(host.compact(&mut cx, false).is_none());
         {
             let h = host.borrow().unwrap();
