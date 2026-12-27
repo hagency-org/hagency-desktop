@@ -1636,7 +1636,18 @@ script_mod! {
                         rooms := PortalList {
                             width: Fill height: 0
                             drag_scrolling: false
-                            scroll_bar: ScrollBar { bar_size: 0.0 }
+                            scroll_bar: ScrollBar {
+                                bar_size: 0.0
+                                bar_side_margin: 0
+                                draw_bg +: {
+                                    size: 3
+                                    border_size: 0
+                                    border_radius: 1.5
+                                    color: mod.widgets.RINX_BORDER
+                                    color_hover: mod.widgets.RINX_MUTED
+                                    color_drag: mod.widgets.RINX_MUTED
+                                }
+                            }
                             Row := View {width: Fill height: Fit flow: Down padding: 8 spacing: 4
                                 name := Text {}
                                 id := Hint {}
@@ -1680,7 +1691,18 @@ script_mod! {
                         space_members_list := PortalList {
                             width: Fill height: 0
                             drag_scrolling: false
-                            scroll_bar: ScrollBar { bar_size: 0.0 }
+                            scroll_bar: ScrollBar {
+                                bar_size: 0.0
+                                bar_side_margin: 0
+                                draw_bg +: {
+                                    size: 3
+                                    border_size: 0
+                                    border_radius: 1.5
+                                    color: mod.widgets.RINX_BORDER
+                                    color_hover: mod.widgets.RINX_MUTED
+                                    color_drag: mod.widgets.RINX_MUTED
+                                }
+                            }
                             MemberRow := View {
                                 width: Fill height: Fit flow: Down padding: Inset{left: 8, right: 8, top: 8, bottom: 8} spacing: 6
                                 View {
@@ -1765,6 +1787,12 @@ pub struct SpaceManagementPanel {
     measured_rooms_height: Option<(usize, f64)>,
     #[rust]
     measured_members_height: Option<(usize, f64)>,
+    /// Last `(height, scrollable)` applied via `script_apply_eval!` so `draw_walk`
+    /// never re-evaluates script properties on unchanged frames.
+    #[rust]
+    last_rooms_height: Option<(f64, bool)>,
+    #[rust]
+    last_members_height: Option<(f64, bool)>,
     #[rust]
     manage: bool,
     #[rust]
@@ -1805,6 +1833,34 @@ pub struct SpaceManagementPanel {
     #[cfg(feature = "onboarding-test-support")]
     #[rust]
     review_room_registration: bool,
+}
+
+const INLINE_LIST_MAX_ITEMS: usize = 40;
+const SCROLLABLE_LIST_VIEWPORT_HEIGHT: f64 = 480.0;
+
+/// Computes `(height, scrollable)` for an embedded `PortalList`:
+/// - Up to `INLINE_LIST_MAX_ITEMS` items expand inline so the outer `page_scroll`
+///   scrolls seamlessly without nested scroll traps.
+/// - More than `INLINE_LIST_MAX_ITEMS` items switch to a bounded scrollable
+///   viewport with drag scrolling and a visible scrollbar so every item remains
+///   reachable without allocating a giant surface.
+fn portal_list_layout_target(
+    count: usize,
+    measured: Option<(usize, f64)>,
+    estimated_row_height: f64,
+    min_height: f64,
+) -> (f64, bool) {
+    if count == 0 {
+        (0.0, false)
+    } else if count > INLINE_LIST_MAX_ITEMS {
+        (SCROLLABLE_LIST_VIEWPORT_HEIGHT, true)
+    } else if let Some((n, h)) = measured
+        && n == count
+    {
+        (h, false)
+    } else {
+        (((count as f64) * estimated_row_height).max(min_height), false)
+    }
 }
 
 fn next_request() -> u64 {
@@ -2087,9 +2143,11 @@ impl SpaceManagementPanel {
                 avatar.show_text(cx, None, None, space.name.display());
             }
         }
+        let include_preserved =
+            self.data.deep.access_preset == deep_admin::SpaceAccessPreset::PreservedRestricted;
         self.view
             .drop_down(cx, ids!(space_join_rule))
-            .set_labels(cx, deep_admin::SpaceAccessPreset::dropdown_labels());
+            .set_labels(cx, deep_admin::SpaceAccessPreset::dropdown_labels(include_preserved));
         self.view
             .button(cx, ids!(save_space_access))
             .set_enabled(cx, !self.busy && has_space && perms.can_edit_join_rules);
@@ -2199,9 +2257,8 @@ impl SpaceManagementPanel {
         self.request = next_request();
         let request = self.request;
         let parent = self.parent.clone();
-        if silent {
-            self.silent_loading = true;
-        } else {
+        self.silent_loading = silent;
+        if !silent {
             self.busy = true;
             self.loading = true;
             self.sync(cx);
@@ -2237,6 +2294,7 @@ impl SpaceManagementPanel {
         let parent = self.parent.clone();
         self.busy = true;
         self.loading = false;
+        self.silent_loading = false;
         self.status(cx, StatusTone::Info, "Saving…");
         self.sync(cx);
         let session=get_client().as_ref().and_then(matrix_context::SessionPin::capture);
@@ -2276,6 +2334,10 @@ impl Widget for SpaceManagementPanel {
                 });
                 return;
             }
+        }
+        if matches!(event, Event::ScriptReapply | Event::LiveEdit) {
+            self.last_rooms_height = None;
+            self.last_members_height = None;
         }
         self.view.handle_event(cx, event, scope);
         if !self.active {
@@ -2392,9 +2454,14 @@ impl Widget for SpaceManagementPanel {
                                 topic_input.set_text(cx, &space.topic);
                             }
                         }
-                        self.view
-                            .drop_down(cx, ids!(space_join_rule))
-                            .set_selected_item(cx, self.data.deep.access_preset.to_index());
+                        let include_preserved = self.data.deep.access_preset
+                            == deep_admin::SpaceAccessPreset::PreservedRestricted;
+                        let join_rule_dd = self.view.drop_down(cx, ids!(space_join_rule));
+                        join_rule_dd.set_labels(
+                            cx,
+                            deep_admin::SpaceAccessPreset::dropdown_labels(include_preserved),
+                        );
+                        join_rule_dd.set_selected_item(cx, self.data.deep.access_preset.to_index());
                     }
                     Err(error) if !was_silent => self.status(cx, StatusTone::Error, error),
                     Err(_) => {}
@@ -2869,6 +2936,7 @@ impl Widget for SpaceManagementPanel {
                                 &child_id,
                                 !meta.suggested,
                                 meta.via,
+                                meta.order,
                             )
                             .await?,
                             None,
@@ -2971,28 +3039,38 @@ impl Widget for SpaceManagementPanel {
         let members_uid = members_list_ref.widget_uid();
 
         let room_count = self.filtered.len();
-        let rooms_target_h = if room_count == 0 {
-            0.0
-        } else if let Some((n, h)) = self.measured_rooms_height
-            && n == room_count
-        {
-            h
-        } else {
-            ((room_count.min(40) as f64) * 165.0).max(120.0)
-        };
-        script_apply_eval!(cx, rooms_list_ref, { height: #(rooms_target_h) });
+        let rooms_target =
+            portal_list_layout_target(room_count, self.measured_rooms_height, 165.0, 120.0);
+        if self.last_rooms_height != Some(rooms_target) {
+            let (target_h, scrollable) = rooms_target;
+            let bar_size = if scrollable { 7.0 } else { 0.0 };
+            script_apply_eval!(cx, rooms_list_ref, {
+                height: #(target_h)
+                drag_scrolling: #(scrollable)
+                scroll_bar +: { bar_size: #(bar_size) }
+            });
+            if !scrollable {
+                rooms_list_ref.set_first_id_and_scroll(0, 0.0);
+            }
+            self.last_rooms_height = Some(rooms_target);
+        }
 
         let member_count = self.data.deep.members.len();
-        let members_target_h = if member_count == 0 {
-            0.0
-        } else if let Some((n, h)) = self.measured_members_height
-            && n == member_count
-        {
-            h
-        } else {
-            ((member_count.min(40) as f64) * 130.0).max(100.0)
-        };
-        script_apply_eval!(cx, members_list_ref, { height: #(members_target_h) });
+        let members_target =
+            portal_list_layout_target(member_count, self.measured_members_height, 130.0, 100.0);
+        if self.last_members_height != Some(members_target) {
+            let (target_h, scrollable) = members_target;
+            let bar_size = if scrollable { 7.0 } else { 0.0 };
+            script_apply_eval!(cx, members_list_ref, {
+                height: #(target_h)
+                drag_scrolling: #(scrollable)
+                scroll_bar +: { bar_size: #(bar_size) }
+            });
+            if !scrollable {
+                members_list_ref.set_first_id_and_scroll(0, 0.0);
+            }
+            self.last_members_height = Some(members_target);
+        }
 
         let depths = self
             .parent
@@ -3058,7 +3136,7 @@ impl Widget for SpaceManagementPanel {
                     }
                 }
                 if room_count > 0
-                    && room_count <= 40
+                    && room_count <= INLINE_LIST_MAX_ITEMS
                     && drawn_count == room_count
                     && let (Some(top), Some(bottom)) = (first_top, last_bottom)
                 {
@@ -3114,7 +3192,7 @@ impl Widget for SpaceManagementPanel {
                     }
                 }
                 if member_count > 0
-                    && member_count <= 40
+                    && member_count <= INLINE_LIST_MAX_ITEMS
                     && drawn_count == member_count
                     && let (Some(top), Some(bottom)) = (first_top, last_bottom)
                 {
@@ -3265,6 +3343,8 @@ impl SpaceManagementPanelRef {
                 inner.silent_loading = false;
                 inner.measured_rooms_height = None;
                 inner.measured_members_height = None;
+                inner.last_rooms_height = None;
+                inner.last_members_height = None;
                 inner.view.view(cx, ids!(page_scroll)).set_scroll_pos(cx, dvec2(0.0, 0.0));
                 inner
                     .view
@@ -4251,6 +4331,27 @@ mod tests {
         assert!(
             !paths.iter().any(|p| p.ends_with("/state")),
             "space_children fallback must never call full-room /state: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn portal_list_layout_target_switches_to_scrollable_viewport_past_inline_limit() {
+        assert_eq!(portal_list_layout_target(0, None, 165.0, 120.0), (0.0, false));
+        assert_eq!(
+            portal_list_layout_target(5, None, 165.0, 120.0),
+            (5.0 * 165.0, false)
+        );
+        assert_eq!(
+            portal_list_layout_target(5, Some((5, 420.0)), 165.0, 120.0),
+            (420.0, false)
+        );
+        assert_eq!(
+            portal_list_layout_target(INLINE_LIST_MAX_ITEMS, Some((INLINE_LIST_MAX_ITEMS, 2100.0)), 165.0, 120.0),
+            (2100.0, false)
+        );
+        assert_eq!(
+            portal_list_layout_target(INLINE_LIST_MAX_ITEMS + 1, None, 165.0, 120.0),
+            (SCROLLABLE_LIST_VIEWPORT_HEIGHT, true)
         );
     }
 }

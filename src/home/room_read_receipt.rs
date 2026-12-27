@@ -97,7 +97,7 @@ script_mod! {
 
 /// Displays an Element-style overlapping member avatar stack (used for message
 /// read receipts as well as folded timeline actor summaries).
-#[derive(Script, Widget, ScriptHook)]
+#[derive(Script, Widget)]
 pub struct AvatarRow {
     #[redraw]
     #[live]
@@ -139,6 +139,40 @@ pub struct AvatarRow {
     actor_users: Vec<OwnedUserId>,
     #[rust]
     timeline_kind: Option<TimelineKind>,
+}
+
+impl ScriptHook for AvatarRow {
+    fn on_after_apply(
+        &mut self,
+        vm: &mut ScriptVm,
+        apply: &Apply,
+        scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if !apply.is_script_reapply() {
+            return;
+        }
+        if let Some(template) = self.avatar_template {
+            for (avatar_ref, drawn) in &mut self.buttons {
+                avatar_ref.script_apply(vm, apply, scope, template);
+                *drawn = false;
+            }
+        }
+        let total = self.total_users();
+        let cap = self.visible_cap();
+        if let Some(template) = self.plus_template
+            && let Some(pill) = &mut self.plus_pill
+        {
+            pill.script_apply(vm, apply, scope, template);
+            if total > cap {
+                let overflow_text = format!("+{}", total - cap);
+                vm.with_cx_mut(|cx| {
+                    pill.label(cx, ids!(plus_label))
+                        .set_text(cx, &overflow_text);
+                });
+            }
+        }
+    }
 }
 
 impl AvatarRow {
@@ -243,7 +277,7 @@ impl AvatarRow {
     ) {
         self.actor_users.clear();
         let cap = self.visible_cap();
-        let receipts_changed = self.read_receipts.as_ref().is_none_or(|existing| {
+        let visible_changed = self.read_receipts.as_ref().is_none_or(|existing| {
             existing.len() != receipts_map.len()
                 || !existing
                     .keys()
@@ -251,7 +285,11 @@ impl AvatarRow {
                     .take(cap)
                     .eq(receipts_map.keys().rev().take(cap))
         });
-        if receipts_changed {
+        let full_keys_changed = visible_changed
+            || self.read_receipts.as_ref().is_none_or(|existing| {
+                !existing.keys().eq(receipts_map.keys())
+            });
+        if visible_changed {
             self.buttons.clear();
             for _ in 0..cmp::min(cap, receipts_map.len()) {
                 self.buttons.push((
@@ -265,6 +303,8 @@ impl AvatarRow {
                     .set_text(cx, &format!("+{}", receipts_map.len() - cap));
             }
             self.plus_pill = Some(pill);
+        }
+        if full_keys_changed {
             self.read_receipts = Some(receipts_map.clone());
         }
         self.timeline_kind = Some(timeline_kind.clone());
@@ -281,13 +321,14 @@ impl AvatarRow {
     ) {
         self.read_receipts = None;
         let cap = self.visible_cap();
-        let changed = self.actor_users.len() != actors.len()
+        let visible_changed = self.actor_users.len() != actors.len()
             || !self
                 .actor_users
                 .iter()
                 .take(cap)
                 .eq(actors.iter().take(cap));
-        if changed {
+        let full_changed = visible_changed || self.actor_users.as_slice() != actors;
+        if visible_changed {
             self.buttons.clear();
             for _ in 0..cmp::min(cap, actors.len()) {
                 self.buttons.push((
@@ -301,6 +342,8 @@ impl AvatarRow {
                     .set_text(cx, &format!("+{}", actors.len() - cap));
             }
             self.plus_pill = Some(pill);
+        }
+        if full_changed {
             self.actor_users = actors.to_vec();
         }
         self.timeline_kind = Some(timeline_kind.clone());
@@ -478,5 +521,25 @@ mod tests {
 
         let tooltip = populate_tooltip(&mut cx, receipts, &room_id);
         assert!(tooltip.contains('6'), "tooltip should include count: {tooltip}");
+
+        // Replacing an overflow reader (outside the top-4 visible stack) must still
+        // update `self.read_receipts` without rebuilding the existing 4 avatar widgets.
+        let before_first_uid = row.buttons[0].0.widget_uid();
+        let mut updated = IndexMap::new();
+        for idx in [7, 2, 3, 4, 5, 6] {
+            let uid: OwnedUserId = format!("@reader{idx}:example.org").try_into().unwrap();
+            let receipt: Receipt = serde_json::from_value(serde_json::json!({})).unwrap();
+            updated.insert(uid, receipt);
+        }
+        row.set_avatar_row(&mut cx, &kind, &updated);
+        assert_eq!(row.buttons[0].0.widget_uid(), before_first_uid);
+        let stored_keys: Vec<&str> = row
+            .read_receipts
+            .as_ref()
+            .unwrap()
+            .keys()
+            .map(|u| u.as_str())
+            .collect();
+        assert_eq!(stored_keys[0], "@reader7:example.org");
     }
 }

@@ -243,8 +243,14 @@ impl Widget for SettingsScreen {
                 }
             } else if self.view.button(cx, ids!(category_preferences_button)).clicked(actions) {
                 self.set_selected_category(cx, SettingsCategory::Preferences);
+                if let Some(app_state) = scope.data.get::<AppState>() {
+                    self.view.app_settings(cx, ids!(app_settings)).populate(cx, &app_state.app_prefs);
+                }
             } else if self.view.button(cx, ids!(category_privacy_button)).clicked(actions) {
                 self.set_selected_category(cx, SettingsCategory::Privacy);
+                if let Some(app_state) = scope.data.get::<AppState>() {
+                    self.view.privacy_settings(cx, ids!(privacy_settings)).populate(cx, &app_state.app_prefs);
+                }
             } else if self.view.button(cx, ids!(category_about_button)).clicked(actions) {
                 self.set_selected_category(cx, SettingsCategory::About);
             }
@@ -392,6 +398,12 @@ impl SettingsScreen {
             }
             PopulateMode::AfterReapply => {
                 self.view.account_settings(cx, ids!(account_settings)).restore_after_reapply(cx);
+                self.view
+                    .notification_settings(cx, ids!(notification_settings))
+                    .restore_after_reapply(cx, &app_state.app_prefs);
+                self.view
+                    .privacy_settings(cx, ids!(privacy_settings))
+                    .restore_after_reapply(cx, &app_state.app_prefs);
             }
         }
     }

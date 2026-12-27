@@ -406,6 +406,24 @@ impl PrivacySettings {
         }
         self.view.redraw(cx);
     }
+
+    pub fn sync_from_prefs(&mut self, cx: &mut Cx, prefs: &AppPreferences) {
+        self.view
+            .check_box(cx, ids!(privacy_show_read_receipts_toggle))
+            .set_active(cx, prefs.show_read_receipts, Animate::No);
+        self.view
+            .check_box(cx, ids!(privacy_private_read_receipts_toggle))
+            .set_active(
+                cx,
+                prefs.read_receipts_privacy == ReadReceiptsPrivacy::OnlyMyDevices,
+                Animate::No,
+            );
+        self.sync_moments_sharing(cx);
+    }
+
+    pub fn restore_after_reapply(&mut self, cx: &mut Cx, prefs: &AppPreferences) {
+        self.sync_from_prefs(cx, prefs);
+    }
 }
 
 impl PrivacySettingsRef {
@@ -414,19 +432,13 @@ impl PrivacySettingsRef {
         let Some(mut inner) = self.borrow_mut() else { return };
         inner.blocked_users = Some(get_blocked_users());
         inner.assistant_rooms = Some(crate::assistant::granted_rooms());
-        inner
-            .view
-            .check_box(cx, ids!(privacy_show_read_receipts_toggle))
-            .set_active(cx, prefs.show_read_receipts, Animate::No);
-        inner
-            .view
-            .check_box(cx, ids!(privacy_private_read_receipts_toggle))
-            .set_active(
-                cx,
-                prefs.read_receipts_privacy == ReadReceiptsPrivacy::OnlyMyDevices,
-                Animate::No,
-            );
-        inner.sync_moments_sharing(cx);
+        inner.sync_from_prefs(cx, prefs);
         inner.redraw(cx);
+    }
+
+    pub fn restore_after_reapply(&self, cx: &mut Cx, prefs: &AppPreferences) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.restore_after_reapply(cx, prefs);
+        }
     }
 }

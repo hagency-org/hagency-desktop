@@ -1109,6 +1109,9 @@ impl MatchEvent for App {
                             .action(cx, modal, action);
                     }
                 } else {
+                    if matches!(action, ThemeStudioAction::Open) {
+                        self.raise_main_window_if_secondary_open(cx);
+                    }
                     let modal = self.ensure_overlay_modal(cx, id!(theme_studio_modal));
                     self.ui
                         .theme_studio(cx, ids!(theme_studio_modal.content))
@@ -1153,6 +1156,7 @@ impl MatchEvent for App {
             }
             match action.downcast_ref() {
                 Some(LogoutConfirmModalAction::Open) => {
+                    self.raise_main_window_if_secondary_open(cx);
                     let modal = self.ensure_overlay_modal(cx, id!(logout_confirm_modal));
                     self.ui.logout_confirm_modal(cx, ids!(logout_confirm_modal.content)).reset_state(cx);
                     modal.open(cx);
@@ -1320,8 +1324,14 @@ impl MatchEvent for App {
                     self.call_window_host(cx).close(cx);
                 } else if self.docks_mini_apps() && crate::home::home_screen::effective_is_desktop(cx) {
                     self.call_window_host(cx).action(cx, action);
-                } else if let crate::home::call_window::CallWindowAction::Join { call_url, .. } = action
-                    && let Ok(parsed) = url::Url::parse(call_url)
+                } else if let crate::home::call_window::CallWindowAction::Join {
+                    call_url,
+                    with_video,
+                    ..
+                } = action
+                    && let Ok(parsed) = url::Url::parse(
+                        &crate::home::call_window::with_video_intent_param(call_url, *with_video),
+                    )
                 {
                     let modal = self.ensure_overlay_modal(cx, id!(web_browser_modal));
                     self.ui.web_browser(cx, ids!(web_browser_modal.content)).action(cx, modal, &WebBrowserAction::Open(parsed));
@@ -1847,6 +1857,7 @@ impl MatchEvent for App {
             // Handle actions needed to open/close the block user modal.
             match action.downcast_ref() {
                 Some(BlockUserModalAction::Open(request)) => {
+                    self.raise_main_window_if_secondary_open(cx);
                     let modal = self.ensure_overlay_modal(cx, id!(block_user_modal));
                     self.ui.block_user_modal(cx, ids!(block_user_modal.content))
                         .set_info(cx, request.clone());
@@ -1865,6 +1876,7 @@ impl MatchEvent for App {
             // Handle actions needed to open/close the join/leave room modal.
             match action.downcast_ref() {
                 Some(JoinLeaveRoomModalAction::Open { kind, show_tip }) => {
+                    self.raise_main_window_if_secondary_open(cx);
                     let modal = self.ensure_overlay_modal(cx, id!(join_leave_modal));
                     self.ui
                         .join_leave_room_modal(cx, ids!(join_leave_modal.content))
@@ -1890,6 +1902,7 @@ impl MatchEvent for App {
             if let Some(scoped) = action.downcast_ref::<ScopedVerificationAction>()
                 && scoped.scope.is_current()
                 && let VerificationAction::RequestReceived(state) = &scoped.action {
+                self.raise_main_window_if_secondary_open(cx);
                 let modal = self.ensure_overlay_modal(cx, id!(verification_modal));
                 self.ui.verification_modal(cx, ids!(verification_modal.content))
                     .initialize_with_data(cx, state.clone());
@@ -1948,6 +1961,7 @@ impl MatchEvent for App {
             // Handle a request to show the generic positive confirmation modal.
             if let Some(PositiveConfirmationModalAction::Show(content_opt)) = action.downcast_ref() {
                 if let Some(content) = content_opt.borrow_mut().take() {
+                    self.raise_main_window_if_secondary_open(cx);
                     let modal = self.ensure_overlay_modal(cx, id!(positive_confirmation_modal));
                     self.ui.confirmation_modal(cx, ids!(positive_confirmation_modal.content)).show(cx, content);
                     modal.open(cx);
@@ -1958,6 +1972,7 @@ impl MatchEvent for App {
             // Handle a request to show the delete confirmation modal.
             if let Some(ConfirmDeleteAction::Show(content_opt)) = action.downcast_ref() {
                 if let Some(content) = content_opt.borrow_mut().take() {
+                    self.raise_main_window_if_secondary_open(cx);
                     let modal = self.ensure_overlay_modal(cx, id!(delete_confirmation_modal));
                     self.ui.confirmation_modal(cx, ids!(delete_confirmation_modal.content)).show(cx, content);
                     modal.open(cx);
@@ -1968,6 +1983,7 @@ impl MatchEvent for App {
             // Handle InviteModalAction to open/close the invite modal.
             match action.downcast_ref() {
                 Some(InviteModalAction::Open(room_name_id)) => {
+                    self.raise_main_window_if_secondary_open(cx);
                     let modal = self.ensure_overlay_modal(cx, id!(invite_modal));
                     self.ui.invite_modal(cx, ids!(invite_modal.content)).show(cx, room_name_id.clone());
                     modal.open(cx);
@@ -2265,6 +2281,7 @@ impl App {
                     }
                 }
                 Effect::Join {ticket, details, is_space} if ticket.is_current() => {
+                    self.raise_main_window_if_secondary_open(cx);
                     let modal = self.ensure_overlay_modal(cx, id!(join_leave_modal));
                     self.ui.join_leave_room_modal(cx, ids!(join_leave_modal.content)).set_kind(cx,
                         JoinLeaveModalKind::JoinMatrixLink {details: *details, is_space, ticket}, false);
@@ -3325,6 +3342,19 @@ impl App {
     fn call_window_host(&self, cx: &mut Cx) -> crate::home::call_window::CallWindowHostRef {
         use crate::home::call_window::CallWindowHostWidgetRefExt;
         self.ui.widget(cx, ids!(call_window_host)).as_call_window_host()
+    }
+
+    /// Raises `main_window` when opening a main-window overlay modal while a
+    /// secondary native window (`Settings`, `Rooms and spaces`, `Call`) is open,
+    /// so confirmations and dialogs are never hidden behind the secondary window.
+    fn raise_main_window_if_secondary_open(&self, cx: &mut Cx) {
+        if !self.embedded
+            && (self.settings_window_host(cx).is_open()
+                || self.space_management_window_host(cx).is_open()
+                || self.call_window_host(cx).is_open())
+        {
+            self.ui.window(cx, ids!(main_window)).set_visible(cx, true);
+        }
     }
 
     fn persistence_owner(&self) -> Option<OwnedUserId> {

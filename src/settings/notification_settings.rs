@@ -4,19 +4,26 @@
 //! push rules (`RuleKind::Override`, `RuleKind::Underride`, and `RuleKind::Content`
 //! keyword highlight/notification rules) via `client.notification_settings()`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use makepad_widgets::*;
 use matrix_sdk::{
     Client,
     notification_settings::{IsEncrypted, IsOneToOne, RoomNotificationMode},
-    ruma::push::{PredefinedOverrideRuleId, RuleKind},
+    ruma::push::{PredefinedContentRuleId, PredefinedOverrideRuleId, PredefinedRuleId, RuleKind},
 };
 
 use crate::{
     app::AppState,
     matrix_context::SessionPin,
     shared::popup_list::{PopupKind, enqueue_popup_notification},
-    sliding_sync::{current_user_id, get_client, spawn_async_task},
+    sliding_sync::{get_client, spawn_async_task},
 };
+
+fn next_request() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Converts Matrix `.m.rule.master` enabled state into human "Account push enabled".
 /// Per Matrix spec, enabling `.m.rule.master` silences all notifications.
@@ -34,7 +41,8 @@ pub const fn master_rule_enabled_from_account_push(account_push_enabled: bool) -
 pub fn mode_to_dropdown_index(mode: RoomNotificationMode) -> usize {
     match mode {
         RoomNotificationMode::AllMessages => 0,
-        RoomNotificationMode::MentionsAndKeywordsOnly | RoomNotificationMode::Mute => 1,
+        RoomNotificationMode::MentionsAndKeywordsOnly => 1,
+        RoomNotificationMode::Mute => 2,
     }
 }
 
@@ -42,7 +50,8 @@ pub fn mode_to_dropdown_index(mode: RoomNotificationMode) -> usize {
 pub fn dropdown_index_to_mode(index: usize) -> RoomNotificationMode {
     match index {
         0 => RoomNotificationMode::AllMessages,
-        _ => RoomNotificationMode::MentionsAndKeywordsOnly,
+        1 => RoomNotificationMode::MentionsAndKeywordsOnly,
+        _ => RoomNotificationMode::Mute,
     }
 }
 
@@ -82,18 +91,82 @@ impl Default for PushRulesSnapshot {
 
 #[derive(Clone, Debug)]
 struct PushRulesLoaded {
-    pin: Option<SessionPin>,
+    pin: SessionPin,
+    request: u64,
     result: Result<PushRulesSnapshot, String>,
 }
 
 #[derive(Clone, Debug)]
 struct PushRuleMutated {
-    pin: Option<SessionPin>,
-    result: Result<(String, PushRulesSnapshot), String>,
+    pin: SessionPin,
+    request: u64,
+    snapshot: PushRulesSnapshot,
+    result: Result<String, String>,
 }
 
 #[derive(Clone, Debug)]
 struct RemoveKeywordAction(String);
+
+#[allow(deprecated)]
+fn user_mention_rule_ids() -> [PredefinedRuleId; 3] {
+    [
+        PredefinedRuleId::Override(PredefinedOverrideRuleId::IsUserMention),
+        PredefinedRuleId::Override(PredefinedOverrideRuleId::ContainsDisplayName),
+        PredefinedRuleId::Content(PredefinedContentRuleId::ContainsUserName),
+    ]
+}
+
+#[allow(deprecated)]
+fn room_mention_rule_ids() -> [PredefinedRuleId; 2] {
+    [
+        PredefinedRuleId::Override(PredefinedOverrideRuleId::IsRoomMention),
+        PredefinedRuleId::Override(PredefinedOverrideRuleId::RoomNotif),
+    ]
+}
+
+async fn is_any_push_rule_enabled(
+    ns: &matrix_sdk::notification_settings::NotificationSettings,
+    rules: &[PredefinedRuleId],
+    default: bool,
+) -> bool {
+    let mut found = false;
+    let mut any_enabled = false;
+    for rule in rules {
+        if let Ok(enabled) = ns.is_push_rule_enabled(rule.kind(), rule).await {
+            found = true;
+            any_enabled |= enabled;
+        }
+    }
+    if found { any_enabled } else { default }
+}
+
+/// Toggles a group of equivalent push rules (e.g. modern Matrix 1.7+ rule plus
+/// deprecated legacy rules). Missing rules (`RuleNotFound`) are tolerated as
+/// long as at least one rule in the group was updated.
+async fn set_push_rules_enabled(
+    ns: &matrix_sdk::notification_settings::NotificationSettings,
+    rules: &[PredefinedRuleId],
+    enabled: bool,
+) -> Result<(), String> {
+    let mut updated_any = false;
+    let mut first_not_found: Option<String> = None;
+    for rule in rules {
+        match ns.set_push_rule_enabled(rule.kind(), rule, enabled).await {
+            Ok(()) => updated_any = true,
+            Err(err) if err.is_rule_not_found() => {
+                if first_not_found.is_none() {
+                    first_not_found = Some(err.to_string());
+                }
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    if updated_any {
+        Ok(())
+    } else {
+        Err(first_not_found.unwrap_or_else(|| "No matching push rule found.".to_owned()))
+    }
+}
 
 async fn read_snapshot(client: &Client) -> PushRulesSnapshot {
     let ns = client.notification_settings().await;
@@ -107,14 +180,8 @@ async fn read_snapshot(client: &Client) -> PushRulesSnapshot {
     let group_mode = ns
         .get_default_room_notification_mode(IsEncrypted::Yes, IsOneToOne::No)
         .await;
-    let user_mentions_enabled = ns
-        .is_push_rule_enabled(RuleKind::Override, PredefinedOverrideRuleId::IsUserMention)
-        .await
-        .unwrap_or(true);
-    let room_mentions_enabled = ns
-        .is_push_rule_enabled(RuleKind::Override, PredefinedOverrideRuleId::IsRoomMention)
-        .await
-        .unwrap_or(true);
+    let user_mentions_enabled = is_any_push_rule_enabled(&ns, &user_mention_rule_ids(), true).await;
+    let room_mentions_enabled = is_any_push_rule_enabled(&ns, &room_mention_rule_ids(), true).await;
     let invites_enabled = ns
         .is_push_rule_enabled(RuleKind::Override, PredefinedOverrideRuleId::InviteForMe)
         .await
@@ -270,7 +337,7 @@ script_mod! {
                 }
                 dm_default_dropdown := mod.widgets.RobrixSettingsDropDown {
                     width: 260
-                    labels: ["All Messages", "Mentions and Keywords"]
+                    labels: ["All Messages", "Mentions and Keywords", "Mute Notifications"]
                 }
             }
 
@@ -286,7 +353,7 @@ script_mod! {
                 }
                 group_default_dropdown := mod.widgets.RobrixSettingsDropDown {
                     width: 260
-                    labels: ["All Messages", "Mentions and Keywords"]
+                    labels: ["All Messages", "Mentions and Keywords", "Mute Notifications"]
                 }
             }
         }
@@ -417,6 +484,8 @@ pub struct NotificationSettings {
     snapshot: PushRulesSnapshot,
     #[rust]
     busy: bool,
+    #[rust]
+    request: u64,
 }
 
 impl Widget for NotificationSettings {
@@ -428,7 +497,8 @@ impl Widget for NotificationSettings {
 
         for action in actions {
             if let Some(loaded) = action.downcast_ref::<PushRulesLoaded>()
-                && loaded.pin.as_ref().is_some_and(SessionPin::is_current)
+                && loaded.pin.is_current()
+                && loaded.request == self.request
             {
                 self.busy = false;
                 match &loaded.result {
@@ -441,14 +511,15 @@ impl Widget for NotificationSettings {
                 }
             }
             if let Some(done) = action.downcast_ref::<PushRuleMutated>()
-                && done.pin.as_ref().is_some_and(SessionPin::is_current)
+                && done.pin.is_current()
+                && done.request == self.request
             {
                 self.busy = false;
+                self.snapshot = done.snapshot.clone();
+                self.apply_snapshot_to_controls(cx);
                 match &done.result {
-                    Ok((msg, snap)) => {
-                        self.snapshot = snap.clone();
+                    Ok(msg) => {
                         self.set_status(cx, "");
-                        self.apply_snapshot_to_controls(cx);
                         enqueue_popup_notification(
                             crate::i18n::tr(msg).to_owned(),
                             PopupKind::Success,
@@ -457,7 +528,6 @@ impl Widget for NotificationSettings {
                     }
                     Err(err) => {
                         self.set_status(cx, err);
-                        self.apply_snapshot_to_controls(cx);
                         enqueue_popup_notification(err.clone(), PopupKind::Error, Some(4.0));
                     }
                 }
@@ -535,23 +605,15 @@ impl Widget for NotificationSettings {
         }
         if let Some(enabled) = self.view.check_box(cx, ids!(user_mention_toggle)).changed(actions) {
             self.mutate_rules(cx, "Mention notification rule updated.", move |client| async move {
-                client
-                    .notification_settings()
-                    .await
-                    .set_push_rule_enabled(RuleKind::Override, PredefinedOverrideRuleId::IsUserMention, enabled)
-                    .await
-                    .map_err(|e| e.to_string())
+                let ns = client.notification_settings().await;
+                set_push_rules_enabled(&ns, &user_mention_rule_ids(), enabled).await
             });
             return;
         }
         if let Some(enabled) = self.view.check_box(cx, ids!(room_mention_toggle)).changed(actions) {
             self.mutate_rules(cx, "@room notification rule updated.", move |client| async move {
-                client
-                    .notification_settings()
-                    .await
-                    .set_push_rule_enabled(RuleKind::Override, PredefinedOverrideRuleId::IsRoomMention, enabled)
-                    .await
-                    .map_err(|e| e.to_string())
+                let ns = client.notification_settings().await;
+                set_push_rules_enabled(&ns, &room_mention_rule_ids(), enabled).await
             });
             return;
         }
@@ -633,6 +695,7 @@ impl NotificationSettings {
         let labels = vec![
             crate::i18n::tr("All Messages").to_owned(),
             crate::i18n::tr("Mentions and Keywords").to_owned(),
+            crate::i18n::tr("Mute Notifications").to_owned(),
         ];
         let dm_dd = self.view.drop_down(cx, ids!(dm_default_dropdown));
         dm_dd.set_labels(cx, labels.clone());
@@ -657,19 +720,32 @@ impl NotificationSettings {
         self.view.redraw(cx);
     }
 
+    pub fn restore_after_reapply(
+        &mut self,
+        cx: &mut Cx,
+        prefs: &crate::settings::app_preferences::AppPreferences,
+    ) {
+        self.sync_os_controls(cx, prefs);
+        self.apply_snapshot_to_controls(cx);
+    }
+
     pub fn refresh_from_server(&mut self, cx: &mut Cx) {
         let Some(client) = get_client() else {
+            self.busy = false;
             return;
         };
-        if current_user_id().is_none() {
+        let Some(pin) = SessionPin::capture(&client) else {
+            self.busy = false;
             return;
-        }
+        };
+        self.request = next_request();
+        let request = self.request;
         self.busy = true;
-        let pin = SessionPin::capture(&client);
         spawn_async_task(async move {
             let snap = read_snapshot(&client).await;
             Cx::post_action(PushRulesLoaded {
                 pin,
+                request,
                 result: Ok(snap),
             });
         });
@@ -696,16 +772,30 @@ impl NotificationSettings {
         Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
     {
         let Some(client) = get_client() else {
+            self.busy = false;
+            self.apply_snapshot_to_controls(cx);
             return;
         };
+        let Some(pin) = SessionPin::capture(&client) else {
+            self.busy = false;
+            self.apply_snapshot_to_controls(cx);
+            return;
+        };
+        self.request = next_request();
+        let request = self.request;
         self.busy = true;
-        let pin = SessionPin::capture(&client);
         spawn_async_task(async move {
-            let result = match op(client.clone()).await {
-                Ok(()) => Ok((ok_message.to_owned(), read_snapshot(&client).await)),
-                Err(err) => Err(err),
-            };
-            Cx::post_action(PushRuleMutated { pin, result });
+            let op_result = op(client.clone()).await;
+            // Always re-read server snapshot, even on partial mutation failure,
+            // so the UI reflects the true server push-rule state.
+            let snapshot = read_snapshot(&client).await;
+            let result = op_result.map(|()| ok_message.to_owned());
+            Cx::post_action(PushRuleMutated {
+                pin,
+                request,
+                snapshot,
+                result,
+            });
         });
         self.view.redraw(cx);
     }
@@ -716,9 +806,20 @@ impl NotificationSettingsRef {
         let Some(mut inner) = self.borrow_mut() else {
             return;
         };
+        inner.busy = false;
         inner.sync_os_controls(cx, prefs);
         inner.apply_snapshot_to_controls(cx);
         inner.refresh_from_server(cx);
+    }
+
+    pub fn restore_after_reapply(
+        &self,
+        cx: &mut Cx,
+        prefs: &crate::settings::app_preferences::AppPreferences,
+    ) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.restore_after_reapply(cx, prefs);
+        }
     }
 }
 
@@ -739,8 +840,10 @@ mod tests {
     fn room_notification_mode_dropdown_indices_roundtrip_and_keywords_normalize() {
         assert_eq!(mode_to_dropdown_index(RoomNotificationMode::AllMessages), 0);
         assert_eq!(mode_to_dropdown_index(RoomNotificationMode::MentionsAndKeywordsOnly), 1);
+        assert_eq!(mode_to_dropdown_index(RoomNotificationMode::Mute), 2);
         assert_eq!(dropdown_index_to_mode(0), RoomNotificationMode::AllMessages);
         assert_eq!(dropdown_index_to_mode(1), RoomNotificationMode::MentionsAndKeywordsOnly);
+        assert_eq!(dropdown_index_to_mode(2), RoomNotificationMode::Mute);
         assert_eq!(normalize_keyword("  deploy  ").as_deref(), Some("deploy"));
         assert!(normalize_keyword("   ").is_none());
     }

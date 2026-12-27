@@ -52,8 +52,8 @@ script_mod! {
         reply_in_thread_button := HoverToolbarButton {icon.draw_icon.svg: ICON_REPLY_IN_THREAD}
         copy_text_button := HoverToolbarButton {icon.draw_icon.svg: ICON_COPY}
         forward_button := HoverToolbarButton {icon.draw_icon.svg: ICON_ANSWER_FORWARD}
-        markdown_button := HoverToolbarButton {icon.draw_icon.svg: ICON_MARKDOWN_FILE}
-        pdf_button := HoverToolbarButton {icon.draw_icon.svg: ICON_PDF_FILE}
+        markdown_button := HoverToolbarButton {visible: false icon.draw_icon.svg: ICON_MARKDOWN_FILE}
+        pdf_button := HoverToolbarButton {visible: false icon.draw_icon.svg: ICON_PDF_FILE}
         more_button := HoverToolbarButton {icon.draw_icon.svg: ICON_MORE_VERT}
     }
 }
@@ -201,6 +201,11 @@ impl MessageHoverToolbar {
     /// Shows only the buttons that apply to a message with these abilities.
     fn apply_abilities(&mut self, cx: &mut Cx, abilities: MessageAbilities) {
         self.shown_buttons = 0;
+        #[cfg(not(feature = "agent_chat"))]
+        {
+            self.view.navigation_bar_button(cx, ids!(markdown_button)).set_visible(cx, false);
+            self.view.navigation_bar_button(cx, ids!(pdf_button)).set_visible(cx, false);
+        }
         for kind in ToolbarButton::ALL {
             let button = self.button(cx, kind);
             let shown = kind.is_shown(abilities);

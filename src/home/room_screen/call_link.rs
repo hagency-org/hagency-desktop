@@ -4,9 +4,10 @@
 //! 1. Explicit process override via `HAGENCY_CALL_URL` (e.g. demo scripts or
 //!    custom self-hosted deployments).
 //! 2. Automatic `.well-known/matrix/client` discovery for the signed-in account's
-//!    homeserver (MSC4143 `org.matrix.msc4143.rtc_foci`, `m.rtc_foci`,
-//!    `io.element.call`, and `im.vector.riot.e2ee`), cached per `(session_epoch,
-//!    homeserver)` in memory.
+//!    homeserver (`io.element.call` explicit frontend URL, or `https://call.element.io`
+//!    fallback when MSC4143 `org.matrix.msc4143.rtc_foci` / `m.rtc_foci` advertises
+//!    MatrixRTC support without a custom frontend URL), cached per
+//!    `(session_epoch, homeserver)` in memory.
 //!
 //! Without a validated base URL, the button stays hidden: HTTPS is required,
 //! except plain HTTP on a loopback host for local demos, and embedded
@@ -15,7 +16,7 @@
 use std::{
     collections::HashMap,
     sync::{LazyLock, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use makepad_widgets::{Actions, Cx, SignalToUI};
@@ -29,6 +30,9 @@ pub const CALL_URL_ENV: &str = "HAGENCY_CALL_URL";
 /// Maximum accepted `.well-known/matrix/client` response body size (64 KiB).
 const MAX_WELL_KNOWN_BYTES: usize = 64 * 1024;
 const WELL_KNOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Cooldown before retrying `.well-known/matrix/client` after a transient
+/// transport, timeout, or 5xx error (prevents per-frame fetch storms offline).
+const WELL_KNOWN_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Lightweight UI action posted when background `.well-known` discovery resolves
 /// a usable Element Call base URL for the active homeserver.
@@ -46,7 +50,15 @@ struct DiscoveryKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum DiscoveryEntry {
     InFlight,
+    RetryAfter(Instant),
     Resolved(Option<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WellKnownFetchOutcome {
+    Found(String),
+    NotConfigured,
+    TransientError,
 }
 
 static DISCOVERED_BASES: LazyLock<Mutex<HashMap<DiscoveryKey, DiscoveryEntry>>> =
@@ -75,23 +87,41 @@ pub fn configured_call_base() -> Option<String> {
     {
         let mut cache = DISCOVERED_BASES.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = cache.get(&key) {
-            return match entry {
-                DiscoveryEntry::Resolved(base) => base.clone(),
-                DiscoveryEntry::InFlight => None,
-            };
+            match entry {
+                DiscoveryEntry::Resolved(base) => return base.clone(),
+                DiscoveryEntry::InFlight => return None,
+                DiscoveryEntry::RetryAfter(until) if Instant::now() < *until => return None,
+                DiscoveryEntry::RetryAfter(_) => {}
+            }
         }
         cache.retain(|existing, _| existing.epoch == epoch);
         cache.insert(key.clone(), DiscoveryEntry::InFlight);
     }
     crate::account_session::spawn(async move {
-        let discovered = fetch_well_known_call_base(&client).await;
+        let outcome = fetch_well_known_call_base_outcome(&client).await;
         if crate::account_session::epoch() != epoch {
             return;
         }
-        {
-            let mut cache = DISCOVERED_BASES.lock().unwrap_or_else(|e| e.into_inner());
-            cache.insert(key, DiscoveryEntry::Resolved(discovered.clone()));
-        }
+        let discovered = match outcome {
+            WellKnownFetchOutcome::Found(base) => {
+                let mut cache = DISCOVERED_BASES.lock().unwrap_or_else(|e| e.into_inner());
+                cache.insert(key, DiscoveryEntry::Resolved(Some(base.clone())));
+                Some(base)
+            }
+            WellKnownFetchOutcome::NotConfigured => {
+                let mut cache = DISCOVERED_BASES.lock().unwrap_or_else(|e| e.into_inner());
+                cache.insert(key, DiscoveryEntry::Resolved(None));
+                None
+            }
+            WellKnownFetchOutcome::TransientError => {
+                let mut cache = DISCOVERED_BASES.lock().unwrap_or_else(|e| e.into_inner());
+                cache.insert(
+                    key,
+                    DiscoveryEntry::RetryAfter(Instant::now() + WELL_KNOWN_RETRY_BACKOFF),
+                );
+                None
+            }
+        };
         if discovered.is_some() {
             Cx::post_action(CallLinkDiscovered { homeserver });
             SignalToUI::set_ui_signal();
@@ -137,15 +167,19 @@ pub fn well_known_urls(homeserver: &url::Url, server_name: Option<&str>) -> Vec<
     urls
 }
 
-/// Extracts and validates an Element Call / MatrixRTC base URL from a parsed
+/// Extracts and validates an Element Call web frontend base URL from a parsed
 /// `.well-known/matrix/client` JSON document.
 ///
 /// Checks:
 /// 1. Explicit Element Call web app config (`io.element.call`).
-/// 2. MSC4143 / stable RTC foci (`org.matrix.msc4143.rtc_foci`, `m.rtc_foci`),
-///    preferring explicit web call URL fields (`element_call_url`, `widget_url`,
-///    `call_url`, `url`) and falling back to `livekit_service_url`.
-/// 3. `im.vector.riot.e2ee` when it advertises a call/focus URL field.
+/// 2. Explicit web frontend URLs on MSC4143 / stable RTC foci or
+///    `im.vector.riot.e2ee` (`element_call_url`, `widget_url`, `call_url`).
+/// 3. If MSC4143 (`org.matrix.msc4143.rtc_foci`) or stable (`m.rtc_foci`)
+///    advertises a valid LiveKit focus (`livekit_service_url`) without a custom
+///    web frontend URL, falls back cleanly to [`crate::home::room_call_banner::DEFAULT_FALLBACK_CALL_BASE`]
+///    (`https://call.element.io`) — NEVER returning `livekit_service_url` itself
+///    as an Element Call web frontend URL (that endpoint is a LiveKit JWT token
+///    service and 404s on `/room/#?...`).
 ///
 /// Every candidate URL is validated through [`call_base_from`].
 pub fn parse_well_known_call_base(json: &serde_json::Value) -> Option<String> {
@@ -168,66 +202,53 @@ pub fn parse_well_known_call_base(json: &serde_json::Value) -> Option<String> {
     }
 
     // 2. MSC4143 (`org.matrix.msc4143.rtc_foci`) and stable (`m.rtc_foci`).
+    let mut has_valid_rtc_focus = false;
     for key in ["org.matrix.msc4143.rtc_foci", "m.rtc_foci"] {
         let Some(foci) = root.get(key).and_then(|v| v.as_array()) else {
             continue;
         };
-        // First pass: explicit Element Call web frontend URL if advertised on a focus.
         for focus in foci {
             let Some(obj) = focus.as_object() else {
                 continue;
             };
-            for field in ["element_call_url", "widget_url", "call_url", "url"] {
+            // Explicit Element Call web frontend URL, if advertised on a focus.
+            for field in ["element_call_url", "widget_url", "call_url"] {
                 if let Some(valid) = call_base_from(obj.get(field).and_then(|v| v.as_str())) {
                     return Some(valid);
                 }
             }
-        }
-        // Second pass: LiveKit focus service URL (`type == "livekit"` first, then any focus).
-        for prefer_livekit in [true, false] {
-            for focus in foci {
-                let Some(obj) = focus.as_object() else {
-                    continue;
-                };
-                let is_livekit = obj
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|t| t.eq_ignore_ascii_case("livekit"));
-                if prefer_livekit && !is_livekit {
-                    continue;
-                }
-                if let Some(valid) =
-                    call_base_from(obj.get("livekit_service_url").and_then(|v| v.as_str()))
-                {
-                    return Some(valid);
-                }
+            // A valid `livekit_service_url` confirms the homeserver supports MatrixRTC,
+            // but it is a JWT token endpoint (NOT a web frontend): record capability so
+            // we fall back to `https://call.element.io` if no custom frontend is configured.
+            if call_base_from(obj.get("livekit_service_url").and_then(|v| v.as_str())).is_some() {
+                has_valid_rtc_focus = true;
             }
         }
     }
 
-    // 3. `im.vector.riot.e2ee` custom deployment URL fields, if present.
+    // 3. `im.vector.riot.e2ee` custom web frontend URL fields, if present.
     if let Some(e2ee) = root.get("im.vector.riot.e2ee").and_then(|v| v.as_object()) {
-        for field in [
-            "element_call_url",
-            "widget_url",
-            "call_url",
-            "livekit_service_url",
-            "url",
-        ] {
+        for field in ["element_call_url", "widget_url", "call_url"] {
             if let Some(valid) = call_base_from(e2ee.get(field).and_then(|v| v.as_str())) {
                 return Some(valid);
             }
         }
     }
 
+    if has_valid_rtc_focus {
+        return Some(crate::home::room_call_banner::DEFAULT_FALLBACK_CALL_BASE.to_owned());
+    }
+
     None
 }
 
-/// Fetches `/.well-known/matrix/client` from the signed-in client's homeserver
-/// (with bounded body size and timeout) and extracts a validated Element Call base URL.
-pub async fn fetch_well_known_call_base(client: &matrix_sdk::Client) -> Option<String> {
+async fn fetch_well_known_call_base_outcome(client: &matrix_sdk::Client) -> WellKnownFetchOutcome {
     let server_name = client.user_id().map(|u| u.server_name().as_str());
     let urls = well_known_urls(&client.homeserver(), server_name);
+    if urls.is_empty() {
+        return WellKnownFetchOutcome::NotConfigured;
+    }
+    let mut had_transient_error = false;
     for url in urls {
         let Ok(mut response) = client
             .http_client()
@@ -236,9 +257,15 @@ pub async fn fetch_well_known_call_base(client: &matrix_sdk::Client) -> Option<S
             .send()
             .await
         else {
+            had_transient_error = true;
             continue;
         };
-        if !response.status().is_success() {
+        let status = response.status();
+        if status.is_server_error() || status.as_u16() == 408 || status.as_u16() == 429 {
+            had_transient_error = true;
+            continue;
+        }
+        if !status.is_success() {
             continue;
         }
         if response
@@ -249,23 +276,48 @@ pub async fn fetch_well_known_call_base(client: &matrix_sdk::Client) -> Option<S
         }
         let mut body = Vec::new();
         let mut too_large = false;
-        while let Ok(Some(chunk)) = response.chunk().await {
-            if body.len().saturating_add(chunk.len()) > MAX_WELL_KNOWN_BYTES {
-                too_large = true;
-                break;
+        let mut stream_error = false;
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if body.len().saturating_add(chunk.len()) > MAX_WELL_KNOWN_BYTES {
+                        too_large = true;
+                        break;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    had_transient_error = true;
+                    stream_error = true;
+                    break;
+                }
             }
-            body.extend_from_slice(&chunk);
         }
-        if too_large {
+        if too_large || stream_error {
             continue;
         }
         if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body)
             && let Some(base) = parse_well_known_call_base(&json)
         {
-            return Some(base);
+            return WellKnownFetchOutcome::Found(base);
         }
     }
-    None
+    if had_transient_error {
+        WellKnownFetchOutcome::TransientError
+    } else {
+        WellKnownFetchOutcome::NotConfigured
+    }
+}
+
+/// Fetches `/.well-known/matrix/client` from the signed-in client's homeserver
+/// (with bounded body size and timeout) and extracts a validated Element Call base URL.
+#[cfg(test)]
+pub async fn fetch_well_known_call_base(client: &matrix_sdk::Client) -> Option<String> {
+    match fetch_well_known_call_base_outcome(client).await {
+        WellKnownFetchOutcome::Found(base) => Some(base),
+        WellKnownFetchOutcome::NotConfigured | WellKnownFetchOutcome::TransientError => None,
+    }
 }
 
 /// Validates a raw `HAGENCY_CALL_URL` or `.well-known` base URL value; `None` hides the call button.
@@ -281,6 +333,24 @@ pub fn call_base_from(raw: Option<&str>) -> Option<String> {
     let clean = parsed.username().is_empty() && parsed.password().is_none()
         && parsed.query().is_none() && parsed.fragment().is_none();
     (scheme_ok && clean && parsed.host().is_some()).then(|| parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+/// Extracts a clean validated Element Call base URL from either a base URL
+/// or an Element Call room URL (`<base>/room/#?roomId=...`), stripping the
+/// `/room` suffix, query, and fragment before validating via [`call_base_from`].
+pub fn call_base_from_room_url(raw_url: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(raw_url.trim()).ok()?;
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let stripped = parsed
+        .path()
+        .trim_end_matches('/')
+        .strip_suffix("/room")
+        .map(str::to_owned);
+    if let Some(stripped) = stripped {
+        parsed.set_path(&stripped);
+    }
+    call_base_from(Some(parsed.as_str()))
 }
 
 fn is_loopback_host(parsed: &url::Url) -> bool {
@@ -420,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn well_known_parses_msc4143_rtc_foci_and_explicit_element_call_urls() {
+    fn well_known_never_uses_livekit_jwt_url_as_web_frontend_and_uses_explicit_or_default() {
         let msc4143 = serde_json::json!({
             "m.homeserver": { "base_url": "https://matrix.example.org" },
             "org.matrix.msc4143.rtc_foci": [
@@ -432,7 +502,7 @@ mod tests {
         });
         assert_eq!(
             parse_well_known_call_base(&msc4143).as_deref(),
-            Some("https://livekit-jwt.call.example.org")
+            Some("https://call.element.io")
         );
 
         let with_explicit_web = serde_json::json!({
@@ -456,7 +526,7 @@ mod tests {
         });
         assert_eq!(
             parse_well_known_call_base(&stable_rtc).as_deref(),
-            Some("https://rtc.example.org")
+            Some("https://call.element.io")
         );
 
         let e2ee_custom = serde_json::json!({
@@ -469,6 +539,11 @@ mod tests {
             parse_well_known_call_base(&e2ee_custom).as_deref(),
             Some("https://e2ee-call.example.org")
         );
+
+        let plain_homeserver = serde_json::json!({
+            "m.homeserver": { "base_url": "https://matrix.example.org" }
+        });
+        assert_eq!(parse_well_known_call_base(&plain_homeserver), None);
     }
 
     #[test]
@@ -491,7 +566,31 @@ mod tests {
         });
         assert_eq!(
             parse_well_known_call_base(&mixed).as_deref(),
-            Some("https://safe-livekit.example.org")
+            Some("https://call.element.io")
+        );
+    }
+
+    #[test]
+    fn call_base_from_room_url_strips_room_suffix_and_fragment() {
+        assert_eq!(
+            call_base_from_room_url(
+                "https://call.element.io/room/#?roomId=%21abc%3Aexample.org&intent=StartCallAudio"
+            )
+            .as_deref(),
+            Some("https://call.element.io")
+        );
+        assert_eq!(
+            call_base_from_room_url("https://call.example.org/app/room/#?roomId=%21a%3Ab")
+                .as_deref(),
+            Some("https://call.example.org/app")
+        );
+        assert_eq!(
+            call_base_from_room_url("http://insecure.example.org/room/#?roomId=%21a%3Ab"),
+            None
+        );
+        assert_eq!(
+            call_base_from_room_url("https://user:pw@call.example.org/room/#?roomId=%21a%3Ab"),
+            None
         );
     }
 
@@ -592,7 +691,24 @@ mod tests {
             .unwrap();
         assert_eq!(
             fetch_well_known_call_base(&client).await.as_deref(),
-            Some("https://livekit.example.org")
+            Some("https://call.element.io")
+        );
+
+        let custom_body = serde_json::to_vec(&serde_json::json!({
+            "io.element.call": { "widget_url": "https://custom-call.example.org/app/" }
+        }))
+        .unwrap();
+        let custom_server = MockWellKnownServer::new("200 OK", custom_body);
+        let custom_client = matrix_sdk::Client::builder()
+            .http_client(matrix_sdk::reqwest::Client::builder().no_proxy().build().unwrap())
+            .homeserver_url(&custom_server.url)
+            .server_versions([matrix_sdk::ruma::api::MatrixVersion::V1_11])
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(
+            fetch_well_known_call_base(&custom_client).await.as_deref(),
+            Some("https://custom-call.example.org/app")
         );
 
         let missing = MockWellKnownServer::new("404 Not Found", Vec::new());
@@ -603,7 +719,23 @@ mod tests {
             .build()
             .await
             .unwrap();
-        assert_eq!(fetch_well_known_call_base(&missing_client).await, None);
+        assert_eq!(
+            fetch_well_known_call_base_outcome(&missing_client).await,
+            WellKnownFetchOutcome::NotConfigured
+        );
+
+        let unavailable = MockWellKnownServer::new("503 Service Unavailable", Vec::new());
+        let unavailable_client = matrix_sdk::Client::builder()
+            .http_client(matrix_sdk::reqwest::Client::builder().no_proxy().build().unwrap())
+            .homeserver_url(&unavailable.url)
+            .server_versions([matrix_sdk::ruma::api::MatrixVersion::V1_11])
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(
+            fetch_well_known_call_base_outcome(&unavailable_client).await,
+            WellKnownFetchOutcome::TransientError
+        );
 
         let oversized = MockWellKnownServer::new("200 OK", vec![b' '; MAX_WELL_KNOWN_BYTES + 16]);
         let oversized_client = matrix_sdk::Client::builder()

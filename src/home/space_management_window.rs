@@ -109,13 +109,16 @@ impl Widget for SpaceManagementWindowHost {
         };
         let window_id = window.as_window().window_id();
         match event {
-            Event::WindowGotFocus(id) if Some(*id) == window_id => {
-                self.focused = true;
-                window
-                    .space_management_panel(cx, ids!(space_management_panel))
-                    .refresh_silently(cx);
+            Event::WindowGotFocus(id) => {
+                self.focused = Some(*id) == window_id;
+                if self.focused {
+                    window
+                        .space_management_panel(cx, ids!(space_management_panel))
+                        .refresh_silently(cx);
+                }
             }
             Event::WindowLostFocus(id) if Some(*id) == window_id => self.focused = false,
+            Event::MouseDown(e) => self.focused = Some(e.window_id) == window_id,
             Event::KeyDown(ke)
                 if self.focused
                     && ke.modifiers.is_primary()
@@ -180,6 +183,8 @@ impl SpaceManagementWindowHost {
             self.closing = false;
             self.focused = true;
             cx.widget_tree_mark_dirty(self.uid);
+        } else if let Some(window) = self.window.as_ref() {
+            window.as_window().set_visible(cx, true);
         }
         let window = self.window.clone().unwrap();
         window

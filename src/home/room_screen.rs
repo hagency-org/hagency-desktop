@@ -2762,6 +2762,19 @@ impl Widget for RoomScreen {
                     continue;
                 }
 
+                if let Some(discovered) = action.downcast_ref::<call_link::CallLinkDiscovered>()
+                    && !discovered.homeserver.is_empty()
+                {
+                    self.update_desktop_chat_header(cx);
+                    if let Some(room_id) = self.room_id() {
+                        use super::room_call_banner::RoomCallBannerWidgetExt;
+                        self.view
+                            .room_call_banner(cx, ids!(room_call_banner))
+                            .set_preferred_call_url(call_link::room_call_url(Some(room_id.as_ref())));
+                    }
+                    self.view.redraw(cx);
+                }
+
                 // Handle the highlight animation for a message.
                 let Some(tl) = self.tl_state.as_mut() else { continue };
                 if let MessageHighlightAnimationState::Pending { item_id } = tl.message_highlight_animation_state {
@@ -5620,6 +5633,10 @@ impl RoomScreen {
         self.view.identity_reset_banner(cx, ids!(identity_reset_banner)).show_or_hide(cx, None);
         self.view.action_room_board(cx, ids!(actions_board)).select(cx, None);
         self.view.pinned_messages_bar(cx, ids!(pinned_messages_bar)).clear(cx);
+        {
+            use super::room_call_banner::RoomCallBannerWidgetExt;
+            self.view.room_call_banner(cx, ids!(room_call_banner)).clear(cx);
+        }
         self.hide_timeline();
         // Dropping the loading pane state cancels any in-progress event search.
         self.loading_pane(cx, ids!(loading_pane)).hide(cx);
@@ -12447,7 +12464,7 @@ pub(crate) use restore::RoomMembershipChanged;
 // (DSL block, handle_desktop_chat_info, update_desktop_chat_header) into
 // room_screen/chat_header.rs, next to call_link.rs.
 #[path = "room_screen/call_link.rs"]
-mod call_link;
+pub(crate) mod call_link;
 use system_updates::{
     SystemUpdateGroups, is_groupable_system_update, present_system_update_group_with_actors,
     present_system_update_group_with_label,
