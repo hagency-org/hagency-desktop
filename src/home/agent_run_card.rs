@@ -158,7 +158,7 @@ script_mod! {
     }
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct AgentRunCard {
     #[deref]
     view: View,
@@ -174,6 +174,16 @@ pub struct AgentRunCard {
     activity: Vec<Activity>,
     #[rust]
     activity_expanded: bool,
+}
+
+impl ScriptHook for AgentRunCard {
+    fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
+        self.key = None;
+        self.shown_preview = None;
+        self.held_preview = None;
+        self.activity.clear();
+        self.activity_expanded = false;
+    }
 }
 /// The live text to put on screen, or `None` to leave the panel as it is.
 ///
@@ -519,6 +529,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reload_clears_cached_preview_and_activity_for_reuse() {
+        use ::hagency::agent_run_controls::{Progress, State};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (template_ref, mut card) = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.AgentRunCard {} });
+            let template_obj = value.as_object().expect("AgentRunCard template object");
+            let template_ref = vm.new_object_ref(template_obj);
+            let widget = WidgetRef::script_from_value(vm, value);
+            widget.register_as_ui_root(vm);
+            (template_ref, widget)
+        });
+        let _guard = run_controls::test_cards(&[("!room:test", "$start", State::Running)]);
+        let mut entry =
+            run_controls::for_event(matrix_sdk::ruma::room_id!("!room:test"), "$start", false)
+                .pop()
+                .unwrap();
+        entry.card.preview = "Working on patch".into();
+        entry.card.progress = Some(Progress {
+            steps: 1,
+            activity: vec![Activity::tool(
+                "Read",
+                &serde_json::json!({"file_path": "src/app.rs"}),
+                &[],
+            )],
+            ..Default::default()
+        });
+        let view = card.as_agent_run_card();
+        view.set_entry(&mut cx, Some(&entry));
+        card.borrow_mut::<AgentRunCard>().unwrap().activity_expanded = true;
+
+        // Simulate PortalList `reuse_items: true` reload cycle.
+        cx.with_vm(|vm| {
+            let val: ScriptValue = template_ref.as_object().into();
+            card.script_apply(vm, &Apply::Reload, &mut Scope::empty(), val);
+        });
+        {
+            let inner = card.borrow::<AgentRunCard>().unwrap();
+            assert!(inner.key.is_none());
+            assert!(inner.shown_preview.is_none());
+            assert!(inner.held_preview.is_none());
+            assert!(inner.activity.is_empty());
+            assert!(!inner.activity_expanded);
+        }
+
+        // Re-populating the exact same entry after reload must restore preview & activity toggle.
+        view.set_entry(&mut cx, Some(&entry));
+        assert_eq!(
+            card.label(&cx, ids!(preview.plaintext_view.pt_label)).text(),
+            "Working on patch"
+        );
+        assert!(card.button(&cx, ids!(activity_toggle)).visible());
     }
 }
 

@@ -268,13 +268,20 @@ const BUTTON_SLOTS: [(&str, &[LiveId]); 7] = [
 ];
 
 /// A card showing an agent-chat approval request with its decision buttons.
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct AgentApprovalCard {
     #[deref] view: View,
     /// The actions whose buttons are currently visible, so a click can be
     /// mapped back to the action the bridge asked for.
     #[rust] actions: Vec<ApprovalAction>,
     #[rust] project: Option<matrix_sdk::ruma::OwnedRoomId>,
+}
+
+impl ScriptHook for AgentApprovalCard {
+    fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
+        self.actions.clear();
+        self.project = None;
+    }
 }
 
 impl Widget for AgentApprovalCard {

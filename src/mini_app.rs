@@ -412,7 +412,11 @@ impl MiniAppCard {
         };
         self.label(cx, ids!(card_summary)).set_text(cx, summary);
         self.label(cx, ids!(card_summary)).set_visible(cx, !summary.is_empty());
-        self.image(cx, ids!(card_cover)).set_visible(cx, self.cover_key.is_some());
+        let cover_image = self.image(cx, ids!(card_cover));
+        if self.cover_key.is_some() && !cover_image.has_texture() {
+            self.cover_key = None;
+        }
+        cover_image.set_visible(cx, self.cover_key.is_some());
         if let Some(app) = &self.app {
             self.label(cx, ids!(card_title)).set_text(cx, app.title());
             self.label(cx, ids!(card_origin)).set_text(cx, &app.origin());
@@ -425,6 +429,18 @@ impl ScriptHook for MiniAppCard {
         if apply.is_script_reapply() {
             vm.with_cx_mut(|cx| self.sync_metadata(cx));
         }
+    }
+
+    fn on_after_reload(&mut self, vm: &mut ScriptVm) {
+        self.app = None;
+        self.timeline = None;
+        self.cover_key = None;
+        vm.with_cx_mut(|cx| {
+            let cover = self.image(cx, ids!(card_cover));
+            if cover.has_texture() {
+                cover.set_texture(cx, None);
+            }
+        });
     }
 }
 
@@ -482,9 +498,11 @@ impl MiniAppCardRef {
             inner.cover_key = None;
         }
         if let Some((cover, source)) = cover {
-            if inner.cover_key == key {
+            if inner.cover_key == key && image.has_texture() {
                 image.set_visible(cx, true);
             } else {
+                inner.cover_key = None;
+                image.set_visible(cx, false);
                 match fetch_cover(source) {
                     MediaCacheEntry::Loaded(bytes) => {
                         let loaded = article_core::assets::crop_cover_rgba(&bytes, cover, false)
@@ -1084,5 +1102,84 @@ mod tests {
         assert!(is_timeline_event(&event));
         json["content"]["msgtype"] = serde_json::json!("com.example.unrelated");
         assert!(!is_timeline_event(&serde_json::from_value(json).unwrap()));
+    }
+
+    #[test]
+    fn mini_app_card_reload_clears_state_and_rechecks_missing_cover_texture() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (template_ref, mut card) = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.MiniAppCard {} });
+            let template_obj = value.as_object().expect("MiniAppCard template object");
+            let template_ref = vm.new_object_ref(template_obj);
+            let widget = WidgetRef::script_from_value(vm, value);
+            widget.register_as_ui_root(vm);
+            (template_ref, widget)
+        });
+        let room = ruma::room_id!("!blog:example.org").to_owned();
+        let event = ruma::event_id!("$blog:example.org").to_owned();
+        let timeline = TimelineKind::MainRoom {
+            room_id: room.clone(),
+        };
+        let cover = Cover {
+            asset: "a".repeat(64),
+            focal_x: 500,
+            focal_y: 500,
+            show_in_article: false,
+        };
+        let source = ruma::events::room::MediaSource::Plain(ruma::owned_mxc_uri!(
+            "mxc://example.org/cover"
+        ));
+        let app = std::sync::Arc::new(SharedMiniApp::PublishedArticle {
+            title: "Cover Article".into(),
+            summary: "Summary".into(),
+            cover: Some((cover, source)),
+            room,
+            event,
+        });
+
+        let texture = Texture::new_with_format(
+            &mut cx,
+            TextureFormat::VecBGRAu8_32 {
+                width: 1,
+                height: 1,
+                data: Some(vec![0xff112233]),
+                updated: TextureUpdated::Full,
+            },
+        );
+        {
+            let mut inner = card.borrow_mut::<MiniAppCard>().unwrap();
+            inner.app = Some(app.clone());
+            inner.timeline = Some(timeline.clone());
+            inner.cover_key = Some("mxc://example.org/cover:500:500".into());
+            let cover_img = inner.image(&cx, ids!(card_cover));
+            cover_img.set_texture(&mut cx, Some(texture));
+        }
+
+        // Reload must clear app, timeline, cover_key, and cover texture.
+        cx.with_vm(|vm| {
+            let val: ScriptValue = template_ref.as_object().into();
+            card.script_apply(vm, &Apply::Reload, &mut Scope::empty(), val);
+        });
+        {
+            let inner = card.borrow::<MiniAppCard>().unwrap();
+            assert!(inner.app.is_none());
+            assert!(inner.timeline.is_none());
+            assert!(inner.cover_key.is_none());
+            assert!(!inner.image(&cx, ids!(card_cover)).has_texture());
+        }
+
+        // Even if `cover_key` somehow matched without a texture, `set_app` must not take the fast path.
+        card.borrow_mut::<MiniAppCard>().unwrap().cover_key =
+            Some("mxc://example.org/cover:500:500".into());
+        let mut fetched = false;
+        card.as_mini_app_card()
+            .set_app(&mut cx, Some(app), &timeline, |_| {
+                fetched = true;
+                MediaCacheEntry::Requested
+            });
+        assert!(fetched, "missing cover texture must bypass cover_key fast path");
+        assert!(card.borrow::<MiniAppCard>().unwrap().cover_key.is_none());
     }
 }

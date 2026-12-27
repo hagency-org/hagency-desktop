@@ -330,7 +330,7 @@ fn starts_clean_top_level_block(line: &str) -> bool {
     true
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct AgentReply {
     #[deref]
     view: View,
@@ -352,6 +352,23 @@ pub struct AgentReply {
     applied_collapsed_gen: Option<u64>,
     #[rust]
     applied_language: Option<crate::i18n::Language>,
+}
+
+impl ScriptHook for AgentReply {
+    fn on_after_reload(&mut self, vm: &mut ScriptVm) {
+        vm.with_cx_mut(|cx| {
+            cx.stop_timer(self.timer);
+        });
+        self.timer = Timer::empty();
+        self.identity.clear();
+        self.reveal = Reveal::default();
+        self.formatted = None;
+        self.phase = 0;
+        self.rendered = None;
+        self.stream_cache.clear();
+        self.applied_collapsed_gen = None;
+        self.applied_language = None;
+    }
 }
 impl AgentReply {
     fn render(&mut self, cx: &mut Cx) {
@@ -777,5 +794,69 @@ mod tests {
         cache.invalidate_prefix_if_rewritten(4);
         assert_eq!(cache.committed_bytes, 0);
         assert!(cache.prefix_html.is_empty());
+    }
+
+    #[test]
+    fn reload_stops_streaming_timer_and_resets_cached_render_state() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (template_ref, mut widget) = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.AgentReply {} });
+            let template_obj = value.as_object().expect("AgentReply template object");
+            let template_ref = vm.new_object_ref(template_obj);
+            let widget = WidgetRef::script_from_value(vm, value);
+            widget.register_as_ui_root(vm);
+            (template_ref, widget)
+        });
+        let reply = widget.as_agent_reply();
+        reply.populate(
+            &mut cx,
+            "account|room|stream".into(),
+            "Streaming reply body",
+            None,
+            true,
+            true,
+        );
+        {
+            let inner = reply.borrow().unwrap();
+            assert_ne!(inner.timer.0, 0, "live reply must arm reveal timer");
+            assert_eq!(inner.identity, "account|room|stream");
+            assert!(inner.rendered.is_some());
+        }
+
+        // Simulate PortalList `reuse_items: true` reload cycle.
+        cx.with_vm(|vm| {
+            let val: ScriptValue = template_ref.as_object().into();
+            widget.script_apply(vm, &Apply::Reload, &mut Scope::empty(), val);
+        });
+        {
+            let inner = reply.borrow().unwrap();
+            assert_eq!(inner.timer.0, 0, "reload must stop and clear reveal timer");
+            assert!(inner.identity.is_empty());
+            assert!(inner.reveal.target.is_empty());
+            assert!(inner.formatted.is_none());
+            assert!(inner.rendered.is_none());
+            assert!(inner.applied_collapsed_gen.is_none());
+            assert!(inner.applied_language.is_none());
+        }
+
+        // Re-populating the same identity after reload must repopulate the cleared body.
+        reply.populate(
+            &mut cx,
+            "account|room|stream".into(),
+            "Streaming reply body",
+            None,
+            false,
+            false,
+        );
+        let inner = reply.borrow().unwrap();
+        assert_eq!(
+            inner
+                .view
+                .label(&cx, ids!(agent_reply_body.plaintext_view.pt_label))
+                .text(),
+            "Streaming reply body"
+        );
     }
 }

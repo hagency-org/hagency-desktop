@@ -36,12 +36,18 @@ script_mod! {
     }
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct MemoryProposalCard {
     #[deref]
     pub view: View,
     #[rust]
     pub context: Option<(OwnedRoomId, Proposal)>,
+}
+
+impl ScriptHook for MemoryProposalCard {
+    fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
+        self.context = None;
+    }
 }
 
 /// What the card says under the text, given its state and the viewer's power.

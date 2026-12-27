@@ -440,6 +440,13 @@ impl Widget for OwnerDashboardHost {
 }
 
 impl OwnerDashboardHostRef {
+    /// Whether this host is visible or still retains a background daemon
+    /// connector draining an in-flight command outcome.
+    pub fn has_active_connector(&self) -> bool {
+        self.borrow()
+            .is_some_and(|inner| inner.active || inner.connector.is_some())
+    }
+
     #[cfg(feature = "onboarding-test-support")]
     pub fn fixture_view(&self, cx: &mut Cx) -> Option<ViewState> {
         self.borrow().filter(|inner| inner.fixture).map(|inner| inner.dashboard(cx).view_state(cx))

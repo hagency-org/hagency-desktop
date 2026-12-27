@@ -186,6 +186,34 @@ impl ScriptHook for Avatar {
             }
         });
     }
+
+    fn on_after_reload(&mut self, vm: &mut ScriptVm) {
+        let had_image_state = self.display_state != AvatarDisplayState::Text;
+        self.info = None;
+        self.display_state = AvatarDisplayState::Text;
+        self.text_bg_color = None;
+        self.text_label.clear();
+        self.view.cursor = None;
+        self.members.clear();
+        self.member_images.clear();
+        let old_tiles = std::mem::take(&mut self.member_tiles);
+        vm.with_cx_mut(|cx| {
+            let img = self.image(cx, ids!(img_view.img));
+            if had_image_state || img.has_texture() {
+                crate::memory_budget::release_image(cx, &img);
+            }
+            for tile in old_tiles {
+                let tile_img = tile.child(id!(tile_image)).as_image();
+                crate::memory_budget::release_image(cx, &tile_img);
+            }
+            if let Some(mut view) = self.view(cx, ids!(members_view)).borrow_mut() {
+                if !view.children.is_empty() {
+                    view.children.clear();
+                    cx.widget_tree_mark_dirty(view.widget_uid());
+                }
+            }
+        });
+    }
 }
 
 impl Widget for Avatar {
@@ -798,6 +826,83 @@ mod tests {
         }
         assert!(member_tile_rects(0, dvec2(36., 36.)).is_empty());
         assert_eq!(member_tile_rects(100, dvec2(36., 36.)).len(), 9);
+    }
+
+    #[test]
+    fn avatar_reload_resets_text_color_info_and_members() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (template_ref, mut widget) = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.Avatar {} });
+            let template_obj = value.as_object().expect("Avatar template object");
+            let template_ref = vm.new_object_ref(template_obj);
+            let widget = WidgetRef::script_from_value(vm, value);
+            widget.register_as_ui_root(vm);
+            (template_ref, widget)
+        });
+        let user_id = ruma::user_id!("@alice:example.org").to_owned();
+        let room_id = ruma::room_id!("!room:example.org").to_owned();
+        widget.as_avatar().show_text(
+            &mut cx,
+            None,
+            Some(AvatarTextInfo {
+                user_id: user_id.clone(),
+                username: Some("Alice".into()),
+                room_id,
+            }),
+            "Alice",
+        );
+        {
+            let inner = widget.borrow::<Avatar>().unwrap();
+            assert!(inner.text_bg_color.is_some());
+            assert_eq!(inner.text_label, "A");
+            assert!(inner.info.is_some());
+        }
+
+        // First reload clears clickable text avatar state (color, label, info).
+        cx.with_vm(|vm| {
+            let val: ScriptValue = template_ref.as_object().into();
+            widget.script_apply(vm, &Apply::Reload, &mut Scope::empty(), val);
+        });
+        {
+            let mut inner = widget.borrow_mut::<Avatar>().unwrap();
+            assert!(inner.text_bg_color.is_none());
+            assert!(inner.text_label.is_empty());
+            assert!(inner.info.is_none());
+            assert!(inner.display_state == AvatarDisplayState::Text);
+            inner.show_members(
+                &mut cx,
+                &[RoomAvatarMember {
+                    user_id,
+                    display_name: Some("Alice".into()),
+                    avatar_url: None,
+                }],
+            );
+            assert!(inner.display_state == AvatarDisplayState::Members);
+            assert_eq!(inner.members.len(), 1);
+            assert_eq!(inner.member_tiles.len(), 1);
+        }
+
+        // Second reload clears composite member mosaic state and children.
+        cx.with_vm(|vm| {
+            let val: ScriptValue = template_ref.as_object().into();
+            widget.script_apply(vm, &Apply::Reload, &mut Scope::empty(), val);
+        });
+        let inner = widget.borrow::<Avatar>().unwrap();
+        assert!(inner.text_bg_color.is_none());
+        assert!(inner.text_label.is_empty());
+        assert!(inner.info.is_none());
+        assert!(inner.display_state == AvatarDisplayState::Text);
+        assert!(inner.members.is_empty());
+        assert!(inner.member_tiles.is_empty());
+        assert!(inner.member_images.is_empty());
+        assert!(
+            inner
+                .view(&cx, ids!(members_view))
+                .borrow()
+                .is_none_or(|v| v.children.is_empty())
+        );
     }
 }
 

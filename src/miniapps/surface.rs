@@ -468,6 +468,17 @@ impl MiniAppsSurfaceRef {
     pub fn panel(&self, cx: &mut Cx) -> MiniAppsPanelRef {
         self.borrow().map(|inner| inner.panel(cx)).unwrap_or_default()
     }
+    /// Whether this surface's closed/parked panel or owner dashboard host still
+    /// requires `Event::Timer` / `Event::Signal` delivery.
+    pub fn needs_background_events(&self, cx: &mut Cx) -> bool {
+        self.borrow().is_some_and(|inner| {
+            inner.panel(cx).needs_background_events()
+                || inner
+                    .view
+                    .owner_dashboard_host(cx, ids!(owner_host))
+                    .has_active_connector()
+        })
+    }
     /// Tells the assistant what this surface's panel shows.
     pub fn publish_to_assistant(&self, cx: &mut Cx) {
         if let Some(inner) = self.borrow() {

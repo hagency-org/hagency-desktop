@@ -43,7 +43,7 @@ script_mod! {
     }
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct SkillProposalCard {
     #[deref]
     pub view: View,
@@ -52,6 +52,13 @@ pub struct SkillProposalCard {
     /// The whole body is shown (a person asked for it, or it is short).
     #[rust]
     pub expanded: bool,
+}
+
+impl ScriptHook for SkillProposalCard {
+    fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
+        self.context = None;
+        self.expanded = false;
+    }
 }
 
 /// Dismissals share memory's local store under their own namespace.

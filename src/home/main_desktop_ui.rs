@@ -186,6 +186,12 @@ impl WidgetNode for DesktopRoomScreenSlot {
         }
     }
 
+    fn find_widgets_from_point(&self, cx: &Cx, point: DVec2, found: &mut dyn FnMut(&WidgetRef)) {
+        if let Some(widget) = &self.inner {
+            widget.find_widgets_from_point(cx, point, found);
+        }
+    }
+
     fn redraw(&mut self, cx: &mut Cx) {
         if let Some(widget) = &self.inner {
             widget.redraw(cx);

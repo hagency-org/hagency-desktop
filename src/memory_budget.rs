@@ -946,6 +946,9 @@ where
             };
             cx.get_global::<ImageBudget>().push_lease(lease);
             img.set_texture(cx, Some(texture));
+            if !cx.in_draw_event() {
+                img.redraw(cx);
+            }
             return Ok(());
         } else {
             release_texture_now(cx, warm.texture);
