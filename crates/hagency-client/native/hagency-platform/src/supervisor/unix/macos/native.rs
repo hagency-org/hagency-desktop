@@ -484,7 +484,7 @@ pub(super) struct ProcEvents {
     pub timed_out: bool,
 }
 
-pub(super) fn list_child_pids(ppid: i32) -> io::Result<Vec<i32>> {
+pub(super) fn list_child_pids(ppid: i32) -> io::Result<Option<Vec<i32>>> {
     if ppid <= 0 {
         return Err(invalid());
     }
@@ -502,18 +502,20 @@ pub(super) fn list_child_pids(ppid: i32) -> io::Result<Vec<i32>> {
     if n < 0 {
         let err = io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         return Err(err);
     }
     if n as usize >= pids.len() {
         return Err(invalid());
     }
-    Ok(pids[..n as usize]
-        .iter()
-        .copied()
-        .filter(|&pid| pid > 0)
-        .collect())
+    Ok(Some(
+        pids[..n as usize]
+            .iter()
+            .copied()
+            .filter(|&pid| pid > 0)
+            .collect(),
+    ))
 }
 
 /// Kernel event watcher combining `EVFILT_PROC` (`NOTE_FORK | NOTE_EXEC | NOTE_EXIT`,
@@ -560,6 +562,11 @@ impl ProcWatcher {
 
     pub(super) fn supports_note_track(&self) -> bool {
         self.supports_note_track
+    }
+
+    #[cfg(test)]
+    pub(super) fn disable_note_track_for_test(&mut self) {
+        self.supports_note_track = false;
     }
 
     /// Registers `EVFILT_PROC` on `pid`.

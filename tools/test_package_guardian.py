@@ -69,10 +69,11 @@ class GuardianPackagingTests(unittest.TestCase):
 
         dmg_script = (root / "packaging/build-macos-dmg.sh").read_text(encoding="utf-8")
         octos_pos = dmg_script.index('codesign_with_retry "$APP_PATH/Contents/MacOS/octos" app')
-        guardian_pos = dmg_script.index('codesign_with_retry "$APP_PATH/Contents/MacOS/hagency-guardian" app')
+        guardian_pos = dmg_script.index('codesign_with_retry "$APP_PATH/Contents/MacOS/hagency-guardian" helper')
         bundle_pos = dmg_script.index('codesign_with_retry "$APP_PATH" app')
         self.assertLess(octos_pos, guardian_pos)
         self.assertLess(guardian_pos, bundle_pos, "guardian Mach-O must be signed before outer .app bundle")
+        self.assertIn("helper)\n            cs_args+=(--options runtime)\n            ;;", dmg_script)
 
         dev_runner = (root / "packaging/run-macos.sh").read_text(encoding="utf-8")
         self.assertIn("Contents/MacOS/hagency-guardian", dev_runner)
@@ -138,8 +139,8 @@ class DaemonAndAssetPackagingTests(unittest.TestCase):
         self.assertIn('src = "./resources/pdf-preview", target = "resources/pdf-preview"', cargo_toml)
 
         dmg_script = (root / "packaging/build-macos-dmg.sh").read_text(encoding="utf-8")
-        guardian_pos = dmg_script.index('codesign_with_retry "$APP_PATH/Contents/MacOS/hagency-guardian" app')
-        daemon_pos = dmg_script.index('codesign_with_retry "$APP_PATH/Contents/MacOS/hagency-daemon" app')
+        guardian_pos = dmg_script.index('codesign_with_retry "$APP_PATH/Contents/MacOS/hagency-guardian" helper')
+        daemon_pos = dmg_script.index('codesign_with_retry "$APP_PATH/Contents/MacOS/hagency-daemon" helper')
         app_bin_pos = dmg_script.index('codesign_with_retry "$APP_PATH/Contents/MacOS/hagency" app')
         bundle_pos = dmg_script.index('codesign_with_retry "$APP_PATH" app')
         self.assertLess(guardian_pos, daemon_pos)

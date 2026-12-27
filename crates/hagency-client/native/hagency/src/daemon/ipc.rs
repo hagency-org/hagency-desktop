@@ -263,21 +263,32 @@ fn take_pooled(
     let mut pool = CLIENT_POOL.lock().ok()?;
     let entries = pool.get_mut(canonical_home)?;
     let now = Instant::now();
-    while let Some(entry) = entries.pop() {
-        if entry.socket_id == socket_id
-            && entry.runtime_id == runtime_id
-            && entry.used < POOL_MAX_REQUESTS_PER_CONN
-            && now.saturating_duration_since(entry.last_used) < POOL_IDLE_TTL
-            && is_stream_usable(&entry.stream)
-        {
-            if entries.is_empty() {
-                pool.remove(canonical_home);
-            }
-            return Some(entry);
+    let mut taken = None;
+    let mut idx = entries.len();
+    while idx > 0 {
+        idx -= 1;
+        let entry = &entries[idx];
+        let stale = entry.socket_id != socket_id
+            || entry.used >= POOL_MAX_REQUESTS_PER_CONN
+            || now.saturating_duration_since(entry.last_used) >= POOL_IDLE_TTL;
+        if stale {
+            entries.swap_remove(idx);
+            continue;
         }
+        // Leave connections bound to other Tokio runtimes intact in the pool.
+        if entry.runtime_id != runtime_id {
+            continue;
+        }
+        if is_stream_usable(&entry.stream) {
+            taken = Some(entries.swap_remove(idx));
+            break;
+        }
+        entries.swap_remove(idx);
     }
-    pool.remove(canonical_home);
-    None
+    if entries.is_empty() {
+        pool.remove(canonical_home);
+    }
+    taken
 }
 
 fn return_pooled(canonical_home: PathBuf, entry: PooledEntry) {
@@ -411,8 +422,10 @@ impl DaemonClient {
         })
     }
 
-    #[cfg(test)]
-    async fn connect_fresh(home: &Path) -> Result<Self, IpcError> {
+    /// Open a guaranteed fresh verified connection without drawing from or
+    /// returning to the idle connection pool. Use for mutations and `Uncertain`
+    /// retries that must never inherit an aged pooled socket.
+    pub async fn connect_fresh(home: &Path) -> Result<Self, IpcError> {
         let (base_home, scope) = hagency_metering::daemon_endpoint::endpoint(home);
         let runtime_id = tokio::runtime::Handle::current().id();
         let (stream, canonical_home, socket_id) = Self::open_stream(base_home).await?;
@@ -429,6 +442,17 @@ impl DaemonClient {
             healthy: false,
             poolable: false,
         })
+    }
+
+    /// Whether this client is currently using a connection checked out from
+    /// the idle pool (becomes `false` if it reconnected fresh before writing).
+    pub fn is_reused_from_pool(&self) -> bool {
+        self.reused_from_pool
+    }
+
+    /// Prevent this connection from being returned to the idle pool on drop.
+    pub fn disable_pooling(&mut self) {
+        self.poolable = false;
     }
 
     async fn reconnect_fresh(&mut self) -> Result<(), IpcError> {
@@ -746,6 +770,75 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, IpcError::Unavailable | IpcError::Uncertain));
+    }
+
+    #[tokio::test]
+    async fn connect_fresh_bypasses_pool_and_pool_preserves_other_runtimes() {
+        let home = private_dir();
+        let c = controller(home.path(), Probe::new(Some("@a:s")));
+        c.boot().await;
+        let mut server = Server::start(home.path(), c).unwrap();
+
+        // Populate pool on runtime A.
+        {
+            let mut client = DaemonClient::connect(home.path()).await.unwrap();
+            assert!(!client.is_reused_from_pool());
+            client.call(&req("rt-a-1", Command::Hello)).await.unwrap();
+        }
+
+        // `connect_fresh` neither consumes runtime A's pooled connection nor
+        // returns its own socket to the pool on drop.
+        {
+            let mut fresh = DaemonClient::connect_fresh(home.path()).await.unwrap();
+            assert!(!fresh.is_reused_from_pool());
+            fresh.call(&req("fresh-1", Command::Hello)).await.unwrap();
+        }
+
+        // Another Tokio runtime connecting to the same home must NOT evict
+        // runtime A's pooled entry. Run it on a blocking worker thread so the
+        // current-thread test runtime stays free to serve `server`.
+        let home_for_other_rt = home.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                {
+                    let mut client = DaemonClient::connect(&home_for_other_rt).await.unwrap();
+                    assert!(!client.is_reused_from_pool());
+                    client.call(&req("rt-b-1", Command::Hello)).await.unwrap();
+                }
+                {
+                    let mut client = DaemonClient::connect(&home_for_other_rt).await.unwrap();
+                    assert!(client.is_reused_from_pool());
+                    assert_eq!(client.used, 1);
+                    client.call(&req("rt-b-2", Command::Hello)).await.unwrap();
+                }
+            });
+        })
+        .await
+        .unwrap();
+
+        // Runtime A's original pooled connection is still intact and reusable.
+        {
+            let mut client = DaemonClient::connect(home.path()).await.unwrap();
+            assert!(client.is_reused_from_pool());
+            assert_eq!(client.used, 1);
+            client.call(&req("rt-a-2", Command::Hello)).await.unwrap();
+            client.disable_pooling();
+        }
+
+        // Because `disable_pooling()` was called, the next connect on runtime A
+        // opens a fresh socket.
+        {
+            let mut client = DaemonClient::connect(home.path()).await.unwrap();
+            assert!(!client.is_reused_from_pool());
+            client.call(&req("rt-a-3", Command::Hello)).await.unwrap();
+        }
+
+        server.stop().await;
+        evict_home(home.path());
     }
 
     #[test]

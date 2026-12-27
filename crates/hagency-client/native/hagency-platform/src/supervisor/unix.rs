@@ -769,7 +769,7 @@ pub fn run_guardian() -> io::Result<()> {
                     }
                     Ok(Some(_)) => break StopCause::ProtocolFailure,
                     Ok(None) => {
-                        partial_control = true;
+                        partial_control = pipe.has_partial_frame();
                     }
                     Err(error)
                         if matches!(
