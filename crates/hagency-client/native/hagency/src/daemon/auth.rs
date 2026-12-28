@@ -29,7 +29,7 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const SESSION: &str = "session.json";
@@ -37,6 +37,13 @@ const STORE: &str = "sdk-store";
 const STORE_KEY: &str = "store-key";
 const LIMIT: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(8);
+/// A refused, freshly refreshed grant (401 `M_UNKNOWN_TOKEN` although the SDK
+/// just refreshed) is held as unavailable until it was refused this many times
+/// over this long. A real revocation is refused at the refresh itself and
+/// stays immediate. 2026-12-21: one such refusal during a server outage ended
+/// the owner for a week.
+const SUSPECT_COUNT: u8 = 3;
+const SUSPECT_WINDOW: Duration = Duration::from_secs(600);
 static SESSION_IO: Mutex<()> = Mutex::new(());
 
 /// Observed authorization state. Only `Authorized` permits hosting.
@@ -122,6 +129,8 @@ pub struct SdkCustody {
     /// Set only by a fresh browser enrollment in this process, consumed once.
     explicit: AtomicBool,
     monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// First refusal of a fresh grant and how many followed, until one answer.
+    suspect: Mutex<Option<(Instant, u8)>>,
 }
 
 impl Drop for SdkCustody {
@@ -481,17 +490,35 @@ impl SdkCustody {
     pub fn state(&self) -> AuthState {
         AuthState::from_u8(self.state.load(Ordering::Acquire))
     }
-    fn set_state(&self, state: AuthState) {
+    fn set_state(&self, state: AuthState) -> bool {
         // Retired and sign-in-required are terminal for this custody.
-        let _ = self
-            .state
+        self.state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 matches!(
                     AuthState::from_u8(current),
                     AuthState::Authorized | AuthState::Unavailable
                 )
                 .then_some(state.as_u8())
-            });
+            })
+            .is_ok()
+    }
+    /// The server's decision that this grant is over. Logged once: the
+    /// runtime monitor then fences hosting, and only a restart reopens it.
+    fn require_sign_in(&self, cause: &'static str) {
+        if self.set_state(AuthState::SignInRequired) {
+            tracing::error!(
+                code = "matrix_authorization_required",
+                cause,
+                "Daemon SDK authorization ended; owner must enroll again"
+            );
+        }
+    }
+    /// Counts one more refusal of a fresh grant; true once it is confirmed.
+    fn refusal_confirmed(&self) -> bool {
+        let mut suspect = self.suspect.lock().unwrap_or_else(|p| p.into_inner());
+        let (since, count) = suspect.get_or_insert((Instant::now(), 0));
+        *count = count.saturating_add(1);
+        *count >= SUSPECT_COUNT && since.elapsed() >= SUSPECT_WINDOW
     }
     /// Gate used by every native worker. Temporary unavailability keeps
     /// custody; the native transports themselves fail closed per request.
@@ -543,6 +570,7 @@ impl SdkCustody {
             logout_home: Mutex::new(None),
             explicit: AtomicBool::new(explicit),
             monitor: Mutex::new(None),
+            suspect: Mutex::new(None),
         });
         let weak = Arc::downgrade(&custody);
         let mut changes = client.subscribe_to_session_changes();
@@ -897,8 +925,30 @@ impl SdkCustody {
                 self.set_state(AuthState::Unavailable);
                 return Err(source_error("matrix_authorization_unavailable"));
             }
+            // The SDK refreshes and retries once on `M_UNKNOWN_TOKEN`; a grant
+            // it still refuses afterwards contradicts the refresh that just
+            // succeeded. Hold it as unavailable and confirm over time.
+            Ok(Err(error))
+                if !matches!(error, HttpError::RefreshToken(_))
+                    && matches!(
+                        error.client_api_error_kind(),
+                        Some(matrix_sdk::ruma::api::error::ErrorKind::UnknownToken(..))
+                    )
+                    && self
+                        .client
+                        .session_tokens()
+                        .is_some_and(|tokens| tokens.refresh_token.is_some())
+                    && !self.refusal_confirmed() =>
+            {
+                tracing::warn!(
+                    code = "matrix_authorization_unavailable",
+                    "Refreshed Matrix grant refused; confirming"
+                );
+                self.set_state(AuthState::Unavailable);
+                return Err(source_error("matrix_authorization_unavailable"));
+            }
             Ok(Err(error)) if http_requires_login(&error) => {
-                self.set_state(AuthState::SignInRequired);
+                self.require_sign_in("whoami_rejected");
                 return Err(source_error("matrix_authorization_required"));
             }
             Ok(Err(_)) => {
@@ -913,9 +963,10 @@ impl SdkCustody {
         if identity.user_id.as_str() != self.owner
             || identity.device_id.as_deref() != self.client.device_id()
         {
-            self.set_state(AuthState::SignInRequired);
+            self.require_sign_in("identity_mismatch");
             return Err(source_error("matrix_account_mismatch"));
         }
+        *self.suspect.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.set_state(AuthState::Authorized);
         Ok(MatrixAccessToken {
             access_token: self
@@ -936,7 +987,7 @@ impl SdkCustody {
                 return Err(source_error("matrix_authorization_unavailable"));
             }
             Ok(Err(error)) if refresh_requires_login(&error) => {
-                self.set_state(AuthState::SignInRequired);
+                self.require_sign_in("refresh_rejected");
                 return Err(source_error("matrix_authorization_required"));
             }
             Ok(Err(_)) => {
